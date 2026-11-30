@@ -305,6 +305,26 @@ class TrainConfig(BaseModel):
             "2. Checkpoint 迁移：设置 resume_from 指向其他路径的 checkpoint"
         ),
     )
+    initial_load_path: str | None = Field(
+        default=None,
+        description=(
+            "显式初始权重路径，优先于 Trainer 的 hf_ckpt_path。"
+            "支持 HF 目录、DCP checkpoint 根目录或具体 step-N。"
+        ),
+    )
+    initial_load_in_hf: bool = Field(
+        default=False,
+        description=(
+            "initial_load_path 是否为 HF safetensors；DCP 保持 False。"
+            "仅用于显式 initial_load_path，hf_ckpt_path 仍自动识别格式。"
+        ),
+    )
+    initial_load_model_only: bool | None = Field(
+        default=None,
+        description=(
+            "初始加载是否只恢复模型。None 保持旧行为：HF 为 True，DCP 为 False。"
+        ),
+    )
     keep_latest_k: int = Field(
         default=3,
         ge=0,

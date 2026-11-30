@@ -11,6 +11,14 @@ import warnings
 logger = logging.getLogger(__name__)
 
 
+def _should_disable_accelerator_graphs(model_spec, ep_degree: int) -> bool:
+    """Whether the model cannot be captured safely by accelerator graphs."""
+    encoder_fqns = getattr(model_spec, "multimodal_encoder_fqns", None)
+    if encoder_fqns is None:
+        encoder_fqns = getattr(model_spec._owner, "multimodal_encoder_fqns", ())
+    return ep_degree > 1 or bool(encoder_fqns)
+
+
 def validate_initial_checkpoint(ckpt_setup) -> None:
     """Validate the supplied configuration."""
     if not ckpt_setup.initial_load_path:
@@ -19,15 +27,12 @@ def validate_initial_checkpoint(ckpt_setup) -> None:
     if not os.path.exists(ckpt_setup.initial_load_path):
         raise FileNotFoundError(
             f"initial_load_path 不存在: {ckpt_setup.initial_load_path}\n"
-            f"请检查 hf_ckpt_path 配置是否正确。"
+            f"请检查 initial_load_path 或 hf_ckpt_path 配置是否正确。"
         )
     logger.info(f"initial_load_path 路径验证通过: {ckpt_setup.initial_load_path}")
 
     if not ckpt_setup.initial_load_in_hf:
-        logger.warning(
-            "initial_load_in_hf=False，TorchTitan 不会以 HF 格式加载权重，"
-            "这可能导致使用随机初始化权重而非预训练权重"
-        )
+        logger.info("initial_load_in_hf=False，按 DCP checkpoint 加载初始权重")
         return
 
     _validate_hf_checkpoint_files(ckpt_setup.initial_load_path)
@@ -773,7 +778,10 @@ def build_torchtitan_trainer_config(
                 else -1
             ),
             steps=train_config.steps,
-            disable_accelerator_graphs=(model_config.ep > 1),
+            disable_accelerator_graphs=_should_disable_accelerator_graphs(
+                model_spec,
+                model_config.ep,
+            ),
         ),
 
         precision=PrecisionConfig(
@@ -806,7 +814,11 @@ def build_torchtitan_trainer_config(
             keep_latest_k=train_config.keep_latest_k,
             initial_load_path=ckpt_setup.initial_load_path,
             initial_load_in_hf=ckpt_setup.initial_load_in_hf,
-            initial_load_model_only=ckpt_setup.initial_load_in_hf,
+            initial_load_model_only=(
+                ckpt_setup.initial_load_in_hf
+                if train_config.initial_load_model_only is None
+                else train_config.initial_load_model_only
+            ),
             load_step=-1,
             exclude_from_loading=train_config.exclude_from_loading,
             async_mode=train_config.async_checkpoint,

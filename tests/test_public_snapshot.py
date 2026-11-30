@@ -23,6 +23,7 @@ REQUIRED_PUBLIC_DOCS = (
     "docs/en/message-system.md",
     "docs/en/training.md",
     "docs/en/development.md",
+    "docs/en/rl.md",
     "docs/en/architecture.md",
     "docs/en/research.md",
     "docs/zh-CN/api.md",
@@ -31,6 +32,7 @@ REQUIRED_PUBLIC_DOCS = (
     "docs/zh-CN/message-system.md",
     "docs/zh-CN/training.md",
     "docs/zh-CN/development.md",
+    "docs/zh-CN/rl.md",
 )
 
 FORBIDDEN_PUBLIC_PATHS = (
@@ -121,8 +123,8 @@ def _literal_all_assignment(module: Path) -> list[str]:
     raise AssertionError(f"__all__ not found in {module}")
 
 
-def test_no_verl_or_legacy_rl_api() -> None:
-    """The release exposes no VERL dependency or unsupported legacy RL API."""
+def test_native_rl_without_legacy_rl_api() -> None:
+    """Native RL has a dedicated public API; the legacy engine stays absent."""
     for module in (REPO_ROOT / "titaninfra" / "__init__.py", REPO_ROOT / "titaninfra" / "config" / "__init__.py"):
         exports = _literal_all_assignment(module)
         assert "RLConfig" not in exports
@@ -133,6 +135,9 @@ def test_no_verl_or_legacy_rl_api() -> None:
         "titaninfra/data/sft/rl_prompt.py",
     ):
         assert not (REPO_ROOT / relative).exists(), relative
+
+    rl_exports = set(_literal_all_assignment(REPO_ROOT / "titaninfra" / "rl" / "__init__.py"))
+    assert {"RLConfig", "RLTrainer", "RLResult", "GRPOConfig"} <= rl_exports
 
     findings = []
     for relative in _tracked_files():

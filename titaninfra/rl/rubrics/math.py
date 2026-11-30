@@ -1,0 +1,349 @@
+"""Deterministic math rewards: strict boxed matching and lenient GSM8K extraction.
+
+``boxed_math_reward`` is the strict reward: it scores only the last *complete*
+``\\boxed{...}`` marker (nested braces and ``\\frac``/``\\dfrac`` supported),
+refuses any last-number fallback, and returns 0.0 when the completion did not
+finish with ``finish_reason == "stop"`` or carries no complete marker. Both
+sides are canonicalized by :func:`canonical_math_value` into exact
+``fractions.Fraction`` values, so ``1/2``, ``\\frac{1}{2}``, ``0.5`` and
+``1.2e3`` compare equal without floating-point error. Python ``eval`` is never
+used.
+
+``math_reward`` keeps the original lenient behavior: last boxed answer or the
+final GSM8K ``####`` value, falling back to the last number in the text, with
+``decimal.Decimal`` comparison on canonical values (thousands separators
+removed).
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
+
+from titaninfra.rl.types import Completion, Rollout, RubricOutput
+
+_BOXED_RE = re.compile(r"\\boxed\{([^{}]+)\}")
+# Same numeric-token pattern as titaninfra.rl.datasets.arithmetic: only the
+# number after ``####`` is captured so trailing prose never enters Decimal.
+_FINAL_VALUE_RE = re.compile(r"####\s*\$?\s*([-+]?\d[\d,]*(?:\.\d+)?)")
+_NUMBER_RE = re.compile(r"-?\d[\d,]*(?:\.\d+)?")
+
+
+def _clean_number(token: str) -> str:
+    return token.strip().replace(",", "").replace("$", "").strip()
+
+
+def extract_boxed_or_last_number(text: str) -> str | None:
+    """Return the last ``\\boxed{...}`` content, else the final ``####`` numeric token, else the last number.
+
+    Only the numeric token after ``####`` is captured, so trailing prose such
+    as ``#### 72 clips`` never reaches the decimal comparison.
+    """
+    boxed = _BOXED_RE.findall(text)
+    if boxed:
+        cleaned = _clean_number(boxed[-1])
+        return cleaned or None
+    hashes = _FINAL_VALUE_RE.findall(text)
+    if hashes:
+        cleaned = _clean_number(hashes[-1])
+        return cleaned or None
+    numbers = _NUMBER_RE.findall(text)
+    if numbers:
+        return _clean_number(numbers[-1])
+    return None
+
+
+def _canonical_decimal(value: str) -> Decimal | None:
+    try:
+        number = Decimal(value)
+    except InvalidOperation:
+        return None
+    if not number.is_finite():
+        return None
+    return number
+
+
+def _message_content(message: Mapping, source: object) -> str:
+    content = message.get("content")
+    if not isinstance(content, str):
+        raise TypeError(
+            f"cannot extract text: message content must be a string for {type(source).__name__}, got {content!r}"
+        )
+    return content
+
+
+def _rollout_text(rollout: object) -> str:
+    """Extract the assistant text to score.
+
+    Supported inputs: ``str``; a canonical ``Rollout`` (last turn's completion
+    message content); a ``Completion``; a ``Mapping`` shaped like
+    ``{"message": {"content": ...}}`` or ``{"content": ...}``; or an object
+    with a string ``final_text`` attribute. Anything else raises ``TypeError``
+    instead of silently stringifying a record into its dataclass repr.
+    """
+    if isinstance(rollout, str):
+        return rollout
+    if isinstance(rollout, Rollout):
+        if not rollout.turns:
+            raise TypeError("cannot extract text from a Rollout with no turns")
+        return _message_content(rollout.turns[-1].completion.message, rollout)
+    if isinstance(rollout, Completion):
+        return _message_content(rollout.message, rollout)
+    if isinstance(rollout, Mapping):
+        message = rollout.get("message")
+        if isinstance(message, Mapping):
+            return _message_content(message, rollout)
+        if "content" in rollout:
+            return _message_content(rollout, rollout)
+        raise TypeError(f"cannot extract text from mapping without message/content: {rollout!r}")
+    final_text = getattr(rollout, "final_text", None)
+    if isinstance(final_text, str):
+        return final_text
+    raise TypeError(f"cannot extract text from rollout of type {type(rollout).__name__}")
+
+
+def math_reward(sample: object, rollout: object) -> RubricOutput:
+    """Score a rollout against the exact expected decimal answer stored in ``sample.metadata``.
+
+    ``RubricOutput`` itself rejects nonfinite rewards; the reward computed
+    here is always 0.0 or 1.0.
+    """
+    metadata = getattr(sample, "metadata", {}) or {}
+    expected_raw = str(metadata.get("expected", metadata.get("answer", "")))
+    expected = _canonical_decimal(_clean_number(expected_raw))
+    if expected is None:
+        raise ValueError(f"expected answer is not a finite decimal: {expected_raw!r}")
+    extracted = extract_boxed_or_last_number(_rollout_text(rollout))
+    predicted = _canonical_decimal(extracted) if extracted is not None else None
+    correct = predicted is not None and predicted == expected
+    reward = 1.0 if correct else 0.0
+    return RubricOutput(
+        reward=reward,
+        breakdown={"correct": reward, "extracted": extracted, "expected": expected_raw},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Strict boxed reward (OpenMathInstruct-style)
+# ---------------------------------------------------------------------------
+
+_BOXED_MARKER = "\\boxed{"
+
+
+def _extract_last_boxed(text: str) -> str | None:
+    """Return the content of the last *complete* ``\\boxed{...}`` marker.
+
+    Braces are balanced from each ``\\boxed{`` occurrence, so nested groups
+    (e.g. ``\\boxed{\\frac{1}{2}}``) resolve correctly. When the last marker is
+    unbalanced, the previous complete one is used; ``None`` means no complete
+    marker exists.
+    """
+    last: str | None = None
+    start = 0
+    while True:
+        index = text.find(_BOXED_MARKER, start)
+        if index == -1:
+            return last
+        content_start = index + len(_BOXED_MARKER)
+        depth = 1
+        cursor = content_start
+        while cursor < len(text) and depth > 0:
+            if text[cursor] == "{":
+                depth += 1
+            elif text[cursor] == "}":
+                depth -= 1
+            cursor += 1
+        if depth == 0:
+            last = text[content_start : cursor - 1]
+        start = index + len("\\boxed")
+
+
+def _take_braced(text: str) -> tuple[str | None, str]:
+    """Split a leading ``{...}`` group into (content, remainder).
+
+    ``(None, text)`` when ``text`` does not start with a balanced braced
+    group; braces are required (single-token LaTeX arguments are rejected).
+    """
+    if not text.startswith("{"):
+        return None, text
+    depth = 0
+    for index, char in enumerate(text):
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return text[1:index], text[index + 1 :]
+    return None, text
+
+
+def _strip_outer_braces(text: str) -> str:
+    """Remove braced layers that wrap the entire value, e.g. ``{{42}}`` -> ``42``."""
+    while len(text) >= 2 and text[0] == "{" and text[-1] == "}":
+        depth = 0
+        closes_at_end = False
+        for index, char in enumerate(text):
+            if char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+                if depth == 0:
+                    closes_at_end = index == len(text) - 1
+                    break
+        if not closes_at_end:
+            return text
+        text = text[1:-1].strip()
+    return text
+
+
+_ASSIGNMENT_RE = re.compile(r"([A-Za-z](?:_?\{?[A-Za-z0-9]+\}?)*)\s*=\s*(?P<value>.+)")
+_LATEX_FRACTION_PREFIXES = ("\\dfrac", "\\frac")
+_SLASH_FRACTION_RE = re.compile(r"(?P<numerator>\d+)\s*/\s*(?P<denominator>\d+)")
+_PLAIN_NUMBER_RE = re.compile(r"[+-]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?")
+_THOUSANDS_NUMBER_RE = re.compile(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?(?:[eE][+-]?\d+)?")
+
+
+def canonical_math_value(text: str) -> Fraction | None:
+    """Canonicalize a math answer into an exact ``fractions.Fraction``.
+
+    Supported forms: integers, decimals, scientific notation (``1.2e3``),
+    plain fractions (``1/2``), LaTeX ``\\frac``/``\\dfrac`` (nestable),
+    legal thousands separators (``2,500``), and assignments (``x = 42``).
+    Lists (``1,2,3``), illegal thousands groupings (``12,34``), and
+    unsupported expressions (``\\sqrt{2}``, ``2+3``) return ``None``.
+    Returns ``None`` for non-string input.
+    """
+    if not isinstance(text, str):
+        return None
+    return _canonical_value(text.strip())
+
+
+def _canonical_value(text: str) -> Fraction | None:
+    if not text:
+        return None
+    text = _strip_outer_braces(text)
+    if not text:
+        return None
+    assignment = _ASSIGNMENT_RE.fullmatch(text)
+    if assignment is not None:
+        return _canonical_value(assignment.group("value").strip())
+    sign = 1
+    if text[0] in "+-":
+        if text[0] == "-":
+            sign = -1
+        text = text[1:].strip()
+        if not text:
+            return None
+    latex_fraction = _parse_latex_fraction(text)
+    if latex_fraction is not None:
+        return sign * latex_fraction
+    slash = _SLASH_FRACTION_RE.fullmatch(text)
+    if slash is not None:
+        denominator = int(slash.group("denominator"))
+        if denominator == 0:
+            return None
+        return sign * Fraction(int(slash.group("numerator")), denominator)
+    number = _parse_plain_number(text)
+    if number is not None:
+        return sign * number
+    return None
+
+
+def _parse_latex_fraction(text: str) -> Fraction | None:
+    """Parse ``\\frac{a}{b}`` / ``\\dfrac{a}{b}`` with recursively canonical parts."""
+    for prefix in _LATEX_FRACTION_PREFIXES:
+        if not text.startswith(prefix):
+            continue
+        numerator, rest = _take_braced(text[len(prefix) :].lstrip())
+        if numerator is None:
+            return None
+        denominator, rest = _take_braced(rest.lstrip())
+        if denominator is None or rest.strip():
+            return None
+        numerator_value = _canonical_value(numerator)
+        denominator_value = _canonical_value(denominator)
+        if numerator_value is None or denominator_value is None or denominator_value == 0:
+            return None
+        return numerator_value / denominator_value
+    return None
+
+
+def _parse_plain_number(text: str) -> Fraction | None:
+    """Parse an integer/decimal/scientific literal with optional legal thousands."""
+    if "," in text:
+        if _THOUSANDS_NUMBER_RE.fullmatch(text) is None:
+            return None
+        text = text.replace(",", "")
+    elif _PLAIN_NUMBER_RE.fullmatch(text) is None:
+        return None
+    try:
+        value = Decimal(text)
+    except InvalidOperation:
+        return None
+    if not value.is_finite():
+        return None
+    return Fraction(value)
+
+
+_DEGREE_SUFFIX_RE = re.compile(
+    r"(?P<value>.+?)(?:\^\\circ|\\text\{\s*degrees?\s*\})\s*$"
+)
+
+
+def _canonical_boxed_value(text: str) -> Fraction | None:
+    value = canonical_math_value(text)
+    if value is not None:
+        return value
+    degree = _DEGREE_SUFFIX_RE.fullmatch(text.strip())
+    if degree is None:
+        return None
+    return canonical_math_value(degree.group("value").strip())
+
+
+def _rollout_finish_reason(source: object) -> str | None:
+    completion = source
+    if isinstance(source, Rollout):
+        if not source.turns:
+            return None
+        completion = source.turns[-1].completion
+    return getattr(completion, "finish_reason", None)
+
+
+def boxed_math_reward(sample: object, rollout: object) -> RubricOutput:
+    """Strict boxed reward: score only the last complete ``\\boxed{...}`` value.
+
+    The reward is 1.0 iff the completion finished with ``finish_reason ==
+    "stop"``, carries at least one complete ``\\boxed{...}`` marker, and the
+    canonical value of the last complete marker equals the canonical expected
+    answer from ``sample.metadata``. A predicted numeric value may carry a
+    degree suffix (``^\\circ`` or ``\\text{degrees}``); expected-answer dataset
+    filtering remains unchanged. There is deliberately no last-number
+    fallback: a missing marker or a non-"stop" finish scores 0.0. An expected
+    answer that :func:`canonical_math_value` cannot parse raises
+    ``ValueError`` instead of being silently scored. ``RubricOutput`` itself
+    rejects nonfinite rewards; the reward computed here is always 0.0 or 1.0.
+    """
+    metadata = getattr(sample, "metadata", {}) or {}
+    expected_raw = str(metadata.get("expected", metadata.get("answer", "")))
+    expected = canonical_math_value(expected_raw)
+    if expected is None:
+        raise ValueError(f"expected answer is not a supported math value: {expected_raw!r}")
+    if _rollout_finish_reason(rollout) != "stop":
+        return RubricOutput(
+            reward=0.0,
+            breakdown={"correct": 0.0, "extracted": None, "expected": expected_raw},
+        )
+    boxed = _extract_last_boxed(_rollout_text(rollout))
+    if boxed is None:
+        return RubricOutput(
+            reward=0.0,
+            breakdown={"correct": 0.0, "extracted": None, "expected": expected_raw},
+        )
+    extracted = _canonical_boxed_value(boxed)
+    correct = 1.0 if extracted is not None and extracted == expected else 0.0
+    return RubricOutput(
+        reward=correct,
+        breakdown={"correct": correct, "extracted": boxed, "expected": expected_raw},
+    )

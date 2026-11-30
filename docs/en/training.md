@@ -126,6 +126,19 @@ to_hf(
 
 Use `from_hf(...)` when a training run must start from HF weights in DCP form. See the [API reference](api.md).
 
-## 8. Future self-developed RL
+## 8. Native RL (GRPO)
 
-A self-developed RL mode is under development. RL configuration, engine support, installation, and recipes are not yet public. Pretrain, SFT, and CPT are the supported training modes in this release.
+Native RL joined the release in 1.2.0 as a separate public API under
+`titaninfra.rl` (`from titaninfra.rl import RLConfig, RLTrainer, RLResult,
+GRPOConfig`). It reuses `ModelConfig`/`TrainConfig` but runs its own strictly
+synchronous, message-centric GRPO loop with a pinned support matrix
+(`kimi_k2_7/Kimi-VL-A3B`, TP=PP=CP=1, EP=2/4 over FSDP, AdamW, fp32
+master/state, `kl_coef=0`, `token_mean`, controlled sampling,
+committed-barrier checkpoints). Multi-turn or agentic training, PD
+disaggregation, asynchronous schedules, and other models/optimizers are not in
+this release.
+
+The recipes [examples/rl/kimi_math.py](../../examples/rl/kimi_math.py) and
+[examples/rl/kimi_openmath16.py](../../examples/rl/kimi_openmath16.py) are import-safe and
+expose no-argument `build_config()` factories; only configuration construction is
+supported on CPU. See the [RL guide](rl.md) for the full contract.

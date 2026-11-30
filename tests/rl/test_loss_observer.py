@@ -1,0 +1,281 @@
+"""Contract tests for ``titaninfra.rl.loss_observer.LogprobULPObserver``.
+
+The observer is a compositional wrapper over the upstream trainer loss
+(``engine.loss_fn``): it forwards to the inner loss verbatim — the original
+loss and metrics objects come back unchanged — and additionally recomputes
+the per-token trainer logprobs under ``torch.no_grad()`` with exactly the
+upstream DAPO arguments (``compute_logprobs`` with
+``vocab_parallel_group=spmd_mesh_group("tp")``, ``return_entropy=True``,
+``global_vocab_size=inner.global_vocab_size`` and the batch
+``temperature``). No second model forward happens: the observation reuses
+the logits the engine already produced for the loss.
+
+Contract pinned here:
+
+* per call, one detached ``(trainer_logprobs, generator_logprobs,
+  effective_mask)`` stash is recorded, where
+  ``effective_mask = loss_mask & isfinite(generator_logprobs)``;
+* ``drain()`` concatenates every stashed microbatch of the current step and
+  runs :func:`titaninfra.rl.logprob_ulp.logprob_ulp_metrics` once, producing
+  rank-local full-step exact quantiles — never an average of per-microbatch
+  quantiles;
+* failures are loud: draining without any observation, non-2D logits,
+  shape mismatches and missing loss inputs all raise instead of fabricating
+  a manifest.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+from titaninfra.rl.logprob_ulp import logprob_ulp_metrics
+from titaninfra.rl.loss_observer import LogprobULPObserver
+
+_VOCAB = 11
+
+
+class _FakeInnerLoss:
+    """Minimal stand-in for the upstream DAPO/GRPO loss object.
+
+    Records the exact call arguments and returns fixed, identifiable loss and
+    metrics objects so tests can prove the wrapper forwards them verbatim.
+    """
+
+    def __init__(self, global_vocab_size: int = _VOCAB):
+        self.global_vocab_size = global_vocab_size
+        self.calls: list[tuple] = []
+        self.last_loss = torch.tensor(1.0)
+        self.last_metrics = {"loss/mean": torch.tensor(0.5)}
+
+    def __call__(self, pred, labels, global_loss_token_counts=None, **loss_inputs):
+        self.calls.append((pred, labels, global_loss_token_counts, loss_inputs))
+        return self.last_loss, self.last_metrics
+
+
+def _logits_labels(num_tokens: int, seed: int) -> tuple[torch.Tensor, torch.Tensor]:
+    generator = torch.Generator().manual_seed(seed)
+    logits = torch.randn(num_tokens, _VOCAB, generator=generator)
+    labels = torch.randint(0, _VOCAB, (num_tokens,), generator=generator)
+    return logits, labels
+
+
+def _loss_inputs(num_tokens: int, *, behavior: torch.Tensor | None = None) -> dict:
+    return {
+        "generator_logprobs": (
+            torch.randn(num_tokens, generator=torch.Generator().manual_seed(7))
+            if behavior is None
+            else behavior
+        ),
+        "temperature": torch.full((num_tokens,), 1.0),
+        "advantages": torch.ones(num_tokens),
+        "loss_mask": torch.ones(num_tokens, dtype=torch.bool),
+    }
+
+
+def _expected_trainer_logprobs(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+    """CPU reference for compute_logprobs with a full-vocab fp32 logits grid."""
+    return -F.cross_entropy(logits.float(), labels, reduction="none")
+
+
+def test_observer_returns_inner_loss_and_metrics_verbatim():
+    inner = _FakeInnerLoss()
+    observer = LogprobULPObserver(inner)
+    logits, labels = _logits_labels(5, seed=0)
+    loss_inputs = _loss_inputs(5)
+
+    loss, metrics = observer(logits, labels, None, **loss_inputs)
+
+    # The original loss and metrics OBJECTS come back unchanged — the wrapper
+    # never rebuilds, converts, or aggregates what the inner loss produced.
+    assert loss is inner.last_loss
+    assert metrics is inner.last_metrics
+    assert inner.calls, "inner loss must be invoked on every wrapper call"
+    # The inner saw exactly the engine surfaces, passed through unchanged.
+    pred_seen, labels_seen, gltc_seen, kwargs_seen = inner.calls[0]
+    assert pred_seen is logits
+    assert labels_seen is labels
+    assert gltc_seen is None
+    assert kwargs_seen == loss_inputs
+
+
+def test_observer_recomputes_logprobs_bitwise_against_cross_entropy():
+    """The stashed trainer logprobs match -F.cross_entropy on the same
+    logits/labels/temperature: feeding them back as the behavior logprobs
+    drains an all-exact manifest (abs_diff max 0, ULP distances 0)."""
+    logits, labels = _logits_labels(9, seed=1)
+    behavior = _expected_trainer_logprobs(logits, labels)
+    observer = LogprobULPObserver(_FakeInnerLoss())
+    observer(logits, labels, global_loss_token_counts=None, **_loss_inputs(9, behavior=behavior))
+
+    manifest = observer.drain()
+
+    assert manifest["count"] == 9
+    assert manifest["exact_fraction"] == 1.0
+    assert manifest["abs_diff"]["max"] == 0.0
+    assert manifest["ulp"]["mean"] == 0.0
+    assert manifest["ulp"]["max"] == 0.0
+    assert manifest["reason"] is None
+    # trainer == behavior everywhere: every per-token importance ratio is 1.0.
+    ratios = manifest["importance_ratio"]
+    assert ratios["mean"] == pytest.approx(1.0)
+    assert ratios["max"] == pytest.approx(1.0)
+    assert ratios["p50"] == pytest.approx(1.0)
+    assert ratios["p99"] == pytest.approx(1.0)
+    assert ratios["nonfinite_count"] == 0
+    json.dumps(manifest)
+
+
+def test_effective_mask_drops_nonfinite_behavior_tokens():
+    """A NaN/inf behavior logprob (vLLM under CUDA graph) has no valid
+    old-policy reference: it is excluded from the drained manifest exactly
+    like the upstream DAPO effective_loss_mask, and so are masked-out
+    tokens."""
+    logits, labels = _logits_labels(6, seed=2)
+    behavior = _expected_trainer_logprobs(logits, labels)
+    behavior[1] = float("nan")
+    behavior[4] = float("inf")
+    loss_inputs = _loss_inputs(6, behavior=behavior)
+    loss_inputs["loss_mask"] = torch.tensor([True, True, True, False, True, True])
+    observer = LogprobULPObserver(_FakeInnerLoss())
+
+    observer(logits, labels, None, **loss_inputs)
+    manifest = observer.drain()
+
+    # 6 tokens - 1 masked-out - 2 non-finite behavior = 3 compared tokens.
+    assert manifest["count"] == 3
+    assert manifest["exact_fraction"] == 1.0
+
+
+def test_drain_concatenates_microbatches_into_full_step_exact_quantiles():
+    """Two microbatches drain as ONE full-step distribution: the quantiles
+    are the exact order statistics of the concatenated tokens, not an
+    average of per-microbatch quantiles."""
+    logits_a, labels_a = _logits_labels(4, seed=3)
+    logits_b, labels_b = _logits_labels(4, seed=4)
+    behavior_a = _expected_trainer_logprobs(logits_a, labels_a) + torch.tensor(
+        [0.0, 32.0, 64.0, 128.0]
+    )
+    behavior_b = _expected_trainer_logprobs(logits_b, labels_b) + torch.tensor(
+        [256.0, 512.0, 1024.0, 2048.0]
+    )
+    observer = LogprobULPObserver(_FakeInnerLoss())
+    observer(logits_a, labels_a, None, **_loss_inputs(4, behavior=behavior_a))
+    observer(logits_b, labels_b, None, **_loss_inputs(4, behavior=behavior_b))
+
+    manifest = observer.drain()
+
+    expected = logprob_ulp_metrics(
+        torch.cat([_expected_trainer_logprobs(logits_a, labels_a),
+                   _expected_trainer_logprobs(logits_b, labels_b)]),
+        torch.cat([behavior_a, behavior_b]),
+        torch.cat([torch.ones(4, dtype=torch.bool), torch.ones(4, dtype=torch.bool)]),
+    )
+    assert manifest == expected
+    assert manifest["ulp"]["p50"] == expected["ulp"]["p50"]
+    assert manifest["count"] == 8
+    # The importance_ratio tails ride the same single full-step reduction:
+    # identical sub-manifest, never a per-microbatch average.
+    assert manifest["importance_ratio"] == expected["importance_ratio"]
+    assert manifest["importance_ratio"]["mean"] == pytest.approx(
+        expected["importance_ratio"]["mean"]
+    )
+
+
+def test_drain_carries_the_importance_ratio_sub_manifest_locally():
+    """drain() returns logprob_ulp_metrics verbatim, so the importance_ratio
+    tails (exp(trainer - behavior) over the selected tokens) ride along with
+    no second reduction. Seeding the stash directly keeps this test local —
+    the ``_observe`` path needs torchtitan (GPU dev node only), but drain does not."""
+    trainer = torch.tensor([-1.0, 0.0, -2.0], dtype=torch.float32)
+    behavior = torch.tensor([-2.0, 0.0, -2.0], dtype=torch.float32)
+    mask = torch.tensor([True, True, True])
+    observer = LogprobULPObserver(_FakeInnerLoss())
+    observer._pending.append((trainer, behavior, mask))
+
+    manifest = observer.drain()
+
+    expected = logprob_ulp_metrics(trainer, behavior, mask)
+    assert manifest == expected
+    ratios = manifest["importance_ratio"]
+    # exp([-1-(-2), 0-0, -2-(-2)]) == exp([1, 0, 0]) == [e, 1, 1].
+    assert ratios["mean"] == pytest.approx((math.e + 2.0) / 3)
+    assert ratios["max"] == pytest.approx(math.e)
+    assert ratios["p50"] == pytest.approx(1.0)
+    assert ratios["nonfinite_count"] == 0
+    assert ratios["nonfinite_fraction"] == 0.0
+    assert ratios["quantiles_finite_only"] is False
+    assert manifest["reason"] is None
+
+
+def test_drain_is_single_use_and_empty_drain_is_loud():
+    observer = LogprobULPObserver(_FakeInnerLoss())
+    with pytest.raises(RuntimeError, match="no observation"):
+        observer.drain()
+
+    logits, labels = _logits_labels(3, seed=5)
+    observer(logits, labels, None, **_loss_inputs(3, behavior=_expected_trainer_logprobs(logits, labels)))
+    assert observer.drain()["count"] == 3
+    with pytest.raises(RuntimeError, match="no observation"):
+        observer.drain()
+
+
+def test_non_2d_logits_is_loud():
+    observer = LogprobULPObserver(_FakeInnerLoss())
+    logits, labels = _logits_labels(4, seed=6)
+    with pytest.raises(ValueError, match="2D"):
+        observer(logits.unsqueeze(0), labels, None, **_loss_inputs(4))
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda labels, mask, gen, temp: (labels[:-1], mask, gen, temp),  # labels length
+        lambda labels, mask, gen, temp: (labels, mask[:-1], gen, temp),  # mask shape
+        lambda labels, mask, gen, temp: (labels, mask, gen[:-1], temp),  # behavior shape
+        lambda labels, mask, gen, temp: (labels, mask, gen, temp[:-1]),  # temperature shape
+    ],
+)
+def test_shape_mismatches_are_loud(mutate):
+    observer = LogprobULPObserver(_FakeInnerLoss())
+    logits, labels = _logits_labels(5, seed=7)
+    inputs = _loss_inputs(5, behavior=_expected_trainer_logprobs(logits, labels))
+    new_labels, new_mask, new_gen, new_temp = mutate(
+        labels, inputs["loss_mask"], inputs["generator_logprobs"], inputs["temperature"]
+    )
+    with pytest.raises(ValueError, match="shape"):
+        observer(
+            logits,
+            new_labels,
+            None,
+            generator_logprobs=new_gen,
+            temperature=new_temp,
+            advantages=inputs["advantages"],
+            loss_mask=new_mask,
+        )
+
+
+@pytest.mark.parametrize("missing", ["generator_logprobs", "temperature", "loss_mask"])
+def test_missing_loss_inputs_are_loud(missing):
+    observer = LogprobULPObserver(_FakeInnerLoss())
+    logits, labels = _logits_labels(4, seed=8)
+    inputs = _loss_inputs(4, behavior=_expected_trainer_logprobs(logits, labels))
+    del inputs[missing]
+    with pytest.raises(ValueError, match=missing):
+        observer(logits, labels, None, **inputs)
+
+
+def test_wrapper_exposes_inner_and_counts_observations():
+    inner = _FakeInnerLoss(global_vocab_size=_VOCAB)
+    observer = LogprobULPObserver(inner)
+    assert observer.inner is inner
+    assert observer.num_observations == 0
+    logits, labels = _logits_labels(3, seed=9)
+    observer(logits, labels, None, **_loss_inputs(3, behavior=_expected_trainer_logprobs(logits, labels)))
+    assert observer.num_observations == 1
+    assert observer.drain()["count"] == 3
+    assert observer.num_observations == 0

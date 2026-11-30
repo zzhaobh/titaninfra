@@ -1,0 +1,3073 @@
+"""Contract tests for ``titaninfra.rl.services.trainer.TrainerService`` (plan 2026-11-28-rl-sync-p2.md Task 5).
+
+The production module has since landed; this file remains the executable
+contract pinning its behavior.
+
+Expected public surface (``titaninfra.rl.services.trainer``):
+
+* ``TrainerService(config: RLConfig, hf_ckpt_path: str, *, engine_factory=None,
+  batcher_factory=None, weight_client_factory=None, transfer_factory=None,
+  group_bridge=None)``. The five factories are keyword-only test seams; their
+  defaults are the real builders and must lazily import torch/torchtitan/vLLM
+  inside the function body so this module imports on a CPU-only host.
+* ``TrainerStateError(RuntimeError)`` — lifecycle violations (use before
+  ``initialize``, double ``initialize``, use after ``close``).
+* ``StaleVersionError(RuntimeError)`` — ``expected_version`` / publish version
+  does not equal the engine's completed-step count.
+* ``WeightPublishReceipt`` — frozen record returned by ``publish_weights``:
+  ``policy_version``, ``weight_version`` (``str(policy_version)``), ``backend``,
+  ``num_parameters``, ``sender_rank``, ``timings`` (contains
+  ``"send_weights_s"``).
+* ``VLLMWeightSyncClientAdapter`` — bridges the official synchronous vLLM
+  ``VLLMWeightSyncClient`` protocol names onto the existing (async, shorter
+  names) titaninfra ``VLLMWeightClient``; an awaitable inner call runs on a
+  private loop, which is only legal outside a running event loop (the service
+  drives ``send_weights`` through ``asyncio.to_thread``), so cross-event-loop
+  misuse is a loud error, never silent.
+
+Service contract pinned here:
+
+* async ``initialize()`` drives the real upstream call points in order:
+  ``engine_factory(config, hf_ckpt_path)`` (constructs the uninitialized
+  ``TitanInfraTrainingEngine`` on the pretrain spec path — model spec /
+  FSDP/EP/QK-Clip preserved), then ``engine.initialize(hf_assets_path=...,
+  extra_states={"resume": <stateful>})``, then ``engine.load_checkpoint()``;
+  the upstream ``Batcher`` is built in-process with ``rdma_min_tensor_bytes=
+  None`` via plain-data kwargs (the upstream ``Batcher.Config`` construction
+  stays inside the lazy default factory) and the loss is the upstream
+  ``GRPOLoss`` with the recipe's ``clip_epsilon`` (token-mean denominator is
+  inherent to upstream GRPOLoss; the recipe already forces
+  ``loss_reduction="token_mean"``). When ``algorithm.expert_replay.enabled``
+  the kwargs carry the frozen ``ExpertReplayConfig`` spec and the same
+  ``.build(...)`` path selects the ``ExpertReplayBatcher`` subclass (a partial
+  batch rebuilds from the same kwargs, so the selection carries over); when
+  disabled the kwargs and the built class are exactly the legacy ones. The
+  RolloutGroup -> upstream
+  TrainingSampleGroup conversion is delegated per group to ``group_bridge``;
+  the default bridge is real: ``group_advantages`` under the current
+  GRPOConfig, then ``rollout_to_training_sample`` per rollout with a
+  service-allocated stable ``group_index`` (first-sight per ``group_id``,
+  never a hash) and the sibling ``rollout_index``.
+* async ``train(groups, expected_version) -> int``: exactly one optimizer step
+  per call — one packed batch (all groups through the batcher), one
+  ``engine.forward_backward``, one ``engine.optim_step``; returns
+  ``engine.num_completed_steps``. train() never checkpoints: the
+  committed-barrier save is the owner's separate ``save_checkpoint`` call
+  after the controller transaction completes. The packed grid is
+  ``[group][microbatch][dp_rank]`` and the engine is a per-rank 2D consumer:
+  the service slices ``row[dp_rank]`` (local rank from the engine's dp mesh,
+  0 when dp is disabled) and preprocesses only the selected leaves. The
+  version advances only when the optimizer step committed; any failure
+  propagates with the version unchanged and the oldest batch released in a
+  ``finally``. ``train`` is a thin compatibility wrapper over
+  ``train_with_metrics`` and returns ``result.policy_version``.
+* async ``train_with_metrics(groups, expected_version) -> TrainStepResult``:
+  the same single committed optimizer step, returning a frozen
+  ``TrainStepResult(policy_version, metrics)`` whose ``metrics`` manifest is
+  JSON-safe by construction. Sources, extracted without ever repeating a
+  forward/optimizer pass: the step loss and the per-microbatch upstream loss
+  metrics (``ForwardBackwardResult.loss`` / ``loss_metrics``; every original
+  scalar key preserved verbatim, combined with the upstream
+  ``combine_microbatch_metrics`` rules — /max keys max, /mean/frac keys sum
+  their pre-normalized shares, unknown keys keep per-microbatch values under
+  ``per_microbatch_keys``);
+  the grad norm returned by ``engine.optim_step()``; the LRs this step
+  actually used, read from ``engine.optim.lr_schedulers.get_metrics()``
+  BEFORE the scheduler advances inside the optimizer step; and the batch's
+  safely-readable statistics (group/token counts and its ``metrics`` list).
+  Signals the engine/batcher cannot serve carry no fabricated keys; scalar
+  tensors become python numbers, and any non-finite value becomes JSON null
+  plus an explicit entry in the manifest's ``nonfinite_keys`` list — never a
+  silent 0. Everything that can fail is extracted before the optimizer
+  commits, so a metric-extraction failure leaves the transaction state
+  knowable (the version simply does not advance); a failure after the commit
+  (only the grad-norm conversion) raises with the committed version named.
+* async ``publish_weights(version) -> WeightPublishReceipt``: one official
+  transfer engine built once (``WeightTransferTrainerFactory.trainer_init``
+  equivalent: ``transfer_factory(*, backend, rank, client, source,
+  generator_config)``) and one ``send_weights()`` per publish — the HTTP
+  metadata and the NCCL transfer are a single transaction inside the service,
+  never split across controller
+  calls. vLLM 0.33.1 contract (docs.vllm.ai "Base Classes and Custom Engines",
+  verified 2026-11-28): both ``trainer_init`` and ``send_weights`` run on
+  **every** trainer rank; rank 0 is the sender; full-resync backends fix the
+  ``WeightSource`` at ``trainer_init`` and replay it via no-argument
+  ``send_weights()``. The service must therefore never gate publish on
+  ``rank == 0`` itself.
+* async ``save_checkpoint(state, *, optimizer_updated=True)`` /
+  ``resume_state()`` / ``close()``; ``close`` is idempotent, shuts the
+  transfer engine down once, and never destroys the process group (Monarch
+  ``ProcMesh.stop`` owns PG teardown). ``save_checkpoint`` mirrors the joint
+  state before the engine save; rank 0 then atomically writes
+  ``step-N/rl_state.json`` beside the step checkpoint (non-zero ranks join
+  the engine save but write no sidecar); a vacuous step updates only the
+  mirrored state and sidecar, and at step 0 only the in-memory state.
+  ``resume_state()`` returns the joint committed-barrier state: a restored
+  step N > 0 requires the sidecar and agreement with the mirrored restored
+  version, else ``TrainerStateError``; fresh runs expose the zero state.
+* async ``release_unused_memory() -> Mapping[str, int | float]``: releases
+  the trainer rank's unused CUDA allocator cache (``torch.cuda.empty_cache``)
+  in the co-located window between the train phase and the vLLM wake, and
+  returns this rank's real counters read around the release:
+  ``allocated_before`` / ``reserved_before`` / ``allocated_after`` /
+  ``reserved_after`` / ``released_reserved`` (bytes). The release never
+  moves or deletes model/master/optimizer/grad state — ``empty_cache`` only
+  returns reserved-but-unused blocks, so it cannot lower the live-tensor
+  floor; a CUDA-less host truthfully reports zeros. Requires
+  ``initialize()`` and fails loudly after ``close()``.
+
+Scope limits (deliberate):
+
+* Fake engine/batcher/transfer/client factories record calls only; no Monarch,
+  no vLLM, no torchstore, no external RL framework, no root
+  ``Trainer.train``/dataloader. These
+  CPU fakes prove orchestration and version discipline, never real Kimi
+  weights — that evidence is reserved for the skipped remote case at the
+  bottom (GPU dev node, 2 trainer ranks EP=2+FSDP, native vLLM 0.33.1).
+
+Naming facts pinned for the implementer:
+
+* Controller seam (``tests/rl/test_sync_controller.py``): ``train(groups,
+  expected_version) -> int`` and ``publish_weights(version) -> receipt`` — this
+  service matches it verbatim.
+* Monarch actor test (``tests/rl/test_monarch_actors.py``, Task 4) currently
+  pins ``TrainerActor`` endpoints ``get_policy_version`` / ``optim_step`` /
+  ``close`` against a fake service with those names; that fake predates the
+  Task 3 seam and must be renamed (to ``train`` / ``publish_weights`` /
+  ``save_checkpoint`` / ``resume_state`` / ``close``) when this service lands.
+* titaninfra ``VLLMWeightClient`` (``titaninfra/rl/backends/vllm/weights.py``)
+  names differ from the official ``VLLMWeightSyncClient`` protocol
+  (``init_transfer_engine`` vs ``init_weight_transfer_engine``,
+  ``start_update`` vs ``start_weight_update``, ``finish_update`` vs
+  ``finish_weight_update``); ``VLLMWeightSyncClientAdapter`` bridges them.
+* Upstream torchtitan RL ``Trainer`` names (``forward_backward`` /
+  ``optim_step`` / ``get_resume_state``) are internal here; the public service
+  names are ``train`` / ``publish_weights`` / ``resume_state``.
+"""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+import dataclasses
+import importlib.util
+import json
+import logging
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from tests.conftest import make_test_model_config, make_test_train_config
+from titaninfra.rl import (
+    ExpertReplayConfig,
+    FunctionEnvConfig,
+    FunctionRubricConfig,
+    GRPOConfig,
+    MonarchConfig,
+    RLConfig,
+    RolloutConfig,
+    StabilityConfig,
+    SyncConfig,
+    VLLMConfig,
+    VLLMWeightConfig,
+)
+from titaninfra.rl.services.trainer import (
+    StaleVersionError,
+    TrainerService,
+    TrainerStateError,
+    TrainStepResult,
+    VLLMWeightSyncClientAdapter,
+    WeightPublishReceipt,
+)
+from titaninfra.rl.types import (
+    Completion,
+    Rollout,
+    RolloutGroup,
+    RolloutStatus,
+    RubricOutput,
+    TokenProvenance,
+    Turn,
+)
+from titaninfra.rl.weights.hf_source import KimiHFWeightSource
+
+_GROUP_SIZE = 2
+_NUM_PROMPTS = 2
+
+_DATASET_PATH = "titaninfra.rl.datasets.arithmetic:ArithmeticDataset.Config"
+_ROLLOUT_FN_PATH = "examples.rl.math_env:rollout"
+_REWARD_FN_PATH = "examples.rl.math_env:reward"
+
+
+# ---------------------------------------------------------------------------
+# Recipe / domain fixtures
+# ---------------------------------------------------------------------------
+
+
+def _model(**overrides):
+    kwargs = {"name": "kimi_k2_7/Kimi-VL-A3B"}
+    kwargs.update(overrides)
+    return make_test_model_config(**kwargs)
+
+
+def _train(**overrides):
+    kwargs = dict(
+        steps=2,
+        global_batch_size=_GROUP_SIZE * _NUM_PROMPTS,
+        seq_len=2048,
+        # The real Kimi text-first recipe must freeze the vision tower and the
+        # multimodal projector (train-side FQNs; add vision_encoder where the
+        # flavor uses it).
+        freeze_params=("vision_tower", "projector"),
+        ckpt_interval=1,
+    )
+    kwargs.update(overrides)
+    return make_test_train_config(**kwargs)
+
+
+def _algorithm(**overrides):
+    kwargs = dict(
+        group_size=_GROUP_SIZE,
+        num_prompts_per_step=_NUM_PROMPTS,
+        clip_epsilon=0.2,
+        kl_coef=0.0,
+        normalize_advantage=True,
+        advantage_epsilon=1e-6,
+        loss_reduction="token_mean",
+    )
+    kwargs.update(overrides)
+    return GRPOConfig(**kwargs)
+
+
+def _config(**overrides):
+    kwargs = dict(
+        model=_model(),
+        train=_train(),
+        algorithm=_algorithm(),
+        environment=FunctionEnvConfig(
+            dataset=_DATASET_PATH,
+            rollout_fn=_ROLLOUT_FN_PATH,
+            max_turns=1,
+            timeout_seconds=30,
+        ),
+        rubric=FunctionRubricConfig(fn=_REWARD_FN_PATH),
+        rollout=RolloutConfig(
+            temperature=1,
+            top_p=1,
+            top_k=0,
+            max_prompt_tokens=1024,
+            max_response_tokens=256,
+            logprobs_mode="processed_logprobs",
+            seed=42,
+        ),
+        resources=MonarchConfig(
+            trainer_gpus=2,
+            generator_gpus=1,
+            rollout_workers=1,
+            max_concurrent_rollouts=8,
+        ),
+        generator=VLLMConfig(
+            base_url="http://127.0.0.1:18090",
+            stop_token_ids=(163586,),
+            policy_version=0,
+            expected_weight_version="default",
+            seed=42,
+        ),
+        weights=VLLMWeightConfig(backend="nccl", transfer_dtype="bfloat16"),
+        schedule=SyncConfig(),
+        stability=StabilityConfig(mode="strict_native", max_abs_logprob_diff=0.1, max_k3_kl=0.01),
+    )
+    kwargs.update(overrides)
+    return RLConfig(**kwargs)
+
+
+def _completion(
+    request_id: str,
+    policy_version: int,
+    provenance: TokenProvenance | None = None,
+) -> Completion:
+    return Completion(
+        token_ids=(91, 17),
+        behavior_logprobs=(-0.2, -0.3),
+        finish_reason="stop",
+        policy_version=policy_version,
+        request_id=request_id,
+        message={"role": "assistant", "content": "ok"},
+        provenance=provenance,
+    )
+
+
+def _group(group_id: str, rewards=(1.0, 0.0), policy_version: int = 0) -> RolloutGroup:
+    return RolloutGroup(
+        group_id=group_id,
+        sample_id="s1",
+        rollouts=tuple(
+            Rollout(
+                sample_id="s1",
+                policy_version=policy_version,
+                status=RolloutStatus.COMPLETED,
+                turns=(Turn(completion=_completion(f"{group_id}-{i}", policy_version)),),
+                reward=RubricOutput(reward=reward),
+            )
+            for i, reward in enumerate(rewards)
+        ),
+    )
+
+
+def _trainable_group(group_id: str, rewards=(1.0, 0.0), policy_version: int = 0) -> RolloutGroup:
+    """A group that satisfies the real Task 2 bridge (prompt ids + BEHAVIOR)."""
+    return RolloutGroup(
+        group_id=group_id,
+        sample_id="s1",
+        rollouts=tuple(
+            Rollout(
+                sample_id="s1",
+                policy_version=policy_version,
+                status=RolloutStatus.COMPLETED,
+                turns=(
+                    Turn(
+                        completion=_completion(
+                            f"{group_id}-{i}",
+                            policy_version,
+                            provenance=TokenProvenance.BEHAVIOR,
+                        ),
+                        prompt_token_ids=(10, 11),
+                    ),
+                ),
+                reward=RubricOutput(reward=reward),
+            )
+            for i, reward in enumerate(rewards)
+        ),
+    )
+
+
+def _groups(*group_ids: str) -> list[RolloutGroup]:
+    return [_group(group_id) for group_id in group_ids]
+
+
+# ---------------------------------------------------------------------------
+# Fakes: record calls, return canned values verbatim, raise canned exceptions
+# ---------------------------------------------------------------------------
+
+
+def _run(coro):
+    """Run one coroutine in a fresh loop with a hang guard (repo convention)."""
+
+    async def guarded():
+        return await asyncio.wait_for(coro, timeout=10)
+
+    return asyncio.run(guarded())
+
+
+class _FakeParam:
+    """Minimal parameter stand-in with the requires_grad surface the freeze uses."""
+
+    def __init__(self, requires_grad: bool):
+        self.requires_grad = requires_grad
+
+    def requires_grad_(self, value: bool = True):
+        self.requires_grad = value
+        return self
+
+
+class _FakeModelPart:
+    """One fake model shard: state_dict feeds the weight source;
+    named_parameters (with requires_grad flags) feeds the freeze checks."""
+
+    def __init__(self, tensors, named_parameters=None):
+        self._tensors = dict(tensors)
+        self._named = {
+            fqn: _FakeParam(requires_grad)
+            for fqn, requires_grad in (
+                named_parameters
+                if named_parameters is not None
+                else {
+                    "vision_tower.blocks.0.weight": True,
+                    "projector.mlp.weight": True,
+                    "layers.0.attn.weight": True,
+                }
+            ).items()
+        }
+
+    def state_dict(self):
+        return dict(self._tensors)
+
+    def named_parameters(self):
+        yield from self._named.items()
+
+
+class _FakeMesh:
+    def __init__(self, size: int, local_rank: int):
+        self._size = size
+        self._local_rank = local_rank
+
+    def size(self) -> int:
+        return self._size
+
+    def get_local_rank(self) -> int:
+        return self._local_rank
+
+
+class _FakeParallelismContext:
+    """Exposes the dp mesh surface the service reads (degree + local rank)."""
+
+    def __init__(self, *, dp_size: int = 1, dp_rank: int = 0, dp_enabled: bool = True, pp: int = 1):
+        self.dp_size = dp_size
+        self.dp_rank = dp_rank
+        self.dp_enabled = dp_enabled
+        self.pp = pp
+        self._dp_mesh = _FakeMesh(dp_size, dp_rank) if dp_enabled else None
+
+    def get_optional_mesh(self, name: str):
+        if name == "dp":
+            return self._dp_mesh
+        return None
+
+
+class _FakeLRSchedulers:
+    """Records get_metrics calls; the values are the LRs one optimizer step will use.
+
+    ``optim_steps_so_far`` (optional) snapshots the engine's completed-step
+    count at each read so tests can pin "lr was read BEFORE the scheduler
+    advanced inside optim_step".
+    """
+
+    def __init__(self, values: dict, optim_steps_so_far=None):
+        self._values = dict(values)
+        self._optim_steps_so_far = optim_steps_so_far
+        self.calls: list[int] = []
+
+    def get_metrics(self) -> dict:
+        self.calls.append(
+            self._optim_steps_so_far() if self._optim_steps_so_far is not None else -1
+        )
+        return dict(self._values)
+
+
+class _FakeEngine:
+    """Records the upstream TrainingEngine call surface the service drives.
+
+    The optional metric knobs mirror the real upstream returns: forward_backward
+    yields a ForwardBackwardResult-shaped namespace (loss tensor + per-microbatch
+    loss_metrics), optim_step returns the grad-norm tensor, and
+    ``optim.lr_schedulers.get_metrics()`` exposes the LRs the step will use.
+    """
+
+    def __init__(
+        self,
+        *,
+        num_completed_steps: int = 0,
+        dp_size: int = 1,
+        dp_rank: int = 0,
+        named_parameters: dict | None = None,
+        ckpt_root: str | None = None,
+        restored_resume: dict | None = None,
+        loss=None,
+        loss_metrics=None,
+        grad_norm=None,
+        lr_schedulers=None,
+        loss_fn=None,
+        pp: int = 1,
+    ):
+        self.num_completed_steps = num_completed_steps
+        self.parallelism_context = _FakeParallelismContext(dp_size=dp_size, dp_rank=dp_rank, pp=pp)
+        self.loss_fn = loss_fn
+        self.loss_fn_calls = 0
+        # Snapshot of the wrapped loss observer's drain count at each
+        # optim_step entry, so tests can pin "drain happened BEFORE the
+        # optimizer committed". None when no observer-shaped loss_fn exists.
+        self.drains_at_optim: list = []
+        self.optim = SimpleNamespace(
+            optimizers=[], **({"lr_schedulers": lr_schedulers} if lr_schedulers else {})
+        )
+        self._loss_return = torch.tensor(2.5) if loss is None else loss
+        self._loss_metrics_return = (
+            [[{"loss/grpo": 1.0}]] if loss_metrics is None else loss_metrics
+        )
+        self._grad_norm_return = torch.tensor(0.5) if grad_norm is None else grad_norm
+        self.state_dict_adapter = object()
+        self._ckpt_root = ckpt_root
+        self._restored_resume = (
+            restored_resume if restored_resume is not None else {"committed_step": 7}
+        )
+        self.model_parts = [
+            _FakeModelPart(
+                {"layers.0.attn.weight": object()},
+                named_parameters=named_parameters,
+            )
+        ]
+        self.calls: list[tuple] = []
+        self.extra_states = None
+        self.loaded_checkpoint = False
+        self.closed = 0
+        self.saved_resume_values: list = []
+        self.fail_forward: Exception | None = None
+        self.fail_optim: Exception | None = None
+        self.fail_save: Exception | None = None
+
+    # -- upstream TrainingEngine call surface -------------------------------
+    def initialize(self, *, hf_assets_path, extra_states=None, create_seed_checkpoint=False):
+        self.calls.append(("initialize", hf_assets_path))
+        self.extra_states = dict(extra_states or {})
+        # Snapshot the freeze state at the real moment of engine.initialize:
+        # tests prove the explicit freeze landed BEFORE the optimizer is built.
+        self.param_flags_at_initialize = {
+            fqn: param.requires_grad
+            for part in self.model_parts
+            for fqn, param in part.named_parameters()
+        }
+        for stateful in self.extra_states.values():
+            stateful.loaded = dict(self._restored_resume)
+
+    def load_checkpoint(self):
+        self.calls.append(("load_checkpoint",))
+        self.loaded_checkpoint = True
+
+    def forward_backward(
+        self, *, microbatch_groups, global_loss_token_counts, global_routing_token_counts
+    ):
+        self.calls.append(
+            ("forward_backward", microbatch_groups, global_loss_token_counts, global_routing_token_counts)
+        )
+        if self.fail_forward is not None:
+            raise self.fail_forward
+        # Eager non-PP contract: the engine reads self.loss_fn dynamically per
+        # microbatch, exactly like the upstream _forward_backward_body. Leaves
+        # carrying pred/labels/loss_kwargs drive one real loss call each.
+        if self.loss_fn is not None:
+            for group in microbatch_groups:
+                for microbatch in group:
+                    if getattr(microbatch, "pred", None) is None:
+                        continue
+                    self.loss_fn_calls += 1
+                    self.loss_fn(
+                        microbatch.pred,
+                        microbatch.labels,
+                        **microbatch.loss_kwargs,
+                    )
+        return SimpleNamespace(
+            loss=self._loss_return,
+            num_flops=0,
+            loss_metrics=self._loss_metrics_return,
+        )
+
+    def optim_step(self):
+        self.calls.append(("optim_step",))
+        self.drains_at_optim.append(getattr(self.loss_fn, "num_drains", None))
+        if self.fail_optim is not None:
+            raise self.fail_optim
+        self.num_completed_steps += 1
+        return self._grad_norm_return  # grad norm, as upstream engine.optim_step
+
+    def save_checkpoint(self, *, last_step: bool = False):
+        self.calls.append(("save_checkpoint", last_step))
+        # Snapshot the mirrored resume state exactly as a real checkpointer
+        # would persist it: the value at save time must be the TARGET version.
+        state = self.extra_states.get("resume") if self.extra_states else None
+        self.saved_resume_values.append(getattr(state, "value", None))
+        if self.fail_save is not None:
+            raise self.fail_save
+        if self._ckpt_root is not None:
+            # Simulate the DCP step checkpoint directory the real
+            # CheckpointManager creates ({ckpt_subdir}/step-{N}, upstream
+            # checkpointer/base.py::_create_checkpoint_id).
+            Path(self._ckpt_root).mkdir(parents=True, exist_ok=True)
+            (Path(self._ckpt_root) / f"step-{self.num_completed_steps}").mkdir(
+                exist_ok=True
+            )
+
+    def close(self):
+        self.calls.append(("close",))
+        self.closed += 1
+
+
+class _FakeMicrobatch:
+    def __init__(self, tag: str, *, pred=None, labels=None, loss_kwargs=None):
+        self.tag = tag
+        self.preprocessed = 0
+        self.pred = pred
+        self.labels = labels
+        self.loss_kwargs = loss_kwargs
+
+    def preprocess_images(self):
+        self.preprocessed += 1
+        return self
+
+
+class _FakeMeanPartial:
+    """Mean MetricValue stand-in: ``.value`` is the summed observations, ``.count`` the count."""
+
+    def __init__(self, total: float, count: float):
+        self.value = total
+        self.count = count
+
+
+class _FakeBatchMetric:
+    """One upstream ``metrics.Metric`` stand-in (NoReduce rides a plain float value)."""
+
+    def __init__(self, key: str, value):
+        self.key = key
+        self.value = value
+
+
+class _FakeBatch:
+    """One packed step batch: [group][microbatch][dp_rank] leaves."""
+
+    def __init__(
+        self,
+        index: int,
+        dp_degree: int = 1,
+        *,
+        num_groups: int = 1,
+        metrics=None,
+        loss_token_counts=None,
+        routing_token_counts=None,
+        microbatch_payloads=None,
+    ):
+        self.microbatch_groups = [
+            [
+                [
+                    _FakeMicrobatch(
+                        f"mb{index}-g{group}-d{dp}",
+                        **(microbatch_payloads[group] if microbatch_payloads else {}),
+                    )
+                    for dp in range(dp_degree)
+                ]
+            ]
+            for group in range(num_groups)
+        ]
+        self.global_loss_token_counts = (
+            f"loss-counts-{index}" if loss_token_counts is None else loss_token_counts
+        )
+        self.global_routing_token_counts = (
+            f"routing-counts-{index}" if routing_token_counts is None else routing_token_counts
+        )
+        self.metrics = list(metrics) if metrics else []
+
+
+class _FakeBatcher:
+    """Records ``add_training_samples`` / release; emits one batch when full."""
+
+    def __init__(
+        self,
+        num_prompts_per_train_step: int,
+        dp_degree: int = 1,
+        *,
+        batch_metrics=None,
+        batch_token_counts=None,
+        microbatch_payloads=None,
+    ):
+        self.num_prompts_per_train_step = num_prompts_per_train_step
+        self.dp_degree = dp_degree
+        self._batch_metrics = batch_metrics
+        self._batch_token_counts = batch_token_counts
+        self._microbatch_payloads = microbatch_payloads
+        self.added: list[object] = []
+        self.released = 0
+        self.last_batch: _FakeBatch | None = None
+        self._pending = 0
+
+    def add_training_samples(self, *, training_sample_group):
+        self.added.append(training_sample_group)
+        self._pending += 1
+        batch = None
+        if self._pending >= self.num_prompts_per_train_step:
+            loss_counts = routing_counts = None
+            if self._batch_token_counts is not None:
+                loss_counts, routing_counts = self._batch_token_counts
+            batch = _FakeBatch(
+                len(self.added),
+                dp_degree=self.dp_degree,
+                num_groups=self.num_prompts_per_train_step,
+                metrics=self._batch_metrics,
+                loss_token_counts=loss_counts,
+                routing_token_counts=routing_counts,
+                microbatch_payloads=self._microbatch_payloads,
+            )
+            self.last_batch = batch
+            self._pending = 0
+        return batch, True
+
+    async def maybe_release_oldest_batch(self):
+        self.released += 1
+
+
+class _FakeCompleteness:
+    exported = ("language_model.block.0.weight",)
+    frozen = ("vision_tower.blocks.0.weight",)
+    missing = ()
+    unexpected = ()
+
+
+class _FakeWeightSource:
+    """Stand-in for KimiHFWeightSource: records construction, fixed metadata."""
+
+    instances: list[dict] = []
+
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
+        self.iterations = 0
+        type(self).instances.append(kwargs)
+
+    @property
+    def metadata(self):
+        return [SimpleNamespace(name="language_model.block.0.weight")] * 3
+
+    def iter_full(self):
+        self.iterations += 1
+        yield from ()
+
+    def completeness(self):
+        return _FakeCompleteness()
+
+
+class _FakeTransferEngine:
+    """Models the official vLLM 0.33.1 NCCL round, including its BARE
+    ``finish_weight_update()`` (no label) — the label must come from the
+    client's staged pending version. Like the real engine, ``send_weights``
+    drives one full source ``iter_full()`` pass (the monitored publish pass)."""
+
+    def __init__(self, fail: Exception | None = None):
+        self.fail = fail
+        self.send_calls = 0
+        self.shutdown_calls = 0
+        self.client = None
+        self.source = None
+
+    def send_weights(self):
+        self.send_calls += 1
+        if self.fail is not None:
+            raise self.fail
+        source = self.source
+        iter_full = getattr(source, "iter_full", None)
+        if callable(iter_full):
+            for _name, _tensor in iter_full():
+                pass  # the real NCCL engine broadcasts every yielded tensor
+        client = self.client
+        start = getattr(client, "start_weight_update", None)
+        if callable(start):
+            start()
+            client.update_weights({})
+            client.finish_weight_update()  # bare finish: vLLM 0.33.1 NCCL behavior
+
+    def shutdown(self):
+        self.shutdown_calls += 1
+
+
+class _FakeInnerWeightClient:
+    """titaninfra VLLMWeightClient shape (mismatched protocol names).
+
+    Sync on purpose: the official vLLM ``VLLMWeightSyncClient`` protocol is
+    synchronous (the NCCL engine drives it from ``send_weights``), so the
+    adapter bridging onto it is sync as well.
+    """
+
+    def __init__(self):
+        self.calls: list[tuple] = []
+
+    def init_transfer_engine(self, init_info):
+        self.calls.append(("init_transfer_engine", init_info))
+
+    def start_update(self):
+        self.calls.append(("start_update",))
+
+    def update_weights(self, update_info):
+        self.calls.append(("update_weights", update_info))
+
+    def finish_update(self, weight_version=None):
+        self.calls.append(("finish_update", weight_version))
+
+
+def _service_module():
+    return sys.modules["titaninfra.rl.services.trainer"]
+
+
+def _make_service(
+    monkeypatch,
+    tmp_path,
+    *,
+    config: RLConfig | None = None,
+    num_completed_steps: int = 0,
+    dp_size: int = 1,
+    dp_rank: int = 0,
+    transfer_fail: Exception | None = None,
+    qk_clip: bool = False,
+    real_bridge: bool = False,
+    named_parameters: dict | None = None,
+    weight_client: object | None = None,
+    restored_resume: dict | None = None,
+    generator_configs: list | None = None,
+    lr_values: dict | None = None,
+    engine_loss=None,
+    engine_loss_metrics=None,
+    engine_grad_norm=None,
+    batch_metrics=None,
+    batch_token_counts=None,
+    engine_loss_fn=None,
+    engine_pp: int = 1,
+    microbatch_payloads=None,
+):
+    """Build a TrainerService wired to recording fakes; returns all fakes."""
+    ckpt_root = str(tmp_path / "rl-ckpt")
+    if config is None:
+        config = _config(train=_train(ckpt_subdir=ckpt_root))
+    if qk_clip:
+        config = _config(
+            train=_train(
+                optimizer_name="MuonAdamW",
+                muon_qk_clip_tau=0.5,
+                ckpt_subdir=ckpt_root,
+            ),
+        )
+
+    ckpt_dir = tmp_path / "hf-ckpt"
+    ckpt_dir.mkdir(exist_ok=True)
+    index = {
+        "metadata": {},
+        "weight_map": {
+            "language_model.block.0.weight": "model-00001-of-00002.safetensors",
+            "language_model.block.1.weight": "model-00001-of-00002.safetensors",
+            "vision_tower.blocks.0.weight": "model-00002-of-00002.safetensors",
+        },
+    }
+    (ckpt_dir / "model.safetensors.index.json").write_text(json.dumps(index), encoding="utf-8")
+    hf_ckpt_path = str(ckpt_dir)
+
+    engine = _FakeEngine(
+        num_completed_steps=num_completed_steps,
+        dp_size=dp_size,
+        dp_rank=dp_rank,
+        named_parameters=named_parameters,
+        ckpt_root=ckpt_root,
+        restored_resume=restored_resume,
+        loss=engine_loss,
+        loss_metrics=engine_loss_metrics,
+        grad_norm=engine_grad_norm,
+        lr_schedulers=(
+            _FakeLRSchedulers(lr_values, optim_steps_so_far=lambda: engine.num_completed_steps)
+            if lr_values is not None
+            else None
+        ),
+        loss_fn=engine_loss_fn,
+        pp=engine_pp,
+    )
+    batcher = _FakeBatcher(
+        config.algorithm.num_prompts_per_step,
+        dp_degree=dp_size,
+        batch_metrics=batch_metrics,
+        batch_token_counts=batch_token_counts,
+        microbatch_payloads=microbatch_payloads,
+    )
+    transfer = _FakeTransferEngine(fail=transfer_fail)
+    client = weight_client if weight_client is not None else object()
+    bridge_calls: list[tuple] = []
+
+    engine_factory_calls: list[tuple] = []
+    batcher_factory_calls: list[dict] = []
+    transfer_factory_calls: list[dict] = []
+    client_factory_calls: list[object] = []
+    qk_clip_calls: list[dict] = []
+
+    def engine_factory(cfg, path):
+        engine_factory_calls.append((cfg, path))
+        return engine
+
+    def batcher_factory(**kwargs):
+        batcher_factory_calls.append(kwargs)
+        return batcher
+
+    def weight_client_factory(generator_config):
+        client_factory_calls.append(generator_config)
+        return client
+
+    def transfer_factory(*, backend, rank, client: object, source, generator_config, master_port=None):
+        transfer_factory_calls.append(
+            {
+                "backend": backend,
+                "rank": rank,
+                "client": client,
+                "source": source,
+                "generator_config": generator_config,
+                "master_port": master_port,
+            }
+        )
+        transfer.client = client  # the fake NCCL round drives the real client
+        transfer.source = source  # ... and one full monitored source pass
+        return transfer
+
+    def group_bridge(group, algorithm):
+        bridge_calls.append((group, algorithm))
+        return group  # identity: provenance (group_id) rides through verbatim
+
+    module = _service_module()
+    monkeypatch.setattr(module, "KimiHFWeightSource", _FakeWeightSource)
+
+    def _record_qk_clip(*args, **kwargs):
+        qk_clip_calls.append(
+            {
+                **kwargs,
+                "engine_calls_so_far": [c[0] for c in engine.calls],
+            }
+        )
+
+    monkeypatch.setattr(module, "register_qk_clip_hook", _record_qk_clip)
+    monkeypatch.setattr("torch.distributed.destroy_process_group", lambda *a, **k: None)
+
+    service_kwargs = dict(
+        engine_factory=engine_factory,
+        batcher_factory=batcher_factory,
+        weight_client_factory=weight_client_factory,
+        transfer_factory=transfer_factory,
+    )
+    if not real_bridge:
+        service_kwargs["group_bridge"] = group_bridge
+    if generator_configs is not None:
+        service_kwargs["generator_configs"] = generator_configs
+    service = TrainerService(
+        config,
+        hf_ckpt_path,
+        **service_kwargs,
+    )
+    return SimpleNamespace(
+        service=service,
+        config=config,
+        hf_ckpt_path=hf_ckpt_path,
+        engine=engine,
+        batcher=batcher,
+        transfer=transfer,
+        weight_client=client,
+        bridge_calls=bridge_calls,
+        engine_factory_calls=engine_factory_calls,
+        batcher_factory_calls=batcher_factory_calls,
+        transfer_factory_calls=transfer_factory_calls,
+        client_factory_calls=client_factory_calls,
+        qk_clip_calls=qk_clip_calls,
+        ckpt_root=ckpt_root,
+    )
+
+
+def _initialize(fakes):
+    _run(fakes.service.initialize())
+    return fakes
+
+
+def _assert_ordered_subsequence(kinds: list[str], required: list[str]) -> None:
+    """``required`` occurs in ``kinds`` in order, each exactly once."""
+    position = 0
+    for kind in kinds:
+        if position < len(required) and kind == required[position]:
+            position += 1
+    assert position == len(required), f"{required} not an ordered subsequence of {kinds}"
+
+
+# ---------------------------------------------------------------------------
+# Import discipline: heavy backends load lazily, never at module import
+# ---------------------------------------------------------------------------
+
+
+def test_module_import_does_not_load_torchtitan_or_vllm():
+    """Importing the service module must not pull heavy backends — checked in
+    a fresh interpreter so this stays order-independent (other tests in this
+    file legitimately import torchtitan through the real training bridge)."""
+    repo_root = Path(__file__).resolve().parents[2]
+    code = (
+        "import sys\n"
+        "import titaninfra.rl.services.trainer\n"
+        "banned = ('torchtitan', 'vllm', 'torchstore')\n"
+        "loaded = [name for name in banned if name in sys.modules]\n"
+        "assert not loaded, f'heavy backends loaded at import time: {loaded}'\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+
+
+# ---------------------------------------------------------------------------
+# Real-path wiring (static): GRPOLoss + in-process Batcher + official transfer
+# ---------------------------------------------------------------------------
+
+
+def _service_source_path() -> Path:
+    spec = importlib.util.find_spec("titaninfra.rl.services.trainer")
+    assert spec is not None and spec.origin, "titaninfra.rl.services.trainer module missing"
+    return Path(spec.origin)
+
+
+def _function_node(tree: ast.Module, name: str) -> ast.FunctionDef:
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
+            return node
+    raise AssertionError(f"{name} not found in the service module")
+
+
+def _names_in(node: ast.AST) -> set[str]:
+    names = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)} | {
+        n.attr for n in ast.walk(node) if isinstance(n, ast.Attribute)
+    }
+    # Keyword arguments are not Name/Attribute nodes (``clip_eps=...`` is an
+    # ast.keyword whose arg is the string "clip_eps"); collect them explicitly.
+    names |= {
+        keyword.arg for keyword in ast.walk(node) if isinstance(keyword, ast.keyword) and keyword.arg
+    }
+    return names
+
+
+def test_real_engine_factory_wires_titaninfra_engine_and_grpo_loss():
+    tree = ast.parse(_service_source_path().read_text(encoding="utf-8"), filename="trainer.py")
+    factory = _function_node(tree, "_default_engine_factory")
+    names = _names_in(factory)
+    # The engine base is selected by the replay-aware helper (R3 Task 4): the
+    # legacy base name lives there, the factory consumes the selection.
+    helper_names = _names_in(_function_node(tree, "_select_engine_base"))
+    assert "_select_engine_base" in names
+    assert "TitanInfraTrainingEngine" in helper_names, "must reuse titaninfra.engine.train_step.TitanInfraTrainingEngine"
+    assert "_default_loss_config" in names
+    loss_names = _names_in(_function_node(tree, "_default_loss_config"))
+    assert "GRPOLoss" in loss_names, "must wire the upstream GRPOLoss"
+    assert "clip_eps" in loss_names, "must pass the recipe clip_epsilon into GRPOLoss.Config"
+    # The service drives the engine directly: no root Trainer.train loop, no RL
+    # dataloader, no external-RL-framework/torchstore transport.
+    assert "TitanInfraTrainer" not in names
+    assert "build_dataloader" not in names
+    assert "torchstore" not in names
+
+
+def _dotted_name(call: ast.Call) -> str:
+    func = call.func
+    parts: list[str] = []
+    while isinstance(func, ast.Attribute):
+        parts.append(func.attr)
+        func = func.value
+    if isinstance(func, ast.Name):
+        parts.append(func.id)
+    return ".".join(reversed(parts))
+
+
+def _calls_named(function_node: ast.FunctionDef, dotted_suffix: str) -> list[ast.Call]:
+    return [
+        node
+        for node in ast.walk(function_node)
+        if isinstance(node, ast.Call) and _dotted_name(node).endswith(dotted_suffix)
+    ]
+
+
+def test_precision_goes_to_the_engine_constructor_not_engine_config():
+    """Regression for run 20261128_113220 (real TypeError): upstream
+    ``TrainingEngine.Config`` has no precision field; precision is a separate
+    keyword-only constructor argument. Guard both positions statically."""
+    tree = ast.parse(_service_source_path().read_text(encoding="utf-8"), filename="trainer.py")
+    factory = _function_node(tree, "_default_engine_factory")
+
+    config_calls = [
+        call
+        for call in _calls_named(factory, "Config")
+        if _dotted_name(call) == "TrainingEngine.Config"
+    ]
+    assert config_calls, "TrainingEngine.Config call not found in the real factory"
+    assert all(
+        keyword.arg != "precision" for keyword in config_calls[0].keywords
+    ), "precision must not be passed to TrainingEngine.Config (no such field)"
+
+    constructor_calls = _calls_named(factory, "engine_cls")
+    assert len(constructor_calls) == 1, "engine construction must be a single call site"
+    assert any(
+        keyword.arg == "precision" for keyword in constructor_calls[0].keywords
+    ), "precision must be passed to the engine constructor"
+
+
+def test_real_engine_factory_omits_optimizer_groups_for_frozen_params():
+    """Regression for run 20261128_114016: after requires_grad=False, upstream
+    rejects a freeze_params pattern because no trainable parameter remains for
+    its lr=0 group. RL freeze_params select the gradient-stop hook only."""
+    tree = ast.parse(_service_source_path().read_text(encoding="utf-8"), filename="trainer.py")
+    factory = _function_node(tree, "_default_engine_factory")
+    freeze_group_loops = [
+        loop
+        for loop in ast.walk(factory)
+        if isinstance(loop, (ast.For, ast.AsyncFor))
+        and any(
+            isinstance(child, ast.Attribute) and child.attr == "freeze_params"
+            for child in ast.walk(loop.iter)
+        )
+    ]
+    assert not freeze_group_loops, (
+        "RL must not create lr=0 optimizer groups from freeze_params: "
+        "the parameters are already excluded by requires_grad=False"
+    )
+
+
+def test_upstream_engine_signature_keeps_precision_out_of_config():
+    """Tie the placement to the installed upstream (fresh interpreter, so the
+    in-process lazy-import assertions stay order-independent): Config has no
+    precision field, the constructor takes it keyword-only alongside
+    model_config / max_num_documents / output_dir."""
+    repo_root = Path(__file__).resolve().parents[2]
+    code = (
+        "import dataclasses, inspect\n"
+        "from torchtitan.training_engine import TrainingEngine\n"
+        "fields = {f.name for f in dataclasses.fields(TrainingEngine.Config)}\n"
+        "assert 'precision' not in fields, fields\n"
+        "params = inspect.signature(TrainingEngine.__init__).parameters\n"
+        "assert 'precision' in params, params\n"
+        "assert params['precision'].kind is inspect.Parameter.KEYWORD_ONLY\n"
+        "for name in ('config', 'model_config', 'max_num_documents', 'output_dir'):\n"
+        "    assert name in params, name\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+
+
+def test_real_batcher_factory_uses_inprocess_rdma_none_config():
+    tree = ast.parse(_service_source_path().read_text(encoding="utf-8"), filename="trainer.py")
+    factory = _function_node(tree, "_default_batcher_factory")
+    for node in ast.walk(factory):
+        if isinstance(node, ast.Call):
+            for keyword in node.keywords:
+                if keyword.arg == "rdma_min_tensor_bytes":
+                    assert isinstance(keyword.value, ast.Constant) and keyword.value.value is None, (
+                        "the RL Batcher must run in-process: rdma_min_tensor_bytes=None"
+                    )
+                    return
+    raise AssertionError("Batcher.Config built without an explicit rdma_min_tensor_bytes=None")
+
+
+def test_real_batcher_factory_selects_expert_replay_subclass_only_when_enabled():
+    tree = ast.parse(_service_source_path().read_text(encoding="utf-8"), filename="trainer.py")
+    factory = _function_node(tree, "_default_batcher_factory")
+    names = _names_in(factory)
+    assert "ExpertReplayBatcher" in names, (
+        "the real factory must build the ExpertReplayBatcher config when replay is enabled"
+    )
+    pops_expert_replay = any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "pop"
+        and any(isinstance(arg, ast.Constant) and arg.value == "expert_replay" for arg in node.args)
+        for node in ast.walk(factory)
+    )
+    assert pops_expert_replay, (
+        "the real factory must pop the optional 'expert_replay' kwarg so the "
+        "disabled path keeps the exact legacy kwargs"
+    )
+
+
+def _expert_replay_config(ckpt_root: str) -> RLConfig:
+    """The recipe with R3 expert replay enabled (prefix caching is a hard
+    vLLM prerequisite pinned by RLConfig)."""
+    return _config(
+        algorithm=_algorithm(expert_replay=ExpertReplayConfig(enabled=True)),
+        generator=VLLMConfig(
+            base_url="http://127.0.0.1:18090",
+            stop_token_ids=(163586,),
+            policy_version=0,
+            expected_weight_version="default",
+            seed=42,
+            enable_prefix_caching=True,
+        ),
+        train=_train(ckpt_subdir=ckpt_root),
+    )
+
+
+def test_initialize_omits_expert_replay_kwarg_when_replay_is_disabled(monkeypatch, tmp_path):
+    fakes = _initialize(_make_service(monkeypatch, tmp_path))
+
+    kwargs = fakes.batcher_factory_calls[0]
+    assert "expert_replay" not in kwargs
+
+
+def test_initialize_and_partial_batch_carry_the_expert_replay_spec_when_enabled(
+    monkeypatch, tmp_path
+):
+    fakes = _initialize(
+        _make_service(
+            monkeypatch,
+            tmp_path,
+            config=_expert_replay_config(str(tmp_path / "rl-ckpt")),
+        )
+    )
+
+    kwargs = fakes.batcher_factory_calls[0]
+    assert kwargs["expert_replay"] == fakes.config.algorithm.expert_replay
+
+    # A partial batch rebuilds the batcher from the same kwargs: the subclass
+    # selection must survive the reduced num_prompts_per_train_step.
+    partial = _FakeBatcher(num_prompts_per_train_step=1)
+    factory_calls: list[dict] = []
+
+    def batcher_factory(**factory_kwargs):
+        factory_calls.append(factory_kwargs)
+        return partial
+
+    fakes.service._batcher_factory = batcher_factory
+    result = _run(fakes.service.train_with_metrics(_groups("g0"), expected_version=0))
+
+    assert result.policy_version == 1
+    assert factory_calls[0]["num_prompts_per_train_step"] == 1
+    assert factory_calls[0]["expert_replay"] == fakes.config.algorithm.expert_replay
+
+
+def test_real_transfer_factory_uses_official_vllm_trainer_factory():
+    tree = ast.parse(_service_source_path().read_text(encoding="utf-8"), filename="trainer.py")
+    factory = _function_node(tree, "_default_transfer_factory")
+    names = _names_in(factory)
+    assert "WeightTransferTrainerFactory" in names
+    assert "trainer_init" in names
+
+
+# ---------------------------------------------------------------------------
+# initialize(): real call points, in order, exactly once
+# ---------------------------------------------------------------------------
+
+
+def test_initialize_constructs_engine_and_loads_checkpoint_in_order(monkeypatch, tmp_path):
+    fakes = _make_service(monkeypatch, tmp_path)
+    service = fakes.service
+
+    assert _run(service.initialize()) is None
+
+    assert fakes.engine_factory_calls == [(fakes.config, fakes.hf_ckpt_path)]
+    calls = fakes.engine.calls
+    kinds = [c[0] for c in calls]
+    _assert_ordered_subsequence(kinds, ["initialize", "load_checkpoint"])
+    assert [c[0] for c in calls].count("initialize") == 1
+    assert [c[0] for c in calls].count("load_checkpoint") == 1
+    assert calls[0] == ("initialize", fakes.hf_ckpt_path)  # hf_assets_path = hf_ckpt_path
+    # No training happens during initialize.
+    assert "forward_backward" not in kinds and "optim_step" not in kinds
+    # The controller resume state rides the trainer checkpoint upstream-style.
+    assert list(fakes.engine.extra_states) == ["resume"]
+    assert isinstance(fakes.engine.extra_states["resume"].loaded, dict)
+
+    # Batcher built once, in-process, from the recipe's step shape.
+    assert len(fakes.batcher_factory_calls) == 1
+    kwargs = fakes.batcher_factory_calls[0]
+    assert kwargs["rdma_min_tensor_bytes"] is None
+    assert kwargs["num_prompts_per_train_step"] == fakes.config.algorithm.num_prompts_per_step
+    assert kwargs["temperature"] == fakes.config.rollout.temperature
+    assert kwargs["max_context_length"] == fakes.config.train.seq_len
+    assert kwargs["dp_degree"] == fakes.engine.parallelism_context.dp_size
+    assert kwargs["hf_assets_path"] == fakes.hf_ckpt_path
+
+    # Loss wiring is checked statically above; import laziness has a separate
+    # fresh-interpreter test so this integration test is order-independent.
+
+
+def test_initialize_registers_qk_clip_hook_only_when_configured(monkeypatch, tmp_path):
+    plain = _initialize(_make_service(monkeypatch, tmp_path))
+    assert plain.qk_clip_calls == []
+
+    clipped = _initialize(_make_service(monkeypatch, tmp_path, qk_clip=True))
+    assert len(clipped.qk_clip_calls) == 1
+    assert clipped.qk_clip_calls[0]["tau"] == 0.5
+    assert clipped.qk_clip_calls[0]["head_dim"] == 128
+    # The hook lands after engine construction + checkpoint load (it needs the
+    # optimizer and model_parts), mirroring pretrain's setup_training_hooks.
+    assert "load_checkpoint" in clipped.qk_clip_calls[0]["engine_calls_so_far"]
+
+
+def test_initialize_freezes_recipe_params_before_the_optimizer_exists(monkeypatch, tmp_path):
+    """The explicit freeze lands BEFORE engine.initialize — that is where the
+    upstream optimizer is built and claims requires_grad parameters — targets
+    exactly the recipe patterns, and leaves every other parameter untouched."""
+    fakes = _initialize(_make_service(monkeypatch, tmp_path))
+    engine = fakes.engine
+    # Captured at the moment engine.initialize ran:
+    assert engine.param_flags_at_initialize["vision_tower.blocks.0.weight"] is False
+    assert engine.param_flags_at_initialize["projector.mlp.weight"] is False
+    assert engine.param_flags_at_initialize["layers.0.attn.weight"] is True
+    # The flags also stick after initialize (the service re-reads requires_grad):
+    flags_now = {
+        fqn: param.requires_grad
+        for part in engine.model_parts
+        for fqn, param in part.named_parameters()
+    }
+    assert flags_now == engine.param_flags_at_initialize
+
+
+def test_initialize_fails_when_a_freeze_pattern_matches_nothing(monkeypatch, tmp_path):
+    """A freeze pattern matching no training parameter is a configuration
+    error, caught before engine.initialize ever runs."""
+    fakes = _make_service(
+        monkeypatch,
+        tmp_path,
+        config=_config(train=_train(freeze_params=("nonexistent_module",))),
+    )
+
+    with pytest.raises(TrainerStateError, match="matched no training parameter"):
+        _run(fakes.service.initialize())
+    assert fakes.engine.calls == []
+
+
+def test_initialize_fails_when_vision_parameters_are_trainable(monkeypatch, tmp_path):
+    """Nominal-frozen vision/projector must not silently keep training. With no
+    freeze in the recipe the post-initialize requires_grad re-read names them."""
+    fakes = _make_service(
+        monkeypatch,
+        tmp_path,
+        config=_config(train=_train(freeze_params=())),
+        named_parameters={"projector.mlp.weight": True, "layers.0.attn.weight": True},
+    )
+
+    with pytest.raises(TrainerStateError, match="projector.mlp.weight"):
+        _run(fakes.service.initialize())
+
+
+def test_initialize_fails_when_vision_scope_covers_nothing(monkeypatch, tmp_path):
+    """A model with no matched vision/projector parameters means the freeze
+    configuration does not cover it — a loud gap, not a silent pass."""
+    fakes = _make_service(
+        monkeypatch,
+        tmp_path,
+        config=_config(train=_train(freeze_params=())),
+        named_parameters={"layers.0.attn.weight": True},
+    )
+
+    with pytest.raises(TrainerStateError, match="does not cover"):
+        _run(fakes.service.initialize())
+
+
+def test_initialize_twice_and_use_before_initialize_are_errors(monkeypatch, tmp_path):
+    fakes = _make_service(monkeypatch, tmp_path)
+    with pytest.raises(TrainerStateError):
+        _run(fakes.service.train(_groups("g0"), expected_version=0))
+    with pytest.raises(TrainerStateError):
+        _run(fakes.service.publish_weights(1))
+
+    _initialize(fakes)
+    with pytest.raises(TrainerStateError):
+        _run(fakes.service.initialize())
+
+
+# ---------------------------------------------------------------------------
+# train(): stale guard, exactly one optimizer step, version only on success
+# ---------------------------------------------------------------------------
+
+
+def _admitted_groups(fakes) -> list[RolloutGroup]:
+    return _groups("g0", "g1")
+
+
+def test_train_advances_version_once_with_exact_engine_call_sequence(monkeypatch, tmp_path):
+    fakes = _initialize(_make_service(monkeypatch, tmp_path, num_completed_steps=0))
+    service, engine, batcher = fakes.service, fakes.engine, fakes.batcher
+
+    version = _run(service.train(_admitted_groups(fakes), expected_version=0))
+
+    assert version == 1 == engine.num_completed_steps
+    # One group bridged per admitted group, in order; group provenance
+    # survives the RolloutGroup -> TrainingSampleGroup conversion (Task 2).
+    assert [g.group_id for g in batcher.added] == ["g0", "g1"]
+    assert [call[0] for call in fakes.bridge_calls] == fakes.batcher.added
+    assert all(call[1] is fakes.config.algorithm for call in fakes.bridge_calls)
+    # Exactly one packed batch drove exactly one forward/backward + optim step,
+    # with the batch's grids and token counts passed through verbatim.
+    forward = [c for c in engine.calls if c[0] == "forward_backward"]
+    assert len(forward) == 1
+    # The engine receives only this rank's dp column: a 2D [group][microbatch]
+    # grid sliced out of the packed [group][microbatch][dp_rank] batch, with
+    # the selected leaves preprocessed and token counts passed through verbatim.
+    sent_grid = forward[0][1]
+    packed_grid = batcher.last_batch.microbatch_groups
+    assert len(sent_grid) == len(packed_grid)
+    assert sent_grid[0][0] is packed_grid[0][0][0]  # dp_rank 0 column, preprocess returns self
+    assert sent_grid[0][0].preprocessed == 1
+    assert forward[0][2] is batcher.last_batch.global_loss_token_counts
+    assert forward[0][3] is batcher.last_batch.global_routing_token_counts
+    kinds = [c[0] for c in engine.calls]
+    _assert_ordered_subsequence(kinds, ["initialize", "load_checkpoint", "forward_backward", "optim_step"])
+    assert "save_checkpoint" not in kinds  # the committed-barrier save is a separate owner call
+    assert engine.calls[-1][0] == "optim_step"
+    # The batcher buffer for the consumed batch is released exactly once.
+    assert batcher.released == 1
+
+    # A second step continues the chain; expected_version follows the last commit.
+    version2 = _run(service.train(_admitted_groups(fakes), expected_version=1))
+    assert version2 == 2 == engine.num_completed_steps
+    assert [c[0] for c in engine.calls].count("optim_step") == 2
+    assert batcher.released == 2
+    assert "save_checkpoint" not in [c[0] for c in engine.calls]
+
+
+def test_train_rejects_stale_or_future_expected_version(monkeypatch, tmp_path):
+    # A service restored at step 3 has a committed sidecar behind it; version
+    # guards apply on top of the restored committed version.
+    ckpt_root = str(tmp_path / "rl-ckpt")
+    _write_sidecar(ckpt_root, 3, _barrier_state(3, 6, 3))
+    fakes = _initialize(
+        _make_service(
+            monkeypatch,
+            tmp_path,
+            num_completed_steps=3,
+            restored_resume={"policy_version": 3},
+        )
+    )
+    service, engine, batcher = fakes.service, fakes.engine, fakes.batcher
+
+    with pytest.raises(StaleVersionError):
+        _run(service.train(_admitted_groups(fakes), expected_version=2))  # stale
+    with pytest.raises(StaleVersionError):
+        _run(service.train(_admitted_groups(fakes), expected_version=4))  # future
+
+    _assert_ordered_subsequence(
+        [c[0] for c in engine.calls], ["initialize", "load_checkpoint"]
+    )
+    assert batcher.added == []
+    assert engine.num_completed_steps == 3
+
+
+def test_train_rejects_a_surplus_of_groups_instead_of_dropping_a_batch(monkeypatch, tmp_path):
+    """More than num_prompts_per_step groups would form a second complete
+    batch that the loop would silently overwrite — refuse before touching the
+    batcher or the engine."""
+    fakes = _initialize(_make_service(monkeypatch, tmp_path))
+    service, engine, batcher = fakes.service, fakes.engine, fakes.batcher
+
+    with pytest.raises(ValueError, match="num_prompts_per_step"):
+        _run(service.train(_groups("g0", "g1", "g2"), expected_version=0))
+
+    assert batcher.added == []
+    assert not any(c[0] == "forward_backward" for c in engine.calls)
+    assert engine.num_completed_steps == 0
+
+
+def test_train_runs_a_partial_non_degenerate_batch_with_its_own_batcher(monkeypatch, tmp_path):
+    fakes = _initialize(_make_service(monkeypatch, tmp_path))
+    partial = _FakeBatcher(num_prompts_per_train_step=1)
+    factory_calls = []
+
+    def batcher_factory(**kwargs):
+        factory_calls.append(kwargs)
+        return partial
+
+    fakes.service._batcher_factory = batcher_factory
+
+    result = _run(
+        fakes.service.train_with_metrics(_groups("g0"), expected_version=0)
+    )
+
+    assert result.policy_version == 1
+    assert result.metrics["batch/num_groups"] == 1
+    assert factory_calls[0]["num_prompts_per_train_step"] == 1
+    assert fakes.batcher.added == []
+    assert len(partial.added) == 1
+    assert partial.released == 1
+
+
+def test_train_rejects_an_empty_group_sequence(monkeypatch, tmp_path):
+    fakes = _initialize(_make_service(monkeypatch, tmp_path))
+    with pytest.raises(ValueError, match="at least one"):
+        _run(fakes.service.train((), expected_version=0))
+    assert fakes.engine.num_completed_steps == 0
+
+
+@pytest.mark.parametrize("failure_point", ["forward", "optim"])
+def test_train_failure_propagates_and_never_advances_version(monkeypatch, tmp_path, failure_point):
+    fakes = _make_service(monkeypatch, tmp_path, num_completed_steps=0)
+    boom = RuntimeError(f"{failure_point} exploded")
+    if failure_point == "forward":
+        fakes.engine.fail_forward = boom
+    else:
+        fakes.engine.fail_optim = boom
+    _initialize(fakes)
+    service, engine, batcher = fakes.service, fakes.engine, fakes.batcher
+
+    with pytest.raises(RuntimeError) as exc_info:
+        _run(service.train(_admitted_groups(fakes), expected_version=0))
+    assert exc_info.value is boom
+
+    assert engine.num_completed_steps == 0
+    assert ("save_checkpoint", False) not in engine.calls
+    assert batcher.released == 1  # released in a finally, even on failure
+    # No version was committed: publishing the would-be version is stale.
+    with pytest.raises(StaleVersionError):
+        _run(service.publish_weights(1))
+    # The service stays usable for a valid next step.
+    if failure_point == "forward":
+        engine.fail_forward = None
+    else:
+        engine.fail_optim = None
+    assert _run(service.train(_admitted_groups(fakes), expected_version=0)) == 1
+
+
+# ---------------------------------------------------------------------------
+# train_with_metrics(): one committed step, manifest of real upstream signals
+# ---------------------------------------------------------------------------
+
+
+def test_train_with_metrics_returns_a_frozen_json_safe_manifest(monkeypatch, tmp_path):
+    fakes = _initialize(_make_service(monkeypatch, tmp_path))
+    result = _run(fakes.service.train_with_metrics(_admitted_groups(fakes), expected_version=0))
+
+    assert isinstance(result, TrainStepResult)
+    assert dataclasses.is_dataclass(result)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        result.policy_version = 99  # type: ignore[misc]
+    assert result.policy_version == 1 == fakes.engine.num_completed_steps
+    # The manifest is JSON-safe by construction (nulls, numbers, string keys).
+    json.dumps(result.metrics)
+
+
+def test_train_with_metrics_extracts_loss_microbatch_metrics_and_grad_norm(monkeypatch, tmp_path):
+    """The signals the old train() dropped now land in the manifest: the step
+    loss, the per-microbatch upstream loss metrics under their original keys,
+    and the grad norm the optimizer step returned."""
+    fakes = _initialize(_make_service(monkeypatch, tmp_path))
+    result = _run(fakes.service.train_with_metrics(_admitted_groups(fakes), expected_version=0))
+
+    # The existing fake engine returns loss=2.5, loss_metrics=[[{"loss/grpo": 1.0}]],
+    # grad_norm=0.5 — all of these were computed by the single real step.
+    assert result.metrics["loss"] == 2.5
+    # "loss/grpo" has no recognized aggregation suffix: it stays per-microbatch.
+    assert result.metrics["loss/grpo"] == [1.0]
+    assert result.metrics["per_microbatch_keys"] == ["loss/grpo"]
+    assert result.metrics["grad_norm"] == 0.5
+    assert result.metrics["nonfinite_keys"] == []
+    # Exactly one forward/backward + one optim step produced them.
+    kinds = [c[0] for c in fakes.engine.calls]
+    assert kinds.count("forward_backward") == 1
+    assert kinds.count("optim_step") == 1
+    assert fakes.batcher.released == 1
+
+
+def test_train_with_metrics_combines_microbatch_scalars_by_upstream_key_rules(monkeypatch, tmp_path):
+    """Every original upstream key is preserved verbatim; across microbatches
+    (and groups) each key combines with the upstream
+    ``combine_microbatch_metrics`` rules: /max keys max, /mean/frac keys sum
+    their pre-normalized shares."""
+    loss_metrics = [
+        [{"loss/mean": torch.tensor(0.5), "trainer/entropy/mean": torch.tensor(0.5)}],
+        [{"loss/mean": torch.tensor(0.25), "bit_wise/logprob_diff/max": torch.tensor(0.7)}],
+    ]
+    fakes = _initialize(
+        _make_service(monkeypatch, tmp_path, engine_loss_metrics=loss_metrics)
+    )
+    result = _run(fakes.service.train_with_metrics(_admitted_groups(fakes), expected_version=0))
+
+    assert result.metrics["loss/mean"] == 0.75  # pre-normalized shares sum
+    assert result.metrics["trainer/entropy/mean"] == 0.5
+    assert result.metrics["bit_wise/logprob_diff/max"] == pytest.approx(0.7)  # float32 tensor
+
+
+def test_train_with_metrics_unknown_suffix_keys_stay_per_microbatch(monkeypatch, tmp_path):
+    """Keys with no recognized aggregation rule never masquerade as one
+    global scalar: the manifest carries the ordered per-microbatch values
+    and lists them under per_microbatch_keys."""
+    loss_metrics = [
+        [{"reward/std": 0.4, "loss/mean": 0.5}],
+        [{"reward/std": 0.8, "loss/mean": 0.5}],
+    ]
+    fakes = _initialize(
+        _make_service(monkeypatch, tmp_path, engine_loss_metrics=loss_metrics)
+    )
+    result = _run(fakes.service.train_with_metrics(_admitted_groups(fakes), expected_version=0))
+
+    assert result.metrics["reward/std"] == [0.4, 0.8]
+    assert result.metrics["loss/mean"] == 1.0  # known rule still combines
+    assert result.metrics["per_microbatch_keys"] == ["reward/std"]
+
+
+def test_train_with_metrics_reads_the_lrs_before_the_scheduler_advances(monkeypatch, tmp_path):
+    """The LRs in the manifest are the ones this step actually used: read from
+    engine.optim.lr_schedulers.get_metrics() BEFORE engine.optim_step()
+    advances the scheduler (upstream torchtitan rl Trainer contract)."""
+    fakes = _initialize(_make_service(monkeypatch, tmp_path, lr_values={"lr/AdamW": 0.001}))
+    lr_schedulers = fakes.engine.optim.lr_schedulers
+
+    result = _run(fakes.service.train_with_metrics(_admitted_groups(fakes), expected_version=0))
+
+    assert lr_schedulers.calls == [0]  # one read, taken while 0 steps were completed
+    assert result.metrics["lr/AdamW"] == 0.001
+
+
+def test_train_with_metrics_omits_signals_the_fakes_cannot_serve(monkeypatch, tmp_path):
+    """Nothing is fabricated: the existing fakes expose no LR scheduler, no
+    batch.metrics list, and string token counts — the manifest carries no
+    lr/* keys, no loss/routing token counts, and no train_batch/* records,
+    while the step still commits and the packed group count (a real grid
+    dimension) is the one batch statistic that does exist."""
+    fakes = _initialize(_make_service(monkeypatch, tmp_path))
+    result = _run(fakes.service.train_with_metrics(_admitted_groups(fakes), expected_version=0))
+
+    assert result.policy_version == 1
+    assert not any(key.startswith("lr/") for key in result.metrics)
+    assert "batch/num_loss_tokens" not in result.metrics
+    assert "batch/num_routing_tokens" not in result.metrics
+    assert not any(key.startswith("train_batch/") for key in result.metrics)
+
+
+def test_train_with_metrics_records_batch_statistics_and_batch_metrics(monkeypatch, tmp_path):
+    """Batch stats come only from safely-readable surfaces: the packed group
+    count, the global loss/routing token counters (summed), and the batch's
+    own metrics list (a Mean partial reports value/count, NoReduce verbatim)."""
+    batch_metrics = [
+        _FakeBatchMetric("train_batch/padding_frac", 0.25),
+        _FakeBatchMetric("rollout/num_samples", _FakeMeanPartial(8.0, 2)),
+    ]
+    fakes = _initialize(
+        _make_service(
+            monkeypatch,
+            tmp_path,
+            batch_metrics=batch_metrics,
+            batch_token_counts=(torch.tensor([6, 2]), torch.tensor([10, 12])),
+        )
+    )
+    result = _run(fakes.service.train_with_metrics(_admitted_groups(fakes), expected_version=0))
+
+    assert result.metrics["batch/num_groups"] == 2  # one packed group per admitted group
+    assert result.metrics["batch/num_loss_tokens"] == 8
+    assert result.metrics["batch/num_routing_tokens"] == 22
+    assert result.metrics["train_batch/padding_frac"] == 0.25
+    assert result.metrics["rollout/num_samples"] == 4.0  # Mean partial: 8.0 / 2
+
+
+def test_train_with_metrics_nonfinite_scalars_become_null_and_are_listed(monkeypatch, tmp_path):
+    """Non-finite values never serialize as NaN/Infinity and are never silently
+    written as 0: they become JSON null and their keys are listed explicitly."""
+    loss_metrics = [
+        [{"loss/mean": torch.tensor(float("nan")), "trainer/entropy/mean": 0.5}],
+        [{"loss/mean": torch.tensor(1.0), "trainer/entropy/mean": 0.7}],
+    ]
+    fakes = _initialize(
+        _make_service(
+            monkeypatch,
+            tmp_path,
+            engine_loss_metrics=loss_metrics,
+            engine_grad_norm=torch.tensor(float("inf")),
+        )
+    )
+    result = _run(fakes.service.train_with_metrics(_admitted_groups(fakes), expected_version=0))
+
+    assert result.metrics["loss/mean"] is None  # any non-finite observation contaminates the key
+    assert result.metrics["trainer/entropy/mean"] == 1.2  # finite shares still sum
+    assert result.metrics["grad_norm"] is None
+    assert result.metrics["loss"] == 2.5
+    assert sorted(result.metrics["nonfinite_keys"]) == ["grad_norm", "loss/mean"]
+    json.dumps(result.metrics)  # no NaN/Infinity anywhere
+
+
+def test_train_with_metrics_extraction_failure_never_reaches_the_optimizer(monkeypatch, tmp_path):
+    """Metric extraction is ordered before the optimizer commit: a conversion
+    failure propagates with the version un-advanced and the batch released,
+    and the service stays usable for a clean retry."""
+    fakes = _initialize(
+        _make_service(monkeypatch, tmp_path, engine_loss_metrics=[[{"loss/mean": object()}]])
+    )
+    service, engine, batcher = fakes.service, fakes.engine, fakes.batcher
+
+    with pytest.raises(TypeError):
+        _run(service.train_with_metrics(_admitted_groups(fakes), expected_version=0))
+
+    assert engine.num_completed_steps == 0
+    assert [c[0] for c in engine.calls].count("optim_step") == 0
+    assert batcher.released == 1
+    # Retry after the fake heals: exactly one forward/backward + one optim step.
+    engine._loss_metrics_return = [[{"loss/grpo": 1.0}]]
+    result = _run(service.train_with_metrics(_admitted_groups(fakes), expected_version=0))
+    assert result.policy_version == 1
+
+
+def test_train_with_metrics_post_commit_grad_norm_failure_is_loud_and_committed(
+    monkeypatch, tmp_path
+):
+    """The only extraction after the commit is the grad-norm conversion; if it
+    hard-fails the error names the committed version and the service records
+    the commit — retraining the old version must be rejected, never
+    double-step."""
+    fakes = _initialize(_make_service(monkeypatch, tmp_path, engine_grad_norm=object()))
+    service, engine = fakes.service, fakes.engine
+
+    with pytest.raises(TrainerStateError, match="committed"):
+        _run(service.train_with_metrics(_admitted_groups(fakes), expected_version=0))
+
+    assert engine.num_completed_steps == 1
+    assert service._version == 1  # the commit is knowable, not ambiguous
+    with pytest.raises(StaleVersionError):
+        _run(service.train_with_metrics(_admitted_groups(fakes), expected_version=0))
+    receipt = _run(service.publish_weights(1))
+    assert receipt.policy_version == 1
+
+
+def test_train_remains_an_int_returning_compatibility_wrapper(monkeypatch, tmp_path):
+    """train() keeps its exact old contract (int return) and still costs
+    exactly one forward/backward + one optim step per call."""
+    fakes = _initialize(_make_service(monkeypatch, tmp_path))
+    service, engine = fakes.service, fakes.engine
+
+    version = _run(service.train(_admitted_groups(fakes), expected_version=0))
+    assert isinstance(version, int)
+    assert version == 1
+
+    result = _run(service.train_with_metrics(_admitted_groups(fakes), expected_version=1))
+    assert isinstance(result, TrainStepResult)
+    assert result.policy_version == 2
+    kinds = [c[0] for c in engine.calls]
+    assert kinds.count("forward_backward") == 2
+    assert kinds.count("optim_step") == 2
+
+
+# ---------------------------------------------------------------------------
+# DP column selection: the engine is a per-rank 2D consumer
+# ---------------------------------------------------------------------------
+
+
+def test_dp_rank_reads_mesh_local_rank_and_defaults_to_zero():
+    module = _service_module()
+    ranked = SimpleNamespace(parallelism_context=_FakeParallelismContext(dp_size=2, dp_rank=1))
+    assert module._dp_rank(ranked) == 1
+    disabled = SimpleNamespace(parallelism_context=SimpleNamespace(dp_enabled=False))
+    assert module._dp_rank(disabled) == 0
+    fallback = SimpleNamespace(parallelism_context=SimpleNamespace(dp_rank=3))
+    assert module._dp_rank(fallback) == 3
+
+
+@pytest.mark.parametrize("dp_rank", [0, 1])
+def test_train_preprocesses_only_the_local_dp_column(monkeypatch, tmp_path, dp_rank):
+    """The packed grid is [group][microbatch][dp_rank]; the service slices
+    ``row[dp_rank]`` per upstream controller and preprocesses only the selected
+    leaves — the sibling column's leaves are never touched and the whole grid
+    is never forwarded."""
+    fakes = _initialize(_make_service(monkeypatch, tmp_path, dp_size=2, dp_rank=dp_rank))
+    service, engine, batcher = fakes.service, fakes.engine, fakes.batcher
+
+    version = _run(service.train(_admitted_groups(fakes), expected_version=0))
+
+    assert version == 1
+    forward = [c for c in engine.calls if c[0] == "forward_backward"]
+    assert len(forward) == 1
+    sent = forward[0][1]
+    packed = batcher.last_batch.microbatch_groups
+    other = 1 - dp_rank
+    assert len(sent) == len(packed)  # groups preserved
+    for g, sent_group in enumerate(sent):
+        assert len(sent_group) == len(packed[g])  # microbatches preserved
+        for m, leaf in enumerate(sent_group):
+            assert leaf is packed[g][m][dp_rank]  # own column only
+            assert leaf is not packed[g][m][other]
+            assert leaf.preprocessed == 1
+            assert packed[g][m][other].preprocessed == 0  # foreign leaf untouched
+    assert forward[0][2] is batcher.last_batch.global_loss_token_counts
+    assert forward[0][3] is batcher.last_batch.global_routing_token_counts
+    assert batcher.released == 1
+
+
+# ---------------------------------------------------------------------------
+# Group bridge: real Task 2 conversion (group_advantages + rollout_to_training_sample)
+# ---------------------------------------------------------------------------
+
+
+def test_default_group_bridge_builds_real_upstream_samples():
+    """The default bridge converts via ``group_advantages`` (current GRPOConfig)
+    and ``rollout_to_training_sample``: an upstream TrainingSampleGroup with
+    deterministic caller-supplied indices and GRPO advantages on completion."""
+    from torchtitan.rl.rollout.types import RolloutTurnID
+    from torchtitan.rl.trainer.training_sample_builder import TrainingSampleGroup
+
+    module = _service_module()
+    algorithm = _config().algorithm
+    group = _trainable_group("g0", rewards=(1.0, 0.0))
+
+    converted = module._build_training_sample_group(group, algorithm, group_index=7)
+
+    assert isinstance(converted, TrainingSampleGroup)
+    assert converted.group_id == 7  # caller-allocated stable index, not a hash
+    assert len(converted.training_samples) == 2
+    first, second = converted.training_samples
+    assert first.rollout_id == RolloutTurnID(group_id=7, rollout_id=0, turn_id=0)
+    assert second.rollout_id == RolloutTurnID(group_id=7, rollout_id=1, turn_id=0)
+    # prompt + original completion layout, completion-only loss mask
+    assert first.token_ids.tolist() == [10, 11, 91, 17]
+    assert first.loss_mask.tolist() == [False, False, True, True]
+    # rewards (1, 0): mean 0.5, std 0.5 -> normalized advantages (+1, -1)
+    assert float(first.advantage[0]) == 0.0
+    assert float(first.advantage[2]) == pytest.approx(1.0)
+    assert float(first.advantage[3]) == pytest.approx(1.0)
+    assert float(second.advantage[2]) == pytest.approx(-1.0)
+    # original behavior logprobs preserved on the completion only
+    assert float(first.logprobs[0]) == 0.0
+    assert float(first.logprobs[2]) == pytest.approx(-0.2)
+    assert first.min_policy_version == 0 and first.max_policy_version == 0
+
+
+def test_default_group_bridge_returns_empty_group_without_advantage():
+    """Zero-variance groups carry no trainable samples (upstream batcher
+    semantics) but keep their allocated group index."""
+    from torchtitan.rl.trainer.training_sample_builder import TrainingSampleGroup
+
+    module = _service_module()
+    algorithm = _config().algorithm
+    group = _trainable_group("g0", rewards=(3.0, 3.0))
+
+    converted = module._build_training_sample_group(group, algorithm, group_index=5)
+
+    assert isinstance(converted, TrainingSampleGroup)
+    assert converted.group_id == 5
+    assert converted.training_samples == []
+    assert converted.metrics == []
+
+
+def test_group_index_allocation_is_stable_and_monotonic(monkeypatch, tmp_path):
+    fakes = _make_service(monkeypatch, tmp_path)
+    allocate = fakes.service._group_index_for
+    assert allocate("g0") == 0
+    assert allocate("g0") == 0  # stable: same group_id, same index
+    assert allocate("g1") == 1  # monotonic first-sight allocation
+    assert allocate("g0") == 0
+    assert allocate("g2") == 2
+
+
+def test_train_with_real_group_bridge_converts_and_indexes_groups(monkeypatch, tmp_path):
+    """End-to-end through the service (no injected bridge): the real Task 2
+    conversion runs and group indices are allocated in admission order."""
+    from torchtitan.rl.rollout.types import RolloutTurnID
+
+    fakes = _initialize(_make_service(monkeypatch, tmp_path, real_bridge=True))
+
+    groups = [_trainable_group("g0", (1.0, 0.0)), _trainable_group("g1", (2.0, 1.0))]
+    version = _run(fakes.service.train(groups, expected_version=0))
+
+    assert version == 1
+    added = fakes.batcher.added
+    assert [g.group_id for g in added] == [0, 1]  # allocation order, not hash
+    first, second = added
+    assert first.training_samples[0].rollout_id == RolloutTurnID(group_id=0, rollout_id=0, turn_id=0)
+    assert first.training_samples[1].rollout_id == RolloutTurnID(group_id=0, rollout_id=1, turn_id=0)
+    t0 = second.training_samples[0]
+    assert t0.rollout_id.group_id == 1 and t0.rollout_id.rollout_id == 0
+    # rewards (2, 1): mean 1.5, std 0.5 -> (+1, -1)
+    assert float(t0.advantage[2]) == pytest.approx(1.0)
+    assert float(second.training_samples[1].advantage[2]) == pytest.approx(-1.0)
+
+
+# ---------------------------------------------------------------------------
+# publish_weights(): one official send_weights transaction on every rank
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_publish_builds_source_once_and_sends_on_every_rank(monkeypatch, tmp_path, rank):
+    monkeypatch.setenv("RANK", str(rank))
+    fakes = _initialize(_make_service(monkeypatch, tmp_path, num_completed_steps=0))
+    service, engine = fakes.service, fakes.engine
+
+    version = _run(service.train(_admitted_groups(fakes), expected_version=0))
+    receipt = _run(service.publish_weights(version))
+
+    # One transfer engine built once; one send_weights per publish.
+    assert fakes.client_factory_calls == [fakes.config.generator]
+    assert len(fakes.transfer_factory_calls) == 1
+    call = fakes.transfer_factory_calls[0]
+    assert call["backend"] == "nccl"
+    assert call["rank"] == rank  # every rank enters; no rank-0 gating in the service
+    assert call["client"] is fakes.weight_client
+    assert call["generator_config"] is fakes.config.generator
+    source = call["source"]
+    assert isinstance(source, _FakeWeightSource)
+    # KimiHFWeightSource real call points.
+    assert source.kwargs["adapter"] is engine.state_dict_adapter
+    assert source.kwargs["transfer_dtype"] is torch.bfloat16
+    assert "layers.0.attn.weight" in source.kwargs["state_dict"]
+    assert set(source.kwargs["expected_hf_keys"]) == {
+        "language_model.block.0.weight",
+        "language_model.block.1.weight",
+        "vision_tower.blocks.0.weight",
+    }
+    scope = source.kwargs["scope"]
+    assert scope.trainable_prefixes == ("language_model.",)
+    assert set(scope.frozen_prefixes) >= {"vision_tower.", "multi_modal_projector."}
+    assert isinstance(scope.revision, str) and scope.revision
+
+    assert fakes.transfer.send_calls == 1
+    assert receipt.policy_version == version
+    assert receipt.weight_version == str(version)
+    assert receipt.backend == "nccl"
+    assert receipt.num_parameters == len(source.metadata)
+    assert receipt.sender_rank == rank
+    assert receipt.timings["send_weights_s"] >= 0.0
+
+    # Second publish reuses the same engine + source (replay, not rebuild).
+    version2 = _run(service.train(_admitted_groups(fakes), expected_version=version))
+    receipt2 = _run(service.publish_weights(version2))
+    assert len(fakes.transfer_factory_calls) == 1
+    assert fakes.transfer_factory_calls[0]["source"] is source
+    assert fakes.transfer.send_calls == 2
+    assert receipt2.policy_version == version2
+
+
+def test_publish_to_two_generators_uses_reused_channels_and_distinct_nccl_ports(monkeypatch, tmp_path):
+    base_config = _config(train=_train(ckpt_subdir=str(tmp_path / "rl-ckpt")))
+    generator_configs = [
+        base_config.generator.model_copy(
+            update={"base_url": f"http://127.0.0.1:{18090 + index}"}
+        )
+        for index in range(2)
+    ]
+    fakes = _initialize(
+        _make_service(
+            monkeypatch,
+            tmp_path,
+            config=base_config,
+            generator_configs=generator_configs,
+        )
+    )
+    service = fakes.service
+    inners = [_FakeInnerWeightClient(), _FakeInnerWeightClient()]
+    clients = [VLLMWeightSyncClientAdapter(inner) for inner in inners]
+    engines = [_FakeTransferEngine(), _FakeTransferEngine()]
+    ports: list[int] = []
+    sources: list[object] = []
+
+    def weight_client_factory(generator_config):
+        index = generator_configs.index(generator_config)
+        return clients[index]
+
+    def transfer_factory(*, backend, rank, client, source, generator_config, master_port):
+        index = generator_configs.index(generator_config)
+        ports.append(master_port)
+        sources.append(source)
+        engines[index].client = client
+        return engines[index]
+
+    service._weight_client_factory = weight_client_factory
+    service._transfer_factory = transfer_factory
+
+    version = _run(service.train(_admitted_groups(fakes), expected_version=0))
+    receipt = _run(service.publish_weights(version))
+
+    assert receipt.num_generators == 2
+    assert ports == [29500, 29501]
+    assert sources[0] is sources[1]
+    assert [engine.send_calls for engine in engines] == [1, 1]
+    assert [inner.calls[-1] for inner in inners] == [
+        ("finish_update", "1"),
+        ("finish_update", "1"),
+    ]
+
+    version2 = _run(service.train(_admitted_groups(fakes), expected_version=version))
+    _run(service.publish_weights(version2))
+    assert ports == [29500, 29501]
+    assert len(sources) == 2
+    assert [engine.send_calls for engine in engines] == [2, 2]
+    assert [inner.calls[-1] for inner in inners] == [
+        ("finish_update", "2"),
+        ("finish_update", "2"),
+    ]
+
+    _run(service.close())
+    assert [engine.shutdown_calls for engine in engines] == [1, 1]
+
+
+def test_publish_rejects_version_that_was_not_committed(monkeypatch, tmp_path):
+    fakes = _initialize(_make_service(monkeypatch, tmp_path, num_completed_steps=0))
+    service = fakes.service
+
+    with pytest.raises(StaleVersionError):
+        _run(service.publish_weights(1))  # nothing trained yet
+
+    version = _run(service.train(_admitted_groups(fakes), expected_version=0))
+    with pytest.raises(StaleVersionError):
+        _run(service.publish_weights(version + 1))
+    assert fakes.transfer.send_calls == 0
+
+
+def test_publish_failure_propagates_without_committing(monkeypatch, tmp_path):
+    boom = RuntimeError("nccl rendezvous timeout")
+    fakes = _make_service(monkeypatch, tmp_path, num_completed_steps=0, transfer_fail=boom)
+    _initialize(fakes)
+    service, engine = fakes.service, fakes.engine
+
+    version = _run(service.train(_admitted_groups(fakes), expected_version=0))
+    with pytest.raises(RuntimeError) as exc_info:
+        _run(service.publish_weights(version))
+    assert exc_info.value is boom
+
+    # Nothing committed: engine version unchanged, retry allowed, no latching.
+    assert engine.num_completed_steps == version
+    fakes.transfer.fail = None
+    receipt = _run(service.publish_weights(version))
+    assert receipt.policy_version == version
+    assert fakes.transfer.send_calls == 2
+
+
+# ---------------------------------------------------------------------------
+# publish receipt: bounded ULP monitoring evidence
+# ---------------------------------------------------------------------------
+
+
+class _TinyHFAdapter:
+    """Real-source adapter over the tiny three-tensor fake model (matches the
+    ``model.safetensors.index.json`` universe ``_make_service`` writes)."""
+
+    def to_hf(self, state_dict, *, to_quantized_layout=False):
+        out = {}
+        for key, value in state_dict.items():
+            if key == "block0.weight":
+                out["language_model.block.0.weight"] = value
+            elif key == "block1.weight":
+                out["language_model.block.1.weight"] = value
+            elif key == "vision.weight":
+                out["vision_tower.blocks.0.weight"] = value
+            else:
+                raise ValueError(f"unmapped titan key {key!r}")
+        return out
+
+
+def _real_source_service(monkeypatch, tmp_path, **service_kwargs):
+    """``_make_service`` with the REAL :class:`KimiHFWeightSource` over a tiny
+    fp32 model, so publish receipts carry genuinely computed ULP metrics."""
+    from titaninfra.rl.weights.hf_source import KimiHFWeightSource
+
+    fakes = _make_service(monkeypatch, tmp_path, **service_kwargs)
+    fakes.engine.state_dict_adapter = _TinyHFAdapter()
+    fakes.engine.model_parts = [
+        _FakeModelPart(
+            {
+                "block0.weight": torch.arange(8, dtype=torch.float32) / 100.0,
+                "block1.weight": torch.arange(8, dtype=torch.float32) / 50.0,
+                "vision.weight": torch.zeros(4, 12),
+            }
+        )
+    ]
+    monkeypatch.setattr(_service_module(), "KimiHFWeightSource", KimiHFWeightSource)
+    return fakes
+
+
+def test_publish_receipt_attaches_real_ulp_metrics_across_two_versions(monkeypatch, tmp_path):
+    """Two real publishes over the real monitored source: the first receipt
+    carries the baseline-only manifest, the second carries real deltas, and
+    the receipt consumes the one-shot evidence exactly once."""
+    fakes = _initialize(_real_source_service(monkeypatch, tmp_path))
+    service, engine = fakes.service, fakes.engine
+
+    receipt0 = _run(service.publish_weights(0))  # baseline of the initial weights
+    metrics0 = receipt0.ulp_metrics
+    source = fakes.transfer_factory_calls[0]["source"]
+    assert isinstance(source, KimiHFWeightSource)
+    assert metrics0 is not None
+    assert metrics0["version"] == 1
+    assert metrics0["num_tensors"] == 2
+    assert metrics0["sample_size"] == 1024
+    assert metrics0["delta"]["reason"] == "first_publish_baseline"
+    assert metrics0["lag"]["reason"] is None
+    json.dumps(metrics0)  # receipt evidence must be JSON-safe as-is
+    # One-shot consume: the receipt took the only copy off the source.
+    assert source._ulp._last_metrics is None
+
+    # One optimizer step nudges every fp32 master element; the receipt for
+    # the second publish must show real movement evidence.
+    engine.model_parts[0]._tensors["block0.weight"].add_(1e-4)
+    version = _run(service.train(_admitted_groups(fakes), expected_version=0))
+    assert version == 1
+    receipt1 = _run(service.publish_weights(version))
+    metrics1 = receipt1.ulp_metrics
+    assert metrics1["version"] == 2
+    record = next(
+        tensor for tensor in metrics1["tensors"] if tensor["key"] == "language_model.block.0.weight"
+    )
+    assert record["delta"]["reason"] is None
+    assert record["delta"]["fractions"]["master_changed_fraction"] == 1.0
+    json.dumps(metrics1)
+    # The original NCCL path is untouched: exactly one send per publish.
+    assert fakes.transfer.send_calls == 2
+
+
+def test_publish_receipt_ulp_metrics_none_for_legacy_source(monkeypatch, tmp_path):
+    """Sources without the monitoring seam (legacy fakes) leave the trailing
+    receipt field at its default instead of breaking publish."""
+    fakes = _initialize(_make_service(monkeypatch, tmp_path, num_completed_steps=0))
+    version = _run(fakes.service.train(_admitted_groups(fakes), expected_version=0))
+    receipt = _run(fakes.service.publish_weights(version))
+    assert receipt.ulp_metrics is None
+
+
+def test_publish_consumes_first_replay_ulp_metrics_after_all_replica_sends(monkeypatch, tmp_path):
+    """Two replicas replay the source; receipts retain the first pass of each
+    publish so a later same-weight replay cannot erase the real update delta."""
+    base_config = _config(train=_train(ckpt_subdir=str(tmp_path / "rl-ckpt")))
+    generator_configs = [
+        base_config.generator.model_copy(
+            update={"base_url": f"http://127.0.0.1:{18090 + index}"}
+        )
+        for index in range(2)
+    ]
+    fakes = _real_source_service(
+        monkeypatch, tmp_path, config=base_config, generator_configs=generator_configs
+    )
+    service = fakes.service
+    inners = [_FakeInnerWeightClient(), _FakeInnerWeightClient()]
+    clients = [VLLMWeightSyncClientAdapter(inner) for inner in inners]
+    engines = [_FakeTransferEngine(), _FakeTransferEngine()]
+    sources: list[object] = []
+
+    def weight_client_factory(generator_config):
+        return clients[generator_configs.index(generator_config)]
+
+    def transfer_factory(*, backend, rank, client, source, generator_config, master_port=None):
+        index = generator_configs.index(generator_config)
+        engines[index].client = client
+        engines[index].source = source
+        sources.append(source)
+        return engines[index]
+
+    service._weight_client_factory = weight_client_factory
+    service._transfer_factory = transfer_factory
+    _initialize(fakes)
+
+    version = _run(service.train(_admitted_groups(fakes), expected_version=0))
+    receipt = _run(service.publish_weights(version))
+
+    assert sources[0] is sources[1]
+    assert [engine.send_calls for engine in engines] == [1, 1]
+    metrics = receipt.ulp_metrics
+    assert metrics is not None
+    # The first unconsumed pass is the publish baseline, not replay #2.
+    assert metrics["version"] == 1
+    assert metrics["delta"]["reason"] == "first_publish_baseline"
+    assert sources[0]._ulp._last_metrics is None  # exactly one consume
+
+    # Model a real optimizer update before the next publish; otherwise
+    # no_master_change is correct rather than useful multi-replay evidence.
+    fakes.engine.model_parts[0]._tensors["block0.weight"].add_(1e-4)
+    version2 = _run(service.train(_admitted_groups(fakes), expected_version=version))
+    receipt2 = _run(service.publish_weights(version2))
+    assert [engine.send_calls for engine in engines] == [2, 2]
+    assert receipt2.ulp_metrics["version"] == 3
+    assert receipt2.ulp_metrics["delta"]["reason"] is None
+    assert receipt2.ulp_metrics["delta"]["capture_ratio"] is not None
+
+
+def test_publish_stages_the_server_label_for_the_bare_engine_finish(monkeypatch, tmp_path):
+    """End-to-end through the service with a real adapter over a fake inner:
+    vLLM 0.33.1's NCCL engine finishes bare, so the service stages
+    ``str(version)`` on the client, the bare finish carries it to the server,
+    and a failed round leaves neither receipt nor a stale label."""
+    inner = _FakeInnerWeightClient()
+    adapter = VLLMWeightSyncClientAdapter(inner)
+    boom = RuntimeError("nccl exploded mid-round")
+    fakes = _initialize(_make_service(monkeypatch, tmp_path, weight_client=adapter, transfer_fail=boom))
+    service = fakes.service
+
+    version = _run(service.train(_admitted_groups(fakes), expected_version=0))
+    with pytest.raises(RuntimeError, match="nccl exploded"):
+        _run(service.publish_weights(version))
+    assert adapter.pending_weight_version == "1"  # staged, never finished
+    assert ("finish_update", "1") not in inner.calls
+
+    # The next round stages its own label: the stale one is never forwarded.
+    fakes.transfer.fail = None
+    version2 = _run(service.train(_admitted_groups(fakes), expected_version=1))
+    receipt = _run(service.publish_weights(version2))
+    assert receipt.weight_version == "2"
+    finishes = [call for call in inner.calls if call[0] == "finish_update"]
+    assert finishes == [("finish_update", "2")]  # exactly one finish, fresh label
+    assert adapter.pending_weight_version is None
+
+
+def test_receipt_is_a_frozen_record():
+    receipt = WeightPublishReceipt(
+        policy_version=1,
+        weight_version="1",
+        backend="nccl",
+        num_parameters=3,
+        sender_rank=0,
+        timings={"send_weights_s": 0.1},
+    )
+    assert dataclasses.is_dataclass(receipt)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        receipt.policy_version = 99  # type: ignore[misc]
+    assert StaleVersionError is not None and issubclass(StaleVersionError, RuntimeError)
+    assert issubclass(TrainerStateError, RuntimeError)
+
+
+# ---------------------------------------------------------------------------
+# Weight sync client adapter: bridges titaninfra names onto the official protocol
+# ---------------------------------------------------------------------------
+
+
+def test_weight_sync_client_adapter_maps_official_protocol_names():
+    inner = _FakeInnerWeightClient()
+    adapter = VLLMWeightSyncClientAdapter(inner)
+
+    adapter.init_weight_transfer_engine({"backend": "nccl"})
+    adapter.start_weight_update()
+    adapter.update_weights({"names": ["a"]})
+    adapter.finish_weight_update()
+    adapter.finish_weight_update("3")
+
+    assert inner.calls == [
+        ("init_transfer_engine", {"backend": "nccl"}),
+        ("start_update",),
+        ("update_weights", {"names": ["a"]}),
+        ("finish_update", None),
+        ("finish_update", "3"),
+    ]
+
+
+def test_weight_sync_client_adapter_forwards_errors_unchanged():
+    inner = _FakeInnerWeightClient()
+
+    def explode(update_info):
+        raise ConnectionError("http 500")
+
+    inner.update_weights = explode
+    adapter = VLLMWeightSyncClientAdapter(inner)
+    with pytest.raises(ConnectionError, match="http 500"):
+        adapter.update_weights({"names": []})
+
+
+def test_adapter_stages_no_arg_finish_with_pending_label_and_consumes_it():
+    """vLLM 0.33.1's NCCL engine ends with a bare finish_weight_update(): the
+    adapter forwards exactly the staged pending label, consumes it, and never
+    lets a stale label leak into the next round. No second finish call."""
+    inner = _FakeInnerWeightClient()
+    adapter = VLLMWeightSyncClientAdapter(inner)
+
+    adapter.pending_weight_version = "1"
+    adapter.finish_weight_update()  # the real no-arg engine behavior
+    assert inner.calls[-1] == ("finish_update", "1")
+    assert adapter.pending_weight_version is None  # consumed
+
+    adapter.finish_weight_update()  # next round without staging stays unlabeled
+    assert inner.calls[-1] == ("finish_update", None)
+
+    adapter.pending_weight_version = "7"
+    adapter.finish_weight_update("9")  # an explicit label always wins
+    assert inner.calls[-1] == ("finish_update", "9")
+    assert adapter.pending_weight_version is None
+    finishes = [call for call in inner.calls if call[0] == "finish_update"]
+    assert len(finishes) == 3  # never a second finish per round
+
+
+def test_adapter_failure_leaves_no_stale_label_and_propagates():
+    inner = _FakeInnerWeightClient()
+
+    def explode(weight_version=None):
+        raise ConnectionError("finish exploded")
+
+    inner.finish_update = explode
+    adapter = VLLMWeightSyncClientAdapter(inner)
+    adapter.pending_weight_version = "3"
+    with pytest.raises(ConnectionError, match="finish exploded"):
+        adapter.finish_weight_update()
+    assert adapter.pending_weight_version is None  # consumed, not residual
+
+    inner.finish_update = _FakeInnerWeightClient.finish_update.__get__(inner)
+    adapter.finish_weight_update()  # a clean retry without staging is unlabeled
+    assert inner.calls[-1] == ("finish_update", None)
+
+
+# ---------------------------------------------------------------------------
+# save_checkpoint / resume_state / close
+# ---------------------------------------------------------------------------
+
+
+def test_save_checkpoint_and_resume_state_delegate_to_engine(monkeypatch, tmp_path):
+    fakes = _initialize(_make_service(monkeypatch, tmp_path))
+    service, engine = fakes.service, fakes.engine
+
+    assert _run(service.resume_state())["policy_version"] == 0
+    _run(service.train(_admitted_groups(fakes), expected_version=0))
+    _run(service.save_checkpoint(_barrier_state(1, 2, 1), optimizer_updated=True))
+    assert engine.calls[-1] == ("save_checkpoint", False)
+
+
+# ---------------------------------------------------------------------------
+# Committed-barrier checkpoint semantics (RED: the redesign moves saving out
+# of train() into save_checkpoint(state, *, optimizer_updated=True), which
+# owns the committed sidecar next to the upstream step-N checkpoint)
+# ---------------------------------------------------------------------------
+
+
+def _barrier_state(policy_version: int, data_cursor: int, step_serial: int) -> dict:
+    """The controller-owned barrier payload handed to save_checkpoint."""
+    return {
+        "schema_version": 1,
+        "state": "committed",
+        "policy_version": policy_version,
+        "data_cursor": data_cursor,
+        "step_serial": step_serial,
+        "totals": {"accepted": 4, "excluded": 0, "pending": 0},
+    }
+
+
+def _sidecar_path(ckpt_root: str, step: int) -> Path:
+    return Path(ckpt_root) / f"step-{step}" / "rl_state.json"
+
+
+def _write_sidecar(ckpt_root: str, step: int, payload: dict) -> Path:
+    path = _sidecar_path(ckpt_root, step)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return path
+
+
+def _read_sidecar(ckpt_root: str, step: int) -> dict:
+    return json.loads(_sidecar_path(ckpt_root, step).read_text(encoding="utf-8"))
+
+
+def _resumed_service(monkeypatch, tmp_path, *, step: int, sidecar: dict, restored_resume: dict):
+    """A service whose fake engine restores from step-N: on-disk committed
+    sidecar plus the mirrored value the checkpointer restores."""
+    ckpt_root = str(tmp_path / "rl-ckpt")
+    _write_sidecar(ckpt_root, step, sidecar)
+    return _make_service(
+        monkeypatch,
+        tmp_path,
+        num_completed_steps=step,
+        restored_resume=restored_resume,
+    )
+
+
+def test_train_does_not_checkpoint_inside_the_step(monkeypatch, tmp_path):
+    """train() = forward/backward + optim_step + version advance only. The
+    committed sidecar appears solely when the controller transaction completes
+    and the owner calls save_checkpoint — never as a side effect of the step."""
+    fakes = _initialize(_make_service(monkeypatch, tmp_path))
+
+    version = _run(fakes.service.train(_admitted_groups(fakes), expected_version=0))
+
+    assert version == 1
+    assert not any(c[0] == "save_checkpoint" for c in fakes.engine.calls)
+    assert not list(Path(fakes.ckpt_root).rglob("rl_state.json"))
+
+
+def test_half_update_after_train_leaves_no_committed_sidecar(monkeypatch, tmp_path):
+    """Controller view of the half-update: train() produced a new version but
+    the transaction died before save_checkpoint. Resume must not see v1 as
+    committed — no engine save happened and no sidecar exists."""
+    fakes = _initialize(_make_service(monkeypatch, tmp_path))
+    _run(fakes.service.train(_admitted_groups(fakes), expected_version=0))
+    # The publish/verify leg fails here in the real transaction; nothing saves.
+
+    assert not any(c[0] == "save_checkpoint" for c in fakes.engine.calls)
+    assert not list(Path(fakes.ckpt_root).rglob("rl_state.json"))
+
+
+def test_save_checkpoint_committed_barrier_writes_sidecar_beside_step_checkpoint(
+    monkeypatch, tmp_path
+):
+    """optimizer_updated=True: engine.save_checkpoint first (the real step-N
+    directory appears), then the sidecar lands atomically inside it — temp
+    file + os.replace, no residue."""
+    fakes = _initialize(_make_service(monkeypatch, tmp_path))
+    _run(fakes.service.train(_admitted_groups(fakes), expected_version=0))  # v1, unsaved
+    state = _barrier_state(policy_version=1, data_cursor=2, step_serial=1)
+
+    _run(fakes.service.save_checkpoint(state, optimizer_updated=True))
+
+    assert ("save_checkpoint", False) in fakes.engine.calls
+    step_dir = Path(fakes.ckpt_root) / "step-1"
+    assert sorted(p.name for p in step_dir.iterdir()) == ["rl_state.json"]
+    sidecar = _read_sidecar(fakes.ckpt_root, 1)
+    for key, value in state.items():
+        assert sidecar[key] == value
+    assert sidecar["schema_version"] == 1
+
+
+def test_save_checkpoint_writes_joint_state_into_mirrored_resume_before_engine_save(
+    monkeypatch, tmp_path
+):
+    """The barrier payload is persisted WITH the model checkpoint: the fake
+    snapshots the mirrored value at engine-save time and must see the joint
+    state, not a bare version number."""
+    fakes = _initialize(_make_service(monkeypatch, tmp_path))
+    _run(fakes.service.train(_admitted_groups(fakes), expected_version=0))
+    state = _barrier_state(policy_version=1, data_cursor=2, step_serial=1)
+
+    _run(fakes.service.save_checkpoint(state, optimizer_updated=True))
+
+    assert fakes.engine.saved_resume_values[-1] == state
+
+
+def test_save_checkpoint_empty_step_updates_sidecar_without_rewriting_model(
+    monkeypatch, tmp_path
+):
+    """optimizer_updated=False with N>0: an empty (vacuous) step advances the
+    joint state but must not rewrite the model checkpoint."""
+    fakes = _initialize(_make_service(monkeypatch, tmp_path))
+    _run(fakes.service.train(_admitted_groups(fakes), expected_version=0))
+    _run(fakes.service.save_checkpoint(_barrier_state(1, 2, 1), optimizer_updated=True))
+    saves_before = [c for c in fakes.engine.calls if c[0] == "save_checkpoint"]
+
+    _run(fakes.service.save_checkpoint(_barrier_state(1, 4, 2), optimizer_updated=False))
+
+    saves_after = [c for c in fakes.engine.calls if c[0] == "save_checkpoint"]
+    assert saves_after == saves_before  # the model was not rewritten
+    sidecar = _read_sidecar(fakes.ckpt_root, 1)
+    assert sidecar["policy_version"] == 1
+    assert sidecar["data_cursor"] == 4
+    assert sidecar["step_serial"] == 2
+    assert sidecar["schema_version"] == 1
+
+
+def test_save_checkpoint_engine_failure_writes_no_sidecar_and_propagates(monkeypatch, tmp_path):
+    """A failed engine save must not produce a sidecar — no fake commit."""
+    fakes = _initialize(_make_service(monkeypatch, tmp_path))
+    _run(fakes.service.train(_admitted_groups(fakes), expected_version=0))
+    boom = RuntimeError("disk full during dcp save")
+    fakes.engine.fail_save = boom
+
+    with pytest.raises(RuntimeError) as exc_info:
+        _run(
+            fakes.service.save_checkpoint(
+                _barrier_state(1, 2, 1), optimizer_updated=True
+            )
+        )
+    assert exc_info.value is boom
+    assert not list(Path(fakes.ckpt_root).rglob("rl_state.json"))
+
+
+def test_save_checkpoint_writes_sidecar_only_on_rank0(monkeypatch, tmp_path):
+    """Every trainer rank joins the engine save (the DCP collective), but only
+    rank 0 writes the committed sidecar."""
+    monkeypatch.setenv("RANK", "1")
+    fakes = _initialize(_make_service(monkeypatch, tmp_path))
+    _run(fakes.service.train(_admitted_groups(fakes), expected_version=0))
+
+    _run(fakes.service.save_checkpoint(_barrier_state(1, 2, 1), optimizer_updated=True))
+
+    assert ("save_checkpoint", False) in fakes.engine.calls
+    assert not list(Path(fakes.ckpt_root).rglob("rl_state.json"))
+
+
+def test_initialize_restores_joint_state_from_committed_sidecar(monkeypatch, tmp_path):
+    """Resume at step-N reads step-N/rl_state.json and exposes it via
+    resume_state(); the mirrored restored version and the sidecar agree."""
+    sidecar = {
+        "state": "committed",
+        "policy_version": 2,
+        "data_cursor": 4,
+        "step_serial": 2,
+        "totals": {"accepted": 8, "excluded": 0, "pending": 0},
+        "schema_version": 1,
+    }
+    fakes = _resumed_service(
+        monkeypatch,
+        tmp_path,
+        step=2,
+        sidecar=sidecar,
+        restored_resume={"policy_version": 2},
+    )
+    _initialize(fakes)
+
+    resumed = _run(fakes.service.resume_state())
+    assert resumed["state"] == "committed"
+    assert resumed["policy_version"] == 2
+    assert resumed["data_cursor"] == 4
+    assert resumed["step_serial"] == 2
+    assert resumed["totals"] == {"accepted": 8, "excluded": 0, "pending": 0}
+    assert resumed["schema_version"] == 1
+
+
+def test_initialize_fails_loud_when_committed_sidecar_is_missing(monkeypatch, tmp_path):
+    """A candidate checkpoint without its committed sidecar must not be treated
+    as a committed barrier — refuse instead of resuming into ambiguity."""
+    fakes = _make_service(
+        monkeypatch,
+        tmp_path,
+        num_completed_steps=2,
+        restored_resume={"policy_version": 2},
+    )
+
+    with pytest.raises(TrainerStateError, match="rl_state"):
+        _run(fakes.service.initialize())
+
+
+def test_initialize_fails_loud_when_sidecar_conflicts_with_restored_version(
+    monkeypatch, tmp_path
+):
+    """Sidecar and mirrored state disagree about the committed version: the
+    checkpoint is internally inconsistent — fail loudly."""
+    fakes = _resumed_service(
+        monkeypatch,
+        tmp_path,
+        step=2,
+        sidecar=_barrier_state(policy_version=1, data_cursor=2, step_serial=1),
+        restored_resume={"policy_version": 2},
+    )
+
+    with pytest.raises(TrainerStateError, match="policy_version"):
+        _run(fakes.service.initialize())
+
+
+def test_initialize_fresh_run_returns_zero_joint_state(monkeypatch, tmp_path):
+    """A fresh run (engine at step 0, no sidecar) exposes the zero joint
+    state instead of restored garbage."""
+    fakes = _initialize(_make_service(monkeypatch, tmp_path))
+
+    resumed = _run(fakes.service.resume_state())
+    assert resumed["state"] == "committed"
+    assert resumed["policy_version"] == 0
+    assert resumed["data_cursor"] == 0
+    assert resumed["step_serial"] == 0
+    assert resumed["totals"] == {"accepted": 0, "excluded": 0, "pending": 0}
+    assert resumed["schema_version"] == 1
+
+
+def test_close_is_idempotent_and_never_tears_down_the_process_group(monkeypatch, tmp_path):
+    destroyed: list[tuple] = []
+
+    def _record_destroy(*args, **kwargs):
+        destroyed.append((args, kwargs))
+
+    monkeypatch.setattr("torch.distributed.destroy_process_group", _record_destroy)
+    fakes = _initialize(_make_service(monkeypatch, tmp_path))
+    service, engine, transfer = fakes.service, fakes.engine, fakes.transfer
+
+    _run(service.train(_admitted_groups(fakes), expected_version=0))
+    _run(service.publish_weights(1))
+
+    _run(service.close())
+    _run(service.close())  # idempotent: a second close is a no-op
+
+    assert engine.closed == 1
+    assert transfer.shutdown_calls == 1
+    assert destroyed == []
+
+    with pytest.raises(TrainerStateError):
+        _run(service.train(_admitted_groups(fakes), expected_version=1))
+
+
+def test_close_before_initialize_is_a_safe_no_op(monkeypatch, tmp_path):
+    fakes = _make_service(monkeypatch, tmp_path)
+    assert _run(fakes.service.close()) is None
+    assert fakes.engine.calls == []
+
+
+# ---------------------------------------------------------------------------
+# release_unused_memory(): real per-rank CUDA counters around empty_cache
+# ---------------------------------------------------------------------------
+
+
+def _release_stats(
+    *,
+    allocated_before: int = 70,
+    reserved_before: int = 74,
+    allocated_after: int = 70,
+    reserved_after: int = 60,
+    released_reserved: int = 14,
+) -> dict:
+    """Canned per-rank manifest in the shape the service reports."""
+    return {
+        "allocated_before": allocated_before,
+        "reserved_before": reserved_before,
+        "allocated_after": allocated_after,
+        "reserved_after": reserved_after,
+        "released_reserved": released_reserved,
+    }
+
+
+def test_release_unused_memory_reports_before_after_and_released_counts(monkeypatch, tmp_path):
+    """The service surfaces this rank's real before/after counters verbatim.
+    The synchronous helper is the narrow test seam (monkeypatched per test,
+    never module-global state)."""
+    calls: list[str] = []
+
+    def fake_release():
+        calls.append("release")
+        return _release_stats()
+
+    module = _service_module()
+    monkeypatch.setattr(module, "_release_unused_cuda_memory", fake_release)
+    fakes = _initialize(_make_service(monkeypatch, tmp_path))
+
+    result = _run(fakes.service.release_unused_memory())
+
+    assert result == _release_stats()
+    assert calls == ["release"]  # exactly one release per call
+
+
+def test_release_unused_memory_requires_initialized_and_not_closed(monkeypatch, tmp_path):
+    fakes = _make_service(monkeypatch, tmp_path)
+
+    with pytest.raises(TrainerStateError):
+        _run(fakes.service.release_unused_memory())
+
+    _initialize(fakes)
+    _run(fakes.service.close())
+    with pytest.raises(TrainerStateError):
+        _run(fakes.service.release_unused_memory())
+
+
+def test_release_unused_cuda_memory_helper_reads_real_torch_counters(monkeypatch):
+    """The un-faked helper reads torch.cuda counters around empty_cache. On a
+    CUDA-less host torch truthfully reports zero; a CUDA host supplies the same
+    explicit LOCAL_RANK mapping as the real actor launcher."""
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    stats = _service_module()._release_unused_cuda_memory()
+
+    assert list(stats) == [
+        "allocated_before",
+        "reserved_before",
+        "allocated_after",
+        "reserved_after",
+        "released_reserved",
+    ]
+    assert all(isinstance(value, int) and not isinstance(value, bool) for value in stats.values())
+    assert stats["released_reserved"] == stats["reserved_before"] - stats["reserved_after"]
+    if not torch.cuda.is_available():
+        assert all(value == 0 for value in stats.values())
+
+
+def test_release_unused_cuda_memory_targets_the_local_rank_device(monkeypatch):
+    from contextlib import nullcontext
+
+    module = _service_module()
+    monkeypatch.setattr(module, "_get_local_device", lambda: "cuda:1", raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    entered = []
+    reads = []
+
+    def device_context(device):
+        entered.append(device)
+        return nullcontext()
+
+    monkeypatch.setattr(torch.cuda, "device", device_context)
+    monkeypatch.setattr(
+        torch.cuda,
+        "memory_allocated",
+        lambda device=None: reads.append(("allocated", device)) or 0,
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "memory_reserved",
+        lambda device=None: reads.append(("reserved", device)) or 0,
+    )
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+    module._release_unused_cuda_memory()
+
+    assert entered == ["cuda:1"]
+    assert reads == [
+        ("allocated", "cuda:1"),
+        ("reserved", "cuda:1"),
+        ("allocated", "cuda:1"),
+        ("reserved", "cuda:1"),
+    ]
+
+
+def test_release_unused_memory_logs_the_release(monkeypatch, tmp_path, caplog):
+    monkeypatch.setattr(_service_module(), "_release_unused_cuda_memory", _release_stats)
+    fakes = _initialize(_make_service(monkeypatch, tmp_path))
+
+    with caplog.at_level(logging.INFO, logger="titaninfra.rl.services.trainer"):
+        _run(fakes.service.release_unused_memory())
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("released unused CUDA memory" in message for message in messages)
+
+
+# ---------------------------------------------------------------------------
+# Logprob ULP diagnostics: observer wiring, pre-optim drain, passthrough
+# ---------------------------------------------------------------------------
+
+
+class _FakeULPInnerLoss:
+    """Engine-side loss_fn stand-in for the diagnostics integration tests.
+
+    Mirrors the upstream loss surface the observer relies on: a
+    ``global_vocab_size`` attribute and a ``(pred, labels, **loss_kwargs)``
+    call contract returning the step loss and metrics.
+    """
+
+    def __init__(self, global_vocab_size: int = 17):
+        self.global_vocab_size = global_vocab_size
+        self.calls: list[tuple] = []
+
+    def __call__(self, pred, labels, **loss_kwargs):
+        self.calls.append((pred, labels, loss_kwargs))
+        return torch.tensor(1.0), {"loss/mean": torch.tensor(0.5)}
+
+
+def _ulp_config(tmp_path, **diagnostic_updates):
+    config = _config(train=_train(ckpt_subdir=str(tmp_path / "rl-ckpt")))
+    if diagnostic_updates:
+        config = config.model_copy(
+            update={"diagnostics": config.diagnostics.model_copy(update=diagnostic_updates)}
+        )
+    return config
+
+
+def _ulp_payloads(tokens_per_group: int = 5) -> list[dict]:
+    """One pred/labels/loss_kwargs leaf payload per admitted group (2 groups)."""
+    vocab = 17
+    payloads = []
+    for group in range(_NUM_PROMPTS):
+        generator = torch.Generator().manual_seed(100 + group)
+        pred = torch.randn(tokens_per_group, vocab, generator=generator)
+        labels = torch.randint(0, vocab, (tokens_per_group,), generator=generator)
+        behavior = -torch.nn.functional.cross_entropy(pred, labels, reduction="none")
+        if group == 1:
+            behavior[0] = float("nan")  # non-finite behavior drops out
+        payloads.append(
+            {
+                "pred": pred,
+                "labels": labels,
+                "loss_kwargs": {
+                    "generator_logprobs": behavior,
+                    "temperature": torch.ones(tokens_per_group),
+                    "advantages": torch.ones(tokens_per_group),
+                    "loss_mask": torch.ones(tokens_per_group, dtype=torch.bool),
+                },
+            }
+        )
+    return payloads
+
+
+def test_logprob_ulp_disabled_keeps_the_original_path_verbatim(monkeypatch, tmp_path):
+    """Default diagnostics: no wrapper is installed, engine.loss_fn stays the
+    object the engine factory produced, and the step manifest carries no
+    diagnostics key and pays no observer overhead."""
+    inner = _FakeULPInnerLoss()
+    fakes = _initialize(
+        _make_service(
+            monkeypatch,
+            tmp_path,
+            config=_ulp_config(tmp_path),
+            engine_loss_fn=inner,
+            microbatch_payloads=_ulp_payloads(),
+        )
+    )
+    engine = fakes.engine
+    assert engine.loss_fn is inner
+
+    result = _run(fakes.service.train_with_metrics(_admitted_groups(fakes), expected_version=0))
+
+    assert result.policy_version == 1
+    assert "diagnostics/logprob_ulp" not in result.metrics
+    # The engine's own loss is driven directly (one call per microbatch
+    # leaf): no wrapper was interposed, nothing was drained.
+    assert engine.loss_fn is inner
+    assert engine.loss_fn_calls == 2
+    assert engine.drains_at_optim == [None]
+
+
+def test_initialize_wraps_engine_loss_fn_when_logprob_ulp_enabled(monkeypatch, tmp_path):
+    from titaninfra.rl.loss_observer import LogprobULPObserver
+
+    inner = _FakeULPInnerLoss()
+    fakes = _initialize(
+        _make_service(
+            monkeypatch,
+            tmp_path,
+            config=_ulp_config(tmp_path, logprob_ulp=True),
+            engine_loss_fn=inner,
+            microbatch_payloads=_ulp_payloads(),
+        )
+    )
+    engine, service = fakes.engine, fakes.service
+
+    assert isinstance(engine.loss_fn, LogprobULPObserver)
+    assert engine.loss_fn.inner is inner  # compositional wrap, inner untouched
+    assert service._logprob_observer is engine.loss_fn
+    # Wrapping replaces the instance attribute AFTER engine.initialize, like
+    # the eager _forward_backward_body contract requires.
+    kinds = [c[0] for c in engine.calls]
+    _assert_ordered_subsequence(kinds, ["initialize", "load_checkpoint"])
+
+
+def test_initialize_wraps_inner_loss_when_chunked_logits_are_enabled(monkeypatch, tmp_path):
+    from titaninfra.rl.loss_observer import LogprobULPObserver
+
+    config = _ulp_config(tmp_path, logprob_ulp=True)
+    config = config.model_copy(
+        update={
+            "algorithm": config.algorithm.model_copy(
+                update={"num_loss_chunks": 8}
+            )
+        }
+    )
+    inner = _FakeULPInnerLoss()
+    outer = SimpleNamespace(loss_fn=inner)
+    fakes = _initialize(
+        _make_service(
+            monkeypatch,
+            tmp_path,
+            config=config,
+            engine_loss_fn=outer,
+        )
+    )
+
+    assert fakes.engine.loss_fn is outer
+    assert isinstance(outer.loss_fn, LogprobULPObserver)
+    assert outer.loss_fn.inner is inner
+
+
+def test_train_with_metrics_drains_logprob_ulp_before_the_optimizer_commits(monkeypatch, tmp_path):
+    """The real TrainStepResult carries the full-step manifest; the drain ran
+    after forward_backward and before optim_step, and the non-finite behavior
+    token was excluded by the effective mask."""
+    fakes = _initialize(
+        _make_service(
+            monkeypatch,
+            tmp_path,
+            config=_ulp_config(tmp_path, logprob_ulp=True),
+            engine_loss_fn=_FakeULPInnerLoss(),
+            microbatch_payloads=_ulp_payloads(),
+        )
+    )
+    engine, service = fakes.engine, fakes.service
+
+    result = _run(service.train_with_metrics(_admitted_groups(fakes), expected_version=0))
+
+    assert result.policy_version == 1
+    manifest = result.metrics["diagnostics/logprob_ulp"]
+    # 2 groups x 5 tokens - 1 non-finite behavior = 9 compared tokens; the
+    # behavior was the exact cross-entropy recompute, so all 9 are exact.
+    assert manifest["count"] == 9
+    assert manifest["exact_fraction"] == 1.0
+    json.dumps(result.metrics)
+    # The engine really drove the wrapped loss once per microbatch, and the
+    # drain happened BEFORE the optimizer committed (one drain recorded).
+    assert engine.loss_fn_calls == 2
+    assert engine.drains_at_optim == [1]
+    assert service._logprob_observer.num_observations == 0  # drained, not leaked
+
+
+def test_logprob_ulp_failed_step_observations_do_not_leak_into_retry(monkeypatch, tmp_path):
+    fakes = _initialize(
+        _make_service(
+            monkeypatch,
+            tmp_path,
+            config=_ulp_config(tmp_path, logprob_ulp=True),
+            engine_loss_fn=_FakeULPInnerLoss(),
+            microbatch_payloads=_ulp_payloads(),
+        )
+    )
+    engine, service = fakes.engine, fakes.service
+    forward_backward = engine.forward_backward
+
+    def fail_after_loss(**kwargs):
+        forward_backward(**kwargs)
+        raise RuntimeError("forward failed after producing loss observations")
+
+    engine.forward_backward = fail_after_loss
+    with pytest.raises(RuntimeError, match="after producing"):
+        _run(service.train_with_metrics(_admitted_groups(fakes), expected_version=0))
+    assert service._logprob_observer.num_observations == 2
+    assert engine.num_completed_steps == 0
+
+    engine.forward_backward = forward_backward
+    result = _run(service.train_with_metrics(_admitted_groups(fakes), expected_version=0))
+
+    assert result.metrics["diagnostics/logprob_ulp"]["count"] == 9
+    assert service._logprob_observer.num_observations == 0
+
+
+def test_logprob_ulp_missing_observation_fails_loud_without_advancing(monkeypatch, tmp_path):
+    """No observation stashed (the engine never invoked the wrapped loss) must
+    drain loud: the error propagates before optim_step, the version stays,
+    and the batch is released."""
+    fakes = _initialize(
+        _make_service(
+            monkeypatch,
+            tmp_path,
+            config=_ulp_config(tmp_path, logprob_ulp=True),
+            engine_loss_fn=_FakeULPInnerLoss(),  # engine never calls it: no leaves
+        )
+    )
+    service, engine, batcher = fakes.service, fakes.engine, fakes.batcher
+
+    with pytest.raises(RuntimeError, match="no observation"):
+        _run(service.train_with_metrics(_admitted_groups(fakes), expected_version=0))
+
+    assert engine.num_completed_steps == 0
+    assert [c[0] for c in engine.calls].count("optim_step") == 0
+    assert batcher.released == 1
+    with pytest.raises(StaleVersionError):
+        _run(service.train(_admitted_groups(fakes), expected_version=1))
+
+
+def test_logprob_ulp_rejects_pp_engines_loudly(monkeypatch, tmp_path):
+    """P2 is non-PP: with pipeline parallelism the schedule binds the loss at
+    initialize and would replay a stale observation, so enabling the
+    diagnostics on a pp>1 engine fails at initialize time."""
+    fakes = _make_service(
+        monkeypatch,
+        tmp_path,
+        config=_ulp_config(tmp_path, logprob_ulp=True),
+        engine_loss_fn=_FakeULPInnerLoss(),
+        engine_pp=2,
+    )
+
+    with pytest.raises(TrainerStateError, match="pp"):
+        _run(fakes.service.initialize())
+    assert fakes.engine.loss_fn_calls == 0
+
+
+def test_logprob_ulp_requires_a_loss_fn_on_the_engine(monkeypatch, tmp_path):
+    fakes = _make_service(
+        monkeypatch,
+        tmp_path,
+        config=_ulp_config(tmp_path, logprob_ulp=True),
+        engine_loss_fn=None,
+    )
+
+    with pytest.raises(TrainerStateError, match="loss_fn"):
+        _run(fakes.service.initialize())
+
+
+def test_build_weight_source_passes_through_the_configured_ulp_sample_size(monkeypatch, tmp_path):
+    """diagnostics.weight_ulp_sample_size (default 1024) reaches
+    KimiHFWeightSource verbatim."""
+    default_fakes = _initialize(
+        _make_service(monkeypatch, tmp_path, config=_ulp_config(tmp_path))
+    )
+    _run(default_fakes.service.publish_weights(0))
+    assert default_fakes.transfer_factory_calls[0]["source"].kwargs["ulp_sample_size"] == 1024
+
+    sized_fakes = _initialize(
+        _make_service(
+            monkeypatch,
+            tmp_path,
+            config=_ulp_config(tmp_path, weight_ulp_sample_size=64),
+        )
+    )
+    _run(sized_fakes.service.publish_weights(0))
+    assert sized_fakes.transfer_factory_calls[0]["source"].kwargs["ulp_sample_size"] == 64
+
+
+def test_default_loss_config_wraps_grpo_in_upstream_chunked_loss():
+    from torchtitan.components.loss import ChunkedLossWrapper
+    from torchtitan.rl.trainer.losses.grpo import GRPOLoss
+
+    from titaninfra.rl.services.trainer import _default_loss_config
+
+    algorithm = _config().algorithm
+    plain = _default_loss_config(algorithm, global_vocab_size=163840)
+    assert isinstance(plain, GRPOLoss.Config)
+
+    chunked = _default_loss_config(
+        algorithm.model_copy(update={"num_loss_chunks": 8}),
+        global_vocab_size=163840,
+    )
+    assert isinstance(chunked, ChunkedLossWrapper.Config)
+    assert chunked.num_chunks == 8
+    assert isinstance(chunked.loss_fn, GRPOLoss.Config)
+    assert chunked.loss_fn.global_vocab_size == 163840
+    assert chunked.loss_fn.clip_eps == algorithm.clip_epsilon
+
+
+def test_optimizer_builder_calls_match_the_public_signature():
+    """RL and Pretrain callers must agree with the actual helper signature."""
+    import inspect
+
+    from titaninfra.engine._pretrain_helpers import _build_optimizer_config
+
+    assert tuple(inspect.signature(_build_optimizer_config).parameters) == (
+        "train_config",
+        "param_groups",
+    )
+    paths = (
+        _service_source_path(),
+        _service_source_path().parents[2] / "engine" / "_pretrain_helpers.py",
+    )
+    calls = 0
+    for path in paths:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            if isinstance(node.func, ast.Name) and node.func.id == "_build_optimizer_config":
+                assert len(node.args) == 2 and not node.keywords, (
+                    f"{path}:{node.lineno} does not use the two-argument optimizer builder"
+                )
+                calls += 1
+    assert calls == 2
+
+
+def test_checkpoint_manager_config_accepts_every_rl_factory_keyword():
+    """Execute the pinned Config constructor with every keyword used by RL."""
+    from torchtitan.components.checkpointer import CheckpointManager
+
+    tree = ast.parse(_service_source_path().read_text(encoding="utf-8"), filename="trainer.py")
+    factory = _function_node(tree, "_default_engine_factory")
+    values = {
+        "folder": "/outputs/rl-checkpoints",
+        "interval": 1,
+        "keep_latest_k": 2,
+        "initial_load_path": None,
+        "initial_load_in_hf": False,
+        "initial_load_model_only": False,
+        "load_step": -1,
+        "exclude_from_loading": [],
+        "async_mode": "disabled",
+        "last_save_model_only": False,
+        "last_save_in_hf": False,
+        "export_dtype": "float32",
+        "enable_first_step_checkpoint": False,
+    }
+    for node in ast.walk(factory):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        if node.func.attr != "Config" or not isinstance(node.func.value, ast.Name):
+            continue
+        if node.func.value.id != "CheckpointManager":
+            continue
+        kwargs = {keyword.arg: values.get(keyword.arg) for keyword in node.keywords}
+        CheckpointManager.Config(**kwargs)
+        return
+    raise AssertionError("CheckpointManager.Config call not found in the RL engine factory")
+
+
+def test_engine_factory_disables_accelerator_graphs_for_diagnostics_chunked_loss_and_replay():
+    """ULP, per-chunk backward and replay consumption all require eager execution."""
+    tree = ast.parse(_service_source_path().read_text(encoding="utf-8"), filename="trainer.py")
+    factory = _function_node(tree, "_default_engine_factory")
+    for node in ast.walk(factory):
+        if isinstance(node, ast.keyword) and node.arg == "disable_accelerator_graphs":
+            assert isinstance(node.value, ast.BoolOp) and isinstance(
+                node.value.op, ast.Or
+            ), "disable_accelerator_graphs must combine all eager-only conditions"
+            expression = ast.dump(node.value)
+            for feature in ("logprob_ulp", "num_loss_chunks", "expert_replay"):
+                assert feature in expression
+            return
+    raise AssertionError("disable_accelerator_graphs not wired in the real engine factory")
+
+
+# ---------------------------------------------------------------------------
+# Reserved remote acceptance (never runs on CPU)
+# ---------------------------------------------------------------------------
+
+REMOTE_PUBLISH_CASE_ID = "P0-TRAINER-SERVICE-PUBLISH"
+
+
+@pytest.mark.skip(
+    reason=(
+        f"{REMOTE_PUBLISH_CASE_ID} is reserved for the real dev node "
+        "(4xGPU, 2 trainer ranks EP=2+FSDP, native vLLM 0.33.1 on GPU0). "
+        "The CPU suite must not pretend to publish real Kimi weights."
+    )
+)
+def test_real_two_trainer_ranks_publish_remote_case():
+    """Remote-only acceptance reservation for TrainerService.publish_weights.
+
+    Preconditions (run by the external GPU smoke harness in a later round):
+    torchrun with 2 trainer ranks building the upstream ``kimi_k2_7/Kimi-VL-A3B`` spec
+    (EP=2, dp_shard=-1) from the pinned HF revision, a real native-vLLM 0.33.1
+    server with ``--weight-transfer-config '{"backend":"nccl"}'``, and the HF
+    checkpoint on disk.
+
+    Assertions (design doc §7.3/§7.4, plan Task 5):
+    * initialize() loads the real HF weights as policy 0 on both ranks;
+    * one train() performs exactly one optimizer step and save_checkpoint;
+    * publish_weights(1) runs the official ``send_weights`` on BOTH ranks
+      (non-sender joins the collectives) and returns receipts whose
+      ``weight_version`` is ``"1"`` only after the server-side
+      ``finish_weight_update("1")`` succeeded;
+    * the server /weight_checker compare plus a fixed-prompt logprob probe
+      confirm the weights actually switched (v0 vs v1 fixed-output diff).
+    """
+    raise AssertionError("reserved remote case must be implemented and run on the node")

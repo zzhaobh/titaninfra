@@ -8,7 +8,7 @@
 
 **以弹性数据流为核心的全栈 LM 模型开发框架。**
 
-我们做 TitanInfra，是为了让大模型训练数据更容易组合、扩展和恢复。我们基于 TorchTitan 统一 Pretrain、SFT 和 CPT，让你可以保留模型与分布式策略，灵活调整文本流、消息流、packing、混合方式和 checkpoint。我们的自研 RL 模式仍在开发中，目前尚未提供公开 API。
+我们做 TitanInfra，是为了让大模型训练数据更容易组合、扩展和恢复。我们基于 TorchTitan 统一 Pretrain、SFT 和 CPT，让你可以保留模型与分布式策略，灵活调整文本流、消息流、packing、混合方式和 checkpoint。**1.2.0 新增：** 首个原生、以 message 为核心、严格同步的 GRPO RL 模块已在 `titaninfra.rl` 下公开，取代 legacy externally backed RL engine——见 [RL 指南](docs/zh-CN/rl.md)。
 
 ## 项目目标
 
@@ -211,6 +211,7 @@ Trainer → DCP checkpoint → 恢复训练或导出 HF
 | **Message 系统** | 训练原生 rich blocks、loss mask、history policy、thinking/effort、tools 和 HF/IR 转换。 | `data/schema.py`、`sft/dispatch.py`、`sft/message_converter.py`、[Message 完整规范](docs/zh-CN/message-system.md) |
 | **多模态数据** | Lance/图像解码、patch/token 估算、decode pool 和多模态 collate。 | `titaninfra/data/multimodal/` |
 | **训练引擎** | Pretrain、SFT、CPT 共用一套模型、优化器、checkpoint 和 data-loader 装配。 | `titaninfra/trainer.py`、`engine/pretrain.py`、`engine/train_step.py` |
+| **RL 训练** | 原生、以 message 为核心、严格同步的 GRPO：类型化 recipe、函数式环境/rubric、Monarch + vLLM rollout、NCCL 权重发布、committed-barrier DCP 恢复。 | `titaninfra/rl/`、[RL 指南](docs/zh-CN/rl.md) |
 | **模型注册** | 家族配置、attention/model 实现、sharding 和 HF/DCP adapter。 | `titaninfra/models/`、`engine/pretrain.py::_load_model_spec` |
 | **分布式运行时** | FSDP2/HSDP、TP/CP/EP 声明、编译和上游兼容层。 | `titaninfra/distributed/` |
 | **自研 kernels** | 可选 GPU kernel，提供注册、接入、parity 校验和回退路径。 | `titaninfra/kernels/` |
@@ -255,6 +256,12 @@ Trainer → DCP checkpoint → 恢复训练或导出 HF
 |---|---|---|
 | [Pretrain](examples/pretrain.py) | 两路文本 MDS，`proportion=0.7/0.3`，硬截断，100K steps，bf16 计算 + fp32 master/state。 | `python examples/pretrain.py` |
 | [SFT](examples/sft.py) | Qwen3 原生消息编码，`repeat=3.0`，完整样本 packing，三轮训练，fp32 master/state。 | `python examples/sft.py` |
+
+原生 GRPO RL recipe 位于 `examples/rl/`：[kimi_math.py](examples/rl/kimi_math.py) 与
+[kimi_openmath16.py](examples/rl/kimi_openmath16.py)。与 Pretrain/SFT recipe 一样，它们可
+安全导入并通过无参 `build_config()` 工厂在 CPU 上构造冻结配置；真实运行需要 GPU。RL 是独立的
+公开 API（`from titaninfra.rl import RLConfig, RLTrainer, RLResult, GRPOConfig`），支持矩阵
+较窄——见 [RL 指南](docs/zh-CN/rl.md)。
 
 运行前请替换中性的 `/data/...`、`/models/...` 和 `/outputs/...` 路径。[训练指南](docs/zh-CN/training.md) 逐步说明数据转换、全部必填字段、启动、checkpoint 恢复与 HF 导出。
 
@@ -421,9 +428,9 @@ from titaninfra import (
 
 ## 当前范围与未来方向
 
-- **当前可用：** Pretrain、SFT、CPT、文本/消息流、MDS 转换、DCP/HF 转换、FSDP2/TP/CP/EP 配置、监控和 checkpoint 恢复。
+- **当前可用：** Pretrain、SFT、CPT、原生同步 GRPO RL（1.2.0，固定 `kimi_k2_7/Kimi-VL-A3B` 支持矩阵——见 [RL 指南](docs/zh-CN/rl.md)）、文本/消息流、MDS 转换、DCP/HF 转换、FSDP2/TP/CP/EP 配置、监控和 checkpoint 恢复。
 - **模型注册：** Qwen3、Qwen2.5、Llama3、DeepSeek V3/V4、GPT-OSS、Gemma4、Qwen3.5 和 Kimi-VL 配置；其他家族可通过 TorchTitan fallback 接入。
-- **当前不包含：** Pipeline Parallelism 不在当前支持范围内。**self-developed RL** 模式仍在开发中，其 API、引擎和 recipe 将在成熟后开放，当前仅保留扩展位置。
+- **当前不包含：** Pipeline Parallelism 不在当前支持范围内。RL 方面：多轮或 agentic 训练、prefill/decode 分离、异步 RL 调度，以及支持矩阵以外的模型与优化器，均不在本 release。
 
 ## 文档
 
@@ -434,6 +441,7 @@ from titaninfra import (
 - [Message 系统完整规范](docs/zh-CN/message-system.md)
 - [数据管道与格式](docs/zh-CN/data.md)
 - [训练与完整 recipe](docs/zh-CN/training.md)
+- [原生 RL（GRPO）指南](docs/zh-CN/rl.md)
 - [开发与测试](docs/zh-CN/development.md)
 - [贡献指南](CONTRIBUTING.md)
 - [第三方声明](THIRD_PARTY_NOTICES.md)

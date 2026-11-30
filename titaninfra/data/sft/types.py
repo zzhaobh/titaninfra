@@ -22,12 +22,19 @@ The encoder contract terminates at EncodedSample. The FlexInnerAttention
 BlockMask is constructed downstream in ``Model.get_attention_masks()``
 from ``positions == 0`` document-boundary signals; the encoder owns
 the positions, not the mask.
+
+The RL presentation contracts (``TokenSpan`` / ``StopPolicy`` /
+``RenderReceipt`` / ``RenderedPrompt``) also live here — they are
+pure-data views over the same family segments (design §4), kept in
+this module so the assembler can emit spans without a circular import.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
+
+from titaninfra.data.sft.segment import SegKind, TokenClass
 
 if TYPE_CHECKING:
     from titaninfra.data.schema import HistoryPolicy
@@ -196,3 +203,142 @@ class EncodedSample:
             )
         if n == 0:
             raise AssertionError("EncodedSample must be non-empty")
+
+
+# ---------------------------------------------------------------------------
+# RL presentation contracts (pure data, no engine / actor references).
+#
+# These live here — rather than in ``renderer.py`` — so the assembler can
+# emit ``TokenSpan`` without a circular import (renderer imports assembler).
+# See design §4.
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class TokenSpan:
+    """Half-open ``[start, end)`` token range attributed to one Segment.
+
+    Spans are derived by ``assembler.assemble(include_token_spans=True)``
+    from the *effective* (post-merge, post-truncation) segment list and the
+    actual per-segment tokenization — never from a second string-scan
+    annotation channel. Concatenated spans tile ``[0, len(token_ids))``
+    exactly (enforced by ``RenderedPrompt.__post_init__``).
+
+    ``loss_scale`` is the effective per-token multiplier under the assembly
+    mode (0.0 for prompt-side in ``rl_prompt`` mode) — the policy-
+    learnability signal.
+    """
+
+    start: int
+    end: int
+    kind: SegKind
+    role: Literal["system", "user", "assistant", "tool", "developer", "latest_reminder"] | None
+    msg_index: int | None
+    is_generation: bool
+    token_class: TokenClass
+    loss_scale: float
+
+    def __post_init__(self) -> None:
+        if self.start < 0 or self.end <= self.start:
+            raise ValueError(
+                f"TokenSpan: require 0 <= start < end, got [{self.start}, {self.end})"
+            )
+
+
+@dataclass(frozen=True)
+class StopPolicy:
+    """Authoritative per-family stop contract for RL generation.
+
+    Single semantic source (design §6.1): produced by the family encoder,
+    validated against the tokenizer at construction time. ``stop_token_ids``
+    are the FAMILY end-of-turn ids requested as extra stop ids on top of
+    whatever the serving stack derives from generation config.
+
+    ``server_eos_token_id`` records ``tokenizer.eos_token_id`` verbatim and
+    may be ``None`` (tokenizer without an EOS) — it is deliberately NOT
+    conflated with the family end-of-turn marker when they differ (Kimi:
+    server EOS 163585 vs family ``<|im_end|>`` 163586).
+
+    ``retains_stop_token`` is ``None`` = unknown until Phase-0 real-engine
+    evidence records whether the engine keeps the sampled stop token in the
+    returned completion ids. An empty ``stop_token_ids`` tuple is a legal,
+    explicit truth ("no extra family stop ids"); unknown retention never
+    pretends to be known.
+    """
+
+    family: str
+    stop_token_ids: tuple[int, ...]
+    server_eos_token_id: int | None
+    retains_stop_token: bool | None = None
+
+    def __post_init__(self) -> None:
+        for tid in self.stop_token_ids:
+            if not isinstance(tid, int) or isinstance(tid, bool) or tid < 0:
+                raise ValueError(
+                    f"StopPolicy.stop_token_ids must be non-negative ints, "
+                    f"got {tid!r} (family={self.family!r})"
+                )
+
+
+@dataclass(frozen=True)
+class RenderReceipt:
+    """Provenance for one rendered prompt (design §4.1).
+
+    Records the resolved family, the routed encoder, the renderer version,
+    tokenizer identity/revision (``None`` when the tokenizer does not
+    expose them — never fabricated), the generation trailer bytes, and the
+    explicit recipe options that shaped this render.
+    """
+
+    family: str
+    encoder: str
+    renderer: str
+    tokenizer_name: str | None = None
+    tokenizer_revision: str | None = None
+    generation_trailer: str | None = None
+    options: dict = field(default_factory=dict, hash=False, compare=False)
+
+
+@dataclass(frozen=True)
+class RenderedPrompt:
+    """Full RL prompt view (design §4.1): the only representation handed to
+    the inference engine plus everything needed to audit it.
+
+    ``token_ids`` is the exact sequence sent to vLLM (token-in). Stop
+    policy, spans and receipt travel with it so production runtime never
+    guesses configuration from the ids alone. ``multimodal`` stays ``None``
+    in Phase 1 (text-only loop); the sidecar lands in a later phase.
+    """
+
+    token_ids: tuple[int, ...]
+    stop_policy: StopPolicy
+    token_spans: tuple[TokenSpan, ...]
+    receipt: RenderReceipt
+    multimodal: object | None = None
+
+    @property
+    def stop_token_ids(self) -> tuple[int, ...]:
+        """Compatibility projection of the family stop policy."""
+        return self.stop_policy.stop_token_ids
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.stop_policy, StopPolicy):
+            raise TypeError("RenderedPrompt.stop_policy must be a StopPolicy")
+        if self.stop_policy.family != self.receipt.family:
+            raise ValueError("RenderedPrompt stop policy and receipt families must match")
+        cursor = 0
+        for span in self.token_spans:
+            if not isinstance(span, TokenSpan):
+                raise TypeError(
+                    f"RenderedPrompt.token_spans must be TokenSpan instances, "
+                    f"got {type(span).__name__}"
+                )
+            if span.start != cursor:
+                raise AssertionError(
+                    f"RenderedPrompt.token_spans must tile [0, {len(self.token_ids)}) "
+                    f"contiguously; gap/overlap before span {span!r} (cursor={cursor})"
+                )
+            cursor = span.end
+        if cursor != len(self.token_ids):
+            raise AssertionError(
+                f"RenderedPrompt.token_spans cover [0, {cursor}) but token_ids "
+                f"has length {len(self.token_ids)}"
+            )

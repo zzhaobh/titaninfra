@@ -1,0 +1,1732 @@
+"""Standalone RL trainer service (P2 synchronous Monarch RL MVP, plan Task 5).
+
+``TrainerService`` owns the real training path for the synchronous controller:
+it constructs a ``TitanInfraTrainingEngine`` on the pretrain model-spec path
+(model spec / FSDP/EP/QK-Clip preserved, no root ``Trainer.train`` loop, no RL
+dataloader, no external RL framework, no TorchStore), drives upstream ``Batcher``
+(``rdma_min_tensor_bytes=None``: in-process microbatches) and the upstream
+``GRPOLoss`` (token-mean denominator is inherent to the upstream loss; the
+recipe already forces ``loss_reduction="token_mean"``), and publishes weights
+through the official vLLM 0.33.1 trainer-side weight transfer
+(``WeightTransferTrainerFactory.trainer_init`` + ``send_weights``) over a
+:class:`KimiHFWeightSource`.
+
+Public surface (contract pinned by ``tests/rl/test_trainer_service.py``):
+
+* ``TrainerService(config, hf_ckpt_path, *, engine_factory, batcher_factory,
+  weight_client_factory, transfer_factory, group_bridge)`` — the five factories
+  are keyword-only seams for CPU fakes; the defaults are the real builders and
+  import torch/torchtitan/vLLM lazily inside the function body.
+* ``initialize()`` / ``train(groups, expected_version) -> int`` (thin wrapper)
+  / ``train_with_metrics(groups, expected_version) -> TrainStepResult`` /
+  ``publish_weights(version) -> WeightPublishReceipt`` / ``save_checkpoint()`` /
+  ``resume_state()`` / ``release_unused_memory() -> Mapping[str, int | float]``
+  (per-rank CUDA allocator-cache release with real before/after counters, for
+  the co-located train -> vLLM-wake window; live model/optimizer/grad state
+  is never touched) / ``close()`` (all async; ``close`` is idempotent).
+  ``TrainStepResult`` is the frozen per-step manifest: ``policy_version`` plus
+  a JSON-safe ``metrics`` dict of the real upstream signals (step loss,
+  per-microbatch loss metrics under their original keys, grad norm, the LRs
+  the step used, safely-readable batch statistics; non-finite values are
+  ``None`` and listed under ``nonfinite_keys`` — never silently 0; keys with
+  unknown aggregation keep per-microbatch values under
+  ``per_microbatch_keys``).
+* ``TrainerStateError`` (lifecycle), ``StaleVersionError`` (version guard).
+
+Design invariants:
+
+* Version discipline: the only version source of truth is
+  ``engine.num_completed_steps`` (restored by ``load_checkpoint``). ``train``
+  accepts one through ``num_prompts_per_step`` non-degenerate groups. A full
+  batch uses the persistent in-process Batcher; a partial batch constructs an
+  equivalent temporary Batcher whose prompt count is exactly the admitted
+  group count. Thus no group or optimizer state is buffered across calls or
+  checkpoints, while the actual group/token counts remain visible in metrics.
+  A surplus would form another batch and be silently dropped, so it is rejected
+  before forward. The version only after ``forward_backward`` + ``optim_step`` commit, and never
+  checkpoints — the committed-barrier save is the owner's separate
+  ``save_checkpoint(state, *, optimizer_updated=True)`` after the controller
+  transaction (published, verified, probed) completes. It mirrors the joint
+  state into the trainer checkpoint before the engine save, then rank 0
+  atomically writes ``step-N/rl_state.json`` beside the step checkpoint
+  (temp file + ``os.replace``); a vacuous step (``optimizer_updated=False``)
+  updates only the mirrored state and sidecar, and at step 0 only the
+  in-memory state. On restart, step N > 0 without a committed sidecar — or a
+  sidecar disagreeing with the restored mirrored version — fails loudly
+  instead of treating a candidate checkpoint as committed.
+* Weight publish uses one official transaction per replica: each channel's
+  transfer engine is built once (source fixed at ``trainer_init``, replayed per
+  round by no-argument ``send_weights()``) and every trainer rank enters every
+  channel in replica order — vLLM
+  resolves the sender from ``init_info.rank`` (rank 0), non-sender ranks join
+  the source's collectives, and the service never gates publish on
+  ``rank == 0``. vLLM 0.33.1's NCCL engine finishes the round with a bare
+  ``finish_weight_update()``; the service stages ``pending_weight_version``
+  on the weight-sync client before each publish, the adapter forwards exactly
+  that label and consumes it, and the receipt only exists after
+  ``send_weights`` returns without raising.
+* Explicit freeze: pretrain interprets ``TrainConfig.freeze_params`` as lr=0
+  optimizer groups; the RL service instead applies the real gradient stop —
+  ``requires_grad_(False)`` with the same ``.*{pattern}.*`` matching — at the
+  model-build hook, before the upstream optimizer claims parameters (it skips
+  ``requires_grad=False``). When model parts already exist at ``initialize``
+  time they are frozen before ``engine.initialize`` instead. A pattern that
+  matches nothing fails loudly, and after ``engine.initialize`` the service
+  re-reads requires_grad and asserts every vision/projector parameter of the
+  actual training model (train-side FQNs such as ``vision_tower.*`` /
+  ``projector.*``) stayed frozen — a nominally frozen but still training
+  vision tower would silently break pinned-revision parity with the inference
+  side. The real Kimi text-first recipe must list the vision/projector
+  patterns (and ``vision_encoder`` where applicable) in ``freeze_params``.
+* ``send_weights`` runs in ``asyncio.to_thread``: the official engine and its
+  weight-sync client protocol are synchronous, so they never touch the actor's
+  event loop, and the async titaninfra ``VLLMWeightClient`` is bridged by
+  :class:`VLLMWeightSyncClientAdapter` which runs the inner coroutines on a
+  private loop in that worker thread (calling it from a running loop is a loud
+  error, never a silent cross-loop misuse).
+* ``close()`` never destroys the process group: Monarch ``ProcMesh.stop`` owns
+  PG teardown (same contract as the upstream torchtitan RL ``Trainer.close``).
+* ``hf_ckpt_path`` is the resolved pinned snapshot: it doubles as the
+  ``ExportScope.revision`` evidence (no separate revision field is invented)
+  and as the source of ``expected_hf_keys`` (``model.safetensors.index.json``).
+
+The RolloutGroup -> upstream TrainingSampleGroup conversion is owned by the
+Task 2 module ``titaninfra.rl.training``: the service allocates a stable,
+monotonically increasing ``group_index`` per ``group_id`` (first-sight
+allocation, never a hash), computes per-group advantages with the recipe's
+:class:`GRPOConfig` through :func:`group_advantages`, and packs each rollout
+with :func:`rollout_to_training_sample` (``rollout_index`` = sibling order).
+Custom bridges stay injectable through the ``group_bridge`` seam.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import dataclasses
+import inspect
+import json
+import logging
+import os
+import pickle
+import re
+import tempfile
+import time
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from titaninfra.rl.config import RLConfig
+from titaninfra.rl.train_metrics import (
+    NONFINITE_KEYS_METRIC,
+    PER_MICROBATCH_KEYS_METRIC,
+    PRENORMALIZED_KEYS_METRIC,
+    coerce_scalar,
+    combine_microbatch_scalars,
+    sum_token_count,
+)
+from titaninfra.rl.types import RolloutGroup
+
+__all__ = [
+    "StaleVersionError",
+    "TrainerService",
+    "TrainerStateError",
+    "TrainStepResult",
+    "VLLMWeightSyncClientAdapter",
+    "WeightPublishReceipt",
+]
+
+logger = logging.getLogger(__name__)
+
+# Lazy-bound heavy names (rebound on first real use; tests monkeypatch these
+# module attributes directly, so they must exist at import time).
+KimiHFWeightSource: Any = None
+ExportScope: Any = None
+register_qk_clip_hook: Any = None
+
+_LM_TRAINABLE_PREFIXES = ("language_model.",)
+"""HF key prefixes the trainer exports (text-first P2 trains the LM only)."""
+
+_VISION_FROZEN_PREFIXES = ("vision_tower.", "mm_projector.", "multi_modal_projector.")
+"""HF key prefixes the inference side owns at the pinned revision."""
+
+_TRAIN_SIDE_VISION_PREFIXES = (
+    "vision_tower.",
+    "projector.",
+    "vision_encoder.",
+    "mm_projector.",
+    "multi_modal_projector.",
+)
+"""Train-side FQN prefixes of the frozen vision/multimodal subtrees, read from
+the actual training model's ``named_parameters()`` — NOT the HF names. The
+titaninfra ``kimi_vl`` family uses ``vision_tower.*``/``projector.*`` (bare
+nn.Modules on the first pipeline stage); other flavors may use
+``vision_encoder.*``. If none of these match a model, the freeze
+configuration does not cover it and initialization fails loudly."""
+
+
+def _freeze_param_regexes(patterns: tuple[str, ...] | list[str]) -> list[re.Pattern[str]]:
+    # Identical matching to TrainConfig.freeze_params' lr=0 groups
+    # (``AdamW.Config(pattern=f".*{pattern}.*")``): reuse the one config, add
+    # the gradient stop pretrain does not do.
+    return [re.compile(f".*{pattern}.*") for pattern in patterns]
+
+
+def _apply_explicit_freeze(model_parts: Any, patterns: tuple[str, ...] | list[str]) -> None:
+    """Set ``requires_grad=False`` on every parameter matching a freeze pattern.
+
+    ``TrainConfig.freeze_params`` today only produces lr=0 optimizer groups:
+    those parameters still sit in the optimizer and still receive gradients.
+    The RL text-first phase needs the real gradient stop so frozen parameters
+    are excluded when the optimizer claims parameters (upstream
+    ``OptimizersContainer._build_param_group`` skips ``requires_grad=False``).
+    A pattern that matches nothing is a configuration error, not a no-op.
+    """
+    regexes = _freeze_param_regexes(patterns)
+    frozen: list[str] = []
+    for model_part in model_parts:
+        for fqn, param in model_part.named_parameters():
+            if any(regex.fullmatch(fqn) for regex in regexes):
+                param.requires_grad_(False)
+                frozen.append(fqn)
+    if not frozen:
+        raise TrainerStateError(
+            f"freeze_params patterns {tuple(patterns)!r} matched no training "
+            "parameter; refusing to continue with an unaudited freeze scope"
+        )
+
+
+def _assert_freeze_params_applied(engine: Any, patterns: tuple[str, ...] | list[str]) -> None:
+    """Re-read requires_grad after engine.initialize: the freeze must stick.
+
+    Guards custom engine factories that build model parts without honoring
+    the freeze (the default factory freezes inside the engine at the
+    model-build hook, before the optimizer is created).
+    """
+    regexes = _freeze_param_regexes(patterns)
+    violators = [
+        fqn
+        for model_part in engine.model_parts
+        for fqn, param in model_part.named_parameters()
+        if any(regex.fullmatch(fqn) for regex in regexes) and param.requires_grad
+    ]
+    if violators:
+        raise TrainerStateError(
+            "freeze_params patterns were configured but these parameters are "
+            "still trainable after engine.initialize: " + ", ".join(sorted(violators))
+        )
+
+
+def _assert_frozen_vision_parameters(engine: Any) -> None:
+    """Fail loudly unless every vision/projector training parameter is frozen.
+
+    The P2 text-first phase freezes the vision tower and multimodal projector:
+    nominally-frozen-but-still-training params would silently corrupt the
+    pinned-revision parity with the inference side. Coverage is checked
+    against the real training FQNs (e.g. ``projector.*`` has no HF-prefix
+    equivalent), and a model with no matched vision parameters is a
+    configuration gap, not a pass.
+    """
+    matched: list[str] = []
+    violators: list[str] = []
+    for model_part in engine.model_parts:
+        for fqn, param in model_part.named_parameters():
+            if fqn.startswith(_TRAIN_SIDE_VISION_PREFIXES):
+                matched.append(fqn)
+                if param.requires_grad:
+                    violators.append(fqn)
+    if violators:
+        raise TrainerStateError(
+            "vision/projector parameters are trainable but the RL text-first "
+            "phase freezes them; wire the freeze (requires_grad=False) before "
+            "training: " + ", ".join(sorted(violators))
+        )
+    if not matched:
+        raise TrainerStateError(
+            "no vision/projector parameters matched the frozen-scope train-side "
+            f"prefixes {_TRAIN_SIDE_VISION_PREFIXES}; the freeze configuration "
+            "does not cover this model — extend the FQN list explicitly"
+        )
+
+
+class TrainerStateError(RuntimeError):
+    """Raised on lifecycle violations (use before initialize, re-initialize, use after close)."""
+
+
+class StaleVersionError(RuntimeError):
+    """Raised when expected_version / publish version != the committed engine version."""
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class WeightPublishReceipt:
+    """Receipt for one committed weight publish.
+
+    ``weight_version`` is the server-side label (``str(policy_version)``); it is
+    only produced after the official ``send_weights`` (HTTP metadata + NCCL
+    transfer + server-side ``finish_weight_update``) completed.
+
+    ``ulp_metrics`` is the bounded publish-monitoring manifest the weight
+    source sampled during the send passes (``None`` for sources without the
+    monitoring seam): one-shot evidence, JSON-safe, computed on the publish
+    path — never a second gather. With multiple replicas the same source is
+    replayed once per channel; the receipt carries the first completed pass
+    since the previous consume, so a same-weight replay cannot erase its delta.
+    Evidence is consumed exactly once after every ``send_weights`` returned.
+    """
+
+    policy_version: int
+    weight_version: str
+    backend: str
+    num_parameters: int
+    sender_rank: int
+    timings: Mapping[str, float]
+    num_generators: int = 1
+    ulp_metrics: Mapping[str, Any] | None = None
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class TrainStepResult:
+    """Result of exactly one committed optimizer step.
+
+    ``metrics`` is the per-step manifest: a flat, JSON-safe mapping of the
+    real upstream signals (loss + per-microbatch loss metrics, grad norm, the
+    LRs the step actually used, safely-readable batch statistics). Scalar
+    tensors are python numbers; a non-finite value is ``None`` (never a
+    silent 0) and its key is listed under ``"nonfinite_keys"``. Keys with no
+    known aggregation rule keep their per-microbatch values as a list and are
+    listed under ``"per_microbatch_keys"`` — never a fabricated global.
+    Signals the engine/batcher cannot serve carry no fabricated keys. Built by
+    ``TrainerService.train_with_metrics``.
+    """
+
+    policy_version: int
+    metrics: Mapping[str, Any]
+
+
+class VLLMWeightSyncClientAdapter:
+    """Bridge the official vLLM ``VLLMWeightSyncClient`` protocol onto the
+    titaninfra weight client.
+
+    Official protocol names (``init_weight_transfer_engine`` /
+    ``start_weight_update`` / ``update_weights`` / ``finish_weight_update``)
+    are synchronous: the NCCL engine drives them from ``send_weights``. The
+    existing titaninfra ``VLLMWeightClient`` uses the shorter names
+    (``init_transfer_engine`` / ``start_update`` / ``update_weights`` /
+    ``finish_update``) and is async. This adapter maps names and drives an
+    awaitable inner call on a fresh private loop, which is safe exactly when
+    the caller runs outside an event loop (the service calls ``send_weights``
+    via ``asyncio.to_thread``). Calling the adapter from a running loop raises
+    a loud error instead of nesting loops.
+
+    Version label: vLLM 0.33.1's NCCL engine ends its round with a bare
+    ``finish_weight_update()`` — no label — so the server-side weight version
+    would stay unwritten. ``TrainerService`` stages ``pending_weight_version``
+    before every publish; a no-arg finish forwards exactly that staged label
+    and consumes it, so a failed round or the next round never inherits a
+    stale label. An explicit ``finish_weight_update(label)`` always wins.
+    """
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self.pending_weight_version: str | None = None
+
+    def _dispatch(self, inner_name: str, *args: Any) -> Any:
+        result = getattr(self._inner, inner_name)(*args)
+        if not inspect.isawaitable(result):
+            return result
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(result)
+        # Loud cross-loop misuse error — and do not leak the coroutine we just
+        # created (an un-awaited coroutine would surface as a RuntimeWarning).
+        if inspect.iscoroutine(result):
+            result.close()
+        raise RuntimeError(
+            f"VLLMWeightSyncClientAdapter.{inner_name} wraps an async client and must "
+            "run outside a running event loop (the service drives send_weights "
+            "through asyncio.to_thread); refusing to nest event loops"
+        )
+
+    def init_weight_transfer_engine(self, init_info: Mapping[str, Any]) -> Any:
+        return self._dispatch("init_transfer_engine", init_info)
+
+    def start_weight_update(self) -> Any:
+        return self._dispatch("start_update")
+
+    def update_weights(self, update_info: Any) -> Any:
+        return self._dispatch("update_weights", update_info)
+
+    def finish_weight_update(self, weight_version: str | None = None) -> Any:
+        # Consume the staged label exactly once: a no-arg finish (the vLLM
+        # 0.33.1 NCCL engine behavior) forwards the pending version; whatever
+        # happens next round starts clean.
+        if weight_version is None:
+            weight_version = self.pending_weight_version
+        self.pending_weight_version = None
+        return self._dispatch("finish_update", weight_version)
+
+
+class _MirroredState:
+    """Checkpoint state mirrored into the trainer checkpoint (upstream parity).
+
+    ``value`` is replaced by the service before each checkpoint save (the
+    controller-owned committed-barrier state); ``loaded`` holds the value
+    restored by the checkpointer so the run can retrieve it after startup.
+    Separate fields prevent a fresh value from being mistaken for restored
+    state.
+    """
+
+    def __init__(self) -> None:
+        self.value: Any = None
+        self.loaded: Any = None
+
+    def state_dict(self) -> dict[str, bytes]:
+        return {"state": pickle.dumps(self.value)}
+
+    def load_state_dict(self, state_dict: dict[str, bytes]) -> None:
+        self.loaded = pickle.loads(state_dict["state"])
+
+
+_COMMITTED_STATE_SCHEMA_VERSION = 1
+_SIDECAR_NAME = "rl_state.json"
+
+
+def _zero_joint_state() -> dict[str, Any]:
+    """The joint committed-barrier state of a fresh run (engine at step 0)."""
+    return {
+        "schema_version": _COMMITTED_STATE_SCHEMA_VERSION,
+        "state": "committed",
+        "policy_version": 0,
+        "data_cursor": 0,
+        "step_serial": 0,
+        "totals": {"accepted": 0, "excluded": 0, "pending": 0},
+    }
+
+
+def _validate_joint_state_shape(state: Mapping[str, Any]) -> None:
+    """The committed-barrier payload contract shared by save and restore."""
+    problems: list[str] = []
+    if state.get("schema_version") != _COMMITTED_STATE_SCHEMA_VERSION:
+        problems.append(
+            f"schema_version must be {_COMMITTED_STATE_SCHEMA_VERSION}, got {state.get('schema_version')!r}"
+        )
+    if state.get("state") != "committed":
+        problems.append(f"state must be 'committed', got {state.get('state')!r}")
+    for key in ("policy_version", "data_cursor", "step_serial"):
+        value = state.get(key)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            problems.append(f"{key} must be a non-negative integer, got {value!r}")
+    if not isinstance(state.get("totals"), Mapping):
+        problems.append(f"totals must be a mapping, got {state.get('totals')!r}")
+    if problems:
+        raise ValueError("invalid committed-barrier state: " + "; ".join(problems))
+
+
+def _checkpoint_root(config: RLConfig) -> Path:
+    """Resolve the checkpoint root the committed sidecar lives under.
+
+    A relative ``train.ckpt_subdir`` resolves against ``train.dump_folder``
+    (the engine's CheckpointManager folder layout); an absolute path is used
+    unchanged.
+    """
+    ckpt_subdir = Path(config.train.ckpt_subdir)
+    if ckpt_subdir.is_absolute():
+        return ckpt_subdir
+    return Path(config.train.dump_folder) / ckpt_subdir
+
+
+def _write_sidecar_atomically(path: Path, payload: Mapping[str, Any]) -> None:
+    """Write the sidecar via a same-directory temp file + os.replace.
+
+    The destination directory must already exist (the engine's step-N
+    checkpoint created it); any write failure propagates unchanged.
+    """
+    serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    tmp_name: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f"{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_name = handle.name
+            handle.write(serialized)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+        raise
+
+
+def _hf_source_classes() -> tuple[Any, Any]:
+    global KimiHFWeightSource, ExportScope
+    if KimiHFWeightSource is None:
+        from titaninfra.rl.weights.hf_source import KimiHFWeightSource as _source
+
+        KimiHFWeightSource = _source
+    if ExportScope is None:
+        from titaninfra.rl.weights.hf_source import ExportScope as _export_scope
+
+        ExportScope = _export_scope
+    return KimiHFWeightSource, ExportScope
+
+
+def _qk_clip_hook() -> Any:
+    global register_qk_clip_hook
+    if register_qk_clip_hook is None:
+        from titaninfra.optimizers.qk_clip import (
+            register_qk_clip_hook as _register,
+        )
+
+        register_qk_clip_hook = _register
+    return register_qk_clip_hook
+
+
+def _trainer_rank() -> int:
+    """This trainer process's rank (explicit, per the vLLM 0.33.1 contract)."""
+    import torch.distributed as dist
+
+    if dist.is_available() and dist.is_initialized():
+        return dist.get_rank()
+    return int(os.environ.get("RANK", "0"))
+
+
+def _dp_degree(engine: Any) -> int:
+    context = engine.parallelism_context
+    get_mesh = getattr(context, "get_optional_mesh", None)
+    if callable(get_mesh):
+        mesh = get_mesh("dp")
+        if mesh is not None:
+            return mesh.size()
+    return int(getattr(context, "dp_size", 1))
+
+
+def _dp_rank(engine: Any) -> int:
+    """Local data-parallel rank of this engine (0 when dp is disabled).
+
+    Mirrors the upstream controller, which slices each trainer rank's column
+    out of the batcher's ``[group][microbatch][dp_rank]`` grid.
+    """
+    context = engine.parallelism_context
+    if not bool(getattr(context, "dp_enabled", True)):
+        return 0
+    get_mesh = getattr(context, "get_optional_mesh", None)
+    if callable(get_mesh):
+        mesh = get_mesh("dp")
+        if mesh is not None:
+            return int(mesh.get_local_rank())
+    return int(getattr(context, "dp_rank", 0))
+
+
+def _expected_hf_keys(hf_ckpt_path: str) -> tuple[str, ...]:
+    index_path = Path(hf_ckpt_path) / "model.safetensors.index.json"
+    if not index_path.is_file():
+        raise TrainerStateError(
+            f"HF checkpoint index not found at {index_path}; the pinned snapshot "
+            "must provide model.safetensors.index.json for the export scope check"
+        )
+    data = json.loads(index_path.read_text(encoding="utf-8"))
+    weight_map = data.get("weight_map")
+    if not isinstance(weight_map, dict) or not all(isinstance(k, str) for k in weight_map):
+        raise TrainerStateError(f"invalid weight_map in {index_path}")
+    return tuple(weight_map.keys())
+
+
+def _pad_id_from_assets(hf_assets_path: str) -> int:
+    """Resolve the batcher pad id from the pinned HF snapshot (upstream uses
+    ``tokenizer.eos_id``); the RL service has no tokenizer, so it reads the
+    eos token id from generation/config JSON."""
+    for name in ("generation_config.json", "config.json"):
+        candidate = Path(hf_assets_path) / name
+        if not candidate.is_file():
+            continue
+        data = json.loads(candidate.read_text(encoding="utf-8"))
+        eos = data.get("eos_token_id")
+        if isinstance(eos, bool):
+            continue
+        if isinstance(eos, int):
+            return eos
+        if isinstance(eos, list) and eos and all(isinstance(t, int) and not isinstance(t, bool) for t in eos):
+            return eos[0]
+    raise TrainerStateError(
+        f"could not resolve eos/pad token id from {hf_assets_path}; "
+        "generation_config.json or config.json must carry eos_token_id"
+    )
+
+
+def _get_local_device() -> Any:
+    from torchtitan.tools.utils import get_local_device
+
+    return get_local_device()
+
+
+def _release_unused_cuda_memory() -> Mapping[str, int]:
+    """Release this rank's unused CUDA allocator cache and report real counters.
+
+    Synchronous on purpose: the service drives it through
+    ``asyncio.to_thread`` so the actor event loop is never blocked, and the
+    before/after counters are read in the same thread as the release. torch is
+    imported lazily so this module still imports on a CPU-only host; there the
+    CUDA counters truthfully read zero — real values, never fabricated. The
+    release returns only reserved-but-unused allocator blocks: model, master
+    weights, optimizer state and gradients are live tensors and stay exactly
+    where they are, so the live-tensor memory floor does not move.
+    """
+    import torch
+
+    device = _get_local_device() if torch.cuda.is_available() else None
+    context = torch.cuda.device(device) if device is not None else contextlib.nullcontext()
+    with context:
+        allocated_before = int(torch.cuda.memory_allocated(device))
+        reserved_before = int(torch.cuda.memory_reserved(device))
+        torch.cuda.empty_cache()
+        allocated_after = int(torch.cuda.memory_allocated(device))
+        reserved_after = int(torch.cuda.memory_reserved(device))
+    return {
+        "allocated_before": allocated_before,
+        "reserved_before": reserved_before,
+        "allocated_after": allocated_after,
+        "reserved_after": reserved_after,
+        "released_reserved": reserved_before - reserved_after,
+    }
+
+
+def _build_training_sample_group(group: RolloutGroup, algorithm: Any, group_index: int) -> Any:
+    """Convert one admitted rollout group into the upstream ``TrainingSampleGroup``.
+
+    Advantages come from the recipe's :class:`GRPOConfig` via
+    :func:`group_advantages`; each rollout is packed by the Task 2
+    :func:`rollout_to_training_sample` with the service-allocated stable
+    ``group_index`` (never a hash) and the sibling ``rollout_index``. A group
+    without advantage signal (zero variance or non-finite reward) yields an
+    empty, metric-free group — the batcher rides it along without trainable
+    samples, matching upstream semantics.
+    """
+    from torchtitan.rl.trainer.training_sample_builder import TrainingSampleGroup
+
+    from titaninfra.rl.algorithms.grpo import group_advantages
+    from titaninfra.rl.training import rollout_to_training_sample
+
+    rewards = [rollout.reward.reward for rollout in group.rollouts]
+    advantages = group_advantages(rewards, algorithm)
+    if advantages is None:
+        return TrainingSampleGroup(group_id=group_index, training_samples=[], metrics=[])
+    samples = [
+        rollout_to_training_sample(
+            rollout, advantages[index], group_index=group_index, rollout_index=index
+        )
+        for index, rollout in enumerate(group.rollouts)
+    ]
+    return TrainingSampleGroup(group_id=group_index, training_samples=samples, metrics=[])
+
+
+def _default_loss_config(algorithm: Any, *, global_vocab_size: int) -> Any:
+    from torchtitan.components.loss import ChunkedLossWrapper
+    from torchtitan.rl.trainer.losses.grpo import GRPOLoss
+
+    loss = GRPOLoss.Config(
+        clip_eps=algorithm.clip_epsilon,
+        global_vocab_size=global_vocab_size,
+    )
+    if algorithm.num_loss_chunks == 1:
+        return loss
+    return ChunkedLossWrapper.Config(
+        num_chunks=algorithm.num_loss_chunks,
+        loss_fn=loss,
+    )
+
+
+def _select_engine_base(config: RLConfig, model_spec: Any) -> tuple[Any, dict[str, Any]]:
+    """Select the training-engine base class (and extra constructor kwargs).
+
+    Expert replay (R3): when ``algorithm.expert_replay.enabled`` the
+    router-substitution transform is applied to the resolved model spec HERE,
+    before the engine constructor ever builds the model; the returned MoE
+    global layer tuple becomes the ``ReplayState`` expectation of
+    ``ExpertReplayTrainingEngine``. MTP architectures and PP/CP parallelism
+    are rejected loudly here (the engine mixin re-checks at construction) —
+    the recorded routes align exactly one row per packed main-decoder input
+    position and only the eager non-PP path consumes them. Disabled returns
+    the legacy ``TitanInfraTrainingEngine`` base with no extra kwargs, so the
+    disabled engine/Batcher/kwargs stay exactly as before.
+    """
+    spec = config.algorithm.expert_replay
+    if not spec.enabled:
+        from titaninfra.engine.train_step import TitanInfraTrainingEngine
+
+        return TitanInfraTrainingEngine, {}
+    if getattr(model_spec, "mtp_layers", None):
+        raise ValueError(
+            "expert replay does not support MTP models (model_config.mtp_layers is "
+            "non-empty); the recorded routes align exactly one row per packed input "
+            "position of the main decoder."
+        )
+    # PP/CP hard boundary, rejected before any engine is constructed (and
+    # before the transform imports torchtitan): PP schedules never reach the
+    # non-PP microbatch override, and CP shards the inputs per rank while the
+    # recorded routes cover the full packed sequence, so replay rows would
+    # misalign with tokens — a configuration error, not a mid-step failure.
+    # The disabled legacy path is intentionally left untouched.
+    if config.model.pp > 1:
+        raise ValueError(
+            "expert replay supports only the non-pipeline eager path (pp=1): "
+            "pipeline schedules never reach _non_pp_forward_backward_microbatch, "
+            "so the recorded routes would never be consumed."
+        )
+    if config.model.cp > 1:
+        raise ValueError(
+            "expert replay does not support context parallelism (cp=1 required): "
+            "the recorded routes cover the full packed sequence while CP shards "
+            "the inputs per rank, so replay rows would misalign with tokens."
+        )
+    from titaninfra.rl.expert_replay.engine import ExpertReplayTrainingEngine
+    from titaninfra.rl.expert_replay.transform import apply_expert_replay_transform
+
+    expected_layers = apply_expert_replay_transform(model_spec, spec)
+    logger.info(
+        "RL expert replay enabled: %d MoE layers (global indices %d..%d) will replay "
+        "recorded rollout routes",
+        len(expected_layers),
+        expected_layers[0],
+        expected_layers[-1],
+    )
+    return ExpertReplayTrainingEngine, {"expert_replay_expected_layers": expected_layers}
+
+
+def _default_engine_factory(config: RLConfig, hf_ckpt_path: str) -> Any:
+    """Construct the uninitialized ``TitanInfraTrainingEngine`` on the pretrain
+    model-spec path (no root Trainer, no dataloader, no external RL
+    framework/TorchStore)."""
+    from torchtitan.components.checkpointer import CheckpointManager
+    from torchtitan.components.optim import AdamW
+    from torchtitan.components.optim.lr_scheduler import LRSchedulersContainer
+    from torchtitan.components.optim.optim import Optim
+    from torchtitan.config.configs import CommConfig, DebugConfig, PrecisionConfig, TrainingConfig
+    from torchtitan.config.validation import validate_model_training_config
+    from torchtitan.training_engine import TrainingEngine
+
+    from titaninfra.config.train import resolve_warmup_steps
+    from titaninfra.engine._pretrain_helpers import (
+        _adamw_shared_kwargs,
+        _build_optimizer_config,
+        _should_disable_accelerator_graphs,
+        validate_initial_checkpoint,
+    )
+    from titaninfra.engine.pretrain import (
+        _apply_attn_backend,
+        _apply_context_parallel_transform,
+        _apply_converters,
+        _apply_moe_comm_backend,
+        _apply_moe_config,
+        _build_quantization_config,
+        _is_hf_path,
+        _load_model_spec,
+    )
+    from titaninfra.engine.train_step import (
+        install_torch_dist_set_timeout_compat,
+    )
+    from titaninfra.models.moe_balance import resolve_balance
+    from titaninfra.profiling import build_profiler_config
+    from titaninfra.utils.optim_load_compat import (
+        install_preserve_state_dtype_on_load_compat,
+    )
+    from titaninfra.utils.resume import resolve_checkpoint_config
+
+    # Node torch compat (2.15 still delegates through these shims).
+    install_torch_dist_set_timeout_compat()
+    install_preserve_state_dtype_on_load_compat()
+
+    model_config = config.model
+    train_config = config.train
+    logprob_ulp = config.diagnostics.logprob_ulp
+
+    family, flavor = model_config.parse_name()
+    model_spec = _load_model_spec(
+        family,
+        flavor,
+        parallelism=model_config.to_torchtitan_parallelism_config(),
+        seq_len=train_config.seq_len,
+        attn_backend=model_config.attn_backend,
+    )
+    model_spec.max_context_length = train_config.seq_len
+
+    transforms = _build_quantization_config(model_config)
+    if transforms:
+        model_spec = _apply_converters(model_spec, transforms)
+    model_spec = _apply_attn_backend(model_spec, model_config.attn_backend)
+    if model_config.cp > 1:
+        model_spec = _apply_context_parallel_transform(model_spec)
+    balance_spec = resolve_balance(family, model_config)
+    if balance_spec.bias_gamma is not None or model_config.moe_top_k is not None:
+        model_spec = _apply_moe_config(model_spec, balance_spec.bias_gamma, model_config.moe_top_k)
+    if model_config.ep > 1:
+        model_spec = _apply_moe_comm_backend(
+            model_spec,
+            model_config.ep_backend,
+            local_batch_size=train_config.local_batch_size,
+            seq_len=train_config.seq_len,
+            cp=model_config.cp,
+            tp=model_config.tp,
+        )
+    ckpt_setup = resolve_checkpoint_config(
+        resume_from=train_config.resume_from,
+        ckpt_subdir=train_config.ckpt_subdir,
+        dump_folder=train_config.dump_folder,
+        hf_ckpt_path=hf_ckpt_path,
+        task_name=None,
+        stage="rl",
+        initial_load_path=train_config.initial_load_path,
+        initial_load_in_hf=train_config.initial_load_in_hf,
+        is_hf_path_fn=_is_hf_path,
+    )
+    validate_initial_checkpoint(ckpt_setup)
+
+    _adamw_shared = _adamw_shared_kwargs(train_config)
+    param_groups: list[AdamW.Config] = []
+    for pattern, multiplier in (train_config.layer_lr_overrides or {}).items():
+        param_groups.append(
+            AdamW.Config(pattern=f".*{pattern}.*", lr=train_config.lr * multiplier, **_adamw_shared)
+        )
+    tt_dtype = model_config.torchtitan_dtype()
+    master_dtype = model_config.torchtitan_param_dtype()
+    # Upstream split: TrainingEngine.Config has NO precision field (a real
+    # TypeError otherwise); the constructor takes precision independently.
+    precision_config = PrecisionConfig(dtype=master_dtype, param_dtype=tt_dtype)
+    engine_config = TrainingEngine.Config(
+        training=TrainingConfig(
+            num_tokens_per_microbatch_per_dp_rank=train_config.local_batch_size * train_config.seq_len,
+            num_tokens_per_train_step=(
+                train_config.global_batch_size * train_config.seq_len
+                if train_config.global_batch_size > 0
+                else -1
+            ),
+            steps=train_config.steps,
+            disable_accelerator_graphs=(
+                _should_disable_accelerator_graphs(model_spec, model_config.ep)
+                or logprob_ulp
+                or config.algorithm.num_loss_chunks > 1
+                or config.algorithm.expert_replay.enabled
+            ),
+        ),
+        parallelism=model_config.to_torchtitan_parallelism_config(),
+        loss=_default_loss_config(
+            config.algorithm,
+            global_vocab_size=model_spec.vocab_size,
+        ),
+        optim=Optim.Config(
+            optimizer=_build_optimizer_config(train_config, param_groups),
+            lr_scheduler=LRSchedulersContainer.Config(
+                warmup_steps=resolve_warmup_steps(train_config, train_config.steps),
+                decay_type=(
+                    "cosine" if train_config.lr_decay_type == "constant" else train_config.lr_decay_type
+                ),
+                min_lr_factor=1.0 if train_config.lr_decay_type == "constant" else train_config.min_lr_ratio,
+                decay_ratio=train_config.decay_ratio,
+            ),
+            max_norm=train_config.max_grad_norm,
+        ),
+        checkpointer=CheckpointManager.Config(
+            folder=ckpt_setup.ckpt_subdir,
+            interval=train_config.ckpt_interval,
+            keep_latest_k=train_config.keep_latest_k,
+            initial_load_path=ckpt_setup.initial_load_path,
+            initial_load_in_hf=ckpt_setup.initial_load_in_hf,
+            initial_load_model_only=(
+                ckpt_setup.initial_load_in_hf
+                if train_config.initial_load_model_only is None
+                else train_config.initial_load_model_only
+            ),
+            load_step=-1,
+            exclude_from_loading=train_config.exclude_from_loading,
+            async_mode=train_config.async_checkpoint,
+            last_save_model_only=train_config.last_save_model_only,
+            last_save_in_hf=train_config.last_save_in_hf,
+            export_dtype=train_config.export_dtype,
+            enable_first_step_checkpoint=train_config.enable_first_step_checkpoint,
+        ),
+        debug=DebugConfig(seed=train_config.seed),
+        activation_remat=model_config.to_torchtitan_activation_checkpoint_config(),
+        profiler=build_profiler_config(train_config),
+        comm=CommConfig(
+            init_timeout_seconds=train_config.comm_init_timeout_seconds,
+            train_timeout_seconds=train_config.comm_train_timeout_seconds,
+        ),
+    )
+    validate_model_training_config(
+        model_spec,
+        parallelism=engine_config.parallelism,
+        training=engine_config.training,
+        debug=engine_config.debug,
+        activation_remat=engine_config.activation_remat,
+        max_num_documents=None,
+    )
+    logger.info(
+        "RL trainer engine config resolved: family=%s/%s, dump_folder=%s, ckpt=%s",
+        family,
+        flavor,
+        ckpt_setup.dump_folder,
+        ckpt_setup.ckpt_subdir,
+    )
+    engine_base_cls, engine_extra_kwargs = _select_engine_base(config, model_spec)
+    engine_cls: Any = engine_base_cls
+    freeze_patterns = tuple(config.train.freeze_params or ())
+    if freeze_patterns:
+        # TrainingEngine builds model_parts inside initialize() and the
+        # optimizer immediately after; the only correct freeze point is the
+        # model-build hook, so frozen parameters are never claimed by the
+        # optimizer (upstream skips requires_grad=False) and never receive a
+        # gradient. The service-side pre-initialize freeze covers engines
+        # whose model parts already exist. The base is
+        # ExpertReplayTrainingEngine when expert replay is enabled and
+        # TitanInfraTrainingEngine otherwise; the freeze hook composes with
+        # either base unchanged.
+        class _RLExplicitFreezeEngine(engine_base_cls):
+            def _initialize_model(self, *, hf_assets_path, create_seed_checkpoint=False):
+                super()._initialize_model(
+                    hf_assets_path=hf_assets_path,
+                    create_seed_checkpoint=create_seed_checkpoint,
+                )
+                _apply_explicit_freeze(self.model_parts, freeze_patterns)
+
+        engine_cls = _RLExplicitFreezeEngine
+    return engine_cls(
+        engine_config,
+        model_config=model_spec,
+        precision=precision_config,
+        max_num_documents=None,
+        output_dir=ckpt_setup.dump_folder,
+        **engine_extra_kwargs,
+    )
+
+
+def _default_batcher_factory(**kwargs: Any) -> Any:
+    """Build the upstream in-process ``Batcher`` (no actor RDMA).
+
+    When the ``expert_replay`` spec is present (expert replay enabled) the
+    same ``.build(...)`` path constructs the ``ExpertReplayBatcher`` subclass
+    instead; without it the config is the plain upstream ``Batcher.Config``
+    with the exact legacy kwargs.
+    """
+    from torchtitan.rl.trainer.batcher import Batcher
+
+    kwargs = dict(kwargs)
+    rdma_min_tensor_bytes = kwargs.pop("rdma_min_tensor_bytes")
+    if rdma_min_tensor_bytes is not None:
+        raise ValueError("the RL trainer batcher must run in-process: rdma_min_tensor_bytes=None")
+    expert_replay = kwargs.pop("expert_replay", None)
+    hf_assets_path = kwargs.pop("hf_assets_path")
+    pad_id = kwargs.pop("pad_id")
+    if pad_id is None:
+        pad_id = _pad_id_from_assets(hf_assets_path)
+    if expert_replay is None:
+        config = Batcher.Config(rdma_min_tensor_bytes=None)
+    else:
+        from titaninfra.rl.expert_replay.batcher import ExpertReplayBatcher
+
+        config = ExpertReplayBatcher.Config(
+            rdma_min_tensor_bytes=None,
+            expert_replay=expert_replay,
+        )
+    return config.build(
+        pad_id=pad_id,
+        register_rdma_microbatch=None,
+        **kwargs,
+    )
+
+
+def _default_weight_client_factory(generator_config: Any) -> VLLMWeightSyncClientAdapter:
+    """Bridge the existing async ``VLLMWeightClient`` onto the official sync
+    weight-sync protocol (the NCCL engine drives it from ``send_weights``,
+    which the service runs via ``asyncio.to_thread``)."""
+    from titaninfra.rl.backends.vllm.weights import VLLMWeightClient
+
+    return VLLMWeightSyncClientAdapter(VLLMWeightClient(generator_config))
+
+
+def _default_transfer_factory(
+    *,
+    backend: str,
+    rank: int,
+    client: Any,
+    source: Any,
+    generator_config: Any,
+    master_port: int | None = None,
+) -> Any:
+    """Rendezvous the official vLLM trainer-side transfer engine (nccl only).
+
+    Each replica channel has one broadcaster (rank 0) plus one inference worker.
+    The rendezvous host comes from that replica's URL. ``master_port`` is
+    assigned by the multi-replica publisher; direct callers may override the
+    default through ``TITANINFRA_RL_NCCL_PORT``. The inference worker count
+    remains env-overridable for the single-replica live GPU harness.
+    """
+    if backend != "nccl":
+        raise ValueError(f"P2 only supports the vLLM 'nccl' weight backend, got {backend!r}")
+    from urllib.parse import urlsplit
+
+    from vllm.distributed.weight_transfer import WeightTransferTrainerFactory
+    from vllm.distributed.weight_transfer.nccl_engine import NCCLTrainerInitInfo
+
+    host = urlsplit(generator_config.base_url).hostname or "127.0.0.1"
+    if master_port is None:
+        master_port = int(os.environ.get("TITANINFRA_RL_NCCL_PORT", "29500"))
+    num_inference_workers = int(os.environ.get("TITANINFRA_RL_NCCL_INFERENCE_WORKERS", "1"))
+    init_info = NCCLTrainerInitInfo(
+        master_address=host,
+        master_port=master_port,
+        world_size=1 + num_inference_workers,
+        rank=rank,
+        packed=True,
+    )
+    logger.info(
+        "RL weight transfer rendezvous: backend=nccl rank=%d master=%s:%d world_size=%d",
+        rank,
+        host,
+        master_port,
+        1 + num_inference_workers,
+    )
+    return WeightTransferTrainerFactory.trainer_init(
+        init_info=init_info,
+        client=client,
+        source=source,
+    )
+
+
+class TrainerService:
+    """Owns the RL trainer engine lifecycle for the synchronous controller.
+
+    Args:
+        config: the frozen :class:`RLConfig` recipe (shared ModelConfig /
+            TrainConfig identity, token_mean GRPO, nccl weight backend).
+        hf_ckpt_path: resolved path to the pinned HF snapshot; doubles as the
+            export-scope revision evidence and the hf assets path.
+        engine_factory: ``(config, hf_ckpt_path) -> uninitialized engine``;
+            the default builds ``TitanInfraTrainingEngine`` on the pretrain
+            spec path and lazily imports torchtitan.
+        batcher_factory: ``(**kwargs) -> upstream Batcher``; the default
+            builds it in-process (``rdma_min_tensor_bytes=None``).
+        weight_client_factory: ``(generator_config) -> official-sync-protocol
+            client``; the default bridges the async ``VLLMWeightClient``.
+        transfer_factory: ``(*, backend, rank, client, source,
+            generator_config) -> official transfer engine``; the default
+            calls ``WeightTransferTrainerFactory.trainer_init``.
+        group_bridge: ``(rollout_group, algorithm) -> upstream
+            TrainingSampleGroup``; the default is the real Task 2 bridge with a
+            service-allocated stable ``group_index`` per ``group_id``.
+    """
+
+    def __init__(
+        self,
+        config: RLConfig,
+        hf_ckpt_path: str,
+        *,
+        engine_factory: Any = None,
+        batcher_factory: Any = None,
+        weight_client_factory: Any = None,
+        transfer_factory: Any = None,
+        group_bridge: Any = None,
+        generator_configs: Sequence[Any] | None = None,
+    ) -> None:
+        if not isinstance(hf_ckpt_path, str) or not hf_ckpt_path:
+            raise ValueError(f"hf_ckpt_path must be a non-empty string, got {hf_ckpt_path!r}")
+        self._config = config
+        self._hf_ckpt_path = hf_ckpt_path
+        self._engine_factory = engine_factory or _default_engine_factory
+        self._batcher_factory = batcher_factory or _default_batcher_factory
+        self._weight_client_factory = weight_client_factory or _default_weight_client_factory
+        self._transfer_factory = transfer_factory or _default_transfer_factory
+        self._group_bridge = group_bridge if group_bridge is not None else self._default_group_bridge
+        self._generator_configs = (
+            (config.generator,) if generator_configs is None else tuple(generator_configs)
+        )
+        if not self._generator_configs:
+            raise ValueError("TrainerService requires at least one generator config")
+
+        self._engine: Any = None
+        self._batcher: Any = None
+        self._batcher_kwargs: dict[str, Any] | None = None
+        self._transfer_engines: list[Any] = []
+        self._transfer_clients: list[Any] = []
+        self._transfer_source: Any = None
+        self._transfer_rank: int | None = None
+        self._resume_state = _MirroredState()
+        self._joint_state: dict[str, Any] | None = None
+        self._group_indices: dict[str, int] = {}
+        self._next_group_index = 0
+        self._version = 0
+        self._initialized = False
+        self._closed = False
+        self._logprob_observer: Any = None
+
+    # -- lifecycle -----------------------------------------------------------
+
+    async def initialize(self) -> None:
+        """Construct the engine, load weights/checkpoint, wire hooks + batcher."""
+        if self._closed:
+            raise TrainerStateError("trainer service is closed")
+        if self._initialized:
+            raise TrainerStateError("trainer service is already initialized")
+        engine = self._engine_factory(self._config, self._hf_ckpt_path)
+        self._engine = engine
+        # RL explicit freeze on the shared TrainConfig.freeze_params recipe.
+        # When model parts already exist (colocated/test engines), freeze them
+        # BEFORE engine.initialize; the real factory instead freezes inside
+        # the engine at the model-build hook — after the model exists and
+        # before the optimizer claims parameters, so frozen params never get
+        # an optimizer slot or a gradient.
+        freeze_patterns = tuple(self._config.train.freeze_params or ())
+        if freeze_patterns and hasattr(engine, "model_parts"):
+            _apply_explicit_freeze(engine.model_parts, freeze_patterns)
+        engine.initialize(
+            hf_assets_path=self._hf_ckpt_path,
+            extra_states={"resume": self._resume_state},
+        )
+        engine.load_checkpoint()
+        if freeze_patterns:
+            _assert_freeze_params_applied(engine, freeze_patterns)
+        _assert_frozen_vision_parameters(engine)
+        self._logprob_observer = self._maybe_wrap_logprob_ulp(engine)
+        # QK-Clip parity with pretrain's setup_training_hooks (needs the
+        # optimizer and model_parts, so it lands after engine.initialize).
+        tau = self._config.train.muon_qk_clip_tau
+        if tau is not None and self._config.train.optimizer_name == "MuonAdamW":
+            _qk_clip_hook()(engine.optim.optimizers, engine.model_parts, tau=tau, head_dim=128)
+            logger.info("RL trainer registered QK-Clip hook (tau=%s, head_dim=128)", tau)
+        self._batcher_kwargs = {
+            "num_tokens_per_microbatch_per_dp_rank": (
+                self._config.train.local_batch_size * self._config.train.seq_len
+            ),
+            "max_context_length": self._config.train.seq_len,
+            "num_prompts_per_train_step": self._config.algorithm.num_prompts_per_step,
+            "dp_degree": _dp_degree(engine),
+            "num_pp_microbatches": 1,
+            "pad_id": None,
+            "temperature": self._config.rollout.temperature,
+            "rdma_min_tensor_bytes": None,
+            "hf_assets_path": self._hf_ckpt_path,
+        }
+        if self._config.algorithm.expert_replay.enabled:
+            # Routes the default factory to ExpertReplayBatcher; a partial
+            # batch rebuilds from these same kwargs, so the subclass
+            # selection carries over automatically.
+            self._batcher_kwargs["expert_replay"] = self._config.algorithm.expert_replay
+        self._batcher = self._batcher_factory(**self._batcher_kwargs)
+        self._version = engine.num_completed_steps
+        self._joint_state = self._restore_joint_state(engine)
+        self._resume_state.value = dict(self._joint_state)
+        self._initialized = True
+        logger.info(
+            "RL trainer service initialized at policy version %d (hf_ckpt=%s)",
+            self._version,
+            self._hf_ckpt_path,
+        )
+
+    def _maybe_wrap_logprob_ulp(self, engine: Any) -> Any:
+        """Wrap ``engine.loss_fn`` in a LogprobULPObserver when the diagnostics
+        are enabled; return the observer (``None`` when disabled).
+
+        The wrapper replaces the instance attribute after ``engine.initialize``
+        because the eager non-PP ``_forward_backward_body`` reads
+        ``self.loss_fn`` dynamically per microbatch. Under pipeline
+        parallelism the schedule binds the loss at initialize and would replay
+        a stale observation, so P2 enables the diagnostics on non-PP engines
+        only — a pp>1 engine fails loudly instead of silently degrading.
+        """
+        if not self._config.diagnostics.logprob_ulp:
+            return None
+        from titaninfra.rl.loss_observer import LogprobULPObserver
+
+        pp = int(getattr(engine.parallelism_context, "pp", 1) or 1)
+        if pp != 1:
+            raise TrainerStateError(
+                "logprob_ulp diagnostics require the non-PP eager path (P2): "
+                f"the engine runs pp={pp}, where the pipeline schedule binds the "
+                "loss at initialize and a swapped loss_fn would never be read"
+            )
+        loss_owner = (
+            getattr(engine, "loss_fn", None)
+            if self._config.algorithm.num_loss_chunks > 1
+            else engine
+        )
+        inner = getattr(loss_owner, "loss_fn", None)
+        if inner is None:
+            raise TrainerStateError(
+                "logprob_ulp diagnostics could not resolve the inner loss_fn "
+                "for the GRPO loss "
+                f"for num_loss_chunks={self._config.algorithm.num_loss_chunks}; "
+                f"engine loss is {type(getattr(engine, 'loss_fn', None)).__name__}"
+            )
+        observer = LogprobULPObserver(inner)
+        loss_owner.loss_fn = observer
+        logger.info(
+            "RL trainer logprob ULP observer installed over %s (chunks=%d)",
+            type(inner).__name__,
+            self._config.algorithm.num_loss_chunks,
+        )
+        return observer
+
+    async def close(self) -> None:
+        """Close actor-local resources idempotently; never destroy the PG."""
+        if self._closed:
+            return
+        self._closed = True
+        transfer_engines, self._transfer_engines = self._transfer_engines, []
+        self._transfer_clients = []
+        for transfer_engine in transfer_engines:
+            shutdown = getattr(transfer_engine, "shutdown", None)
+            if callable(shutdown):
+                shutdown()
+        if self._engine is not None:
+            self._engine.close()
+        logger.debug("RL trainer service closed; ProcMesh.stop owns PG teardown")
+
+    # -- training ------------------------------------------------------------
+
+    async def train(self, groups: Any, expected_version: int) -> int:
+        """Run exactly one optimizer step over the admitted rollout groups.
+
+        Compatibility wrapper over :meth:`train_with_metrics`: identical
+        single-step semantics, returning just the new committed policy
+        version (``engine.num_completed_steps``). train() never checkpoints:
+        the committed-barrier save is the owner's separate ``save_checkpoint``
+        call after the controller transaction (weights published, verified,
+        probed) completes.
+        """
+        result = await self.train_with_metrics(groups, expected_version)
+        return result.policy_version
+
+    async def train_with_metrics(self, groups: Any, expected_version: int) -> TrainStepResult:
+        """Run exactly one optimizer step and return its real metric manifest.
+
+        One packed batch contains every admitted non-degenerate group through
+        either the full-step Batcher or an equivalent partial-batch Batcher,
+        followed by one ``engine.forward_backward`` and one
+        ``engine.optim_step`` -- never a repeated forward or optimizer pass.
+        The packed grid is ``[group][microbatch][dp_rank]``; like the upstream
+        controller, each engine rank consumes only its own dp column (local
+        rank from the engine's dp mesh) and only those leaves are
+        image-preprocessed. The version advances only when forward/backward
+        and the optimizer step commit; any failure propagates unchanged and
+        the oldest batch is released in a ``finally``.
+
+        Manifest sources, all read off the real step (no fabricated keys):
+
+        * step loss and per-microbatch loss metrics from the upstream
+          ``ForwardBackwardResult`` (``loss`` / ``loss_metrics``); every
+          original key is preserved verbatim and combined with the upstream
+          ``combine_microbatch_metrics`` rules — ``/max`` keys max,
+          ``/mean``/``_mean``/``/frac``/``_frac`` keys sum their
+          pre-normalized shares, and any other key keeps its ordered
+          per-microbatch values plus a ``per_microbatch_keys`` listing;
+        * the grad norm returned by ``engine.optim_step()``;
+        * the LRs this step actually used, read from
+          ``engine.optim.lr_schedulers.get_metrics()`` BEFORE the scheduler
+          advances inside the optimizer step (upstream torchtitan contract);
+        * safely-readable batch statistics: the packed group count, the
+          global loss/routing token counters (summed), and the batch's own
+          ``metrics`` records (a Mean partial reports ``value``/``count``,
+          every other value object its ``value``);
+        * when expert replay is enabled, the engine's bounded drain (total
+          route rows, packed padding rows, consumed layer forwards and one
+          SHA-256 digest over the canonical packed route bytes — the raw
+          arrays never leave the engine) plus the real upstream
+          ``train_batch/num_training_samples`` sample count; disabled replay
+          adds no ``expert_replay/*`` keys at all.
+
+        Extraction ordering is a transaction invariant: everything that can
+        fail (loss-metric conversion, LR read, batch statistics) is extracted
+        BEFORE the optimizer commits, so a metric-extraction failure leaves
+        the version un-advanced and the state knowable. The only
+        post-commit extraction is the grad-norm conversion; a non-finite grad
+        norm becomes ``None`` (listed under ``nonfinite_keys``), and a hard
+        conversion failure raises :class:`TrainerStateError` naming the
+        committed version — the commit is recorded, never ambiguous.
+        """
+        self._ensure_initialized()
+        if expected_version != self._version:
+            raise StaleVersionError(
+                f"train expected_version={expected_version} but the committed policy "
+                f"version is {self._version}; refusing to train on a stale base"
+            )
+        groups = list(groups)
+        num_prompts = self._config.algorithm.num_prompts_per_step
+        if not groups:
+            raise ValueError("train requires at least one non-degenerate rollout group")
+        if len(groups) > num_prompts:
+            raise ValueError(
+                f"train accepts at most num_prompts_per_step={num_prompts} groups, "
+                f"got {len(groups)}; a surplus would be silently dropped"
+            )
+        batcher = self._batcher
+        if len(groups) < num_prompts:
+            if self._batcher_kwargs is None:
+                raise TrainerStateError("trainer batcher configuration is unavailable")
+            batcher = self._batcher_factory(
+                **{
+                    **self._batcher_kwargs,
+                    "num_prompts_per_train_step": len(groups),
+                }
+            )
+        batch = None
+        metrics: dict[str, Any] = {}
+        nonfinite: list[str] = []
+        try:
+            for group in groups:
+                converted = self._group_bridge(group, self._config.algorithm)
+                batch, _trainable = batcher.add_training_samples(
+                    training_sample_group=converted
+                )
+            if batch is None:
+                raise TrainerStateError(
+                    f"{len(groups)} group(s) did not complete one training batch: "
+                    "the in-process batcher was configured for exactly the "
+                    "number of admitted non-degenerate groups"
+                )
+            # The packed grid is [group][microbatch][dp_rank]
+            # (upstream TrainerStepBatch.microbatch_groups). Each engine rank
+            # consumes only its own dp column — the upstream controller slices
+            # per rank before forward/backward — and only the selected leaves
+            # are preprocessed; the batch token counts pass through verbatim.
+            dp_rank = _dp_rank(self._engine)
+            column_groups = [
+                [row[dp_rank] for row in group] for group in batch.microbatch_groups
+            ]
+            microbatch_groups = [
+                [microbatch.preprocess_images() for microbatch in group]
+                for group in column_groups
+            ]
+            if self._logprob_observer is not None:
+                self._logprob_observer.reset()
+            fb_result = self._engine.forward_backward(
+                microbatch_groups=microbatch_groups,
+                global_loss_token_counts=batch.global_loss_token_counts,
+                global_routing_token_counts=batch.global_routing_token_counts,
+            )
+            # Logprob ULP drain is part of the pre-commit extraction
+            # transaction: it runs after forward_backward and before
+            # optim_step, so a drain failure (including a step that stashed
+            # no observation) propagates with the version un-advanced.
+            if self._logprob_observer is not None:
+                metrics["diagnostics/logprob_ulp"] = self._logprob_observer.drain()
+            # Expert replay drain joins the same pre-commit extraction
+            # transaction: the engine accumulated its counters during
+            # forward_backward, the bounded drain resets them, and a drain
+            # failure propagates with the version un-advanced.
+            self._extract_expert_replay_metrics(batch, metrics)
+            # Everything below converts upstream signals into the manifest
+            # BEFORE the optimizer commits: an extraction failure here
+            # propagates with the version un-advanced and the batch released.
+            lr_metrics = self._current_lr_metrics()
+            if fb_result is not None:
+                loss = getattr(fb_result, "loss", None)
+                if loss is not None:
+                    metrics["loss"] = coerce_scalar(loss)
+                    if metrics["loss"] is None:
+                        nonfinite.append("loss")
+                aggregated, nonfinite_keys, per_microbatch_keys = combine_microbatch_scalars(
+                    getattr(fb_result, "loss_metrics", None) or ()
+                )
+                metrics.update(aggregated)
+                metrics[PRENORMALIZED_KEYS_METRIC] = sorted(aggregated)
+                nonfinite.extend(nonfinite_keys)
+                if per_microbatch_keys:
+                    metrics[PER_MICROBATCH_KEYS_METRIC] = per_microbatch_keys
+            self._extract_batch_metrics(batch, metrics, nonfinite)
+            for key, value in lr_metrics.items():
+                coerced = coerce_scalar(value)
+                metrics[key] = coerced
+                if coerced is None:
+                    nonfinite.append(key)
+            grad_norm_raw = self._engine.optim_step()
+            if self._engine.num_completed_steps != expected_version + 1:
+                raise TrainerStateError(
+                    f"engine completed {self._engine.num_completed_steps} steps, expected "
+                    f"{expected_version + 1}; the optimizer-step contract is violated"
+                )
+            try:
+                grad_norm = coerce_scalar(grad_norm_raw)
+            except TypeError as exc:
+                # The optimizer step DID commit: record the commit before
+                # raising so the transaction state stays knowable (a retry at
+                # the old version would otherwise double-step).
+                self._version = self._engine.num_completed_steps
+                raise TrainerStateError(
+                    f"optimizer step committed policy_version {self._version} but the "
+                    f"grad norm could not be converted to a JSON-safe scalar: {exc}"
+                ) from exc
+            metrics["grad_norm"] = grad_norm
+            if grad_norm is None:
+                nonfinite.append("grad_norm")
+            metrics[NONFINITE_KEYS_METRIC] = sorted(set(nonfinite))
+        finally:
+            if batch is not None:
+                await batcher.maybe_release_oldest_batch()
+        self._version = self._engine.num_completed_steps
+        return TrainStepResult(policy_version=self._version, metrics=metrics)
+
+    def _current_lr_metrics(self) -> Mapping[str, Any]:
+        """The learning rates the upcoming optimizer update will actually use.
+
+        Read before ``engine.optim_step()``: the LR scheduler advances inside
+        the optimizer step (upstream torchtitan RL ``Trainer.optim_step``
+        contract), so reading afterwards would report the NEXT step's LRs.
+        Engines without an LR-scheduler container expose no lr signal at all:
+        the manifest carries no ``lr/*`` keys rather than fabricated ones.
+        """
+        optim = getattr(self._engine, "optim", None)
+        schedulers = getattr(optim, "lr_schedulers", None)
+        get_metrics = getattr(schedulers, "get_metrics", None)
+        if not callable(get_metrics):
+            return {}
+        values = get_metrics()
+        if not isinstance(values, Mapping):
+            raise TrainerStateError(
+                "engine.optim.lr_schedulers.get_metrics() must return a mapping of "
+                f"lr keys to values, got {type(values).__name__}"
+            )
+        return values
+
+    def _extract_expert_replay_metrics(self, batch: Any, metrics: dict[str, Any]) -> None:
+        """Merge the engine's bounded expert-replay drain into the manifest.
+
+        Only engines built for expert replay expose
+        ``drain_expert_replay_metrics`` (the mixin defines it; the legacy
+        disabled engine never does), so the disabled manifest gains no
+        ``expert_replay/*`` keys at all. The drain returns one snapshot and
+        resets — a bounded, single-use-per-step interface; an empty snapshot
+        adds nothing. The sample count is the real upstream
+        ``train_batch/num_training_samples`` batch metric, never fabricated:
+        a batch serving no such metric simply carries no
+        ``expert_replay/num_samples`` key.
+        """
+        drain = getattr(self._engine, "drain_expert_replay_metrics", None)
+        if not callable(drain):
+            return
+        drained = drain()
+        if not drained:
+            return
+        num_samples = self._training_sample_count(batch)
+        if num_samples is not None:
+            metrics["expert_replay/num_samples"] = num_samples
+        metrics.update(drained)
+
+    @staticmethod
+    def _training_sample_count(batch: Any) -> int | None:
+        """The real upstream per-batch training-sample count, else ``None``."""
+        for record in getattr(batch, "metrics", None) or ():
+            if getattr(record, "key", None) != "train_batch/num_training_samples":
+                continue
+            value = getattr(record, "value", None)
+            count = coerce_scalar(getattr(value, "value", value))
+            if count is None:
+                return None
+            return int(count)
+        return None
+
+    def _extract_batch_metrics(
+        self, batch: Any, metrics: dict[str, Any], nonfinite: list[str]
+    ) -> None:
+        """Safely-readable batch statistics, merged into ``metrics`` in place.
+
+        Only surfaces that exist and convert cleanly contribute keys: the
+        packed group count, the global loss/routing token counters (summed),
+        and the batch's own ``metrics`` records under their original keys
+        (a Mean partial reports ``value``/``count``; any other value object
+        reports its ``value`` verbatim). Non-finite values become ``None``
+        and are listed; unreadable counters are omitted, never invented.
+        """
+        grid = getattr(batch, "microbatch_groups", None)
+        if grid is not None:
+            metrics["batch/num_groups"] = len(grid)
+        for attr, key in (
+            ("global_loss_token_counts", "batch/num_loss_tokens"),
+            ("global_routing_token_counts", "batch/num_routing_tokens"),
+        ):
+            count = sum_token_count(getattr(batch, attr, None))
+            if count is not None:
+                metrics[key] = count
+        for record in getattr(batch, "metrics", None) or ():
+            key = getattr(record, "key", None)
+            if not isinstance(key, str):
+                continue  # not a metric-shaped record; nothing safe to report
+            value = getattr(record, "value", None)
+            if hasattr(value, "count") and hasattr(value, "value"):
+                # Mean partial: value is the summed observations.
+                total = coerce_scalar(value.value)
+                count = coerce_scalar(value.count)
+                coerced = total / count if total is not None and count else None
+            elif hasattr(value, "value"):
+                coerced = coerce_scalar(value.value)
+            else:
+                coerced = coerce_scalar(value)
+            metrics[key] = coerced
+            if coerced is None:
+                nonfinite.append(key)
+
+    async def save_checkpoint(self, state: Mapping[str, Any], *, optimizer_updated: bool = True) -> None:
+        """Persist the controller-owned committed-barrier state.
+
+        ``state`` is the joint run state (schema_version=1, state='committed',
+        policy_version, data_cursor, step_serial, totals) and must be
+        JSON-serializable with ``policy_version`` equal to the committed
+        version (``engine.num_completed_steps``). The state is mirrored into
+        the trainer checkpoint BEFORE the engine save so the persisted record
+        carries it.
+
+        ``optimizer_updated=True`` runs ``engine.save_checkpoint`` (every
+        trainer rank participates) and then rank 0 atomically writes
+        ``{ckpt_root}/step-N/rl_state.json`` next to the step checkpoint
+        (same-directory temp file + ``os.replace``; an engine-save failure
+        propagates with no sidecar written). ``optimizer_updated=False``
+        (a vacuous step) only updates the mirrored state and the sidecar when
+        N > 0 — the model checkpoint is not rewritten — and at N == 0 only the
+        in-memory state, never a fictitious step-0 checkpoint.
+        """
+        self._ensure_initialized()
+        if not isinstance(state, Mapping):
+            raise TypeError(
+                f"save_checkpoint state must be a Mapping, got {type(state).__name__}"
+            )
+        payload = dict(state)
+        _validate_joint_state_shape(payload)
+        try:
+            json.dumps(payload)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"committed-barrier state must be JSON-serializable: {exc}"
+            ) from exc
+        policy_version = payload["policy_version"]
+        if policy_version != self._version or policy_version != self._engine.num_completed_steps:
+            raise TrainerStateError(
+                f"committed-barrier policy_version={policy_version} does not match the "
+                f"committed version {self._version} (engine steps "
+                f"{self._engine.num_completed_steps})"
+            )
+        self._resume_state.value = dict(payload)
+        self._joint_state = dict(payload)
+        if optimizer_updated:
+            self._engine.save_checkpoint(last_step=False)
+        elif self._engine.num_completed_steps == 0:
+            return  # nothing on disk yet: in-memory state only
+        if _trainer_rank() != 0:
+            return  # non-zero ranks join the engine save but write no sidecar
+        step_dir = (
+            _checkpoint_root(self._config) / f"step-{self._engine.num_completed_steps}"
+        )
+        _write_sidecar_atomically(step_dir / _SIDECAR_NAME, payload)
+
+    def _restore_joint_state(self, engine: Any) -> dict[str, Any]:
+        """Joint state for a restored engine: sidecar-validated, never guessed.
+
+        Fresh (step 0) exposes the zero state. At step N > 0 the committed
+        sidecar next to the step-N checkpoint must exist (a candidate
+        checkpoint is never treated as a committed barrier) and its
+        ``policy_version`` must equal the mirrored value restored with the
+        checkpoint — otherwise the checkpoint is internally inconsistent.
+        """
+        step = engine.num_completed_steps
+        if step == 0:
+            return _zero_joint_state()
+        sidecar_path = _checkpoint_root(self._config) / f"step-{step}" / _SIDECAR_NAME
+        if not sidecar_path.is_file():
+            raise TrainerStateError(
+                f"engine restored {step} completed steps but no committed sidecar "
+                f"exists at {sidecar_path}; refusing to treat a candidate "
+                "checkpoint as a committed barrier"
+            )
+        try:
+            sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise TrainerStateError(
+                f"committed sidecar {sidecar_path} is unreadable: {exc}"
+            ) from exc
+        if not isinstance(sidecar, dict):
+            raise TrainerStateError(
+                f"committed sidecar {sidecar_path} must hold a JSON object, got "
+                f"{type(sidecar).__name__}"
+            )
+        try:
+            _validate_joint_state_shape(sidecar)
+        except ValueError as exc:
+            raise TrainerStateError(str(exc)) from exc
+        mirrored = self._resume_state.loaded
+        mirrored_version = (
+            mirrored.get("policy_version") if isinstance(mirrored, Mapping) else None
+        )
+        if mirrored_version != sidecar["policy_version"]:
+            raise TrainerStateError(
+                f"committed sidecar at {sidecar_path} says policy_version "
+                f"{sidecar['policy_version']} but the restored checkpoint state "
+                f"says {mirrored_version!r}; refusing an inconsistent resume"
+            )
+        return sidecar
+
+    async def resume_state(self) -> dict[str, Any]:
+        """The joint committed-barrier state (restored, or updated by saves)."""
+        self._ensure_initialized()
+        return dict(self._joint_state)
+
+    async def release_unused_memory(self) -> Mapping[str, int | float]:
+        """Release this rank's unused CUDA allocator cache and report counters.
+
+        Co-located schedule (train -> release -> vLLM wake): after the
+        optimizer step has materialized AdamW state, the trainer's caching
+        allocator still holds reserved-but-unused blocks that the woken vLLM
+        server cannot reclaim, so the next rollout generation OOMs. This
+        releases exactly those blocks on every trainer rank — model, master
+        weights, optimizer state and gradients are never moved or deleted,
+        and ``empty_cache`` cannot lower the live-tensor floor — and returns
+        this rank's real byte counters read around the release. Requires
+        ``initialize()``; raises :class:`TrainerStateError` after ``close()`.
+        """
+        self._ensure_initialized()
+        stats = await asyncio.to_thread(_release_unused_cuda_memory)
+        logger.info(
+            "RL trainer released unused CUDA memory: allocated %d -> %d bytes, "
+            "reserved %d -> %d bytes (released_reserved=%d)",
+            stats["allocated_before"],
+            stats["allocated_after"],
+            stats["reserved_before"],
+            stats["reserved_after"],
+            stats["released_reserved"],
+        )
+        return stats
+
+    # -- weight publish ------------------------------------------------------
+
+    async def publish_weights(self, version: int) -> WeightPublishReceipt:
+        """Publish to every replica through ordered official ``send_weights``
+        transactions (HTTP metadata + NCCL transfer on each channel).
+
+        Runs on every trainer rank; the vLLM engine resolves the sender from
+        ``init_info.rank`` (rank 0) and the service never gates on rank.
+        """
+        self._ensure_initialized()
+        if version != self._version:
+            raise StaleVersionError(
+                f"publish version={version} but the committed policy version is "
+                f"{self._version}; refusing to publish weights that were never trained"
+            )
+        if not self._transfer_engines:
+            self._transfer_source = self._build_weight_source()
+            self._transfer_rank = _trainer_rank()
+            for index, generator_config in enumerate(self._generator_configs):
+                client = self._weight_client_factory(generator_config)
+                engine = self._transfer_factory(
+                    backend=self._config.weights.backend,
+                    rank=self._transfer_rank,
+                    client=client,
+                    source=self._transfer_source,
+                    generator_config=generator_config,
+                    master_port=self._config.weights.nccl_base_port + index,
+                )
+                self._transfer_clients.append(client)
+                self._transfer_engines.append(engine)
+        # Stage the server-side label for this round (consumed by the adapter's
+        # no-arg finish); the receipt below only exists after send_weights
+        # returns without raising, so a failed round never reports a version.
+        start = time.perf_counter()
+        for client, engine in zip(self._transfer_clients, self._transfer_engines, strict=True):
+            self._stage_pending_weight_version(str(version), client)
+            # Each replica has an independent NCCL rendezvous. Every trainer
+            # rank enters channels in the same order, preserving source gathers.
+            await asyncio.to_thread(engine.send_weights)
+        timings = {"send_weights_s": time.perf_counter() - start}
+        # Take the publish-monitoring evidence exactly once, after every
+        # replica's send_weights completed: each channel replayed one full
+        # pass over the same source. The source retains the first pass since
+        # the previous consume, preserving the real delta instead of replay
+        # #2's no_master_change. Legacy sources without the seam return None.
+        consume_ulp_metrics = getattr(self._transfer_source, "consume_last_ulp_metrics", None)
+        ulp_metrics = consume_ulp_metrics() if callable(consume_ulp_metrics) else None
+        return WeightPublishReceipt(
+            policy_version=version,
+            weight_version=str(version),
+            backend=self._config.weights.backend,
+            num_parameters=len(self._transfer_source.metadata),
+            sender_rank=self._transfer_rank if self._transfer_rank is not None else 0,
+            timings=timings,
+            num_generators=len(self._generator_configs),
+            ulp_metrics=ulp_metrics,
+        )
+
+    def _build_weight_source(self) -> Any:
+        import torch
+
+        source_cls, export_scope_cls = _hf_source_classes()
+        engine = self._engine
+        state_dict = {
+            name: tensor
+            for model_part in engine.model_parts
+            for name, tensor in model_part.state_dict().items()
+        }
+        scope = export_scope_cls(
+            trainable_prefixes=_LM_TRAINABLE_PREFIXES,
+            frozen_prefixes=_VISION_FROZEN_PREFIXES,
+            revision=self._hf_ckpt_path,
+        )
+        source = source_cls(
+            state_dict=state_dict,
+            adapter=engine.state_dict_adapter,
+            transfer_dtype=getattr(torch, self._config.weights.transfer_dtype),
+            scope=scope,
+            expected_hf_keys=_expected_hf_keys(self._hf_ckpt_path),
+            ulp_sample_size=self._config.diagnostics.weight_ulp_sample_size,
+        )
+        logger.info(
+            "RL weight source: %d exported / %d frozen / %d missing / %d unexpected",
+            len(source.completeness().exported),
+            len(source.completeness().frozen),
+            len(source.completeness().missing),
+            len(source.completeness().unexpected),
+        )
+        return source
+
+    # -- internals -----------------------------------------------------------
+
+    def _default_group_bridge(self, group: RolloutGroup, algorithm: Any) -> Any:
+        """Real Task 2 bridge with a service-allocated stable group index."""
+        return _build_training_sample_group(
+            group, algorithm, self._group_index_for(group.group_id)
+        )
+
+    def _stage_pending_weight_version(self, weight_version: str, client: Any) -> None:
+        """Hand the server-side label to the weight-sync client for this round.
+
+        vLLM 0.33.1's NCCL engine ends the round with a bare
+        ``finish_weight_update()``; clients exposing ``pending_weight_version``
+        (the titaninfra adapter) forward the staged label there and consume it.
+        Custom clients without the seam drive their own labeling.
+        """
+        if hasattr(client, "pending_weight_version"):
+            client.pending_weight_version = weight_version
+
+    def _group_index_for(self, group_id: Any) -> int:
+        """Stable, monotonically allocated integer for one controller group_id.
+
+        First-sight allocation (never a hash): the controller generates unique
+        group ids per run, and the same id always maps to the same upstream
+        ``RolloutTurnID.group_id`` so training records stay routeable.
+        """
+        key = str(group_id)
+        index = self._group_indices.get(key)
+        if index is None:
+            index = self._next_group_index
+            self._group_indices[key] = index
+            self._next_group_index += 1
+        return index
+
+    def _ensure_initialized(self) -> None:
+        if self._closed:
+            raise TrainerStateError("trainer service is closed")
+        if not self._initialized:
+            raise TrainerStateError("trainer service is not initialized")

@@ -1,0 +1,351 @@
+"""Canonical RL domain records.
+
+These frozen records are the single source of truth crossing environment,
+backend and algorithm boundaries. Completion always retains the original
+sampled ``token_ids`` and ``behavior_logprobs``; downstream training must not
+parse and re-render them into new training tokens.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any
+
+from titaninfra.rl.expert_replay import RoutedExpertsArtifact
+
+__all__ = [
+    "Sample",
+    "Completion",
+    "Turn",
+    "Rollout",
+    "RolloutGroup",
+    "RubricOutput",
+    "WeightVerification",
+    "PoolWeightVerification",
+    "RolloutStatus",
+    "TokenProvenance",
+]
+
+
+class TokenProvenance(str, Enum):
+    """Where a completion's ``token_ids`` came from.
+
+    ``BEHAVIOR`` tokens are the original tokens sampled by the behavior
+    policy (together with their behavior logprobs); ``RENDERED`` tokens were
+    re-rendered from text and carry no behavior logprobs of their own.
+    """
+
+    BEHAVIOR = "behavior"
+    RENDERED = "rendered"
+
+
+class RolloutStatus(str, Enum):
+    """Terminal status of a rollout.
+
+    Infra failures (``ERROR_INFRA``) are infrastructure problems, not model
+    behavior: they are excluded from training and never become reward.
+    Unknown or unsupported states fail closed (not trainable).
+    """
+
+    COMPLETED = "completed"
+    ERROR_PARSE = "error_parse"
+    ERROR_POLICY = "error_policy"
+    ERROR_TIMEOUT = "error_timeout"
+    ERROR_INFRA = "error_infra"
+    ERROR_UNKNOWN = "error_unknown"
+    TRUNCATED_MAX_LENGTH = "truncated_max_length"
+    TRUNCATED_MAX_TURNS = "truncated_max_turns"
+    FIRST_PROMPT_TOO_LONG = "first_prompt_too_long"
+
+    @property
+    def is_trainable(self) -> bool:
+        """Whether the rollout may contribute to a training batch.
+
+        True only for completed rollouts, policy-side failures and
+        length/turn truncations. Infra failures, unknown errors and prompts
+        that never fit are never trainable.
+        """
+        return self in _TRAINABLE_STATUSES
+
+
+_TRAINABLE_STATUSES = frozenset(
+    {
+        RolloutStatus.COMPLETED,
+        RolloutStatus.ERROR_PARSE,
+        RolloutStatus.ERROR_POLICY,
+        RolloutStatus.ERROR_TIMEOUT,
+        RolloutStatus.TRUNCATED_MAX_LENGTH,
+        RolloutStatus.TRUNCATED_MAX_TURNS,
+    }
+)
+
+
+def _require_nonempty_id(value: str, field_name: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{field_name} must be a nonempty string, got {value!r}")
+    return value
+
+
+def _require_nonnegative_int(value: int, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{field_name} must be an integer, got {value!r}")
+    if value < 0:
+        raise ValueError(f"{field_name} must be nonnegative, got {value!r}")
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class Sample:
+    """A training prompt: a stable id, chat messages and task metadata."""
+
+    sample_id: str
+    messages: tuple[Mapping[str, Any], ...]
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        _require_nonempty_id(self.sample_id, "sample_id")
+        messages = tuple(self.messages)
+        if not messages:
+            raise ValueError("messages must contain at least one message")
+        object.__setattr__(self, "messages", messages)
+
+
+@dataclass(frozen=True, slots=True)
+class Completion:
+    """One assistant completion produced by the behavior policy.
+
+    ``token_ids`` and ``behavior_logprobs`` are the original sampled values
+    and must have exactly the same length; both are always retained.
+    """
+
+    token_ids: tuple[int, ...]
+    behavior_logprobs: tuple[float, ...]
+    finish_reason: str
+    policy_version: int
+    message: Mapping[str, Any]
+    request_id: str
+    rollout_id: str | None = None
+    provenance: TokenProvenance | str | None = None
+    tokenizer_version: str | None = None
+    wall_time_ms: float | None = None
+    behavior_request_ids: tuple[str, ...] | None = None
+    num_turns: int | None = None
+    num_behavior_calls: int | None = None
+    stop_reason: int | str | None = None
+    """The engine-reported stop reason for this very completion.
+
+    vLLM reports the fired stop token id (int), a stop string (str), or None
+    (e.g. a ``length`` finish). Per-request evidence carried on the frozen
+    record itself — safe under concurrent rollouts, unlike any client-side
+    "last response" snapshot. The value is produced by the generate backend
+    (e.g. ``VLLMGenerateClient``) and validated strictly here.
+    """
+    routed_experts: RoutedExpertsArtifact | None = None
+    """Captured MoE routing rows (R3), immutable; ``None`` unless expert
+    replay is enabled and the server returned a valid artifact. Trailing and
+    default-``None`` so existing construction sites stay source-compatible."""
+
+    def __post_init__(self) -> None:
+        token_ids = tuple(self.token_ids)
+        behavior_logprobs = tuple(self.behavior_logprobs)
+        object.__setattr__(self, "token_ids", token_ids)
+        object.__setattr__(self, "behavior_logprobs", behavior_logprobs)
+
+        if not token_ids:
+            raise ValueError("token_ids must be nonempty")
+        for token_id in token_ids:
+            if isinstance(token_id, bool) or not isinstance(token_id, int):
+                raise ValueError(f"token_ids must contain integers, got {token_id!r}")
+        if len(behavior_logprobs) != len(token_ids):
+            raise ValueError(
+                "behavior_logprobs must have exactly one entry per token_id "
+                f"({len(behavior_logprobs)} logprobs for {len(token_ids)} tokens)"
+            )
+        for logprob in behavior_logprobs:
+            if isinstance(logprob, bool) or not isinstance(logprob, (int, float)) or not math.isfinite(logprob):
+                raise ValueError(f"behavior_logprobs must be finite, got {logprob!r}")
+
+        if not isinstance(self.message, Mapping):
+            raise ValueError(f"message must be a mapping, got {type(self.message).__name__}")
+        if self.message.get("role") != "assistant":
+            raise ValueError(f"message role must be 'assistant', got {self.message.get('role')!r}")
+        if not isinstance(self.message.get("content"), str):
+            raise ValueError("message content must be a string; empty stop-only turns are valid")
+
+        if not isinstance(self.finish_reason, str) or not self.finish_reason:
+            raise ValueError(f"finish_reason must be a nonempty string, got {self.finish_reason!r}")
+        _require_nonnegative_int(self.policy_version, "policy_version")
+        _require_nonempty_id(self.request_id, "request_id")
+        if self.rollout_id is not None:
+            _require_nonempty_id(self.rollout_id, "rollout_id")
+        if self.tokenizer_version is not None:
+            _require_nonempty_id(self.tokenizer_version, "tokenizer_version")
+
+        provenance = self.provenance
+        if provenance is None:
+            provenance = TokenProvenance.BEHAVIOR
+        if isinstance(provenance, str):
+            try:
+                provenance = TokenProvenance(provenance)
+            except ValueError:
+                valid = ", ".join(sorted(member.value for member in TokenProvenance))
+                raise ValueError(f"provenance must be one of: {valid}; got {self.provenance!r}") from None
+        object.__setattr__(self, "provenance", provenance)
+
+        if self.behavior_request_ids is not None:
+            object.__setattr__(self, "behavior_request_ids", tuple(self.behavior_request_ids))
+
+        stop_reason = self.stop_reason
+        if stop_reason is not None:
+            if isinstance(stop_reason, bool) or not isinstance(stop_reason, (int, str)):
+                raise ValueError(
+                    f"stop_reason must be an int, a string or None, got {stop_reason!r}"
+                )
+            if isinstance(stop_reason, int):
+                if stop_reason < 0:
+                    raise ValueError(
+                        f"stop_reason token id must be non-negative, got {stop_reason!r}"
+                    )
+            elif not stop_reason:
+                raise ValueError("stop_reason string must be non-empty, got ''")
+
+        if self.routed_experts is not None and not isinstance(
+            self.routed_experts, RoutedExpertsArtifact
+        ):
+            raise ValueError(
+                "routed_experts must be a RoutedExpertsArtifact or None, got "
+                f"{type(self.routed_experts).__name__}"
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class Turn:
+    """One turn of a rollout, holding the original completion unchanged.
+
+    ``prompt_token_ids`` are the renderer's actual prompt input ids, passed
+    through verbatim by the rollout service; they are never re-tokenized from
+    message text. The default empty tuple keeps the pre-prompt domain path
+    working; the training-sample bridge rejects a turn whose prompt is empty.
+    """
+
+    completion: Completion
+    prompt_token_ids: tuple[int, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.completion, Completion):
+            raise ValueError(f"completion must be a Completion, got {type(self.completion).__name__}")
+        prompt_token_ids = tuple(self.prompt_token_ids)
+        for token_id in prompt_token_ids:
+            if isinstance(token_id, bool) or not isinstance(token_id, int):
+                raise ValueError(f"prompt_token_ids must contain integers, got {token_id!r}")
+        object.__setattr__(self, "prompt_token_ids", prompt_token_ids)
+
+
+@dataclass(frozen=True, slots=True)
+class RubricOutput:
+    """Reward produced by a rubric, with an optional per-metric breakdown."""
+
+    reward: float
+    breakdown: Mapping[str, Any] | None = None
+
+    def __post_init__(self) -> None:
+        reward = float(self.reward)
+        if not math.isfinite(reward):
+            raise ValueError(f"reward must be finite, got {self.reward!r}")
+        object.__setattr__(self, "reward", reward)
+
+
+@dataclass(frozen=True, slots=True)
+class WeightVerification:
+    """Server-side checksum movement observed across one committed version.
+
+    ``generator_index`` identifies the pool replica this evidence came from
+    (``generator-<i>`` in :class:`PoolWeightVerification` aggregates); a lone
+    generator's verification leaves it ``None``.
+    """
+
+    policy_version: int
+    previous_policy_version: int
+    weight_version: str
+    checksum_count: int
+    changed: int
+    unchanged: int
+    changed_keys: tuple[str, ...]
+    added: tuple[str, ...]
+    removed: tuple[str, ...]
+    generator_index: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PoolWeightVerification(WeightVerification):
+    """Weight verification aggregated across every replica of a generator pool.
+
+    The scalar counts sum the per-replica evidence and the key tuples are
+    namespaced with a ``generator-<i>:`` prefix, so a drifted replica is
+    identifiable from the aggregate keys alone. ``replicas`` carries each
+    replica's original :class:`WeightVerification` restamped with its
+    ``generator_index``, preserving the full per-replica evidence.
+    """
+
+    replicas: tuple[WeightVerification, ...] = ()
+
+    def __post_init__(self) -> None:
+        replicas = tuple(self.replicas)
+        for replica in replicas:
+            if not isinstance(replica, WeightVerification):
+                raise ValueError(
+                    f"replicas must contain WeightVerification records, got "
+                    f"{type(replica).__name__}"
+                )
+        object.__setattr__(self, "replicas", replicas)
+
+
+@dataclass(frozen=True, slots=True)
+class Rollout:
+    """The full record of one sampled trajectory for one sample."""
+
+    sample_id: str
+    policy_version: int
+    status: RolloutStatus
+    turns: tuple[Turn, ...]
+    reward: RubricOutput | None = None
+
+    def __post_init__(self) -> None:
+        _require_nonempty_id(self.sample_id, "sample_id")
+        _require_nonnegative_int(self.policy_version, "policy_version")
+        status = self.status
+        if isinstance(status, str):
+            status = RolloutStatus(status)
+        if not isinstance(status, RolloutStatus):
+            raise ValueError(f"status must be a RolloutStatus, got {type(self.status).__name__}")
+        object.__setattr__(self, "status", status)
+        turns = tuple(self.turns)
+        for turn in turns:
+            if not isinstance(turn, Turn):
+                raise ValueError(f"turns must contain Turn records, got {type(turn).__name__}")
+        object.__setattr__(self, "turns", turns)
+        if self.reward is not None and not isinstance(self.reward, RubricOutput):
+            raise ValueError(f"reward must be a RubricOutput or None, got {type(self.reward).__name__}")
+
+
+@dataclass(frozen=True, slots=True)
+class RolloutGroup:
+    """The group of rollouts sharing one prompt, used for GRPO advantages."""
+
+    group_id: str
+    sample_id: str
+    rollouts: tuple[Rollout, ...]
+
+    def __post_init__(self) -> None:
+        _require_nonempty_id(self.group_id, "group_id")
+        _require_nonempty_id(self.sample_id, "sample_id")
+        rollouts = tuple(self.rollouts)
+        if not rollouts:
+            raise ValueError("rollouts must be nonempty")
+        for rollout in rollouts:
+            if not isinstance(rollout, Rollout):
+                raise ValueError(f"rollouts must contain Rollout records, got {type(rollout).__name__}")
+        object.__setattr__(self, "rollouts", rollouts)

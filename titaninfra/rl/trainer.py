@@ -1,0 +1,1446 @@
+"""Public RLTrainer facade (P2 synchronous Monarch RL MVP, plan Task 3).
+
+The facade is the single public execution entry for RL (design
+``2026-11-28-rl-monarch-mvp-design.md`` §4.1): it validates the recipe,
+starts the runtime, runs the strictly synchronous step loop over one lazy
+dataset iterator, assembles :class:`RLResult` plus the run artifacts, and
+shuts the runtime down. It owns no model, no generation, no reward and no
+event loop — everything heavy lives behind the runtime seam so this module
+stays importable without torch / Monarch / vLLM (pinned by
+``tests/rl/test_rl_trainer.py`` and ``tests/rl/test_dependency_boundaries.py``).
+
+Runtime seam (deliberately narrow):
+
+* ``runtime_factory(config, hf_ckpt_path) -> runtime`` is a keyword-only
+  **internal test seam, not a user plugin API**. The default
+  (:func:`_default_runtime_factory`) lazily imports the Monarch-backed
+  runtime from ``titaninfra.rl.runtime``; injected runtimes remain a narrow
+  internal test seam.
+* The runtime object is opaque to the facade except for one resume record
+  and two synchronous methods: ``initial_state`` — fresh runs expose the
+  all-zero ``policy_version`` / ``data_cursor`` / ``step_serial`` mapping,
+  resumed runs expose the persisted checkpoint (plus its ``totals``) — and
+  ``run_step(samples) -> StepResult`` / idempotent ``close()``. The facade
+  validates the record loudly (missing field, negative value, mistyped
+  field, or a version past ``train.steps`` fails the run) and reads no data
+  at all when the checkpoint already meets the target.
+  ``run()`` calls ``close()`` exactly once on every exit path — success, a
+  FAILED ``StepResult``, or an exception escaping ``run_step`` (including
+  ``KeyboardInterrupt``) — and never rewrites the original exception.
+
+Run artifacts (all local, no network):
+
+* ``run_dir`` — one fresh directory directly under
+  ``config.train.dump_folder``, distinct from ``ckpt_dir``
+  (``config.train.ckpt_subdir``), holding:
+* ``resolved_config.json`` — the full ``RLConfig.model_dump()`` plus a
+  ``"sha256"`` key: the hex digest of
+  ``hashlib.sha256(json.dumps(model_dump, sort_keys=True).encode("utf-8"))``.
+* ``manifest.json`` — the run manifest the design requires: the resume
+  starting point (``initial_policy_version`` / ``initial_data_cursor``),
+  per-step state/committed_version/accepted/excluded/pending/error plus the raw
+  per-group rewards (``rewards``: ``group_id`` → JSON list of finite rollout
+  rewards in rollout order; missing entries omitted, never faked as 0.0),
+  born-fresh probe token/logprob records and server checksum movement for each
+  optimizer update, totals with the accepted + excluded + pending closure, ``failure_rate``
+  (failed steps over executed steps, or ``null`` when no step executed) and
+  the failure reasons. It is written on success and on every failure past
+  run-dir creation — including pre-loop dataset/import failures with empty
+  ``step_results`` — and the original exception always propagates. A failed
+  run records its failure here and raises; it never collapses into a bare
+  "exit 0".
+
+Optional rollout-test preflight: when ``config.rollout_test`` is set, the
+facade rolls ``sample_count`` prompts in controller-compatible batches through
+the runtime's frozen-policy ``run_rollout_test`` (a dedicated dataset iterator —
+the training cursor is never advanced) and computes the mean reward as accuracy. An accuracy at or
+above ``max_accuracy`` rejects the dataset: a warning is logged and the run
+stops with ``RuntimeError`` before the first optimizer update. When
+``rollout_test.max_truncation_rate`` is set, every batch must also carry its
+real :func:`~titaninfra.rl.diagnostics.summarize_rollout_groups`
+``rollout_metrics`` evidence -- validated loudly per batch (mapping shape,
+``num_rollouts`` closing against the batch, finite count/ratio consistent
+within 1e-12; missing or forged evidence fails loud, never as zero) -- and the
+cross-batch truncation rate (total truncated count over total rollouts, never
+a mean of per-batch ratios) at or above the threshold rejects exactly like the
+accuracy gate; one rejected record may carry both reasons and the run raises
+once. The default ``None`` keeps every truncation requirement off, including
+for fakes that attach no ``rollout_metrics``. The preflight
+record lands in the manifest as ``rollout_test`` — never in ``step_results``
+or the totals. Passed/rejected records include per-batch counts (and real
+truncated count/rate when the gate is armed); other failures
+record their error. Without ``config.rollout_test`` the legacy no-preflight
+behavior is unchanged.
+
+Fixed evaluation: when ``config.evaluation`` is set, the facade snapshots
+exactly ``sample_count`` samples from the trusted ``evaluation.dataset`` into
+an immutable tuple (a dedicated iterator — the training iterator is never
+advanced or rebuilt; duplicate ``sample_id`` values fail loud), then
+evaluates frozen policy versions on that fixed snapshot through
+``runtime.run_rollout_test(samples, include_groups=True)``: once at the
+initial version when ``before_training`` is set, after every real optimizer
+update whose committed version hits the ``interval`` boundary, and once at
+the final version on normal completion when not already evaluated. Empty
+steps never trigger, versions dedup, failed runs never run an extra final
+evaluation, and an already-complete resume still gets its single final
+evaluation. Every evaluation is validated loudly (COMMITTED at exactly the
+evaluated version, count and reward closure, raw rollout-group identity
+matching the batch). Manifest ``evaluations`` records carry status /
+policy_version / sample_ids, the lightweight
+:func:`~titaninfra.rl.diagnostics.summarize_rollout_groups` summary, the mean
+reward and per-sample rewards; the first evaluation keeps its raw records
+in memory as the pairing baseline and every later evaluation adds a
+``comparison`` from
+:func:`~titaninfra.rl.diagnostics.paired_prompt_metrics`
+(``resamples=config.evaluation.bootstrap_samples``) — raw records never
+enter the manifest. A failed evaluation records ``status="failed"`` with the
+error and raises. The preflight rollout test and the evaluation compose
+freely: separate datasets, iterators and semantics.
+
+Training rollout diagnostics: when ``config.diagnostics.record_rollouts`` is
+``True``, the runtime bridges ``include_groups`` for training steps and the
+facade appends the raw :func:`~titaninfra.rl.diagnostics.rollout_json_records`
+— full text, token ids and behavior logprobs, never truncated — to
+``run_dir/rollouts.jsonl``, one JSON object per line, per step. The captured
+MoE routing artifact (base64 artifact bytes) rides along only when
+``config.algorithm.expert_replay.record_artifacts`` is set; the default
+keeps the legacy records without the heavy field. A committed
+step, or a failed step whose metrics show that groups resolved, must carry
+raw rollout groups. A failure before any group resolves keeps its original
+error and pending counts without fabricating an empty artifact. The default
+``False`` never
+creates the file, and evaluation raw records never mix into it. All
+artifacts stay inside ``run_dir``; nothing touches the network.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import importlib
+import json
+import logging
+import math
+import os
+import time
+from collections.abc import Callable, Iterator, Mapping
+from pathlib import Path
+from typing import Any
+
+from titaninfra.rl.config import RLConfig
+from titaninfra.rl.controller import RunState, StepResult
+from titaninfra.rl.diagnostics import (
+    paired_prompt_metrics,
+    rollout_json_records,
+    summarize_rollout_groups,
+)
+from titaninfra.rl.types import Completion, RolloutGroup, Sample
+
+__all__ = ["RLResult", "RLTrainer"]
+
+logger = logging.getLogger(__name__)
+
+
+class _RolloutTestRejected(RuntimeError):
+    """Internal carrier: a rejected preflight still lands in the manifest.
+
+    Subclasses :class:`RuntimeError` so the rejection propagates to the
+    caller exactly like any other loud run failure while the finished
+    ``rejected`` record rides along for the failure-path manifest write.
+    """
+
+    def __init__(self, message: str, record: dict[str, Any]) -> None:
+        super().__init__(message)
+        self.record = record
+
+
+@dataclasses.dataclass
+class RLResult:
+    """Result returned after an RL run finishes.
+
+    Preserves :class:`titaninfra.trainer.TrainResult` field semantics and
+    order for ``stage`` / ``ckpt_dir`` / ``steps`` / ``model_name`` and adds
+    the run artifact locations (``run_dir``, ``manifest_path``) plus the last
+    committed policy version. ``steps`` is the number of real optimizer
+    updates committed during THIS run (``TrainConfig.steps`` is the total
+    target across runs, so a resumed run can finish with fewer), and
+    ``stage`` is always ``"rl"``.
+    """
+
+    stage: str
+    ckpt_dir: str
+    steps: int
+    model_name: str
+    run_dir: str
+    manifest_path: str
+    final_policy_version: int
+
+    def __repr__(self) -> str:
+        return (
+            f"RLResult(stage={self.stage!r}, "
+            f"model={self.model_name!r}, "
+            f"steps={self.steps}, "
+            f"final_policy_version={self.final_policy_version}, "
+            f"run_dir={self.run_dir!r}, "
+            f"manifest_path={self.manifest_path!r}, "
+            f"ckpt_dir={self.ckpt_dir!r})"
+        )
+
+
+def _default_runtime_factory(config: RLConfig, hf_ckpt_path: str | None) -> Any:
+    """Build the real Monarch-backed RL runtime.
+
+    Imported lazily inside the function body so this module — and the whole
+    ``titaninfra.rl`` package — imports cleanly without loading the heavy
+    runtime dependencies.
+    """
+    from titaninfra.rl.runtime import build_runtime
+
+    return build_runtime(config, hf_ckpt_path)
+
+
+_FRESH_INITIAL_STATE: dict[str, Any] = {
+    "policy_version": 0,
+    "data_cursor": 0,
+    "step_serial": 0,
+}
+"""Resume record of a fresh run: nothing committed, nothing consumed."""
+
+
+def _validated_initial_state(raw_state: Any, total_steps: int) -> dict[str, Any]:
+    """Validate the runtime's ``initial_state`` resume record, loud on any
+    contract violation.
+
+    Returns a mapping with ``policy_version`` / ``data_cursor`` /
+    ``step_serial`` — ints, nonnegative, the version never past the total
+    update target — plus a ``totals`` base (zero unless the persisted record
+    carries one). Missing fields raise ``ValueError``; mistyped fields raise
+    ``TypeError``; negative values and a version already past ``total_steps``
+    raise ``ValueError``. ``raw_state is None`` (runtime without the
+    attribute) means a fresh run.
+    """
+    if raw_state is None:
+        raw_state = _FRESH_INITIAL_STATE
+    if not isinstance(raw_state, Mapping):
+        raise TypeError(
+            f"runtime.initial_state must be a mapping, got {type(raw_state).__name__}"
+        )
+    validated: dict[str, Any] = {}
+    for key in ("policy_version", "data_cursor", "step_serial"):
+        if key not in raw_state:
+            raise ValueError(f"runtime.initial_state is missing required field {key!r}")
+        value = raw_state[key]
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise TypeError(
+                f"runtime.initial_state[{key!r}] must be an int, got {value!r}"
+            )
+        if value < 0:
+            raise ValueError(
+                f"runtime.initial_state[{key!r}] must be nonnegative, got {value}"
+            )
+        validated[key] = value
+    if validated["policy_version"] > total_steps:
+        raise ValueError(
+            f"runtime.initial_state policy_version={validated['policy_version']} "
+            f"already meets the total update target train.steps={total_steps}; "
+            "nothing left to run"
+        )
+    totals = raw_state.get("totals")
+    if totals is None:
+        validated["totals"] = {"accepted": 0, "excluded": 0, "pending": 0}
+    else:
+        if not isinstance(totals, Mapping):
+            raise TypeError(
+                "runtime.initial_state['totals'] must be a mapping, "
+                f"got {type(totals).__name__}"
+            )
+        base: dict[str, int] = {}
+        for key in ("accepted", "excluded", "pending"):
+            value = totals.get(key)
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise TypeError(
+                    f"runtime.initial_state['totals'][{key!r}] must be an int, "
+                    f"got {value!r}"
+                )
+            if value < 0:
+                raise ValueError(
+                    f"runtime.initial_state['totals'][{key!r}] must be "
+                    f"nonnegative, got {value}"
+                )
+            base[key] = value
+        validated["totals"] = base
+    return validated
+
+
+def _skip_samples(
+    iterator: Iterator[Sample],
+    data_cursor: int,
+    dataset_path: str,
+) -> None:
+    """Consume the persisted data cursor so resumed runs never replay samples."""
+    skipped = 0
+    for _ in range(data_cursor):
+        try:
+            next(iterator)
+        except StopIteration:
+            raise RuntimeError(
+                f"RL dataset {dataset_path!r} exhausted while skipping to "
+                f"data_cursor={data_cursor}: only {skipped} samples available"
+            ) from None
+        skipped += 1
+
+
+def _resolve_dataset_iterator(
+    dataset_path: str,
+    dataset_kwargs: Mapping[str, Any] | None = None,
+) -> Iterator[Sample]:
+    """Resolve the trusted ``"module:attr"`` import path to a sample iterator.
+
+    ``dataset_kwargs`` are keyword arguments handed exactly once to the
+    trusted dataset **construction** — a dataset config class is instantiated
+    as ``target(**dataset_kwargs)`` and a plain callable factory is invoked as
+    ``target(**dataset_kwargs)``. Already-constructed config objects carrying
+    ``build()`` and already-built datasets cannot accept them, so a non-empty
+    mapping against those shapes raises ``ValueError`` instead of being
+    silently dropped. The default empty mapping keeps the legacy
+    default-construction semantics for every existing recipe.
+
+    The target resolves in this order (no data fields are interpreted; the
+    module is imported and the single iterator is handed to the caller, who
+    consumes it lazily in dataset order):
+
+    1. a trusted dataset **class** (the ``ArithmeticDataset.Config`` shape):
+       instantiated with ``dataset_kwargs`` first — ``build`` on the raw
+       class would be an unbound method and miss ``self``;
+    2. a config object carrying ``build() -> Iterator[Sample]``;
+    3. a plain callable factory, invoked exactly once per run (with
+       ``dataset_kwargs``);
+    4. an already-built, directly iterable dataset object.
+
+    Only the final ``iter()`` touches the dataset object; on an iterator it
+    returns the same object without consuming anything.
+    """
+    kwargs: dict[str, Any] = dict(dataset_kwargs) if dataset_kwargs else {}
+    module_name, sep, attr_path = dataset_path.partition(":")
+    if not sep or not module_name or not attr_path:
+        raise ValueError(
+            "environment.dataset must be a trusted 'module:attr' import path, "
+            f"got {dataset_path!r}"
+        )
+    module = importlib.import_module(module_name)
+    target: Any = module
+    for attr in attr_path.split("."):
+        target = getattr(target, attr)
+
+    if isinstance(target, type):
+        target = target(**kwargs)
+        kwargs = {}
+    build = getattr(target, "build", None)
+    if callable(build):
+        dataset = build()
+    elif callable(target):
+        dataset = target(**kwargs)
+        kwargs = {}
+    else:
+        dataset = target
+    if kwargs:
+        raise ValueError(
+            f"environment.dataset_kwargs {kwargs!r} could not be applied to "
+            f"{dataset_path!r}: the resolved target is already constructed, "
+            "so the kwargs have nowhere to go"
+        )
+    return iter(dataset)
+
+
+def _take_samples(
+    iterator: Iterator[Sample],
+    num_prompts: int,
+    step_index: int,
+    dataset_path: str,
+) -> tuple[Sample, ...]:
+    """Pull exactly ``num_prompts`` samples for one step, in iterator order."""
+    samples: list[Sample] = []
+    for _ in range(num_prompts):
+        try:
+            sample = next(iterator)
+        except StopIteration:
+            raise RuntimeError(
+                f"RL dataset {dataset_path!r} exhausted at step {step_index + 1}: "
+                f"needed {num_prompts} prompts for one update"
+            ) from None
+        if not isinstance(sample, Sample):
+            raise TypeError(
+                f"RL dataset must yield Sample records, got {type(sample).__name__}"
+            )
+        samples.append(sample)
+    return tuple(samples)
+
+
+def _fixed_batch_samples(config: RLConfig) -> tuple[Sample, ...]:
+    """Materialize one unique batch to reuse with fresh rollouts on every update."""
+    iterator = _resolve_dataset_iterator(
+        config.environment.dataset,
+        config.environment.dataset_kwargs,
+    )
+    samples = _take_samples(
+        iterator,
+        config.algorithm.num_prompts_per_step,
+        0,
+        config.environment.dataset,
+    )
+    sample_ids = [sample.sample_id for sample in samples]
+    if len(set(sample_ids)) != len(sample_ids):
+        raise ValueError(
+            "fixed_batch requires unique sample_id values in the training batch, "
+            f"got {sample_ids!r}"
+        )
+    return samples
+
+
+_TRUNCATION_RATIO_TOLERANCE = 1e-12
+"""count/ratio consistency tolerance for preflight truncation evidence."""
+
+
+def _rollout_test_truncation_evidence(
+    result: StepResult, *, batch_index: int, expected_slots: int
+) -> tuple[int, float]:
+    """Extract and validate one batch's truncated count/ratio evidence.
+
+    ``result.rollout_metrics`` must be the real
+    :func:`~titaninfra.rl.diagnostics.summarize_rollout_groups` output of the
+    batch the runtime actually resolved: a mapping whose ``num_rollouts``
+    closes against ``expected_slots`` (``algorithm.group_size *
+    algorithm.num_prompts_per_step``) and whose ``truncated`` block reports a
+    finite integer ``count`` and a finite ``ratio`` consistent with that
+    count. Missing, forged or internally inconsistent evidence is a loud
+    contract error -- truncation can never be inferred or faked as zero.
+    """
+    where = f"RL rollout test batch {batch_index + 1}"
+    metrics = getattr(result, "rollout_metrics", None)
+    if metrics is None:
+        raise ValueError(
+            f"{where} returned a StepResult without rollout_metrics while "
+            "rollout_test.max_truncation_rate is set; the "
+            "summarize_rollout_groups truncation evidence is required and "
+            "missing evidence can never be treated as zero truncation"
+        )
+    if not isinstance(metrics, Mapping):
+        raise TypeError(
+            f"{where} returned rollout_metrics of type "
+            f"{type(metrics).__name__}; expected the summarize_rollout_groups "
+            "mapping"
+        )
+    num_rollouts = metrics.get("num_rollouts")
+    if isinstance(num_rollouts, bool) or not isinstance(num_rollouts, int):
+        raise TypeError(
+            f"{where} rollout_metrics['num_rollouts'] must be an int, got "
+            f"{num_rollouts!r}"
+        )
+    if num_rollouts != expected_slots:
+        raise ValueError(
+            f"{where} rollout_metrics claims num_rollouts={num_rollouts}, "
+            f"expected {expected_slots} (algorithm.group_size * "
+            "algorithm.num_prompts_per_step); the truncation evidence does "
+            "not match the resolved batch"
+        )
+    truncated = metrics.get("truncated")
+    if not isinstance(truncated, Mapping):
+        raise TypeError(
+            f"{where} rollout_metrics['truncated'] must be a mapping, got "
+            f"{type(truncated).__name__}"
+        )
+    count = truncated.get("count")
+    if isinstance(count, bool) or not isinstance(count, int):
+        raise TypeError(
+            f"{where} rollout_metrics['truncated']['count'] must be an int, "
+            f"got {count!r}"
+        )
+    if not 0 <= count <= num_rollouts:
+        raise ValueError(
+            f"{where} rollout_metrics['truncated']['count'] must be between "
+            f"0 and num_rollouts={num_rollouts}, got {count}"
+        )
+    ratio = truncated.get("ratio")
+    if isinstance(ratio, bool) or not isinstance(ratio, (int, float)):
+        raise TypeError(
+            f"{where} rollout_metrics['truncated']['ratio'] must be a "
+            f"number, got {ratio!r}"
+        )
+    ratio = float(ratio)
+    if not math.isfinite(ratio):
+        raise ValueError(
+            f"{where} rollout_metrics['truncated']['ratio'] is non-finite: "
+            f"{ratio!r}"
+        )
+    expected_ratio = count / num_rollouts
+    if abs(ratio - expected_ratio) > _TRUNCATION_RATIO_TOLERANCE:
+        raise ValueError(
+            f"{where} rollout_metrics['truncated'] is internally "
+            f"inconsistent: count={count} of num_rollouts={num_rollouts} "
+            f"implies ratio {expected_ratio!r}, got {ratio!r}"
+        )
+    return count, ratio
+
+
+def _run_rollout_test_preflight(
+    config: RLConfig,
+    runtime: Any,
+    *,
+    data_cursor: int,
+    fixed_samples: tuple[Sample, ...] | None = None,
+) -> dict[str, Any]:
+    """Run the optional preflight rollout test and return its manifest record.
+
+    Pulls ``config.rollout_test.sample_count`` samples through a dedicated
+    dataset iterator at the restored data cursor — never the training iterator,
+    so a passed preflight leaves the training window unchanged. Batches match the
+    controller's ``num_prompts_per_step`` contract. The accuracy is the mean
+    over every real reward the frozen rollouts produced; missing rewards,
+    non-finite rewards and failed results are loud contract errors, never
+    silent zeros. An accuracy at or above ``max_accuracy`` means the prompts
+    cannot move the optimizer: the record is stamped ``rejected`` and a
+    :class:`RuntimeError` stops the run before any optimizer update. When
+    ``max_truncation_rate`` is set, each batch must also carry its real
+    :func:`~titaninfra.rl.diagnostics.summarize_rollout_groups`
+    ``rollout_metrics``; the gate compares the cross-batch truncation rate
+    (total truncated count over total rollouts) against the threshold, and a
+    rate at or above it rejects exactly like the accuracy gate. The default
+    ``None`` skips every truncation requirement and keeps the legacy
+    behavior, including fakes that attach no ``rollout_metrics``.
+    """
+    rollout_test = config.rollout_test
+    if rollout_test is None:
+        raise RuntimeError("rollout test preflight requested without a config")
+    if fixed_samples is None:
+        iterator = _resolve_dataset_iterator(
+            config.environment.dataset,
+            config.environment.dataset_kwargs,
+        )
+        _skip_samples(iterator, data_cursor, config.environment.dataset)
+    else:
+        iterator = iter(fixed_samples)
+    rewards: list[float] = []
+    step_records: list[dict[str, Any]] = []
+    prompts_per_step = config.algorithm.num_prompts_per_step
+    expected_rewards = config.algorithm.group_size * prompts_per_step
+    max_truncation_rate = rollout_test.max_truncation_rate
+    total_truncated = 0
+    total_rollouts = 0
+    for index in range(rollout_test.sample_count // prompts_per_step):
+        samples = _take_samples(
+            iterator, prompts_per_step, index, config.environment.dataset
+        )
+        result = runtime.run_rollout_test(samples)
+        if not isinstance(result, StepResult):
+            raise TypeError(
+                "runtime.run_rollout_test must return StepResult, "
+                f"got {type(result).__name__}"
+            )
+        step_records.append(
+            {
+                "index": index,
+                "sample_ids": [sample.sample_id for sample in samples],
+                "state": result.state.value,
+                "accepted": result.accepted,
+                "excluded": result.excluded,
+                "pending": result.pending,
+            }
+        )
+        if result.state is not RunState.COMMITTED:
+            raise RuntimeError(
+                f"RL rollout test batch {index + 1} failed: "
+                f"{result.error or result.state.value!r}"
+            )
+        resolved = result.accepted + result.excluded + result.pending
+        if resolved != expected_rewards:
+            raise ValueError(
+                f"RL rollout test batch {index + 1} violated count closure: "
+                f"{resolved} resolved rollouts, expected {expected_rewards}"
+            )
+        batch_rewards = [
+            (group_id, value)
+            for group_id, values in result.rewards.items()
+            for value in values
+        ]
+        if len(batch_rewards) != expected_rewards:
+            raise ValueError(
+                f"RL rollout test batch {index + 1} carried "
+                f"{len(batch_rewards)} rewards, expected {expected_rewards}; "
+                "missing rewards cannot be treated as accuracy evidence"
+            )
+        for group_id, value in batch_rewards:
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+            ):
+                raise ValueError(
+                    f"RL rollout test batch {index + 1} produced a "
+                    f"non-finite reward in group {group_id!r}: {value!r}"
+                )
+            rewards.append(float(value))
+        if max_truncation_rate is not None:
+            truncated_count, truncated_ratio = _rollout_test_truncation_evidence(
+                result, batch_index=index, expected_slots=expected_rewards
+            )
+            total_truncated += truncated_count
+            total_rollouts += expected_rewards
+            step_records[-1]["truncated"] = {
+                "count": truncated_count,
+                "ratio": truncated_ratio,
+            }
+    if not rewards:
+        raise RuntimeError(
+            "RL rollout test resolved no rewards across "
+            f"{rollout_test.sample_count} samples; accuracy is undefined — "
+            "check the rollout/rubric configuration"
+        )
+    accuracy = math.fsum(rewards) / len(rewards)
+    record: dict[str, Any] = {
+        "status": "passed",
+        "sample_count": rollout_test.sample_count,
+        "max_accuracy": rollout_test.max_accuracy,
+        "accuracy": accuracy,
+        "steps": step_records,
+    }
+    truncation_rate: float | None = None
+    if max_truncation_rate is not None:
+        truncation_rate = total_truncated / total_rollouts
+        record["truncation_rate"] = truncation_rate
+        record["max_truncation_rate"] = max_truncation_rate
+    accuracy_rejected = accuracy >= rollout_test.max_accuracy
+    truncation_rejected = (
+        truncation_rate is not None and truncation_rate >= max_truncation_rate
+    )
+    if accuracy_rejected and truncation_rejected:
+        record["status"] = "rejected"
+        logger.warning(
+            "RL rollout test rejected the dataset: mean accuracy %.6f reached "
+            "max_accuracy %.6f and truncation rate %.6f reached "
+            "max_truncation_rate %.6f -- the prompts may be too easy or "
+            "already saturated, or the policy hits the length budget too "
+            "often; refusing to train before any optimizer update",
+            accuracy,
+            rollout_test.max_accuracy,
+            truncation_rate,
+            max_truncation_rate,
+        )
+        raise _RolloutTestRejected(
+            f"RL rollout test accuracy {accuracy:.6f} reached max_accuracy "
+            f"{rollout_test.max_accuracy} and truncation rate "
+            f"{truncation_rate:.6f} reached max_truncation_rate "
+            f"{max_truncation_rate}: dataset may be too easy or too heavily "
+            "truncated; refusing to train before any optimizer update",
+            record,
+        )
+    if accuracy_rejected:
+        record["status"] = "rejected"
+        logger.warning(
+            "RL rollout test rejected the dataset: mean accuracy %.6f reached "
+            "max_accuracy %.6f — the prompts may be too easy or the policy may "
+            "already be saturated, so they cannot move the optimizer; refusing "
+            "to train before any optimizer update",
+            accuracy,
+            rollout_test.max_accuracy,
+        )
+        raise _RolloutTestRejected(
+            f"RL rollout test accuracy {accuracy:.6f} reached max_accuracy "
+            f"{rollout_test.max_accuracy}: dataset may be too easy; refusing "
+            "to train before any optimizer update",
+            record,
+        )
+    if truncation_rejected:
+        record["status"] = "rejected"
+        logger.warning(
+            "RL rollout test rejected the dataset: truncation rate %.6f "
+            "reached max_truncation_rate %.6f -- the frozen-policy rollouts "
+            "hit the length budget too often, so the prompts cannot move the "
+            "optimizer; refusing to train before any optimizer update",
+            truncation_rate,
+            max_truncation_rate,
+        )
+        raise _RolloutTestRejected(
+            f"RL rollout test truncation rate {truncation_rate:.6f} reached "
+            f"max_truncation_rate {max_truncation_rate}: too many frozen-"
+            "policy rollouts truncated; refusing to train before any "
+            "optimizer update",
+            record,
+        )
+    return record
+
+
+def _evaluation_snapshot(config: RLConfig) -> tuple[Sample, ...]:
+    """Read exactly ``evaluation.sample_count`` samples into an immutable snapshot.
+
+    A dedicated iterator over the trusted ``evaluation.dataset`` import path
+    supplies the fixed prompts — the training iterator is never advanced,
+    rebuilt or shared. Every pulled record must be a :class:`Sample` with a
+    unique ``sample_id``; exhaustion, wrong types and duplicates are loud
+    contract errors, never silent truncation.
+    """
+    evaluation = config.evaluation
+    if evaluation is None:
+        raise RuntimeError("evaluation snapshot requested without a config")
+    iterator = _resolve_dataset_iterator(evaluation.dataset, evaluation.dataset_kwargs)
+    samples: list[Sample] = []
+    for _ in range(evaluation.sample_count):
+        try:
+            sample = next(iterator)
+        except StopIteration:
+            raise RuntimeError(
+                f"RL evaluation dataset {evaluation.dataset!r} exhausted: "
+                f"needed {evaluation.sample_count} fixed samples, "
+                f"got {len(samples)}"
+            ) from None
+        if not isinstance(sample, Sample):
+            raise TypeError(
+                "RL evaluation dataset must yield Sample records, "
+                f"got {type(sample).__name__}"
+            )
+        samples.append(sample)
+    sample_ids = [sample.sample_id for sample in samples]
+    if len(set(sample_ids)) != len(sample_ids):
+        duplicates = sorted({sid for sid in sample_ids if sample_ids.count(sid) > 1})
+        raise ValueError(
+            "RL evaluation dataset has duplicate sample_id values; the fixed "
+            f"snapshot must identify every prompt exactly once: {duplicates}"
+        )
+    return tuple(samples)
+
+
+class _FixedEvaluator:
+    """Fixed-sample evaluation state: the frozen-policy probe and baseline pairing.
+
+    The snapshot is immutable for the whole run; every evaluation rolls it
+    in controller-compatible batches through
+    ``runtime.run_rollout_test(samples, include_groups=True)`` and validates
+    the result loudly (COMMITTED at exactly the evaluated version, count and
+    reward closure, raw rollout groups whose identities match the batch).
+    The first evaluation keeps its raw :func:`rollout_json_records` in
+    memory as the pairing baseline; every later evaluation adds a
+    ``comparison`` block from :func:`paired_prompt_metrics`. Records land in
+    ``self.records`` for the manifest; raw records never do.
+    """
+
+    def __init__(self, config: RLConfig, runtime: Any, snapshot: tuple[Sample, ...]) -> None:
+        self._evaluation = config.evaluation
+        self._algorithm = config.algorithm
+        self._record_artifacts = config.algorithm.expert_replay.record_artifacts
+        self._runtime = runtime
+        self._snapshot = snapshot
+        self._baseline: list[dict[str, Any]] | None = None
+        self._baseline_version: int | None = None
+        self.records: list[dict[str, Any]] = []
+        self.evaluated_versions: set[int] = set()
+        self.failed = False
+
+    def _failed_record(self, version: int, exc: BaseException) -> dict[str, Any]:
+        return {
+            "status": "failed",
+            "policy_version": version,
+            "sample_ids": [sample.sample_id for sample in self._snapshot],
+            "error": str(exc),
+        }
+
+    def run(self, version: int) -> None:
+        """Evaluate the frozen ``version`` and append its manifest record.
+
+        On any contract violation or runtime failure the failed record is
+        appended and the original exception re-raises loud, aborting the run.
+        """
+        record: dict[str, Any]
+        try:
+            record = self._evaluate(version)
+        except Exception as exc:
+            self.failed = True
+            self.records.append(self._failed_record(version, exc))
+            raise
+        self.records.append(record)
+        self.evaluated_versions.add(version)
+
+    def _evaluate(self, version: int) -> dict[str, Any]:
+        evaluation = self._evaluation
+        if evaluation is None:
+            raise RuntimeError("evaluation requested without a config")
+        prompts_per_batch = self._algorithm.num_prompts_per_step
+        group_size = self._algorithm.group_size
+        expected_slots = group_size * prompts_per_batch
+        groups: list[RolloutGroup] = []
+        for start in range(0, len(self._snapshot), prompts_per_batch):
+            batch = self._snapshot[start : start + prompts_per_batch]
+            result = self._runtime.run_rollout_test(batch, include_groups=True)
+            if not isinstance(result, StepResult):
+                raise TypeError(
+                    "runtime.run_rollout_test must return StepResult, "
+                    f"got {type(result).__name__}"
+                )
+            if result.state is not RunState.COMMITTED:
+                raise RuntimeError(
+                    f"RL evaluation at policy version {version} failed: "
+                    f"{result.error or result.state.value!r}"
+                )
+            if result.committed_version != version:
+                raise ValueError(
+                    f"RL evaluation at policy version {version} returned a "
+                    "StepResult claiming committed_version="
+                    f"{result.committed_version}; the frozen-policy rollout "
+                    "must report exactly the evaluated version"
+                )
+            resolved = result.accepted + result.excluded + result.pending
+            if resolved != expected_slots:
+                raise ValueError(
+                    f"RL evaluation at policy version {version} violated "
+                    "count closure: accepted + excluded + pending = "
+                    f"{result.accepted} + {result.excluded} + "
+                    f"{result.pending} = {resolved}, expected {expected_slots} "
+                    "(algorithm.group_size * algorithm.num_prompts_per_step)"
+                )
+            batch_groups = getattr(result, "rollout_groups", None)
+            if batch_groups is None:
+                raise ValueError(
+                    "runtime.run_rollout_test(..., include_groups=True) "
+                    "returned a StepResult without rollout_groups; the raw "
+                    "frozen-policy groups are required evaluation evidence"
+                )
+            batch_groups = tuple(batch_groups)
+            if len(batch_groups) != len(batch):
+                raise ValueError(
+                    f"RL evaluation at policy version {version} carried "
+                    f"{len(batch_groups)} rollout groups for "
+                    f"{len(batch)} prompts; group identity must mirror the batch"
+                )
+            # Lengths were verified equal immediately above.
+            for group, sample in zip(batch_groups, batch, strict=True):
+                if not isinstance(group, RolloutGroup):
+                    raise TypeError(
+                        "rollout_groups must contain RolloutGroup records, "
+                        f"got {type(group).__name__}"
+                    )
+                if group.sample_id != sample.sample_id:
+                    raise ValueError(
+                        f"RL evaluation at policy version {version} returned "
+                        f"a group for sample {group.sample_id!r} where "
+                        f"{sample.sample_id!r} was submitted; rollout group "
+                        "identity must match the evaluated batch"
+                    )
+                if len(group.rollouts) != group_size:
+                    raise ValueError(
+                        f"RL evaluation group {group.group_id!r} carries "
+                        f"{len(group.rollouts)} rollouts, expected "
+                        f"group_size={group_size}"
+                    )
+            reward_values = [
+                value
+                for values in result.rewards.values()
+                for value in values
+            ]
+            if len(reward_values) != expected_slots:
+                raise ValueError(
+                    f"RL evaluation at policy version {version} carried "
+                    f"{len(reward_values)} rewards, expected {expected_slots}; "
+                    "missing rewards cannot be treated as evaluation evidence"
+                )
+            for value in reward_values:
+                if (
+                    isinstance(value, bool)
+                    or not isinstance(value, (int, float))
+                    or not math.isfinite(value)
+                ):
+                    raise ValueError(
+                        f"RL evaluation at policy version {version} produced "
+                        f"a non-finite reward: {value!r}"
+                    )
+            groups.extend(batch_groups)
+        summary = summarize_rollout_groups(groups)
+        raw_records = rollout_json_records(groups, record_artifacts=self._record_artifacts)
+        record: dict[str, Any] = {
+            "status": "ok",
+            "policy_version": version,
+            "sample_ids": [sample.sample_id for sample in self._snapshot],
+            "mean_reward": summary["rewards"]["mean"],
+            "rewards": {
+                group["sample_id"]: group["mean"]
+                for group in summary["rewards"]["per_group"]
+            },
+            "summary": summary,
+        }
+        if self._baseline is None:
+            # The baseline raw records stay in memory only: they pair every
+            # later evaluation but never bloat the manifest.
+            self._baseline = raw_records
+            self._baseline_version = version
+        else:
+            paired = paired_prompt_metrics(
+                self._baseline,
+                raw_records,
+                resamples=evaluation.bootstrap_samples,
+            )
+            record["comparison"] = {
+                "baseline_policy_version": self._baseline_version,
+                "reward_mean": paired["reward_mean"],
+                "bootstrap_ci": paired["bootstrap_ci"],
+                "identical_token_sequences": paired["identical_token_sequences"],
+                "reward_transitions": paired["reward_transitions"],
+            }
+        return record
+
+
+def _zero_variance_reward_mean(
+    result: StepResult, *, expected_groups: int, expected_slots: int
+) -> float | None:
+    """Return a reward mean only when every rollout has the same group-local reward."""
+    if len(result.rewards) != expected_groups:
+        return None
+    observed: list[float] = []
+    for values in result.rewards.values():
+        if not values or any(value != values[0] for value in values):
+            return None
+        if any(not math.isfinite(value) for value in values):
+            return None
+        observed.extend(float(value) for value in values)
+    if len(observed) != expected_slots:
+        return None
+    return math.fsum(observed) / len(observed)
+
+
+def _probe_record(probe: Completion | tuple[Completion, ...]) -> dict[str, Any] | list[dict[str, Any]]:
+    """Serialize one probe or every replica's probe without dropping evidence."""
+    probes = (probe,) if isinstance(probe, Completion) else probe
+    if not probes or any(not isinstance(item, Completion) for item in probes):
+        raise TypeError(f"probe must be a Completion or a nonempty tuple of Completions, got {probe!r}")
+    records = [
+        {
+            "request_id": item.request_id,
+            "policy_version": item.policy_version,
+            "token_ids": list(item.token_ids),
+            "behavior_logprobs": list(item.behavior_logprobs),
+            "finish_reason": item.finish_reason,
+        }
+        for item in probes
+    ]
+    return records[0] if isinstance(probe, Completion) else records
+
+
+def _step_record(
+    index: int, samples: tuple[Sample, ...], result: StepResult
+) -> dict[str, Any]:
+    """One manifest entry mirroring the StepResult fields verbatim.
+
+    ``sample_ids`` pins the actual training batch the step consumed, and
+    ``rollout_metrics`` / ``training_metrics`` / ``weight_ulp_metrics`` carry
+    the step's metric evidence when the runtime attaches them (``None`` until
+    the fields exist). ``weight_ulp_metrics`` is the publish-receipt ULP
+    manifest, serialized as-is — never recomputed, never mixed into the
+    weight-verification checksum structure. ``rewards`` is the per-group raw
+    reward observability from the step: a JSON object mapping each resolved
+    group's ``group_id`` to the list of finite rollout rewards in rollout
+    order (missing entries omitted, never faked as 0.0); ``{}`` when the step
+    resolved no groups.
+    """
+    return {
+        "index": index,
+        "sample_ids": [sample.sample_id for sample in samples],
+        "state": result.state.value,
+        "committed_version": result.committed_version,
+        "accepted": result.accepted,
+        "excluded": result.excluded,
+        "pending": result.pending,
+        "optimizer_updated": result.optimizer_updated,
+        "error": result.error,
+        "rewards": {
+            group_id: list(values) for group_id, values in result.rewards.items()
+        },
+        "weight_verification": (
+            dataclasses.asdict(result.weight_verification)
+            if result.weight_verification is not None
+            else None
+        ),
+        "probe": _probe_record(result.probe) if result.probe is not None else None,
+        "rollout_metrics": getattr(result, "rollout_metrics", None),
+        "training_metrics": getattr(result, "training_metrics", None),
+        "weight_ulp_metrics": getattr(result, "weight_ulp_metrics", None),
+    }
+
+
+def _append_rollout_records(
+    run_dir: Path, groups: tuple[RolloutGroup, ...], *, record_artifacts: bool
+) -> None:
+    """Append one step's raw rollout records to ``run_dir/rollouts.jsonl``.
+
+    Records come straight from :func:`rollout_json_records`: original token
+    ids, behavior logprobs, finish/stop reasons and message text are
+    preserved verbatim, never truncated, one JSON object per line. The
+    base64 routing artifact rides along only when ``record_artifacts`` is
+    set (``config.algorithm.expert_replay.record_artifacts``); the default
+    keeps the legacy records without the heavy field.
+    """
+    path = run_dir / "rollouts.jsonl"
+    with path.open("a", encoding="utf-8") as handle:
+        for record in rollout_json_records(groups, record_artifacts=record_artifacts):
+            handle.write(json.dumps(record, sort_keys=True) + "\n")
+
+
+class RLTrainer:
+    """Synchronous public execution facade for P2 RL runs.
+
+    Args:
+        config: the frozen :class:`RLConfig` recipe (shared ModelConfig /
+            TrainConfig identity, token_mean GRPO, controlled sampling).
+        hf_ckpt_path: resolved path to the pinned HF snapshot; passed through
+            verbatim to the runtime factory (the facade never touches it).
+        runtime_factory: keyword-only **internal test seam** — the default
+            builds the real Monarch-backed runtime lazily; tests inject a
+            fake. Not a user plugin API: it can never be passed positionally
+            and constructing this facade has no side effects (no factory
+            call, no filesystem access) until :meth:`run` starts.
+
+    :meth:`run` treats ``config.train.steps`` as the total update target
+    across runs. It validates the runtime's ``initial_state`` resume record
+    first — ``policy_version`` / ``data_cursor`` / ``step_serial`` plus the
+    persisted ``totals`` when present — and fails loud on any violation. The
+    loop then runs until the persisted version plus this run's updates
+    reaches the target: resumed runs skip the persisted data cursor without
+    replaying samples, manifest step indexes continue from the persisted
+    serial, totals continue from the persisted record, an already-complete
+    checkpoint (initial version == target) runs zero updates and reads no
+    data, and ``RLResult.steps`` counts only this run's updates. Per call
+    the loop consumes ``algorithm.num_prompts_per_step`` samples from the
+    single dataset iterator (never repeated, never re-built) and delegates
+    the transaction to ``runtime.run_step``. COMMITTED results with
+    ``optimizer_updated=False`` (empty steps) do not count toward the
+    update target; the run tolerates at most
+    ``schedule.max_consecutive_empty_steps`` consecutive ones before failing
+    loud. A ``StepResult`` whose state is not ``RunState.COMMITTED`` stops
+    the loop, is recorded in the manifest, and surfaces as ``RuntimeError``
+    — a failed step never masquerades as a successful run and is never
+    retried as an empty step. External exceptions propagate unchanged.
+    """
+
+    def __init__(
+        self,
+        config: RLConfig,
+        hf_ckpt_path: str | None = None,
+        *,
+        runtime_factory: Callable[[RLConfig, str | None], Any] | None = None,
+    ) -> None:
+        if not isinstance(config, RLConfig):
+            raise TypeError(
+                f"RLTrainer expects an RLConfig recipe, got {type(config).__name__}"
+            )
+        if hf_ckpt_path is not None and not isinstance(hf_ckpt_path, str):
+            raise TypeError(
+                f"hf_ckpt_path must be a string or None, got {hf_ckpt_path!r}"
+            )
+        self._config = config
+        self._hf_ckpt_path = hf_ckpt_path
+        self._runtime_factory = runtime_factory or _default_runtime_factory
+
+    def run(self) -> RLResult:
+        """Run the synchronous RL loop and return the run result.
+
+        Exactly one ``runtime_factory`` call; the runtime's ``initial_state``
+        is validated as the resume record (loud on missing, negative or
+        mistyped fields, or a version past ``train.steps``). Then sequential
+        ``runtime.run_step`` calls over one lazy dataset iterator until the
+        persisted version plus this run's updates reaches ``train.steps`` —
+        resumed runs skip the persisted data cursor (no replay) and step
+        indexes continue from the persisted serial — empty steps
+        (COMMITTED with ``optimizer_updated=False``) do not count toward the
+        target, and only a bounded streak of them is tolerated
+        (``schedule.max_consecutive_empty_steps``) — and exactly one
+        ``runtime.close()`` on every exit path (success, failed step, or
+        external exception), always as the final runtime call. Every
+        returned ``StepResult`` must close its counts
+        (``accepted + excluded + pending == group_size *
+        num_prompts_per_step``); a malformed one is a loud contract error.
+        Writes ``resolved_config.json`` and ``manifest.json`` under a
+        fresh ``run_dir`` below ``train.dump_folder``. With
+        ``config.evaluation`` set, fixed-sample evaluations run before
+        training (``before_training``), at ``interval`` boundaries after
+        real optimizer updates, and once at the final version on normal
+        completion if not already evaluated; each evaluation rolls the
+        fixed snapshot through ``runtime.run_rollout_test(samples,
+        include_groups=True)`` and lands in the manifest ``evaluations``
+        list, and a failed evaluation aborts the run loud. With
+        ``config.diagnostics.record_rollouts=True``, every training step's
+        raw rollout records append to ``run_dir/rollouts.jsonl``.
+        """
+        config = self._config
+        train = config.train
+        runtime = self._runtime_factory(config, self._hf_ckpt_path)
+        run_dir: Path | None = None
+        step_index = -1
+        failure_recorded = False
+        step_records: list[dict[str, Any]] = []
+        failures: list[dict[str, Any]] = []
+        totals = {"accepted": 0, "excluded": 0, "pending": 0}
+        initial_version = 0
+        initial_data_cursor = 0
+        evaluator: _FixedEvaluator | None = None
+        samples: tuple[Sample, ...] = ()
+        try:
+            initial_state = _validated_initial_state(
+                getattr(runtime, "initial_state", None), train.steps
+            )
+            initial_version = initial_state["policy_version"]
+            initial_data_cursor = initial_state["data_cursor"]
+            totals = dict(initial_state["totals"])
+            # Step indexes continue from the persisted serial: the first new
+            # call lands at index step_serial.
+            step_index = initial_state["step_serial"] - 1
+            run_dir = self._prepare_run_dir(train)
+            digest = self._write_resolved_config(config, run_dir)
+            logger.info(
+                "RL run starting: run_dir=%s steps=%d initial_policy_version=%d "
+                "initial_data_cursor=%d global_batch_size=%d "
+                "resolved_config_sha256=%s hf_ckpt_path=%s",
+                run_dir,
+                train.steps,
+                initial_version,
+                initial_data_cursor,
+                train.global_batch_size,
+                digest,
+                self._hf_ckpt_path,
+            )
+            updates = 0
+            iterator: Iterator[Sample] | None = None
+            fixed_samples: tuple[Sample, ...] | None = None
+            rollout_test_record: dict[str, Any] | None = None
+            if initial_version < train.steps:
+                # An already-complete checkpoint reads no data at all.
+                if config.environment.dataset_mode == "fixed_batch":
+                    fixed_samples = _fixed_batch_samples(config)
+                else:
+                    iterator = _resolve_dataset_iterator(
+                        config.environment.dataset,
+                        config.environment.dataset_kwargs,
+                    )
+                    _skip_samples(
+                        iterator, initial_data_cursor, config.environment.dataset
+                    )
+                if config.rollout_test is not None:
+                    # Preflight before the loop: a dedicated iterator keeps
+                    # the training cursor untouched, and a rejection raises
+                    # before the first run_step/optimizer update. The record
+                    # is threaded into the manifest on every exit path.
+                    try:
+                        rollout_test_record = _run_rollout_test_preflight(
+                            config,
+                            runtime,
+                            data_cursor=initial_data_cursor,
+                            fixed_samples=fixed_samples,
+                        )
+                    except _RolloutTestRejected as rejected:
+                        rollout_test_record = rejected.record
+                        raise
+                    except Exception as exc:
+                        rollout_test_record = {
+                            "status": "failed",
+                            "sample_count": config.rollout_test.sample_count,
+                            "max_accuracy": config.rollout_test.max_accuracy,
+                            "max_truncation_rate": config.rollout_test.max_truncation_rate,
+                            "error": str(exc),
+                        }
+                        raise
+            if config.evaluation is not None:
+                # Fixed evaluation: its own dataset iterator snapshots the
+                # fixed prompts (never the training iterator), independent of
+                # the rollout-test preflight right above.
+                evaluator = _FixedEvaluator(
+                    config, runtime, _evaluation_snapshot(config)
+                )
+                if config.evaluation.before_training:
+                    # The initial version is evaluated before the first
+                    # optimizer update; on an already-complete resume the
+                    # post-loop final evaluation dedups against this one.
+                    evaluator.run(initial_version)
+            record_rollouts = config.diagnostics.record_rollouts
+            expected_slots = (
+                config.algorithm.group_size * config.algorithm.num_prompts_per_step
+            )
+            max_empty = config.schedule.max_consecutive_empty_steps
+            consecutive_empty = 0
+            while initial_version + updates < train.steps:
+                step_index += 1
+                samples = ()
+                if fixed_samples is not None:
+                    samples = fixed_samples
+                else:
+                    samples = _take_samples(
+                        iterator,
+                        config.algorithm.num_prompts_per_step,
+                        step_index,
+                        config.environment.dataset,
+                    )
+                step_result = runtime.run_step(samples)
+                if not isinstance(step_result, StepResult):
+                    raise TypeError(
+                        "runtime.run_step must return StepResult, "
+                        f"got {type(step_result).__name__}"
+                    )
+                resolved = (
+                    step_result.accepted + step_result.excluded + step_result.pending
+                )
+                if resolved != expected_slots:
+                    # Count closure is a hard contract: a malformed StepResult
+                    # fails loud instead of entering the manifest totals.
+                    raise ValueError(
+                        f"RL step {step_index + 1} of {train.steps} violated count "
+                        "closure: accepted + excluded + pending = "
+                        f"{step_result.accepted} + {step_result.excluded} + "
+                        f"{step_result.pending} = {resolved}, expected {expected_slots} "
+                        "(algorithm.group_size * algorithm.num_prompts_per_step); "
+                        "the runtime returned a malformed StepResult"
+                    )
+                step_records.append(_step_record(step_index, samples, step_result))
+                if record_rollouts and (
+                    step_result.state is RunState.COMMITTED
+                    or step_result.rollout_metrics is not None
+                ):
+                    # A failure after groups resolve retains their raw evidence.
+                    # A failure before resolution has no groups to record and
+                    # must preserve the original backend error.
+                    rollout_groups = getattr(step_result, "rollout_groups", None)
+                    if rollout_groups is None:
+                        raise ValueError(
+                            f"RL step {step_index + 1} returned a StepResult "
+                            "without rollout_groups while "
+                            "diagnostics.record_rollouts=True; the raw rollout "
+                            "records are required evidence"
+                        )
+                    _append_rollout_records(
+                        run_dir,
+                        tuple(rollout_groups),
+                        record_artifacts=config.algorithm.expert_replay.record_artifacts,
+                    )
+                for key in totals:
+                    totals[key] += getattr(step_result, key)
+                if step_result.state is not RunState.COMMITTED:
+                    # Infra failures never become policy reward: the failed
+                    # step is recorded verbatim and the run stops here.
+                    error_text = (
+                        step_result.error
+                        or f"terminal state {step_result.state.value!r}"
+                    )
+                    failures.append({"index": step_index, "error": error_text})
+                    failure_recorded = True
+                    raise RuntimeError(
+                        f"RL step {step_index + 1} of {train.steps} failed: {error_text}"
+                    )
+                if step_result.optimizer_updated:
+                    updates += 1
+                    consecutive_empty = 0
+                    if (
+                        evaluator is not None
+                        and step_result.committed_version
+                        % config.evaluation.interval
+                        == 0
+                        and step_result.committed_version
+                        not in evaluator.evaluated_versions
+                    ):
+                        # A real optimizer update reached an interval
+                        # boundary: evaluate the freshly committed version.
+                        evaluator.run(step_result.committed_version)
+                else:
+                    # An empty (vacuous) step consumes data but produces no
+                    # update: it never counts toward the update target, and
+                    # only a bounded streak of them is tolerated.
+                    consecutive_empty += 1
+                    reward_mean = _zero_variance_reward_mean(
+                        step_result,
+                        expected_groups=config.algorithm.num_prompts_per_step,
+                        expected_slots=expected_slots,
+                    )
+                    if (
+                        reward_mean is not None
+                        and consecutive_empty == config.schedule.zero_variance_warning_threshold
+                    ):
+                        logger.warning(
+                            "RL dataset may be too easy or insufficiently varied: %d "
+                            "consecutive zero-variance steps produced no GRPO update "
+                            "(mean reward %.6f, %d siblings per step). Consider harder "
+                            "or more diverse prompts; the empty-step budget remains %d",
+                            consecutive_empty,
+                            reward_mean,
+                            expected_slots,
+                            max_empty,
+                        )
+                    if consecutive_empty > max_empty:
+                        error_text = (
+                            f"{consecutive_empty} consecutive empty steps exceeded "
+                            f"schedule.max_consecutive_empty_steps={max_empty} "
+                            "without an optimizer update"
+                        )
+                        failures.append({"index": step_index, "error": error_text})
+                        failure_recorded = True
+                        raise RuntimeError(
+                            f"RL step {step_index + 1}: {error_text}"
+                        )
+            final_policy_version = (
+                step_records[-1]["committed_version"] if step_records else initial_version
+            )
+            if (
+                evaluator is not None
+                and final_policy_version not in evaluator.evaluated_versions
+            ):
+                # Normal completion: the final version is evaluated once if
+                # no evaluation just covered it. Failed runs never reach this.
+                evaluator.run(final_policy_version)
+            manifest_path = _write_manifest(
+                config,
+                run_dir,
+                step_records,
+                failures,
+                totals,
+                final_policy_version,
+                initial_version,
+                initial_data_cursor,
+                rollout_test_record,
+                evaluator.records if evaluator is not None else None,
+            )
+            logger.info(
+                "RL run finished: run_dir=%s updates=%d/%d final_policy_version=%d totals=%s",
+                run_dir,
+                updates,
+                train.steps,
+                final_policy_version,
+                totals,
+            )
+            return RLResult(
+                stage="rl",
+                ckpt_dir=train.ckpt_subdir,
+                steps=updates,
+                model_name=config.model.name,
+                run_dir=str(run_dir),
+                manifest_path=str(manifest_path),
+                final_policy_version=final_policy_version,
+            )
+        except Exception as exc:
+            if not failure_recorded:
+                index = step_index if step_index >= 0 else 0
+                failures.append({"index": index, "error": str(exc)})
+                if step_index >= 0 and not (evaluator is not None and evaluator.failed):
+                    # The step that raised externally still counts as an
+                    # executed, failed step so the manifest stays closed. An
+                    # evaluation failure is run-level evidence only: the
+                    # executed steps stay recorded as they actually were.
+                    last_version = (
+                        step_records[-1]["committed_version"]
+                        if step_records
+                        else initial_version
+                    )
+                    step_records.append(
+                        {
+                            "index": step_index,
+                            "sample_ids": [sample.sample_id for sample in samples],
+                            "state": "failed",
+                            "committed_version": last_version,
+                            "accepted": 0,
+                            "excluded": 0,
+                            "pending": 0,
+                            "optimizer_updated": False,
+                            "error": str(exc),
+                            "rewards": {},
+                            "weight_verification": None,
+                            "probe": None,
+                            "rollout_metrics": None,
+                            "training_metrics": None,
+                            "weight_ulp_metrics": None,
+                        }
+                    )
+            if run_dir is not None:
+                # Written on every failure that got past run-dir creation —
+                # including pre-loop dataset/import failures with zero
+                # executed steps — but a broken manifest write must never
+                # mask the original error.
+                try:
+                    _write_manifest(
+                        config,
+                        run_dir,
+                        step_records,
+                        failures,
+                        totals,
+                        step_records[-1]["committed_version"]
+                        if step_records
+                        else initial_version,
+                        initial_version,
+                        initial_data_cursor,
+                        rollout_test_record,
+                        evaluator.records if evaluator is not None else None,
+                    )
+                except Exception:
+                    logger.exception("failed to write RL run manifest for %s", run_dir)
+            raise
+        finally:
+            runtime.close()
+
+    @staticmethod
+    def _prepare_run_dir(train: Any) -> Path:
+        run_id = f"rl_run_{time.strftime('%Y%m%d_%H%M%S')}_{time.time_ns()}_{os.getpid()}"
+        run_dir = Path(train.dump_folder) / run_id
+        run_dir.mkdir(parents=True, exist_ok=False)
+        return run_dir
+
+    @staticmethod
+    def _write_resolved_config(config: RLConfig, run_dir: Path) -> str:
+        resolved = config.model_dump()
+        digest = hashlib.sha256(
+            json.dumps(resolved, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+        payload = {**resolved, "sha256": digest}
+        (run_dir / "resolved_config.json").write_text(
+            json.dumps(payload, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        return digest
+
+
+def _write_manifest(
+    config: RLConfig,
+    run_dir: Path,
+    step_records: list[dict[str, Any]],
+    failures: list[dict[str, Any]],
+    totals: dict[str, int],
+    final_policy_version: int,
+    initial_policy_version: int,
+    initial_data_cursor: int,
+    rollout_test_record: dict[str, Any] | None = None,
+    evaluation_records: list[dict[str, Any]] | None = None,
+) -> Path:
+    """Write the run manifest and return its path.
+
+    Counts close per step and in aggregate: every rollout slot lands in
+    exactly one of accepted/excluded/pending, and on a resume the totals
+    continue from the persisted record. ``failure_rate`` is failed steps
+    over executed steps, or ``None`` when no step executed (a pre-loop
+    failure or an already-complete checkpoint) — a missing denominator is
+    reported as null, never as 0. The preflight rollout-test record is
+    evidence only: it never enters ``step_results`` or the totals, and the
+    key stays absent when no preflight ran. ``evaluations`` likewise stays
+    evidence-only — fixed-evaluation batches never enter the step records
+    or totals — and the key stays absent without ``config.evaluation``;
+    failed evaluation records (``status="failed"`` with the error) are
+    written on the failure path, raw rollout records never.
+    """
+    manifest = {
+        "stage": "rl",
+        "model_name": config.model.name,
+        "steps": config.train.steps,
+        "final_policy_version": final_policy_version,
+        "initial_policy_version": initial_policy_version,
+        "initial_data_cursor": initial_data_cursor,
+        "totals": dict(totals),
+        "failure_rate": (len(failures) / len(step_records)) if step_records else None,
+        "failures": list(failures),
+        "step_results": list(step_records),
+    }
+    if evaluation_records is not None:
+        manifest["evaluations"] = list(evaluation_records)
+    if rollout_test_record is not None:
+        manifest["rollout_test"] = dict(rollout_test_record)
+    path = run_dir / "manifest.json"
+    path.write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    return path

@@ -1,0 +1,1256 @@
+"""Wire tests for the narrow native-vLLM 0.33.1 token-in/token-out HTTP backend.
+
+All server interaction in these tests hits a real local ``http.server`` over a
+real socket; no vLLM code is imported. The response fixtures mirror the remote
+``GenerateTokensResponse`` schema verified against vLLM 0.33.1
+(``vllm/entrypoints/scale_out/token_in_token_out/protocol.py``).
+"""
+
+import asyncio
+import base64
+import io
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import numpy as np
+import pytest
+from pydantic import ValidationError
+
+from titaninfra.rl import ExpertReplayConfig
+from titaninfra.rl.backends.vllm.client import VLLMGenerateClient
+from titaninfra.rl.backends.vllm.config import VLLMConfig
+from titaninfra.rl.backends.vllm.errors import (
+    VLLMBackendError,
+    VLLMHTTPError,
+    VLLMResponseError,
+    VLLMTransportError,
+    VLLMUnsupportedSchemaError,
+    VLLMVersionMismatchError,
+)
+
+
+def _config(**overrides):
+    kwargs = dict(base_url="http://127.0.0.1:23931")
+    kwargs.update(overrides)
+    return VLLMConfig(**kwargs)
+
+
+def _routed_experts_payload(rows=4, dtype=np.uint8, layers=27, top_k=6, value=3):
+    array = np.full((rows, layers, top_k), value, dtype=dtype)
+    buffer = io.BytesIO()
+    np.save(buffer, array)
+    return base64.b64encode(buffer.getvalue()).decode("ascii")
+
+
+def _tokens_response(
+    token_ids=(11, 12),
+    logprobs=(-0.1, -0.2),
+    finish_reason="stop",
+    request_id="req-1",
+    weight_versions=None,
+    output_mode="tokens",
+    stop_reason=None,
+):
+    content = [
+        {
+            "token_id": token_ids[i] if i < len(token_ids) else -1,
+            "logprob": lp,
+            "rank": 1,
+            "top_logprobs": [],
+        }
+        for i, lp in enumerate(logprobs)
+    ]
+    choice = {
+        "index": 0,
+        "finish_reason": finish_reason,
+        "stop_reason": stop_reason,
+        "token_ids": list(token_ids),
+        "logprobs": {"content": content},
+    }
+    if weight_versions is not None:
+        choice["weight_versions"] = weight_versions
+    body = {"request_id": request_id, "output_mode": output_mode, "choices": [choice]}
+    return body
+
+
+class _RecordingHandler(BaseHTTPRequestHandler):
+    """Serves canned responses and records the last request for assertions."""
+
+    canned_status = 200
+    canned_body = None  # dict | None
+    delay_seconds = 0.0
+
+    def _handle(self):
+        type(self).last_request = {
+            "method": self.command,
+            "path": self.path,
+            "headers": dict(self.headers),
+            "body": self.rfile.read(int(self.headers.get("Content-Length", 0) or 0)),
+        }
+        if type(self).delay_seconds:
+            import time
+
+            time.sleep(type(self).delay_seconds)
+        body = type(self).canned_body
+        payload = b"" if body is None else json.dumps(body).encode("utf-8")
+        self.send_response(type(self).canned_status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        try:
+            self.wfile.write(payload)
+        except BrokenPipeError:
+            pass  # Expected when the client exercises its timeout path.
+
+    do_POST = _handle
+    do_GET = _handle
+
+    def log_message(self, *args):  # keep pytest output clean
+        pass
+
+
+@pytest.fixture()
+def server():
+    handler = type(
+        "Handler",
+        (_RecordingHandler,),
+        {"canned_status": 200, "canned_body": None, "delay_seconds": 0.0, "last_request": None},
+    )
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{httpd.server_address[1]}", handler
+    httpd.shutdown()
+    httpd.server_close()
+    thread.join(timeout=5)
+
+
+def _client(server, *, detokenize=lambda token_ids: "42", parse_completion=None, expert_replay=None, **config_overrides):
+    base_url, _ = server
+    kwargs = {"detokenize": detokenize}
+    if parse_completion is not None:
+        kwargs["parse_completion"] = parse_completion
+    if expert_replay is not None:
+        kwargs["expert_replay"] = expert_replay
+    return VLLMGenerateClient(_config(base_url=base_url, **config_overrides), **kwargs)
+
+
+def _run(coro):
+    return asyncio.run(coro)
+
+
+# ---------------------------------------------------------------------------
+# VLLMConfig validation
+# ---------------------------------------------------------------------------
+
+
+def test_config_normalizes_trailing_slash():
+    assert _config(base_url="http://127.0.0.1:8000/").base_url == "http://127.0.0.1:8000"
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "",
+        "localhost:8000",
+        "ftp://127.0.0.1:8000",
+        "http://",
+        "http:///path",
+        "http://user@:8000",
+    ],
+)
+def test_config_rejects_malformed_base_url(base_url):
+    with pytest.raises(ValidationError):
+        _config(base_url=base_url)
+
+
+def test_config_rejects_nonpositive_timeout():
+    with pytest.raises(ValidationError):
+        _config(request_timeout_seconds=0.0)
+    with pytest.raises(ValidationError):
+        _config(request_timeout_seconds=-1.0)
+
+
+def test_config_rejects_nonpositive_token_budget():
+    with pytest.raises(ValidationError):
+        _config(max_tokens=0)
+    with pytest.raises(ValidationError):
+        _config(max_tokens=-3)
+
+
+def test_config_rejects_negative_temperature():
+    with pytest.raises(ValidationError):
+        _config(temperature=-0.5)
+
+
+def test_config_rejects_nonfinite_temperature():
+    with pytest.raises(ValidationError):
+        _config(temperature=float("inf"))
+
+
+def test_config_allows_zero_temperature_for_greedy():
+    assert _config(temperature=0.0).temperature == 0.0
+
+
+@pytest.mark.parametrize("top_p", [0.0, -0.1, 1.5, float("nan")])
+def test_config_rejects_invalid_top_p(top_p):
+    with pytest.raises(ValidationError):
+        _config(top_p=top_p)
+
+
+def test_config_rejects_negative_top_k():
+    with pytest.raises(ValidationError):
+        _config(top_k=-1)
+
+
+def test_config_rejects_negative_policy_version():
+    with pytest.raises(ValidationError):
+        _config(policy_version=-1)
+
+
+def test_config_rejects_empty_cache_salt():
+    with pytest.raises(ValidationError):
+        _config(cache_salt="")
+
+
+def test_config_rejects_overlong_cache_salt():
+    with pytest.raises(ValidationError):
+        _config(cache_salt="x" * 1025)
+
+
+def test_config_accepts_max_length_cache_salt():
+    assert len(_config(cache_salt="x" * 1024).cache_salt) == 1024
+
+
+def test_config_rejects_empty_expected_weight_version():
+    with pytest.raises(ValidationError):
+        _config(expected_weight_version="")
+
+
+def test_config_defaults_to_empty_stop_token_ids():
+    assert _config().stop_token_ids == ()
+
+
+def test_config_accepts_stop_token_ids():
+    assert _config(stop_token_ids=(163585, 163586)).stop_token_ids == (163585, 163586)
+
+
+def test_config_coerces_stop_token_ids_list_to_tuple():
+    assert _config(stop_token_ids=[163586]).stop_token_ids == (163586,)
+
+
+@pytest.mark.parametrize("bad_ids", [(-1,), (1.5,), ("163586",), (True,)])
+def test_config_rejects_invalid_stop_token_ids(bad_ids):
+    with pytest.raises(ValidationError, match="stop_token_ids"):
+        _config(stop_token_ids=bad_ids)
+
+
+def test_config_rejects_extra_fields():
+    with pytest.raises(ValidationError):
+        _config(some_unknown_field=True)
+
+
+def test_config_is_frozen():
+    with pytest.raises(ValidationError):
+        _config().base_url = "http://127.0.0.1:1"
+
+
+def test_config_exposes_no_vllm_types():
+    cfg = _config(cache_salt="s3", expected_weight_version="w9")
+    assert type(cfg.cache_salt) is str
+    assert type(cfg.expected_weight_version) is str
+    assert type(cfg.policy_version) is int
+
+
+# ---------------------------------------------------------------------------
+# max_model_len: optional strict server context length
+# ---------------------------------------------------------------------------
+#
+# ``max_model_len`` is the vLLM server-side context window the recipe targets
+# (prompt + response budget); ``None`` (the default) keeps the legacy behavior
+# where the client does not pin a server context length at all. The value is a
+# strict positive integer so a misspelled or lax-coerced budget fails loud.
+
+
+def test_config_defaults_max_model_len_to_none():
+    assert _config().max_model_len is None
+
+
+def test_config_accepts_max_model_len():
+    assert _config(max_model_len=4096).max_model_len == 4096
+
+
+@pytest.mark.parametrize("bad_len", [0, -1])
+def test_config_rejects_nonpositive_max_model_len(bad_len):
+    with pytest.raises(ValidationError):
+        _config(max_model_len=bad_len)
+
+
+@pytest.mark.parametrize("bad_len", [True, False, 1.5, "4096", 4096.0])
+def test_config_rejects_non_strict_max_model_len(bad_len):
+    with pytest.raises(ValidationError):
+        _config(max_model_len=bad_len)
+
+
+def test_config_max_model_len_json_round_trip():
+    cfg = _config(max_model_len=4096)
+    restored = VLLMConfig.model_validate_json(cfg.model_dump_json())
+    assert restored.max_model_len == 4096
+    assert restored == cfg
+
+
+def test_config_accepts_legacy_dump_without_max_model_len():
+    # Old persisted dumps predate the field; they must keep validating and
+    # resolve to the legacy default (no pinned server context length).
+    legacy_dump = _config(max_model_len=4096).model_dump()
+    legacy_dump.pop("max_model_len")
+    cfg = VLLMConfig.model_validate(legacy_dump)
+    assert cfg.max_model_len is None
+    assert cfg == _config()
+
+
+def test_config_rejects_unknown_field_alongside_max_model_len():
+    with pytest.raises(ValidationError):
+        VLLMConfig.model_validate_json(
+            '{"base_url": "http://127.0.0.1:23931", '
+            '"max_model_len": 4096, "max_model_length": 4096}'
+        )
+
+
+# ---------------------------------------------------------------------------
+# Happy-path wire behavior
+# ---------------------------------------------------------------------------
+
+
+def test_generate_sends_exact_generate_request_shape(server):
+    base_url, handler = server
+    handler.canned_body = _tokens_response(token_ids=(11, 12), logprobs=(-0.1, -0.2))
+    client = _client(
+        server,
+        temperature=0.7,
+        top_p=0.9,
+        top_k=20,
+        max_tokens=64,
+        policy_version=3,
+        cache_salt="salt-1",
+    )
+
+    completion = _run(client.generate("req-1", (5, 6, 7)))
+
+    recorded = handler.last_request
+    assert recorded["method"] == "POST"
+    assert recorded["path"] == "/inference/v1/generate"
+    assert recorded["headers"].get("Content-Type") == "application/json"
+    payload = json.loads(recorded["body"])
+    assert payload["request_id"] == "req-1"
+    assert payload["token_ids"] == [5, 6, 7]
+    assert payload["output_mode"] == "tokens"
+    assert payload["cache_salt"] == "salt-1"
+    sampling = payload["sampling_params"]
+    assert sampling["temperature"] == 0.7
+    assert sampling["top_p"] == 0.9
+    assert sampling["top_k"] == 20
+    assert sampling["max_tokens"] == 64
+    assert sampling["logprobs"] == 1
+    assert sampling["detokenize"] is False
+    assert "stop_token_ids" not in sampling
+    assert payload["return_token_ids"] is True
+    assert payload["stream"] is False
+
+    assert completion.token_ids == (11, 12)
+    assert completion.behavior_logprobs == (-0.1, -0.2)
+    assert completion.finish_reason == "stop"
+    assert completion.policy_version == 3
+    assert completion.request_id == "req-1"
+    assert completion.message == {"role": "assistant", "content": "42"}
+    assert completion.routed_experts is None
+
+
+# ---------------------------------------------------------------------------
+# Expert replay (R3): routed_experts response parsing
+# ---------------------------------------------------------------------------
+
+
+def test_generate_with_expert_replay_attaches_decoded_artifact(server):
+    base_url, handler = server
+    body = _tokens_response(token_ids=(11, 12), request_id="req-replay")
+    # prompt (3 tokens) + sampled (2 tokens) - 1 = 4 routing rows.
+    body["choices"][0]["routed_experts"] = _routed_experts_payload(rows=4, value=7)
+    handler.canned_body = body
+    client = _client(server, expert_replay=ExpertReplayConfig(enabled=True))
+
+    completion = _run(client.generate("req-replay", [1, 2, 3]))
+
+    artifact = completion.routed_experts
+    assert artifact is not None
+    assert artifact.shape == (4, 27, 6)
+    assert artifact.dtype == "uint8"
+    assert np.array_equal(artifact.to_numpy(), np.full((4, 27, 6), 7, dtype=np.uint8))
+
+
+def test_generate_with_expert_replay_rejects_missing_field(server):
+    base_url, handler = server
+    handler.canned_body = _tokens_response(request_id="req-replay")
+    client = _client(server, expert_replay=ExpertReplayConfig(enabled=True))
+
+    with pytest.raises(VLLMResponseError, match="routed_experts"):
+        _run(client.generate("req-replay", [1, 2, 3]))
+
+
+def test_generate_with_expert_replay_rejects_malformed_artifact(server):
+    base_url, handler = server
+    body = _tokens_response(token_ids=(11, 12), request_id="req-replay")
+    body["choices"][0]["routed_experts"] = "!!!not-base64!!!"
+    handler.canned_body = body
+    client = _client(server, expert_replay=ExpertReplayConfig(enabled=True))
+
+    with pytest.raises(VLLMResponseError):
+        _run(client.generate("req-replay", [1, 2, 3]))
+
+
+def test_generate_with_expert_replay_rejects_wrong_row_count(server):
+    base_url, handler = server
+    body = _tokens_response(token_ids=(11, 12), request_id="req-replay")
+    body["choices"][0]["routed_experts"] = _routed_experts_payload(rows=3)
+    handler.canned_body = body
+    client = _client(server, expert_replay=ExpertReplayConfig(enabled=True))
+
+    with pytest.raises(VLLMResponseError, match="rows"):
+        _run(client.generate("req-replay", [1, 2, 3]))
+
+
+def test_generate_without_expert_replay_ignores_malformed_field(server):
+    base_url, handler = server
+    body = _tokens_response(token_ids=(11, 12), request_id="req-plain")
+    body["choices"][0]["routed_experts"] = "!!!garbage!!!"
+    handler.canned_body = body
+    client = _client(server)
+
+    completion = _run(client.generate("req-plain", [1, 2, 3]))
+
+    assert completion.routed_experts is None
+
+
+def test_generate_with_disabled_expert_replay_spec_ignores_malformed_field(server):
+    base_url, handler = server
+    body = _tokens_response(token_ids=(11, 12), request_id="req-off")
+    body["choices"][0]["routed_experts"] = "!!!garbage!!!"
+    handler.canned_body = body
+    client = _client(server, expert_replay=ExpertReplayConfig(enabled=False))
+
+    completion = _run(client.generate("req-off", [1, 2, 3]))
+
+    assert completion.routed_experts is None
+
+
+def test_generate_omits_null_cache_salt_from_wire(server):
+    base_url, handler = server
+    handler.canned_body = _tokens_response()
+    client = _client(server)
+    _run(client.generate("req-1", (5,)))
+    payload = json.loads(handler.last_request["body"])
+    assert "cache_salt" not in payload
+
+
+def test_generate_uses_default_max_tokens(server):
+    base_url, handler = server
+    handler.canned_body = _tokens_response()
+    client = _client(server, max_tokens=128)
+    _run(client.generate("req-1", (5,)))
+    payload = json.loads(handler.last_request["body"])
+    assert payload["sampling_params"]["max_tokens"] == 128
+
+
+def test_generate_per_call_max_tokens_overrides_default(server):
+    base_url, handler = server
+    handler.canned_body = _tokens_response()
+    client = _client(server, max_tokens=128)
+    _run(client.generate("req-1", (5,), max_tokens=1))
+    payload = json.loads(handler.last_request["body"])
+    assert payload["sampling_params"]["max_tokens"] == 1
+
+
+@pytest.mark.parametrize("bad_max_tokens", [True, False, 1.5, "3", 0, -1])
+def test_generate_rejects_invalid_per_call_max_tokens(server, bad_max_tokens):
+    base_url, handler = server
+    client = _client(server)
+    with pytest.raises(ValueError, match="max_tokens"):
+        _run(client.generate("req-1", (5,), max_tokens=bad_max_tokens))
+    assert handler.last_request is None
+
+
+def test_generate_sends_configured_stop_token_ids(server):
+    base_url, handler = server
+    handler.canned_body = _tokens_response()
+    client = _client(server, stop_token_ids=(163586,))
+    _run(client.generate("req-1", (5,)))
+    payload = json.loads(handler.last_request["body"])
+    assert payload["sampling_params"]["stop_token_ids"] == [163586]
+
+
+def test_generate_omits_stop_token_ids_when_unconfigured(server):
+    base_url, handler = server
+    handler.canned_body = _tokens_response()
+    _run(_client(server).generate("req-1", (5,)))
+    payload = json.loads(handler.last_request["body"])
+    assert "stop_token_ids" not in payload["sampling_params"]
+
+
+def test_generate_sends_multiple_stop_token_ids(server):
+    base_url, handler = server
+    handler.canned_body = _tokens_response()
+    client = _client(server, stop_token_ids=(163585, 163586))
+    _run(client.generate("req-1", (5,)))
+    payload = json.loads(handler.last_request["body"])
+    assert payload["sampling_params"]["stop_token_ids"] == [163585, 163586]
+
+
+def test_generate_derives_stable_distinct_seeds_from_request_ids(server):
+    base_url, handler = server
+    handler.canned_body = _tokens_response()
+    client = _client(server, seed=0)
+
+    handler.canned_body = _tokens_response(request_id="group-1-sibling-0")
+    _run(client.generate("group-1-sibling-0", (5,)))
+    first = json.loads(handler.last_request["body"])["sampling_params"]["seed"]
+    handler.canned_body = _tokens_response(request_id="group-1-sibling-1")
+    _run(client.generate("group-1-sibling-1", (5,)))
+    second = json.loads(handler.last_request["body"])["sampling_params"]["seed"]
+    handler.canned_body = _tokens_response(request_id="group-1-sibling-0")
+    _run(client.generate("group-1-sibling-0", (5,)))
+    replay = json.loads(handler.last_request["body"])["sampling_params"]["seed"]
+
+    assert first == replay
+    assert first != second
+    assert 0 <= first < 2**31 and 0 <= second < 2**31
+
+
+def test_generate_omits_seed_when_unconfigured(server):
+    base_url, handler = server
+    handler.canned_body = _tokens_response()
+    _run(_client(server).generate("req-1", (5,)))
+    payload = json.loads(handler.last_request["body"])
+    assert "seed" not in payload["sampling_params"]
+
+
+def test_generate_accepts_exact_request_id_echo(server):
+    base_url, handler = server
+    handler.canned_body = _tokens_response(request_id="req-abc")
+    completion = _run(_client(server).generate("req-abc", (5,)))
+    assert completion.request_id == "req-abc"
+
+
+def test_generate_accepts_prefixed_request_id_echo(server):
+    # The scale-out serving layer prefixes internal request ids with
+    # "generate-tokens-" (observed on the real serving node); the Completion
+    # keeps the caller-supplied id.
+    base_url, handler = server
+    handler.canned_body = _tokens_response(request_id="generate-tokens-req-abc")
+    completion = _run(_client(server).generate("req-abc", (5,)))
+    assert completion.request_id == "req-abc"
+    assert completion.token_ids == (11, 12)
+
+
+def test_generate_rejects_unrelated_request_id_echo(server):
+    base_url, handler = server
+    handler.canned_body = _tokens_response(request_id="generate-tokens-someone-else")
+    with pytest.raises(VLLMResponseError, match="request_id"):
+        _run(_client(server).generate("req-abc", (5,)))
+
+
+def test_generate_finish_reason_length_passthrough(server):
+    base_url, handler = server
+    handler.canned_body = _tokens_response(finish_reason="length")
+    completion = _run(_client(server).generate("req-1", (5,)))
+    assert completion.finish_reason == "length"
+
+
+def test_generate_rejects_missing_finish_reason(server):
+    base_url, handler = server
+    handler.canned_body = _tokens_response(finish_reason=None)
+    with pytest.raises(VLLMResponseError, match="finish_reason"):
+        _run(_client(server).generate("req-1", (5,)))
+
+
+def test_generate_rejects_empty_token_ids_before_sending(server):
+    base_url, handler = server
+    client = _client(server)
+    with pytest.raises(ValueError, match="token_ids"):
+        _run(client.generate("req-1", ()))
+    with pytest.raises(ValueError, match="token_ids"):
+        _run(client.generate("req-1", (1, -2)))
+    assert handler.last_request is None
+
+
+def test_generate_rejects_empty_request_id(server):
+    with pytest.raises(ValueError, match="request_id"):
+        _run(_client(server).generate("", (1,)))
+
+
+def test_generate_requires_detokenizer_for_message(server):
+    base_url, handler = server
+    handler.canned_body = _tokens_response()
+    client = VLLMGenerateClient(_config(base_url=base_url), detokenize=None)
+    with pytest.raises(VLLMUnsupportedSchemaError, match="message"):
+        _run(client.generate("req-1", (5,)))
+
+
+def test_generate_detokenizer_receives_sampled_token_ids(server):
+    base_url, handler = server
+    handler.canned_body = _tokens_response(token_ids=(11, 12, 13), logprobs=(-0.1, -0.2, -0.3))
+    seen = []
+
+    def detokenize(token_ids):
+        seen.append(tuple(token_ids))
+        return "decoded"
+
+    completion = _run(_client(server, detokenize=detokenize).generate("req-1", (5,)))
+    assert seen == [(11, 12, 13)]
+    assert completion.message == {"role": "assistant", "content": "decoded"}
+
+
+# ---------------------------------------------------------------------------
+# Token-first parse_completion (renderer-owned assistant message)
+# ---------------------------------------------------------------------------
+#
+# ``KimiVLRenderer.parse_completion(token_ids, finish_reason)`` returns the
+# structured ``ParsedCompletion`` (content, stop_token_id, finish_reason,
+# diagnostics); the client adapts it through the precise
+# ``ParsedCompletionProtocol`` into the Phase-1 assistant message projection
+# (``Completion.message`` carries only role/content — the parse evidence and
+# the wire stop token id travel on the record separately). The client must
+# prefer the parser over the legacy detokenizer, must not re-tokenize
+# anything itself, and the original sampled token ids (including a retained
+# stop token) reach the parser unchanged.
+
+
+def _recording_parser(calls, content="parsed"):
+    def parse_completion(token_ids, finish_reason):
+        calls.append((tuple(token_ids), finish_reason))
+        return {"role": "assistant", "content": content}
+
+    return parse_completion
+
+
+def test_generate_prefers_parse_completion_over_detokenize(server):
+    base_url, handler = server
+    handler.canned_body = _tokens_response(token_ids=(11, 12, 13), logprobs=(-0.1, -0.2, -0.3))
+    detokenize_calls = []
+    parser_calls = []
+    client = _client(
+        server,
+        detokenize=lambda token_ids: detokenize_calls.append(tuple(token_ids)) or "decoded",
+        parse_completion=_recording_parser(parser_calls),
+    )
+
+    completion = _run(client.generate("req-1", (5,)))
+
+    assert parser_calls == [((11, 12, 13), "stop")]
+    assert detokenize_calls == []
+    assert completion.message == {"role": "assistant", "content": "parsed"}
+    assert completion.token_ids == (11, 12, 13)
+    assert completion.behavior_logprobs == (-0.1, -0.2, -0.3)
+
+
+def test_generate_parse_completion_receives_original_ids_including_stop_token(server):
+    base_url, handler = server
+    handler.canned_body = _tokens_response(
+        token_ids=(11, 163586), logprobs=(-0.1, -0.2), stop_reason=163586
+    )
+    parser_calls = []
+    client = _client(
+        server,
+        stop_token_ids=(163586,),
+        detokenize=None,
+        parse_completion=_recording_parser(parser_calls),
+    )
+
+    completion = _run(client.generate("req-1", (5,)))
+
+    assert parser_calls == [((11, 163586), "stop")]
+    assert completion.message == {"role": "assistant", "content": "parsed"}
+    assert completion.token_ids == (11, 163586)
+
+
+def test_generate_parse_completion_without_detokenize(server):
+    base_url, handler = server
+    handler.canned_body = _tokens_response()
+    parser_calls = []
+    client = VLLMGenerateClient(
+        _config(base_url=base_url),
+        detokenize=None,
+        parse_completion=_recording_parser(parser_calls),
+    )
+
+    completion = _run(client.generate("req-1", (5,)))
+
+    assert parser_calls == [((11, 12), "stop")]
+    assert completion.message == {"role": "assistant", "content": "parsed"}
+
+
+def test_generate_requires_a_message_callable(server):
+    base_url, handler = server
+    handler.canned_body = _tokens_response()
+    client = VLLMGenerateClient(_config(base_url=base_url), detokenize=None)
+    with pytest.raises(VLLMUnsupportedSchemaError, match="parse_completion"):
+        _run(client.generate("req-1", (5,)))
+
+
+def test_generate_per_call_parse_completion_overrides_constructor_and_detokenize(server):
+    base_url, handler = server
+    handler.canned_body = _tokens_response()
+    constructor_calls = []
+    per_call_calls = []
+    client = _client(
+        server,
+        detokenize=lambda token_ids: "decoded",
+        parse_completion=_recording_parser(constructor_calls),
+    )
+
+    completion = _run(
+        client.generate("req-1", (5,), parse_completion=_recording_parser(per_call_calls))
+    )
+
+    assert constructor_calls == []
+    assert per_call_calls == [((11, 12), "stop")]
+    assert completion.message == {"role": "assistant", "content": "parsed"}
+
+
+@pytest.mark.parametrize(
+    "bad_message",
+    [
+        "not-a-mapping",
+        {"role": "user", "content": "parsed"},
+        {"role": "assistant", "content": None},
+        {"role": "assistant"},
+    ],
+)
+def test_generate_rejects_malformed_parse_completion_output(server, bad_message):
+    # A contract violation by the parser is a loud backend error, never a
+    # silently-trained completion.
+    base_url, handler = server
+    handler.canned_body = _tokens_response()
+    client = _client(server, parse_completion=lambda token_ids, finish_reason: bad_message)
+    with pytest.raises(VLLMResponseError, match="parse_completion"):
+        _run(client.generate("req-1", (5,)))
+
+
+def test_generate_accepts_stop_only_empty_assistant_mapping(server):
+    base_url, handler = server
+    handler.canned_body = _tokens_response(
+        token_ids=(163586,),
+        logprobs=(-0.2,),
+        stop_reason=163586,
+        request_id="req-stop-only",
+    )
+    client = _client(
+        server,
+        stop_token_ids=(163586,),
+        detokenize=None,
+        parse_completion=lambda token_ids, finish_reason: {
+            "role": "assistant",
+            "content": "",
+        },
+    )
+
+    completion = _run(client.generate("req-stop-only", (5,)))
+
+    assert completion.message == {"role": "assistant", "content": ""}
+    assert completion.token_ids == (163586,)
+    assert completion.stop_reason == 163586
+
+
+@pytest.mark.parametrize("content", ["stripped content", ""])
+def test_generate_adapts_structured_parse_completion_dataclass(server, content):
+    # KimiVLRenderer.parse_completion returns the ParsedCompletion dataclass
+    # (content, stop_token_id, finish_reason, diagnostics) rather than a raw
+    # mapping; the client adapts its content into the Phase-1 assistant
+    # message projection (role/content only) so the main-line
+    # ``parse_completion=renderer.parse_completion`` wiring holds. The
+    # original Completion token ids stay unchanged; the wire stop token id
+    # travels on Completion.stop_reason.
+    import dataclasses
+
+    base_url, handler = server
+    handler.canned_body = _tokens_response(token_ids=(11, 163586), logprobs=(-0.1, -0.2), stop_reason=163586)
+    parsed = dataclasses.make_dataclass(
+        "ParsedCompletion", ["content", "stop_token_id", "finish_reason", "diagnostics"]
+    )(
+        content=content,
+        stop_token_id=163586,
+        finish_reason="stop",
+        diagnostics=(),
+    )
+    client = _client(
+        server,
+        stop_token_ids=(163586,),
+        detokenize=None,
+        parse_completion=lambda token_ids, finish_reason: parsed,
+    )
+
+    completion = _run(client.generate("req-1", (5,)))
+
+    assert completion.message == {"role": "assistant", "content": content}
+    assert completion.token_ids == (11, 163586)  # original ids unchanged
+    assert completion.stop_reason == 163586  # per-request wire evidence
+
+
+@pytest.mark.parametrize(
+    "field_overrides",
+    [
+        {"content": None},
+        {"stop_token_id": -1},
+        {"stop_token_id": True},
+        {"finish_reason": ""},
+        {"diagnostics": ["not-a-tuple"]},
+        {"diagnostics": ("ok", 1)},
+    ],
+)
+def test_generate_rejects_malformed_parse_completion_dataclass(server, field_overrides):
+    # The ParsedCompletionProtocol adaptation is precise about member types;
+    # a structured result with a wrong-typed member is a contract error.
+    import dataclasses
+
+    base_url, handler = server
+    handler.canned_body = _tokens_response()
+    values = {
+        "content": "ok",
+        "stop_token_id": None,
+        "finish_reason": "stop",
+        "diagnostics": (),
+    }
+    values.update(field_overrides)
+    parsed = dataclasses.make_dataclass(
+        "ParsedCompletion", ["content", "stop_token_id", "finish_reason", "diagnostics"]
+    )(**values)
+    client = _client(server, detokenize=None, parse_completion=lambda token_ids, finish_reason: parsed)
+    with pytest.raises(VLLMResponseError, match="parse_completion"):
+        _run(client.generate("req-1", (5,)))
+
+
+def test_generate_rejects_partial_parse_completion_shape(server):
+    # Precision guard: an object carrying only ``content`` (or any subset of
+    # the four ParsedCompletion members) is NOT the protocol — never adapt.
+    import dataclasses
+
+    base_url, handler = server
+    handler.canned_body = _tokens_response()
+    partial = dataclasses.make_dataclass("NotAParsedCompletion", ["content"])(content="x")
+    client = _client(server, detokenize=None, parse_completion=lambda token_ids, finish_reason: partial)
+    with pytest.raises(VLLMResponseError, match="parse_completion"):
+        _run(client.generate("req-1", (5,)))
+
+
+# ---------------------------------------------------------------------------
+# HTTP / API error handling
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("status", [400, 401, 404, 409, 500, 503])
+def test_generate_raises_http_error_for_non_2xx(server, status):
+    base_url, handler = server
+    handler.canned_status = status
+    handler.canned_body = {"error": {"message": "kaboom", "code": status, "type": "server"}}
+    with pytest.raises(VLLMHTTPError) as exc_info:
+        _run(_client(server).generate("req-1", (5,)))
+    assert exc_info.value.status_code == status
+    assert "kaboom" in str(exc_info.value)
+
+
+def test_generate_parses_plain_string_error_payload(server):
+    base_url, handler = server
+    handler.canned_status = 503
+    handler.canned_body = {"error": "engine overloaded"}
+    with pytest.raises(VLLMHTTPError, match="engine overloaded"):
+        _run(_client(server).generate("req-1", (5,)))
+
+
+def test_generate_parses_fastapi_detail_error_payload(server):
+    base_url, handler = server
+    handler.canned_status = 422
+    handler.canned_body = {"detail": [{"loc": ["body", "token_ids"], "msg": "field required"}]}
+    with pytest.raises(VLLMHTTPError, match="token_ids"):
+        _run(_client(server).generate("req-1", (5,)))
+
+
+def test_generate_raises_api_error_for_error_payload_in_2xx(server):
+    base_url, handler = server
+    handler.canned_body = {"error": {"message": "unexpected", "code": 500}}
+    with pytest.raises(VLLMBackendError, match="unexpected"):
+        _run(_client(server).generate("req-1", (5,)))
+
+
+def test_generate_raises_transport_error_on_timeout(server):
+    base_url, handler = server
+    handler.canned_body = _tokens_response()
+    handler.delay_seconds = 1.0
+    client = _client(server, request_timeout_seconds=0.05)
+    with pytest.raises(VLLMTransportError):
+        _run(client.generate("req-1", (5,)))
+
+
+def test_transport_error_is_a_backend_error(server):
+    base_url, handler = server
+    handler.canned_body = _tokens_response()
+    handler.delay_seconds = 1.0
+    client = _client(server, request_timeout_seconds=0.05)
+    with pytest.raises(VLLMBackendError):
+        _run(client.generate("req-1", (5,)))
+
+
+# ---------------------------------------------------------------------------
+# Response schema violations (strict parse; report, don't guess)
+# ---------------------------------------------------------------------------
+
+
+def test_generate_rejects_mismatched_request_id_echo(server):
+    base_url, handler = server
+    handler.canned_body = _tokens_response(request_id="someone-else")
+    with pytest.raises(VLLMResponseError, match="request_id"):
+        _run(_client(server).generate("req-1", (5,)))
+
+
+def test_generate_rejects_non_tokens_output_mode(server):
+    base_url, handler = server
+    handler.canned_body = _tokens_response(output_mode="text")
+    with pytest.raises(VLLMResponseError, match="output_mode"):
+        _run(_client(server).generate("req-1", (5,)))
+
+
+def test_generate_rejects_multiple_choices(server):
+    base_url, handler = server
+    body = _tokens_response()
+    body["choices"] = body["choices"] * 2
+    handler.canned_body = body
+    with pytest.raises(VLLMResponseError, match="choices"):
+        _run(_client(server).generate("req-1", (5,)))
+
+
+def test_generate_rejects_empty_token_ids_in_response(server):
+    base_url, handler = server
+    handler.canned_body = _tokens_response(token_ids=(), logprobs=())
+    with pytest.raises(VLLMResponseError, match="token_ids"):
+        _run(_client(server).generate("req-1", (5,)))
+
+
+def test_generate_rejects_missing_logprobs_content(server):
+    base_url, handler = server
+    body = _tokens_response()
+    body["choices"][0]["logprobs"] = None
+    handler.canned_body = body
+    with pytest.raises(VLLMResponseError, match="logprobs"):
+        _run(_client(server).generate("req-1", (5,)))
+
+
+def test_generate_rejects_logprobs_length_mismatch(server):
+    base_url, handler = server
+    handler.canned_body = _tokens_response(token_ids=(11, 12), logprobs=(-0.1,))
+    with pytest.raises(VLLMResponseError, match="logprobs"):
+        _run(_client(server).generate("req-1", (5,)))
+
+
+def test_generate_rejects_logprob_token_id_mismatch(server):
+    base_url, handler = server
+    body = _tokens_response(token_ids=(11, 12), logprobs=(-0.1, -0.2))
+    body["choices"][0]["logprobs"]["content"][1]["token_id"] = 999
+    handler.canned_body = body
+    with pytest.raises(VLLMResponseError, match="token_id"):
+        _run(_client(server).generate("req-1", (5,)))
+
+
+def test_generate_rejects_missing_logprob_sentinel(server):
+    # vLLM clamps NaN/-inf logprobs to the -9999.0 sentinel; that value means
+    # "no usable logprob" and must not silently feed training.
+    base_url, handler = server
+    handler.canned_body = _tokens_response(token_ids=(11,), logprobs=(-9999.0,))
+    with pytest.raises(VLLMResponseError, match="logprob"):
+        _run(_client(server).generate("req-1", (5,)))
+
+
+def test_generate_rejects_non_json_body(server):
+    base_url, handler = server
+
+    class BrokenHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            payload = b"not json"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *args):
+            pass
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), BrokenHandler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        client = VLLMGenerateClient(_config(base_url=f"http://127.0.0.1:{httpd.server_address[1]}"), detokenize=lambda t: "x")
+        with pytest.raises(VLLMResponseError, match="JSON"):
+            _run(client.generate("req-1", (5,)))
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+
+
+# ---------------------------------------------------------------------------
+# stop_reason strict parsing and stop-token retention
+# ---------------------------------------------------------------------------
+#
+# vLLM 0.33.1 reports the fired stop token id in ``stop_reason`` (int for a
+# token-id stop, string for a stop string, None otherwise — e.g. ``length``).
+# The parsed value is recorded on every produced ``Completion.stop_reason``:
+# per-request evidence on the frozen record, safe under concurrent rollouts.
+# When the int stop_reason is one of this client's configured
+# ``stop_token_ids``, the raw ``choice.token_ids`` must still carry that id as
+# their last element: a server that truncated the stop token would hand
+# training a clipped trajectory, so the response is rejected instead of being
+# treated as a normal completion. Stops the server fires on its own (the
+# generation-config EOS, which is not in the extra stop ids, stop strings, or
+# ``length``) carry no retention requirement here.
+
+
+def test_generate_accepts_retained_configured_stop_token(server):
+    base_url, handler = server
+    handler.canned_body = _tokens_response(
+        token_ids=(11, 163586), logprobs=(-0.1, -0.2), stop_reason=163586
+    )
+    client = _client(server, stop_token_ids=(163586,))
+
+    completion = _run(client.generate("req-1", (5,)))
+
+    assert completion.token_ids == (11, 163586)
+    assert completion.finish_reason == "stop"
+    assert completion.stop_reason == 163586
+
+
+def test_generate_rejects_truncated_configured_stop_token(server):
+    # finish_reason="stop" with stop_reason=163586 but token_ids not ending in
+    # 163586 means the server dropped the stop token: never a normal trajectory.
+    base_url, handler = server
+    handler.canned_body = _tokens_response(
+        token_ids=(11, 12), logprobs=(-0.1, -0.2), stop_reason=163586
+    )
+    client = _client(server, stop_token_ids=(163586,))
+
+    with pytest.raises(VLLMResponseError, match="dropped the stop token"):
+        _run(client.generate("req-1", (5,)))
+
+
+def test_generate_accepts_default_eos_stop_not_in_extra_stop_ids(server):
+    # The server generation-config EOS (Kimi 163585) is not one of the extra
+    # stop_token_ids; its stop carries no retention requirement and must not
+    # be mistakenly rejected.
+    base_url, handler = server
+    handler.canned_body = _tokens_response(
+        token_ids=(11, 12), logprobs=(-0.1, -0.2), stop_reason=163585
+    )
+    client = _client(server, stop_token_ids=(163586,))
+
+    completion = _run(client.generate("req-1", (5,)))
+
+    assert completion.token_ids == (11, 12)
+    assert completion.stop_reason == 163585
+
+
+def test_generate_ignores_retention_for_int_stop_reason_outside_configured_ids(server):
+    base_url, handler = server
+    handler.canned_body = _tokens_response(
+        token_ids=(11, 12), logprobs=(-0.1, -0.2), stop_reason=11
+    )
+    client = _client(server, stop_token_ids=(163586,))
+
+    completion = _run(client.generate("req-1", (5,)))
+
+    assert completion.token_ids == (11, 12)
+    assert completion.stop_reason == 11
+
+
+def test_generate_parses_string_stop_reason(server):
+    base_url, handler = server
+    handler.canned_body = _tokens_response(
+        token_ids=(11, 12), logprobs=(-0.1, -0.2), stop_reason="</s>"
+    )
+    client = _client(server)
+
+    completion = _run(client.generate("req-1", (5,)))
+
+    assert completion.token_ids == (11, 12)
+    assert completion.stop_reason == "</s>"
+
+
+def test_generate_records_none_stop_reason_on_completion(server):
+    base_url, handler = server
+    handler.canned_body = _tokens_response()
+    client = _client(server)
+
+    completion = _run(client.generate("req-1", (5,)))
+
+    assert completion.stop_reason is None
+
+
+def test_generate_skips_retention_unless_finish_reason_is_stop(server):
+    base_url, handler = server
+    handler.canned_body = _tokens_response(
+        token_ids=(11, 12), logprobs=(-0.1, -0.2), finish_reason="length", stop_reason=163586
+    )
+    client = _client(server, stop_token_ids=(163586,))
+
+    completion = _run(client.generate("req-1", (5,)))
+
+    assert completion.finish_reason == "length"
+    assert completion.stop_reason == 163586
+
+
+@pytest.mark.parametrize(
+    "bad_stop_reason",
+    [True, False, -1, 1.5, "", [1], {"id": 1}],
+)
+def test_generate_rejects_malformed_stop_reason(server, bad_stop_reason):
+    base_url, handler = server
+    handler.canned_body = _tokens_response(stop_reason=bad_stop_reason)
+    with pytest.raises(VLLMResponseError, match="stop_reason"):
+        _run(_client(server).generate("req-1", (5,)))
+
+
+def test_generate_logprobs_align_with_retained_stop_token(server):
+    # One behavior-logprob entry per sampled token, the retained stop token
+    # included, in order.
+    base_url, handler = server
+    handler.canned_body = _tokens_response(
+        token_ids=(11, 163586), logprobs=(-0.1, -2.0), stop_reason=163586
+    )
+    client = _client(server, stop_token_ids=(163586,))
+
+    completion = _run(client.generate("req-1", (5,)))
+
+    assert completion.token_ids == (11, 163586)
+    assert completion.behavior_logprobs == (-0.1, -2.0)
+    assert len(completion.token_ids) == len(completion.behavior_logprobs)
+
+
+def test_generate_rejects_logprobs_missing_retained_stop_token_entry(server):
+    base_url, handler = server
+    handler.canned_body = _tokens_response(
+        token_ids=(11, 163586), logprobs=(-0.1,), stop_reason=163586
+    )
+    client = _client(server, stop_token_ids=(163586,))
+    with pytest.raises(VLLMResponseError, match="logprobs"):
+        _run(client.generate("req-1", (5,)))
+
+
+def test_generate_rejects_stop_token_logprob_token_id_mismatch(server):
+    base_url, handler = server
+    body = _tokens_response(
+        token_ids=(11, 163586), logprobs=(-0.1, -0.2), stop_reason=163586
+    )
+    body["choices"][0]["logprobs"]["content"][1]["token_id"] = 12
+    handler.canned_body = body
+    client = _client(server, stop_token_ids=(163586,))
+    with pytest.raises(VLLMResponseError, match="token_id"):
+        _run(client.generate("req-1", (5,)))
+
+
+# ---------------------------------------------------------------------------
+# Weight-version consistency
+# ---------------------------------------------------------------------------
+
+
+def test_generate_accepts_matching_weight_version_spans(server):
+    base_url, handler = server
+    handler.canned_body = _tokens_response(
+        token_ids=(11, 12, 13),
+        logprobs=(-0.1, -0.2, -0.3),
+        weight_versions=[{"version": "w9", "start": 0, "end": 3}],
+    )
+    completion = _run(
+        _client(server, expected_weight_version="w9").generate("req-1", (5,))
+    )
+    assert completion.policy_version == 0
+
+
+def test_generate_rejects_mismatched_weight_version_span(server):
+    base_url, handler = server
+    handler.canned_body = _tokens_response(
+        weight_versions=[{"version": "w8", "start": 0, "end": 2}],
+    )
+    with pytest.raises(VLLMVersionMismatchError, match="w8"):
+        _run(_client(server, expected_weight_version="w9").generate("req-1", (5,)))
+
+
+def test_generate_rejects_partial_weight_version_coverage(server):
+    base_url, handler = server
+    handler.canned_body = _tokens_response(
+        token_ids=(11, 12),
+        logprobs=(-0.1, -0.2),
+        weight_versions=[{"version": "w9", "start": 0, "end": 1}],
+    )
+    with pytest.raises(VLLMVersionMismatchError, match="coverage"):
+        _run(_client(server, expected_weight_version="w9").generate("req-1", (5,)))
+
+
+def test_generate_rejects_missing_weight_version_spans_when_expected(server):
+    base_url, handler = server
+    handler.canned_body = _tokens_response()
+    with pytest.raises(VLLMVersionMismatchError, match="weight_versions"):
+        _run(_client(server, expected_weight_version="w9").generate("req-1", (5,)))
+
+
+def test_generate_ignores_weight_version_spans_when_no_expectation(server):
+    base_url, handler = server
+    handler.canned_body = _tokens_response(
+        weight_versions=[{"version": "w8", "start": 0, "end": 2}],
+    )
+    completion = _run(_client(server).generate("req-1", (5,)))
+    assert completion.token_ids == (11, 12)
+
+
+# ---------------------------------------------------------------------------
+# Transport injection (no socket)
+# ---------------------------------------------------------------------------
+
+
+class _FakeTransport:
+    def __init__(self, response):
+        self.response = response
+        self.requests = []
+
+    async def request(self, method, path, *, json_body=None, query=None):
+        self.requests.append({"method": method, "path": path, "json_body": json_body, "query": query})
+        return self.response
+
+
+def test_generate_supports_injected_transport():
+    from titaninfra.rl.backends.vllm.http import HttpResponse
+
+    transport = _FakeTransport(
+        HttpResponse(status=200, headers={}, body=json.dumps(_tokens_response(request_id="req-abc")).encode())
+    )
+    client = VLLMGenerateClient(_config(), transport=transport, detokenize=lambda t: "x")
+    completion = _run(client.generate("req-abc", (5, 6)))
+    assert completion.token_ids == (11, 12)
+    sent = transport.requests[0]
+    assert sent["method"] == "POST"
+    assert sent["path"] == "/inference/v1/generate"
+    assert sent["json_body"]["request_id"] == "req-abc"
+    assert sent["json_body"]["token_ids"] == [5, 6]
+
+
+def test_generate_supports_injected_transport_with_parse_completion_only():
+    from titaninfra.rl.backends.vllm.http import HttpResponse
+
+    transport = _FakeTransport(
+        HttpResponse(status=200, headers={}, body=json.dumps(_tokens_response(request_id="req-abc")).encode())
+    )
+    parser_calls = []
+    client = VLLMGenerateClient(
+        _config(),
+        transport=transport,
+        detokenize=None,
+        parse_completion=_recording_parser(parser_calls),
+    )
+    completion = _run(client.generate("req-abc", (5, 6)))
+    assert parser_calls == [((11, 12), "stop")]
+    assert completion.message == {"role": "assistant", "content": "parsed"}

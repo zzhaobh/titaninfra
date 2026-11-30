@@ -71,7 +71,7 @@ python -m build
 bash scripts/verify_install.sh
 ```
 
-`tests/test_public_snapshot.py` 检查必需文档、本地 Markdown 链接、内部目录清理、私有信息残留、BSD 元数据和旧 RL 公共 API 的移除。`tests/test_public_examples.py` 使用真实配置模型和调度校验器验证完整 Pretrain/SFT 配置。
+`tests/test_public_snapshot.py` 检查必需文档、本地 Markdown 链接、内部目录清理、私有信息残留、BSD 元数据和原生 RL 公共接口（独立的 `titaninfra.rl` API，根包不 re-export，且无 legacy externally backed RL engine）。`tests/test_public_examples.py` 使用真实配置模型和调度校验器验证完整 Pretrain/SFT 配置和可安全导入的原生 RL recipe。
 
 ## 文档修改
 
@@ -81,6 +81,7 @@ bash scripts/verify_install.sh
 - `docs/en/api.md` ↔ `docs/zh-CN/api.md`
 - `docs/en/data.md` ↔ `docs/zh-CN/data.md`
 - `docs/en/training.md` ↔ `docs/zh-CN/training.md`
+- `docs/en/rl.md` ↔ `docs/zh-CN/rl.md`
 - `docs/en/development.md` ↔ `docs/zh-CN/development.md`
 
 示例必须可执行且与当前源码一致。Python 注释和 docstring 使用英文。

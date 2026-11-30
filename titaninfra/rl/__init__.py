@@ -1,0 +1,69 @@
+"""TitanInfra RL domain package.
+
+Pure-Python domain records and configuration for RL training. Domain modules
+must not import Monarch, vLLM, TorchStore, torch or any external RL
+framework. Public names load lazily so importing a lightweight submodule
+does not import the full stack.
+"""
+
+from importlib import import_module
+
+_LAZY_EXPORTS = {
+    "VLLMConfig": ("titaninfra.rl.backends.vllm.config", "VLLMConfig"),
+    "DiagnosticsConfig": ("titaninfra.rl.config", "DiagnosticsConfig"),
+    "EvaluationConfig": ("titaninfra.rl.config", "EvaluationConfig"),
+    "ExpertReplayConfig": ("titaninfra.rl.config", "ExpertReplayConfig"),
+    "FunctionRubricConfig": ("titaninfra.rl.config", "FunctionRubricConfig"),
+    "GRPOConfig": ("titaninfra.rl.config", "GRPOConfig"),
+    "MonarchConfig": ("titaninfra.rl.config", "MonarchConfig"),
+    "RendererConfig": ("titaninfra.rl.config", "RendererConfig"),
+    "RLConfig": ("titaninfra.rl.config", "RLConfig"),
+    "RolloutConfig": ("titaninfra.rl.config", "RolloutConfig"),
+    "RolloutTestConfig": ("titaninfra.rl.config", "RolloutTestConfig"),
+    "ScheduleMode": ("titaninfra.rl.config", "ScheduleMode"),
+    "StabilityConfig": ("titaninfra.rl.config", "StabilityConfig"),
+    "SyncConfig": ("titaninfra.rl.config", "SyncConfig"),
+    "VLLMWeightConfig": ("titaninfra.rl.config", "VLLMWeightConfig"),
+    "FunctionEnvConfig": ("titaninfra.rl.environments.function", "FunctionEnvConfig"),
+    "RoutedExpertsArtifact": ("titaninfra.rl.expert_replay", "RoutedExpertsArtifact"),
+    "decode_routed_experts": ("titaninfra.rl.expert_replay", "decode_routed_experts"),
+    "RLResult": ("titaninfra.rl.trainer", "RLResult"),
+    "RLTrainer": ("titaninfra.rl.trainer", "RLTrainer"),
+}
+
+__all__ = [
+    "DiagnosticsConfig",
+    "EvaluationConfig",
+    "ExpertReplayConfig",
+    "FunctionEnvConfig",
+    "FunctionRubricConfig",
+    "GRPOConfig",
+    "MonarchConfig",
+    "RLConfig",
+    "RLResult",
+    "RLTrainer",
+    "RendererConfig",
+    "RolloutConfig",
+    "RolloutTestConfig",
+    "RoutedExpertsArtifact",
+    "ScheduleMode",
+    "StabilityConfig",
+    "SyncConfig",
+    "VLLMConfig",
+    "VLLMWeightConfig",
+    "decode_routed_experts",
+]
+
+
+def __getattr__(name: str):
+    try:
+        module_name, attribute = _LAZY_EXPORTS[name]
+    except KeyError as exc:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from exc
+    value = getattr(import_module(module_name), attribute)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

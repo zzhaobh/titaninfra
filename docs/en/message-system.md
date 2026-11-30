@@ -23,7 +23,9 @@ The system covers:
 
 The production training path uses native Python encoders. Jinja is not a
 training renderer; it is retained only as a test-side oracle where applicable.
-There is no public RL engine or RL Message API in this release.
+Native RL (GRPO) renders its prompts through the same native encoders — the RL
+`renderer` selects the family template (`kimi_vl`) and no separate RL message
+schema exists; see the [RL guide](rl.md).
 
 The central invariant is:
 

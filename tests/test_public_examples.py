@@ -1,4 +1,4 @@
-"""Validate the complete public Pretrain and SFT recipes without training."""
+"""Validate the complete public Pretrain, SFT, and native RL recipes without training."""
 
 import importlib.util
 from pathlib import Path
@@ -18,7 +18,7 @@ REQUIRED_TRAIN_FIELDS = {
 
 def _load_example(name: str):
     path = REPO_ROOT / "examples" / f"{name}.py"
-    spec = importlib.util.spec_from_file_location(f"public_{name}_example", path)
+    spec = importlib.util.spec_from_file_location(f"public_{name.replace('/', '_')}_example", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -37,6 +37,38 @@ def test_example_configs_validate(name: str) -> None:
     assert streams
     validate_streams_mixing_mode(streams)
     validate_scheduling_combination(streams, train)
+
+
+def test_native_rl_recipe_is_import_safe_and_valid() -> None:
+    """The public GRPO recipe validates without starting servers or training."""
+    config = _load_example("rl/kimi_math").build_config()
+    assert config.model.name == "kimi_k2_7/Kimi-VL-A3B"
+    assert config.model.tp == 1
+    assert REQUIRED_MODEL_FIELDS <= config.model.model_fields_set
+    assert REQUIRED_TRAIN_FIELDS <= config.train.model_fields_set
+    assert config.algorithm.kl_coef == 0
+    assert config.algorithm.loss_reduction == "token_mean"
+    assert config.train.global_batch_size == (
+        config.algorithm.group_size * config.algorithm.num_prompts_per_step
+    )
+    assert config.environment.max_turns == 1
+    assert (config.rollout.temperature, config.rollout.top_p, config.rollout.top_k) == (1, 1, 0)
+
+
+def test_openmath_rl_recipe_is_import_safe_and_valid() -> None:
+    """The harder bounded math recipe exposes the same no-argument API."""
+    config = _load_example("rl/kimi_openmath16").build_config()
+    assert config.model.name == "kimi_k2_7/Kimi-VL-A3B"
+    assert config.train.steps == 32
+    assert config.train.keep_latest_k == 2
+    assert config.algorithm.group_size == 16
+    assert config.environment.dataset_mode == "fixed_batch"
+    assert config.algorithm.num_prompts_per_step == 16
+    assert config.train.global_batch_size == 256
+    assert config.algorithm.num_loss_chunks == 8
+    assert config.evaluation.sample_count == 16
+    assert config.rollout_test.sample_count == 16
+    assert (config.rollout.temperature, config.rollout.top_p, config.rollout.top_k) == (1, 1, 0)
 
 
 def test_pretrain_recipe_uses_token_proportions() -> None:

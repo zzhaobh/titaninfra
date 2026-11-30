@@ -94,8 +94,12 @@ def run_train(
             TitanInfraTrainer,
             install_torch_dist_set_timeout_compat,
         )
+        from titaninfra.utils.optim_load_compat import (
+            install_preserve_state_dtype_on_load_compat,
+        )
 
         install_torch_dist_set_timeout_compat()
+        install_preserve_state_dtype_on_load_compat()
     except ImportError as e:
         raise ImportError(
             f"训练需要 torchtitan 包：{e}\n"
@@ -158,7 +162,6 @@ def run_train(
         )
         logger.info(f"已覆盖 MoE token_dispatcher → ep_backend={model_config.ep_backend!r}")
 
-
     if model_config.fsdp_explicit_prefetch:
         if model_config.pp > 1:
             logger.warning(
@@ -185,6 +188,8 @@ def run_train(
         task_name=task_name,
         stage=stage,
         is_hf_path_fn=_is_hf_path,
+        initial_load_path=train_config.initial_load_path,
+        initial_load_in_hf=train_config.initial_load_in_hf,
     )
     ckpt_subdir = ckpt_setup.ckpt_subdir
     dump_folder = ckpt_setup.dump_folder

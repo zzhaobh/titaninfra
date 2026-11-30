@@ -126,6 +126,16 @@ to_hf(
 
 如果需要从 HF 权重以 DCP 形式开始训练，使用 `from_hf(...)`。详见 [API 参考](api.md)。
 
-## 8. 未来 self-developed RL
+## 8. 原生 RL（GRPO）
 
-自研 RL 模式仍在开发中，目前尚未提供 RL 配置、引擎、安装方式或 recipe。本版本支持的训练模式是 Pretrain、SFT 和 CPT。
+原生 RL 于 1.2.0 加入 release，是 `titaninfra.rl` 下的独立公开 API
+（`from titaninfra.rl import RLConfig, RLTrainer, RLResult, GRPOConfig`）。
+它复用 `ModelConfig`/`TrainConfig`，但运行自己严格同步、以 message 为核心
+的 GRPO 循环，支持矩阵固定（`kimi_k2_7/Kimi-VL-A3B`，TP=PP=CP=1，FSDP 之上
+EP=2/4，AdamW，fp32 master/state，`kl_coef=0`，`token_mean`，受控采样，
+committed-barrier checkpoint）。多轮或 agentic 训练、PD 分离、异步调度以及
+其他模型/优化器都不在本 release。
+
+Recipe [examples/rl/kimi_math.py](../../examples/rl/kimi_math.py) 与
+[examples/rl/kimi_openmath16.py](../../examples/rl/kimi_openmath16.py) 可安全导入，分别
+提供无参 `build_config()` 工厂；CPU 上仅支持构造配置。完整契约见 [RL 指南](rl.md)。

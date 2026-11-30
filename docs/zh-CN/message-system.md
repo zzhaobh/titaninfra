@@ -21,7 +21,9 @@ Message 系统覆盖：
 - MDS 转换、直接 tokenize、packing 和校验。
 
 生产训练路径使用原生 Python encoder。Jinja 不作为训练渲染器，只在适用的
-测试路径中作为 oracle。本版本不提供公开 RL 引擎或 RL Message API。
+测试路径中作为 oracle。原生 RL（GRPO）的 prompt 渲染同样走原生 encoder——
+RL `renderer` 只选择 family 模板（`kimi_vl`），不存在独立的 RL message
+schema；见 [RL 指南](rl.md)。
 
 核心不变量是：
 

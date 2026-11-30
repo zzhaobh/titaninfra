@@ -32,8 +32,11 @@ The stage follows the stream types:
 - messages only → SFT;
 - text + messages → CPT.
 
-There is no separate public RL engine in this release. A self-developed RL mode
-is under development and intentionally has no public API yet.
+Native RL (GRPO, 1.2.0) is a separate public module, `titaninfra.rl`, with its
+own facade and rollout/update runtime: it reuses `ModelConfig`/`TrainConfig`
+but does not share the stream-driven trainer. Its synchronous loop, Monarch +
+vLLM runtime, NCCL weight publishing, and committed-barrier checkpoints are
+described in the [RL guide](rl.md).
 
 ## End-to-end path
 

@@ -1,0 +1,582 @@
+"""Narrow async client for the native vLLM 0.33.1 token-in/token-out API.
+
+Targets ``POST /inference/v1/generate`` (``output_mode="tokens"``) served by a
+scale-out generate server. Verified against vLLM 0.33.1
+``vllm/entrypoints/scale_out/token_in_token_out/protocol.py``:
+
+* request: ``request_id``, ``token_ids``, ``sampling_params``,
+  ``output_mode``, ``cache_salt``;
+* response (``GenerateTokensResponse``): ``request_id``, ``output_mode``,
+  ``choices[0]`` with ``token_ids``, ``logprobs.content`` (one entry per
+  token carrying the sampled ``token_id`` and its ``logprob``) and
+  ``finish_reason``.
+
+The tokens-level schema carries no assistant message: building
+``Completion.message`` is the caller's job, either through the token-first
+``parse_completion`` callable (typically ``KimiVLRenderer.parse_completion``,
+which maps the sampled token ids plus ``finish_reason`` to the compatible
+assistant message content; its structured ``ParsedCompletion`` result is
+adapted here through the precise :class:`ParsedCompletionProtocol`) or, as
+the legacy fallback, through the ``detokenize`` callable mapping sampled
+token ids to message content. The parser takes priority over the
+detokenizer; without either the client raises ``VLLMUnsupportedSchemaError``
+rather than guessing.
+
+``stop_reason`` is parsed strictly (vLLM reports the fired stop token id as an
+int, a stop string as str, or None), drives one hard check, and is then
+recorded on every produced ``Completion.stop_reason`` — per-request evidence
+on the frozen record, safe under concurrent rollouts. The hard check: when
+``finish_reason`` is ``"stop"`` and the int ``stop_reason`` is one of this
+client's configured ``stop_token_ids``, the original ``choice.token_ids``
+must still carry that id as their last element. A response that truncated the
+stop token is rejected with ``VLLMResponseError`` instead of being trained as
+a normal trajectory. Stops the server fires on its own (the generation-config
+EOS, which is not in the extra stop ids, stop strings, or a ``length`` stop)
+carry no retention requirement.
+
+The response ``request_id`` echo is accepted verbatim or with the serving
+layer's ``generate-tokens-`` prefix (observed on the real serving node);
+``Completion.request_id`` always keeps the caller-supplied id.
+
+Cancelling the asyncio task awaiting ``generate`` does NOT abort the request
+server-side; the rollout owner is responsible for calling the server's abort
+endpoint (e.g. ``POST /inference/v1/abort_requests``) on its own timeouts.
+
+Logprob caveat: the server clamps NaN/-inf logprobs to a ``-9999.0``
+sentinel, which the client rejects as "logprob unavailable" instead of
+silently feeding training with it.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any, Protocol, runtime_checkable
+
+from titaninfra.rl.expert_replay import ExpertReplayConfig, decode_routed_experts
+from titaninfra.rl.types import Completion
+
+from .config import VLLMConfig
+from .errors import (
+    VLLMResponseError,
+    VLLMUnsupportedSchemaError,
+    VLLMVersionMismatchError,
+)
+from .http import Transport, UrllibTransport, decode_json, raise_for_api_error, raise_for_status
+
+_GENERATE_PATH = "/inference/v1/generate"
+_OUTPUT_MODE = "tokens"
+_REQUESTED_TOP_LOGPROBS = 1
+_MISSING_LOGPROB_SENTINEL = -9999.0
+# Per-request seeds derived from the request id are masked into vLLM's
+# non-negative int31 range (vLLM 0.33.1 SamplingParams.seed is an int).
+_SEED_MASK = (1 << 31) - 1
+# The scale-out generate serving may echo the request id verbatim or with its
+# internal "generate-tokens-" prefix; both are accepted, anything else is not.
+_REQUEST_ID_ECHO_PREFIX = "generate-tokens-"
+
+
+def _derive_request_seed(seed: int, request_id: str) -> int:
+    """Derive the wire ``sampling_params.seed`` for one request, deterministically.
+
+    Stable: the same ``request_id`` always yields the same seed, so a replayed
+    request reproduces its sampling stream. Distinct: sibling request ids
+    (rollout group members) hash to distinct seeds with overwhelming
+    probability. The configured recipe seed is mixed in with XOR before the
+    31-bit mask, so different recipe seeds decorrelate the same request id.
+    ``hashlib.sha256`` — never the process-salted ``hash()`` — keeps the
+    derivation identical across processes and hosts.
+    """
+    digest = hashlib.sha256(request_id.encode("utf-8")).digest()
+    derived = int.from_bytes(digest[:8], "big") & _SEED_MASK
+    return (seed ^ derived) & _SEED_MASK
+
+
+def _accepted_request_id_echoes(request_id: str) -> tuple[str, str]:
+    return (request_id, f"{_REQUEST_ID_ECHO_PREFIX}{request_id}")
+
+DetokenizeFn = Callable[[Sequence[int]], str]
+
+
+@runtime_checkable
+class ParsedCompletionProtocol(Protocol):
+    """Precise structural type of ``titaninfra.rl.renderer.ParsedCompletion``.
+
+    Declared structurally here — field for field, type for type — so the
+    narrow backend client does not import the renderer layer (the dependency
+    direction stays renderer -> backend, never back). Anything claiming this
+    shape must carry exactly these four members with these value types; the
+    client's ``_validate_parsed_message`` enforces that strictly before
+    adapting the result into the Phase-1 assistant message projection.
+    """
+
+    content: str
+    stop_token_id: int | None
+    finish_reason: str
+    diagnostics: tuple[str, ...]
+
+
+ParseCompletionFn = Callable[
+    [Sequence[int], str], Mapping[str, Any] | ParsedCompletionProtocol
+]
+
+
+class VLLMGenerateClient:
+    """Thin, strict HTTP client producing domain ``Completion`` records."""
+
+    def __init__(
+        self,
+        config: VLLMConfig,
+        transport: Transport | None = None,
+        detokenize: DetokenizeFn | None = None,
+        parse_completion: ParseCompletionFn | None = None,
+        expert_replay: ExpertReplayConfig | None = None,
+    ):
+        self._config = config
+        self._transport = (
+            transport
+            if transport is not None
+            else UrllibTransport(config.base_url, config.request_timeout_seconds)
+        )
+        self._detokenize = detokenize
+        self._parse_completion = parse_completion
+        self._expert_replay = expert_replay
+
+    async def generate(
+        self,
+        request_id: str,
+        token_ids: Sequence[int],
+        *,
+        max_tokens: int | None = None,
+        detokenize: DetokenizeFn | None = None,
+        parse_completion: ParseCompletionFn | None = None,
+    ) -> Completion:
+        """Sample one completion for ``token_ids`` and return it as a ``Completion``."""
+        if not isinstance(request_id, str) or not request_id:
+            raise ValueError("request_id must be a non-empty string")
+        if max_tokens is not None and (
+            isinstance(max_tokens, bool)
+            or not isinstance(max_tokens, int)
+            or max_tokens < 1
+        ):
+            raise ValueError(
+                f"max_tokens must be an integer >= 1 or None, got {max_tokens!r}"
+            )
+        prompt_ids = self._validate_prompt_token_ids(token_ids)
+        payload = self._build_payload(request_id, prompt_ids, max_tokens)
+
+        response = await self._transport.request(
+            "POST", _GENERATE_PATH, json_body=payload
+        )
+        raise_for_status(response)
+        body = decode_json(response)
+        raise_for_api_error(body)
+        parsed = self._parse_choice(request_id, body, len(prompt_ids))
+
+        message = self._build_message(
+            parsed, detokenize=detokenize, parse_completion=parse_completion
+        )
+        return Completion(
+            token_ids=tuple(parsed["token_ids"]),
+            behavior_logprobs=tuple(parsed["behavior_logprobs"]),
+            message=message,
+            finish_reason=parsed["finish_reason"],
+            policy_version=self._config.policy_version,
+            request_id=request_id,
+            stop_reason=parsed["stop_reason"],
+            routed_experts=parsed["routed_experts"],
+        )
+
+    def _build_message(
+        self,
+        parsed: dict[str, Any],
+        *,
+        detokenize: DetokenizeFn | None,
+        parse_completion: ParseCompletionFn | None,
+    ) -> Mapping[str, Any]:
+        """Build the assistant message, preferring the token-first parser.
+
+        The parser receives the original sampled token ids and the parsed
+        finish_reason and returns the assistant message mapping; the client
+        does not re-tokenize. Without a parser the legacy detokenizer builds
+        the message; without either, the tokens-level schema cannot produce
+        the message the domain Completion requires.
+        """
+        parser = parse_completion if parse_completion is not None else self._parse_completion
+        if parser is not None:
+            return self._validate_parsed_message(
+                parser(parsed["token_ids"], parsed["finish_reason"])
+            )
+        detokenizer = detokenize if detokenize is not None else self._detokenize
+        if detokenizer is None:
+            raise VLLMUnsupportedSchemaError(
+                "the vLLM tokens-level generate schema does not return an "
+                "assistant message; provide a parse_completion callable "
+                "mapping (token_ids, finish_reason) to an assistant message "
+                "mapping, or a detokenize callable mapping sampled token_ids "
+                "to message content"
+            )
+        return {"role": "assistant", "content": detokenizer(parsed["token_ids"])}
+
+    @staticmethod
+    def _validate_parsed_message(message: Any) -> Mapping[str, Any]:
+        """Validate a parser result and normalize it to the assistant message.
+
+        The parser contract is a Mapping with ``role="assistant"`` and
+        string ``content`` (empty for a stop-only turn). ``KimiVLRenderer.parse_completion``
+        returns the structured :class:`~titaninfra.rl.renderer.ParsedCompletion`
+        dataclass instead (its ``context`` stays renderer-defaulted); that
+        exact shape — declared as :class:`ParsedCompletionProtocol` — is
+        adapted here into the Phase-1 assistant message.
+
+        Boundary, stated plainly: ``Completion.message`` is a compatibility
+        projection carrying only ``role``/``content``. The parse evidence the
+        renderer computed (``stop_token_id``, ``diagnostics``) does not cross
+        this boundary — it stays in the renderer's own record, and the
+        wire-reported stop token id travels on ``Completion.stop_reason``
+        instead. Anything not matching one of these two precise shapes is a
+        loud contract error, never a silently-trained completion.
+        """
+        if isinstance(message, Mapping):
+            if message.get("role") != "assistant":
+                raise VLLMResponseError(
+                    f"parse_completion must return an assistant message with "
+                    f"role 'assistant', got {message.get('role')!r}"
+                )
+            content = message.get("content")
+            if not isinstance(content, str):
+                raise VLLMResponseError(
+                    f"parse_completion must return an assistant message with "
+                    f"string content, got {content!r}"
+                )
+            return message
+        if isinstance(message, ParsedCompletionProtocol):
+            content = message.content
+            if not isinstance(content, str):
+                raise VLLMResponseError(
+                    f"parse_completion ParsedCompletion.content must be a "
+                    f"string, got {content!r}"
+                )
+            stop_token_id = message.stop_token_id
+            if stop_token_id is not None and (
+                isinstance(stop_token_id, bool)
+                or not isinstance(stop_token_id, int)
+                or stop_token_id < 0
+            ):
+                raise VLLMResponseError(
+                    f"parse_completion ParsedCompletion.stop_token_id must be "
+                    f"a non-negative int or None, got {stop_token_id!r}"
+                )
+            if (
+                not isinstance(message.finish_reason, str)
+                or not message.finish_reason
+            ):
+                raise VLLMResponseError(
+                    f"parse_completion ParsedCompletion.finish_reason must be "
+                    f"a nonempty string, got {message.finish_reason!r}"
+                )
+            if not isinstance(message.diagnostics, tuple) or not all(
+                isinstance(entry, str) for entry in message.diagnostics
+            ):
+                raise VLLMResponseError(
+                    f"parse_completion ParsedCompletion.diagnostics must be a "
+                    f"tuple of strings, got {message.diagnostics!r}"
+                )
+            return {"role": "assistant", "content": content}
+        raise VLLMResponseError(
+            f"parse_completion must return an assistant message mapping or a "
+            f"ParsedCompletion (content, stop_token_id, finish_reason, "
+            f"diagnostics), got {type(message).__name__}"
+        )
+
+    @staticmethod
+    def _validate_prompt_token_ids(token_ids: Sequence[int]) -> list[int]:
+        if isinstance(token_ids, (str, bytes)):
+            raise ValueError("token_ids must be a sequence of integers")
+        ids = list(token_ids)
+        if not ids:
+            raise ValueError("token_ids must not be empty")
+        if any(isinstance(t, bool) or not isinstance(t, int) or t < 0 for t in ids):
+            raise ValueError("token_ids must contain non-negative integers only")
+        return ids
+
+    def _build_payload(
+        self, request_id: str, token_ids: list[int], max_tokens: int | None
+    ) -> dict[str, Any]:
+        config = self._config
+        sampling_params: dict[str, Any] = {
+            "temperature": config.temperature,
+            "top_p": config.top_p,
+            "top_k": config.top_k,
+            "max_tokens": max_tokens if max_tokens is not None else config.max_tokens,
+            # Behavior logprobs are required for every sampled token.
+            "logprobs": _REQUESTED_TOP_LOGPROBS,
+            # The tokens level never returns text; skip server detokenize.
+            "detokenize": False,
+        }
+        # Extra stop token ids (e.g. Kimi's <|im_end|>=163586, which the server
+        # generation_config does not list; it only knows EOS=163585). Sent only
+        # when configured, to keep the default wire payload minimal.
+        if config.stop_token_ids:
+            sampling_params["stop_token_ids"] = list(config.stop_token_ids)
+        # Only when the recipe configures a seed: the wire omits the key
+        # entirely otherwise, so a server-side default cannot be overridden
+        # by accident.
+        if config.seed is not None:
+            sampling_params["seed"] = _derive_request_seed(config.seed, request_id)
+        payload: dict[str, Any] = {
+            "request_id": request_id,
+            "token_ids": token_ids,
+            "sampling_params": sampling_params,
+            "output_mode": _OUTPUT_MODE,
+            # Explicit so a server-side default change cannot silently alter
+            # the wire contract this client parses.
+            "return_token_ids": True,
+            "stream": False,
+        }
+        if config.cache_salt is not None:
+            payload["cache_salt"] = config.cache_salt
+        return payload
+
+    def _parse_choice(
+        self, request_id: str, body: Any, prompt_len: int
+    ) -> dict[str, Any]:
+        if not isinstance(body, dict):
+            raise VLLMResponseError(
+                f"generate response must be a JSON object, got {type(body).__name__}"
+            )
+        output_mode = body.get("output_mode", _OUTPUT_MODE)
+        if output_mode != _OUTPUT_MODE:
+            raise VLLMResponseError(
+                f"unexpected output_mode {output_mode!r}; this client only "
+                f"supports {_OUTPUT_MODE!r} responses"
+            )
+        echo = body.get("request_id")
+        if echo not in _accepted_request_id_echoes(request_id):
+            raise VLLMResponseError(
+                f"request_id echo mismatch: sent {request_id!r}, got {echo!r}"
+            )
+        choices = body.get("choices")
+        if not isinstance(choices, list) or len(choices) != 1:
+            raise VLLMResponseError(
+                f"expected exactly one entry in 'choices' (n=1), "
+                f"got {choices!r}"
+            )
+        choice = choices[0]
+        if not isinstance(choice, dict):
+            raise VLLMResponseError("choice must be a JSON object")
+
+        token_ids = self._parse_token_ids(choice.get("token_ids"))
+        behavior_logprobs = self._parse_logprobs(choice, token_ids)
+        self._check_weight_version_spans(choice, len(token_ids))
+
+        finish_reason = choice.get("finish_reason")
+        if not isinstance(finish_reason, str) or not finish_reason:
+            raise VLLMResponseError(
+                f"finish_reason must be a string, got {finish_reason!r}"
+            )
+        stop_reason = self._parse_stop_reason(choice.get("stop_reason"))
+        self._check_stop_token_retention(token_ids, finish_reason, stop_reason)
+        routed_experts = self._parse_routed_experts(choice, prompt_len, len(token_ids))
+        return {
+            "token_ids": token_ids,
+            "behavior_logprobs": behavior_logprobs,
+            "finish_reason": finish_reason,
+            "stop_reason": stop_reason,
+            "routed_experts": routed_experts,
+        }
+
+    def _parse_routed_experts(
+        self, choice: dict[str, Any], prompt_len: int, sampled_tokens: int
+    ) -> Any:
+        """Decode the captured routing rows when expert replay is enabled.
+
+        vLLM returns one base64 ``.npy`` payload per choice holding
+        ``prompt_len + sampled_tokens - 1`` rows. When the feature is
+        disabled (or the spec is disabled) the field is not read at all, so a
+        missing — or malformed — response field stays ignored. When enabled,
+        a missing field is a :class:`VLLMResponseError`, as is any payload
+        failing the strict decode; the artifact is never fabricated.
+        """
+        spec = self._expert_replay
+        if spec is None or not spec.enabled:
+            return None
+        value = choice.get("routed_experts")
+        if not isinstance(value, str) or not value:
+            raise VLLMResponseError(
+                "expert replay is enabled but the response carries no "
+                f"routed_experts field: {value!r}"
+            )
+        return decode_routed_experts(
+            value, rows=prompt_len + sampled_tokens - 1, spec=spec
+        )
+
+    @staticmethod
+    def _parse_stop_reason(value: Any) -> int | str | None:
+        """Strictly parse vLLM's ``stop_reason`` (int token id, stop string, or None)."""
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            raise VLLMResponseError(
+                f"stop_reason must be an int, a string or None, got {value!r}"
+            )
+        if isinstance(value, int):
+            if value < 0:
+                raise VLLMResponseError(
+                    f"stop_reason token id must be non-negative, got {value!r}"
+                )
+            return value
+        if isinstance(value, str):
+            if not value:
+                raise VLLMResponseError(
+                    "stop_reason string must be non-empty, got ''"
+                )
+            return value
+        raise VLLMResponseError(
+            f"stop_reason must be an int, a string or None, got {value!r}"
+        )
+
+    def _check_stop_token_retention(
+        self, token_ids: list[int], finish_reason: str, stop_reason: int | str | None
+    ) -> None:
+        """Require the raw stream to retain an explicitly configured stop token.
+
+        vLLM reports the fired stop token id in ``stop_reason``; when it is
+        one of this client's configured ``stop_token_ids``, the original
+        ``choice.token_ids`` must still carry that id as their last element.
+        A server that truncated the stop token would hand training a
+        completion whose recorded trajectory silently misses the turn end, so
+        the response is rejected instead of being treated as a normal
+        trajectory. Stops the server fires on its own — the generation-config
+        EOS, which is deliberately not in the extra stop ids, stop strings,
+        or a ``length`` finish — carry no retention requirement here.
+        """
+        if finish_reason != "stop" or not isinstance(stop_reason, int):
+            return
+        if stop_reason not in self._config.stop_token_ids:
+            return
+        if token_ids[-1] != stop_reason:
+            raise VLLMResponseError(
+                f"finish_reason is 'stop' with stop_reason {stop_reason} from "
+                f"the configured stop_token_ids, but the last sampled token is "
+                f"{token_ids[-1]}: the response dropped the stop token from "
+                f"token_ids; refusing to treat a truncated stop as a normal "
+                f"trajectory"
+            )
+
+    @staticmethod
+    def _parse_token_ids(value: Any) -> list[int]:
+        if not isinstance(value, list) or not value:
+            raise VLLMResponseError(
+                f"choice token_ids must be a non-empty list, got {value!r}"
+            )
+        if any(isinstance(t, bool) or not isinstance(t, int) or t < 0 for t in value):
+            raise VLLMResponseError(
+                f"choice token_ids must contain non-negative integers, got {value!r}"
+            )
+        return value
+
+    @staticmethod
+    def _parse_logprobs(choice: dict[str, Any], token_ids: list[int]) -> list[float]:
+        logprobs = choice.get("logprobs")
+        content = logprobs.get("content") if isinstance(logprobs, dict) else None
+        if not isinstance(content, list) or len(content) != len(token_ids):
+            raise VLLMResponseError(
+                f"logprobs.content must hold one entry per token "
+                f"({len(token_ids)}), got {content!r}"
+            )
+        behavior_logprobs: list[float] = []
+        for index, entry in enumerate(content):
+            if not isinstance(entry, dict):
+                raise VLLMResponseError(
+                    f"logprobs.content[{index}] must be an object, got {entry!r}"
+                )
+            if entry.get("token_id") != token_ids[index]:
+                raise VLLMResponseError(
+                    f"logprobs.content[{index}].token_id mismatch: expected "
+                    f"{token_ids[index]}, got {entry.get('token_id')!r}"
+                )
+            logprob = entry.get("logprob")
+            if (
+                isinstance(logprob, bool)
+                or not isinstance(logprob, (int, float))
+                or not math.isfinite(logprob)
+            ):
+                raise VLLMResponseError(
+                    f"logprobs.content[{index}].logprob must be finite, "
+                    f"got {logprob!r}"
+                )
+            logprob = float(logprob)
+            if logprob <= _MISSING_LOGPROB_SENTINEL:
+                raise VLLMResponseError(
+                    f"logprobs.content[{index}].logprob is the server's "
+                    f"{_MISSING_LOGPROB_SENTINEL} missing-logprob sentinel; "
+                    f"the sampled token's behavior logprob is unavailable"
+                )
+            behavior_logprobs.append(logprob)
+        return behavior_logprobs
+
+    def _check_weight_version_spans(
+        self, choice: dict[str, Any], num_tokens: int
+    ) -> None:
+        expected = self._config.expected_weight_version
+        if expected is None:
+            return
+        spans = choice.get("weight_versions")
+        if not isinstance(spans, list) or not spans:
+            raise VLLMVersionMismatchError(
+                "response carries no weight_versions spans; cannot confirm "
+                f"expected weight version {expected!r}",
+                expected=expected,
+                actual=None,
+            )
+        normalized: list[tuple[int, int, str]] = []
+        for span in spans:
+            if not isinstance(span, dict):
+                raise VLLMResponseError(
+                    f"weight_versions span must be an object, got {span!r}"
+                )
+            version, start, end = (
+                span.get("version"),
+                span.get("start"),
+                span.get("end"),
+            )
+            if (
+                not isinstance(version, str)
+                or isinstance(start, bool)
+                or not isinstance(start, int)
+                or isinstance(end, bool)
+                or not isinstance(end, int)
+                or start < 0
+                or end < start
+            ):
+                raise VLLMResponseError(
+                    f"malformed weight_versions span: {span!r}"
+                )
+            normalized.append((start, end, version))
+        normalized.sort(key=lambda item: item[0])
+        cursor = 0
+        for start, end, version in normalized:
+            if version != expected:
+                raise VLLMVersionMismatchError(
+                    f"sampled tokens [{start}, {end}) were produced by weight "
+                    f"version {version!r}, expected {expected!r}",
+                    expected=expected,
+                    actual=version,
+                )
+            if start != cursor:
+                raise VLLMVersionMismatchError(
+                    f"weight version coverage gap at token {cursor}; spans do "
+                    f"not cover all {num_tokens} sampled tokens",
+                    expected=expected,
+                    actual=version,
+                )
+            cursor = end
+        if cursor != num_tokens:
+            raise VLLMVersionMismatchError(
+                f"weight version coverage ends at token {cursor} but the "
+                f"completion has {num_tokens} tokens",
+                expected=expected,
+                actual=normalized[-1][2],
+            )

@@ -41,7 +41,7 @@ from importlib.metadata import version as _pkg_version
 try:
     __version__ = _pkg_version("titaninfra")
 except PackageNotFoundError:
-    __version__ = "1.1.0"
+    __version__ = "1.2.0"
 
 from titaninfra.config import ModelConfig, PackStrategy, StreamConfig, TrainConfig
 from titaninfra.config.train import MoEBiasSchedule  # noqa: E402

@@ -71,7 +71,7 @@ python -m build
 bash scripts/verify_install.sh
 ```
 
-`tests/test_public_snapshot.py` checks required documents, local Markdown links, internal-path cleanup, private residue, BSD metadata, and removal of the legacy RL public API. `tests/test_public_examples.py` validates the complete Pretrain/SFT configurations against the real models and scheduling validators.
+`tests/test_public_snapshot.py` checks required documents, local Markdown links, internal-path cleanup, private residue, BSD metadata, and the native RL public surface (a dedicated `titaninfra.rl` API with no root re-export and no legacy externally backed RL engine). `tests/test_public_examples.py` validates the complete Pretrain/SFT configurations and the import-safe native RL recipe against the real models and scheduling validators.
 
 ## Documentation changes
 
@@ -81,6 +81,7 @@ Update both languages in the same change:
 - `docs/en/api.md` ↔ `docs/zh-CN/api.md`
 - `docs/en/data.md` ↔ `docs/zh-CN/data.md`
 - `docs/en/training.md` ↔ `docs/zh-CN/training.md`
+- `docs/en/rl.md` ↔ `docs/zh-CN/rl.md`
 - `docs/en/development.md` ↔ `docs/zh-CN/development.md`
 
 Keep examples executable and consistent with current source. Python comments and docstrings use English.

@@ -40,7 +40,7 @@ from dataclasses import replace
 from typing import Literal
 
 from titaninfra.data.sft.segment import SegKind, Segment
-from titaninfra.data.sft.types import IGNORE_INDEX, EncodedSample
+from titaninfra.data.sft.types import IGNORE_INDEX, EncodedSample, TokenSpan
 
 AssemblyMode = Literal["sft", "rl_prompt", "rl_full"]
 
@@ -134,6 +134,7 @@ def assemble(
     truncate_at_last_segment: bool = False,
     spatial_merge_size: int | None = None,
     decoded_images: list | None = None,
+    include_token_spans: bool = False,
 ) -> EncodedSample:
     """Walk segments -> tokenize -> produce one EncodedSample.
 
@@ -160,6 +161,15 @@ def assemble(
       already emit the full sequence including the assistant turn, so
       ``add_generation_prompt`` would be a no-op at best and double-emit
       at worst. Raise rather than silently no-op.
+
+    ``include_token_spans`` (opt-in, default False) — additionally derive
+    one ``TokenSpan`` per effective segment from the actual per-segment
+    tokenization and stash the tuple under ``EncodedSample.debug[
+    "token_spans"]``. Spans are post-merge and post-truncation, so they
+    always tile the emitted ``input_ids`` exactly. This is the ONLY
+    sanctioned span channel: spans come from the same Segment /
+    tokenization stream as the ids, never from a second string scan.
+    Default False keeps the legacy return shape bit-identical.
 
     The encoder is the single source of truth for what the generation
     prompt looks like. We deliberately do NOT probe the tokenizer (the
@@ -350,6 +360,13 @@ def assemble(
                     f"{kept} segment(s) but none carry loss (all loss_scale==0.0) "
                     "-> the sample would train on nothing. Dropped."
                 )
+            if mode == "rl_prompt" and add_generation_prompt and not any(
+                seg.is_generation for seg in effective
+            ):
+                raise ValueError(
+                    "assemble: max_length dropped the generation-prompt trailer; "
+                    "an RL prompt without its generation boundary is invalid"
+                )
 
     # Identify the prompt/response cut for rl_full (where to start emitting labels).
     rl_full_gen_seg_idx: int | None = None
@@ -367,10 +384,9 @@ def assemble(
     input_ids: list[int] = []
     labels: list[int] = []
     loss_weights: list[float] = [] if non_binary else []
+    spans: list = []  # TokenSpan, only when include_token_spans
 
     for seg_idx, (seg, ids) in enumerate(zip(effective, seg_tokens, strict=False)):
-        input_ids.extend(ids)
-
         # Decide effective scale for this segment under the current mode.
         if mode == "rl_prompt":
             effective_scale = 0.0  # all prompt
@@ -378,6 +394,20 @@ def assemble(
             effective_scale = seg.loss_scale if seg_idx >= rl_full_gen_seg_idx else 0.0  # type: ignore[operator]
         else:  # sft
             effective_scale = seg.loss_scale
+
+        if include_token_spans:
+            spans.append(TokenSpan(
+                start=len(input_ids),
+                end=len(input_ids) + len(ids),
+                kind=seg.kind,
+                role=seg.role,
+                msg_index=seg.msg_index,
+                is_generation=seg.is_generation,
+                token_class=seg.token_class,
+                loss_scale=effective_scale,
+            ))
+
+        input_ids.extend(ids)
 
         if effective_scale == 0.0:
             labels.extend([IGNORE_INDEX] * len(ids))
@@ -401,6 +431,9 @@ def assemble(
     else:
         _pv = None
         _gt = None
+    debug: dict = {}
+    if include_token_spans:
+        debug["token_spans"] = tuple(spans)
     return EncodedSample(
         input_ids=tuple(input_ids),
         labels=tuple(labels),
@@ -408,6 +441,7 @@ def assemble(
         loss_weights=weights_tuple,
         pixel_values=_pv,
         grid_thw=_gt,
+        debug=debug,
     )
 
 

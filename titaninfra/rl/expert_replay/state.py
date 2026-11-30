@@ -1,0 +1,248 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+"""Replay activation state and context for R3 router substitution.
+
+``ReplayState`` carries the packed recorded routes of ONE microbatch together
+with the MoE global layer indices expected to consume them. A
+``contextvars.ContextVar`` holds at most one active state per context, set by
+the ``activate_replay`` context manager around the trainer forward/loss/
+backward. Transformed routers read the state, validate their own recorded
+column, and mark it consumed exactly once; the engine (Task 4) checks closure
+through the read-only consumption interface. This module imports torch only,
+so it loads on a CPU-only host.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import contextvars
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+
+import torch
+
+__all__ = [
+    "ReplayState",
+    "activate_replay",
+    "current_replay_state",
+]
+
+
+@dataclass
+class _NativeRouteStats:
+    """Mutable per-microbatch counters for the native-vs-replay comparison.
+
+    Holder pattern: ``ReplayState`` is frozen, so its counters live behind one
+    mutable field (same idea as ``_consumed``). Only bounded counts are kept
+    here — the raw ID rows are compared and discarded inside
+    ``ReplayState.note_native_route_rows``.
+    """
+
+    rows: int = 0
+    mismatches: int = 0
+    noted_layers: set[int] = field(default_factory=set)
+
+
+@dataclass(frozen=True, slots=True)
+class ReplayState:
+    """Recorded routed-expert IDs for one microbatch.
+
+    ``routes`` is ``(num_microbatch_tokens, num_hidden_layers, top_k)`` with
+    ``-1`` on every padding row, so the signed dtype is part of the contract
+    (never uint or float). ``expected_layer_indices`` are the MoE global
+    hidden-layer indices that must each consume their routes column exactly
+    once while the state is active. The state also carries the bounded
+    native-vs-replay route counters (counts only, exposed read-only through
+    ``native_route_rows`` / ``native_mismatch_rows`` /
+    ``native_mismatch_rate``) that transformed routers note per layer.
+    """
+
+    routes: torch.Tensor
+    expected_layer_indices: tuple[int, ...]
+    _consumed: set[int] = field(default_factory=set, repr=False, compare=False)
+    _native_route_stats: _NativeRouteStats = field(
+        default_factory=_NativeRouteStats, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        if self.routes.ndim != 3:
+            raise ValueError(f"routes must be a rank-3 (tokens, layers, top_k) tensor, got rank {self.routes.ndim}.")
+        if self.routes.dtype not in (
+            torch.int8,
+            torch.int16,
+            torch.int32,
+            torch.int64,
+        ):
+            raise ValueError(
+                f"routes must use a signed integer dtype so -1 padding is representable, got {self.routes.dtype}."
+            )
+        if (
+            not self.expected_layer_indices
+            or any(not isinstance(index, int) or index < 0 for index in self.expected_layer_indices)
+            or len(set(self.expected_layer_indices)) != len(self.expected_layer_indices)
+        ):
+            raise ValueError(
+                "expected_layer_indices must be a non-empty tuple of unique "
+                f"non-negative layer indices, got {self.expected_layer_indices!r}."
+            )
+        if max(self.expected_layer_indices) >= self.routes.shape[1]:
+            raise ValueError(
+                f"expected layer indices {self.expected_layer_indices} exceed "
+                f"the routes layer dimension {self.routes.shape[1]}."
+            )
+
+    @property
+    def consumed_layer_indices(self) -> tuple[int, ...]:
+        """Layers that already consumed their recorded column, sorted."""
+        return tuple(sorted(self._consumed))
+
+    @property
+    def unconsumed_layer_indices(self) -> tuple[int, ...]:
+        """Expected layers that have not consumed their column yet, sorted."""
+        return tuple(sorted(set(self.expected_layer_indices) - self._consumed))
+
+    def all_layers_consumed(self) -> bool:
+        """Whether every expected MoE layer consumed its column exactly once."""
+        return self._consumed == set(self.expected_layer_indices)
+
+    def mark_consumed(self, layer_index: int) -> None:
+        """Record that ``layer_index`` consumed its routes column.
+
+        Raises on a layer the state does not expect (wrong layer, or routes
+        shaped for a different model) and on a repeated consumption, so a
+        transformed router can never silently skip or double-apply a layer.
+        """
+        if layer_index not in self.expected_layer_indices:
+            raise ValueError(
+                f"layer {layer_index} is not in this replay state's expected MoE layers {self.expected_layer_indices}."
+            )
+        if layer_index in self._consumed:
+            raise RuntimeError(
+                f"layer {layer_index} already consumed its recorded routes; "
+                "each MoE layer must consume its column exactly once per "
+                "microbatch."
+            )
+        self._consumed.add(layer_index)
+
+    @property
+    def native_route_rows(self) -> int:
+        """Real-token top-k rows compared so far, across all noted layers."""
+        return self._native_route_stats.rows
+
+    @property
+    def native_mismatch_rows(self) -> int:
+        """Rows whose sorted expert set differed between native and replay."""
+        return self._native_route_stats.mismatches
+
+    @property
+    def native_mismatch_rate(self) -> float | None:
+        """``native_mismatch_rows / native_route_rows`` for this microbatch.
+
+        ``None`` when no real row was compared (e.g. every noted layer was
+        all-padding), so consumers never divide by zero.
+        """
+        rows = self._native_route_stats.rows
+        if rows == 0:
+            return None
+        return self._native_route_stats.mismatches / rows
+
+    def note_native_route_rows(
+        self,
+        layer_index: int,
+        native_ids_TK: torch.Tensor,
+        replay_ids_TK: torch.Tensor,
+    ) -> None:
+        """Count this layer's native-vs-replay top-k rows (bounded observability).
+
+        The counting unit is one REAL token row of this layer's top-k;
+        recorded rows whose top-k is all ``-1`` (mechanical padding) never
+        count, so padding can never pollute the mismatch rate. Comparison is
+        SET semantic per row: both rows are sorted before the elementwise
+        compare, so a different top-k ORDER with the same expert set is not a
+        mismatch; repeated IDs and all-expert-0 rows are legal data and count
+        like any other row. Only counts are retained — the raw ID rows never
+        leave this state. Each layer may be noted exactly once per
+        microbatch; a wrong layer, a repeated note, or a shape/device
+        disagreement fails loudly instead of silently skewing the counters.
+        """
+        if layer_index not in self.expected_layer_indices:
+            raise ValueError(
+                f"layer {layer_index} is not in this replay state's expected MoE layers "
+                f"{self.expected_layer_indices}."
+            )
+        if layer_index in self._native_route_stats.noted_layers:
+            raise RuntimeError(
+                f"layer {layer_index} already noted its native route rows; "
+                "each MoE layer must be counted exactly once per microbatch."
+            )
+        for name, ids_TK in (("native_ids_TK", native_ids_TK), ("replay_ids_TK", replay_ids_TK)):
+            if not isinstance(ids_TK, torch.Tensor) or ids_TK.ndim != 2:
+                shape = tuple(ids_TK.shape) if isinstance(ids_TK, torch.Tensor) else type(ids_TK).__name__
+                raise ValueError(f"{name} must be a rank-2 (tokens, top_k) tensor, got shape {shape}.")
+        if native_ids_TK.shape != replay_ids_TK.shape:
+            raise ValueError(
+                "native/replay id shape mismatch: "
+                f"{tuple(native_ids_TK.shape)} vs {tuple(replay_ids_TK.shape)}."
+            )
+        num_tokens, top_k = replay_ids_TK.shape
+        if num_tokens != self.routes.shape[0] or top_k != self.routes.shape[2]:
+            raise ValueError(
+                f"id rows hold (tokens={num_tokens}, top_k={top_k}) but the recorded routes hold "
+                f"(tokens={self.routes.shape[0]}, top_k={self.routes.shape[2]})."
+            )
+        if native_ids_TK.device != replay_ids_TK.device or replay_ids_TK.device != self.routes.device:
+            raise ValueError(
+                f"native ids live on {native_ids_TK.device} and replay ids on {replay_ids_TK.device}, "
+                f"but the recorded routes live on {self.routes.device}; all three must agree."
+            )
+
+        self._native_route_stats.noted_layers.add(layer_index)
+        padding_row_T = (replay_ids_TK == -1).all(dim=-1)
+        real_replay_RK = replay_ids_TK[~padding_row_T]
+        if real_replay_RK.numel() == 0:
+            return
+        real_native_RK = native_ids_TK[~padding_row_T]
+        sorted_replay_RK, _ = torch.sort(real_replay_RK.to(torch.int64), dim=-1)
+        sorted_native_RK, _ = torch.sort(real_native_RK.to(torch.int64), dim=-1)
+        mismatch_row_R = (sorted_replay_RK != sorted_native_RK).any(dim=-1)
+        self._native_route_stats.rows += int(real_replay_RK.shape[0])
+        self._native_route_stats.mismatches += int(mismatch_row_R.sum().item())
+
+
+_replay_state: contextvars.ContextVar[ReplayState | None] = contextvars.ContextVar(
+    "titaninfra_rl_expert_replay_state",
+    default=None,
+)
+
+
+def current_replay_state() -> ReplayState | None:
+    """The replay state active in this context, or ``None`` outside replay."""
+    return _replay_state.get()
+
+
+@contextlib.contextmanager
+def activate_replay(state: ReplayState) -> Iterator[ReplayState]:
+    """Activate ``state`` for the current microbatch.
+
+    Exactly one state may be active per context: nesting is a programmer
+    error and fails loudly. The state is cleared on both normal return and
+    exception, so a transformed router can never observe a stale state.
+    Whether every expected layer actually consumed its column is checked by
+    the engine through ``ReplayState.all_layers_consumed()``, not here, so
+    partial forward failures surface with their original exception.
+    """
+    if not isinstance(state, ReplayState):
+        raise TypeError(f"activate_replay expects a ReplayState, got {type(state).__name__}.")
+    if _replay_state.get() is not None:
+        raise RuntimeError(
+            "an expert replay state is already active in this context; replay states must not be nested."
+        )
+    token = _replay_state.set(state)
+    try:
+        yield state
+    finally:
+        _replay_state.reset(token)

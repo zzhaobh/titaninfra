@@ -149,9 +149,14 @@ def get_encoder(encoder_name: str, tokenizer) -> SFTEncoder:
 
         return _REGISTRY["gpt_oss"](tokenizer)
 
+    if encoder_name == "kimi_vl":
+        from titaninfra.data.sft.encoders import kimi_vl as _kimi_vl  # noqa: F401
+
+        return _REGISTRY["kimi_vl"](tokenizer)
+
     available = sorted({
         *_REGISTRY, "qwen3", "qwen3_5", "qwen2_5", "llama3", "gemma4",
-        "deepseek_v3", "deepseek_v4", "gpt_oss",
+        "deepseek_v3", "deepseek_v4", "gpt_oss", "kimi_vl",
     })
     raise ValueError(
         f"Unknown encoder: {encoder_name!r}. Available: {available!r}"
