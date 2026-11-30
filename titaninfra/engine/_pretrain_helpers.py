@@ -661,7 +661,12 @@ def _adamw_shared_kwargs(train_config) -> dict:
     }
 
 
-def _build_optimizer_config(train_config, param_groups: list):
+def _build_optimizer_config(
+    train_config,
+    param_groups: list,
+    model_config=None,
+    model_spec=None,
+):
     """Build optimizer config: MixedOptimizersContainer for MuonAdamW, else OptimizersContainer.
 
     ``param_groups`` is a list of ``AdamW.Config`` entries for specific
@@ -684,6 +689,14 @@ def _build_optimizer_config(train_config, param_groups: list):
     )
     _optimizers = list(param_groups) + [_catch_all] if param_groups else [_catch_all]
 
+    if train_config.optimizer_name == "DistMuon":
+        return _build_dist_muon_config(
+            train_config,
+            _optimizers,
+            model_config,
+            model_spec,
+        )
+
     if train_config.optimizer_name == "MuonAdamW":
         from titaninfra.optimizers.mixed_optimizer import MixedOptimizersContainer
 
@@ -704,6 +717,54 @@ def _build_optimizer_config(train_config, param_groups: list):
     return OptimizersContainer.Config(
         optimizers=_optimizers,
     )
+
+
+def _build_dist_muon_config(train_config, optimizers, model_config, model_spec):
+    """Build DistMuon with architecture-specific compute layouts."""
+    from torchtitan.components.optim import AdamW, DistMuon, OptimizersContainer
+
+    if model_config.family != "kimi_k3":
+        raise ValueError(
+            "DistMuon currently supports kimi_k3 only; other model families "
+            "need an explicit per-projection compute layout."
+        )
+    if model_config.tp != 1:
+        raise ValueError(
+            "kimi_k3 DistMuon requires tensor_parallel_degree=1 because TP "
+            "produces unsupported _StridedShard parameter layouts."
+        )
+    from titaninfra.optimizers.dist_muon import build_kimi_k3_dist_muon_layout
+
+    muon_pattern, compute_sharding_by_fqn, bucket_configs = (
+        build_kimi_k3_dist_muon_layout(
+            model_spec,
+            model_config.to_torchtitan_parallelism_config(),
+        )
+    )
+    adamw_catchall = next(
+        (o for o in optimizers if isinstance(o, AdamW.Config) and o.pattern == r".*"),
+        None,
+    )
+    other = [o for o in optimizers if o is not adamw_catchall]
+
+    dist_muon = DistMuon.Config(
+        pattern=muon_pattern,
+        compute_sharding_by_fqn=compute_sharding_by_fqn,
+        bucket_configs=bucket_configs,
+        lr=train_config.muon_lr,
+        weight_decay=train_config.muon_weight_decay,
+        momentum=train_config.muon_momentum,
+        nesterov=train_config.muon_nesterov,
+        ns_steps=train_config.muon_ns_steps,
+        adjust_lr_fn="match_rms_adamw",
+        ns_device="accelerator",
+        max_nccl_ctas_for_comms=8,
+    )
+
+    entries = [dist_muon] + other
+    if adamw_catchall is not None:
+        entries.append(adamw_catchall)
+    return OptimizersContainer.Config(optimizers=entries)
 
 
 def build_torchtitan_trainer_config(
@@ -798,7 +859,12 @@ def build_torchtitan_trainer_config(
 
         # （optim.optimizer / optim.lr_scheduler / optim.max_norm / optim.ema /
         optim=Optim.Config(
-            optimizer=_build_optimizer_config(train_config, param_groups),
+            optimizer=_build_optimizer_config(
+                train_config,
+                param_groups,
+                model_config,
+                model_spec=model_spec,
+            ),
             lr_scheduler=LRSchedulersContainer.Config(
                 warmup_steps=resolve_warmup_steps(train_config, train_config.steps),
                 decay_type="cosine" if train_config.lr_decay_type == "constant" else train_config.lr_decay_type,
@@ -826,6 +892,7 @@ def build_torchtitan_trainer_config(
             last_save_in_hf=train_config.last_save_in_hf,
             export_dtype=train_config.export_dtype,
             enable_first_step_checkpoint=train_config.enable_first_step_checkpoint,
+            model_param_checkpoint_type_map=_build_lora_checkpoint_type_map(model_config),
         ),
 
         debug=DebugConfig(seed=train_config.seed),
@@ -843,3 +910,25 @@ def build_torchtitan_trainer_config(
         ),
 
     )
+
+
+def _build_lora_checkpoint_type_map(model_config):
+    """Build model_param_checkpoint_type_map for LoRA, else None.
+
+    When LoRA is enabled, maps each parameter FQN to BASE/CHECKPOINT/NEW
+    so that step checkpoints contain adapters and explicitly trainable modules
+    while excluding frozen base weights.
+    """
+    if model_config.lora_rank is None:
+        return None
+    from torchtitan.config.function import CallableFunction
+    from torchtitan.config.transform.lora import LoRATransform
+
+    transform = LoRATransform(
+        rank=model_config.lora_rank,
+        alpha=model_config.lora_alpha,
+        target_modules=model_config.lora_target_modules,
+        trainable_modules=model_config.lora_trainable_modules,
+        expert_adapter_layout=model_config.lora_expert_adapter_layout,
+    )
+    return CallableFunction.Config(fn=transform.param_checkpoint_type)

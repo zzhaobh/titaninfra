@@ -19,7 +19,7 @@ python -m pip install -r requirements-dev.txt
 
 # Compatible public TorchTitan runtime.
 git clone https://github.com/pytorch/torchtitan.git ../torchtitan
-git -C ../torchtitan checkout 72e5566782bbdafaa9bafd422733a307319213c5
+git -C ../torchtitan checkout 3f967b109edc0c3653fd5a7c82152636a0cb6cdd
 python -m pip install --no-deps -e ../torchtitan
 
 # Install MDS streaming from source to avoid its legacy Transformers<5 cap.

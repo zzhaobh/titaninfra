@@ -151,13 +151,13 @@ except dp_shard=-1 for automatic FSDP sharding."""
         ),
     )
 
-    attn_backend: Literal["flex"] = Field(
+    attn_backend: Literal["flex", "varlen"] = Field(
         ...,
         description=(
-            "Attention 计算后端。唯一取值 'flex'（Flex Attention，支持 packing + "
-            "block_causal + Context Parallel）——sdpa 已随 torchtitan upstream-tip "
-            "删除。仍是 A 类无默认必填字段（config=复现规格，不留隐藏默认），而非"
-            "直接去掉这个字段，是为了保持生产 recipe 显式写出算法路径的既有约定。"
+            "Attention 计算后端。\n"
+            "- flex: Flex Attention（支持 packing + block_causal + Context Parallel）\n"
+            "- varlen: 变长注意力（Kimi K3 的 KDA 层等场景必需；gpt_oss 可选，"
+            "但训练时 sinks 梯度需要 FA4 硬件或 torch nightly 20261125+）"
         ),
     )
     attn_mask_type: Literal["causal", "block_causal"] = Field(
@@ -203,6 +203,47 @@ except dp_shard=-1 for automatic FSDP sharding."""
             "- None: 使用家族声明的默认值\n"
             "- 1e-4 ~ 1e-2: 推荐范围\n"
             "可与 expert_bias（moe_load_balance_coeff）耦合（DeepSeek V3/V4 方案）。"
+        ),
+    )
+
+    lora_rank: int | None = Field(
+        default=None,
+        gt=0,
+        description=(
+            "LoRA 秩（启用 PEFT 时必填）。\n"
+            "- None: 不启用 LoRA（默认，全量训练）\n"
+            "- >0: 启用 LoRA，冻结 base 权重，只训练 adapter\n"
+            "GroupedLinear 要求 rank % 8 == 0。\n"
+            "启用后必须提供 initial_load_path 或 initial_load_in_hf 作为 base 权重来源。"
+        ),
+    )
+    lora_alpha: float = Field(
+        default=16.0,
+        description="LoRA 缩放因子，输出乘 alpha/rank。常用值 16~64。",
+    )
+    lora_target_modules: list[str] | None = Field(
+        default=None,
+        description=(
+            "LoRA 目标模块（FQN 后缀匹配，非 glob）。\n"
+            "- None: 所有支持的 projection（默认）\n"
+            "- 示例: ['wqkv', 'wo', 'w13', 'w2']（attention + MoE experts）\n"
+            "注意: 空 list [] 表示不匹配任何层（通常无意义）。"
+        ),
+    )
+    lora_trainable_modules: list[str] = Field(
+        default_factory=list,
+        description=(
+            "保持全量可训练的模块路径（config 路径匹配）。\n"
+            "这些模块下的所有 config 保持全量可训练，不做 Frozen。\n"
+            "示例: ['vision_encoder']（VLM 场景视觉塔全量训练 + 语言塔 LoRA）。"
+        ),
+    )
+    lora_expert_adapter_layout: Literal["per_expert", "shared_outer"] = Field(
+        default="per_expert",
+        description=(
+            "MoE routed expert 的 LoRA adapter 布局。\n"
+            "- per_expert: 每个 expert 独立的 A/B 因子（默认）\n"
+            "- shared_outer: 共享模型维侧的因子（w13 的 A、w2 的 B），EP 上 replicate"
         ),
     )
 

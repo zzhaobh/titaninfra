@@ -433,6 +433,57 @@ class TestCheckpointConfigMapping:
         assert tt_config.checkpointer.initial_load_model_only is True
         assert tt_config.checkpointer.initial_load_path == "/fake/hf/model"
 
+    def test_initial_load_model_only_override(self):
+        from titaninfra.engine._pretrain_helpers import build_torchtitan_trainer_config
+        from titaninfra.utils.resume import CheckpointSetup
+
+        ckpt_setup = CheckpointSetup(
+            ckpt_subdir="checkpoints",
+            dump_folder="./outputs",
+            initial_load_path="/fake/dcp/base",
+            initial_load_in_hf=False,
+        )
+        try:
+            tt_config = build_torchtitan_trainer_config(
+                model_spec=MagicMock(),
+                hf_assets_path="/fake/tokenizer",
+                dump_folder="./outputs",
+                dataloader_cfg=MagicMock(),
+                validator_cfg=MagicMock(),
+                train_config=make_test_train_config(initial_load_model_only=True),
+                model_config=make_test_model_config(name="qwen3/0.6B"),
+                ckpt_setup=ckpt_setup,
+                ckpt_dir="checkpoints",
+                build_quantization_config_fn=lambda mc: {},
+            )
+        except ImportError:
+            pytest.skip("torchtitan not available")
+
+        assert tt_config.checkpointer.initial_load_model_only is True
+
+    def test_lora_checkpoint_type_map_matches_native_upstream_contract(self):
+        from torchtitan.components.checkpointer import CheckpointManager
+
+        from titaninfra.engine._pretrain_helpers import _build_lora_checkpoint_type_map
+
+        model_config = make_test_model_config(
+            name="qwen3/0.6B",
+            lora_rank=8,
+            lora_trainable_modules=["layers.0.attention"],
+        )
+        type_map = _build_lora_checkpoint_type_map(model_config)
+
+        assert type_map.fn("layers.0.attention.wqkv.lora_a.weight").value == "new"
+        assert type_map.fn("layers.0.attention.wqkv.weight").value == "checkpoint"
+        assert type_map.fn("layers.0.feed_forward.w13.weight").value == "base"
+
+        checkpoint = CheckpointManager.Config(
+            folder="checkpoints",
+            interval=1,
+            model_param_checkpoint_type_map=type_map,
+        )
+        assert checkpoint.model_param_checkpoint_type_map is type_map
+
 
 # ============================================================================
 # ============================================================================

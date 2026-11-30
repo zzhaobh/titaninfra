@@ -289,7 +289,7 @@ python -m pip install -r requirements.txt
 
 # Install the verified public TorchTitan runtime.
 git clone https://github.com/pytorch/torchtitan.git ../torchtitan
-git -C ../torchtitan checkout 72e5566782bbdafaa9bafd422733a307319213c5
+git -C ../torchtitan checkout 3f967b109edc0c3653fd5a7c82152636a0cb6cdd
 python -m pip install --no-deps -e ../torchtitan
 
 # Install MosaicML Streaming from source, avoiding its legacy Transformers<5 cap.

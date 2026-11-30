@@ -168,8 +168,8 @@ RL 运行需要完整 GPU 依赖栈：
 
 - 公开 [Dockerfile](../../Dockerfile) 提供已验证的基础运行时：Ubuntu 24.04
   上的 CUDA 13.2 + cuDNN、Python 3.12，以及固定的 TorchTitan revision
-  `72e5566782bbdafaa9bafd422733a307319213c5`（已核实包含本模块依赖的上游
-  `torchtitan.rl` 包）。
+  `3f967b109edc0c3653fd5a7c82152636a0cb6cdd`（已核实包含本模块依赖的上游
+  `torchtitan.rl` 包和原生 LoRA checkpoint 类型映射）。
 - [docker/titaninfra-full.Dockerfile](../../docker/titaninfra-full.Dockerfile)
   在此基础上定义完整上游 GPU 环境：PyTorch 2.15、vLLM 0.33.x、
   torchmonarch 0.7.0、DeepEP、FlashMLA 与 MosaicML Streaming。该镜像只是

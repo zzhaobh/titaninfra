@@ -68,12 +68,14 @@ class TrainConfig(BaseModel):
     seq_len: int = Field(..., ge=1, description="训练序列长度")
     steps: int = Field(default=100, ge=1, description="总训练步数（proportion 模式必填，choose/repeat 自动推导）")
 
-    optimizer_name: Literal["Adam", "AdamW", "MuonAdamW"] = Field(
+    optimizer_name: Literal["Adam", "AdamW", "MuonAdamW", "DistMuon"] = Field(
         ...,
         description=(
             "优化器类型。\n"
             "- 'Adam' / 'AdamW': 标准 Adam/AdamW\n"
-            "- 'MuonAdamW': 混合优化器（Muon for 2D linear params + AdamW for rest）"
+            "- 'MuonAdamW': 混合优化器（Muon for 2D linear params + AdamW for rest）\n"
+            "- 'DistMuon': 分布式 Muon（FlexShard 重分布 + Newton-Schulz；"
+            "当前支持 kimi_k3 且 tp=1，按 FQN 声明 compute layout，兼容 DeepEP EP/EDP 分片）"
         ),
     )
     lr: float = Field(..., gt=0, description="学习率（AdamW 部分，MuonAdamW 模式下用于 non-2D params）")
@@ -309,7 +311,8 @@ class TrainConfig(BaseModel):
         default=None,
         description=(
             "显式初始权重路径，优先于 Trainer 的 hf_ckpt_path。"
-            "支持 HF 目录、DCP checkpoint 根目录或具体 step-N。"
+            "支持 HF 目录、DCP checkpoint 根目录或具体 step-N；"
+            "LoRA 必须提供包含 BASE 权重的 checkpoint。"
         ),
     )
     initial_load_in_hf: bool = Field(
@@ -323,6 +326,7 @@ class TrainConfig(BaseModel):
         default=None,
         description=(
             "初始加载是否只恢复模型。None 保持旧行为：HF 为 True，DCP 为 False。"
+            "LoRA 必须为 True，避免把 base optimizer 状态载入新优化器。"
         ),
     )
     keep_latest_k: int = Field(

@@ -2965,24 +2965,43 @@ def test_optimizer_builder_calls_match_the_public_signature():
 
     from titaninfra.engine._pretrain_helpers import _build_optimizer_config
 
-    assert tuple(inspect.signature(_build_optimizer_config).parameters) == (
+    signature = inspect.signature(_build_optimizer_config)
+    parameters = tuple(signature.parameters.values())
+    assert tuple(signature.parameters) == (
         "train_config",
         "param_groups",
+        "model_config",
+        "model_spec",
     )
+    assert all(parameter.default is inspect.Parameter.empty for parameter in parameters[:2])
+    assert all(parameter.default is None for parameter in parameters[2:])
+
+    train_config, param_groups = object(), []
+    model_config, model_spec = object(), object()
+    signature.bind(train_config, param_groups)
+    signature.bind(train_config, param_groups, model_config, model_spec=model_spec)
+
     paths = (
         _service_source_path(),
         _service_source_path().parents[2] / "engine" / "_pretrain_helpers.py",
     )
     calls = 0
     for path in paths:
+        is_rl_caller = path == _service_source_path()
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
             if isinstance(node.func, ast.Name) and node.func.id == "_build_optimizer_config":
-                assert len(node.args) == 2 and not node.keywords, (
-                    f"{path}:{node.lineno} does not use the two-argument optimizer builder"
-                )
+                if is_rl_caller:
+                    assert len(node.args) == 2 and not node.keywords, (
+                        f"{path}:{node.lineno} does not use the two-argument RL optimizer builder"
+                    )
+                else:
+                    assert len(node.args) == 3
+                    assert [keyword.arg for keyword in node.keywords] == ["model_spec"], (
+                        f"{path}:{node.lineno} does not pass model_config/model_spec to the optimizer builder"
+                    )
                 calls += 1
     assert calls == 2
 

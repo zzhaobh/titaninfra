@@ -283,7 +283,7 @@ python -m pip install -r requirements.txt
 
 # 安装已验证的公开 TorchTitan 运行时。
 git clone https://github.com/pytorch/torchtitan.git ../torchtitan
-git -C ../torchtitan checkout 72e5566782bbdafaa9bafd422733a307319213c5
+git -C ../torchtitan checkout 3f967b109edc0c3653fd5a7c82152636a0cb6cdd
 python -m pip install --no-deps -e ../torchtitan
 
 # 从源码安装 MosaicML Streaming，避开旧版 Transformers<5 元数据限制。

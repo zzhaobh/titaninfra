@@ -191,8 +191,8 @@ RL runs need the full GPU dependency stack:
 
 - The public [Dockerfile](../../Dockerfile) provides the verified base runtime:
   CUDA 13.2 + cuDNN on Ubuntu 24.04, Python 3.12, and the pinned TorchTitan
-  revision `72e5566782bbdafaa9bafd422733a307319213c5` (verified to include the
-  upstream `torchtitan.rl` package this module builds on).
+  revision `3f967b109edc0c3653fd5a7c82152636a0cb6cdd` (verified to include the
+  upstream `torchtitan.rl` package and native LoRA checkpoint type mapping).
 - [docker/titaninfra-full.Dockerfile](../../docker/titaninfra-full.Dockerfile)
   defines the complete upstream GPU environment on top of that base: PyTorch
   2.15, vLLM 0.33.x, torchmonarch 0.7.0, DeepEP, FlashMLA, and MosaicML

@@ -158,7 +158,7 @@ def test_standard_docker_runtime() -> None:
     text = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
     assert "FROM nvidia/cuda:13.2.0-cudnn-devel-ubuntu24.04" in text
     assert "python3-venv" in text
-    assert "72e5566782bbdafaa9bafd422733a307319213c5" in text
+    assert "3f967b109edc0c3653fd5a7c82152636a0cb6cdd" in text
     assert 'pip install --no-deps -e ".[data]"' in text
     assert "requirements.txt" in text
     assert "mosaicml/streaming.git" in text

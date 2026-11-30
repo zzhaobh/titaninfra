@@ -162,6 +162,14 @@ def run_train(
         )
         logger.info(f"已覆盖 MoE token_dispatcher → ep_backend={model_config.ep_backend!r}")
 
+    if model_config.lora_rank is not None:
+        model_spec = _apply_lora_transform(model_spec, model_config)
+        logger.info(
+            f"已应用 LoRATransform（rank={model_config.lora_rank}, "
+            f"alpha={model_config.lora_alpha}, "
+            f"target={model_config.lora_target_modules}）"
+        )
+
     if model_config.fsdp_explicit_prefetch:
         if model_config.pp > 1:
             logger.warning(
@@ -459,10 +467,16 @@ def _apply_attn_backend(model_spec, attn_backend: str):
         SlidingWindowVarlenInnerAttention,
     )
 
+    if attn_backend == "varlen":
+        # Model was already built with varlen attention (e.g. kimi_k3 KDA
+        # layers, or gpt_oss explicitly opting into varlen for eval).
+        # No override needed.
+        return model_spec
+
     if attn_backend != "flex":
         raise ValueError(
-            f"Unknown attn_backend: {attn_backend!r} (only 'flex' is "
-            "supported — sdpa was removed with the torchtitan upstream-tip "
+            f"Unknown attn_backend: {attn_backend!r} (supported: 'flex', "
+            "'varlen' — sdpa was removed with the torchtitan upstream-tip "
             "migration, see config/model.py)"
         )
 
@@ -593,6 +607,27 @@ def _apply_moe_config(model_spec, load_balance_coeff: float | None, top_k: int |
         new_layers.append(dataclasses.replace(layer, feed_forward=new_moe))
 
     return dataclasses.replace(model_spec, layers=new_layers)
+
+
+def _apply_lora_transform(model_spec, model_config):
+    """Apply LoRATransform for PEFT (Parameter-Efficient Fine-Tuning).
+
+    Freezes non-target base weights and trains LoRA adapters plus any explicitly
+    trainable modules. The caller must also set
+    checkpointer.model_param_checkpoint_type_map = lora.param_checkpoint_type
+    so that step checkpoints exclude frozen base weights.
+    """
+    from torchtitan.config.transform import transform_model_config_
+    from torchtitan.config.transform.lora import LoRATransform
+
+    transform = LoRATransform(
+        rank=model_config.lora_rank,
+        alpha=model_config.lora_alpha,
+        target_modules=model_config.lora_target_modules,
+        trainable_modules=model_config.lora_trainable_modules,
+        expert_adapter_layout=model_config.lora_expert_adapter_layout,
+    )
+    return transform_model_config_(model_spec, [transform])
 
 
 def _apply_moe_comm_backend(
