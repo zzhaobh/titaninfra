@@ -3,8 +3,8 @@
 The actors here only translate Monarch endpoint calls into method calls on
 standalone services injected at construction, and let errors raised by those
 services propagate to the caller unchanged. They hold no reward, sampling,
-loss, readiness or environment logic (design §6.1/§6.3); every endpoint body
-is a
+loss, readiness or environment logic (design doc
+``2026-11-28-rl-monarch-mvp-design.md`` §6.1/§6.3); every endpoint body is a
 single ``await self._service.<method>(...)`` delegation. All async endpoints
 are ``@concurrent_endpoint``.
 
@@ -32,6 +32,15 @@ The actor surfaces mirror the landed services exactly:
   grace window. Weight labeling is the trainer's single official
   ``publish_weights`` transaction, so the generator actor deliberately has no
   ``finish_update``.
+* ``EnvironmentActor`` follows
+  ``titaninfra.rl.services.environment.EnvironmentSessionService``
+  (``start_session`` / ``step_session`` / ``close_session`` /
+  ``close_all_sessions`` / ``close``). Environment failures cross the
+  boundary as ``EnvRemoteError`` values, never as raised remote exception
+  types; ``close`` is idempotent and delegates to the ``close_all_sessions``
+  teardown sweep. The rollout-side :class:`_EnvironmentClient` pins each
+  session to one environment worker (explicit configured count, no mesh-shape
+  guessing) and answers unknown sessions locally.
 
 Every ``close`` is idempotent and its completion latch is set only after the
 cleanup actually finished, so a cancelled close can be retried. A
@@ -82,9 +91,11 @@ from typing import Any
 
 from monarch.actor import Actor, concurrent_endpoint
 
+from titaninfra.rl.environments.actor import EnvRemoteError
 from titaninfra.rl.types import Completion
 
 __all__ = [
+    "EnvironmentActor",
     "GeneratorActor",
     "RolloutWorkerActor",
     "TrainerActor",
@@ -107,11 +118,26 @@ def _is_service_factory(spec: Any, *, live_method: str) -> bool:
 
 
 class _GeneratorClient:
-    """Rollout-side generation seam over one actor or a replica sequence."""
+    """Rollout-side generation seam over one actor or a replica sequence.
+
+    Generation is sticky per session through the client's local
+    :class:`~titaninfra.rl.services.generator_pool.GeneratorPool`:
+    ``active_session_leases`` and ``release_session`` are synchronous local
+    delegations to that pool's in-process lease registry, not Monarch
+    endpoints, so releasing a session never crosses the actor boundary and
+    never touches vLLM KV. Construction also runs the pool's idempotent
+    ``_configure_session_logging`` so this worker's ``rl_session`` INFO lines
+    can reach stderr (which Monarch forwards); it adds no endpoint and leaves
+    any existing logging setup untouched.
+    """
 
     def __init__(self, actor: Any) -> None:
-        from titaninfra.rl.services.generator_pool import GeneratorPool
+        from titaninfra.rl.services.generator_pool import (
+            GeneratorPool,
+            _configure_session_logging,
+        )
 
+        _configure_session_logging()
         self._pool = GeneratorPool.from_actors(actor)
 
     async def generate(
@@ -122,6 +148,83 @@ class _GeneratorClient:
         max_tokens: int | None = None,
     ) -> Completion:
         return await self._pool.generate(request_id, token_ids, max_tokens=max_tokens)
+
+    @property
+    def active_session_leases(self) -> tuple[str, ...]:
+        return self._pool.active_session_leases
+
+    def release_session(self, request_id: str) -> None:
+        self._pool.release_session(request_id)
+
+
+class _EnvironmentClient:
+    """Rollout-side session seam with one pinned environment worker per session.
+
+    ``workers`` is the configured environment mesh size (the caller passes the
+    count explicitly; the mesh shape is never guessed). The handle is sliced
+    once per rank at construction (``flatten("rank")`` then ``slice(rank=i)``)
+    and every method is a thin ``call_one`` pass-through on the matching
+    endpoint, so the one shared client satisfies the
+    :class:`~titaninfra.rl.environments.actor.EnvironmentSessionClient`
+    protocol with bare domain values (or ``EnvRemoteError`` envelopes) for
+    every sibling adapter.
+
+    Session leases are process-local and deterministic: a new session takes the
+    next worker in round-robin order, and every later ``start_session``,
+    ``step_session`` and ``close_session`` of that session goes to the same
+    worker. The check-and-assign section of ``start_session`` runs with no
+    intervening ``await``, so concurrent duplicate starts of one id both land
+    on the leased worker and the remote duplicate-start error is preserved
+    instead of being rerouted. Unknown steps fail locally with the exact
+    ``value_error`` envelope the remote service returns for an unknown session,
+    and unknown closes are a local no-op — neither crosses the actor boundary.
+
+    There is no failover: a worker error (raised or returned as an envelope)
+    propagates unchanged, the session stays pinned, and no other worker is
+    ever assigned in its place. ``close_session`` pops the lease before the
+    remote close, so a step racing the close already sees the local unknown
+    answer, and the adapter's at-most-once close stays at-most-once.
+    """
+
+    def __init__(self, actor: Any, workers: int) -> None:
+        if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
+            raise ValueError(f"workers must be a positive integer, got {workers!r}")
+        self._ranks = tuple(
+            actor.flatten("rank").slice(rank=rank) for rank in range(workers)
+        )
+        self._session_workers: dict[str, int] = {}
+        self._next_index = 0
+
+    def _worker_for_start(self, session_id: str) -> int:
+        if session_id in self._session_workers:
+            return self._session_workers[session_id]
+        index = self._next_index
+        self._next_index = (index + 1) % len(self._ranks)
+        self._session_workers[session_id] = index
+        return index
+
+    async def start_session(self, session_id: str, env_input: Any) -> Any:
+        index = self._worker_for_start(session_id)
+        return await self._ranks[index].start_session.call_one(session_id, env_input)
+
+    async def step_session(self, session_id: str, assistant_message: Any) -> Any:
+        index = self._session_workers.get(session_id)
+        if index is None:
+            # Byte-identical to the remote service's unknown-session answer:
+            # the lease registry is the only routing truth, and a session
+            # without a lease was never started (or was already closed).
+            return EnvRemoteError(
+                kind="value_error",
+                type_name="ValueError",
+                message=f"unknown environment session {session_id!r}",
+            )
+        return await self._ranks[index].step_session.call_one(session_id, assistant_message)
+
+    async def close_session(self, session_id: str) -> Any:
+        index = self._session_workers.pop(session_id, None)
+        if index is None:
+            return None
+        return await self._ranks[index].close_session.call_one(session_id)
 
 
 class VLLMServerProcessError(RuntimeError):
@@ -458,18 +561,64 @@ class RolloutWorkerActor(Actor):
     Multi-rank spawn passes a picklable factory (recognized by ``build()``
     without the service's ``run_group``) plus the generator actor handle as
     the ``generator`` keyword; each rank wraps the handle in
-    :class:`_GeneratorClient` and builds its own service. Direct injection
-    passes the built service unchanged.
+    :class:`_GeneratorClient` and builds its own service. In environment
+    actor mode the spawn additionally carries the environment actor handle as
+    the ``environment`` keyword and its configured mesh size as the
+    ``environment_workers`` keyword, wrapped in :class:`_EnvironmentClient`
+    before ``build``; the factory itself decides whether a handle is
+    required (actor mode) or forbidden (inline mode). The count is explicit
+    on purpose: this layer never guesses the environment mesh shape, and a
+    handle without a count (or a count without a handle) is a loud wiring
+    error. Direct injection passes the built service unchanged and rejects an
+    environment handle or count as a wiring error — there is nothing left to
+    hand them to.
     """
 
-    def __init__(self, service: Any, *, generator: Any | None = None) -> None:
+    def __init__(
+        self,
+        service: Any,
+        *,
+        generator: Any | None = None,
+        environment: Any | None = None,
+        environment_workers: int | None = None,
+    ) -> None:
+        if environment_workers is not None and (
+            isinstance(environment_workers, bool)
+            or not isinstance(environment_workers, int)
+            or environment_workers < 1
+        ):
+            raise ValueError(
+                f"environment_workers must be a positive integer, got {environment_workers!r}"
+            )
         if _is_service_factory(service, live_method="run_group"):
             if generator is None:
                 raise ValueError(
                     "a rollout service factory requires the generator actor "
                     "handle (pass generator=<actor mesh> at spawn time)"
                 )
-            service = service.build(generator=_GeneratorClient(generator))
+            build_kwargs: dict[str, Any] = {"generator": _GeneratorClient(generator)}
+            if environment is not None:
+                if environment_workers is None:
+                    raise ValueError(
+                        "the environment actor handle requires an explicit "
+                        "environment_workers count (the configured environment "
+                        "mesh size is passed by the runtime, never guessed here)"
+                    )
+                # Actor mode only: inline spawns never carry the handle, so
+                # pre-existing factory signatures keep working unchanged.
+                build_kwargs["environment"] = _EnvironmentClient(environment, environment_workers)
+            elif environment_workers is not None:
+                raise ValueError(
+                    "environment_workers was passed without the environment "
+                    "actor handle; only actor environment mode accepts the count"
+                )
+            service = service.build(**build_kwargs)
+        elif environment is not None or environment_workers is not None:
+            raise ValueError(
+                "a directly injected built rollout service cannot accept the "
+                "environment actor handle or worker count; pass a service "
+                "factory instead"
+            )
         self._service = service
         self._closed = False
 
@@ -589,4 +738,54 @@ class GeneratorActor(Actor):
             await self._service.close()
         finally:
             await self._server.close()
+        self._closed = True
+
+
+class EnvironmentActor(Actor):
+    """Expose ``titaninfra.rl.services.environment.EnvironmentSessionService``
+    through Monarch endpoints.
+
+    Multi-rank spawn passes a picklable factory (recognized by ``build()``
+    without the service's ``start_session``) and the env rank builds its own
+    service — the trusted ``environment.factory`` resolves inside that build
+    on the env worker, never in the rollout worker. Direct injection passes
+    the built service unchanged.
+
+    Every endpoint returns the service's result verbatim: environment
+    failures cross the boundary as
+    :class:`~titaninfra.rl.environments.actor.EnvRemoteError` values, never
+    as raised remote exception types, so the rollout-side adapter restores
+    them locally. ``close`` is idempotent and delegates to
+    ``close_all_sessions`` — the teardown sweep — so closing the actor never
+    leaves a registered session behind; the completion latch is set only
+    after the sweep finished, so a cancelled close can be retried.
+    """
+
+    def __init__(self, service: Any) -> None:
+        if _is_service_factory(service, live_method="start_session"):
+            service = service.build()
+        self._service = service
+        self._closed = False
+
+    @concurrent_endpoint
+    async def start_session(self, session_id: str, env_input: Any) -> Any:
+        return await self._service.start_session(session_id, env_input)
+
+    @concurrent_endpoint
+    async def step_session(self, session_id: str, assistant_message: Any) -> Any:
+        return await self._service.step_session(session_id, assistant_message)
+
+    @concurrent_endpoint
+    async def close_session(self, session_id: str) -> Any:
+        return await self._service.close_session(session_id)
+
+    @concurrent_endpoint
+    async def close_all_sessions(self) -> int:
+        return await self._service.close_all_sessions()
+
+    @concurrent_endpoint
+    async def close(self) -> None:
+        if self._closed:
+            return
+        await self._service.close_all_sessions()
         self._closed = True

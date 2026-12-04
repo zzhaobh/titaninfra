@@ -6,20 +6,12 @@ That call appends a short, family-specific suffix (the
 "generation prompt") that signals to the model "now produce the
 next assistant turn".
 
-titaninfra's runtime SFT path produces these bytes structurally
-(each family encoder marks one ``Segment`` with ``is_generation=True``;
-``assembler.assemble(mode='rl_prompt', add_generation_prompt=True)``
-cuts at that marker and includes it). The RL prompt renderer
-(``titaninfra.data.sft.renderer``) additionally uses this static family
-table to synthesize the trailer as a ``Segment(is_generation=True)`` when
-the encoder does not already emit it. This module is kept as the
-**single source of truth** for the trailer bytes — useful for
-documentation, drift checks against future HF tokenizer updates, and the
-**only** runtime consumer remaining: ``Gemma4Encoder``, which
-still routes through ``apply_chat_template`` + boundary scan and
-therefore has no structural marker to assemble. When gemma4 is
-segment-ised (Step C of the dual-pipeline plan), this module becomes
-purely a reference table.
+TitanInfra's production RL helper uses this static family table to synthesize
+the trailer as a ``Segment(is_generation=True)`` when the encoder does not
+already emit it. ``assembler.assemble(mode='rl_prompt',
+add_generation_prompt=True)`` includes that boundary. The same bytes support
+fixture documentation and oracle drift checks; neither production rendering
+nor completion parsing calls Jinja. Gemma4 uses this same segment path.
 
 Why a static table beats probing the tokenizer at runtime:
 
@@ -62,13 +54,13 @@ _GENERATION_PROMPT_TRAILERS: dict[str, str] = {
     "deepseek_v3": "<｜Assistant｜>",
     "deepseek_v4": "<｜Assistant｜>",
     "gemma4": "<|turn>model\n",
-    # Kimi-VL P0: bare assistant header, no newline, no thinking envelope.
-    "kimi_vl": "<|im_assistant|>assistant<|im_middle|>",
     # gpt_oss landed later -- its trailer is also static
     # (``<|start|>assistant``) but the encoder doesn't exist yet.
     # Adding the entry here so the dispatch path doesn't have to
     # special-case the absent encoder.
     "gpt_oss": "<|start|>assistant",
+    # Kimi-VL P0: bare assistant header, no newline, no thinking envelope.
+    "kimi_vl": "<|im_assistant|>assistant<|im_middle|>",
 }
 
 

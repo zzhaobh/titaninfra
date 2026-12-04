@@ -22,17 +22,20 @@ Pinned public surface:
   the rollout actor receives the generator actor handle as a spawn keyword,
   which Monarch ships out-of-band as a remote reference), then the explicit
   bring-up (trainer ``initialize`` fan-out, generator ``start`` fan-out) and
-  finally the SyncController. ``resources.rollout_workers != 1`` raises
-  ``NotImplementedError`` (P2 drives exactly one rollout worker). The real
+  finally the SyncController. The rollout mesh is one ActorMesh with
+  ``resources.rollout_workers`` procs; the controller's rollout seam is a
+  ``RolloutGroupRouter`` that routes each group id to exactly one rank
+  (``index % rollout_workers``) with ``run_group.call_one``. The real
   spawn path reuses upstream ``torchtitan.rl.actors.monarch.provisioning``
   (``PerHostProvisioner`` / ``spawn_cpu_procs`` / the Config-free mesh spawn)
   and ``...torch_elastic.setup_torch_elastic_env``; the controller is
   ``titaninfra.rl.controller.SyncController`` driven through thin endpoint
   adapters that honor Monarch's messaging shapes: ``.call`` fans out and
   awaits to a ``ValueMesh`` (the trainer seam keeps the full-rank fan-out and
-  unwraps rank 0 via ``.get(0)``), while the single-actor rollout/generator
-  seams address a deterministic rank-0 slice with ``call_one`` and hand the
-  controller bare domain values. No TitanRL Controller copy: no
+  unwraps rank 0 via ``.get(0)``), while the generator seam addresses a
+  deterministic rank-0 slice with ``call_one`` and the rollout router
+  addresses one deterministic rank per group; both hand the controller bare
+  domain values. No TitanRL Controller copy: no
   ``torchtitan.rl.actors.system`` / ``torchtitan.rl.controller`` /
   ``torchtitan.rl.trainer`` imports.
 * ``run_step(samples)`` — synchronous bridge onto the runtime's single event
@@ -81,9 +84,9 @@ Pinned public surface:
 
 Scope contract: fakes here record calls and return canned values; nothing
 spawns a real mesh, touches CUDA, or starts vLLM. The reserved remote
-acceptance for the real spawn path (case id
-``P2-MONARCH-SPAWN-SMOKE``) runs on the GPU dev node; it is guarded
-statically in the last section of this file.
+acceptance for the real spawn path (case id ``P2-MONARCH-SPAWN-SMOKE``) runs
+on the GPU dev node; it is guarded statically in the last section of this
+file.
 """
 
 from __future__ import annotations
@@ -119,12 +122,14 @@ from titaninfra.rl import (
     VLLMWeightConfig,
 )
 from titaninfra.rl.actors.monarch import (  # noqa: F401  (landed; spawn targets)
+    EnvironmentActor,
     GeneratorActor,
     RolloutWorkerActor,
     TrainerActor,
 )
 from titaninfra.rl.controller import RunState, StepResult, SyncController
 from titaninfra.rl.runtime import (
+    EnvironmentActorFactory,
     GeneratorServiceFactory,
     MonarchRuntime,
     RolloutServiceFactory,
@@ -138,6 +143,7 @@ from titaninfra.rl.runtime import (
     plan_device_ids,
     stop_meshes,
 )
+from titaninfra.rl.services.rollout_router import RolloutGroupRouter
 from titaninfra.rl.services.trainer import TrainerService
 from titaninfra.rl.types import (
     Completion,
@@ -145,6 +151,7 @@ from titaninfra.rl.types import (
     RolloutGroup,
     RolloutStatus,
     RubricOutput,
+    Sample,
     Turn,
     WeightVerification,
 )
@@ -200,11 +207,12 @@ def _make_config(
     colocate_generators: bool = False,
     colocated_gpu_memory_utilization: float = 0.45,
     generator: VLLMConfig | None = None,
+    environment: FunctionEnvConfig | None = None,
 ) -> RLConfig:
     """Minimal valid P2 recipe with parametrized Monarch resources.
 
-    ``rollout_workers`` defaults to 1, the only value the P2 runtime
-    implements (the facade's real recipe is also 1).
+    ``rollout_workers`` defaults to 1 (the facade's real recipe); the runtime
+    routes any N >= 1 across one rollout mesh.
     """
     return RLConfig(
         model=make_test_model_config(name="kimi_k2_7/Kimi-VL-A3B"),
@@ -224,7 +232,8 @@ def _make_config(
             advantage_epsilon=1e-6,
             loss_reduction="token_mean",
         ),
-        environment=FunctionEnvConfig(
+        environment=environment
+        or FunctionEnvConfig(
             dataset=_DATASET_PATH,
             rollout_fn=_ROLLOUT_FN_PATH,
             max_turns=1,
@@ -402,6 +411,97 @@ class _FakeActor:
         return self
 
 
+class _RankRunGroupEndpoint:
+    """One rollout rank's ``run_group`` endpoint (``call_one`` only)."""
+
+    def __init__(self, events, rank):
+        self._events = events
+        self.rank = rank
+        self.calls: list = []
+        self.call_invocations = 0
+
+    async def call_one(self, *args, **kwargs):
+        self.calls.append((args, kwargs))
+        self._events.append(f"rollout_worker[{self.rank}].run_group")
+        sample, group_id, group_size, policy_version = args
+        return RolloutGroup(
+            group_id=group_id,
+            sample_id=sample.sample_id,
+            rollouts=tuple(
+                Rollout(
+                    sample_id=sample.sample_id,
+                    policy_version=policy_version,
+                    status=RolloutStatus.COMPLETED,
+                    turns=(),
+                )
+                for _ in range(group_size)
+            ),
+        )
+
+    async def call(self, *args, **kwargs):
+        self.call_invocations += 1
+        raise AssertionError("data-plane run_group must never fan out with .call()")
+
+
+class _RankSlice:
+    def __init__(self, events, rank):
+        self.run_group = _RankRunGroupEndpoint(events, rank)
+
+
+class _FakeRolloutMeshActor:
+    """Multi-rank rollout actor handle: deterministic rank slices by index."""
+
+    def __init__(self, events, *, ranks: int):
+        self._events = events
+        self.ranks = [_RankSlice(events, rank) for rank in range(ranks)]
+        self.close = _Endpoint(events, "rollout_worker.close", num_actors=ranks)
+        self.flatten_calls: list[str] = []
+        self.slice_calls: list[int] = []
+
+    def flatten(self, dimension: str) -> _FakeRolloutMeshActor:
+        self.flatten_calls.append(dimension)
+        return self
+
+    def slice(self, *, rank: int) -> _RankSlice:
+        self.slice_calls.append(rank)
+        return self.ranks[rank]
+
+
+class _EnvSessionEndpoint:
+    """One environment rank's session endpoint: records calls, returns None."""
+
+    def __init__(self):
+        self.calls: list = []
+
+    async def call_one(self, *args, **kwargs):
+        self.calls.append((args, kwargs))
+        return None
+
+
+class _EnvRankHandle:
+    def __init__(self):
+        self.start_session = _EnvSessionEndpoint()
+        self.step_session = _EnvSessionEndpoint()
+        self.close_session = _EnvSessionEndpoint()
+
+
+class _FakeEnvironmentMesh:
+    """Multi-rank environment actor handle with real rank slices."""
+
+    def __init__(self, ranks: int):
+        self.ranks = [_EnvRankHandle() for _ in range(ranks)]
+        self.flatten_calls: list[str] = []
+        self.slice_calls: list[int] = []
+
+    def flatten(self, dimension: str) -> _FakeEnvironmentMesh:
+        self.flatten_calls.append(dimension)
+        return self
+
+    def slice(self, *, rank: int) -> _EnvRankHandle:
+        self.slice_calls.append(rank)
+        return self.ranks[rank]
+
+
 class _FakeProcMesh:
     """Records spawns and stops; returns the pre-seeded fake actors."""
 
@@ -492,11 +592,14 @@ class _Seams:
     trainer_mesh: _FakeProcMesh
     generator_mesh: _FakeProcMesh
     generator_meshes: list[_FakeProcMesh]
+    environment_mesh: _FakeProcMesh
     rollout_actor: _FakeActor
     trainer_actor: _FakeActor
     generator_actor: _FakeActor
     generator_actors: list[_FakeActor]
+    environment_actor: _FakeActor
     cpu_calls: list
+    env_cpu_calls: list
     gpu_calls: list
     elastic_calls: list
     kwargs: dict
@@ -516,9 +619,10 @@ def _make_seams(
     controller_factory_override=None,
     generator_close_error=None,
     mesh_stop_error=None,
+    rollout_actor=None,
 ) -> _Seams:
     events: list = []
-    rollout_actor = _FakeActor(events, "rollout_worker")
+    rollout_actor = rollout_actor if rollout_actor is not None else _FakeActor(events, "rollout_worker")
     # The trainer is a multi-rank mesh sized by resources.trainer_gpus: its
     # endpoints return a ValueMesh with one slot per rank, all ranks answering
     # the same version (upstream's "all ranks return the same result" case).
@@ -543,13 +647,18 @@ def _make_seams(
         generator_meshes.append(_FakeProcMesh(events, name, actors={name: actor}))
     generator_actor = generator_actors[0]
     generator_mesh = generator_meshes[0]
+    # The environment actor exists only in actor mode; the fakes are seeded
+    # either way so inline tests can assert it was never spawned.
+    environment_actor = _FakeActor(events, "environment")
+    environment_mesh = _FakeProcMesh(events, "environment", actors={"environment": environment_actor})
     rollout_mesh = _FakeProcMesh(events, "rollout", actors={"rollout_worker": rollout_actor})
     trainer_mesh = _FakeProcMesh(events, "trainer", actors={"trainer": trainer_actor}, stop_error=mesh_stop_error)
-    if rollout_result is not None:
+    if rollout_result is not None and hasattr(rollout_actor, "run_group"):
         rollout_actor.run_group._returns = rollout_result
     controller = _FakeController(events, result=controller_result, error=controller_error, body=controller_body)
     captured: dict = {}
     cpu_calls: list = []
+    env_cpu_calls: list = []
     gpu_calls: list = []
     elastic_calls: list = []
 
@@ -557,6 +666,11 @@ def _make_seams(
         events.append(("cpu", num_workers))
         cpu_calls.append(num_workers)
         return rollout_mesh
+
+    def spawn_env_mesh(num_workers):
+        events.append(("env-cpu", num_workers))
+        env_cpu_calls.append(num_workers)
+        return environment_mesh
 
     def spawn_gpu_meshes(ids):
         events.append(("gpu", tuple(ids)))
@@ -575,6 +689,7 @@ def _make_seams(
         *,
         initial_state=None,
         schedule=ScheduleMode.STATIC_DISJOINT,
+        max_policy_age=None,
     ):
         events.append("controller")
         captured["rollout"] = rollout_service
@@ -583,11 +698,13 @@ def _make_seams(
         captured["algorithm"] = algorithm
         captured["initial_state"] = initial_state
         captured["schedule"] = schedule
+        captured["max_policy_age"] = max_policy_age
         return controller
 
     kwargs = dict(
         device_ids=device_ids,
         spawn_rollout_mesh=spawn_rollout_mesh,
+        spawn_env_mesh=spawn_env_mesh,
         spawn_gpu_meshes=spawn_gpu_meshes,
         setup_elastic_env=setup_elastic_env,
         controller_factory=controller_factory_override or controller_factory,
@@ -600,11 +717,14 @@ def _make_seams(
         trainer_mesh=trainer_mesh,
         generator_mesh=generator_mesh,
         generator_meshes=generator_meshes,
+        environment_mesh=environment_mesh,
         rollout_actor=rollout_actor,
         trainer_actor=trainer_actor,
         generator_actor=generator_actor,
         generator_actors=generator_actors,
+        environment_actor=environment_actor,
         cpu_calls=cpu_calls,
+        env_cpu_calls=env_cpu_calls,
         gpu_calls=gpu_calls,
         elastic_calls=elastic_calls,
         kwargs=kwargs,
@@ -986,14 +1106,46 @@ def test_construction_provisions_meshes_elastic_actors_controller_in_order():
     ]
 
 
-def test_rollout_workers_other_than_one_is_a_loud_not_implemented():
-    config = _make_config(trainer_gpus=2, generator_gpus=1, rollout_workers=2)
-    seams = _make_seams(config)
-    with pytest.raises(NotImplementedError, match="rollout worker"):
-        _make_runtime(config, seams)
-    # The refusal happens before any mesh spawn: nothing was provisioned.
-    assert seams.events == []
-    assert seams.cpu_calls == [] and seams.gpu_calls == []
+def test_multi_worker_rollout_spawns_one_mesh_and_routes_each_group_by_rank():
+    config = _make_config(trainer_gpus=2, generator_gpus=1, rollout_workers=3)
+    actor_events: list = []
+    rollout_actor = _FakeRolloutMeshActor(actor_events, ranks=3)
+    seams = _make_seams(
+        config,
+        controller_result=_committed_result(1),
+        rollout_actor=rollout_actor,
+    )
+    runtime = _make_runtime(config, seams)
+
+    # One CPU ActorMesh with N procs, and exactly one actor spawn: multi-worker
+    # rollout never becomes one mesh (or one actor) per rank.
+    assert seams.cpu_calls == [3]
+    assert [name for name, _, _, _ in seams.rollout_mesh.spawns] == ["rollout_worker"]
+    _, actor_cls, _, rollout_kwargs = seams.rollout_mesh.spawns[0]
+    assert actor_cls is RolloutWorkerActor
+    assert rollout_kwargs["generator"] is seams.generator_actor
+
+    # The controller receives the router over rank slices built once at
+    # construction.
+    router = seams.captured["rollout"]
+    assert isinstance(router, RolloutGroupRouter)
+    assert router.workers == 3
+    assert rollout_actor.flatten_calls == ["rank", "rank", "rank"]
+    assert rollout_actor.slice_calls == [0, 1, 2]
+
+    sample = Sample(sample_id="s-1", messages=({"role": "user", "content": "hi"},))
+    group = _run(router.run_group(sample, "g1-2", 1, 0))
+    assert group.group_id == "g1-2"
+    assert [len(rank.run_group.calls) for rank in rollout_actor.ranks] == [0, 0, 1]
+    assert rollout_actor.ranks[2].run_group.calls[0][0] == (sample, "g1-2", 1, 0)
+    # No rank endpoint ever took the data-plane fan-out path.
+    assert [rank.run_group.call_invocations for rank in rollout_actor.ranks] == [0, 0, 0]
+
+    runtime.close()
+    # Teardown keeps the mesh-wide close fan-out and one mesh stop.
+    assert len(rollout_actor.close.calls) == 1
+    assert actor_events.count("rollout_worker.close") == 1
+    assert seams.rollout_mesh.stop_calls == 1
 
 
 # ---------------------------------------------------------------------------
@@ -1102,6 +1254,489 @@ def test_rollout_factory_forwards_prompt_budget(monkeypatch):
     RolloutServiceFactory(config, _HF_CKPT_PATH).build(generator=object())
 
     assert captured["max_prompt_tokens"] == config.rollout.max_prompt_tokens
+
+
+# ---------------------------------------------------------------------------
+# RolloutServiceFactory message-environment wiring
+# ---------------------------------------------------------------------------
+
+_MESSAGE_FACTORY_PATH = "titaninfra.rl.environments.message:LocalToolEnv"
+
+
+def _message_environment(**overrides):
+    from titaninfra.rl import MessageEnvironmentConfig
+
+    kwargs = dict(
+        dataset=_DATASET_PATH,
+        factory=_MESSAGE_FACTORY_PATH,
+        max_context_tokens=1536,
+        timeout_seconds=30,
+    )
+    kwargs.update(overrides)
+    return MessageEnvironmentConfig(**kwargs)
+
+
+def test_rollout_factory_message_path_resolves_real_environment_factory(monkeypatch):
+    from titaninfra.rl import runtime as runtime_module
+    from titaninfra.rl.environments.message import LocalToolEnv
+    from titaninfra.rl.services import rollout as rollout_module
+
+    captured = {}
+
+    class _Service:
+        def __init__(self, *args, **kwargs):
+            captured["args"] = args
+            captured.update(kwargs)
+
+    monkeypatch.setattr(rollout_module, "RolloutService", _Service)
+    monkeypatch.setattr(runtime_module, "_build_renderer", lambda *args, **kwargs: object())
+
+    config = _make_config(environment=_message_environment())
+    RolloutServiceFactory(config, _HF_CKPT_PATH).build(generator=object())
+
+    # The trusted factory path resolves to the real callable; the message
+    # branch passes no rollout_fn (positional arg 2) and wires the message
+    # config through.
+    assert captured["environment_factory"] is LocalToolEnv
+    assert captured["args"][2] is None
+    assert captured["config"] is config.environment
+    assert captured["max_prompt_tokens"] == config.rollout.max_prompt_tokens
+    assert captured["max_concurrent_rollouts"] == config.resources.max_concurrent_rollouts
+
+
+def test_rollout_factory_message_path_never_resolves_rollout_fn(monkeypatch):
+    from titaninfra.rl import runtime as runtime_module
+    from titaninfra.rl.services import rollout as rollout_module
+
+    captured = {}
+    resolved = []
+
+    class _Service:
+        def __init__(self, *args, **kwargs):
+            captured.update(kwargs)
+
+    def _tracking_resolve(path, *, what):
+        resolved.append(what)
+        return object()
+
+    monkeypatch.setattr(rollout_module, "RolloutService", _Service)
+    monkeypatch.setattr(runtime_module, "_build_renderer", lambda *args, **kwargs: object())
+    monkeypatch.setattr(runtime_module, "_resolve_trusted_path", _tracking_resolve)
+
+    config = _make_config(environment=_message_environment())
+    RolloutServiceFactory(config, _HF_CKPT_PATH).build(generator=object())
+
+    assert "environment.factory" in resolved
+    assert "rubric.fn" in resolved
+    assert "environment.rollout_fn" not in resolved
+
+
+def test_rollout_factory_legacy_path_keeps_rollout_fn_without_environment_factory(monkeypatch):
+    from titaninfra.rl import runtime as runtime_module
+    from titaninfra.rl.services import rollout as rollout_module
+
+    captured = {}
+    resolved = []
+
+    class _Service:
+        def __init__(self, *args, **kwargs):
+            captured["args"] = args
+            captured.update(kwargs)
+
+    def _tracking_resolve(path, *, what):
+        resolved.append(what)
+        return object()
+
+    monkeypatch.setattr(rollout_module, "RolloutService", _Service)
+    monkeypatch.setattr(runtime_module, "_build_renderer", lambda *args, **kwargs: object())
+    monkeypatch.setattr(runtime_module, "_resolve_trusted_path", _tracking_resolve)
+
+    config = _make_config()
+    RolloutServiceFactory(config, _HF_CKPT_PATH).build(generator=object())
+
+    assert "environment.rollout_fn" in resolved
+    assert "environment.factory" not in resolved
+    assert captured["args"][2] is not None
+    assert captured.get("environment_factory") is None
+    # The legacy path keeps its original resolution order: rollout_fn first,
+    # rubric.fn second.
+    assert resolved.index("environment.rollout_fn") < resolved.index("rubric.fn")
+
+
+# ---------------------------------------------------------------------------
+# Actor environment mode: env mesh/actor lifecycle and adapter selection
+# ---------------------------------------------------------------------------
+
+
+def _actor_environment(**overrides):
+    from titaninfra.rl import ActorEnvironmentConfig
+
+    kwargs = dict(
+        dataset=_DATASET_PATH,
+        factory=_MESSAGE_FACTORY_PATH,
+        max_context_tokens=1536,
+        timeout_seconds=30,
+        workers=1,
+    )
+    kwargs.update(overrides)
+    return ActorEnvironmentConfig(**kwargs)
+
+
+def test_actor_mode_construction_spawns_env_mesh_and_actor_before_rollout():
+    config = _make_config(environment=_actor_environment())
+    seams = _make_seams(config, controller_result=_committed_result(1))
+    runtime = _make_runtime(config, seams)
+
+    assert seams.events == [
+        ("cpu", 1),
+        ("env-cpu", 1),
+        ("gpu", ("1", "2", "3")),
+        "elastic:trainer",
+        "elastic:generator",
+        "spawn:trainer",
+        "spawn:generator",
+        "spawn:environment",
+        "spawn:rollout_worker",
+        "trainer.initialize",
+        "trainer.resume_state",
+        "generator.start",
+        "controller",
+    ]
+    # The env CPU mesh is sized by the config's environment workers.
+    assert seams.env_cpu_calls == [1]
+
+    # The env actor spawns on the env mesh with the picklable factory.
+    assert [name for name, _, _, _ in seams.environment_mesh.spawns] == ["environment"]
+    _, actor_cls, args, _ = seams.environment_mesh.spawns[0]
+    assert actor_cls is EnvironmentActor
+    (factory,) = args
+    assert isinstance(factory, EnvironmentActorFactory)
+    assert pickle.loads(pickle.dumps(factory)) == factory
+
+    # The rollout actor receives the environment handle as a spawn keyword,
+    # exactly like the generator handle, plus the configured worker count.
+    _, _, _, rollout_kwargs = seams.rollout_mesh.spawns[0]
+    assert rollout_kwargs["environment"] is seams.environment_actor
+    assert rollout_kwargs["environment_workers"] == 1
+    runtime.close()
+
+
+def test_inline_mode_spawns_no_environment_mesh_and_passes_no_handle():
+    config = _make_config()
+    seams = _make_seams(config, controller_result=_committed_result(1))
+    runtime = _make_runtime(config, seams)
+
+    assert seams.env_cpu_calls == []
+    assert seams.environment_mesh.spawns == []
+    _, _, _, rollout_kwargs = seams.rollout_mesh.spawns[0]
+    assert "environment" not in rollout_kwargs
+    assert "environment_workers" not in rollout_kwargs
+
+    runtime.close()
+    assert "environment.close" not in seams.events
+    assert "stop:environment" not in seams.events
+
+
+def test_actor_mode_spawns_the_configured_environment_workers_and_injects_the_count():
+    config = _make_config(environment=_actor_environment(workers=2))
+    seams = _make_seams(config, controller_result=_committed_result(1))
+    runtime = _make_runtime(config, seams)
+
+    # The env mesh is sized by config.environment.workers, and the same
+    # explicit count crosses the spawn boundary to the rollout actor.
+    assert seams.env_cpu_calls == [2]
+    _, actor_cls, _, rollout_kwargs = seams.rollout_mesh.spawns[0]
+    assert actor_cls is RolloutWorkerActor
+    assert rollout_kwargs["environment"] is seams.environment_actor
+    assert rollout_kwargs["environment_workers"] == 2
+    runtime.close()
+
+
+def test_captured_environment_worker_count_builds_two_real_lease_ranks():
+    config = _make_config(environment=_actor_environment(workers=2))
+    seams = _make_seams(config, controller_result=_committed_result(1))
+    runtime = _make_runtime(config, seams)
+    _, actor_cls, _, rollout_kwargs = seams.rollout_mesh.spawns[0]
+
+    # Build the real actor class from the runtime's captured spawn kwargs:
+    # the injected count must be accepted and reach the session client.
+    env_handle = _FakeEnvironmentMesh(2)
+    received: dict = {}
+
+    class _Factory:
+        def build(self, *, generator, environment):
+            received["environment"] = environment
+            return SimpleNamespace(run_group=None, close=None)
+
+    actor_cls(_Factory(), **{**rollout_kwargs, "environment": env_handle})
+    client = received["environment"]
+
+    async def exercise():
+        await client.start_session("s-1", None)
+        await client.start_session("s-2", None)
+
+    asyncio.run(exercise())
+    assert env_handle.slice_calls == [0, 1]
+    assert [len(rank.start_session.calls) for rank in env_handle.ranks] == [1, 1]
+    runtime.close()
+
+
+def _expected_actor_teardown_events():
+    return [
+        "rollout_worker.close",
+        "environment.close",
+        "generator.close",
+        "trainer.close",
+        "stop:rollout",
+        "stop:environment",
+        "stop:generator",
+        "stop:trainer",
+    ]
+
+
+def test_actor_mode_close_orders_environment_between_rollout_and_generator():
+    config = _make_config(environment=_actor_environment())
+    seams = _make_seams(config, controller_result=_committed_result(1))
+    runtime = _make_runtime(config, seams)
+    baseline = len(seams.events)
+    runtime.close()
+    assert seams.events[baseline:] == _expected_actor_teardown_events()
+    # Idempotent: a second close changes nothing.
+    runtime.close()
+    assert seams.events[baseline:] == _expected_actor_teardown_events()
+    assert len(seams.environment_actor.close.calls) == 1
+    assert seams.environment_mesh.stop_calls == 1
+
+
+def test_actor_mode_provisioning_failure_after_env_spawn_still_cleans_up():
+    config = _make_config(environment=_actor_environment())
+    seams = _make_seams(config)
+    # The rollout spawn wedges after the env actor is already up: the abort
+    # teardown must still close the env actor and stop its mesh exactly once.
+    seams.rollout_mesh._actors.clear()  # noqa: SLF001  (fake mesh internals)
+
+    with pytest.raises(AssertionError, match="no seeded actor"):
+        _make_runtime(config, seams)
+
+    assert len(seams.environment_actor.close.calls) == 1
+    # The rollout actor never spawned, so there was nothing of it to close.
+    assert seams.rollout_actor.close.calls == []
+    for mesh in (
+        seams.rollout_mesh,
+        seams.environment_mesh,
+        seams.generator_mesh,
+        seams.trainer_mesh,
+    ):
+        assert mesh.stop_calls == 1
+
+
+def test_environment_actor_factory_is_frozen_picklable_and_resolves_in_the_worker(monkeypatch):
+    from titaninfra.rl import runtime as runtime_module
+    from titaninfra.rl.services.environment import EnvironmentSessionService
+
+    config = _make_config(environment=_actor_environment())
+    factory = EnvironmentActorFactory(config)
+    clone = pickle.loads(pickle.dumps(factory))
+    assert clone == factory
+    assert clone is not factory
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        factory.config = None
+
+    resolved = []
+
+    def sentinel_env_factory():
+        raise AssertionError("the resolved environment factory is never called here")
+
+    def _tracking_resolve(path, *, what):
+        resolved.append((what, path))
+        return sentinel_env_factory
+
+    monkeypatch.setattr(runtime_module, "_resolve_trusted_path", _tracking_resolve)
+    service = factory.build()
+    assert isinstance(service, EnvironmentSessionService)
+    # The trusted environment.factory resolves here — on the env worker —
+    # never in the rollout worker.
+    assert resolved == [("environment.factory", _MESSAGE_FACTORY_PATH)]
+    assert service._factory is sentinel_env_factory  # noqa: SLF001
+
+
+def test_environment_actor_factory_rejects_a_non_actor_environment():
+    with pytest.raises(ValueError, match="ActorEnvironmentConfig"):
+        EnvironmentActorFactory(_make_config())
+
+
+def test_rollout_factory_actor_mode_wires_actor_message_env_without_resolving_factory(monkeypatch):
+    from titaninfra.rl.environments.actor import ActorMessageEnv
+
+    captured, resolved = _capture_service_construction(monkeypatch, track_resolver=True)
+    config = _make_config(environment=_actor_environment())
+    client = object()  # the shared _EnvironmentClient stand-in
+    RolloutServiceFactory(config, _HF_CKPT_PATH).build(generator=object(), environment=client)
+
+    assert captured["args"][2] is None  # message branch: no rollout_fn
+    assert captured["config"] is config.environment
+    environment_factory = captured["environment_factory"]
+    first, second = environment_factory(), environment_factory()
+    # Every sibling gets a fresh adapter over the one shared client.
+    assert isinstance(first, ActorMessageEnv)
+    assert isinstance(second, ActorMessageEnv)
+    assert first is not second
+    assert first._client is client  # noqa: SLF001
+    assert second._client is client  # noqa: SLF001
+    # The trusted environment.factory is NOT resolved in the rollout worker;
+    # the rubric still resolves there as before.
+    assert ("environment.factory", _MESSAGE_FACTORY_PATH) not in resolved
+    assert ("rubric.fn", _REWARD_FN_PATH) in resolved
+
+
+def test_rollout_factory_actor_mode_requires_the_environment_handle():
+    config = _make_config(environment=_actor_environment())
+    with pytest.raises(ValueError, match="environment"):
+        RolloutServiceFactory(config, _HF_CKPT_PATH).build(generator=object())
+
+
+def test_rollout_factory_inline_mode_rejects_an_environment_handle():
+    for environment in (None, _message_environment()):
+        config = _make_config(environment=environment)
+        with pytest.raises(ValueError, match="environment"):
+            RolloutServiceFactory(config, _HF_CKPT_PATH).build(
+                generator=object(), environment=object()
+            )
+
+
+# ---------------------------------------------------------------------------
+# RolloutServiceFactory composite rubric wiring (terms + group)
+# ---------------------------------------------------------------------------
+
+_COMPOSITE_TERM_PATH = "titaninfra.rl.rl_gym.scoring:decimal_exact_reward"
+_COMPOSITE_GROUP_PATH = "titaninfra.rl.rl_gym.scoring:word_sorting_rank_reward"
+
+
+def _composite_rubric(*, terms=True, group=True):
+    from titaninfra.rl import CompositeRubricConfig, GroupTermConfig, RewardTermConfig
+
+    return CompositeRubricConfig(
+        terms=(RewardTermConfig(fn=_COMPOSITE_TERM_PATH, weight=1.0),) if terms else (),
+        group=GroupTermConfig(fn=_COMPOSITE_GROUP_PATH, weight=3.0) if group else None,
+        normalize="weight_sum",
+    )
+
+
+def _capture_service_construction(monkeypatch, *, track_resolver=False):
+    """Monkeypatch the service/renderer (and optionally the trusted resolver)."""
+    from titaninfra.rl import runtime as runtime_module
+    from titaninfra.rl.services import rollout as rollout_module
+
+    captured: dict = {}
+    resolved: list = []
+
+    class _Service:
+        def __init__(self, *args, **kwargs):
+            captured["args"] = args
+            captured.update(kwargs)
+
+    monkeypatch.setattr(rollout_module, "RolloutService", _Service)
+    monkeypatch.setattr(runtime_module, "_build_renderer", lambda *args, **kwargs: object())
+    if track_resolver:
+
+        def _tracking_resolve(path, *, what):
+            resolved.append((what, path))
+            return f"resolved:{path}"
+
+        monkeypatch.setattr(runtime_module, "_resolve_trusted_path", _tracking_resolve)
+    return captured, resolved
+
+
+def test_rollout_factory_function_env_composite_rubric_wires_composed_pair(monkeypatch):
+    from titaninfra.rl.rubrics.composed import ComposedRewardFn, GroupRewardFn
+
+    captured, resolved = _capture_service_construction(monkeypatch, track_resolver=True)
+    config = _make_config().model_copy(update={"rubric": _composite_rubric()})
+    RolloutServiceFactory(config, _HF_CKPT_PATH).build(generator=object())
+
+    reward_fn = captured["args"][3]
+    assert isinstance(reward_fn, ComposedRewardFn)
+    group_reward_fn = captured["group_reward_fn"]
+    assert isinstance(group_reward_fn, GroupRewardFn)
+    # Both wrappers carry the callables resolved from the configured paths.
+    assert reward_fn._terms[0].fn == f"resolved:{_COMPOSITE_TERM_PATH}"  # noqa: SLF001
+    assert reward_fn._terms[0].weight == 1.0  # noqa: SLF001
+    assert group_reward_fn._group.fn == f"resolved:{_COMPOSITE_GROUP_PATH}"  # noqa: SLF001
+    assert group_reward_fn._group.weight == 3.0  # noqa: SLF001
+    assert group_reward_fn._term_weight_sum == 1.0  # noqa: SLF001
+    # The legacy per-sibling path is never consulted for a composite rubric.
+    assert ("rubric.fn", _REWARD_FN_PATH) not in resolved
+    assert ("rubric.terms[0].fn", _COMPOSITE_TERM_PATH) in resolved
+    assert ("rubric.group.fn", _COMPOSITE_GROUP_PATH) in resolved
+
+
+def test_rollout_factory_message_env_composite_rubric_wires_the_same_pair(monkeypatch):
+    from titaninfra.rl.rubrics.composed import ComposedRewardFn, GroupRewardFn
+
+    captured, resolved = _capture_service_construction(monkeypatch, track_resolver=True)
+    config = _make_config(environment=_message_environment()).model_copy(
+        update={"rubric": _composite_rubric()}
+    )
+    RolloutServiceFactory(config, _HF_CKPT_PATH).build(generator=object())
+
+    assert captured["args"][2] is None  # message branch: no rollout_fn
+    assert captured["environment_factory"] == f"resolved:{_MESSAGE_FACTORY_PATH}"
+    assert isinstance(captured["args"][3], ComposedRewardFn)
+    assert isinstance(captured["group_reward_fn"], GroupRewardFn)
+    assert ("environment.factory", _MESSAGE_FACTORY_PATH) in resolved
+    assert ("environment.rollout_fn", _ROLLOUT_FN_PATH) not in resolved
+
+
+def test_rollout_factory_legacy_rubric_keeps_resolution_and_passes_no_group_fn(monkeypatch):
+    captured, resolved = _capture_service_construction(monkeypatch, track_resolver=True)
+    config = _make_config()
+    RolloutServiceFactory(config, _HF_CKPT_PATH).build(generator=object())
+
+    # The legacy FunctionRubricConfig resolves exactly the existing reward_fn
+    # and injects no group callable.
+    assert captured["args"][3] == f"resolved:{_REWARD_FN_PATH}"
+    assert captured["group_reward_fn"] is None
+    assert ("rubric.fn", _REWARD_FN_PATH) in resolved
+
+
+def test_rollout_factory_group_only_composite_passes_none_reward_fn(monkeypatch):
+    from titaninfra.rl.rubrics.composed import GroupRewardFn
+
+    captured, _ = _capture_service_construction(monkeypatch, track_resolver=True)
+    config = _make_config().model_copy(update={"rubric": _composite_rubric(terms=False)})
+    RolloutServiceFactory(config, _HF_CKPT_PATH).build(generator=object())
+
+    assert captured["args"][3] is None
+    group_reward_fn = captured["group_reward_fn"]
+    assert isinstance(group_reward_fn, GroupRewardFn)
+    assert group_reward_fn._term_weight_sum == 0.0  # noqa: SLF001
+
+
+def test_rollout_factory_terms_only_composite_passes_no_group_fn(monkeypatch):
+    from titaninfra.rl.rubrics.composed import ComposedRewardFn
+
+    captured, _ = _capture_service_construction(monkeypatch, track_resolver=True)
+    config = _make_config().model_copy(update={"rubric": _composite_rubric(group=False)})
+    RolloutServiceFactory(config, _HF_CKPT_PATH).build(generator=object())
+
+    assert isinstance(captured["args"][3], ComposedRewardFn)
+    assert captured["group_reward_fn"] is None
+
+
+def test_rollout_factory_composite_rubric_resolves_real_verifier_paths(monkeypatch):
+    """Real ``_resolve_trusted_path``: a full composite config must build.
+
+    Guards the seam against the legacy ``config.rubric.fn`` attribute access,
+    which cannot resolve a ``CompositeRubricConfig`` (no ``fn`` attribute).
+    """
+    from titaninfra.rl.rubrics.composed import ComposedRewardFn, GroupRewardFn
+
+    captured, _ = _capture_service_construction(monkeypatch)
+    config = _make_config().model_copy(update={"rubric": _composite_rubric()})
+    RolloutServiceFactory(config, _HF_CKPT_PATH).build(generator=object())
+
+    assert isinstance(captured["args"][3], ComposedRewardFn)
+    assert isinstance(captured["group_reward_fn"], GroupRewardFn)
 
 
 def test_trainer_adapter_returns_all_rank_training_metrics():
@@ -2238,13 +2873,13 @@ def test_trainer_service_factory_builds_a_fresh_service_per_rank():
 
 
 # ---------------------------------------------------------------------------
-# Static guards: lazy heavy imports, no TitanRL Controller copy
+# Static guards: lazy heavy imports, no TitanRL Controller copy, smoke wiring
 # ---------------------------------------------------------------------------
 
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _RUNTIME_MODULE = "titaninfra.rl.runtime"
-_HEAVY_BACKENDS = ("torch", "vllm", "monarch", "torchtitan", "torchstore")
+_HEAVY_BACKENDS = ("torch", "vllm", "monarch", "torchtitan", "torchstore", "verl")
 # Upstream modules the real spawn path may reuse (Config-free provisioning and
 # the elastic env setup). Anything else under torchtitan.rl is TitanRL
 # controller code and must not be copied in.

@@ -335,11 +335,12 @@ class MixedOptimizersContainer(OptimizersContainer):
             options=StateDictOptions(flatten_optimizer_state_dict=True),
         )
 
-        for i, model in enumerate(self.model_parts):
-            muon_opt = self._muon_optimizers[i]
-            adamw_opt = self._adamw_optimizers[i]
+        with torch.optim.preserve_state_dtype_on_load():
+            for i, model in enumerate(self.model_parts):
+                muon_opt = self._muon_optimizers[i]
+                adamw_opt = self._adamw_optimizers[i]
 
-            if muon_opt is not None:
-                func(model, muon_opt)
-            if adamw_opt is not None:
-                func(model, adamw_opt)
+                if muon_opt is not None:
+                    func(model, muon_opt)
+                if adamw_opt is not None:
+                    func(model, adamw_opt)

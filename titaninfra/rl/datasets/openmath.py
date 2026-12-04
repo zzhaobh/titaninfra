@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import random
+import unicodedata
 from collections.abc import Iterator, Mapping
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -75,12 +76,13 @@ class OpenMathDataset:
         revision: str = OPENMATH_REVISION
         seed: int = 0
         max_samples: int = Field(default=64, ge=1, strict=True)
+        offset: int = Field(default=0, ge=0, strict=True)
         max_prompt_chars: int = Field(default=4096, ge=1, strict=True)
         scan_rows: int = Field(default=1024, ge=1, strict=True)
 
         def build(self) -> Iterator[Sample]:
-            if self.scan_rows < self.max_samples:
-                raise ValueError("scan_rows must be at least max_samples")
+            if self.scan_rows < self.offset + self.max_samples:
+                raise ValueError("scan_rows must cover offset + max_samples")
             rows = load_openmath_rows(self.revision, max_rows=self.scan_rows)
             samples: list[Sample] = []
             canonical_by_problem: dict[str, object] = {}
@@ -106,7 +108,10 @@ class OpenMathDataset:
                 if canonical is None:
                     counts["unsupported_answer"] += 1
                     continue
-                previous = canonical_by_problem.get(problem)
+                normalized_problem = " ".join(
+                    unicodedata.normalize("NFKC", problem).split()
+                )
+                previous = canonical_by_problem.get(normalized_problem)
                 if previous is not None:
                     if previous != canonical:
                         raise ValueError(
@@ -114,8 +119,11 @@ class OpenMathDataset:
                         )
                     counts["duplicate"] += 1
                     continue
-                canonical_by_problem[problem] = canonical
+                canonical_by_problem[normalized_problem] = canonical
                 digest = hashlib.sha1(problem.encode("utf-8")).hexdigest()[:12]
+                problem_sha256 = hashlib.sha256(
+                    normalized_problem.encode("utf-8")
+                ).hexdigest()
                 samples.append(
                     Sample(
                         sample_id=f"openmath-{digest}",
@@ -130,20 +138,24 @@ class OpenMathDataset:
                             "revision": self.revision,
                             "split": OPENMATH_SPLIT,
                             "problem_source": source,
+                            "problem_sha256": problem_sha256,
                         },
                     )
                 )
-            if len(samples) < self.max_samples:
+            required = self.offset + self.max_samples
+            if len(samples) < required:
                 raise RuntimeError(
                     f"OpenMath scan yielded {len(samples)} usable unique problems in "
-                    f"{self.scan_rows} rows, fewer than max_samples={self.max_samples}; "
-                    "increase scan_rows rather than silently shrinking the training set"
+                    f"{self.scan_rows} rows, fewer than offset + max_samples="
+                    f"{self.offset}+{self.max_samples}; increase scan_rows rather "
+                    "than silently shrinking the requested data window"
                 )
             random.Random(self.seed).shuffle(samples)
-            samples = samples[: self.max_samples]
+            samples = samples[self.offset : required]
             logger.info(
-                "OpenMath training subset: kept=%d before_limit=%d filters=%s revision=%s",
+                "OpenMath data window: kept=%d offset=%d before_limit=%d filters=%s revision=%s",
                 len(samples),
+                self.offset,
                 len(canonical_by_problem),
                 counts,
                 self.revision,

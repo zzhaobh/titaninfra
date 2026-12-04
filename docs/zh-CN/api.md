@@ -2,7 +2,7 @@
 
 [English](../en/api.md) · [README](../../README.zh-CN.md) · [配置参考](config.md)
 
-我们为 TitanInfra 提供统一的数据转换、模型配置、训练和 checkpoint 管理 API。Pretrain、SFT 和 CPT 共用 `Trainer`。原生 RL（GRPO，1.2.0）是 `titaninfra.rl` 下的独立公开 API——见 [RL 指南](rl.md)。
+我们为 TitanInfra 提供统一的数据转换、模型配置、训练和 checkpoint 管理 API。Pretrain、SFT 和 CPT 共用 `Trainer`。原生 RL（GRPO 与 critic-free PPO，1.3.0）是 `titaninfra.rl` 下的独立公开 API——见 [RL 指南](rl.md)。
 
 ## 根导出
 
@@ -116,23 +116,27 @@ result = Trainer(
 
 ## RL API
 
-原生 RL（GRPO，1.2.0）位于独立包中，需要显式导入；根命名空间
+原生 RL 位于独立包中，需要显式导入；根命名空间
 `titaninfra` 不会 re-export RL 名称：
 
 ```python
-from titaninfra.rl import RLConfig, RLTrainer, RLResult, GRPOConfig
+from titaninfra.rl import RLConfig, RLTrainer, RLResult, GRPOConfig, PPOConfig
 ```
 
 `RLConfig` 内嵌上文所述的同一份 `ModelConfig` 与 `TrainConfig`，外加冻结的
-GRPO 算法、函数式环境与 rubric、rollout 预算、Monarch 资源、vLLM generator、
-权重传输、同步调度与稳定性门等 section。`RLTrainer(config, hf_ckpt_path=...)`
-构造时无副作用；`run()` 执行同步循环并返回 `RLResult`（`stage`、`ckpt_dir`、
-`steps`、`model_name`、`run_dir`、`manifest_path`、`final_policy_version`）。
+算法（`GRPOConfig` 或 critic-free `PPOConfig`）、环境（单轮函数环境、有界
+N 轮消息环境、RLGym、IF gym 或可选 CPU 环境 actor）、rubric（函数或组合）、
+调度（`SyncConfig` 或带 age-0 DCP-save / age-1 lookahead 重叠的
+`PipelinedConfig`）、rollout 预算、Monarch 资源、vLLM generator、权重传输
+与稳定性门等 section。`RLTrainer(config, hf_ckpt_path=...)` 构造时无副作用；
+`run()` 执行配置的调度并返回 `RLResult`（`stage`、`ckpt_dir`、`steps`、
+`model_name`、`run_dir`、`manifest_path`、`final_policy_version`）。
 
 支持矩阵较窄（固定 `kimi_k2_7/Kimi-VL-A3B`，TP=PP=CP=1，FSDP 之上 EP=2/4，
-同步单轮 GRPO，AdamW，fp32 master/state，`kl_coef=0`，`token_mean`，受控采样，
-committed-barrier checkpoint）。CPU 上唯一支持的操作是构造和校验配置。完整
-契约、recipe 与诊断见 [RL 指南](rl.md)。
+同步 GRPO 或 critic-free PPO，单轮或有界多轮环境，AdamW，fp32
+master/state，`kl_coef=0`，`token_mean`，受控采样，committed-barrier
+checkpoint）。CPU 上唯一支持的操作是构造和校验配置。完整契约、recipe 与
+诊断见 [RL 指南](rl.md)。
 
 ## Checkpoint 转换
 

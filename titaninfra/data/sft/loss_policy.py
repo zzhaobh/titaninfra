@@ -21,8 +21,8 @@ The mask policy has three layers:
 emitting THINKING / TOOL_CALL segments. The policy carries it so the
 encoder has one place to look.
 
-M-alpha only: no callsite imports this yet. Wiring happens in M-beta when
-``encoders/<family>.py`` migrates to ``encode_segments``.
+Dispatch applies the resolved per-message weights before calling the native
+family encoder. Per-block ``type_overrides`` remain a separate encoder input.
 """
 
 from __future__ import annotations

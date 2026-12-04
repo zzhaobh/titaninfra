@@ -39,6 +39,7 @@ from __future__ import annotations
 import base64
 import math
 import random
+import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -305,20 +306,41 @@ def _index_by_sample(records: Any, label: str) -> dict[str, list[Mapping[str, An
     return index
 
 
+_REQUEST_ID_TURN_SUFFIX = re.compile(r"^(?P<key>.+)-turn-(?P<turn>\d+)$")
+
+
+def _canonical_request_key(request_id: Any) -> Any:
+    """Rollout identity carried by a raw request id.
+
+    Real multi-turn turn records repeat one request id stem with a
+    ``-turn-<n>`` suffix per turn (``g1-0-0-1-turn-0`` / ``-turn-1`` in real
+    runs, always with ``rollout_id=None``); stripping ONLY the last such
+    suffix makes every turn record of one trajectory share a single dedup
+    identity, matching p7's ``_rollout_key``. Plain single-turn request ids
+    (no ``-turn-<digits>`` at the end) pass through unchanged.
+    """
+    if not isinstance(request_id, str):
+        return request_id
+    match = _REQUEST_ID_TURN_SUFFIX.match(request_id)
+    return match.group("key") if match is not None else request_id
+
+
 def _sample_reward_stats(records: list[Mapping[str, Any]]) -> tuple[float | None, float | None]:
     """Per-rollout (accuracy, mean reward) for one sample.
 
     Multi-turn rollouts repeat the rollout-level reward on every turn
     record, so rollouts are deduplicated by ``rollout_id`` when present,
-    else by ``request_id``. Returns ``(None, None)`` when no record carries
-    a reward.
+    else by the canonical request key (the request id without its last
+    ``-turn-<n>`` suffix — a full turn-carrying request id would count the
+    same trajectory once per turn). Returns ``(None, None)`` when no record
+    carries a reward.
     """
     seen: set[Any] = set()
     rewards: list[float] = []
     for record in records:
         key: Any = record.get("rollout_id")
         if key is None:
-            key = ("request_id", record.get("request_id"))
+            key = ("request_id", _canonical_request_key(record.get("request_id")))
         if key in seen:
             continue
         seen.add(key)

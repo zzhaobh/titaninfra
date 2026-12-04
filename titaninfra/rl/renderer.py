@@ -12,8 +12,8 @@ verbatim, never re-tokenized from message text.
 ``stop_token_ids`` projects the family stop policy whose single source of
 truth is ``titaninfra.data.sft.encoders.kimi_vl.kimi_stop_policy``
 (``<|im_end|>``, validated against the tokenizer at construction). The
-server EOS relationship and pinned vLLM 0.33 stop-retention evidence are
-recorded on the policy; the vLLM client merges the policy into
+server EOS relationship and vLLM 0.33 stop-retention evidence are recorded
+on the policy; the vLLM client merges the policy into
 ``sampling_params.stop_token_ids``.
 """
 
@@ -26,8 +26,9 @@ from typing import Any
 from titaninfra.data.sft.encoders.kimi_vl import kimi_stop_policy
 from titaninfra.data.sft.renderer import render_prompt
 from titaninfra.data.sft.types import RenderedPrompt, StopPolicy
+from titaninfra.rl.types import BridgeAction
 
-__all__ = ["KimiVLRenderer", "ParsedCompletion"]
+__all__ = ["BridgeResult", "KimiVLRenderer", "ParsedCompletion"]
 
 
 @dataclass(frozen=True)
@@ -46,6 +47,48 @@ class ParsedCompletion:
     stop_token_id: int | None
     finish_reason: str
     diagnostics: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class BridgeResult:
+    """A verified relationship between two rendered generation prompts.
+
+    ``prefix_len`` is the exact sampled-history prefix for ``EXTEND`` and the
+    observed common prefix for ``REJECT``. ``FULL_RENDER`` starts a new branch,
+    so its bridge prefix is always zero even when a common token prefix exists.
+    """
+
+    action: BridgeAction | str
+    prompt: RenderedPrompt | None
+    prefix_len: int
+    reason: str | None = None
+    diagnostics: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        action = self.action
+        if isinstance(action, str):
+            try:
+                action = BridgeAction(action)
+            except ValueError:
+                valid = ", ".join(sorted(member.value for member in BridgeAction))
+                raise ValueError(
+                    f"action must be one of: {valid}; got {self.action!r}"
+                ) from None
+        if not isinstance(action, BridgeAction):
+            raise ValueError(f"action must be a BridgeAction, got {type(self.action).__name__}")
+        object.__setattr__(self, "action", action)
+        if isinstance(self.prefix_len, bool) or not isinstance(self.prefix_len, int):
+            raise ValueError("prefix_len must be an integer")
+        if self.prefix_len < 0:
+            raise ValueError("prefix_len must be nonnegative")
+        if action is BridgeAction.REJECT:
+            if self.prompt is not None:
+                raise ValueError("REJECT bridge results cannot carry a prompt")
+        elif self.prompt is None:
+            raise ValueError(f"{action.value} bridge results require a prompt")
+        if self.prompt is not None and self.prefix_len > len(self.prompt.token_ids):
+            raise ValueError("prefix_len must not exceed the rendered prompt length")
+        object.__setattr__(self, "diagnostics", tuple(self.diagnostics))
 
 
 class KimiVLRenderer:
@@ -85,6 +128,66 @@ class KimiVLRenderer:
     def render_prompt(self, messages: Sequence[Mapping[str, Any]]) -> tuple[int, ...]:
         """Return the prompt token ids for ``messages`` as a tuple."""
         return tuple(self.render(messages).token_ids)
+
+    def bridge(
+        self,
+        previous_prompt_ids: Sequence[int],
+        previous_completion_ids: Sequence[int],
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        allow_full_render: bool = False,
+    ) -> BridgeResult:
+        """Prove that a new prompt extends the original sampled token history.
+
+        The new prompt is rendered once through the same pure-Python family
+        encoder. ``EXTEND`` requires both a sampled family stop token and an
+        exact ``previous_prompt + previous_completion`` prefix. Divergent
+        histories may start a fresh ``FULL_RENDER`` branch only when explicitly
+        permitted. Unterminated histories are always rejected because their
+        partial assistant turn is not a trustworthy bridge. No token is
+        synthesized to repair a rejected history.
+        """
+        previous_prompt = tuple(previous_prompt_ids)
+        previous_completion = tuple(previous_completion_ids)
+        if not previous_prompt:
+            raise ValueError("previous_prompt_ids must be nonempty")
+        if not previous_completion:
+            raise ValueError("previous_completion_ids must be nonempty")
+        rendered = self.render(messages)
+        previous = (*previous_prompt, *previous_completion)
+        candidate = rendered.token_ids
+        prefix_len = 0
+        for previous_id, candidate_id in zip(previous, candidate, strict=False):
+            if previous_id != candidate_id:
+                break
+            prefix_len += 1
+
+        if previous_completion[-1] not in self.stop_token_ids:
+            return BridgeResult(
+                action=BridgeAction.REJECT,
+                prompt=None,
+                prefix_len=prefix_len,
+                reason="previous completion has no sampled family stop token",
+            )
+        if prefix_len == len(previous):
+            return BridgeResult(
+                action=BridgeAction.EXTEND,
+                prompt=rendered,
+                prefix_len=prefix_len,
+            )
+        if allow_full_render:
+            return BridgeResult(
+                action=BridgeAction.FULL_RENDER,
+                prompt=rendered,
+                prefix_len=0,
+                reason=f"token prefix diverged at offset {prefix_len}; starting a new branch",
+            )
+        return BridgeResult(
+            action=BridgeAction.REJECT,
+            prompt=None,
+            prefix_len=prefix_len,
+            reason=f"token prefix diverged at offset {prefix_len}",
+        )
 
     def detokenize(self, token_ids: Sequence[int]) -> str:
         """Map sampled token ids back to text via the wrapped tokenizer."""

@@ -16,8 +16,10 @@ logprob/advantage/mask alignment are preserved; chunking is not a bitwise
 parity claim.
 
 Fixed evaluation uses a dedicated-iterator 16-problem snapshot before training,
-every eight updates, and at the final version. In fixed-batch mode the same 16
-problems are reused, so this is train-fit evidence, not held-out generalization.
+every eight updates, and at the final version. By default, fixed-batch mode
+reuses the same 16 problems for train-fit evidence. ``held_out_evaluation=True``
+instead selects a disjoint, normalized-content-deduplicated window after the
+training window in the same deterministic candidate pool.
 The AdamW learning rate defaults to 1e-5 and stays constant
 through ``min_lr_ratio=1.0``.
 
@@ -152,6 +154,7 @@ def make_kimi_openmath16_config(
     rollout_timeout_seconds: float = DEFAULT_ROLLOUT_TIMEOUT_SECONDS,
     num_loss_chunks: int = 8,
     fixed_batch: bool = False,
+    held_out_evaluation: bool = False,
     colocate_generators: bool = False,
     colocated_gpu_memory_utilization: float = DEFAULT_COLOCATED_GPU_MEMORY_UTILIZATION,
     trainer_gpus: int = 2,
@@ -201,6 +204,9 @@ def make_kimi_openmath16_config(
             default derives 2 for stream mode and 16 for fixed-batch mode.
         fixed_batch: opt into one unique 16-prompt set reused with fresh
             rollouts on every update. False preserves the stream/cursor path.
+        held_out_evaluation: when True, evaluate on the disjoint window directly
+            after the training window in the same seeded, content-deduplicated
+            candidate pool. False preserves the existing train-fit evaluation.
         max_concurrent_rollout_groups: bounded prompt-group fan-out per step.
         rollout_timeout_seconds: shared function-environment and HTTP request
             deadline, covering queueing plus long generation. The default is
@@ -243,6 +249,25 @@ def make_kimi_openmath16_config(
         ckpt_subdir=ckpt_subdir,
         base_url=base_url,
     )
+    train_samples = num_prompts_per_step if fixed_batch else 128
+    evaluation_samples = num_prompts_per_step if fixed_batch else 16
+    train_dataset_kwargs = {
+        "seed": 0,
+        "max_samples": train_samples,
+        "max_prompt_chars": 4096,
+    }
+    evaluation_dataset_kwargs = {
+        "seed": 0,
+        "max_samples": evaluation_samples,
+        "max_prompt_chars": 4096,
+    }
+    if held_out_evaluation:
+        scan_rows = 1024
+        train_dataset_kwargs["scan_rows"] = scan_rows
+        evaluation_dataset_kwargs.update(
+            scan_rows=scan_rows,
+            offset=train_samples,
+        )
     environment = FunctionEnvConfig(
         dataset=OPENMATH_DATASET_PATH,
         rollout_fn=ROLLOUT_FN_PATH,
@@ -252,11 +277,7 @@ def make_kimi_openmath16_config(
         # Stream mode reserves 128 prompts. Fixed mode deliberately makes the
         # training set exactly one reusable batch; empty-step accounting never
         # relies on silently drawing replacement prompts from another batch.
-        dataset_kwargs={
-            "seed": 0,
-            "max_samples": num_prompts_per_step if fixed_batch else 128,
-            "max_prompt_chars": 4096,
-        },
+        dataset_kwargs=train_dataset_kwargs,
     )
     return RLConfig(
         model=base.model.model_copy(update={"ep": trainer_gpus}),
@@ -321,12 +342,8 @@ def make_kimi_openmath16_config(
         ),
         evaluation=EvaluationConfig(
             dataset=OPENMATH_DATASET_PATH,
-            dataset_kwargs={
-                "seed": 0,
-                "max_samples": num_prompts_per_step if fixed_batch else 16,
-                "max_prompt_chars": 4096,
-            },
-            sample_count=num_prompts_per_step if fixed_batch else 16,
+            dataset_kwargs=evaluation_dataset_kwargs,
+            sample_count=evaluation_samples,
             interval=8,
             before_training=True,
         ),

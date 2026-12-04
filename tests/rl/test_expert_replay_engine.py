@@ -40,8 +40,8 @@ Expected production surface:
 
 Scope limits (deliberate): the fake superclass proves orchestration and
 cleanup contracts only; real GPU numerics of the replayed forward/backward
-stay on the GPU dev node (``tests/rl/test_expert_replay_router.py`` owns the router
-numerics, Task 3 passed there).
+stay on the GPU dev node
+(``tests/rl/test_expert_replay_router.py`` owns the router numerics).
 """
 
 from __future__ import annotations

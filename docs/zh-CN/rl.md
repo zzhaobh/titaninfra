@@ -1,183 +1,266 @@
-# 原生 RL（GRPO）
+# 原生 RL（GRPO 与 PPO）
 
 [English](../en/rl.md) · [README](../../README.zh-CN.md) · [API 参考](api.md) · [训练指南](training.md)
 
-**1.2.0 新增。** TitanInfra 发布首个原生 RL 模块：以 message 为核心、严格同步的
-GRPO 训练器。它是 `titaninfra.rl` 下的独立公开 API——复用与 Pretrain/SFT/CPT
-相同的 `ModelConfig` 和 `TrainConfig`，但拥有独立的 trainer facade 和独立的
-rollout/update 运行时。根包 `titaninfra` 不会 re-export RL 名称，RL 也没有单独的
-pip extra：它与主包一同发布。
+**1.3.0 新增。** `titaninfra.rl` 下的原生 RL 模块从 1.2.0 的严格同步单轮
+GRPO trainer 扩展为一套以 message 为核心的 RL 栈：有界多轮环境、
+critic-free PPO、on-policy 与重叠流水线调度、指令遵循 gym、项目自有的任务
+gym，以及可选的独立 CPU 环境 actor。它仍是独立的公开 API：复用与
+Pretrain/SFT/CPT 相同的 `ModelConfig` 与 `TrainConfig`，根包
+`titaninfra` 不 re-export RL 名称，也没有单独的 pip extra。
 
 ```python
-from titaninfra.rl import RLConfig, RLTrainer, RLResult, GRPOConfig
+from titaninfra.rl import RLConfig, RLTrainer, RLResult, GRPOConfig, PPOConfig
 ```
 
-本 release 刻意保持窄支持面。它用一套原生、全类型化的 recipe 接口取代了 legacy
-externally backed RL engine，并在下文明确定义支持矩阵。专门的门禁会拒绝非法组合，
-但配置能够成功构造并不代表未记录的特性也受到支持。
+本 release 的支持范围刻意保持较窄。专门的校验器会拒绝非法组合，但成功构造
+配置并不等于未文档化的特性受支持——经过验证的矩阵在下文明确列出。
 
-## Quick Start
+## 快速开始
 
-仓库中提供两个完整 recipe：
+仓库中提供完整 recipe。它们都可安全导入：导入 recipe 模块或调用其工厂不
+做任何 I/O、不启动服务、不触碰 GPU，只构造并校验冻结的 `RLConfig`。这是
+CPU 上唯一支持的路径——真实训练需要 GPU（见支持矩阵与运行时环境）。
 
-| Recipe | 说明 |
+| Recipe | 展示内容 |
 |---|---|
-| [examples/rl/kimi_math.py](../../examples/rl/kimi_math.py) | 最小 GRPO 运行：来自 GSM8K 风格数学 prompt 的小规模 group、frozen-policy 预检，以及完整的 strict-native 一致性配置。 |
-| [examples/rl/kimi_openmath16.py](../../examples/rl/kimi_openmath16.py) | 更宽的 recipe：更大的 sibling group 与并发 rollout group、分块 lm_head+loss、预检与周期性 frozen-policy 评估，以及可选诊断。 |
-
-两者都提供无参 `build_config()` 工厂。导入任一示例或调用 `build_config()`
-不会执行任何 I/O、不会启动服务，也不会触碰 GPU；它只会构造并校验冻结的
-`RLConfig`。这就是 CPU 环境下支持的全部能力：**在仅 CPU 的机器上，
-你只能构造和校验配置。** 真实训练需要 GPU（见下文的运行时环境）。
+| [examples/rl/kimi_math.py](../../examples/rl/kimi_math.py) | 最小单轮 GRPO：GSM8K 风格数学 prompt 的小组采样、冻结策略 preflight、完整 strict-native 一致性配置。 |
+| [examples/rl/kimi_openmath16.py](../../examples/rl/kimi_openmath16.py) | 更宽的单轮 GRPO：更大的 sibling 组与并发 rollout 组、chunked lm_head+loss、preflight 与周期冻结策略评估、可选诊断。 |
+| [examples/rl/kimi_math16.py](../../examples/rl/kimi_math16.py) | 每个 prompt 十六个 sibling，两个单卡 vLLM 副本（四卡拓扑）。 |
+| [examples/rl/kimi_qa.py](../../examples/rl/kimi_qa.py) | 单轮抽取式 QA：固定 revision 的 SQuAD train 样本，确定性 EM/F1 奖励。 |
+| [examples/rl/kimi_tool_math.py](../../examples/rl/kimi_tool_math.py) | 有界两轮消息环境：严格 JSON calculator 工具、逐 sibling 的第二轮、每个 rollout 一条连续训练样本。 |
+| [examples/rl/kimi_gsm8k_tool.py](../../examples/rl/kimi_gsm8k_tool.py) | 同样的两轮工具契约，数据为固定 revision 的 GSM8K calculator 标注任务。 |
+| [examples/rl/kimi_search_qa.py](../../examples/rl/kimi_search_qa.py) | 两轮本地词法检索，数据为固定 revision 的 SQuAD 可回答样本，确定性 QA 奖励。 |
+| [examples/rl/kimi_rl_gym.py](../../examples/rl/kimi_rl_gym.py) | 项目自有确定性任务 gym（arithmetic、local search、decimal arithmetic、leg counting、word sorting），一个类型化配置。 |
+| [examples/rl/kimi_ppo.py](../../examples/rl/kimi_ppo.py) | critic-free PPO（`advantage_estimator="batch_mean"`）：只替换算法臂的 tool-math recipe。 |
+| [examples/rl/kimi_if.py](../../examples/rl/kimi_if.py) | IF gym 上的指令遵循 PPO：单轮或三轮对话，逐轮累计约束计分。 |
 
 ```python
 from examples.rl.kimi_math import build_config
+from titaninfra.rl import RLTrainer
 
-config = build_config()  # recipe 参数：dump folder、server URL 等
+config = build_config()  # 或 make_kimi_*_config(dump_folder=..., ckpt_subdir=...)
 trainer = RLTrainer(config=config, hf_ckpt_path="/models/Kimi-VL-A3B")
 result = trainer.run()
 ```
 
-构造 `RLTrainer` 没有任何副作用；`run()` 会校验 recipe、装配 Monarch 运行时、
-执行严格同步的 step 循环，并返回 `stage="rl"` 的 `RLResult`，其中包含
-checkpoint/run 目录、manifest 路径、已提交的 optimizer 更新数和最终 policy
-version。每次运行还会把 resolved-config 记录和 manifest（逐步的
-accepted/excluded/pending 闭包与失败统计）写入运行目录。
+构造 `RLTrainer` 无副作用；`run()` 校验 recipe、provision Monarch 运行时、
+执行配置的调度，并返回 `RLResult`（`stage="rl"`、checkpoint/run 目录、
+manifest 路径、已提交 optimizer update 数和最终 policy version）。每次运行
+还会在 run 目录写入 resolved-config 记录和带逐步
+accepted/excluded/pending 闭包与失败计数的 manifest。
 
-## 配置结构
+## 配置形状
 
-`RLConfig` 是唯一的根 recipe。`RLConfig.model` 与 `RLConfig.train` 正是
-Pretrain、SFT、CPT 使用的那两个 `ModelConfig`/`TrainConfig` 类——不存在
-RL 专属副本，也不做字段翻译。其余 section 都是小型冻结 Pydantic 模型
-（`extra="forbid"`），拼错或不支持的字段会在构造时直接报错：
+`RLConfig` 是唯一的根 recipe。`RLConfig.model` 与 `RLConfig.train` 就是
+Pretrain、SFT、CPT 使用的同一组 `ModelConfig`/`TrainConfig` 类——没有
+RL 专用副本，也没有字段翻译。其余 section 是冻结的小型 Pydantic 模型
+（`extra="forbid"`），拼错或不支持的字段在构造时即失败：
 
 | Section | 作用 |
 |---|---|
-| `algorithm`（`GRPOConfig`） | group size、每次更新 prompt 数、clip、`kl_coef`、advantage 归一化、loss 归约方式。 |
-| `environment`（`FunctionEnvConfig`） | prompt 数据集与 rollout 函数的可信 import 路径，以及轮次/token 预算。 |
-| `rubric`（`FunctionRubricConfig`） | reward 函数的可信 import 路径。 |
-| `rollout`（`RolloutConfig`） | 采样点、prompt/response token 预算、logprob 模式、seed。 |
-| `resources`（`MonarchConfig`） | trainer/generator GPU 数量、rollout worker、并发、device id、可选共置。 |
-| `generator`（`VLLMConfig`） | 原生 vLLM generate server：URL、采样镜像、server 上下文、prefix caching。 |
+| `algorithm`（`GRPOConfig` \| `PPOConfig`） | 类型化 union：组相对 GRPO 或 critic-free batch-mean PPO。组大小、每次更新 prompt 数、clip、`kl_coef`、优势归一化、loss reduction。 |
+| `environment`（类型化 union） | `FunctionEnvConfig`（可信数据集/rollout 导入路径，单轮）、`MessageEnvironmentConfig`（有界 N 轮消息环境）、`RLGymEnvironmentConfig`（项目任务 gym）、`IFEnvironmentConfig`（指令遵循 gym）或 `ActorEnvironmentConfig`（消息环境运行在独立 CPU 环境 actor 上）。 |
+| `rubric`（`FunctionRubricConfig` \| `CompositeRubricConfig`） | 可信奖励函数导入路径，或带加权逐 sibling 项与可选组评分器的组合 rubric。 |
+| `rollout`（`RolloutConfig`） | 采样点、prompt/response token 预算、logprob 模式、种子。 |
+| `resources`（`MonarchConfig`） | trainer/generator GPU 数、rollout worker 数、并发、设备 id、可选同卡部署。 |
+| `generator`（`VLLMConfig`） | 原生 vLLM generate server：URL、采样镜像、服务上下文、prefix caching。 |
 | `weights`（`VLLMWeightConfig`） | trainer 与 generator 之间的权重传输后端与 dtype。 |
-| `schedule`（`SyncConfig`） | 严格同步调度标记与空步预算。 |
-| `stability`（`StabilityConfig`） | 一致性门模式与阈值（recipe 必须显式写出）。 |
-| `rollout_test` / `evaluation` | 可选的 frozen-policy 预检与周期性固定样本评估；默认 `None`。 |
-| `diagnostics`（`DiagnosticsConfig`） | 可选的重诊断产物；标量指标与样本身份始终记录。 |
+| `schedule`（`SyncConfig` \| `PipelinedConfig`） | 严格同步步、on-policy DCP-save 重叠（age 0）或有界 age-one lookahead。 |
+| `stability`（`StabilityConfig`） | 一致性门模式与阈值（recipe 必须显式声明）。 |
+| `rollout_test` / `evaluation` | 可选冻结策略 preflight 与周期固定样本评估；默认为 `None`。 |
+| `diagnostics`（`DiagnosticsConfig`） | 可选重产物；标量指标与样本身份始终记录。 |
 
-## 函数式环境与 rubric
+每个 recipe 都满足 `num_prompts_per_step × group_size =
+train.global_batch_size`。`train.steps` 是跨运行的总 optimizer update
+目标；`RLResult.steps` 统计本次调用提交的 update 数。
 
-环境是函数式的，而不是基于类：可信数据集 import 路径产出 `Sample` 记录
-（messages 加 metadata），可信 rollout 函数把每个样本变成单轮 completion。
-rubric 是可信 reward 函数 import 路径，为每个 rollout 打分。两者都是符合严格
-模式的 `module:attribute` import 路径，因此 recipe 会显式指名其代码，resolved
-config 也会如实记录。
+## 算法：GRPO 与 critic-free PPO
 
-`environment.max_turns` 必须为 `1`：本 release 的环境严格单轮。多轮循环、
-tool-use agent 轨迹和环境状态都不在支持范围内。
+`GRPOConfig` 保持 1.2.0 语义：组相对优势、`group_size >= 2`、
+`kl_coef=0`、`loss_reduction="token_mean"`。
 
-`environment.dataset_mode` 默认是 `stream`：每次更新消费新 prompt，resume 按
-唯一样本游标跳过已消费数据。显式 `fixed_batch` 则让同一批
-`num_prompts_per_step` 个唯一样本在每次更新时重新 rollout，resume 不再跳过
-固定题集。`num_prompts_per_step × group_size = train.global_batch_size`。
-重复 prompt 但重新生成 completion 不等于对旧 completion 做 off-policy 回放。
-fixed-batch 是 train-fit/过拟合诊断模式，其 preflight 必须使用完全相同的
-batch size。OpenMath 的 `build_config()` 固定 16 题，每题生成 16 个回答；
-独立的 held-out 评估必须使用不相交的 problem ID 集合。
+`PPOConfig(name="ppo", advantage_estimator="batch_mean")` 是第二个类型化
+算法臂，显式 **critic-free**：在整个 pre-DP 训练批上计算一个总体均值/标准差
+基线（ddof=0，缩放 `max(std, advantage_epsilon)`），没有 value model、
+GAE、value loss 或 KL 参考策略字段。不可训练组在估计前即被排除，基础设施
+失败永远不会污染全局基线；组内零方差而全批有方差的批仍然可采纳。loss 与
+GRPO 共用同一套上游 ratio + 对称 PPO clip；`PPOConfig` 允许
+`group_size >= 1`。
+
+## 环境：函数、消息、gym 与环境 actor
+
+- **函数环境**（`FunctionEnvConfig`）：可信数据集与 rollout 导入路径产生
+  单轮 completion，`max_turns` 必须为 `1`。
+- **消息环境**（`MessageEnvironmentConfig`）：可信的逐 sibling 环境工厂
+  驱动有界 N 轮循环。`max_turns` 是 `[1, 8]` 内的严格整数（默认 2；
+  bool/float/字符串/越界值均为校验错误）。后续轮次通过 renderer 的 token
+  桥接扩展同一条 rollout：一个 rollout 就是一条连续训练样本，每个
+  assistant span 保留原始 token、行为 logprob 与 loss mask，环境/用户增量
+  被 mask。已验证的公开 recipe 是固定的两轮 calculator/GSM8K/本地检索
+  工具与 IF gym 的一/三轮固定对话；超出这些的任意多轮或工具 agent 工作流
+  不在本 release 的验证支持范围内。
+- **RLGym**（`RLGymEnvironmentConfig`）：项目自有确定性任务 gym，五个类型化
+  任务配置（`arithmetic`、`search`、`decimal_arithmetic`、`leg_counting`、
+  `word_sorting`）。任务由种子程序化生成——无外部注册表、下载或 LLM 评判。
+  `gym.size` 必须等于 `algorithm.num_prompts_per_step`。
+- **IF gym**（`IFEnvironmentConfig`）：确定性指令遵循任务，见下方专节。
+- **环境 actor**（`ActorEnvironmentConfig`）：显式 opt-in
+  （`workers >= 1`），把消息环境 session 调度到独立的 CPU actor mesh 而非
+  内联在 rollout worker 中。环境生命周期、超时、取消与幂等 close 按 session
+  管理；不占用 trainer GPU。默认仍是内联、零 env mesh。RLGym 路径在 actor
+  臂上被拒绝。
+
+## 调度：同步、age-0 DCP-save 重叠、age-1 lookahead
+
+- `SyncConfig`（默认）：1.2.0 的严格同步事务——每个已提交 optimizer
+  update 都会让 rollout 静止、经 NCCL 发布权重、逐副本验证，并关闭一个 DCP
+  checkpoint 屏障。
+- `PipelinedConfig(max_policy_age=0, overlap="dcp_save")`：on-policy
+  流水线。下一批的 rollout 只与上一 commit 的 DCP checkpoint 保存重叠；
+  训练从不与保存重叠，也绝不会在未发布的策略下生成。
+- `PipelinedConfig(max_policy_age=1, overlap="train")`：有界 age-one
+  调度。一个提交中批次外加恰好一个 lookahead rollout 在当前训练窗口内
+  运行；老化批次仅当算法臂显式声明
+  `off_policy_correction="ppo_clip"` 时才被接纳——该声明表示已验证的
+  PPO ratio/clip 会校正老化批次，绝不是新的 loss 项。逐 rollout 的 age 在
+  消费时校验；过期、未来或混合版本的批次会大声失败。
+
+这不是通用异步 RL：没有超过 1 的 policy age，没有 wait/drop 陈旧策略，
+没有部分 rollout，也没有异步权重传输。age-0 调度已对 GRPO 与 PPO 完成
+真机验证；age-1 调度仅对 PPO 完成真机验证（GRPO age-1 仍只是离线契约）。
+公开示例使用 `SyncConfig`；流水线通过类型化 schedule 配置选择。
 
 ## Message、token 与 logprob 路径
 
-RL 全链路以 message 为核心。Prompt 是 TitanInfra rich messages；`renderer`
-记录原生 family 模板（`kimi_vl`），并与 SFT 共享原生 prompt 渲染契约。
-Completion token ID 与 behavior logprob 始终保持生成时的原值，训练样本桥接层
-绝不会从解码文本重建它们。Token 预算同时约束训练路径（`train.seq_len` 覆盖
-`max_prompt_tokens + max_response_tokens`）和服务路径（vLLM server 上下文必须
-覆盖同一预算）。
+RL 端到端以 message 为核心。Prompt 是丰富的 TitanInfra message；
+`renderer` 记录原生家族模板（`kimi_vl`），与原生 SFT prompt 渲染契约共享。
+Completion 的 token ID 与行为 logprob 保持原始生成值：训练样本桥接从不从
+解码文本重建它们。多轮 rollout 中后续轮次经 renderer 的 EXTEND 动作桥接，
+历史 assistant token 恰好出现一次，每轮携带一个 policy version。token 预算
+在训练路径（`train.seq_len` 覆盖 `max_prompt_tokens +
+max_response_tokens`）与服务路径（vLLM 服务上下文覆盖同一预算）上都被强制。
 
-唯一支持的采样点是 `temperature=1, top_p=1, top_k=0` 加 processed logprobs，
-rollout 配置与 vLLM server 配置必须一致。Token provenance 会被显式保留，
-processed behavior logprob 不被假定为与训练侧重算值逐位一致，可选 ULP observer
-负责测量这种差异。GRPO loss 基于原始 token 在训练侧 logits 上计算，behavior
-logprob、advantage 与 loss mask 按 token 对齐。
+唯一支持的采样点是 `temperature=1, top_p=1, top_k=0` 加处理后 logprob，
+在 rollout 配置与 vLLM server 配置上一致强制。token 来源显式保留；处理后
+行为 logprob 不被假设与 trainer 重算值逐位一致，可选的 ULP observer 度量
+该差异。loss 由训练侧 logits 在原始 token 上计算，行为 logprob、优势与
+loss mask 逐 token 对齐。
 
 ## 运行时：Monarch、vLLM、NCCL 权重与 DCP 事务
 
-运行时在同一 NCCL world 上分为两侧：
+运行时在同一 NCCL world 上有两侧：
 
-- **Trainer 侧。** 模型在 FSDP 下训练并使用 expert parallelism；支持拓扑为
-  TP=PP=CP=1，EP=2（两卡）或 EP=4（四卡）。每次提交的 optimizer 更新都会
-  闭合一个同步事务：rollout 静默化（quiesce），trainer 通过 NCCL 把更新后的
-  权重发布给每个 vLLM replica（`weights.backend="nccl"`，bfloat16 传输），
-  每个 replica 校验已发布版本，并在新版本准入任何行为 rollout 之前，用
-  born-fresh probe 对服务中的权重做一次探测 rollout。
-- **Generator 侧。** 每个 generator GPU 上一个单卡 vLLM replica，通过原生
-  generate-server 接口服务 rollout。默认静态调度下，trainer 与 generator
-  GPU 是不相交的集合。
-- **Checkpoint。** 每次提交更新同时写入 DCP checkpoint。恢复按已提交屏障
-  （committed barrier）设计：`train.ckpt_interval` 必须为 `1`，
-  `train.async_checkpoint` 必须为 `"disabled"`。Resume 兼容性仍是验证边界，
-  不支持两 rank 到四 rank 的 optimizer reshard。
+- **Trainer 侧。** 模型在 FSDP + 专家并行下训练；支持的拓扑是 TP=PP=CP=1、
+  EP=2（两 rank）或 EP=4（四 rank）。每个已提交 optimizer update 关闭一个
+  同步事务：rollout 静止，trainer 经 NCCL 把更新后的权重发布到每个 vLLM
+  副本（`weights.backend="nccl"`，bfloat16 传输），每个副本验证已发布版本，
+  born-fresh probe 对服务中权重做探测后，新 policy version 下的行为 rollout
+  才被接纳。
+- **Generator 侧。** 每个 generator GPU 一个单卡 vLLM 副本，通过原生
+  generate-server 接口提供 rollout。多轮 session 是粘性的：session 首个
+  请求获取一个副本，后续轮次复用它。`resources.rollout_workers > 1` 时，
+  确定性组路由把每个 rollout 组分配到一个 worker；worker 错误绝不故障转移。
+  默认静态调度下 trainer 与 generator GPU 是不相交集合。
+- **Checkpoint。** 每个已提交 update 同时写 DCP checkpoint。恢复按
+  committed barrier 设计：`train.ckpt_interval` 必须为 `1`，
+  `train.async_checkpoint` 必须为 `"disabled"`。恢复时引擎还原
+  model/optimizer/scheduler/RNG 状态，运行 sidecar 还原数据游标与计数器，
+  trainer 在新 rollout 前重新发布已提交版本。恢复兼容性仍是校验边界；两
+  rank 到四 rank 的 optimizer resharding 不支持。
+
+## 指令遵循 gym（兼容 IFEval/MultiIF）
+
+`titaninfra.rl.if_gym` 提供确定性的项目自有指令遵循任务，以及固定 revision
+的公开 IFEval 与 Multi-IF 数据集适配器：
+
+- **25 个可验证指令 ID。** 检查器注册表覆盖官方 IFEval 注册表的全部活跃
+  ID（`keywords:*`、`language:*`、`length_constraints:*`、
+  `detectable_content:*`、`detectable_format:*`、`combination:*`、
+  `startend:*`、`change_case:*`、`punctuation:*`）。kwargs 严格校验；未知
+  ID、畸形 kwargs、校验器异常与非有限奖励都会大声失败——绝不会变成对模型
+  不利的奖励。`language:response_language` 检查使用轻量的 `langdetect`
+  包并固定种子（安装 `data` extra 或 `langdetect>=0.1.9`）。
+- **数据来源。** 项目自有的内置 fixture（单轮与三轮）随仓库发布。IFEval
+  适配器固定 revision `966cd89545d6b6acfd7638bc708b98261ca58e84`
+  （541 行，Apache-2.0）；Multi-IF 适配器固定 revision
+  `0ab97ce0b45c7f57772e8ba2ac1616f4b00bd3aa`（4,501 行，
+  **CC-BY-NC-2.0**）。外部行只校验、绝不静默过滤；train/held-out 划分按
+  归一化内容摘要确定，绝不重叠。Multi-IF 数据**不随源码 vendored**——
+  适配器在运行时下载固定 revision，其非商业许可约束你的使用。
+- **逐轮累计计分。** 每个 assistant 轮次按该轮自身的累计约束列表评分；
+  rollout 标量是已尝试加缺失轮次中满足的约束实例比例，逐轮通过率在
+  breakdown 中单独报告。部分 rollout 中未尝试的轮次按失败计；基础设施
+  失败永远不得奖励。
+- **轮次预算。** `IFGymConfig.source` 选择对话形状：
+  `builtin_single`/`ifeval` 为单轮，`builtin_multi`/`multi_if` 在有界消息
+  环境下运行三轮对话。
 
 ## 支持矩阵
 
-下表是 1.2.0 RL release 的支持范围，不表示其他组合可用：
+下表是 1.3.0 RL release 的支持范围，不构成对其他组合的许诺：
 
 | 维度 | 本 release 支持 |
 |---|---|
-| 模型 | `kimi_k2_7/Kimi-VL-A3B`（固定的上游配置） |
+| 模型 | `kimi_k2_7/Kimi-VL-A3B`（固定上游配置；Kimi recipe 只是示例——核心 API 模型无关，但其他模型没有已验证的 renderer/weight adapter） |
 | 并行 | TP=PP=CP=1；FSDP 之上 EP=2 或 EP=4 |
-| 拓扑 | 默认 trainer/generator GPU 静态不相交；4 trainer + 4 generator 共置为 **opt-in**（`resources.colocate_generators=True`） |
-| 算法 | 同步、单轮 GRPO |
-| 优化器 | AdamW，fp32 master weights 与 fp32 optimizer state |
+| 拓扑 | 默认 trainer/generator GPU 静态分离；4 trainer + 4 generator 同卡为 **opt-in**（`resources.colocate_generators=True`） |
+| 算法 | 同步 GRPO；critic-free PPO（`batch_mean`）——无 actor-critic PPO、GAE 或 value model |
+| 环境 | 单轮函数环境；有界 N 轮消息环境（`max_turns` 1–8），含固定两轮工具 recipe 与 IF gym 对话；RLGym；IF gym；可选 CPU 环境 actor |
+| 调度 | `SyncConfig`；`PipelinedConfig` age 0 `dcp_save`；age 1 `train` 需 `off_policy_correction="ppo_clip"`（PPO 已真机验证；GRPO age-1 仅为离线契约） |
+| 优化器 | AdamW，fp32 master 权重与 fp32 optimizer state |
 | Loss | `kl_coef=0`，`loss_reduction="token_mean"` |
 | 采样 | `temperature=1`、`top_p=1`、`top_k=0` |
 | 一致性 | 仅 `stability.mode="strict_native"` |
-| Checkpoint | `ckpt_interval=1`，`async_checkpoint="disabled"` |
+| Checkpoint | `ckpt_interval=1`，`async_checkpoint="disabled"`，committed-barrier DCP 恢复 |
 
-其他一切——多轮或 agentic 训练、prefill/decode（PD）分离、异步 RL 调度、
-其他模型与其他优化器——**都不在本 release 已验证的支持范围内**。不要把配置
-成功构造视为支持证据。我们也不承诺该模块的任何收敛速度或性能水平；公开
-recipe 是用于验证契约的有界配置。
+其余一切——actor-critic PPO、多轮 expert replay、prefill/decode（PD）
+分离、超过 1 的 policy age、worker 或 generator 故障转移、跨节点路由、
+LLM 评判 rubric、环境 actor 上的 RLGym、固定 recipe 之外的任意多轮/工具
+agent 工作流、其他模型与其他优化器——都在本 release 的验证支持范围之外。
+不要从成功构造的配置推断支持。我们也不承诺任何收敛速度或性能水平；公开
+recipe 是用于检验契约的有界配置。
 
-## Expert replay（experimental，默认关闭）
+## Expert replay（实验性，默认关闭）
 
-`GRPOConfig.expert_replay` 可以捕获并重放 vLLM 返回的 MoE routed-expert
-决策，且固定绑定 `kimi_k2_7/Kimi-VL-A3B` 架构。它严格属于 experimental，
-默认关闭，并要求 generator 开启 prefix caching。请勿在其上构建生产工作流。
+`GRPOConfig.expert_replay` 捕获并可重放 vLLM 返回的 MoE 路由专家决策，
+固定于 `kimi_k2_7/Kimi-VL-A3B` 架构。它严格实验性、默认关闭，且仅在单轮
+同步 GRPO 下完成过验证；启用它要求 generator 开启 prefix caching。配置
+校验器拒绝它与消息环境和流水线调度组合；其他组合属于未验证而非受支持。
+不要在其上构建生产工作流。
 
 ## 诊断边界
 
-训练标量指标与样本身份始终记录且无法关闭。其余重诊断都通过
-`DiagnosticsConfig` 可选开启：
+训练标量指标与样本身份始终记录，无法关闭。更重的产物通过
+`DiagnosticsConfig` 显式 opt-in：
 
-- `record_rollouts` 持久化完整原始 rollout JSONL（全文、token id、behavior
-  logprobs）。默认关闭；不请求就绝不会创建该文件。
-- 针对服务权重的 weight ULP 证据按 tensor 有界采样；它是关于权重传输的
-  证据，不是逐位一致的证明。
-- `logprob_ulp` 基于已有训练 logits 重算逐 token logprobs 用于 ULP 诊断；
-  它不改变训练数学。
-- 分块 lm_head+loss（`num_loss_chunks > 1`）用于控制激活内存，同时保持全局
-  token-mean 归一化；分块不是逐位一致的声明。
-- 周期性 frozen-policy 评估在固定样本快照上报告带 bootstrap 区间的 reward。
-  它是当前 policy 下的 train-fit 证据，不是留出集泛化能力，也绝不会推进
-  训练数据游标。
+- `record_rollouts` 持久化完整原始 rollout JSONL（全文、token id、行为
+  logprob）。默认关闭，不请求则绝不创建该文件。
+- 针对服务中权重的 weight ULP 证据按 tensor 有界采样；它是关于传输的证据，
+  不是逐位一致证明。
+- `logprob_ulp` 用现有训练 logits 重算逐 token logprob 做 ULP 诊断；不改变
+  训练数学。
+- chunked lm_head+loss（`num_loss_chunks > 1`）在保持全局 token-mean 归一
+  的同时约束激活显存；chunking 不是逐位一致声明。
+- 周期冻结策略评估在固定样本快照上报告带 bootstrap 区间的奖励。它是当前
+  策略下的 train-fit 证据，不是 held-out 泛化，也绝不推进训练数据游标。
 
 ## 运行时环境
 
 RL 运行需要完整 GPU 依赖栈：
 
-- 公开 [Dockerfile](../../Dockerfile) 提供已验证的基础运行时：Ubuntu 24.04
-  上的 CUDA 13.2 + cuDNN、Python 3.12，以及固定的 TorchTitan revision
-  `3f967b109edc0c3653fd5a7c82152636a0cb6cdd`（已核实包含本模块依赖的上游
-  `torchtitan.rl` 包和原生 LoRA checkpoint 类型映射）。
+- 公开 [Dockerfile](../../Dockerfile) 提供已验证的基础运行时：CUDA 13.2 +
+  cuDNN（Ubuntu 24.04）、Python 3.12，以及固定 TorchTitan revision
+  `3f967b109edc0c3653fd5a7c82152636a0cb6cdd`（已验证包含上游
+  `torchtitan.rl` 包与原生 LoRA checkpoint 类型映射）。
 - [docker/titaninfra-full.Dockerfile](../../docker/titaninfra-full.Dockerfile)
   在此基础上定义完整上游 GPU 环境：PyTorch 2.15、vLLM 0.33.x、
   torchmonarch 0.7.0、DeepEP、FlashMLA 与 MosaicML Streaming。该镜像只是
-  构建定义；在你的 GPU 上构建并验证它是使用者的责任——仓库不发布预构建或
-  预先验证过的镜像。
-- RL 没有 pip extra。请勿安装额外 extras；与 Pretrain/SFT/CPT 使用相同的
-  `pip install --no-deps -e ".[data]"` 流程，vLLM 与 torchmonarch 按完整
-  Dockerfile 中的定义安装。
+  构建定义；构建并在你自己的 GPU 上验证是运维方的责任——本仓库不发布预
+  构建或预验证镜像。
+- 没有 RL pip extra。不要安装额外 extras；使用与 Pretrain/SFT/CPT 相同的
+  `pip install --no-deps -e ".[data]"` 流程，并按完整 Dockerfile 定义准备
+  vLLM 与 torchmonarch。
 
-共享的 `ModelConfig`/`TrainConfig` 字段见 [API 参考](api.md)，通用
-checkpoint/export 工作流见[训练指南](training.md)。
+共享 `ModelConfig`/`TrainConfig` 字段见 [API 参考](api.md)，通用
+checkpoint/导出流程见[训练指南](training.md)。

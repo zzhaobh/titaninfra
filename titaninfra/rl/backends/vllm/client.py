@@ -35,7 +35,7 @@ EOS, which is not in the extra stop ids, stop strings, or a ``length`` stop)
 carry no retention requirement.
 
 The response ``request_id`` echo is accepted verbatim or with the serving
-layer's ``generate-tokens-`` prefix (observed on the real serving node);
+layer's ``generate-tokens-`` prefix (observed on the real server);
 ``Completion.request_id`` always keeps the caller-supplied id.
 
 Cancelling the asyncio task awaiting ``generate`` does NOT abort the request

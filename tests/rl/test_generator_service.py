@@ -621,7 +621,7 @@ def _service_source_path() -> Path:
 
 def test_service_module_has_no_monarch_or_backend_imports():
     tree = ast.parse(_service_source_path().read_text(encoding="utf-8"), filename="generator.py")
-    banned = {"monarch", "vllm", "torch", "torchtitan", "torchstore"}
+    banned = {"monarch", "vllm", "torch", "torchtitan", "torchstore", "verl"}
     violations = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):

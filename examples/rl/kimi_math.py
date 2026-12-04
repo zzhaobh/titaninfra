@@ -20,6 +20,8 @@ consistency thresholds are stated explicitly.
 The Monarch topology pins 2 trainer GPUs + 1 generator GPU + 1 rollout worker
 on the explicit device ids ``("1", "2", "3")``; the dataset kwargs fix the
 GSM8K ``train`` split, seed 0, 4 samples and a 4096-character prompt budget.
+The explicit 1800-second startup budget covers a large DCP restore, fresh vLLM
+startup and committed-weight replay under one bounded provisioning phase.
 
 For live two-update smoke runs, ``make_kimi_math_config(smoke_sample_id=...)``
 keeps every model/train/algorithm field and swaps only the environment to the
@@ -77,6 +79,7 @@ KIMI_IM_END_TOKEN_ID = KIMI_VL_IM_END_TOKEN_ID
 _GROUP_SIZE = 2
 _NUM_PROMPTS_PER_STEP = 1
 _MAX_RESPONSE_TOKENS = 192
+KIMI_STARTUP_TIMEOUT_SECONDS = 1800.0
 
 # Smoke-mode invariants: one real pinned GSM8K train sample, repeated 16
 # times (two updates x one prompt per step, with headroom). The id is the
@@ -239,6 +242,7 @@ def make_kimi_math_config(
         generator_gpus=1,
         rollout_workers=1,
         max_concurrent_rollouts=_GROUP_SIZE * _NUM_PROMPTS_PER_STEP,
+        startup_timeout_seconds=KIMI_STARTUP_TIMEOUT_SECONDS,
         device_ids=("1", "2", "3"),
     )
     generator = VLLMConfig(

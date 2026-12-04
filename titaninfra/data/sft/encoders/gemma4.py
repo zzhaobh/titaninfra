@@ -16,7 +16,14 @@ Scope:
   previous model turn — a structural emit decision, not a char-scan)
 * thinking_intent.mode=on -> ``<|think|>`` injection (class A / PROTOCOL)
 * type_overrides["thinking"] down-weight via THINKING segment scale_factor
-* RL-ready: is_generation marks the last assistant turn
+* RL-ready: is_generation marks the last assistant turn. The RL generation
+  prompt itself is NOT this encoder's job — ``rl_prompt._rl_prompt_segments``
+  synthesizes the ``generation_prompt_for("gemma4")`` trailer
+  (``<|turn>model\\n``) for last-user rollout samples and clears encoder-side
+  is_generation flags first (gemma4's last-model-turn rule would otherwise
+  mark a middle turn and make the assembler cut early). The protocol-external
+  ``add_generation_prompt`` parameter formerly on ``encode`` was removed in
+  Phase 1 for exactly this reason.
 
 The wire formatters (``_format_*``, ``_strip_thinking``) are unchanged from
 the prior implementation — they were already byte-exact vs the gemma4 chat
@@ -343,7 +350,6 @@ class Gemma4Encoder:
         *,
         max_length: int | None = None,
         loss_config: dict | None = None,
-        add_generation_prompt: bool = False,
         truncate_at_last_segment: bool = False,
     ) -> EncodedSample:
         from titaninfra.data.sft.assembler import assemble
@@ -352,23 +358,6 @@ class Gemma4Encoder:
         if isinstance(loss_config, dict):
             type_overrides = loss_config.get("type_overrides")
         segments = self.encode_segments(sample, type_overrides=type_overrides)
-
-        if add_generation_prompt:
-            # vLLM-aligned: append the static generation-prompt trailer (the
-            # last assistant turn's opening marker) so RL prompt construction
-            # matches inference. Deliberately omit gemma4's <|channel>thought
-            # preface (class C template formatting the model never decodes).
-            # Appended as a final METADATA marker segment: base_mask(MARKER,
-            # assistant)=0 -> loss_scale=0, and METADATA requires loss_scale==0.
-            from titaninfra.data.sft.gen_prompt import generation_prompt_for
-
-            trailer = generation_prompt_for("gemma4")
-            if trailer:
-                segments = segments + [Segment(
-                    text=trailer, token_ids=None, kind=SegKind.MARKER,
-                    role="assistant", is_generation=False,
-                    token_class=TokenClass.METADATA, msg_index=None,
-                )]
 
         return assemble(
             segments, self.tokenizer, mode="sft", max_length=max_length,

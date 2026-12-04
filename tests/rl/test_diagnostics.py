@@ -843,6 +843,61 @@ def test_paired_prompt_metrics_dedupes_rollout_reward_across_turns():
     assert metrics["reward_transitions"] == {"improved": 1, "regressed": 0, "tied": 0}
 
 
+def test_paired_prompt_metrics_dedupes_multi_turn_request_id_suffix():
+    # Real rollout-service records carry rollout_id=None and identify turns by
+    # request_id "<group>-<serial>-turn-<n>" (observed in real two-turn runs).
+    # The dedup identity must strip only the LAST "-turn-<digits>" suffix —
+    # the same as p7's _rollout_key — so a two-record trajectory counts once
+    # while a sibling single-turn trajectory still counts once; plain request
+    # ids without the suffix stay untouched.
+    from titaninfra.rl.diagnostics import paired_prompt_metrics, rollout_json_records
+
+    def records_for(multi_reward, single_reward):
+        multi_turn_0 = _completion(
+            token_ids=(31,), behavior_logprobs=(-0.1,),
+            request_id="g1-0-0-1-turn-0", rollout_id=None,
+        )
+        multi_turn_1 = _completion(
+            token_ids=(32,), behavior_logprobs=(-0.1,),
+            request_id="g1-0-0-1-turn-1", rollout_id=None,
+        )
+        single_turn = _completion(
+            token_ids=(33,), behavior_logprobs=(-0.1,),
+            request_id="legacy-turn-x", rollout_id=None,
+        )
+        return rollout_json_records([
+            _group("g1-0", "s1", [
+                Rollout(
+                    sample_id="s1",
+                    policy_version=0,
+                    status=RolloutStatus.COMPLETED,
+                    turns=(_turn(multi_turn_0, (1,)), _turn(multi_turn_1, (2,))),
+                    reward=RubricOutput(reward=multi_reward),
+                ),
+                Rollout(
+                    sample_id="s1",
+                    policy_version=0,
+                    status=RolloutStatus.COMPLETED,
+                    turns=(_turn(single_turn, (3,)),),
+                    reward=RubricOutput(reward=single_reward),
+                ),
+            ]),
+        ])
+
+    previous = records_for(1.0, 0.0)
+    current = records_for(0.0, 1.0)
+
+    metrics = paired_prompt_metrics(previous, current)
+
+    # Two rollouts per side: means (1.0 + 0.0) / 2 = 0.5 and (0.0 + 1.0) / 2 =
+    # 0.5. If the two turn records of the multi-turn trajectory were counted
+    # separately, the means would be 2/3 and 1/3 and the sample would look
+    # regressed. The plain "legacy-turn-x" id must not be stripped (no digit
+    # suffix), so it still dedupes to its own single rollout.
+    assert metrics["reward_mean"]["per_sample_delta"] == {"s1": 0.0}
+    assert metrics["reward_transitions"] == {"improved": 0, "regressed": 0, "tied": 1}
+
+
 # --------------------------------------------------------------------------
 # dependency boundary
 # --------------------------------------------------------------------------
@@ -854,7 +909,7 @@ def test_diagnostics_module_has_no_heavy_imports():
         pytest.fail(f"titaninfra/rl/diagnostics.py does not exist: {path}")
 
     tree = ast.parse(path.read_text(encoding="utf-8"))
-    banned = {"monarch", "torchstore", "vllm", "torch", "numpy"}
+    banned = {"monarch", "torchstore", "verl", "vllm", "torch", "numpy"}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             roots = [alias.name.split(".")[0] for alias in node.names]

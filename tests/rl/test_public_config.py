@@ -457,9 +457,26 @@ def test_initial_version_must_be_policy_zero_default():
         _make_config(generator=_generator(expected_weight_version="1"))
 
 
-def test_recipe_rejects_multiturn_environment():
+def test_function_arm_recipe_rejects_a_multiturn_environment():
+    # The function-env arm is single-turn only (max_turns=1); the bounded
+    # multi-turn contract belongs to the message arms. Assertions unchanged
+    # from the original test — the rename only names the arm explicitly.
     with pytest.raises(ValidationError):
         _make_config(environment=_environment(max_turns=2))
+
+
+def test_rl_gym_environment_inherits_the_bounded_max_turns_contract():
+    # RLGymEnvironmentConfig inherits MessageEnvironmentConfig.max_turns
+    # unchanged: default 2, strict integers in [1, 8] (bool/float/str are
+    # validation errors, never lax-coerced).
+    from titaninfra.rl.config import RLGymEnvironmentConfig
+
+    assert RLGymEnvironmentConfig(max_context_tokens=1024).max_turns == 2
+    for value in (1, 8):
+        assert RLGymEnvironmentConfig(max_context_tokens=1024, max_turns=value).max_turns == value
+    for value in (0, 9, True, 1.0, "3"):
+        with pytest.raises(ValidationError):
+            RLGymEnvironmentConfig(max_context_tokens=1024, max_turns=value)
 
 
 def test_bool_numeric_inputs_rejected():
@@ -1058,3 +1075,474 @@ def test_vllm_token_budget_must_cover_effective_sequence_slots():
         generator=_generator(max_num_seqs=16, max_num_batched_tokens=16384),
     )
     assert config.generator.max_num_seqs == 16
+
+
+# ---------------------------------------------------------------------------
+# MessageEnvironmentConfig (typed bounded N-turn message environment recipe)
+# ---------------------------------------------------------------------------
+
+_MESSAGE_FACTORY_PATH = "examples.rl.message_math_env:make_environment"
+
+
+def _message_environment(**overrides):
+    from titaninfra.rl import MessageEnvironmentConfig
+
+    kwargs = dict(
+        dataset=_DATASET_PATH,
+        factory=_MESSAGE_FACTORY_PATH,
+        max_context_tokens=1536,
+        timeout_seconds=30,
+    )
+    kwargs.update(overrides)
+    return MessageEnvironmentConfig(**kwargs)
+
+
+def test_message_environment_config_fields_defaults_and_strict_context_budget():
+    environment = _message_environment()
+
+    assert isinstance(environment, FunctionEnvConfig)
+    assert environment.factory == _MESSAGE_FACTORY_PATH
+    assert environment.max_turns == 2
+    assert environment.max_context_tokens == 1536
+    # Inherited function-environment fields stay available to the shared
+    # dataset/preflight/evaluation iterators.
+    assert environment.dataset == _DATASET_PATH
+    assert environment.dataset_mode == "stream"
+    assert environment.dataset_kwargs == {}
+    assert environment.timeout_seconds == 30
+    # The message branch never reads rollout_fn; it stays optional and unset.
+    assert environment.rollout_fn is None
+
+    dumped = environment.model_dump()
+    assert dumped["factory"] == _MESSAGE_FACTORY_PATH
+    assert dumped["max_turns"] == 2
+    assert dumped["max_context_tokens"] == 1536
+
+    with pytest.raises(ValidationError):
+        _message_environment(unknown_field=True)  # extra="forbid"
+    with pytest.raises(ValidationError):
+        environment.max_context_tokens = 2048  # frozen
+    # max_context_tokens is a required strict int >= 1.
+    for value in (0, -1, True, 1.5, "1536"):
+        with pytest.raises(ValidationError):
+            _message_environment(max_context_tokens=value)
+
+
+@pytest.mark.parametrize("value", [1, 2, 3, 8])
+def test_message_environment_accepts_bounded_turn_counts(value):
+    assert _message_environment(max_turns=value).max_turns == value
+
+
+@pytest.mark.parametrize("value", [0, -1, 9, True, 1.0, "3"])
+def test_message_environment_rejects_invalid_turn_counts(value):
+    # max_turns is a strict int in [1, 8]: pydantic's lax coercion would
+    # silently accept True/1.0/"3", so those fail loudly like out-of-range ints.
+    with pytest.raises(ValidationError):
+        _message_environment(max_turns=value)
+
+
+def test_message_environment_factory_must_be_a_trusted_import_path():
+    for value in ("", "no-colon-here", ":make_environment", "examples.rl.env:", "Bad Attr"):
+        with pytest.raises(ValidationError, match="factory"):
+            _message_environment(factory=value)
+    # Dotted module and dotted attr stay admissible.
+    environment = _message_environment(factory="examples.rl.env:make.make_environment")
+    assert environment.factory == "examples.rl.env:make.make_environment"
+
+
+def test_message_environment_does_not_require_rollout_fn_at_recipe_level():
+    # FunctionEnv keeps its rollout_fn requirement; the message branch only
+    # requires the dataset and the factory.
+    config = _make_config(environment=_message_environment())
+    assert config.environment.rollout_fn is None
+    with pytest.raises(ValueError, match="rollout_fn"):
+        _make_config(environment=_environment(rollout_fn=None))
+
+
+def test_message_environment_rejects_an_explicit_rollout_fn():
+    # The message branch drives run_message_rollout through environment.factory
+    # and never reads rollout_fn; carrying one silently would be a wiring
+    # mistake, so the config fails loud instead of ignoring it.
+    with pytest.raises(ValidationError, match="factory"):
+        _message_environment(rollout_fn=_ROLLOUT_FN_PATH)
+
+
+def test_message_environment_union_discriminates_dict_payloads():
+    from titaninfra.rl import MessageEnvironmentConfig
+
+    message_config = _make_config(
+        environment={
+            "dataset": _DATASET_PATH,
+            "factory": _MESSAGE_FACTORY_PATH,
+            "max_context_tokens": 1536,
+        }
+    )
+    assert isinstance(message_config.environment, MessageEnvironmentConfig)
+    assert message_config.environment.max_turns == 2
+
+    three_turn_config = _make_config(
+        environment={
+            "dataset": _DATASET_PATH,
+            "factory": _MESSAGE_FACTORY_PATH,
+            "max_context_tokens": 1536,
+            "max_turns": 3,
+        }
+    )
+    assert isinstance(three_turn_config.environment, MessageEnvironmentConfig)
+    assert three_turn_config.environment.max_turns == 3
+
+    legacy_config = _make_config(
+        environment={
+            "dataset": _DATASET_PATH,
+            "rollout_fn": _ROLLOUT_FN_PATH,
+            "max_turns": 1,
+        }
+    )
+    assert type(legacy_config.environment) is FunctionEnvConfig
+
+
+def test_rl_config_message_environment_preserves_identity_and_dumps():
+    environment = _message_environment(dataset_kwargs={"seed": 7})
+
+    config = _make_config(environment=environment)
+
+    assert config.environment is environment
+    assert type(config.environment) is not FunctionEnvConfig
+    resolved = config.model_dump()
+    assert resolved["environment"]["factory"] == _MESSAGE_FACTORY_PATH
+    assert resolved["environment"]["max_turns"] == 2
+    assert resolved["environment"]["max_context_tokens"] == 1536
+    assert resolved["environment"]["dataset_kwargs"] == {"seed": 7}
+    assert json.loads(json.dumps(resolved["environment"])) == resolved["environment"]
+
+
+def test_message_context_budget_must_cover_rollout_prompt_plus_response():
+    # Default recipe: max_prompt_tokens=1024 + max_response_tokens=256 = 1280.
+    config = _make_config(environment=_message_environment(max_context_tokens=1280))
+    assert config.environment.max_context_tokens == 1280
+    with pytest.raises(ValueError, match="max_context_tokens"):
+        _make_config(environment=_message_environment(max_context_tokens=1279))
+
+
+def test_message_context_plus_response_must_fit_train_seq_len():
+    # 1793 + 256 = 2049 > seq_len 2048; exactly at the bound is admissible.
+    config = _make_config(environment=_message_environment(max_context_tokens=1792))
+    assert config.environment.max_context_tokens == 1792
+    with pytest.raises(ValueError, match="train.seq_len"):
+        _make_config(environment=_message_environment(max_context_tokens=1793))
+
+
+def test_message_context_plus_response_must_fit_server_context():
+    # server context 1655: 1400 + 256 = 1656 exceeds it by one.
+    with pytest.raises(ValueError, match="generator.max_model_len"):
+        _make_config(
+            environment=_message_environment(max_context_tokens=1400),
+            generator=_generator(max_model_len=1655),
+        )
+    config = _make_config(
+        environment=_message_environment(max_context_tokens=1400),
+        generator=_generator(max_model_len=1656),
+    )
+    assert config.environment.max_context_tokens == 1400
+
+
+def test_message_environment_rejects_r3_expert_replay():
+    with pytest.raises(ValueError, match="expert_replay"):
+        _make_config(
+            environment=_message_environment(),
+            algorithm=_algorithm(expert_replay=ExpertReplayConfig(enabled=True)),
+            generator=_generator(enable_prefix_caching=True),
+        )
+    # The same R3 recipe stays valid on the legacy function environment.
+    config = _make_config(
+        algorithm=_algorithm(expert_replay=ExpertReplayConfig(enabled=True)),
+        generator=_generator(enable_prefix_caching=True),
+    )
+    assert config.algorithm.expert_replay.enabled is True
+
+
+def test_pipelined_config_is_a_public_lazy_export():
+    # The on-policy pipeline schedule marker is part of the public recipe
+    # surface: importable from the package root with lazy loading, listed in
+    # __all__ and dir(), and identical to the config-module class.
+    import titaninfra.rl as rl_package
+    from titaninfra.rl.config import PipelinedConfig
+
+    assert "PipelinedConfig" in rl_package.__all__
+    assert "PipelinedConfig" in dir(rl_package)
+    assert rl_package.PipelinedConfig is PipelinedConfig
+
+
+# ---------------------------------------------------------------------------
+# PPOConfig (critic-free PPO algorithm union arm)
+# ---------------------------------------------------------------------------
+
+
+def _ppo_algorithm(**overrides):
+    from titaninfra.rl import PPOConfig
+
+    kwargs = dict(
+        group_size=2,
+        num_prompts_per_step=2,
+        clip_epsilon=0.2,
+        kl_coef=0.0,
+        normalize_advantage=True,
+        advantage_epsilon=1e-6,
+        loss_reduction="token_mean",
+    )
+    kwargs.update(overrides)
+    return PPOConfig(**kwargs)
+
+
+def test_ppo_config_is_a_public_lazy_export():
+    import titaninfra.rl as rl_package
+    from titaninfra.rl.config import PPOConfig
+
+    assert "PPOConfig" in rl_package.__all__
+    assert "PPOConfig" in dir(rl_package)
+    assert rl_package.PPOConfig is PPOConfig
+
+
+def test_rl_config_accepts_ppo_and_preserves_identity():
+    from titaninfra.rl import PPOConfig
+
+    algorithm = _ppo_algorithm()
+
+    config = _make_config(algorithm=algorithm)
+
+    assert config.algorithm is algorithm
+    assert type(config.algorithm) is PPOConfig
+    resolved = config.model_dump()
+    assert resolved["algorithm"]["name"] == "ppo"
+    assert resolved["algorithm"]["advantage_estimator"] == "batch_mean"
+    assert json.loads(json.dumps(resolved["algorithm"])) == resolved["algorithm"]
+
+
+def test_rl_config_admits_ppo_group_size_one():
+    # PPO's batch baseline makes singleton groups trainable; the batch shape
+    # contract (global_batch_size == group_size * num_prompts_per_step) is
+    # unchanged.
+    config = _make_config(
+        algorithm=_ppo_algorithm(group_size=1),
+        train=_train(global_batch_size=2),
+    )
+    assert config.algorithm.group_size == 1
+    # The GRPO arm keeps its group_size >= 2 floor at the recipe level too.
+    with pytest.raises(ValidationError):
+        _make_config(algorithm=_algorithm(group_size=1))
+
+
+def test_algorithm_union_round_trips_both_arms():
+    from titaninfra.rl import PPOConfig
+
+    ppo_config = _make_config(algorithm=_ppo_algorithm())
+    restored = RLConfig.model_validate(ppo_config.model_dump())
+    assert type(restored.algorithm) is PPOConfig
+    assert restored.algorithm == ppo_config.algorithm
+
+    grpo_config = _make_config()
+    restored_grpo = RLConfig.model_validate(grpo_config.model_dump())
+    assert type(restored_grpo.algorithm) is GRPOConfig
+    assert restored_grpo.algorithm == grpo_config.algorithm
+
+
+def test_algorithm_union_discriminates_dict_payloads_by_name():
+    from titaninfra.rl import PPOConfig
+
+    ppo_payload = _make_config(algorithm=_ppo_algorithm().model_dump())
+    assert type(ppo_payload.algorithm) is PPOConfig
+
+    grpo_payload = _make_config(algorithm=_algorithm().model_dump())
+    assert type(grpo_payload.algorithm) is GRPOConfig
+
+    with pytest.raises(ValidationError):
+        _make_config(algorithm={**_ppo_algorithm().model_dump(), "name": "dpo"})
+
+
+# ---------------------------------------------------------------------------
+# IFEnvironmentConfig (typed instruction-following gym recipe)
+# ---------------------------------------------------------------------------
+
+
+def _if_environment(**overrides):
+    from titaninfra.rl.config import IFEnvironmentConfig
+    from titaninfra.rl.if_gym import IFGymConfig
+
+    kwargs = dict(gym=IFGymConfig(size=2), max_context_tokens=1536, timeout_seconds=30)
+    kwargs.update(overrides)
+    return IFEnvironmentConfig(**kwargs)
+
+
+def test_if_environment_config_derives_turns_and_serializes_one_dataset_kwargs_source():
+    from titaninfra.rl.if_gym import IFGymConfig
+
+    single = _if_environment()
+    assert single.max_turns == 1
+    assert single.dataset == "titaninfra.rl.if_gym:if_gym_dataset"
+    assert single.factory == "titaninfra.rl.if_gym:make_environment"
+    assert single.dataset_mode == "fixed_batch"
+    assert single.dataset_kwargs == IFGymConfig(size=2).model_dump(mode="json")
+
+    multi = _if_environment(gym=IFGymConfig(source="builtin_multi", size=2))
+    assert multi.max_turns == 3
+    assert multi.dataset_kwargs["source"] == "builtin_multi"
+
+    external = _if_environment(gym=IFGymConfig(source="multi_if", size=2))
+    assert external.max_turns == 3
+    assert external.dataset_kwargs["split"] == "train"
+
+
+def test_if_environment_config_rejects_conflicting_explicit_fields():
+    with pytest.raises(ValidationError, match="max_turns"):
+        _if_environment(max_turns=3)  # the single-turn source derives 1
+    with pytest.raises(ValidationError, match="dataset_kwargs"):
+        _if_environment(dataset_kwargs={"source": "ifeval", "split": "train", "size": 2, "seed": 0})
+    # Matching explicit values are redundant but consistent, never an error.
+    assert _if_environment(max_turns=1).max_turns == 1
+    with pytest.raises(ValidationError):
+        _if_environment(unknown=True)
+    with pytest.raises(ValidationError):
+        _if_environment(rollout_fn=_ROLLOUT_FN_PATH)  # message branch: factory only
+
+
+def test_if_environment_config_round_trips_through_rlconfig_union():
+    from titaninfra.rl.config import IFEnvironmentConfig
+
+    config = _make_config(environment=_if_environment())
+    assert type(config.environment) is IFEnvironmentConfig
+    assert config.environment.gym.size == config.algorithm.num_prompts_per_step
+
+    restored = RLConfig.model_validate(config.model_dump(mode="json"))
+    assert type(restored.environment) is IFEnvironmentConfig
+    assert restored.environment.gym == config.environment.gym
+    assert restored.environment.dataset_kwargs == config.environment.dataset_kwargs
+    assert restored == config
+
+
+def test_if_environment_gym_size_must_equal_prompts_per_step():
+    from titaninfra.rl.if_gym import IFGymConfig
+
+    with pytest.raises(ValueError, match="gym.size"):
+        _make_config(environment=_if_environment(gym=IFGymConfig(size=3)))
+    config = _make_config(environment=_if_environment(gym=IFGymConfig(size=2)))
+    assert config.environment.gym.size == 2
+
+
+def test_if_environment_config_is_a_public_lazy_export():
+    import titaninfra.rl as rl_package
+    from titaninfra.rl.config import IFEnvironmentConfig
+
+    assert "IFEnvironmentConfig" in rl_package.__all__
+    assert "IFEnvironmentConfig" in dir(rl_package)
+    assert rl_package.IFEnvironmentConfig is IFEnvironmentConfig
+
+
+def test_actor_environment_accepts_if_paths():
+    from titaninfra.rl import ActorEnvironmentConfig
+    from titaninfra.rl.if_gym import IFGymConfig
+
+    config = ActorEnvironmentConfig(
+        dataset="titaninfra.rl.if_gym:if_gym_dataset",
+        factory="titaninfra.rl.if_gym:make_environment",
+        workers=2,
+        max_context_tokens=1536,
+        max_turns=3,
+        dataset_kwargs=IFGymConfig(source="builtin_multi", size=2).model_dump(mode="json"),
+    )
+    assert config.workers == 2
+    assert config.dataset == "titaninfra.rl.if_gym:if_gym_dataset"
+
+
+# ---------------------------------------------------------------------------
+# IF pinned paths cannot bypass the derived invariants through union fallback
+# ---------------------------------------------------------------------------
+
+_IF_DATASET = "titaninfra.rl.if_gym:if_gym_dataset"
+_IF_FACTORY = "titaninfra.rl.if_gym:make_environment"
+
+
+def _if_multi_payload(**overrides):
+    from titaninfra.rl.if_gym import IFGymConfig
+
+    payload = {
+        "dataset": _IF_DATASET,
+        "factory": _IF_FACTORY,
+        "max_context_tokens": 1536,
+        "max_turns": 3,
+        "dataset_kwargs": IFGymConfig(source="builtin_multi", size=2).model_dump(mode="json"),
+    }
+    payload.update(overrides)
+    return payload
+
+
+def test_plain_message_payload_with_if_paths_must_satisfy_the_derived_invariants():
+    from titaninfra.rl import MessageEnvironmentConfig
+
+    # A hand-written dict without ``gym`` falls through to the plain message
+    # arm; with canonical kwargs, matching max_turns and size == num_prompts
+    # the invariants hold and the payload is accepted (not a bypass).
+    config = _make_config(environment=_if_multi_payload())
+    assert type(config.environment) is MessageEnvironmentConfig
+    assert config.environment.max_turns == 3
+
+    # Missing dataset_kwargs entirely: the root cannot construct the gym.
+    with pytest.raises(ValueError, match="dataset_kwargs"):
+        _make_config(environment=_if_multi_payload(dataset_kwargs={}))
+    # Non-canonical kwargs (missing keys): not the unique derived serialization.
+    with pytest.raises(ValueError, match="dataset_kwargs"):
+        _make_config(environment=_if_multi_payload(dataset_kwargs={"source": "builtin_multi", "size": 2}))
+    # Unknown source inside the kwargs: not an IFGymConfig at all.
+    with pytest.raises(ValueError, match="dataset_kwargs"):
+        _make_config(environment=_if_multi_payload(dataset_kwargs={"source": "gsm8k", "split": "train", "size": 2, "seed": 0}))
+    # max_turns conflicting with the gym source.
+    with pytest.raises(ValueError, match="max_turns"):
+        _make_config(environment=_if_multi_payload(max_turns=2))
+    # gym.size != algorithm.num_prompts_per_step (default recipe has 2).
+    from titaninfra.rl.if_gym import IFGymConfig
+
+    with pytest.raises(ValueError, match="gym.size"):
+        _make_config(
+            environment=_if_multi_payload(
+                dataset_kwargs=IFGymConfig(source="builtin_multi", size=3).model_dump(mode="json")
+            )
+        )
+
+
+def test_if_environment_payload_without_gym_derives_default_gym_and_fails_at_root():
+    # An IF-arm dict without ``gym`` derives the default gym (size 4); with
+    # num_prompts_per_step=2 the root rejects it loudly instead of silently
+    # training on a default task set.
+    with pytest.raises(ValueError, match="gym.size"):
+        _make_config(
+            environment={
+                "dataset": _IF_DATASET,
+                "factory": _IF_FACTORY,
+                "max_context_tokens": 1536,
+            }
+        )
+
+
+def test_actor_payload_with_if_paths_keeps_the_same_invariants():
+    from titaninfra.rl import ActorEnvironmentConfig
+
+    config = _make_config(environment=_if_multi_payload(workers=2))
+    assert type(config.environment) is ActorEnvironmentConfig
+    assert config.environment.max_turns == 3
+
+    with pytest.raises(ValueError, match="max_turns"):
+        _make_config(environment=_if_multi_payload(workers=2, max_turns=1))
+    with pytest.raises(ValueError, match="dataset_kwargs"):
+        _make_config(environment=_if_multi_payload(workers=2, dataset_kwargs={}))
+
+
+def test_if_factory_path_alone_also_triggers_the_invariants():
+    from titaninfra.rl.if_gym import IFGymConfig
+
+    # dataset is a different trusted path but the factory is the IF factory:
+    # the IF invariants still apply (the factory produces IF environments).
+    payload = _if_multi_payload(dataset="titaninfra.rl.datasets.arithmetic:ArithmeticDataset.Config")
+    config = _make_config(environment=payload)
+    assert config.environment.factory == _IF_FACTORY
+    with pytest.raises(ValueError, match="max_turns"):
+        _make_config(environment={**payload, "max_turns": 1})
+    assert IFGymConfig(source="builtin_multi", size=2).max_turns == 3

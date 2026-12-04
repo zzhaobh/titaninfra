@@ -1,8 +1,7 @@
 """MoE expert replay (R3): typed configuration and strict wire artifacts.
 
 The config and artifact modules are pure Python plus NumPy; no Monarch, vLLM,
-TorchStore, torch or external-RL-framework import lives here.
-``ExpertReplayConfig`` is defined
+TorchStore, torch or external-RL-framework import lives here. ``ExpertReplayConfig`` is defined
 in this package ``__init__`` so the RL config layer can nest it without a
 circular import; ``artifact`` only needs the spec's attributes at runtime.
 """

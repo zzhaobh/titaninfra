@@ -12,7 +12,7 @@ from enum import Enum
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from titaninfra.config.model import ModelConfig
 from titaninfra.config.train import TrainConfig
@@ -22,17 +22,41 @@ from titaninfra.rl.backends.vllm.config import (
 )
 from titaninfra.rl.environments.function import FunctionEnvConfig
 from titaninfra.rl.expert_replay import ExpertReplayConfig
+from titaninfra.rl.if_gym.config import (
+    IF_DATASET_PATH,
+    IF_FACTORY_PATH,
+    IFGymConfig,
+)
+from titaninfra.rl.rl_gym.config import (
+    DATASET_PATH as RL_GYM_DATASET_PATH,
+)
+from titaninfra.rl.rl_gym.config import (
+    FACTORY_PATH as RL_GYM_FACTORY_PATH,
+)
+from titaninfra.rl.rl_gym.config import (
+    RLGymConfig,
+)
 
 __all__ = [
+    "ActorEnvironmentConfig",
+    "CompositeRubricConfig",
     "DiagnosticsConfig",
     "EvaluationConfig",
     "ExpertReplayConfig",
     "GRPOConfig",
+    "GroupTermConfig",
+    "IFEnvironmentConfig",
     "RLConfig",
+    "RLGymConfig",
+    "RLGymEnvironmentConfig",
     "RendererConfig",
+    "RewardTermConfig",
     "RolloutConfig",
     "RolloutTestConfig",
+    "MessageEnvironmentConfig",
     "MonarchConfig",
+    "PipelinedConfig",
+    "PPOConfig",
     "ScheduleMode",
     "SyncConfig",
     "StabilityConfig",
@@ -77,6 +101,64 @@ class GRPOConfig(BaseModel):
     expert_replay: ExpertReplayConfig = Field(default_factory=ExpertReplayConfig)
     """MoE routed-expert capture/replay switch (R3); the default keeps the
     legacy behavior with no server flag and no response-field parsing."""
+    off_policy_correction: Literal["ppo_clip"] | None = None
+    """Explicit declaration of the correction applied to aged (off-policy)
+    batches. ``"ppo_clip"`` names the PPO ratio/clip already implemented by
+    the shared clipped objective — it adds no new loss term and changes no
+    math. ``None`` (the default) keeps the legacy strictly on-policy recipe.
+    The root :class:`RLConfig` requires the declaration when the schedule
+    admits age-1 batches (:class:`PipelinedConfig` ``max_policy_age=1``)."""
+
+    @field_validator("clip_epsilon", "kl_coef", "advantage_epsilon", mode="before")
+    @classmethod
+    def _reject_bool_for_floats(cls, value: Any) -> Any:
+        # lax coercion would silently turn True into 1.0; numeric algorithm
+        # fields must be actual numbers.
+        if isinstance(value, bool):
+            raise ValueError(f"value must be a number, not a boolean: {value!r}")
+        return value
+
+
+class PPOConfig(BaseModel):
+    """Hyperparameters for critic-free PPO training.
+
+    ``name`` discriminates the algorithm union arm ("ppo" ->
+    ``(PPOConfig, batch_advantages)``). ``advantage_estimator`` is pinned to
+    ``"batch_mean"``: one global baseline over the whole pre-DP train batch —
+    a population mean plus, when ``normalize_advantage`` is set, a population
+    standard-deviation normalization. It is not GRPO's per-group mean and not
+    RLOO's leave-one-out baseline, and this arm introduces no value model,
+    GAE, value loss or KL reference policy.
+
+    The remaining fields carry the same meaning and strictness as
+    :class:`GRPOConfig` (strict integers, no bool-as-number coercion), except
+    ``group_size``, which admits 1: a singleton group carries no group-local
+    variance, but the batch-level baseline still yields a learning signal.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: Literal["ppo"] = "ppo"
+    advantage_estimator: Literal["batch_mean"] = "batch_mean"
+    group_size: int = Field(strict=True, ge=1)
+    num_prompts_per_step: int = Field(strict=True, ge=1)
+    clip_epsilon: float = Field(gt=0)
+    kl_coef: float = Field(ge=0)
+    normalize_advantage: bool
+    advantage_epsilon: float = Field(gt=0)
+    loss_reduction: Literal["token_mean", "sequence_mean"] = "sequence_mean"
+    num_loss_chunks: int = Field(default=1, strict=True, ge=1)
+    """Sequence chunks for lm_head + loss; 1 keeps unchunked full logits."""
+    expert_replay: ExpertReplayConfig = Field(default_factory=ExpertReplayConfig)
+    """MoE routed-expert capture/replay switch (R3); the default keeps the
+    legacy behavior with no server flag and no response-field parsing."""
+    off_policy_correction: Literal["ppo_clip"] | None = None
+    """Explicit declaration of the correction applied to aged (off-policy)
+    batches. ``"ppo_clip"`` names the PPO ratio/clip already implemented by
+    the shared clipped objective — it adds no new loss term and changes no
+    math. ``None`` (the default) keeps the legacy strictly on-policy recipe.
+    The root :class:`RLConfig` requires the declaration when the schedule
+    admits age-1 batches (:class:`PipelinedConfig` ``max_policy_age=1``)."""
 
     @field_validator("clip_epsilon", "kl_coef", "advantage_epsilon", mode="before")
     @classmethod
@@ -344,10 +426,18 @@ class EvaluationConfig(BaseModel):
 
 
 class ScheduleMode(str, Enum):
-    """Named synchronous transaction plans, independent of device placement."""
+    """Named schedule plans, independent of device placement.
+
+    ``STATIC_DISJOINT`` and ``COLOCATED_SLEEP`` are the synchronous
+    transaction plans a :class:`SyncConfig` may carry. ``PIPELINED`` is the
+    on-policy pipeline and is only valid on :class:`PipelinedConfig`: the
+    root :class:`RLConfig` rejects a :class:`SyncConfig` carrying it, so the
+    pipeline is always selected by config type, never by a truthy string.
+    """
 
     STATIC_DISJOINT = "static_disjoint"
     COLOCATED_SLEEP = "colocated_sleep"
+    PIPELINED = "pipelined"
 
 
 class SyncConfig(BaseModel):
@@ -355,9 +445,10 @@ class SyncConfig(BaseModel):
 
     P2 runs rollout, update and weight swap strictly in sequence; the bounded
     asynchronous knobs (window, max policy age, stale policy, pending
-    snapshots) only enter through a future ``AsyncConfig`` type. The
-    infrastructure knobs are the empty-step budget and the zero-variance
-    warning threshold. The budget bounds consecutive COMMITTED steps with
+    snapshots) only enter through the typed :class:`PipelinedConfig` schedule,
+    never through this sync marker. The infrastructure knobs are the
+    empty-step budget and the zero-variance warning threshold. The budget
+    bounds consecutive COMMITTED steps with
     ``optimizer_updated=False`` while waiting for real optimizer updates; the
     warning threshold makes a saturated or insufficiently varied dataset visible
     without changing update accounting. Both must be strictly positive.
@@ -366,10 +457,84 @@ class SyncConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     mode: ScheduleMode = ScheduleMode.STATIC_DISJOINT
-    """Select the phase plan; device placement remains a resource concern."""
+    """Select the phase plan; device placement remains a resource concern.
+    ``PIPELINED`` is not a sync plan: the root :class:`RLConfig` rejects it
+    here and requires :class:`PipelinedConfig` instead."""
     max_consecutive_empty_steps: int = Field(default=8, strict=True, ge=1)
     zero_variance_warning_threshold: int = Field(default=4, strict=True, ge=1)
     """Consecutive zero-variance streak length that emits a warning."""
+
+
+class PipelinedConfig(BaseModel):
+    """On-policy pipeline schedule marker (bounded policy age 0 or 1).
+
+    Age 0 (the default) is the P3a schedule: the pipeline prepares the next
+    step's rollouts under the committed policy while the previous step's DCP
+    checkpoint save is still in flight, so ``overlap`` stays ``"dcp_save"``.
+    Age 1 is the bounded off-policy extension: exactly one lookahead batch
+    may roll out under the previous policy version while the current batch
+    trains, so ``overlap`` must be ``"train"`` and the root
+    :class:`RLConfig` additionally requires
+    ``algorithm.off_policy_correction="ppo_clip"`` — an explicit declaration
+    of the already-used PPO ratio/clip, never a new loss. The age/overlap
+    pairing is pinned on this model (age 0 ↔ ``dcp_save``, age 1 ↔
+    ``train``): any other combination fails at construction. Ages above 1
+    are not admitted.
+
+    ``max_policy_age`` is strictly the integer 0 or 1 — pydantic's lax
+    ``Literal`` would coerce ``False``/``0.0``/``1.0``, so a before-validator
+    rejects booleans, floats, strings and ``None`` as configuration errors,
+    never age spellings. The infrastructure knobs are the same empty-step
+    budget and zero-variance warning threshold as :class:`SyncConfig`, so
+    facade budget reads stay schedule-agnostic.
+
+    The root :class:`RLConfig` selects the pipeline by this config's type —
+    never by a truthy mode string — and rejects the combinations the pipeline
+    does not support: colocated generators, R3 expert replay, periodic
+    evaluation, the rollout-test preflight, engine async checkpointing and a
+    non-unit checkpoint interval.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    mode: Literal[ScheduleMode.PIPELINED] = ScheduleMode.PIPELINED
+    """Pinned schedule selector; the pipeline is chosen by config type."""
+    max_policy_age: Literal[0, 1] = 0
+    """Oldest admitted policy age. Strictly the integer 0 or 1: booleans,
+    floats, strings and ``None`` are rejected by the before-validator —
+    they are configuration errors, never age spellings."""
+    overlap: Literal["dcp_save", "train"] = "dcp_save"
+    """The overlapped work: ``dcp_save`` (age 0, the P3a schedule) or
+    ``train`` (age 1, one lookahead rollout under the previous version)."""
+    max_consecutive_empty_steps: int = Field(default=8, strict=True, ge=1)
+    zero_variance_warning_threshold: int = Field(default=4, strict=True, ge=1)
+    """Consecutive zero-variance streak length that emits a warning."""
+
+    @field_validator("max_policy_age", mode="before")
+    @classmethod
+    def _validate_max_policy_age(cls, value: Any) -> Any:
+        # bool first: False == 0 and True == 1, but a boolean is never a
+        # policy age; floats/strings/None are rejected for the same reason.
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"max_policy_age must be the integer 0 or 1, got {value!r}")
+        if value not in (0, 1):
+            raise ValueError(f"max_policy_age must be 0 or 1, got {value}")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_age_overlap_pairing(self) -> PipelinedConfig:
+        if self.max_policy_age == 0 and self.overlap != "dcp_save":
+            raise ValueError(
+                "max_policy_age=0 (strictly on-policy) overlaps only the DCP "
+                f"checkpoint save: overlap must be 'dcp_save', got {self.overlap!r}"
+            )
+        if self.max_policy_age == 1 and self.overlap != "train":
+            raise ValueError(
+                "max_policy_age=1 rolls one lookahead batch out under the "
+                "previous policy version while the current batch trains: "
+                f"overlap must be 'train', got {self.overlap!r}"
+            )
+        return self
 
 
 class StabilityConfig(BaseModel):
@@ -406,6 +571,234 @@ class FunctionRubricConfig(BaseModel):
     fn: str = Field(min_length=1)
 
 
+class RewardTermConfig(BaseModel):
+    """One per-sibling reward term: a trusted function and its explicit weight.
+
+    ``fn`` is a trusted ``"module:attr"`` import path resolved on the rollout
+    worker. ``weight`` is a required finite positive number; the composite
+    normalization (``weight_sum``) never invents a default weight.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    fn: str = Field(min_length=1)
+    weight: float = Field(..., gt=0, allow_inf_nan=False)
+
+    @field_validator("fn")
+    @classmethod
+    def _validate_fn_path(cls, value: str) -> str:
+        if not _TRUSTED_IMPORT_PATH.fullmatch(value):
+            raise ValueError(
+                f"reward term fn must be a trusted 'module:attr' import path, got {value!r}"
+            )
+        return value
+
+
+class GroupTermConfig(BaseModel):
+    """The group-level reward term: a trusted function and its explicit weight.
+
+    The function scores the whole sibling group at once and returns one
+    output per rollout — a reward exactly for the scoreable siblings and
+    ``None`` for the rest.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    fn: str = Field(min_length=1)
+    weight: float = Field(..., gt=0, allow_inf_nan=False)
+
+    @field_validator("fn")
+    @classmethod
+    def _validate_fn_path(cls, value: str) -> str:
+        if not _TRUSTED_IMPORT_PATH.fullmatch(value):
+            raise ValueError(
+                f"group term fn must be a trusted 'module:attr' import path, got {value!r}"
+            )
+        return value
+
+
+class CompositeRubricConfig(BaseModel):
+    """Weighted composition of per-sibling reward terms and one group term.
+
+    ``normalize="weight_sum"`` is a required explicit selection: every
+    weight is divided by the total weight sum, and at least one per-sibling
+    term or the group term must be present. The group fn must differ from
+    every term fn: a shared path would silently overwrite the term's weight
+    in the merged evidence and leave the joint weights summing below 1.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    terms: tuple[RewardTermConfig, ...] = ()
+    group: GroupTermConfig | None = None
+    normalize: Literal["weight_sum"]
+
+    @model_validator(mode="after")
+    def _validate_nonempty(self) -> CompositeRubricConfig:
+        if not self.terms and self.group is None:
+            raise ValueError("composite rubric requires at least one term or group")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_group_fn_distinct_from_terms(self) -> CompositeRubricConfig:
+        if self.group is not None and self.group.fn in {term.fn for term in self.terms}:
+            raise ValueError(
+                "composite rubric group fn must differ from every term fn, "
+                f"got duplicate {self.group.fn!r}"
+            )
+        return self
+
+
+class MessageEnvironmentConfig(FunctionEnvConfig):
+    """Typed recipe for the bounded multi-turn message environment.
+
+    ``factory`` is a trusted ``"module:attr"`` import path resolved on the
+    rollout worker; it must return a fresh ``MessageEnv`` per sibling. The
+    message branch drives ``run_message_rollout`` and never reads
+    ``rollout_fn`` — the inherited field must stay unset, and an explicit
+    non-``None`` value is a loud configuration error, not a silent ignore —
+    while ``dataset``/``dataset_mode``/``dataset_kwargs``/``timeout_seconds``
+    keep feeding the shared dataset, preflight and evaluation iterators.
+    ``max_turns`` is a strict integer in ``[1, 8]`` (default 2; bool, float,
+    string, zero, negative and larger values fail validation) and
+    ``max_context_tokens`` is a required strict per-sibling context budget
+    validated against the rollout budgets and the training/server context by
+    the root :class:`RLConfig`.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    factory: str
+    max_turns: int = Field(default=2, strict=True, ge=1, le=8)
+    max_context_tokens: int = Field(..., ge=1, strict=True)
+
+    @field_validator("factory")
+    @classmethod
+    def _validate_factory_path(cls, value: str) -> str:
+        if not _TRUSTED_IMPORT_PATH.fullmatch(value):
+            raise ValueError(
+                "environment.factory must be a trusted 'module:attr' import "
+                f"path, got {value!r}"
+            )
+        return value
+
+    @field_validator("rollout_fn")
+    @classmethod
+    def _reject_rollout_fn(cls, value: str | None) -> str | None:
+        # The message branch drives run_message_rollout through ``factory``
+        # and never reads ``rollout_fn``; an explicit value would be silently
+        # ignored, so the config fails loud and points at the factory instead.
+        if value is not None:
+            raise ValueError(
+                "message environment uses environment.factory and ignores "
+                f"rollout_fn, got rollout_fn={value!r}; remove it or use "
+                "FunctionEnvConfig"
+            )
+        return value
+
+
+class ActorEnvironmentConfig(MessageEnvironmentConfig):
+    """Message environment executed on independently scheduled CPU actors.
+
+    The explicit opt-in arm for the CPU environment actor: every field and
+    every context-budget/R3 invariant of :class:`MessageEnvironmentConfig`
+    applies unchanged, and the sessions run on a dedicated CPU proc mesh
+    instead of inside the rollout worker. ``workers`` is a required strict
+    positive integer (``Field(strict=True, ge=1)``): the key keeps the arms
+    disjoint under dict validation — an inline dump never carries it and
+    cannot validate as actor, while an actor dump carries it and the
+    extra-forbidden inline classes reject it — and it bounds the dedicated
+    environment mesh. Strictness is explicit: pydantic's lax int coercion
+    would silently accept ``True``/``1.0``/``"1"``, so only actual integers
+    are admitted. The project RLGym dataset/factory paths are rejected
+    loudly — RLGym actor mode is not supported yet.
+    """
+
+    workers: int = Field(strict=True, ge=1)
+
+    @model_validator(mode="after")
+    def _reject_rlgym_actor_paths(self) -> ActorEnvironmentConfig:
+        if self.dataset == RL_GYM_DATASET_PATH or self.factory == RL_GYM_FACTORY_PATH:
+            raise ValueError(
+                "RLGym actor environment is not supported: the actor arm "
+                "schedules only message environments, got "
+                f"dataset={self.dataset!r}, factory={self.factory!r}"
+            )
+        return self
+
+
+class RLGymEnvironmentConfig(MessageEnvironmentConfig):
+    """Fixed-batch project-owned tasks with one serialized generation config."""
+
+    dataset: Literal[RL_GYM_DATASET_PATH] = RL_GYM_DATASET_PATH
+    factory: Literal[RL_GYM_FACTORY_PATH] = RL_GYM_FACTORY_PATH
+    dataset_mode: Literal["fixed_batch"] = "fixed_batch"
+    gym: RLGymConfig = Field(default_factory=RLGymConfig)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _serialize_gym_dataset_kwargs(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        data = dict(value)
+        gym = RLGymConfig.model_validate(data.get("gym", {}))
+        serialized = gym.model_dump(mode="json")
+        dataset_kwargs = data.get("dataset_kwargs")
+        if dataset_kwargs is not None and dataset_kwargs != serialized:
+            raise ValueError(
+                "environment.dataset_kwargs is derived from environment.gym; "
+                "do not provide a conflicting second task configuration"
+            )
+        data["dataset_kwargs"] = serialized
+        return data
+
+
+class IFEnvironmentConfig(MessageEnvironmentConfig):
+    """Fixed-batch instruction-following gym with one serialized task config.
+
+    ``dataset``/``factory`` are pinned to the trusted ``if_gym`` import paths
+    and ``dataset_mode`` to ``fixed_batch``. Both ``dataset_kwargs`` and
+    ``max_turns`` are derived from ``gym`` — the serialized ``IFGymConfig`` is
+    the sole dataset-kwargs source and the source selection pins the turn
+    budget (1 for single-turn sources, 3 for multi-turn sources) — so an
+    explicit conflicting ``dataset_kwargs`` or ``max_turns`` is a loud
+    configuration error, never a silently ignored second source of truth.
+    The root :class:`RLConfig` additionally requires
+    ``gym.size == algorithm.num_prompts_per_step``.
+    """
+
+    dataset: Literal[IF_DATASET_PATH] = IF_DATASET_PATH
+    factory: Literal[IF_FACTORY_PATH] = IF_FACTORY_PATH
+    dataset_mode: Literal["fixed_batch"] = "fixed_batch"
+    gym: IFGymConfig = Field(default_factory=IFGymConfig)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _derive_gym_fields(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        data = dict(value)
+        gym = IFGymConfig.model_validate(data.get("gym", {}))
+        serialized = gym.model_dump(mode="json")
+        dataset_kwargs = data.get("dataset_kwargs")
+        if dataset_kwargs is not None and dataset_kwargs != serialized:
+            raise ValueError(
+                "environment.dataset_kwargs is derived from environment.gym; "
+                "do not provide a conflicting second task configuration"
+            )
+        data["dataset_kwargs"] = serialized
+        derived_turns = gym.max_turns
+        max_turns = data.get("max_turns")
+        if max_turns is not None and max_turns != derived_turns:
+            raise ValueError(
+                "environment.max_turns is derived from environment.gym.source "
+                f"({gym.source!r} requires {derived_turns} turns); got a "
+                f"conflicting explicit max_turns={max_turns!r}"
+            )
+        data["max_turns"] = derived_turns
+        return data
+
+
 class RLConfig(BaseModel):
     """Root public recipe for P2 synchronous RL.
 
@@ -414,6 +807,28 @@ class RLConfig(BaseModel):
     ``RLModelConfig``/``RLTrainConfig`` copies and no field translation.
     ``renderer`` records the native family-template selection independently
     of the RL algorithm; its concrete value is included in resolved configs.
+    ``environment`` admits the single-turn :class:`FunctionEnvConfig`
+    (trusted ``rollout_fn``, ``max_turns=1``), the bounded multi-turn
+    :class:`MessageEnvironmentConfig` (trusted ``factory`` producing a fresh
+    ``MessageEnv`` per sibling, ``max_turns`` a strict integer in ``[1, 8]``
+    defaulting to 2, and a strict ``max_context_tokens`` budget), the
+    fixed-batch
+    :class:`RLGymEnvironmentConfig` (project-owned gym tasks with pinned
+    dataset/factory import paths, ``dataset_mode="fixed_batch"``, the
+    serialized ``gym`` as the sole ``dataset_kwargs`` source and
+    ``gym.size == algorithm.num_prompts_per_step``), the fixed-batch
+    :class:`IFEnvironmentConfig` (instruction-following gym tasks with pinned
+    dataset/factory import paths, ``dataset_mode="fixed_batch"``, the
+    serialized ``gym`` as the sole ``dataset_kwargs`` source, ``max_turns``
+    derived from ``gym.source`` and ``gym.size ==
+    algorithm.num_prompts_per_step``; the same IF invariants are enforced at
+    the root whenever the pinned IF dataset/factory paths appear, whichever
+    union arm the payload resolved to, so a hand-written message/actor
+    payload cannot bypass them) or the CPU-actor
+    :class:`ActorEnvironmentConfig` (a bounded multi-turn message environment
+    with a required ``workers >= 1`` opt-in whose sessions run on a dedicated
+    CPU actor mesh); the recipe validator applies each branch's
+    rollout-budget and compatibility rules.
     ``evaluation`` and ``diagnostics`` default to ``None`` /
     :class:`DiagnosticsConfig` respectively, so legacy recipes need no new
     fields and resolve to the legacy behavior (no periodic evaluation, no
@@ -425,14 +840,23 @@ class RLConfig(BaseModel):
     model: ModelConfig
     train: TrainConfig
     renderer: RendererConfig = Field(default_factory=RendererConfig)
-    algorithm: GRPOConfig
-    environment: FunctionEnvConfig
-    rubric: FunctionRubricConfig
+    algorithm: GRPOConfig | PPOConfig
+    environment: (
+        FunctionEnvConfig
+        | RLGymEnvironmentConfig
+        | IFEnvironmentConfig
+        | MessageEnvironmentConfig
+        | ActorEnvironmentConfig
+    )
+    rubric: FunctionRubricConfig | CompositeRubricConfig
     rollout: RolloutConfig
     resources: MonarchConfig
     generator: VLLMConfig
     weights: VLLMWeightConfig
-    schedule: SyncConfig
+    schedule: SyncConfig | PipelinedConfig
+    """Synchronous or on-policy-pipeline schedule; the root validator selects
+    pipeline behavior by the config type and rejects a
+    ``SyncConfig(mode="pipelined")`` fall-through."""
     stability: StabilityConfig
     rollout_test: RolloutTestConfig | None = None
     """Optional preflight rollout test; ``None`` keeps the legacy no-preflight
@@ -446,6 +870,53 @@ class RLConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_recipe(self) -> RLConfig:
+        if isinstance(self.schedule, SyncConfig) and self.schedule.mode is ScheduleMode.PIPELINED:
+            raise ValueError(
+                "schedule.mode='pipelined' is not a synchronous transaction "
+                "plan: the on-policy pipeline is selected by schedule config "
+                "type, so use PipelinedConfig instead of "
+                "SyncConfig(mode='pipelined')"
+            )
+        if isinstance(self.schedule, PipelinedConfig):
+            # The age/overlap pairing itself (age 0 <-> dcp_save, age 1 <->
+            # train) is pinned by PipelinedConfig's own model validator, so
+            # an inconsistent schedule never reaches this point.
+            if (
+                self.schedule.max_policy_age == 1
+                and self.algorithm.off_policy_correction != "ppo_clip"
+            ):
+                raise ValueError(
+                    "schedule.max_policy_age=1 trains one-version-old batches "
+                    "and requires algorithm.off_policy_correction='ppo_clip' "
+                    "so the off-policy correction is an explicit recipe "
+                    "declaration of the existing PPO ratio/clip; got "
+                    f"{self.algorithm.off_policy_correction!r}"
+                )
+            if self.resources.colocate_generators:
+                raise ValueError(
+                    "schedule pipelined does not support "
+                    "resources.colocate_generators=True: the pipeline overlaps "
+                    "the checkpoint save with the next rollout on disjoint "
+                    "trainer/generator devices"
+                )
+            if self.algorithm.expert_replay.enabled:
+                raise ValueError(
+                    "schedule pipelined does not support R3: "
+                    "algorithm.expert_replay.enabled=True keeps the "
+                    "synchronous weight-swap transaction"
+                )
+            if self.evaluation is not None:
+                raise ValueError(
+                    "schedule pipelined does not support evaluation: the "
+                    "frozen-policy evaluation path is only wired for the "
+                    "synchronous schedule"
+                )
+            if self.rollout_test is not None:
+                raise ValueError(
+                    "schedule pipelined does not support rollout_test: the "
+                    "preflight rollout gate is only wired for the synchronous "
+                    "schedule"
+                )
         if self.schedule.mode is ScheduleMode.COLOCATED_SLEEP:
             if not self.resources.colocate_generators:
                 raise ValueError(
@@ -663,13 +1134,86 @@ class RLConfig(BaseModel):
             )
         if not self.environment.dataset:
             raise ValueError("environment.dataset must be a nonempty trusted import path")
-        if not self.environment.rollout_fn:
-            raise ValueError("environment.rollout_fn must be a nonempty trusted import path")
-        if self.environment.max_turns != 1:
+        if (
+            isinstance(self.environment, RLGymEnvironmentConfig)
+            and self.environment.gym.size != self.algorithm.num_prompts_per_step
+        ):
             raise ValueError(
-                "P2 single-turn environment requires environment.max_turns=1; "
-                f"got {self.environment.max_turns}"
+                "environment.gym.size must equal algorithm.num_prompts_per_step "
+                "for the pinned fixed_batch RL gym; use stream scheduling separately "
+                f"({self.environment.gym.size} != {self.algorithm.num_prompts_per_step})"
             )
+        environment_factory = getattr(self.environment, "factory", None)
+        if self.environment.dataset == IF_DATASET_PATH or environment_factory == IF_FACTORY_PATH:
+            # The IF pinned paths carry derived invariants no matter which
+            # union arm the payload resolved to (IFEnvironmentConfig, plain
+            # MessageEnvironmentConfig or ActorEnvironmentConfig): the
+            # dataset_kwargs must be exactly the canonical IFGymConfig
+            # serialization, max_turns must match the gym source and
+            # gym.size must equal num_prompts_per_step. A hand-written
+            # payload can never bypass them through union fallback.
+            try:
+                if_gym = IFGymConfig.model_validate(self.environment.dataset_kwargs)
+            except ValidationError as exc:
+                raise ValueError(
+                    "environment with IF dataset/factory paths must carry the "
+                    "serialized IFGymConfig as environment.dataset_kwargs; got "
+                    f"{self.environment.dataset_kwargs!r}"
+                ) from exc
+            if self.environment.dataset_kwargs != if_gym.model_dump(mode="json"):
+                raise ValueError(
+                    "environment.dataset_kwargs for the IF gym must be exactly the "
+                    "canonical IFGymConfig serialization (the sole derived task "
+                    f"configuration); got {self.environment.dataset_kwargs!r}"
+                )
+            if self.environment.max_turns != if_gym.max_turns:
+                raise ValueError(
+                    "environment.max_turns must match the IF gym source "
+                    f"({if_gym.source!r} requires {if_gym.max_turns} turns); got "
+                    f"{self.environment.max_turns}"
+                )
+            if if_gym.size != self.algorithm.num_prompts_per_step:
+                raise ValueError(
+                    "environment.gym.size must equal algorithm.num_prompts_per_step "
+                    "for the pinned fixed_batch IF gym; use stream scheduling separately "
+                    f"({if_gym.size} != {self.algorithm.num_prompts_per_step})"
+                )
+        if isinstance(self.environment, MessageEnvironmentConfig):
+            if self.algorithm.expert_replay.enabled:
+                raise ValueError(
+                    "message environment does not support R3: "
+                    "algorithm.expert_replay.enabled requires the single-turn "
+                    "function environment rollout path"
+                )
+            response_budget = self.rollout.max_response_tokens
+            context_floor = self.rollout.max_prompt_tokens + response_budget
+            if self.environment.max_context_tokens < context_floor:
+                raise ValueError(
+                    "environment.max_context_tokens must cover "
+                    "rollout.max_prompt_tokens + rollout.max_response_tokens "
+                    f"({self.environment.max_context_tokens} < {context_floor})"
+                )
+            total_context = self.environment.max_context_tokens + response_budget
+            if total_context > self.train.seq_len:
+                raise ValueError(
+                    "environment.max_context_tokens + rollout.max_response_tokens must "
+                    f"fit train.seq_len ({total_context} > {self.train.seq_len})"
+                )
+            server_context = self.generator.max_model_len or DEFAULT_SERVER_MAX_MODEL_LEN
+            if total_context > server_context:
+                raise ValueError(
+                    "environment.max_context_tokens + rollout.max_response_tokens must "
+                    "fit generator.max_model_len (or the runtime default "
+                    f"{DEFAULT_SERVER_MAX_MODEL_LEN}) ({total_context} > {server_context})"
+                )
+        else:
+            if not self.environment.rollout_fn:
+                raise ValueError("environment.rollout_fn must be a nonempty trusted import path")
+            if self.environment.max_turns != 1:
+                raise ValueError(
+                    "P2 single-turn environment requires environment.max_turns=1; "
+                    f"got {self.environment.max_turns}"
+                )
         if (
             self.environment.dataset_mode == "fixed_batch"
             and self.rollout_test is not None

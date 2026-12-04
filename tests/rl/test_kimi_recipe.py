@@ -195,6 +195,7 @@ def test_recipe_monarch_topology_and_explicit_device_ids():
     assert resources.rollout_workers == 1
     assert resources.max_concurrent_rollouts >= 1
     assert resources.device_ids == ("1", "2", "3")
+    assert resources.startup_timeout_seconds == 1800.0
 
 
 def test_recipe_generator_starts_at_policy_zero_default_weights():

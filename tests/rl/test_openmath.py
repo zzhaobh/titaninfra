@@ -122,6 +122,50 @@ def test_openmath_build_deduplicates_filters_and_pins_provenance(monkeypatch):
         assert sample.metadata["problem_source"] in {"math", "augmented_math"}
 
 
+def test_openmath_offset_selects_disjoint_normalized_problem_content(monkeypatch):
+    module = _dataset_module()
+    rows = [_row("problem 1", "1"), _row("problem   1", "1")]
+    rows.extend(_row(f"problem {index}", str(index)) for index in range(2, 18))
+    monkeypatch.setattr(
+        module, "load_openmath_rows", lambda revision, *, max_rows: copy.deepcopy(rows)
+    )
+
+    train = list(
+        module.OpenMathDataset.Config(seed=7, max_samples=4, offset=0).build()
+    )
+    held_out = list(
+        module.OpenMathDataset.Config(seed=7, max_samples=4, offset=4).build()
+    )
+
+    assert {sample.sample_id for sample in train}.isdisjoint(
+        sample.sample_id for sample in held_out
+    )
+    assert {
+        sample.metadata["problem_sha256"] for sample in train
+    }.isdisjoint(sample.metadata["problem_sha256"] for sample in held_out)
+    assert all(
+        len(sample.metadata["problem_sha256"]) == 64
+        for sample in (*train, *held_out)
+    )
+
+
+def test_openmath_rejects_equivalent_whitespace_as_duplicate_content(monkeypatch):
+    module = _dataset_module()
+    rows = [_row("problem 1", "1"), _row("problem   1", "1")]
+    rows.extend(_row(f"problem {index}", str(index)) for index in range(2, 5))
+    monkeypatch.setattr(
+        module, "load_openmath_rows", lambda revision, *, max_rows: copy.deepcopy(rows)
+    )
+
+    with pytest.raises(RuntimeError, match="usable unique problems"):
+        list(
+            module.OpenMathDataset.Config(
+                max_samples=5,
+                scan_rows=len(rows),
+            ).build()
+        )
+
+
 def test_openmath_rejects_conflicting_duplicate_answers(monkeypatch):
     module = _dataset_module()
     rows = [_row("same problem", "1"), _row("same problem", "2")]
@@ -267,6 +311,24 @@ def test_openmath_fixed_batch_reuses_one_small_set_per_update():
     assert stream.environment.dataset_mode == "stream"
     assert stream.algorithm.num_prompts_per_step == 2
     assert stream.environment.dataset_kwargs["max_samples"] == 128
+
+
+@pytest.mark.parametrize("fixed_batch", [False, True])
+def test_openmath_recipe_can_select_disjoint_held_out_evaluation(fixed_batch):
+    config = _make_openmath16_config(
+        fixed_batch=fixed_batch,
+        held_out_evaluation=True,
+    )
+
+    train_kwargs = config.environment.dataset_kwargs
+    evaluation_kwargs = config.evaluation.dataset_kwargs
+    assert evaluation_kwargs["seed"] == train_kwargs["seed"]
+    assert evaluation_kwargs["scan_rows"] == train_kwargs["scan_rows"]
+    assert evaluation_kwargs["offset"] == train_kwargs["max_samples"]
+    assert config.evaluation.sample_count == evaluation_kwargs["max_samples"]
+
+    train_fit = _make_openmath16_config(fixed_batch=fixed_batch)
+    assert train_fit.evaluation.dataset_kwargs.get("offset", 0) == 0
 
 
 def test_openmath_dataset_budget_has_empty_step_headroom():

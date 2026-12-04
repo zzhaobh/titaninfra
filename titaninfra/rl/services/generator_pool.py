@@ -6,9 +6,11 @@ phase steps ``hibernate`` / ``wake_for_publish`` / ``complete_wakeup``) out over
 ``N`` generator replicas while preserving the single-generator contracts the
 controller was built against:
 
-- ``generate`` routes requests to replicas in deterministic round-robin order
-  and returns each replica's :class:`~titaninfra.rl.types.Completion` object
-  verbatim (identity is never rebuilt or re-stamped);
+- ``generate`` routes requests to replicas by per-session round-robin — the
+  first request of a session acquires the next replica in round-robin order
+  and every later turn of that session reuses it — and returns each
+  replica's :class:`~titaninfra.rl.types.Completion` object verbatim
+  (identity is never rebuilt or re-stamped);
 - ``pause`` / ``verify_and_resume`` / ``restore`` / ``probe`` are concurrent
   fan-outs: every replica is called and every in-flight call is awaited before
   the pool returns or raises, and the first replica failure is re-raised as a
@@ -22,6 +24,33 @@ controller was built against:
   per-replica evidence (summed counts, ``generator-<i>:``-prefixed keys,
   per-replica records restamped with their ``generator_index``).
 
+``generate`` is sticky per session: the session key is the request ID with
+exactly one trailing ``-turn-<digits>`` suffix removed (anchored at the
+strict end of the string, so a trailing newline defeats the strip; every
+other character preserved, so probe IDs and suffix-less IDs key to
+themselves). The first
+request of a session acquires the next replica in round-robin order and every
+later turn of that session reuses the same replica; only a new session
+advances the counter. Replica errors propagate unchanged — the pool never
+reassigns or fails over a session. Every acquisition, reuse and release is
+logged as one structured ``rl_session acquired|reused|released`` line.
+Rollout workers opt into emission of those lines through
+``_configure_session_logging`` (called at ``_GeneratorClient`` construction,
+never at import); a process that already has any handler keeps its own
+logging setup untouched.
+
+The lease registry is process-local routing state, not engine state: callers
+that drive the pool directly (rather than through the rollout service, which
+releases on every sibling exit) must call ``release_session`` for every
+session they acquire. ``release_session`` is synchronous, local and
+idempotent — it never calls a replica, never raises for an unknown or
+already-released valid request id (a malformed id — empty or non-string —
+still raises ``ValueError``), and releases only the routing lease, never
+vLLM KV.
+Because turns of one session share a replica, a custom function rollout that
+issues several ``generate`` calls under one session key now stays on that one
+replica instead of round-robinning per call.
+
 ``from_actors`` builds a pool from one actor handle or a sequence of them by
 wrapping each actor's deterministic rank-0 slice (``flatten("rank")`` then
 ``slice(rank=0)``) behind the same seam, mirroring the rollout-side
@@ -34,15 +63,58 @@ symbols and only touches the replica objects it is given.
 from __future__ import annotations
 
 import asyncio
+import logging
+import re
 from collections.abc import Sequence
 from dataclasses import replace
 from typing import Any
 
+from titaninfra.rl.services.worker_logging import configure_worker_logging
 from titaninfra.rl.types import Completion, PoolWeightVerification, WeightVerification
 
 __all__ = [
     "GeneratorPool",
+    "session_key_for_request_id",
 ]
+
+logger = logging.getLogger(__name__)
+
+_REQUEST_ID_TURN_SUFFIX = re.compile(r"-turn-\d+\Z")
+
+
+def session_key_for_request_id(request_id: str) -> str:
+    """Return the session key: the request ID minus one trailing turn suffix.
+
+    Exactly one trailing ``-turn-<digits>`` is stripped, anchored at the
+    strict end of the string (``\\Z``), so an ID ending in a newline keeps
+    its suffix unstripped; every other character is preserved, so IDs
+    without that suffix (including probe IDs) key to themselves. An ID that
+    is nothing but the turn suffix (``-turn-3``) would key to the empty
+    string and raises ``ValueError``, as do empty and non-string IDs.
+    """
+    if not isinstance(request_id, str) or not request_id:
+        raise ValueError(f"request_id must be a nonempty string, got {request_id!r}")
+    session = _REQUEST_ID_TURN_SUFFIX.sub("", request_id)
+    if not session:
+        raise ValueError(
+            f"session key must be nonempty after stripping the turn suffix, got {request_id!r}"
+        )
+    return session
+
+
+def _configure_session_logging() -> None:
+    """Let a rollout worker's ``rl_session`` INFO lines reach stderr exactly once.
+
+    Thin delegation to the shared
+    :func:`~titaninfra.rl.services.worker_logging.configure_worker_logging`
+    seam with this module's logger — the behavior contract (set INFO,
+    preserve any existing logger/root handlers, otherwise attach exactly one
+    ``%(message)s`` ``StreamHandler`` with ``propagate=False``) lives there
+    so the rollout and environment workers cannot drift apart. Called only
+    from the rollout-side ``_GeneratorClient`` construction, never at import
+    time.
+    """
+    configure_worker_logging(logger)
 
 
 class _RankZeroGenerator:
@@ -91,7 +163,14 @@ class _RankZeroGenerator:
 
 
 class GeneratorPool:
-    """Deterministic round-robin pool over the controller's generator replicas."""
+    """Sticky per-session lease pool over the controller's generator replicas.
+
+    ``generate`` routes by sticky session lease: the first request of a
+    session acquires the next replica in round-robin order, later turns of
+    the same session reuse it, and replica errors propagate without failover.
+    Callers driving the pool directly must ``release_session`` every session
+    they acquire; the lease is local routing state only, never vLLM KV.
+    """
 
     def __init__(self, generators: Sequence[Any]) -> None:
         generators = tuple(generators)
@@ -102,6 +181,7 @@ class GeneratorPool:
             )
         self._generators = generators
         self._next_index = 0
+        self._session_replicas: dict[str, int] = {}
 
     @classmethod
     def from_actors(cls, actors: Any) -> GeneratorPool:
@@ -129,16 +209,48 @@ class GeneratorPool:
         *,
         max_tokens: int | None = None,
     ) -> Completion:
-        """Sample one completion from the next replica in round-robin order.
+        """Sample one completion from the replica holding this session's lease.
 
-        The replica's completion object is returned unchanged (same identity),
-        so pooled generation never rebuilds or re-stamps behavior evidence.
+        The first request of a session acquires the next replica in
+        round-robin order; every later turn of that session reuses the same
+        replica. The lease is looked up or assigned before the replica call
+        with no intervening await, so concurrent turns of one session cannot
+        split across replicas. The replica's completion object is returned
+        unchanged (same identity), so pooled generation never rebuilds or
+        re-stamps behavior evidence, and a replica failure propagates
+        unchanged — the session is never reassigned or failed over.
         """
-        index = self._next_index
-        self._next_index = (index + 1) % len(self._generators)
+        session = session_key_for_request_id(request_id)
+        if session in self._session_replicas:
+            index = self._session_replicas[session]
+            event = "reused"
+        else:
+            index = self._next_index
+            self._next_index = (index + 1) % len(self._generators)
+            self._session_replicas[session] = index
+            event = "acquired"
+        logger.info("rl_session %s session=%s request=%s replica=%d", event, session, request_id, index)
         return await self._generators[index].generate(
             request_id, token_ids, max_tokens=max_tokens
         )
+
+    @property
+    def active_session_leases(self) -> tuple[str, ...]:
+        """Sorted session keys currently holding a replica lease."""
+        return tuple(sorted(self._session_replicas))
+
+    def release_session(self, request_id: str) -> None:
+        """Release the session's routing lease; idempotent, local, non-throwing.
+
+        Only the in-memory lease is dropped: no replica is called and no vLLM
+        KV is released. An unknown or already-released *valid* request id is
+        a no-op and never raises; a malformed id (empty or non-string) still
+        raises ``ValueError`` from the canonical session-key validation.
+        """
+        session = session_key_for_request_id(request_id)
+        index = self._session_replicas.pop(session, None)
+        if index is not None:
+            logger.info("rl_session released session=%s request=%s replica=%d", session, request_id, index)
 
     async def pause(self, mode: str = "abort", *, clear_cache: bool = True) -> None:
         """Quiesce every replica before a weight move; loud on any failure."""

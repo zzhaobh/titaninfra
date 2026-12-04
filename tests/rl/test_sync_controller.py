@@ -99,7 +99,7 @@ from types import SimpleNamespace
 import pytest
 
 from titaninfra.rl.algorithms.grpo import GRPOConfig
-from titaninfra.rl.config import ScheduleMode
+from titaninfra.rl.config import PPOConfig, ScheduleMode
 from titaninfra.rl.controller import (
     ControllerStateError,
     RunState,
@@ -399,6 +399,19 @@ def _colocated_services(rewards_by_sample):
     )
 
 
+def _ppo_algorithm(**overrides):
+    kwargs = dict(
+        group_size=_GROUP_SIZE,
+        num_prompts_per_step=_NUM_PROMPTS,
+        clip_epsilon=0.2,
+        kl_coef=0.0,
+        normalize_advantage=True,
+        advantage_epsilon=1e-6,
+    )
+    kwargs.update(overrides)
+    return PPOConfig(**kwargs)
+
+
 def _controller(
     services,
     initial_state=None,
@@ -406,15 +419,17 @@ def _controller(
     num_prompts_per_step=_NUM_PROMPTS,
     max_concurrent_rollout_groups=1,
     schedule=ScheduleMode.STATIC_DISJOINT,
+    algorithm=None,
 ):
-    algorithm = GRPOConfig(
-        group_size=_GROUP_SIZE,
-        num_prompts_per_step=num_prompts_per_step,
-        clip_epsilon=0.2,
-        kl_coef=0.0,
-        normalize_advantage=True,
-        advantage_epsilon=1e-6,
-    )
+    if algorithm is None:
+        algorithm = GRPOConfig(
+            group_size=_GROUP_SIZE,
+            num_prompts_per_step=num_prompts_per_step,
+            clip_epsilon=0.2,
+            kl_coef=0.0,
+            normalize_advantage=True,
+            advantage_epsilon=1e-6,
+        )
     kwargs = {
         "max_concurrent_rollout_groups": max_concurrent_rollout_groups,
         "schedule": schedule,
@@ -766,6 +781,133 @@ def test_all_groups_zero_variance_commits_nothing_and_does_not_hang():
     assert second.committed_version == 1
 
 
+# ---------------------------------------------------------------------------
+# Critic-free PPO admission (batch-level baseline, attached advantages)
+# ---------------------------------------------------------------------------
+
+
+def test_ppo_admits_group_local_zero_variance_when_the_batch_has_variance():
+    # s1 is group-locally flat (excluded under GRPO) but the global batch
+    # baseline still yields a learning signal, so BOTH groups are admitted.
+    services = _services({"s1": (1.0, 1.0), "s2": (0.0, 3.0)})
+    controller = _controller(services, algorithm=_ppo_algorithm())
+
+    result = _run(controller.run_step(_SAMPLES))
+
+    assert result.state is RunState.COMMITTED
+    assert result.committed_version == 1
+    assert result.optimizer_updated is True
+    assert (result.accepted, result.excluded, result.pending) == (4, 0, 0)
+    assert len(services.trainer.received_groups) == 1
+    assert len(services.trainer.received_groups[0]) == 2
+
+
+def test_ppo_admitted_groups_carry_the_exact_batch_advantages():
+    # Unnormalized batch baseline over [1, 1, 0, 3]: global mean 1.25 (exact
+    # in binary), so the attached tuples pin exactly, in sibling order.
+    services = _services({"s1": (1.0, 1.0), "s2": (0.0, 3.0)})
+    controller = _controller(
+        services, algorithm=_ppo_algorithm(normalize_advantage=False)
+    )
+
+    result = _run(controller.run_step(_SAMPLES))
+
+    assert result.state is RunState.COMMITTED
+    admitted = services.trainer.received_groups[0]
+    assert [group.advantages for group in admitted] == [
+        (-0.25, -0.25),
+        (-1.25, 1.75),
+    ]
+    # The attachment rides the admitted records; rollouts stay identical.
+    for group in admitted:
+        assert len(group.advantages) == len(group.rollouts)
+
+
+def test_ppo_globally_equal_rewards_take_the_existing_empty_step_path():
+    services = _services({"s1": (0.5, 0.5), "s2": (0.5, 0.5)})
+    controller = _controller(services, algorithm=_ppo_algorithm())
+
+    result = _run(controller.run_step(_SAMPLES))
+
+    assert result.state is RunState.COMMITTED
+    assert result.committed_version == 0  # vacuous step: no fake commit
+    assert result.optimizer_updated is False
+    assert (result.accepted, result.excluded, result.pending) == (0, 4, 0)
+    # The whole commit path stayed untouched, exactly like GRPO zero variance.
+    for untouched in ("train", "release_train_memory", "pause", "publish", "verify", "probe"):
+        assert [e for e in services.events if e[0] == untouched] == []
+
+
+def test_ppo_all_untrainable_groups_take_the_empty_step_without_estimating():
+    # No trainable group at all: there is no batch to estimate over (the PPO
+    # estimator is loud about empty input), so classification must not call
+    # it and every slot is excluded through the existing empty-step path.
+    plans = {
+        "s1": ((1.0, RolloutStatus.ERROR_INFRA), (1.0, RolloutStatus.ERROR_INFRA)),
+        "s2": ((1.0, RolloutStatus.ERROR_INFRA), (1.0, RolloutStatus.ERROR_INFRA)),
+    }
+    events = []
+    services = SimpleNamespace(
+        events=events,
+        rollout=_FakePlannedRolloutService(events, plans),
+        trainer=_FakeTrainerService(events),
+        generator=_FakeGeneratorService(events),
+    )
+    controller = _controller(services, algorithm=_ppo_algorithm())
+
+    result = _run(controller.run_step(_SAMPLES))
+
+    assert result.state is RunState.COMMITTED
+    assert result.optimizer_updated is False
+    assert (result.accepted, result.excluded, result.pending) == (0, 4, 0)
+    assert services.trainer.received_groups == []
+
+
+def test_ppo_untrainable_groups_never_reach_the_batch_baseline():
+    # The s2 group carries an infra sibling, so the whole group is excluded;
+    # its 100.0 rewards must not shift the global baseline of the one
+    # trainable group (mean over [1, 3] only, unnormalized: (-1, 1)).
+    plans = {
+        "s1": ((1.0, RolloutStatus.COMPLETED), (3.0, RolloutStatus.COMPLETED)),
+        "s2": ((100.0, RolloutStatus.COMPLETED), (100.0, RolloutStatus.ERROR_INFRA)),
+    }
+    events = []
+    services = SimpleNamespace(
+        events=events,
+        rollout=_FakePlannedRolloutService(events, plans),
+        trainer=_FakeTrainerService(events),
+        generator=_FakeGeneratorService(events),
+    )
+    controller = _controller(
+        services, algorithm=_ppo_algorithm(normalize_advantage=False)
+    )
+
+    result = _run(controller.run_step(_SAMPLES))
+
+    assert result.state is RunState.COMMITTED
+    assert (result.accepted, result.excluded, result.pending) == (2, 2, 0)
+    assert len(services.trainer.received_groups) == 1
+    (admitted,) = services.trainer.received_groups[0]
+    assert admitted.sample_id == "s1"
+    assert admitted.advantages == (-1.0, 1.0)
+
+
+def test_grpo_admitted_groups_also_carry_their_group_advantages():
+    # GRPO admission semantics are unchanged (the flat s2 group stays
+    # excluded); the admitted group now carries the same per-group values
+    # the training bridge used to recompute: mean 0.5, std 0.5 -> (-1, 1).
+    services = _services({"s1": (0.0, 1.0), "s2": (2.0, 2.0)})
+    controller = _controller(services)
+
+    result = _run(controller.run_step(_SAMPLES))
+
+    assert result.state is RunState.COMMITTED
+    assert (result.accepted, result.excluded, result.pending) == (2, 2, 0)
+    (admitted,) = services.trainer.received_groups[0]
+    assert admitted.sample_id == "s1"
+    assert admitted.advantages == (-1.0, 1.0)
+
+
 def test_frozen_diagnostic_does_not_advance_persistent_step_serial():
     services = _services({"s1": (1.0, 0.0), "s2": (1.0, 0.0)})
     controller = _controller(services)
@@ -1019,11 +1161,12 @@ def test_step_result_training_metrics_keeps_its_position_with_trailing_weight_ul
     field keeps its position and every legacy construction — positional or
     keyword — stays valid."""
     fields = [f.name for f in dataclasses.fields(StepResult)]
-    assert fields[-4:] == [
+    assert fields[-5:] == [
         "rollout_metrics",
         "rollout_groups",
         "training_metrics",
         "weight_ulp_metrics",
+        "policy_age",
     ]
     legacy = StepResult(
         RunState.COMMITTED, 3, 2, 2, 0, True, None, {}, None, None, {"num_groups": 2}
@@ -1181,13 +1324,14 @@ _WEIGHT_ULP_METRICS = {
 }
 
 
-def test_step_result_field_order_puts_weight_ulp_metrics_last():
+def test_step_result_field_order_puts_policy_age_last():
     names = [field.name for field in dataclasses.fields(StepResult)]
-    assert names[-4:] == [
+    assert names[-5:] == [
         "rollout_metrics",
         "rollout_groups",
         "training_metrics",
         "weight_ulp_metrics",
+        "policy_age",
     ]
 
 
@@ -1582,11 +1726,16 @@ def test_weight_swap_phases_pure_table_matches_both_schedules():
     release_index = weight_swap_phases(ScheduleMode.COLOCATED_SLEEP).index("release_train_memory")
     assert weight_swap_phases(ScheduleMode.COLOCATED_SLEEP)[release_index - 1] == "train"
     assert weight_swap_phases(ScheduleMode.COLOCATED_SLEEP)[release_index + 1] == "wake_for_publish"
-    # The table is an immutable tuple per mode.
-    for mode in ScheduleMode:
+    # The table is an immutable tuple per registered mode.
+    for mode in (ScheduleMode.STATIC_DISJOINT, ScheduleMode.COLOCATED_SLEEP):
         phases = weight_swap_phases(mode)
         assert isinstance(phases, tuple)
         assert all(isinstance(phase, str) for phase in phases)
+    # The pipelined schedule selects its controller by config type and never
+    # runs a sync weight swap: no table is registered for it, so the lookup
+    # stays a loud ValueError, never an implicit order.
+    with pytest.raises(ValueError, match="no weight-swap phases"):
+        weight_swap_phases(ScheduleMode.PIPELINED)
 
 
 @pytest.mark.parametrize("bad", [None, True, "static_disjoint", "colocated_sleep", 0])
@@ -1986,3 +2135,46 @@ def test_static_disjoint_step_never_calls_sleep_methods_even_when_the_generator_
     # (co-located-shaped) trainer seam exposes the method.
     assert services.trainer.release_calls == 0
     assert ("release_train_memory",) not in services.events
+
+
+# ---------------------------------------------------------------------------
+# Barrier-serial hook (bounded age-one Task 1)
+# ---------------------------------------------------------------------------
+
+
+def test_barrier_serial_defaults_to_the_live_serial():
+    """The sync path never pins a committing serial: the hook returns the
+    live in-memory serial, so the saved sidecar keeps its legacy serial."""
+    services = _services({"s1": (1.0, 0.0), "s2": (1.0, 0.0)})
+    controller = _controller(services)
+    assert controller._committing_batch_serial is None
+    assert controller._barrier_step_serial() == 0
+
+    result = _run(controller.run_step(_SAMPLES))
+
+    assert result.state is RunState.COMMITTED
+    assert controller._barrier_step_serial() == 1
+    assert services.trainer.saved_states[-1]["step_serial"] == 1
+
+
+def test_barrier_serial_ignores_a_lookahead_serial_increment():
+    """A pinned committing serial — the pipeline's commit-in-flight state —
+    wins over the live in-memory serial: a lookahead rollout increment can
+    never leak into the committing batch's durable sidecar."""
+    services = _services({"s1": (1.0, 0.0), "s2": (1.0, 0.0)})
+    controller = _controller(services)
+    controller._committing_batch_serial = 1
+    controller._step_serial = 2  # the lookahead prepare's increment
+
+    _run(
+        controller._save_barrier(
+            version=1,
+            data_cursor=2,
+            totals={"accepted": 4, "excluded": 0, "pending": 0},
+            optimizer_updated=True,
+        )
+    )
+
+    (state,) = services.trainer.saved_states
+    assert state["step_serial"] == 1
+    assert state["policy_version"] == 1

@@ -4,8 +4,11 @@ F5: ``encode_segments`` is the canonical method (RL rollout calls it
 directly; ``encode`` delegates to it). It was previously absent from the
 ``SFTEncoder`` Protocol in ``encoders/base.py``, so a new encoder could
 omit it, pass an ``encode``-only structural check, and only blow up on the
-RL path at runtime. This test pins that all 7 families expose BOTH methods
-and structurally satisfy the (now two-method) Protocol.
+RL path at runtime. This test pins that ALL registered families expose
+BOTH methods and structurally satisfy the (now two-method) Protocol.
+
+Kimi-VL (P0 pure-text renderer) is included: its encoder must expose
+both methods even though tools/thinking/images remain unimplemented.
 """
 
 from __future__ import annotations
@@ -25,6 +28,7 @@ _FAMILIES = [
     "deepseek_v4",
     "gpt_oss",
     "gemma4",
+    "kimi_vl",
 ]
 
 _TOKENIZER_FIXTURE = {
@@ -35,6 +39,7 @@ _TOKENIZER_FIXTURE = {
     "deepseek_v4": "deepseek_v4_tokenizer",
     "gpt_oss": "gpt_oss_tokenizer",
     "gemma4": "gemma4_tokenizer",
+    "kimi_vl": "kimi_vl_tokenizer",
 }
 
 

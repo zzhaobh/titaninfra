@@ -634,7 +634,7 @@ def test_recorded_routes_device_mismatch_fails_loud():
 
 
 def test_transform_accepts_the_production_kimi_k2_7_model_spec():
-    """Real production shape — the actual GPU capture failure: the RL trainer
+    """Real production shape — the actual observed capture failure: the RL trainer
     resolves the model through ``titaninfra.engine.pretrain._load_model_spec``,
     whose ``KimiK25Model.Config`` carries exact upstream
     ``TokenChoiceTopKRouter.Config`` routers (not DeepSeekV3Router.Config).
