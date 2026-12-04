@@ -111,9 +111,22 @@ _H20_HARDWARE_ALLOWLIST = frozenset({
     "docker/titaninfra-full.Dockerfile",
 })
 
+# Word-boundary anchors miss glued forms such as "4xH20"; a trailing-digit
+# lookahead catches them while leaving hardware tokens like H200 or BH2019MV0
+# alone.
+_H20_NODE_PATTERN = re.compile(r"H20(?!\d)")
+
+
+def test_h20_gate_pattern_boundaries() -> None:
+    """The node-wording pattern rejects glued forms and spares hardware tokens."""
+    for text in ("4xH20", "H20 node", "(H20)", "2x H20,", "the H20."):
+        assert _H20_NODE_PATTERN.search(text), text
+    for text in ("H200", "BH2019MV0", "H200 NVL", "H20" + "0"):
+        assert not _H20_NODE_PATTERN.search(text), text
+
 
 def test_no_internal_node_wording() -> None:
-    """Internal GPU-node names stay out of the release; only roofline specs may say H20."""
+    """Internal GPU-node names stay out of the release; only hardware spec/build-target references may say H20."""
     findings = []
     for relative in _tracked_files():
         if relative == "tests/test_public_snapshot.py" or relative in _H20_HARDWARE_ALLOWLIST:
@@ -128,9 +141,9 @@ def test_no_internal_node_wording() -> None:
         except UnicodeDecodeError:
             continue
         for line_number, line in enumerate(text.splitlines(), start=1):
-            if re.search(r"\bH20\b", line):
+            if _H20_NODE_PATTERN.search(line):
                 findings.append(f"{relative}:{line_number}: {line.strip()[:160]}")
-    assert not findings, "internal node wording outside the roofline allowlist:\n" + "\n".join(findings[:20])
+    assert not findings, "internal node wording outside the hardware allowlist:\n" + "\n".join(findings[:20])
 
 
 def test_small_dataset_fixtures_exist() -> None:

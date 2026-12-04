@@ -1081,7 +1081,7 @@ REMOTE_PARITY_CASE_ID = "P0-WEIGHT-SOURCE-PARITY"
 @pytest.mark.skip(
     reason=(
         f"{REMOTE_PARITY_CASE_ID} is reserved for the real dev node "
-        "(4xH20, 2 trainer ranks EP=2+FSDP, native vLLM 0.33.1 on GPU0). "
+        "(4-GPU dev node, 2 trainer ranks EP=2+FSDP, native vLLM 0.33.1 on GPU0). "
         "The CPU suite must not pretend to verify the real 16B model."
     )
 )
