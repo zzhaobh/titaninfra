@@ -27,7 +27,7 @@ Local-environment note: the upstream torchtitan import chain (grain /
 renderers / torch_remat) is not installed on this CPU host, so tests that
 construct the real upstream classes fail here with ``ModuleNotFoundError``;
 that is the previously documented missing-local-TorchTitan boundary, not a
-code defect — rerun on H20. Only the pure-container tests run locally.
+code defect — rerun on the GPU dev node. Only the pure-container tests run locally.
 """
 
 import numpy as np

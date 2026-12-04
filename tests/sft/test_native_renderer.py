@@ -2,7 +2,7 @@
 token spans, completion parsing, and the executable prompt-parity oracle.
 
 Scope honesty (design §9): most tests here are CPU/protocol evidence against
-the real fixture tokenizers. The pinned Kimi/H20/vLLM 0.33 stop-retention case
+the real fixture tokenizers. The pinned Kimi/vLLM 0.33 stop-retention case
 is linked to its real probe; no numerical parity or other-engine generality is
 claimed.
 """

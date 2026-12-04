@@ -481,9 +481,10 @@ def test_gemma4_generation_thought_preface_native_strips_renderers_preserves(
     ``Gemma4Encoder.encode(add_generation_prompt=...)`` backdoor was removed
     in Phase 1, so this test exercises the same entry point the RL runtime
     uses. The trailer stays loss-masked by construction (rl_prompt mode
-    labels the whole prompt side IGNORE_INDEX), which the rl-assembler
-    contract tests already pin; the ids-only return no longer exposes
-    labels to assert here.
+    labels the whole prompt side IGNORE_INDEX), which the
+    ``assemble(mode='rl_prompt')`` contract tests in
+    ``tests/sft/test_assembler.py`` already pin; the ids-only return no
+    longer exposes labels to assert here.
     """
     sample = {"messages": [{"role": "user", "content": "hello"}]}
     messages, _weights = normalize_to_hf_messages(sample["messages"])

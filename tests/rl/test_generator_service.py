@@ -150,7 +150,7 @@ Responsibility boundary pinned here (no double commit):
 
 Scope contract: fake clients record calls and return canned values verbatim;
 no Monarch, no vLLM, no torch, no GPU numerics. Real-server verification is
-reserved for the skipped remote case at the bottom (H20 node).
+reserved for the skipped remote case at the bottom (GPU dev node).
 """
 
 from __future__ import annotations

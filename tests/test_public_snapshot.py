@@ -79,7 +79,8 @@ def test_no_forbidden_release_content() -> None:
     forbidden = re.compile(
         r"/Users/|/mnt/workspace/|root@|session-[0-9a-f]{8}|your-org|"
         r"\b10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\b|"
-        r"\b192\.168\.[0-9]{1,3}\.[0-9]{1,3}\b",
+        r"\b192\.168\.[0-9]{1,3}\.[0-9]{1,3}\b|"
+        r"\brl_run_[0-9]{8}",
         re.IGNORECASE,
     )
     findings = []
@@ -99,6 +100,37 @@ def test_no_forbidden_release_content() -> None:
             if forbidden.search(line):
                 findings.append(f"{relative}:{line_number}: {line.strip()[:160]}")
     assert not findings, "private release residue:\n" + "\n".join(findings[:20])
+
+
+# Files that legitimately name the H20 as GPU hardware (roofline spec tables
+# and their tests, CUDA arch build targets). Everything else must use neutral
+# wording such as "GPU dev node".
+_H20_HARDWARE_ALLOWLIST = frozenset({
+    "titaninfra/profiling/op_efficiency.py",
+    "tests/test_op_efficiency.py",
+    "docker/titaninfra-full.Dockerfile",
+})
+
+
+def test_no_internal_node_wording() -> None:
+    """Internal GPU-node names stay out of the release; only roofline specs may say H20."""
+    findings = []
+    for relative in _tracked_files():
+        if relative == "tests/test_public_snapshot.py" or relative in _H20_HARDWARE_ALLOWLIST:
+            continue
+        path = REPO_ROOT / relative
+        if not path.is_file() or path.suffix.lower() not in {
+            ".py", ".md", ".txt", ".toml", ".sh", ".json", ".jsonl", ".yml", ".yaml", ".dockerfile",
+        }:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+        for line_number, line in enumerate(text.splitlines(), start=1):
+            if re.search(r"\bH20\b", line):
+                findings.append(f"{relative}:{line_number}: {line.strip()[:160]}")
+    assert not findings, "internal node wording outside the roofline allowlist:\n" + "\n".join(findings[:20])
 
 
 def test_small_dataset_fixtures_exist() -> None:
@@ -123,6 +155,13 @@ def _literal_all_assignment(module: Path) -> list[str]:
     raise AssertionError(f"__all__ not found in {module}")
 
 
+# A tests/ line may name the external framework only as part of a
+# dependency-boundary guard's banned-module declaration.
+_VERL_GUARD_LINE = re.compile(
+    r"_BANNED_ROOT_MODULES|_HEAVY_BACKENDS|banned = [({]|not in names"
+)
+
+
 def test_native_rl_without_legacy_rl_api() -> None:
     """Native RL has a dedicated public API; the legacy engine stays absent."""
     for module in (REPO_ROOT / "titaninfra" / "__init__.py", REPO_ROOT / "titaninfra" / "config" / "__init__.py"):
@@ -145,15 +184,25 @@ def test_native_rl_without_legacy_rl_api() -> None:
 
     findings = []
     for relative in _tracked_files():
-        if not relative.startswith(("titaninfra/", "docs/")) and relative not in {
+        if not relative.startswith(("titaninfra/", "docs/", "tests/")) and relative not in {
             "pyproject.toml", "requirements.txt", "requirements-dev.txt", "THIRD_PARTY_NOTICES.md",
         }:
             continue
+        if relative == "tests/test_public_snapshot.py":
+            continue
         path = REPO_ROOT / relative
-        if path.is_file() and path.suffix.lower() in {".py", ".md", ".txt", ".toml"}:
-            text = path.read_text(encoding="utf-8")
-            if re.search(r"\bverl\b", text, re.IGNORECASE):
-                findings.append(relative)
+        if not (path.is_file() and path.suffix.lower() in {".py", ".md", ".txt", ".toml"}):
+            continue
+        text = path.read_text(encoding="utf-8")
+        for line_number, line in enumerate(text.splitlines(), start=1):
+            if not re.search(r"\bverl\b", line, re.IGNORECASE):
+                continue
+            # The only tolerated occurrence in tests is the banned-module
+            # declaration of a dependency-boundary guard; prose mentions of
+            # the external framework must use the public wording.
+            if relative.startswith("tests/") and _VERL_GUARD_LINE.search(line):
+                continue
+            findings.append(f"{relative}:{line_number}")
     assert not findings, f"VERL references remain: {findings}"
 
 

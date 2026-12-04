@@ -190,7 +190,7 @@ def test_drain_carries_the_importance_ratio_sub_manifest_locally():
     """drain() returns logprob_ulp_metrics verbatim, so the importance_ratio
     tails (exp(trainer - behavior) over the selected tokens) ride along with
     no second reduction. Seeding the stash directly keeps this test local —
-    the ``_observe`` path needs torchtitan (H20-only), but drain does not."""
+    the ``_observe`` path needs torchtitan (GPU dev node only), but drain does not."""
     trainer = torch.tensor([-1.0, 0.0, -2.0], dtype=torch.float32)
     behavior = torch.tensor([-2.0, 0.0, -2.0], dtype=torch.float32)
     mask = torch.tensor([True, True, True])

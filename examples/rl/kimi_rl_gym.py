@@ -12,7 +12,7 @@ this recipe with a pinned composed rubric through the full typed config:
 ``decimal_exact_reward`` + ``decimal_arithmetic_reward`` terms, no group)
 and ``group`` pairs only with ``word_sorting`` (group-only
 ``word_sorting_rank_reward`` at weight 1.0). Both modes passed their real
-two-update H20 acceptance with independently recomputed rewards. The rubric
+two-update GPU acceptance with independently recomputed rewards. The rubric
 produced here stays the legacy function rubric; omitting ``--rubric-mode``
 keeps this recipe byte-identical.
 """

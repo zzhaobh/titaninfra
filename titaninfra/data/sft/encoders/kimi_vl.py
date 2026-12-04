@@ -82,7 +82,7 @@ def kimi_stop_policy(tokenizer) -> StopPolicy:
 
     Records the server EOS (``tokenizer.eos_token_id``, may be ``None``)
     alongside — and never conflated with — the family end-of-turn id.
-    The pinned Kimi-VL-A3B / H20 / vLLM 0.33 probe retained ``<|im_end|>``
+    The pinned Kimi-VL-A3B / vLLM 0.33 probe retained ``<|im_end|>``
     as the last completion token with a matching behavior logprob. This
     evidence is scoped to that validated serving path, not other engines.
     """

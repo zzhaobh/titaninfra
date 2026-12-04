@@ -75,8 +75,8 @@ _TIMEOUT_SECONDS = 60.0
 # The strict two-turn protocol excludes a whole group of eight on one
 # model-negative parse, so early policy versions can legitimately commit
 # empty steps; the synchronous schedule cap matches the math16 convergence
-# recipe's 32. The smoke default (8) aborted the first H20 acceptance run
-# (rl_run_20261201_145643) before any optimizer update could land.
+# recipe's 32. The smoke default (8) aborted the first real acceptance
+# run before any optimizer update could land.
 _MAX_CONSECUTIVE_EMPTY_STEPS = 32
 
 # Calculator safety limits: expression text, parsed node count and the
@@ -100,7 +100,7 @@ pattern."""
 # Both are exact non-terminating decimal divisions: the controller admits a
 # group only on reward variance, and with the strict two-turn prompt the born
 # policy copies integer answers essentially perfectly (zero variance, no
-# reachable second update — run rl_run_20261201_162530); copying a ~17-char
+# reachable second update in the observed run); copying a ~17-char
 # decimal verbatim sustains the variance GRPO needs at the pinned
 # temperature-1.0 sampling point.
 _PROBLEMS = (
@@ -121,8 +121,8 @@ _PROBLEMS = (
 # In-context few-shot dialog prepended to every sample (real chat roles, so
 # the model sees properly terminated assistant turns instead of echoing
 # transcript labels from the system text — the v2 in-prompt "User:"/
-# "Assistant:" example was literally echoed into first-turn completions on
-# the H20 runs). The values are derived from the safe calculator below so
+# "Assistant:" example was literally echoed into first-turn completions in
+# real runs). The values are derived from the safe calculator below so
 # the pattern is tool-consistent by construction.
 _FEWSHOT_QUESTION = "What is 12 * 3 + 7?"
 _FEWSHOT_EXPRESSION = "12 * 3 + 7"

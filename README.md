@@ -264,6 +264,7 @@ Both recipes expose `build_config()` and explicitly set every required algorithm
 | [SFT](examples/sft.py) | Native Qwen3 message encoding, `repeat=3.0`, full-sample packing, three epochs, fp32 master/state. | `python examples/sft.py` |
 
 Native RL recipes live under `examples/rl/`: single-turn GRPO ([kimi_math.py](examples/rl/kimi_math.py),
+[kimi_qa.py](examples/rl/kimi_qa.py), [kimi_math16.py](examples/rl/kimi_math16.py),
 [kimi_openmath16.py](examples/rl/kimi_openmath16.py)), bounded two-turn tool recipes
 ([kimi_tool_math.py](examples/rl/kimi_tool_math.py), [kimi_gsm8k_tool.py](examples/rl/kimi_gsm8k_tool.py),
 [kimi_search_qa.py](examples/rl/kimi_search_qa.py)), critic-free PPO ([kimi_ppo.py](examples/rl/kimi_ppo.py)),
@@ -455,7 +456,7 @@ from titaninfra import (
 - [Message system specification](docs/en/message-system.md)
 - [Data pipeline and formats](docs/en/data.md)
 - [Training and complete recipes](docs/en/training.md)
-- [Native RL (GRPO) guide](docs/en/rl.md)
+- [Native RL (GRPO/PPO) guide](docs/en/rl.md)
 - [Development and testing](docs/en/development.md)
 - [Contribution guide](CONTRIBUTING.md)
 - [Third-party notices](THIRD_PARTY_NOTICES.md)

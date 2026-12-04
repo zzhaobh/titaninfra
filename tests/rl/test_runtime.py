@@ -2971,4 +2971,4 @@ def test_real_monarch_spawn_remote_case():
       second stop is a no-op, and the Monarch client shuts down with nothing
       left behind. No model is built or written; no vLLM server is started.
     """
-    raise AssertionError("reserved remote case must be run on the H20 node via the smoke script")
+    raise AssertionError("reserved remote case must be run on the GPU dev node via the external smoke harness")

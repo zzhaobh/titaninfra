@@ -12,7 +12,7 @@ verbatim, never re-tokenized from message text.
 ``stop_token_ids`` projects the family stop policy whose single source of
 truth is ``titaninfra.data.sft.encoders.kimi_vl.kimi_stop_policy``
 (``<|im_end|>``, validated against the tokenizer at construction). The
-server EOS relationship and H20/vLLM 0.33 stop-retention evidence are recorded
+server EOS relationship and vLLM 0.33 stop-retention evidence are recorded
 on the policy; the vLLM client merges the policy into
 ``sampling_params.stop_token_ids``.
 """

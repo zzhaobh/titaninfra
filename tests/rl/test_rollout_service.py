@@ -59,7 +59,8 @@ until they land):
   The pre-generation prompt-budget rejection neither acquires nor releases a
   lease, and generators without the seam run exactly as before.
 
-* Neither module may import Monarch, vLLM, TorchStore, VERL or torch
+* Neither module may import Monarch, vLLM, TorchStore, torch or an
+  external RL framework
   (``test_rollout_modules_have_no_backend_imports`` scans them with ``ast``).
 
 These tests are fake-backend only: the tokenizer, the generator and the

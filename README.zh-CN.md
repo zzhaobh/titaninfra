@@ -258,6 +258,7 @@ Trainer → DCP checkpoint → 恢复训练或导出 HF
 | [SFT](examples/sft.py) | Qwen3 原生消息编码，`repeat=3.0`，完整样本 packing，三轮训练，fp32 master/state。 | `python examples/sft.py` |
 
 原生 RL recipe 位于 `examples/rl/`：单轮 GRPO（[kimi_math.py](examples/rl/kimi_math.py)、
+[kimi_qa.py](examples/rl/kimi_qa.py)、[kimi_math16.py](examples/rl/kimi_math16.py)、
 [kimi_openmath16.py](examples/rl/kimi_openmath16.py)）、有界两轮工具 recipe
 （[kimi_tool_math.py](examples/rl/kimi_tool_math.py)、[kimi_gsm8k_tool.py](examples/rl/kimi_gsm8k_tool.py)、
 [kimi_search_qa.py](examples/rl/kimi_search_qa.py)）、critic-free PPO（[kimi_ppo.py](examples/rl/kimi_ppo.py)）、

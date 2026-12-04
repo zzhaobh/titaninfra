@@ -27,7 +27,7 @@ Local-environment note: the upstream torchtitan import chain
 tests importing ``torchtitan.models`` or ``titaninfra.models`` fail here with
 ``ModuleNotFoundError``; that is the previously documented
 missing-local-TorchTitan boundary (same as Task 2), not a code defect —
-rerun on H20. Only the pure-``ReplayState`` tests run locally.
+rerun on the GPU dev node. Only the pure-``ReplayState`` tests run locally.
 """
 
 from __future__ import annotations
@@ -338,7 +338,7 @@ def test_native_route_note_rejects_device_mismatch_loudly():
 
 
 # ---------------------------------------------------------------------------
-# Router replay semantics (need the real upstream classes: H20 locally)
+# Router replay semantics (need the real upstream classes: GPU dev node)
 # ---------------------------------------------------------------------------
 
 
@@ -634,7 +634,7 @@ def test_recorded_routes_device_mismatch_fails_loud():
 
 
 def test_transform_accepts_the_production_kimi_k2_7_model_spec():
-    """Real production shape — the actual H20 capture failure: the RL trainer
+    """Real production shape — the actual observed capture failure: the RL trainer
     resolves the model through ``titaninfra.engine.pretrain._load_model_spec``,
     whose ``KimiK25Model.Config`` carries exact upstream
     ``TokenChoiceTopKRouter.Config`` routers (not DeepSeekV3Router.Config).

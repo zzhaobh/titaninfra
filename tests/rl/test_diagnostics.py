@@ -845,7 +845,7 @@ def test_paired_prompt_metrics_dedupes_rollout_reward_across_turns():
 
 def test_paired_prompt_metrics_dedupes_multi_turn_request_id_suffix():
     # Real rollout-service records carry rollout_id=None and identify turns by
-    # request_id "<group>-<serial>-turn-<n>" (H20 run rl_run_20261201_173613).
+    # request_id "<group>-<serial>-turn-<n>" (observed in real two-turn runs).
     # The dedup identity must strip only the LAST "-turn-<digits>" suffix —
     # the same as p7's _rollout_key — so a two-record trajectory counts once
     # while a sibling single-turn trajectory still counts once; plain request

@@ -7,8 +7,8 @@ Expected production interface (``titaninfra.rl.training``):
   :class:`~titaninfra.rl.types.Rollout` and a finite scalar advantage, and
   returns the UPSTREAM
   ``torchtitan.rl.trainer.training_sample_builder.TrainingSample`` — the
-  real upstream dataclass, not a titaninfra copy and not a VERL
-  ``RLEncodedSample``. Token layout is ``prompt + original completion`` with
+  real upstream dataclass, not a titaninfra copy and not an
+  external-framework ``RLEncodedSample``. Token layout is ``prompt + original completion`` with
   the renderer's actual ``prompt_token_ids`` (never re-tokenized from text):
   prompt entries carry zero mask/logprob/advantage, completion logprobs stay
   the original behavior logprobs, and the completion mask follows

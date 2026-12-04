@@ -119,10 +119,11 @@ Service contract pinned here:
 Scope limits (deliberate):
 
 * Fake engine/batcher/transfer/client factories record calls only; no Monarch,
-  no vLLM, no torchstore, no VERL, no root ``Trainer.train``/dataloader. These
+  no vLLM, no torchstore, no external RL framework, no root
+  ``Trainer.train``/dataloader. These
   CPU fakes prove orchestration and version discipline, never real Kimi
   weights — that evidence is reserved for the skipped remote case at the
-  bottom (H20 node, 2 trainer ranks EP=2+FSDP, native vLLM 0.33.1).
+  bottom (GPU dev node, 2 trainer ranks EP=2+FSDP, native vLLM 0.33.1).
 
 Naming facts pinned for the implementer:
 
@@ -1092,7 +1093,7 @@ def test_real_engine_factory_wires_titaninfra_engine_and_grpo_loss():
     assert "GRPOLoss" in loss_names, "must wire the upstream GRPOLoss"
     assert "clip_eps" in loss_names, "must pass the recipe clip_epsilon into GRPOLoss.Config"
     # The service drives the engine directly: no root Trainer.train loop, no RL
-    # dataloader, no VERL/torchstore transport.
+    # dataloader, no external-RL-framework/torchstore transport.
     assert "TitanInfraTrainer" not in names
     assert "build_dataloader" not in names
     assert "torchstore" not in names and "verl" not in names
@@ -3109,6 +3110,87 @@ def test_default_loss_config_wraps_grpo_in_upstream_chunked_loss():
     assert isinstance(chunked.loss_fn, GRPOLoss.Config)
     assert chunked.loss_fn.global_vocab_size == 163840
     assert chunked.loss_fn.clip_eps == algorithm.clip_epsilon
+
+
+def test_optimizer_builder_calls_match_the_public_signature():
+    """RL and Pretrain callers must agree with the actual helper signature."""
+    import inspect
+
+    from titaninfra.engine._pretrain_helpers import _build_optimizer_config
+
+    signature = inspect.signature(_build_optimizer_config)
+    parameters = tuple(signature.parameters.values())
+    assert tuple(signature.parameters) == (
+        "train_config",
+        "param_groups",
+        "model_config",
+        "model_spec",
+    )
+    assert all(parameter.default is inspect.Parameter.empty for parameter in parameters[:2])
+    assert all(parameter.default is None for parameter in parameters[2:])
+
+    train_config, param_groups = object(), []
+    model_config, model_spec = object(), object()
+    signature.bind(train_config, param_groups)
+    signature.bind(train_config, param_groups, model_config, model_spec=model_spec)
+
+    paths = (
+        _service_source_path(),
+        _service_source_path().parents[2] / "engine" / "_pretrain_helpers.py",
+    )
+    calls = 0
+    for path in paths:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            if isinstance(node.func, ast.Name) and node.func.id == "_build_optimizer_config":
+                assert len(node.args) == 3, (
+                    f"{path}:{node.lineno} does not pass train_config/param_groups/model_config"
+                )
+                assert [keyword.arg for keyword in node.keywords] == ["model_spec"], (
+                    f"{path}:{node.lineno} does not pass model_spec to the optimizer builder"
+                )
+                calls += 1
+    assert calls == 2
+
+
+def test_checkpoint_manager_config_accepts_every_rl_factory_keyword():
+    """Execute the pinned Config constructor with every keyword used by RL."""
+    from torchtitan.components.checkpointer import CheckpointManager
+
+    tree = ast.parse(_service_source_path().read_text(encoding="utf-8"), filename="trainer.py")
+    factory = _function_node(tree, "_default_engine_factory")
+    values = {
+        "folder": "/outputs/rl-checkpoints",
+        "interval": 1,
+        "keep_latest_k": 2,
+        "initial_load_path": None,
+        "initial_load_in_hf": False,
+        "initial_load_model_only": False,
+        "load_step": -1,
+        "exclude_from_loading": [],
+        "async_mode": "disabled",
+        "last_save_model_only": False,
+        "last_save_in_hf": False,
+        "export_dtype": "float32",
+        "enable_first_step_checkpoint": False,
+        "model_param_checkpoint_type_map": None,
+    }
+    for node in ast.walk(factory):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        if node.func.attr != "Config" or not isinstance(node.func.value, ast.Name):
+            continue
+        if node.func.value.id != "CheckpointManager":
+            continue
+        keywords = [keyword.arg for keyword in node.keywords]
+        unknown = [name for name in keywords if name not in values]
+        assert not unknown, f"RL factory uses keywords missing from the pinned values map: {unknown}"
+        kwargs = {keyword.arg: values.get(keyword.arg) for keyword in node.keywords}
+        CheckpointManager.Config(**kwargs)
+        return
+    raise AssertionError("CheckpointManager.Config call not found in the RL engine factory")
 
 
 def test_engine_factory_disables_accelerator_graphs_for_diagnostics_chunked_loss_and_replay():

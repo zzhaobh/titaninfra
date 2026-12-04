@@ -461,6 +461,29 @@ class TestCheckpointConfigMapping:
 
         assert tt_config.checkpointer.initial_load_model_only is True
 
+    def test_lora_checkpoint_type_map_matches_native_upstream_contract(self):
+        from torchtitan.components.checkpointer import CheckpointManager
+
+        from titaninfra.engine._pretrain_helpers import _build_lora_checkpoint_type_map
+
+        model_config = make_test_model_config(
+            name="qwen3/0.6B",
+            lora_rank=8,
+            lora_trainable_modules=["layers.0.attention"],
+        )
+        type_map = _build_lora_checkpoint_type_map(model_config)
+
+        assert type_map.fn("layers.0.attention.wqkv.lora_a.weight").value == "new"
+        assert type_map.fn("layers.0.attention.wqkv.weight").value == "checkpoint"
+        assert type_map.fn("layers.0.feed_forward.w13.weight").value == "base"
+
+        checkpoint = CheckpointManager.Config(
+            folder="checkpoints",
+            interval=1,
+            model_param_checkpoint_type_map=type_map,
+        )
+        assert checkpoint.model_param_checkpoint_type_map is type_map
+
 
 # ============================================================================
 # ============================================================================

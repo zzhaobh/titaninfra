@@ -133,8 +133,8 @@ def test_tool_math_config_tolerates_empty_steps_like_math16_convergence():
     # parse in a group of eight excludes the whole group, so early policy
     # versions can legitimately commit empty steps. The math16 convergence
     # recipe already raised the synchronous cap to 32 for exactly this
-    # reason; the smoke-default 8 aborted the first H20 acceptance run
-    # (rl_run_20261201_145643) before any update could land.
+    # reason; the smoke-default 8 aborted the first real acceptance run
+    # before any update could land.
     assert config.schedule.max_consecutive_empty_steps == 32
 
 
@@ -169,13 +169,12 @@ def test_tool_math_dataset_problems_sustain_reward_variance():
     # the group rewards vary (controller fail-closed gate); with the prompt
     # fix in place the born policy answers trivially-easy integer problems
     # essentially perfectly, so every group is zero-variance and no second
-    # optimizer update is mathematically reachable (run
-    # rl_run_20261201_162530: v0->v1 at step 3, then 33 consecutive
-    # zero-variance empty steps). Both pinned problems therefore use exact
+    # optimizer update is mathematically reachable (observed: v0->v1 at
+    # step 3, then 33 consecutive zero-variance empty steps). Both pinned problems therefore use exact
     # non-terminating decimal division: at the pinned temperature-1.0
     # sampling point the model must copy a ~17-character decimal from the
     # Observation verbatim to score, which sustains a healthy wrong-answer
-    # rate (single-GPU probe, 2026-12-01: 3/32 and 5/32 wrong) without ever
+    # rate (single-GPU probe: 3/32 and 5/32 wrong) without ever
     # touching format compliance.
     from examples.rl.kimi_tool_math import _PROBLEMS
 
@@ -214,8 +213,8 @@ def test_tool_math_dataset_prompts_the_two_turn_protocol_and_carries_tool_consis
 def test_tool_math_dataset_system_prompt_has_no_transcript_labels_to_echo():
     system = _dataset_samples()[0].messages[0]["content"]
 
-    # In-prompt \"User:/Assistant:\" transcript examples backfired on the H20
-    # runs (rl_run_20261201_153420): the model echoed those literal labels
+    # In-prompt \"User:/Assistant:\" transcript examples backfired in real
+    # runs: the model echoed those literal labels
     # into its first-turn completion. The worked few-shot dialog lives in the
     # message list instead (real chat roles), so the system text must not
     # carry transcript labels at all.
@@ -260,7 +259,7 @@ def test_tool_math_dataset_system_prompt_ends_the_first_turn_immediately():
     system = _dataset_samples()[0].messages[0]["content"]
     lowered = " ".join(system.lower().split())
 
-    # The 2026-12-01 H20 runs showed the failure modes directly: first-turn
+    # Real acceptance runs showed the failure modes directly: first-turn
     # completions continued with a self-written Observation line and a final
     # answer, echoed role labels, or added an extra closing brace after the
     # JSON. All are model-negative parse rejects, so the prompt keeps the

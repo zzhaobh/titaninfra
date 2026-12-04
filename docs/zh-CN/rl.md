@@ -27,6 +27,7 @@ CPU 上唯一支持的路径——真实训练需要 GPU（见支持矩阵与运
 | [examples/rl/kimi_math.py](../../examples/rl/kimi_math.py) | 最小单轮 GRPO：GSM8K 风格数学 prompt 的小组采样、冻结策略 preflight、完整 strict-native 一致性配置。 |
 | [examples/rl/kimi_openmath16.py](../../examples/rl/kimi_openmath16.py) | 更宽的单轮 GRPO：更大的 sibling 组与并发 rollout 组、chunked lm_head+loss、preflight 与周期冻结策略评估、可选诊断。 |
 | [examples/rl/kimi_math16.py](../../examples/rl/kimi_math16.py) | 每个 prompt 十六个 sibling，两个单卡 vLLM 副本（四卡拓扑）。 |
+| [examples/rl/kimi_qa.py](../../examples/rl/kimi_qa.py) | 单轮抽取式 QA：固定 revision 的 SQuAD train 样本，确定性 EM/F1 奖励。 |
 | [examples/rl/kimi_tool_math.py](../../examples/rl/kimi_tool_math.py) | 有界两轮消息环境：严格 JSON calculator 工具、逐 sibling 的第二轮、每个 rollout 一条连续训练样本。 |
 | [examples/rl/kimi_gsm8k_tool.py](../../examples/rl/kimi_gsm8k_tool.py) | 同样的两轮工具契约，数据为固定 revision 的 GSM8K calculator 标注任务。 |
 | [examples/rl/kimi_search_qa.py](../../examples/rl/kimi_search_qa.py) | 两轮本地词法检索，数据为固定 revision 的 SQuAD 可回答样本，确定性 QA 奖励。 |
@@ -223,9 +224,10 @@ recipe 是用于检验契约的有界配置。
 ## Expert replay（实验性，默认关闭）
 
 `GRPOConfig.expert_replay` 捕获并可重放 vLLM 返回的 MoE 路由专家决策，
-固定于 `kimi_k2_7/Kimi-VL-A3B` 架构。它严格实验性、默认关闭、仅限单轮
-同步 GRPO，并要求 generator 开启 prefix caching；与消息环境和流水线调度
-组合会被拒绝。不要在其上构建生产工作流。
+固定于 `kimi_k2_7/Kimi-VL-A3B` 架构。它严格实验性、默认关闭，且仅在单轮
+同步 GRPO 下完成过验证；启用它要求 generator 开启 prefix caching。配置
+校验器拒绝它与消息环境和流水线调度组合；其他组合属于未验证而非受支持。
+不要在其上构建生产工作流。
 
 ## 诊断边界
 

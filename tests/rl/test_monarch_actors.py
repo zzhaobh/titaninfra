@@ -73,7 +73,7 @@ Scope contract:
   propagate unchanged. No fake domain computation is tested.
 * Nothing here spawns a GPU Monarch mesh and nothing here starts a real vLLM
   server. Those paths are reserved for the two remote cases at the bottom of
-  this file and are accepted only on the H20 dev node. The single exception
+  this file and are accepted only on the GPU dev node. The single exception
   is the CPU-only ``EnvironmentActor`` lifecycle test, which spawns one real
   ``spawn_cpu_procs`` proc (no GPU, no model, no server) because the
   environment actor's mesh mechanics are part of its contract.
@@ -1936,7 +1936,7 @@ def test_generator_actor_rejects_factory_with_wrong_build_result():
 
 
 # ---------------------------------------------------------------------------
-# Real CPU-proc environment actor (spawn_cpu_procs precedent; H20 CPU suite)
+# Real CPU-proc environment actor (spawn_cpu_procs precedent; GPU dev node)
 # ---------------------------------------------------------------------------
 
 

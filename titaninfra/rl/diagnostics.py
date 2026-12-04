@@ -313,8 +313,8 @@ def _canonical_request_key(request_id: Any) -> Any:
     """Rollout identity carried by a raw request id.
 
     Real multi-turn turn records repeat one request id stem with a
-    ``-turn-<n>`` suffix per turn (``g1-0-0-1-turn-0`` / ``-turn-1`` on the
-    H20 runs, always with ``rollout_id=None``); stripping ONLY the last such
+    ``-turn-<n>`` suffix per turn (``g1-0-0-1-turn-0`` / ``-turn-1`` in real
+    runs, always with ``rollout_id=None``); stripping ONLY the last such
     suffix makes every turn record of one trajectory share a single dedup
     identity, matching p7's ``_rollout_key``. Plain single-turn request ids
     (no ``-turn-<digits>`` at the end) pass through unchanged.

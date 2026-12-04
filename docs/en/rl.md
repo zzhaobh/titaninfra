@@ -33,6 +33,7 @@ and the runtime environment below).
 | [examples/rl/kimi_math.py](../../examples/rl/kimi_math.py) | Minimal single-turn GRPO: small groups from GSM8K-style math prompts, a frozen-policy preflight, and the full strict-native consistency configuration. |
 | [examples/rl/kimi_openmath16.py](../../examples/rl/kimi_openmath16.py) | Wider single-turn GRPO: larger sibling groups and concurrent rollout groups, chunked lm_head+loss, preflight and periodic frozen-policy evaluation, and opt-in diagnostics. |
 | [examples/rl/kimi_math16.py](../../examples/rl/kimi_math16.py) | Sixteen siblings per prompt over two single-GPU vLLM replicas (four-GPU topology). |
+| [examples/rl/kimi_qa.py](../../examples/rl/kimi_qa.py) | Single-turn extractive QA: pinned-revision SQuAD train rows with deterministic EM/F1 rewards. |
 | [examples/rl/kimi_tool_math.py](../../examples/rl/kimi_tool_math.py) | Bounded two-turn message environment: a strict-JSON calculator tool, per-sibling second turns, and one continuous training sample per rollout. |
 | [examples/rl/kimi_gsm8k_tool.py](../../examples/rl/kimi_gsm8k_tool.py) | The same two-turn tool contract over pinned GSM8K calculator-annotation tasks. |
 | [examples/rl/kimi_search_qa.py](../../examples/rl/kimi_search_qa.py) | Two-turn local lexical retrieval over pinned SQuAD answerable rows with deterministic QA rewards. |
@@ -260,10 +261,11 @@ configurations for exercising the contract.
 
 `GRPOConfig.expert_replay` captures and can replay the MoE routed-expert
 decisions vLLM returns, pinned to the `kimi_k2_7/Kimi-VL-A3B` architecture.
-This is strictly experimental, defaults to disabled, is limited to single-turn
-synchronous GRPO, and requires prefix caching on the generator. It is rejected
-in combination with the message environments and the pipelined schedule. Do not
-build production workflows on it.
+This is strictly experimental, defaults to disabled, and has been validated
+only for single-turn synchronous GRPO; enabling it requires prefix caching on
+the generator. The config validators reject it in combination with the message
+environments and the pipelined schedule; other combinations are unvalidated
+rather than supported. Do not build production workflows on it.
 
 ## Diagnostics boundaries
 
