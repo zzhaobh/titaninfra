@@ -120,7 +120,7 @@ from pathlib import Path
 from typing import Any
 
 from titaninfra.rl.config import RLConfig
-from titaninfra.rl.train_metrics import (
+from titaninfra.rl.diagnostics.train_metrics import (
     NONFINITE_KEYS_METRIC,
     PER_MICROBATCH_KEYS_METRIC,
     PRENORMALIZED_KEYS_METRIC,
@@ -1169,7 +1169,7 @@ class TrainerService:
         """
         if not self._config.diagnostics.logprob_ulp:
             return None
-        from titaninfra.rl.loss_observer import LogprobULPObserver
+        from titaninfra.rl.diagnostics.loss_observer import LogprobULPObserver
 
         pp = int(getattr(engine.parallelism_context, "pp", 1) or 1)
         if pp != 1:

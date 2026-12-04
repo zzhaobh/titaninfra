@@ -171,7 +171,7 @@ loss mask 逐 token 对齐。
 
 ## 指令遵循 gym（兼容 IFEval/MultiIF）
 
-`titaninfra.rl.if_gym` 提供确定性的项目自有指令遵循任务，以及固定 revision
+`titaninfra.rl.gym` 提供确定性的项目自有指令遵循任务，以及固定 revision
 的公开 IFEval 与 Multi-IF 数据集适配器：
 
 - **25 个可验证指令 ID。** 检查器注册表覆盖官方 IFEval 注册表的全部活跃

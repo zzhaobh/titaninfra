@@ -241,7 +241,7 @@ def test_inline_and_actor_if_environments_receive_the_same_task():
     """The IF message env behaves identically inline and behind the actor
     session adapter: same init messages, the same follow-up sequence and the
     same terminal step for the same sample."""
-    from titaninfra.rl.if_gym import IFMessageEnv, if_gym_dataset, make_environment
+    from titaninfra.rl.gym import IFMessageEnv, if_gym_dataset, make_if_environment
 
     sample = if_gym_dataset(source="builtin_multi", split="train", size=1, seed=0)[0]
 
@@ -249,7 +249,7 @@ def test_inline_and_actor_if_environments_receive_the_same_task():
         """Session-client double delegating to a real inline IFMessageEnv."""
 
         def __init__(self):
-            self._env = make_environment()
+            self._env = make_if_environment()
 
         async def start_session(self, session_id, env_input):
             return await self._env.init(env_input)

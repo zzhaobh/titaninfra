@@ -1,6 +1,6 @@
 """RED-phase contract for the pure-stdlib rollout diagnostics layer.
 
-Expected production interface (``titaninfra.rl.diagnostics``) — three pure
+Expected production interface (``titaninfra.rl.diagnostics.rollouts``) — three pure
 functions, generic over the frozen domain records in
 ``titaninfra.rl.types`` and free of torch / numpy / Monarch:
 
@@ -166,7 +166,7 @@ def _group(group_id, sample_id, rollouts):
 
 
 def test_summarize_empty_groups_returns_explicit_zero_none():
-    from titaninfra.rl.diagnostics import summarize_rollout_groups
+    from titaninfra.rl.diagnostics.rollouts import summarize_rollout_groups
 
     summary = summarize_rollout_groups([])
 
@@ -190,7 +190,7 @@ def test_summarize_empty_groups_returns_explicit_zero_none():
 
 
 def test_summarize_counts_identities_and_policy_version_range():
-    from titaninfra.rl.diagnostics import summarize_rollout_groups
+    from titaninfra.rl.diagnostics.rollouts import summarize_rollout_groups
 
     groups = [
         _group("grp-1", "s-1", [
@@ -212,7 +212,7 @@ def test_summarize_counts_identities_and_policy_version_range():
 
 
 def test_summarize_finish_reason_counts_cover_every_turn():
-    from titaninfra.rl.diagnostics import summarize_rollout_groups
+    from titaninfra.rl.diagnostics.rollouts import summarize_rollout_groups
 
     groups = [
         _group("g1", "s-1", [
@@ -237,7 +237,7 @@ def test_summarize_finish_reason_counts_cover_every_turn():
 
 
 def test_summarize_truncated_and_empty_text_counts_and_ratios():
-    from titaninfra.rl.diagnostics import summarize_rollout_groups
+    from titaninfra.rl.diagnostics.rollouts import summarize_rollout_groups
 
     groups = [
         _group("g1", "s-1", [
@@ -258,7 +258,7 @@ def test_summarize_truncated_and_empty_text_counts_and_ratios():
 
 
 def test_summarize_response_token_stats_cover_all_completions():
-    from titaninfra.rl.diagnostics import summarize_rollout_groups
+    from titaninfra.rl.diagnostics.rollouts import summarize_rollout_groups
 
     groups = [
         _group("g1", "s-1", [
@@ -280,7 +280,7 @@ def test_summarize_response_token_stats_cover_all_completions():
 
 
 def test_summarize_reward_stats_zero_variance_and_missing_rewards():
-    from titaninfra.rl.diagnostics import summarize_rollout_groups
+    from titaninfra.rl.diagnostics.rollouts import summarize_rollout_groups
 
     groups = [
         _group("g1", "s-1", [
@@ -327,14 +327,14 @@ def test_summarize_reward_stats_zero_variance_and_missing_rewards():
 
 
 def test_summarize_rejects_non_group_input():
-    from titaninfra.rl.diagnostics import summarize_rollout_groups
+    from titaninfra.rl.diagnostics.rollouts import summarize_rollout_groups
 
     with pytest.raises(ValueError, match="RolloutGroup"):
         summarize_rollout_groups([object()])
 
 
 def test_summarize_output_is_json_safe():
-    from titaninfra.rl.diagnostics import summarize_rollout_groups
+    from titaninfra.rl.diagnostics.rollouts import summarize_rollout_groups
 
     groups = [
         _group("g1", "s-1", [
@@ -390,7 +390,7 @@ def _records_groups():
 
 
 def test_rollout_json_records_cover_every_turn_in_original_order():
-    from titaninfra.rl.diagnostics import rollout_json_records
+    from titaninfra.rl.diagnostics.rollouts import rollout_json_records
 
     records = rollout_json_records(_records_groups())
 
@@ -430,7 +430,7 @@ def test_rollout_json_records_cover_every_turn_in_original_order():
 
 
 def test_rollout_json_records_keep_rollout_without_turns():
-    from titaninfra.rl.diagnostics import rollout_json_records
+    from titaninfra.rl.diagnostics.rollouts import rollout_json_records
 
     groups = [
         _group("g1", "s-1", [_rollout(status=RolloutStatus.FIRST_PROMPT_TOO_LONG, turns=())]),
@@ -453,7 +453,7 @@ def test_rollout_json_records_keep_rollout_without_turns():
 
 
 def test_rollout_json_records_never_retokenize_or_truncate():
-    from titaninfra.rl.diagnostics import rollout_json_records
+    from titaninfra.rl.diagnostics.rollouts import rollout_json_records
 
     long_text = "答案：✅ " * 1000
     groups = [
@@ -484,7 +484,7 @@ class _Weird:
 
 
 def test_rollout_json_records_breakdown_conversion_drops_nothing():
-    from titaninfra.rl.diagnostics import rollout_json_records
+    from titaninfra.rl.diagnostics.rollouts import rollout_json_records
 
     breakdown = {
         "ok": 1.5,
@@ -520,7 +520,7 @@ def test_rollout_json_records_breakdown_conversion_drops_nothing():
 
 
 def test_rollout_json_records_preserve_group_and_rollout_order():
-    from titaninfra.rl.diagnostics import rollout_json_records
+    from titaninfra.rl.diagnostics.rollouts import rollout_json_records
 
     groups = [
         _group("g1", "s-1", [
@@ -544,7 +544,7 @@ def test_rollout_json_records_preserve_group_and_rollout_order():
 def _records_for_samples(sample_specs):
     """Build records from {sample_id: [(token_ids, reward), ...]} specs."""
 
-    from titaninfra.rl.diagnostics import rollout_json_records
+    from titaninfra.rl.diagnostics.rollouts import rollout_json_records
 
     groups = []
     for sample_id, specs in sample_specs.items():
@@ -568,7 +568,7 @@ def _records_for_samples(sample_specs):
 
 
 def test_paired_prompt_metrics_pairs_by_sample_id_with_deltas():
-    from titaninfra.rl.diagnostics import paired_prompt_metrics
+    from titaninfra.rl.diagnostics.rollouts import paired_prompt_metrics
 
     previous = _records_for_samples({
         "s1": [((11,), 1.0), ((12,), 0.0)],
@@ -610,7 +610,7 @@ def test_paired_prompt_metrics_pairs_by_sample_id_with_deltas():
 
 
 def test_paired_prompt_metrics_bootstrap_is_fixed_seed_deterministic():
-    from titaninfra.rl.diagnostics import paired_prompt_metrics
+    from titaninfra.rl.diagnostics.rollouts import paired_prompt_metrics
 
     previous = (
         _records_for_samples({"s1": [((11,), 0.0)]})
@@ -633,7 +633,7 @@ def test_paired_prompt_metrics_bootstrap_is_fixed_seed_deterministic():
 
 
 def test_paired_prompt_metrics_bootstrap_collapses_when_deltas_identical():
-    from titaninfra.rl.diagnostics import paired_prompt_metrics, rollout_json_records
+    from titaninfra.rl.diagnostics.rollouts import paired_prompt_metrics, rollout_json_records
 
     def records_for(specs):
         groups = []
@@ -667,7 +667,7 @@ def test_paired_prompt_metrics_bootstrap_collapses_when_deltas_identical():
 
 
 def test_paired_prompt_metrics_sample_id_mismatch_fails_loud():
-    from titaninfra.rl.diagnostics import paired_prompt_metrics, rollout_json_records
+    from titaninfra.rl.diagnostics.rollouts import paired_prompt_metrics, rollout_json_records
 
     def one(sample_id, token_ids, reward):
         completion = _completion(
@@ -697,7 +697,7 @@ def test_paired_prompt_metrics_sample_id_mismatch_fails_loud():
 
 
 def test_paired_prompt_metrics_validates_resamples_seed_and_ci():
-    from titaninfra.rl.diagnostics import paired_prompt_metrics, rollout_json_records
+    from titaninfra.rl.diagnostics.rollouts import paired_prompt_metrics, rollout_json_records
 
     def one(sample_id, reward):
         completion = _completion(
@@ -732,7 +732,7 @@ def test_paired_prompt_metrics_validates_resamples_seed_and_ci():
 
 
 def test_paired_prompt_metrics_empty_inputs_return_explicit_zero_none():
-    from titaninfra.rl.diagnostics import paired_prompt_metrics
+    from titaninfra.rl.diagnostics.rollouts import paired_prompt_metrics
 
     metrics = paired_prompt_metrics([], [])
 
@@ -752,7 +752,7 @@ def test_paired_prompt_metrics_empty_inputs_return_explicit_zero_none():
 
 
 def test_paired_prompt_metrics_reward_free_samples_still_count_for_tokens():
-    from titaninfra.rl.diagnostics import paired_prompt_metrics, rollout_json_records
+    from titaninfra.rl.diagnostics.rollouts import paired_prompt_metrics, rollout_json_records
 
     def records_for(specs):
         groups = []
@@ -797,7 +797,7 @@ def test_paired_prompt_metrics_reward_free_samples_still_count_for_tokens():
 
 
 def test_paired_prompt_metrics_dedupes_rollout_reward_across_turns():
-    from titaninfra.rl.diagnostics import paired_prompt_metrics, rollout_json_records
+    from titaninfra.rl.diagnostics.rollouts import paired_prompt_metrics, rollout_json_records
 
     def records_for(multi_turn_reward, single_reward):
         multi_completion_0 = _completion(
@@ -850,7 +850,7 @@ def test_paired_prompt_metrics_dedupes_multi_turn_request_id_suffix():
     # the same as p7's _rollout_key — so a two-record trajectory counts once
     # while a sibling single-turn trajectory still counts once; plain request
     # ids without the suffix stay untouched.
-    from titaninfra.rl.diagnostics import paired_prompt_metrics, rollout_json_records
+    from titaninfra.rl.diagnostics.rollouts import paired_prompt_metrics, rollout_json_records
 
     def records_for(multi_reward, single_reward):
         multi_turn_0 = _completion(
@@ -904,9 +904,9 @@ def test_paired_prompt_metrics_dedupes_multi_turn_request_id_suffix():
 
 
 def test_diagnostics_module_has_no_heavy_imports():
-    path = _REPO_ROOT / "titaninfra" / "rl" / "diagnostics.py"
+    path = _REPO_ROOT / "titaninfra" / "rl" / "diagnostics" / "rollouts.py"
     if not path.is_file():
-        pytest.fail(f"titaninfra/rl/diagnostics.py does not exist: {path}")
+        pytest.fail(f"titaninfra/rl/diagnostics/rollouts.py does not exist: {path}")
 
     tree = ast.parse(path.read_text(encoding="utf-8"))
     banned = {"monarch", "torchstore", "verl", "vllm", "torch", "numpy"}

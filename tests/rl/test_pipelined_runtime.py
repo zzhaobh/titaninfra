@@ -1,7 +1,7 @@
 """Contract tests for the pipelined MonarchRuntime (pipeline Task 3).
 
 Executable specification for the on-policy pipeline integration of
-:class:`titaninfra.rl.runtime.MonarchRuntime`: controller selection by
+:class:`titaninfra.rl.runtime.monarch.MonarchRuntime`: controller selection by
 schedule config type, the prepare/commit/wait bridges, the run_step refusal
 and the controller-first teardown. Sync behavior is pinned by
 ``tests/rl/test_runtime.py`` and must stay unchanged.
@@ -10,9 +10,9 @@ Pinned surface:
 
 * Controller selection is by schedule config TYPE, never a truthy string:
   a :class:`~titaninfra.rl.config.PipelinedConfig` recipe builds the real
-  :class:`~titaninfra.rl.pipelined.PipelinedController`; a
+  :class:`~titaninfra.rl.scheduling.pipelined.PipelinedController`; a
   :class:`~titaninfra.rl.config.SyncConfig` recipe keeps the
-  :class:`~titaninfra.rl.controller.SyncController` (never a pipelined
+  :class:`~titaninfra.rl.scheduling.controller.SyncController` (never a pipelined
   instance). The custom ``controller_factory`` test seam is preserved: it is
   called with the same positional services and ``initial_state`` keyword for
   both schedule kinds, and a pipelined selection never receives a
@@ -25,7 +25,7 @@ Pinned surface:
   ``StepResult`` verbatim. ``include_groups`` is bridged from
   ``config.diagnostics.record_rollouts`` exactly like ``run_step``.
 * Refusals: a pipelined runtime rejects a direct ``run_step`` with
-  :class:`~titaninfra.rl.controller.ControllerStateError` before touching the
+  :class:`~titaninfra.rl.scheduling.controller.ControllerStateError` before touching the
   loop; a sync runtime rejects all three pipeline bridges the same way (they
   are not SyncController operations). After ``close()`` every bridge raises
   ``RuntimeError`` exactly like ``run_step``.
@@ -36,7 +36,7 @@ Pinned surface:
   raised) and never prevents the remaining teardown. Controllers without
   ``aclose`` (SyncController, legacy fakes) skip the phase unchanged.
 * Age 1 (bounded lookahead): the runtime constructs the
-  :class:`~titaninfra.rl.pipelined.PipelinedController` with the schedule's
+  :class:`~titaninfra.rl.scheduling.pipelined.PipelinedController` with the schedule's
   ``max_policy_age`` and bridges ``commit_prepared(batch,
   lookahead_samples=...)`` verbatim onto the same controller — prepared batch
   and returned ``PipelineCommit`` keep their identity, the drained
@@ -67,13 +67,13 @@ from tests.rl.test_runtime import (
     _with_budgets,
 )
 from titaninfra.rl import DiagnosticsConfig, PipelinedConfig
-from titaninfra.rl.controller import (
+from titaninfra.rl.scheduling.controller import (
     ControllerStateError,
     RunState,
     StepResult,
     SyncController,
 )
-from titaninfra.rl.pipelined import (
+from titaninfra.rl.scheduling.pipelined import (
     PipelineCommit,
     PipelinedController,
     PreparedBatch,

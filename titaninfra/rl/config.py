@@ -22,19 +22,14 @@ from titaninfra.rl.backends.vllm.config import (
 )
 from titaninfra.rl.environments.function import FunctionEnvConfig
 from titaninfra.rl.expert_replay import ExpertReplayConfig
-from titaninfra.rl.if_gym.config import (
+from titaninfra.rl.gym.config import (
     IF_DATASET_PATH,
     IF_FACTORY_PATH,
+    RL_GYM_DATASET_PATH,
+    RL_GYM_FACTORY_PATH,
     IFGymConfig,
-)
-from titaninfra.rl.rl_gym.config import (
-    DATASET_PATH as RL_GYM_DATASET_PATH,
-)
-from titaninfra.rl.rl_gym.config import (
-    FACTORY_PATH as RL_GYM_FACTORY_PATH,
-)
-from titaninfra.rl.rl_gym.config import (
     RLGymConfig,
+    normalize_trusted_path,
 )
 
 __all__ = [
@@ -232,7 +227,7 @@ class MonarchConfig(BaseModel):
     ``max_concurrent_rollout_groups <= algorithm.num_prompts_per_step``.
     """
     startup_timeout_seconds: float = Field(default=600.0, gt=0, allow_inf_nan=False)
-    """Overall budget for one :class:`~titaninfra.rl.runtime.MonarchRuntime`
+    """Overall budget for one :class:`~titaninfra.rl.runtime.monarch.MonarchRuntime`
     construction (mesh spawns, elastic env, actor spawns, service bring-up).
 
     A single overall budget — not a per-stage one. When provisioning exceeds
@@ -399,6 +394,7 @@ class EvaluationConfig(BaseModel):
     @field_validator("dataset")
     @classmethod
     def _validate_dataset_path(cls, value: str) -> str:
+        value = normalize_trusted_path(value)
         if not _TRUSTED_IMPORT_PATH.fullmatch(value):
             raise ValueError(
                 "evaluation.dataset must be a trusted 'module:attr' import "
@@ -570,6 +566,13 @@ class FunctionRubricConfig(BaseModel):
 
     fn: str = Field(min_length=1)
 
+    @field_validator("fn", mode="before")
+    @classmethod
+    def _normalize_gym_fn_path(cls, value: Any) -> Any:
+        # Legacy titaninfra.rl.{rl_gym,if_gym} reward paths in historical
+        # recipes normalize to the canonical titaninfra.rl.gym home.
+        return normalize_trusted_path(value)
+
 
 class RewardTermConfig(BaseModel):
     """One per-sibling reward term: a trusted function and its explicit weight.
@@ -587,6 +590,7 @@ class RewardTermConfig(BaseModel):
     @field_validator("fn")
     @classmethod
     def _validate_fn_path(cls, value: str) -> str:
+        value = normalize_trusted_path(value)
         if not _TRUSTED_IMPORT_PATH.fullmatch(value):
             raise ValueError(
                 f"reward term fn must be a trusted 'module:attr' import path, got {value!r}"
@@ -610,6 +614,7 @@ class GroupTermConfig(BaseModel):
     @field_validator("fn")
     @classmethod
     def _validate_fn_path(cls, value: str) -> str:
+        value = normalize_trusted_path(value)
         if not _TRUSTED_IMPORT_PATH.fullmatch(value):
             raise ValueError(
                 f"group term fn must be a trusted 'module:attr' import path, got {value!r}"
@@ -671,6 +676,14 @@ class MessageEnvironmentConfig(FunctionEnvConfig):
     factory: str
     max_turns: int = Field(default=2, strict=True, ge=1, le=8)
     max_context_tokens: int = Field(..., ge=1, strict=True)
+
+    @field_validator("factory", mode="before")
+    @classmethod
+    def _normalize_gym_factory_path(cls, value: Any) -> Any:
+        # Legacy titaninfra.rl.{rl_gym,if_gym} factory paths in historical
+        # recipes normalize to the canonical titaninfra.rl.gym factories
+        # before the trusted-path (or pinned Literal) validation runs.
+        return normalize_trusted_path(value)
 
     @field_validator("factory")
     @classmethod
@@ -756,8 +769,8 @@ class RLGymEnvironmentConfig(MessageEnvironmentConfig):
 class IFEnvironmentConfig(MessageEnvironmentConfig):
     """Fixed-batch instruction-following gym with one serialized task config.
 
-    ``dataset``/``factory`` are pinned to the trusted ``if_gym`` import paths
-    and ``dataset_mode`` to ``fixed_batch``. Both ``dataset_kwargs`` and
+    ``dataset``/``factory`` are pinned to the trusted ``titaninfra.rl.gym``
+    import paths and ``dataset_mode`` to ``fixed_batch``. Both ``dataset_kwargs`` and
     ``max_turns`` are derived from ``gym`` — the serialized ``IFGymConfig`` is
     the sole dataset-kwargs source and the source selection pins the turn
     budget (1 for single-turn sources, 3 for multi-turn sources) — so an

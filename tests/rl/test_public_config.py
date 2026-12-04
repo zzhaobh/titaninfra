@@ -1366,7 +1366,7 @@ def test_algorithm_union_discriminates_dict_payloads_by_name():
 
 def _if_environment(**overrides):
     from titaninfra.rl.config import IFEnvironmentConfig
-    from titaninfra.rl.if_gym import IFGymConfig
+    from titaninfra.rl.gym import IFGymConfig
 
     kwargs = dict(gym=IFGymConfig(size=2), max_context_tokens=1536, timeout_seconds=30)
     kwargs.update(overrides)
@@ -1374,12 +1374,12 @@ def _if_environment(**overrides):
 
 
 def test_if_environment_config_derives_turns_and_serializes_one_dataset_kwargs_source():
-    from titaninfra.rl.if_gym import IFGymConfig
+    from titaninfra.rl.gym import IFGymConfig
 
     single = _if_environment()
     assert single.max_turns == 1
-    assert single.dataset == "titaninfra.rl.if_gym:if_gym_dataset"
-    assert single.factory == "titaninfra.rl.if_gym:make_environment"
+    assert single.dataset == "titaninfra.rl.gym:if_gym_dataset"
+    assert single.factory == "titaninfra.rl.gym:make_if_environment"
     assert single.dataset_mode == "fixed_batch"
     assert single.dataset_kwargs == IFGymConfig(size=2).model_dump(mode="json")
 
@@ -1420,7 +1420,7 @@ def test_if_environment_config_round_trips_through_rlconfig_union():
 
 
 def test_if_environment_gym_size_must_equal_prompts_per_step():
-    from titaninfra.rl.if_gym import IFGymConfig
+    from titaninfra.rl.gym import IFGymConfig
 
     with pytest.raises(ValueError, match="gym.size"):
         _make_config(environment=_if_environment(gym=IFGymConfig(size=3)))
@@ -1439,30 +1439,30 @@ def test_if_environment_config_is_a_public_lazy_export():
 
 def test_actor_environment_accepts_if_paths():
     from titaninfra.rl import ActorEnvironmentConfig
-    from titaninfra.rl.if_gym import IFGymConfig
+    from titaninfra.rl.gym import IFGymConfig
 
     config = ActorEnvironmentConfig(
-        dataset="titaninfra.rl.if_gym:if_gym_dataset",
-        factory="titaninfra.rl.if_gym:make_environment",
+        dataset="titaninfra.rl.gym:if_gym_dataset",
+        factory="titaninfra.rl.gym:make_if_environment",
         workers=2,
         max_context_tokens=1536,
         max_turns=3,
         dataset_kwargs=IFGymConfig(source="builtin_multi", size=2).model_dump(mode="json"),
     )
     assert config.workers == 2
-    assert config.dataset == "titaninfra.rl.if_gym:if_gym_dataset"
+    assert config.dataset == "titaninfra.rl.gym:if_gym_dataset"
 
 
 # ---------------------------------------------------------------------------
 # IF pinned paths cannot bypass the derived invariants through union fallback
 # ---------------------------------------------------------------------------
 
-_IF_DATASET = "titaninfra.rl.if_gym:if_gym_dataset"
-_IF_FACTORY = "titaninfra.rl.if_gym:make_environment"
+_IF_DATASET = "titaninfra.rl.gym:if_gym_dataset"
+_IF_FACTORY = "titaninfra.rl.gym:make_if_environment"
 
 
 def _if_multi_payload(**overrides):
-    from titaninfra.rl.if_gym import IFGymConfig
+    from titaninfra.rl.gym import IFGymConfig
 
     payload = {
         "dataset": _IF_DATASET,
@@ -1498,7 +1498,7 @@ def test_plain_message_payload_with_if_paths_must_satisfy_the_derived_invariants
     with pytest.raises(ValueError, match="max_turns"):
         _make_config(environment=_if_multi_payload(max_turns=2))
     # gym.size != algorithm.num_prompts_per_step (default recipe has 2).
-    from titaninfra.rl.if_gym import IFGymConfig
+    from titaninfra.rl.gym import IFGymConfig
 
     with pytest.raises(ValueError, match="gym.size"):
         _make_config(
@@ -1536,7 +1536,7 @@ def test_actor_payload_with_if_paths_keeps_the_same_invariants():
 
 
 def test_if_factory_path_alone_also_triggers_the_invariants():
-    from titaninfra.rl.if_gym import IFGymConfig
+    from titaninfra.rl.gym import IFGymConfig
 
     # dataset is a different trusted path but the factory is the IF factory:
     # the IF invariants still apply (the factory produces IF environments).

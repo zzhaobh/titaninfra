@@ -199,7 +199,7 @@ The runtime has two sides on the same NCCL world:
 
 ## Instruction-following gym (IFEval/MultiIF compatible)
 
-`titaninfra.rl.if_gym` provides deterministic, project-owned
+`titaninfra.rl.gym` provides deterministic, project-owned
 instruction-following tasks plus pinned adapters for the public IFEval and
 Multi-IF datasets:
 

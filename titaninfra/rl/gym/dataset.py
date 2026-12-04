@@ -1,18 +1,19 @@
-"""Instruction-following dataset: original fixtures and pinned HF adapters.
+"""Unified gym dataset construction: RL-gym tasks and instruction-following sources.
 
-Built-in fixtures are original TitanInfra content (BSD-3-Clause); external
-rows come from the pinned IFEval (Apache-2.0) and Multi-IF (CC-BY-NC-2.0)
-revisions and are never vendored into the repository. Every external row is
-validated against the 25-ID instruction registry before selection: unknown
-IDs or malformed kwargs fail loudly and no unsupported or difficult row is
-ever filtered out. Deduplication keys on task identity plus the SHA-256
-digest of the normalized conversation content (whitespace-collapsed
-``role:content`` lines — never Python ``hash()``); the digest partitions
-external rows deterministically into train/heldout so identical normalized
-content never crosses the split, and the built-in pools are verified
-digest-disjoint at build time. Selection within a split is ordered by
-``sha256(f"{seed}:{content_digest}")`` — deterministic across Python
-versions, no ``random`` involvement — and without replacement. The
+The RL-gym half builds deterministic project-owned tasks with no downloads or
+external task registry. The instruction-following half serves original
+TitanInfra fixtures (BSD-3-Clause) and external rows from the pinned IFEval
+(Apache-2.0) and Multi-IF (CC-BY-NC-2.0) revisions, never vendored into the
+repository. Every external row is validated against the 25-ID instruction
+registry before selection: unknown IDs or malformed kwargs fail loudly and no
+unsupported or difficult row is ever filtered out. Deduplication keys on task
+identity plus the SHA-256 digest of the normalized conversation content
+(whitespace-collapsed ``role:content`` lines — never Python ``hash()``); the
+digest partitions external rows deterministically into train/heldout so
+identical normalized content never crosses the split, and the built-in pools
+are verified digest-disjoint at build time. Selection within a split is
+ordered by ``sha256(f"{seed}:{content_digest}")`` — deterministic across
+Python versions, no ``random`` involvement — and without replacement. The
 ``datasets`` library is imported lazily inside the two load functions —
 importing this module never touches the network.
 """
@@ -21,11 +22,11 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from titaninfra.rl.if_gym.config import (
+from titaninfra.rl.gym.config import (
     BUILTIN_LICENSE,
     BUILTIN_SOURCE_DATASET,
     IF_GYM_VERSION,
@@ -36,10 +37,30 @@ from titaninfra.rl.if_gym.config import (
     MULTI_IF_LICENSE,
     MULTI_IF_REVISION,
     IFGymConfig,
+    RLGymConfig,
 )
-from titaninfra.rl.if_gym.instructions import check_instruction
-from titaninfra.rl.if_gym.scoring import VERIFIER_VERSION
+from titaninfra.rl.gym.instructions import check_instruction
+from titaninfra.rl.gym.scoring import IF_VERIFIER_VERSION
+from titaninfra.rl.gym.tasks import build_task
 from titaninfra.rl.types import Sample
+
+
+class RLGymDataset:
+    def __init__(self, config: RLGymConfig) -> None:
+        if not isinstance(config, RLGymConfig):
+            raise TypeError("RLGymDataset requires an RLGymConfig")
+        self.config = config
+
+    def build(self) -> Iterator[Sample]:
+        tasks = self.config.enabled_tasks()
+        for index in range(self.config.size):
+            kind, task_config = tasks[index % len(tasks)]
+            yield build_task(kind, task_config, seed=self.config.seed, index=index)
+
+
+def rl_gym_dataset(**kwargs: Any) -> Iterator[Sample]:
+    return RLGymDataset(RLGymConfig.model_validate(kwargs)).build()
+
 
 # External rows whose normalized-content digest starts with 8 hex chars
 # congruent to 0 mod 10 land in heldout (~10%); everything else is train.
@@ -722,7 +743,7 @@ def _to_sample(
         "source_revision": source_revision,
         "license": license_,
         "env_version": IF_GYM_VERSION,
-        "verifier_version": VERIFIER_VERSION,
+        "verifier_version": IF_VERIFIER_VERSION,
         "split": split,
         "num_turns": num_turns,
         "turn_constraints": record.turn_constraints,
@@ -790,4 +811,10 @@ def if_gym_dataset(**kwargs: Any) -> list[Sample]:
     ]
 
 
-__all__ = ["if_gym_dataset", "load_ifeval_rows", "load_multi_if_rows"]
+__all__ = [
+    "RLGymDataset",
+    "if_gym_dataset",
+    "load_ifeval_rows",
+    "load_multi_if_rows",
+    "rl_gym_dataset",
+]

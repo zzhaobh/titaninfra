@@ -64,7 +64,7 @@ from typing import Any
 from titaninfra.rl.algorithms import advantages_for_groups
 from titaninfra.rl.algorithms.grpo import GRPOConfig
 from titaninfra.rl.config import PPOConfig, ScheduleMode
-from titaninfra.rl.diagnostics import summarize_rollout_groups
+from titaninfra.rl.diagnostics.rollouts import summarize_rollout_groups
 from titaninfra.rl.types import Completion, RolloutGroup, Sample, WeightVerification
 
 __all__ = [
@@ -111,7 +111,7 @@ class StepResult:
     vacuous and failed steps leave those fields as None.
 
     ``rollout_metrics`` is the
-    :func:`titaninfra.rl.diagnostics.summarize_rollout_groups` dict of the
+    :func:`titaninfra.rl.diagnostics.rollouts.summarize_rollout_groups` dict of the
     groups the rollout phase actually resolved — filled on every result that
     carries groups, including failed commits, and ``None`` when the rollout
     phase produced nothing (a failure before/within rollouts).
@@ -321,7 +321,7 @@ class SyncController:
     order); the default ``1`` keeps the legacy strictly serial per-group
     rollout. Besides the production path
     :meth:`run_step`, it exposes the two diagnostic hooks used by
-    ``titaninfra.rl.stability``: :meth:`freeze_step` (roll out and classify
+    ``titaninfra.rl.diagnostics.stability``: :meth:`freeze_step` (roll out and classify
     under the frozen policy, probe the unchanged version, never touch the
     optimizer or the weight-swap path) and :meth:`commit_saved_groups`
     (replay: commit pre-built groups verbatim, never rolling out).

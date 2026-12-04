@@ -1,6 +1,6 @@
 """Contract tests for the synchronous controller state machine (P2 Task 3).
 
-Expected production interface (``titaninfra.rl.controller``):
+Expected production interface (``titaninfra.rl.scheduling.controller``):
 
 * ``SyncController(rollout_service, trainer_service, generator_service,
   algorithm)`` where ``algorithm`` is the existing ``GRPOConfig``;
@@ -37,7 +37,7 @@ Expected production interface (``titaninfra.rl.controller``):
 * Rollout diagnostics evidence: ``run_step``/``freeze_step`` take a
   keyword-only ``include_groups=False``. Every result whose rollout phase
   resolved groups carries ``rollout_metrics`` (the
-  ``titaninfra.rl.diagnostics.summarize_rollout_groups`` dict, built from
+  ``titaninfra.rl.diagnostics.rollouts.summarize_rollout_groups`` dict, built from
   the real groups); ``rollout_groups`` (the raw
   :class:`~titaninfra.rl.types.RolloutGroup` tuple) is attached only when
   ``include_groups=True``. A failure before/within the rollout phase
@@ -86,7 +86,7 @@ Agreed service seams (faked below, real ones land in ``services/``):
   With the default ``ScheduleMode.STATIC_DISJOINT`` the controller never
   touches the sleep/wake seam or the memory release and keeps the legacy
   per-call order exactly. The per-mode weight-swap phase table is the pure,
-  immutable ``titaninfra.rl.controller.weight_swap_phases(schedule)`` tuple.
+  immutable ``titaninfra.rl.scheduling.controller.weight_swap_phases(schedule)`` tuple.
 
 These tests are fake-service only: no Monarch, no vLLM, no torch.
 """
@@ -100,7 +100,7 @@ import pytest
 
 from titaninfra.rl.algorithms.grpo import GRPOConfig
 from titaninfra.rl.config import PPOConfig, ScheduleMode
-from titaninfra.rl.controller import (
+from titaninfra.rl.scheduling.controller import (
     ControllerStateError,
     RunState,
     StepResult,

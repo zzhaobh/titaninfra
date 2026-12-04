@@ -57,7 +57,7 @@ from titaninfra.rl import (
     VLLMWeightConfig,
 )
 from titaninfra.rl.config import PipelinedConfig
-from titaninfra.rl.controller import RunState, SyncController
+from titaninfra.rl.scheduling.controller import RunState, SyncController
 from titaninfra.rl.types import (
     Completion,
     Rollout,

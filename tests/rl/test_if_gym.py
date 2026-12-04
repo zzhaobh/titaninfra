@@ -1,6 +1,6 @@
 """Contracts for the instruction-following gym: data, environment, scoring, recipes.
 
-RED until ``titaninfra.rl.if_gym.config``/``dataset``/``environment``/``scoring``
+RED until ``titaninfra.rl.gym.config``/``dataset``/``environment``/``scoring``
 and ``examples.rl.kimi_if`` land: every test imports the production surface
 inside the test body so collection stays clean and each test fails as a
 missing-name failure instead of a collection error.
@@ -163,7 +163,7 @@ _EARLY_FAILURE_TURNS = (
 def test_if_gym_config_is_strict_frozen_and_derives_turns():
     from pydantic import ValidationError
 
-    from titaninfra.rl.if_gym import IFGymConfig
+    from titaninfra.rl.gym import IFGymConfig
 
     config = IFGymConfig()
     assert config.source == "builtin_single"
@@ -192,13 +192,13 @@ def test_if_gym_config_is_strict_frozen_and_derives_turns():
 
 
 def test_pinned_provenance_constants():
-    from titaninfra.rl.if_gym import config as if_config
+    from titaninfra.rl.gym import config as if_config
 
     assert if_config.IFEVAL_REVISION == "966cd89545d6b6acfd7638bc708b98261ca58e84"
     assert if_config.MULTI_IF_REVISION == "0ab97ce0b45c7f57772e8ba2ac1616f4b00bd3aa"
-    assert if_config.IF_DATASET_PATH == "titaninfra.rl.if_gym:if_gym_dataset"
-    assert if_config.IF_FACTORY_PATH == "titaninfra.rl.if_gym:make_environment"
-    assert if_config.IF_GROUP_REWARD_PATH == "titaninfra.rl.if_gym:if_turn_rewards"
+    assert if_config.IF_DATASET_PATH == "titaninfra.rl.gym:if_gym_dataset"
+    assert if_config.IF_FACTORY_PATH == "titaninfra.rl.gym:make_if_environment"
+    assert if_config.IF_GROUP_REWARD_PATH == "titaninfra.rl.gym:if_turn_rewards"
     assert if_config.IFEVAL_DATASET == "google/IFEval"
     assert if_config.MULTI_IF_DATASET == "facebook/Multi-IF"
     assert if_config.IFEVAL_LICENSE == "Apache-2.0"
@@ -211,7 +211,7 @@ def test_pinned_provenance_constants():
 
 
 def test_builtin_single_train_fixtures_are_original_and_provenance_complete():
-    from titaninfra.rl.if_gym import SUPPORTED_INSTRUCTION_IDS, if_gym_dataset
+    from titaninfra.rl.gym import SUPPORTED_INSTRUCTION_IDS, if_gym_dataset
 
     samples = if_gym_dataset(source="builtin_single", split="train", size=6, seed=0)
 
@@ -241,7 +241,7 @@ def test_builtin_single_train_fixtures_are_original_and_provenance_complete():
 
 
 def test_builtin_multi_train_fixtures_are_three_turn_cumulative():
-    from titaninfra.rl.if_gym import SUPPORTED_INSTRUCTION_IDS, if_gym_dataset
+    from titaninfra.rl.gym import SUPPORTED_INSTRUCTION_IDS, if_gym_dataset
 
     samples = if_gym_dataset(source="builtin_multi", split="train", size=6, seed=0)
 
@@ -272,7 +272,7 @@ def test_builtin_multi_train_fixtures_are_three_turn_cumulative():
 
 
 def test_builtin_heldout_fixtures_are_disjoint_from_train():
-    from titaninfra.rl.if_gym import if_gym_dataset
+    from titaninfra.rl.gym import if_gym_dataset
 
     for source in ("builtin_single", "builtin_multi"):
         train = if_gym_dataset(source=source, split="train", size=6, seed=0)
@@ -291,7 +291,7 @@ def test_builtin_heldout_fixtures_are_disjoint_from_train():
 
 
 def test_builtin_dataset_selection_is_seeded_deterministic_without_replacement():
-    from titaninfra.rl.if_gym import if_gym_dataset
+    from titaninfra.rl.gym import if_gym_dataset
 
     first = if_gym_dataset(source="builtin_single", split="train", size=3, seed=7)
     second = if_gym_dataset(source="builtin_single", split="train", size=3, seed=7)
@@ -313,7 +313,7 @@ def test_builtin_dataset_selection_is_seeded_deterministic_without_replacement()
 
 
 def test_dataset_kwargs_round_trip_through_json():
-    from titaninfra.rl.if_gym import IFGymConfig, if_gym_dataset
+    from titaninfra.rl.gym import IFGymConfig, if_gym_dataset
 
     config = IFGymConfig(source="builtin_multi", split="heldout", size=2, seed=3)
     direct = if_gym_dataset(**config.model_dump(mode="json"))
@@ -373,8 +373,8 @@ def _ifeval_fixture_rows() -> list[dict]:
 
 
 def test_ifeval_adapter_parses_pinned_schema_and_keeps_every_valid_row(monkeypatch):
-    from titaninfra.rl.if_gym import dataset as if_dataset
-    from titaninfra.rl.if_gym.config import IFEVAL_REVISION
+    from titaninfra.rl.gym import dataset as if_dataset
+    from titaninfra.rl.gym.config import IFEVAL_REVISION
 
     rows = _ifeval_fixture_rows()
     calls = []
@@ -427,8 +427,8 @@ def test_ifeval_adapter_parses_pinned_schema_and_keeps_every_valid_row(monkeypat
 
 
 def test_multi_if_adapter_parses_double_encoded_turn_fields(monkeypatch):
-    from titaninfra.rl.if_gym import dataset as if_dataset
-    from titaninfra.rl.if_gym.config import MULTI_IF_REVISION
+    from titaninfra.rl.gym import dataset as if_dataset
+    from titaninfra.rl.gym.config import MULTI_IF_REVISION
 
     rows = []
     for index in range(8):
@@ -504,7 +504,7 @@ def test_multi_if_adapter_parses_double_encoded_turn_fields(monkeypatch):
 
 
 def test_multi_if_adapter_supports_published_two_turn_rows_and_rejects_partial_nulls(monkeypatch):
-    from titaninfra.rl.if_gym import dataset as if_dataset
+    from titaninfra.rl.gym import dataset as if_dataset
 
     # 56 of the 4501 rows at the pinned revision carry turn_3_* as null
     # together: they are published two-turn conversations, not malformed rows,
@@ -549,7 +549,7 @@ def test_multi_if_adapter_supports_published_two_turn_rows_and_rejects_partial_n
             assert metadata["followup_messages"][0]["content"] == metadata["turn_prompts"][1]
 
     # A two-turn sample drives the environment to completion after one follow-up.
-    from titaninfra.rl.if_gym import IFMessageEnv
+    from titaninfra.rl.gym import IFMessageEnv
 
     sample = if_dataset.if_gym_dataset(source="multi_if", split="train", size=1, seed=0)[0]
 
@@ -603,7 +603,7 @@ def test_multi_if_adapter_supports_published_two_turn_rows_and_rejects_partial_n
 
 
 def test_external_rows_with_unknown_or_malformed_instructions_fail_loudly(monkeypatch):
-    from titaninfra.rl.if_gym import dataset as if_dataset
+    from titaninfra.rl.gym import dataset as if_dataset
 
     def load_rows(rows):
         monkeypatch.setattr(if_dataset, "load_ifeval_rows", lambda revision: list(rows))
@@ -656,7 +656,7 @@ def test_external_rows_with_unknown_or_malformed_instructions_fail_loudly(monkey
 
 
 def test_external_dedup_keys_on_identity_and_normalized_content(monkeypatch):
-    from titaninfra.rl.if_gym import dataset as if_dataset
+    from titaninfra.rl.gym import dataset as if_dataset
 
     original = _ifeval_row(10, "Write a note about the sea. Do not use any commas.", ["punctuation:no_comma"], [{}])
     # Same normalized content (whitespace-only difference), different key.
@@ -706,7 +706,7 @@ def test_external_dedup_keys_on_identity_and_normalized_content(monkeypatch):
 
 
 def test_external_split_isolation_is_by_normalized_content_digest(monkeypatch):
-    from titaninfra.rl.if_gym import dataset as if_dataset
+    from titaninfra.rl.gym import dataset as if_dataset
 
     rows = [
         _ifeval_row(
@@ -749,7 +749,7 @@ def test_external_split_isolation_is_by_normalized_content_digest(monkeypatch):
 
 
 def test_single_turn_environment_step_is_terminal_and_lifecycle_is_strict():
-    from titaninfra.rl.if_gym import IFMessageEnv, if_gym_dataset
+    from titaninfra.rl.gym import IFMessageEnv, if_gym_dataset
 
     sample = if_gym_dataset(source="builtin_single", split="train", size=1, seed=0)[0]
 
@@ -778,7 +778,7 @@ def test_single_turn_environment_step_is_terminal_and_lifecycle_is_strict():
 
 
 def test_three_turn_environment_appends_exactly_two_followups_then_completes():
-    from titaninfra.rl.if_gym import IFMessageEnv, if_gym_dataset
+    from titaninfra.rl.gym import IFMessageEnv, if_gym_dataset
 
     sample = if_gym_dataset(source="builtin_multi", split="train", size=1, seed=0)[0]
     followups = sample.metadata["followup_messages"]
@@ -812,7 +812,7 @@ def test_three_turn_environment_appends_exactly_two_followups_then_completes():
 
 
 def test_environment_rejects_malformed_followup_metadata_loudly():
-    from titaninfra.rl.if_gym import IFMessageEnv, if_gym_dataset
+    from titaninfra.rl.gym import IFMessageEnv, if_gym_dataset
 
     base = if_gym_dataset(source="builtin_multi", split="train", size=1, seed=0)[0]
     bad_values = (
@@ -839,10 +839,10 @@ def test_environment_rejects_malformed_followup_metadata_loudly():
 
 
 def test_make_environment_returns_a_fresh_env_per_call():
-    from titaninfra.rl.if_gym import IFMessageEnv, make_environment
+    from titaninfra.rl.gym import IFMessageEnv, make_if_environment
 
-    first = make_environment()
-    second = make_environment()
+    first = make_if_environment()
+    second = make_if_environment()
     assert type(first) is IFMessageEnv
     assert first is not second
 
@@ -853,7 +853,7 @@ def test_make_environment_returns_a_fresh_env_per_call():
 
 
 def test_if_turn_rewards_scores_every_turn_and_exposes_the_early_failure():
-    from titaninfra.rl.if_gym import if_turn_rewards
+    from titaninfra.rl.gym import if_turn_rewards
 
     sample = _three_turn_sample()
     rollout = _rollout(sample.sample_id, _EARLY_FAILURE_TURNS)
@@ -883,7 +883,7 @@ def test_if_turn_rewards_scores_every_turn_and_exposes_the_early_failure():
 
 
 def test_if_turn_rewards_full_pass_and_strict_metrics():
-    from titaninfra.rl.if_gym import if_turn_rewards
+    from titaninfra.rl.gym import if_turn_rewards
 
     sample = _three_turn_sample()
     (output,) = if_turn_rewards(sample, (_rollout(sample.sample_id, _PASSING_TURNS),))
@@ -895,7 +895,7 @@ def test_if_turn_rewards_full_pass_and_strict_metrics():
 
 
 def test_if_turn_rewards_returns_none_for_non_scoreable_siblings():
-    from titaninfra.rl.if_gym import if_turn_rewards
+    from titaninfra.rl.gym import if_turn_rewards
 
     sample = _three_turn_sample()
     scoreable = _rollout(sample.sample_id, _PASSING_TURNS)
@@ -911,7 +911,7 @@ def test_if_turn_rewards_returns_none_for_non_scoreable_siblings():
 
 
 def test_if_turn_rewards_fails_loudly_on_unknown_ids_and_contract_violations():
-    from titaninfra.rl.if_gym import if_turn_rewards
+    from titaninfra.rl.gym import if_turn_rewards
 
     sample = _three_turn_sample()
     rollout = _rollout(sample.sample_id, _PASSING_TURNS)
@@ -946,7 +946,7 @@ def test_if_turn_rewards_fails_loudly_on_unknown_ids_and_contract_violations():
 
 
 def test_group_reward_fn_wraps_if_turn_rewards_at_weight_one():
-    from titaninfra.rl.if_gym import if_turn_rewards
+    from titaninfra.rl.gym import if_turn_rewards
     from titaninfra.rl.rubrics.composed import GroupRewardFn, ResolvedGroupTerm
 
     sample = _three_turn_sample()
@@ -955,7 +955,7 @@ def test_group_reward_fn_wraps_if_turn_rewards_at_weight_one():
     infra = Rollout(sample_id=sample.sample_id, policy_version=0, status=RolloutStatus.ERROR_INFRA, turns=())
 
     group = GroupRewardFn(
-        group=ResolvedGroupTerm(path="titaninfra.rl.if_gym:if_turn_rewards", fn=if_turn_rewards, weight=1.0),
+        group=ResolvedGroupTerm(path="titaninfra.rl.gym:if_turn_rewards", fn=if_turn_rewards, weight=1.0),
         term_weight_sum=0.0,
     )
     outputs = group(sample, (passing, infra, early_failure))
@@ -965,8 +965,8 @@ def test_group_reward_fn_wraps_if_turn_rewards_at_weight_one():
     # Group-only composition: the group reward is the final reward (no alpha blend).
     assert outputs[0].reward == 1.0
     assert outputs[2].reward == pytest.approx(5 / 6)
-    assert outputs[0].breakdown["weights"] == {"titaninfra.rl.if_gym:if_turn_rewards": 1.0}
-    assert outputs[0].breakdown["group"]["fn"] == "titaninfra.rl.if_gym:if_turn_rewards"
+    assert outputs[0].breakdown["weights"] == {"titaninfra.rl.gym:if_turn_rewards": 1.0}
+    assert outputs[0].breakdown["group"]["fn"] == "titaninfra.rl.gym:if_turn_rewards"
     json.dumps(outputs[2].breakdown)
 
 
@@ -1006,7 +1006,7 @@ def _two_turn_sample() -> Sample:
 
 
 def test_partial_turn_timeout_counts_unattempted_turns_as_failed():
-    from titaninfra.rl.if_gym import if_turn_rewards
+    from titaninfra.rl.gym import if_turn_rewards
 
     sample = _three_turn_sample()
     # One passing turn and then a timeout on a three-turn task: the two
@@ -1038,7 +1038,7 @@ def test_partial_turn_timeout_counts_unattempted_turns_as_failed():
 
 
 def test_partial_turn_truncated_max_turns_counts_missing_turns():
-    from titaninfra.rl.if_gym import if_turn_rewards
+    from titaninfra.rl.gym import if_turn_rewards
 
     sample = _three_turn_sample()
     # Two of three turns attempted and passing: the missing final turn's three
@@ -1053,7 +1053,7 @@ def test_partial_turn_truncated_max_turns_counts_missing_turns():
 
 
 def test_complete_rollouts_are_unchanged_by_missing_turn_accounting():
-    from titaninfra.rl.if_gym import if_turn_rewards
+    from titaninfra.rl.gym import if_turn_rewards
 
     sample = _three_turn_sample()
     (full_pass,) = if_turn_rewards(sample, (_rollout(sample.sample_id, _PASSING_TURNS),))
@@ -1068,7 +1068,7 @@ def test_complete_rollouts_are_unchanged_by_missing_turn_accounting():
 
 
 def test_two_turn_task_scoring_is_unaffected_by_missing_turn_accounting():
-    from titaninfra.rl.if_gym import if_turn_rewards
+    from titaninfra.rl.gym import if_turn_rewards
 
     sample = _two_turn_sample()
     rollout = _rollout(sample.sample_id, ("a note about deserts.", "* one\n* two"))
@@ -1081,7 +1081,7 @@ def test_two_turn_task_scoring_is_unaffected_by_missing_turn_accounting():
 
 
 def test_non_scoreable_partial_rollout_stays_none_never_a_negative_reward():
-    from titaninfra.rl.if_gym import if_turn_rewards
+    from titaninfra.rl.gym import if_turn_rewards
 
     sample = _three_turn_sample()
     infra = _rollout(sample.sample_id, ("here is a fun fact about octopuses.",), status=RolloutStatus.ERROR_INFRA)
@@ -1090,7 +1090,7 @@ def test_non_scoreable_partial_rollout_stays_none_never_a_negative_reward():
 
 
 def test_more_turns_than_constraints_still_raises_with_missing_turn_accounting():
-    from titaninfra.rl.if_gym import if_turn_rewards
+    from titaninfra.rl.gym import if_turn_rewards
 
     sample = _three_turn_sample()
     with pytest.raises(ValueError, match="turn"):
@@ -1098,7 +1098,7 @@ def test_more_turns_than_constraints_still_raises_with_missing_turn_accounting()
 
 
 def test_missing_completion_content_raises_with_sample_and_turn_context():
-    from titaninfra.rl.if_gym import if_turn_rewards
+    from titaninfra.rl.gym import if_turn_rewards
 
     sample = _three_turn_sample()
     completion = _completion("here is a fun fact about octopuses.")
@@ -1138,7 +1138,7 @@ def _test_digest(texts):
 
 
 def test_external_selection_is_sha256_ordered_and_independently_recomputed(monkeypatch):
-    from titaninfra.rl.if_gym import dataset as if_dataset
+    from titaninfra.rl.gym import dataset as if_dataset
 
     rows = [
         _ifeval_row(
@@ -1161,7 +1161,7 @@ def test_external_selection_is_sha256_ordered_and_independently_recomputed(monke
 
 
 def test_builtin_selection_is_sha256_ordered_and_independently_recomputed():
-    from titaninfra.rl.if_gym import if_gym_dataset
+    from titaninfra.rl.gym import if_gym_dataset
 
     first = if_gym_dataset(source="builtin_single", split="train", size=6, seed=0)
     rows = [{"prompt": sample.messages[0]["content"], "task_id": sample.sample_id} for sample in first]
@@ -1189,8 +1189,8 @@ def test_kimi_if_recipe_is_synchronous_critic_free_ppo_with_group_only_rubric():
     assert isinstance(config.schedule, SyncConfig)
     assert type(config.environment) is IFEnvironmentConfig
     assert config.environment.max_turns == 1
-    assert config.environment.dataset == "titaninfra.rl.if_gym:if_gym_dataset"
-    assert config.environment.factory == "titaninfra.rl.if_gym:make_environment"
+    assert config.environment.dataset == "titaninfra.rl.gym:if_gym_dataset"
+    assert config.environment.factory == "titaninfra.rl.gym:make_if_environment"
     assert config.environment.dataset_mode == "fixed_batch"
     # The default recipe is external-independent: original builtin fixtures.
     assert config.environment.gym.source == "builtin_single"
@@ -1200,7 +1200,7 @@ def test_kimi_if_recipe_is_synchronous_critic_free_ppo_with_group_only_rubric():
 
     assert isinstance(config.rubric, CompositeRubricConfig)
     assert config.rubric.terms == ()
-    assert config.rubric.group.fn == "titaninfra.rl.if_gym:if_turn_rewards"
+    assert config.rubric.group.fn == "titaninfra.rl.gym:if_turn_rewards"
     assert config.rubric.group.weight == 1.0
     assert config.rubric.normalize == "weight_sum"
 
@@ -1212,7 +1212,7 @@ def test_kimi_if_recipe_is_synchronous_critic_free_ppo_with_group_only_rubric():
 
 def test_kimi_if_recipe_multi_source_derives_three_turns_and_matching_batch():
     from examples.rl.kimi_if import make_kimi_if_config
-    from titaninfra.rl.if_gym import IFGymConfig
+    from titaninfra.rl.gym import IFGymConfig
 
     gym = IFGymConfig(source="builtin_multi", split="train", size=2, seed=1)
     config = make_kimi_if_config(
@@ -1225,3 +1225,43 @@ def test_kimi_if_recipe_multi_source_derives_three_turns_and_matching_batch():
     assert config.algorithm.num_prompts_per_step == 2
     assert config.train.global_batch_size == config.algorithm.group_size * 2
     assert config.environment.dataset_kwargs == gym.model_dump(mode="json")
+
+
+def test_legacy_if_gym_trusted_paths_normalize_to_the_unified_gym():
+    """Historical resolved configs carrying ``titaninfra.rl.if_gym`` paths keep
+    validating; the derived IF invariants still fire after normalization, so a
+    hand-written legacy payload can never bypass them."""
+    from examples.rl.kimi_if import make_kimi_if_config
+    from titaninfra.rl import GroupTermConfig, RLConfig
+    from titaninfra.rl.config import IFEnvironmentConfig
+    from titaninfra.rl.gym.config import normalize_trusted_path
+
+    assert normalize_trusted_path("titaninfra.rl.if_gym:if_gym_dataset") == "titaninfra.rl.gym:if_gym_dataset"
+    assert normalize_trusted_path("titaninfra.rl.if_gym:make_environment") == "titaninfra.rl.gym:make_if_environment"
+    assert normalize_trusted_path("titaninfra.rl.if_gym:if_turn_rewards") == "titaninfra.rl.gym:if_turn_rewards"
+    assert (
+        normalize_trusted_path("titaninfra.rl.if_gym.scoring:if_turn_rewards")
+        == "titaninfra.rl.gym.scoring:if_turn_rewards"
+    )
+
+    term = GroupTermConfig(fn="titaninfra.rl.if_gym:if_turn_rewards", weight=1.0)
+    assert term.fn == "titaninfra.rl.gym:if_turn_rewards"
+
+    config = make_kimi_if_config(dump_folder="/nonexistent/runs", ckpt_subdir="/nonexistent/ckpt")
+    payload = config.model_dump(mode="json")
+    payload["environment"]["dataset"] = "titaninfra.rl.if_gym:if_gym_dataset"
+    payload["environment"]["factory"] = "titaninfra.rl.if_gym:make_environment"
+    payload["rubric"]["group"]["fn"] = "titaninfra.rl.if_gym:if_turn_rewards"
+    restored = RLConfig.model_validate(payload)
+    assert type(restored.environment) is IFEnvironmentConfig
+    assert restored.environment.dataset == "titaninfra.rl.gym:if_gym_dataset"
+    assert restored.environment.factory == "titaninfra.rl.gym:make_if_environment"
+    assert restored.rubric.group.fn == "titaninfra.rl.gym:if_turn_rewards"
+
+    # The derived gym-size invariant fires identically for legacy paths.
+    broken = config.model_dump(mode="json")
+    broken["environment"]["dataset"] = "titaninfra.rl.if_gym:if_gym_dataset"
+    broken["environment"]["factory"] = "titaninfra.rl.if_gym:make_environment"
+    broken["environment"]["dataset_kwargs"]["size"] = 3
+    with pytest.raises(ValueError, match="num_prompts_per_step|dataset_kwargs"):
+        RLConfig.model_validate(broken)

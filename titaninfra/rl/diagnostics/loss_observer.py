@@ -17,7 +17,7 @@ globals, or running a second model forward. On every call it:
    (the same token selection the upstream DAPO loss uses).
 
 ``drain()`` concatenates every microbatch stashed since the last drain and
-runs :func:`titaninfra.rl.logprob_ulp.logprob_ulp_metrics` once, yielding
+runs :func:`titaninfra.rl.diagnostics.logprob_ulp.logprob_ulp_metrics` once, yielding
 rank-local full-step exact quantiles — never an average of per-microbatch
 quantiles. The trainer service resets the observer before each
 ``forward_backward`` and drains once per optimizer step before ``optim_step``:
@@ -32,7 +32,7 @@ from typing import Any
 
 import torch
 
-from titaninfra.rl.logprob_ulp import logprob_ulp_metrics
+from titaninfra.rl.diagnostics.logprob_ulp import logprob_ulp_metrics
 
 __all__ = ["LogprobULPObserver"]
 

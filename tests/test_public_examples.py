@@ -111,14 +111,14 @@ def test_if_recipe_uses_if_gym_and_group_rubric() -> None:
     assert config.train.global_batch_size == (
         config.algorithm.group_size * config.algorithm.num_prompts_per_step
     )
-    assert config.rubric.group.fn == "titaninfra.rl.if_gym:if_turn_rewards"
+    assert config.rubric.group.fn == "titaninfra.rl.gym:if_turn_rewards"
     assert config.rubric.group.weight == 1.0
 
 
 def test_rl_gym_recipe_uses_project_gym() -> None:
     """The RLGym recipe pins the project-owned deterministic task gym."""
     config = _build_rl_example("kimi_rl_gym", "make_kimi_rl_gym_config")
-    assert config.environment.dataset == "titaninfra.rl.rl_gym:rl_gym_dataset"
+    assert config.environment.dataset == "titaninfra.rl.gym:rl_gym_dataset"
     assert config.environment.dataset_mode == "fixed_batch"
     assert config.environment.gym.size == config.algorithm.num_prompts_per_step
     assert config.environment.max_turns == 2

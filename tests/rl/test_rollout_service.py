@@ -3,7 +3,7 @@
 Expected production interfaces (both modules are new; this file must stay RED
 until they land):
 
-* ``titaninfra.rl.renderer.KimiVLRenderer(tokenizer)`` -- the thin renderer
+* ``titaninfra.rl.environments.renderer.KimiVLRenderer(tokenizer)`` -- the thin renderer
   foundation over ``titaninfra.data.sft.rl_prompt.build_rl_prompt_ids``
   (family ``kimi_vl``). ``render_prompt(messages) -> tuple[int, ...]`` returns
   the prompt token ids; ``detokenize`` maps sampled token ids to text;
@@ -77,7 +77,7 @@ import pytest
 
 from titaninfra.rl.environments.function import FunctionEnvConfig
 from titaninfra.rl.environments.message import EnvInit, EnvStep, LocalToolEnv
-from titaninfra.rl.renderer import KimiVLRenderer
+from titaninfra.rl.environments.renderer import KimiVLRenderer
 from titaninfra.rl.services.rollout import RolloutService
 from titaninfra.rl.types import (
     BridgeAction,
@@ -1105,7 +1105,7 @@ def _banned_imports(tree):
 
 @pytest.mark.parametrize(
     "relative",
-    ("renderer.py", "services/rollout.py", "environments/message.py"),
+    ("environments/renderer.py", "services/rollout.py", "environments/message.py"),
 )
 def test_rollout_modules_have_no_backend_imports(relative):
     path = _REPO_ROOT / "titaninfra" / "rl" / relative

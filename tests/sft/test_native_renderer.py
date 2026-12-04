@@ -31,7 +31,7 @@ from titaninfra.data.sft.types import (
     StopPolicy,
     TokenSpan,
 )
-from titaninfra.rl.renderer import KimiVLRenderer, ParsedCompletion
+from titaninfra.rl.environments.renderer import KimiVLRenderer, ParsedCompletion
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 

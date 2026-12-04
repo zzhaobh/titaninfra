@@ -249,8 +249,8 @@ def test_rl_config_rubric_union_accepts_function_and_composite_payloads():
     assert type(legacy.rubric) is FunctionRubricConfig
 
     composite = CompositeRubricConfig(
-        terms=(RewardTermConfig(fn="titaninfra.rl.rl_gym.scoring:decimal_exact_reward", weight=1.0),),
-        group=GroupTermConfig(fn="titaninfra.rl.rl_gym.scoring:word_sorting_rank_reward", weight=3.0),
+        terms=(RewardTermConfig(fn="titaninfra.rl.gym.scoring:decimal_exact_reward", weight=1.0),),
+        group=GroupTermConfig(fn="titaninfra.rl.gym.scoring:word_sorting_rank_reward", weight=3.0),
         normalize="weight_sum",
     )
     config = make_rl_config(composite)
@@ -258,16 +258,16 @@ def test_rl_config_rubric_union_accepts_function_and_composite_payloads():
     resolved = config.model_dump()
     assert resolved["rubric"]["normalize"] == "weight_sum"
     assert resolved["rubric"]["terms"] == (
-        {"fn": "titaninfra.rl.rl_gym.scoring:decimal_exact_reward", "weight": 1.0},
+        {"fn": "titaninfra.rl.gym.scoring:decimal_exact_reward", "weight": 1.0},
     )
     assert resolved["rubric"]["group"] == {
-        "fn": "titaninfra.rl.rl_gym.scoring:word_sorting_rank_reward",
+        "fn": "titaninfra.rl.gym.scoring:word_sorting_rank_reward",
         "weight": 3.0,
     }
 
     from_dict = make_rl_config(
         {
-            "terms": [{"fn": "titaninfra.rl.rl_gym.scoring:decimal_exact_reward", "weight": 0.5}],
+            "terms": [{"fn": "titaninfra.rl.gym.scoring:decimal_exact_reward", "weight": 0.5}],
             "normalize": "weight_sum",
         }
     )
@@ -809,7 +809,7 @@ def test_group_merge_accepts_real_composed_sibling_rewards():
 
 
 def test_decimal_exact_reward_matches_exactly_without_tolerance():
-    from titaninfra.rl.rl_gym import decimal_exact_reward
+    from titaninfra.rl.gym import decimal_exact_reward
 
     sample = make_decimal_sample()
     exact = decimal_exact_reward(sample, make_completion("\\boxed{10.000}"))
@@ -829,7 +829,7 @@ def test_decimal_exact_reward_matches_exactly_without_tolerance():
 
 
 def test_decimal_tolerance_verifier_carries_gym_evidence():
-    from titaninfra.rl.rl_gym import decimal_arithmetic_reward
+    from titaninfra.rl.gym import decimal_arithmetic_reward
 
     sample = make_decimal_sample()
     output = decimal_arithmetic_reward(sample, make_completion("\\boxed{10.001}"))
@@ -844,7 +844,7 @@ def test_decimal_tolerance_verifier_carries_gym_evidence():
 
 
 def test_decimal_exact_plus_tolerance_composition_scores():
-    from titaninfra.rl.rl_gym import decimal_arithmetic_reward, decimal_exact_reward
+    from titaninfra.rl.gym import decimal_arithmetic_reward, decimal_exact_reward
     from titaninfra.rl.rubrics.composed import ComposedRewardFn, ResolvedRewardTerm
 
     sample = make_decimal_sample()
@@ -871,7 +871,7 @@ def test_decimal_exact_plus_tolerance_composition_scores():
 
 
 def test_word_rank_uses_average_ties_and_ignores_input_order():
-    from titaninfra.rl.rl_gym.scoring import word_sorting_rank_reward
+    from titaninfra.rl.gym.scoring import word_sorting_rank_reward
 
     sample = make_word_sample(expected=["apple", "banana", "cedar"])
     low = make_text_rollout("cedar, banana, apple", reward=None)
@@ -896,7 +896,7 @@ def test_word_rank_uses_average_ties_and_ignores_input_order():
 
 
 def test_word_rank_singleton_gets_half():
-    from titaninfra.rl.rl_gym.scoring import word_sorting_rank_reward
+    from titaninfra.rl.gym.scoring import word_sorting_rank_reward
 
     sample = make_word_sample(expected=["apple", "banana"])
     (output,) = word_sorting_rank_reward(sample, (make_text_rollout("apple, banana"),))
@@ -907,7 +907,7 @@ def test_word_rank_singleton_gets_half():
 
 
 def test_word_rank_all_equal_scores_get_half():
-    from titaninfra.rl.rl_gym.scoring import word_sorting_rank_reward
+    from titaninfra.rl.gym.scoring import word_sorting_rank_reward
 
     sample = make_word_sample(expected=["apple", "banana", "cedar"])
     rollouts = tuple(make_text_rollout("cedar, banana, apple") for _ in range(3))
@@ -919,7 +919,7 @@ def test_word_rank_all_equal_scores_get_half():
 
 
 def test_word_rank_skips_non_trainable_siblings():
-    from titaninfra.rl.rl_gym.scoring import word_sorting_rank_reward
+    from titaninfra.rl.gym.scoring import word_sorting_rank_reward
 
     sample = make_word_sample(expected=["apple", "banana", "cedar"])
     good = make_text_rollout("apple, banana, cedar")
@@ -936,7 +936,7 @@ def test_word_rank_skips_non_trainable_siblings():
 
 
 def test_word_rank_treats_trainable_zero_turn_rollouts_as_non_scoreable():
-    from titaninfra.rl.rl_gym.scoring import word_sorting_rank_reward
+    from titaninfra.rl.gym.scoring import word_sorting_rank_reward
 
     sample = make_word_sample(expected=["apple", "banana", "cedar"])
     good = make_text_rollout("apple, banana, cedar")
@@ -953,7 +953,7 @@ def test_word_rank_treats_trainable_zero_turn_rollouts_as_non_scoreable():
 
 
 def test_word_rank_group_term_composes_with_group_reward_fn():
-    from titaninfra.rl.rl_gym.scoring import word_sorting_rank_reward
+    from titaninfra.rl.gym.scoring import word_sorting_rank_reward
     from titaninfra.rl.rubrics.composed import GroupRewardFn, ResolvedGroupTerm
 
     sample = make_word_sample(expected=["apple", "banana", "cedar"])

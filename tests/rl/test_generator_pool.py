@@ -212,7 +212,7 @@ def test_pool_hibernate_failure_is_aggregated_and_names_the_failed_replica():
 
 
 def test_facade_serializes_every_replica_probe_and_verification():
-    from titaninfra.rl.controller import RunState, StepResult
+    from titaninfra.rl.scheduling.controller import RunState, StepResult
     from titaninfra.rl.trainer import _step_record
     from titaninfra.rl.types import PoolWeightVerification
 
@@ -585,7 +585,7 @@ def test_session_lifecycle_logs_acquired_reused_and_released_once(caplog):
 
 def test_generator_client_delegates_session_leases_to_its_local_pool():
     async def exercise():
-        from titaninfra.rl.actors.monarch import _GeneratorClient
+        from titaninfra.rl.runtime.actors import _GeneratorClient
 
         actors = [_ActorHandle(_FakeGenerator("g0")), _ActorHandle(_FakeGenerator("g1"))]
         client = _GeneratorClient(actors)
@@ -733,7 +733,7 @@ def test_configure_session_logging_delegates_to_the_shared_worker_logging(monkey
 def test_generator_client_init_configures_session_logging_before_building_pool(
     monkeypatch,
 ):
-    from titaninfra.rl.actors.monarch import _GeneratorClient
+    from titaninfra.rl.runtime.actors import _GeneratorClient
     from titaninfra.rl.services import generator_pool
 
     calls = []

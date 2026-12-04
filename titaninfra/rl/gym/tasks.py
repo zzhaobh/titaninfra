@@ -7,7 +7,7 @@ from decimal import Decimal, localcontext
 from random import Random
 from typing import Any
 
-from titaninfra.rl.rl_gym.config import (
+from titaninfra.rl.gym.config import (
     RL_GYM_VERSION,
     ArithmeticConfig,
     DecimalArithmeticConfig,

@@ -79,13 +79,13 @@ def test_actor_environment_rejects_the_rlgym_paths_loudly():
     # RLGym actor mode is out of scope: a payload pointing the actor arm at
     # the project RLGym dataset/factory paths must fail at construction time
     # instead of silently scheduling gym tasks on the environment actor.
-    from titaninfra.rl.rl_gym.config import DATASET_PATH, FACTORY_PATH
+    from titaninfra.rl.gym.config import RL_GYM_DATASET_PATH, RL_GYM_FACTORY_PATH
 
     with pytest.raises(ValueError, match="RLGym"):
-        RLConfig(**_actor_payload(dataset=DATASET_PATH, factory=FACTORY_PATH))
+        RLConfig(**_actor_payload(dataset=RL_GYM_DATASET_PATH, factory=RL_GYM_FACTORY_PATH))
     # Either path alone is already the RLGym arm and is rejected the same way.
     with pytest.raises(ValueError, match="RLGym"):
-        RLConfig(**_actor_payload(factory=FACTORY_PATH))
+        RLConfig(**_actor_payload(factory=RL_GYM_FACTORY_PATH))
     # The ordinary actor factory path stays valid.
     assert make_actor_config().environment.workers == 1
 

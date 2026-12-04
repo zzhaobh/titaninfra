@@ -150,6 +150,9 @@ known-first-party = ["titaninfra"]
 # sys.path manipulation, and one-line conditional clauses. Production
 # code in titaninfra/ stays strict.
 "scripts/**" = ["E402", "E501", "E701"]
+"internal/scripts/**" = ["E402", "E501", "E701"]
+"internal/legacy/tests/**" = ["E501"]
+"internal/tests/**" = ["E501"]
 "tests/fixtures/**" = ["E402", "E501", "E701", "E722"]
 "tests/**" = ["E501"]
 

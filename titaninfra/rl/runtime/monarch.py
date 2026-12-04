@@ -29,11 +29,11 @@ The real spawn helpers live in ``torchtitan.rl.actors.monarch.provisioning``
 (Config-free parts only) and ``...torch_elastic``; nothing from the TitanRL
 controller (``torchtitan.rl.actors.system`` / ``torchtitan.rl.controller`` /
 ``torchtitan.rl.trainer``) is used — the transaction state machine is
-:titaninfra.rl.controller.SyncController`, driven through thin endpoint
+:titaninfra.rl.scheduling.controller.SyncController`, driven through thin endpoint
 adapters.
 
 All actors are spawned with picklable factories (see
-``titaninfra.rl.actors.monarch``): the multi-rank trainer actor builds its
+``titaninfra.rl.runtime.actors``): the multi-rank trainer actor builds its
 ``TrainerService`` per rank, the generator factory builds the
 ``(GeneratorService, VLLMServerProcess)`` pair on the generator rank (the
 server process owns locks and is never shipped across the boundary), the
@@ -90,16 +90,17 @@ from titaninfra.rl.config import (
     ScheduleMode,
     VLLMConfig,
 )
-from titaninfra.rl.controller import ControllerStateError, SyncController
+from titaninfra.rl.diagnostics.train_metrics import combine_rank_metrics
 from titaninfra.rl.expert_replay import ExpertReplayConfig
-from titaninfra.rl.pipelined import PipelinedController
+from titaninfra.rl.gym.config import normalize_trusted_path
 from titaninfra.rl.rubrics.composed import (
     ComposedRewardFn,
     GroupRewardFn,
     ResolvedGroupTerm,
     ResolvedRewardTerm,
 )
-from titaninfra.rl.train_metrics import combine_rank_metrics
+from titaninfra.rl.scheduling.controller import ControllerStateError, SyncController
+from titaninfra.rl.scheduling.pipelined import PipelinedController
 from titaninfra.rl.types import Sample
 
 __all__ = [
@@ -345,7 +346,13 @@ class TrainerServiceFactory:
 
 
 def _resolve_trusted_path(path: str, *, what: str) -> Any:
-    """Resolve a trusted ``"module:attr"`` path (facade resolver shape)."""
+    """Resolve a trusted ``"module:attr"`` path (facade resolver shape).
+
+    Legacy ``titaninfra.rl.{rl_gym,if_gym}`` gym paths are normalized to the
+    canonical ``titaninfra.rl.gym`` home first, so historical resolved configs
+    keep resolving without compatibility modules.
+    """
+    path = normalize_trusted_path(path)
     module_name, sep, attr_path = path.partition(":")
     if not sep or not module_name or not attr_path:
         raise ValueError(f"{what} must be a trusted 'module:attr' path, got {path!r}")
@@ -399,7 +406,7 @@ def _build_renderer(
     """Build the explicitly mapped native renderer from the pinned snapshot."""
     from transformers import AutoTokenizer
 
-    from titaninfra.rl.renderer import KimiVLRenderer
+    from titaninfra.rl.environments.renderer import KimiVLRenderer
 
     selected = _validate_renderer_family(model_family, renderer_family)
     tokenizer = AutoTokenizer.from_pretrained(hf_ckpt_path, trust_remote_code=True)
@@ -640,7 +647,7 @@ class GeneratorServiceFactory:
             )
 
     def build(self) -> tuple[Any, Any]:
-        from titaninfra.rl.actors.monarch import VLLMServerProcess
+        from titaninfra.rl.runtime.actors import VLLMServerProcess
         from titaninfra.rl.services.generator import GeneratorService
 
         renderer = _build_renderer(
@@ -1300,7 +1307,7 @@ class MonarchRuntime:
         for mesh in self._generator_meshes:
             await setup_elastic(mesh)
 
-        from titaninfra.rl.actors.monarch import (
+        from titaninfra.rl.runtime.actors import (
             EnvironmentActor,
             GeneratorActor,
             RolloutWorkerActor,

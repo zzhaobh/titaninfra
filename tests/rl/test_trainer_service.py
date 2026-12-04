@@ -2907,7 +2907,7 @@ def test_logprob_ulp_disabled_keeps_the_original_path_verbatim(monkeypatch, tmp_
 
 
 def test_initialize_wraps_engine_loss_fn_when_logprob_ulp_enabled(monkeypatch, tmp_path):
-    from titaninfra.rl.loss_observer import LogprobULPObserver
+    from titaninfra.rl.diagnostics.loss_observer import LogprobULPObserver
 
     inner = _FakeULPInnerLoss()
     fakes = _initialize(
@@ -2931,7 +2931,7 @@ def test_initialize_wraps_engine_loss_fn_when_logprob_ulp_enabled(monkeypatch, t
 
 
 def test_initialize_wraps_inner_loss_when_chunked_logits_are_enabled(monkeypatch, tmp_path):
-    from titaninfra.rl.loss_observer import LogprobULPObserver
+    from titaninfra.rl.diagnostics.loss_observer import LogprobULPObserver
 
     config = _ulp_config(tmp_path, logprob_ulp=True)
     config = config.model_copy(
