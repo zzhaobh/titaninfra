@@ -132,12 +132,16 @@ def test_native_rl_without_legacy_rl_api() -> None:
     for relative in (
         "titaninfra/engine/rl.py",
         "titaninfra/data/sft/rl_assembler.py",
-        "titaninfra/data/sft/rl_prompt.py",
     ):
         assert not (REPO_ROOT / relative).exists(), relative
 
     rl_exports = set(_literal_all_assignment(REPO_ROOT / "titaninfra" / "rl" / "__init__.py"))
-    assert {"RLConfig", "RLTrainer", "RLResult", "GRPOConfig"} <= rl_exports
+    assert {
+        "RLConfig", "RLTrainer", "RLResult", "GRPOConfig", "PPOConfig",
+        "PipelinedConfig", "MessageEnvironmentConfig", "ActorEnvironmentConfig",
+        "IFEnvironmentConfig", "RLGymConfig", "RLGymEnvironmentConfig",
+        "CompositeRubricConfig", "GroupTermConfig", "RewardTermConfig",
+    } <= rl_exports
 
     findings = []
     for relative in _tracked_files():

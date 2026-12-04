@@ -93,8 +93,11 @@ Design invariants:
 The RolloutGroup -> upstream TrainingSampleGroup conversion is owned by the
 Task 2 module ``titaninfra.rl.training``: the service allocates a stable,
 monotonically increasing ``group_index`` per ``group_id`` (first-sight
-allocation, never a hash), computes per-group advantages with the recipe's
-:class:`GRPOConfig` through :func:`group_advantages`, and packs each rollout
+allocation, never a hash), consumes the advantages the controller attached to
+every admitted group (one algorithm-dispatched computation per step —
+batch-level for PPO, per-group for GRPO; a PPO group without them fails
+loudly, a GRPO group without them keeps the legacy
+:func:`group_advantages` fallback), and packs each rollout
 with :func:`rollout_to_training_sample` (``rollout_index`` = sibling order).
 Custom bridges stay injectable through the ``group_bridge`` seam.
 """
@@ -603,23 +606,39 @@ def _release_unused_cuda_memory() -> Mapping[str, int]:
 def _build_training_sample_group(group: RolloutGroup, algorithm: Any, group_index: int) -> Any:
     """Convert one admitted rollout group into the upstream ``TrainingSampleGroup``.
 
-    Advantages come from the recipe's :class:`GRPOConfig` via
-    :func:`group_advantages`; each rollout is packed by the Task 2
+    Advantages are the ones the controller attached to the admitted group
+    (one algorithm-dispatched computation per step — batch-level for PPO,
+    per-group for GRPO); when ``group.advantages`` is present those exact
+    values are consumed and never recomputed. A PPO group without attached
+    advantages is missing the batch-level evidence and fails loudly — a
+    group-local recomputation would silently change the estimator — while a
+    GRPO group without them keeps the legacy :func:`group_advantages`
+    fallback. Each rollout is packed by the Task 2
     :func:`rollout_to_training_sample` with the service-allocated stable
-    ``group_index`` (never a hash) and the sibling ``rollout_index``. A group
-    without advantage signal (zero variance or non-finite reward) yields an
-    empty, metric-free group — the batcher rides it along without trainable
-    samples, matching upstream semantics.
+    ``group_index`` (never a hash) and the sibling ``rollout_index``. A GRPO
+    group without advantage signal (zero variance or non-finite reward)
+    yields an empty, metric-free group — the batcher rides it along without
+    trainable samples, matching upstream semantics.
     """
     from torchtitan.rl.trainer.training_sample_builder import TrainingSampleGroup
 
     from titaninfra.rl.algorithms.grpo import group_advantages
+    from titaninfra.rl.config import PPOConfig
     from titaninfra.rl.training import rollout_to_training_sample
 
-    rewards = [rollout.reward.reward for rollout in group.rollouts]
-    advantages = group_advantages(rewards, algorithm)
+    advantages = group.advantages
     if advantages is None:
-        return TrainingSampleGroup(group_id=group_index, training_samples=[], metrics=[])
+        if isinstance(algorithm, PPOConfig):
+            raise ValueError(
+                "PPO training groups must carry the batch-level advantages "
+                "attached by the controller (RolloutGroup.advantages); group "
+                f"{group.group_id!r} has none, and a group-local recomputation "
+                "would silently replace the batch_mean estimator"
+            )
+        rewards = [rollout.reward.reward for rollout in group.rollouts]
+        advantages = group_advantages(rewards, algorithm)
+        if advantages is None:
+            return TrainingSampleGroup(group_id=group_index, training_samples=[], metrics=[])
     samples = [
         rollout_to_training_sample(
             rollout, advantages[index], group_index=group_index, rollout_index=index
@@ -725,6 +744,7 @@ def _default_engine_factory(config: RLConfig, hf_ckpt_path: str) -> Any:
         _apply_attn_backend,
         _apply_context_parallel_transform,
         _apply_converters,
+        _apply_lora_transform,
         _apply_moe_comm_backend,
         _apply_moe_config,
         _build_quantization_config,
@@ -777,6 +797,9 @@ def _default_engine_factory(config: RLConfig, hf_ckpt_path: str) -> Any:
             cp=model_config.cp,
             tp=model_config.tp,
         )
+    if model_config.lora_rank is not None:
+        model_spec = _apply_lora_transform(model_spec, model_config)
+
     ckpt_setup = resolve_checkpoint_config(
         resume_from=train_config.resume_from,
         ckpt_subdir=train_config.ckpt_subdir,
@@ -823,7 +846,9 @@ def _default_engine_factory(config: RLConfig, hf_ckpt_path: str) -> Any:
             global_vocab_size=model_spec.vocab_size,
         ),
         optim=Optim.Config(
-            optimizer=_build_optimizer_config(train_config, param_groups),
+            optimizer=_build_optimizer_config(
+                train_config, param_groups, model_config, model_spec=model_spec
+            ),
             lr_scheduler=LRSchedulersContainer.Config(
                 warmup_steps=resolve_warmup_steps(train_config, train_config.steps),
                 decay_type=(
@@ -852,6 +877,7 @@ def _default_engine_factory(config: RLConfig, hf_ckpt_path: str) -> Any:
             last_save_in_hf=train_config.last_save_in_hf,
             export_dtype=train_config.export_dtype,
             enable_first_step_checkpoint=train_config.enable_first_step_checkpoint,
+            model_param_checkpoint_type_map=None,
         ),
         debug=DebugConfig(seed=train_config.seed),
         activation_remat=model_config.to_torchtitan_activation_checkpoint_config(),

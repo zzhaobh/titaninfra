@@ -61,8 +61,9 @@ from dataclasses import asdict, dataclass, field, is_dataclass, replace
 from enum import Enum
 from typing import Any
 
-from titaninfra.rl.algorithms.grpo import GRPOConfig, group_advantages
-from titaninfra.rl.config import ScheduleMode
+from titaninfra.rl.algorithms import advantages_for_groups
+from titaninfra.rl.algorithms.grpo import GRPOConfig
+from titaninfra.rl.config import PPOConfig, ScheduleMode
 from titaninfra.rl.diagnostics import summarize_rollout_groups
 from titaninfra.rl.types import Completion, RolloutGroup, Sample, WeightVerification
 
@@ -135,6 +136,15 @@ class StepResult:
     whose publish receipt was already produced (verify/probe/checkpoint
     deaths), because the publish really happened; ``None`` when the step
     died before any receipt existed. Trailing backward-compatible default.
+
+    ``policy_age`` is the consumption-time policy age of the committed
+    batch (``training_base_version - rollout_policy_version``): ``0`` for
+    an on-policy commit, ``1`` for a bounded age-one commit. Producers that
+    do not track age — the synchronous controller, and every result built
+    before consumption — leave it ``None`` rather than fabricating a 0. The
+    pipelined controller attaches the actual age at commit. Trailing
+    backward-compatible default, validated as a strict nonnegative integer
+    (booleans and floats are rejected) or None.
     """
 
     state: RunState
@@ -151,6 +161,20 @@ class StepResult:
     rollout_groups: tuple[RolloutGroup, ...] | None = None
     training_metrics: dict | None = None
     weight_ulp_metrics: dict | None = None
+    policy_age: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.policy_age is None:
+            return
+        # bool first: True is an int subclass, never a policy age; floats and
+        # strings are rejected instead of coerced, exactly like the config.
+        if isinstance(self.policy_age, bool) or not isinstance(self.policy_age, int):
+            raise TypeError(
+                "policy_age must be a nonnegative integer or None, "
+                f"got {self.policy_age!r}"
+            )
+        if self.policy_age < 0:
+            raise ValueError(f"policy_age must be nonnegative, got {self.policy_age}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -313,6 +337,17 @@ class SyncController:
     ``verify_and_resume``). The STATIC_DISJOINT schedule never calls the
     sleep/wake methods or the memory release; a co-located trainer seam
     without ``release_unused_memory`` skips that phase unchanged.
+
+    The committed checkpoint barrier is split in two: ``_save_barrier``
+    synchronously constructs the complete state snapshot at commit time and
+    ``_persist_barrier`` performs the awaited trainer save RPC. The sync path
+    awaits persistence inline; the seam exists so a pipelined subclass can
+    defer the RPC without the snapshot ever being rebuilt from later
+    controller state. The snapshot's ``step_serial`` comes from
+    :meth:`_barrier_step_serial`: the live in-memory serial by default, or
+    the pinned ``_committing_batch_serial`` while a bounded age-one commit
+    is in flight, so a lookahead serial increment never leaks into the
+    committing batch's durable barrier.
     """
 
     def __init__(
@@ -320,7 +355,7 @@ class SyncController:
         rollout_service: Any,
         trainer_service: Any,
         generator_service: Any,
-        algorithm: GRPOConfig,
+        algorithm: GRPOConfig | PPOConfig,
         *,
         initial_state: Mapping[str, Any] | None = None,
         max_concurrent_rollout_groups: int = 1,
@@ -371,6 +406,12 @@ class SyncController:
         self._max_concurrent_rollout_groups = max_concurrent_rollout_groups
         self._schedule = schedule
         self._failed = False
+        # Commit-in-flight serial pin read by _barrier_step_serial. The sync
+        # path never sets it; the bounded age-one pipeline pins it to the
+        # committing batch's serial for the duration of its transaction so a
+        # lookahead rollout incrementing _step_serial cannot leak into the
+        # committing batch's durable barrier.
+        self._committing_batch_serial: int | None = None
 
     async def run_step(
         self, samples: Sequence[Sample], *, include_groups: bool = False
@@ -481,7 +522,9 @@ class SyncController:
         """Commit pre-built rollout groups without rolling out (replay).
 
         The saved records are reused verbatim — original sampled token ids
-        and behavior logprobs — and never resampled. Every input is
+        and behavior logprobs — and never resampled; classification attaches
+        the controller-computed advantages to each admitted group exactly
+        like a rolled-out step. Every input is
         validated as a :class:`RolloutGroup` first; a violation raises
         ``TypeError`` and latches the run FAILED, just like a contract
         violation from the rollout seam. Used by the ``replay_rollout``
@@ -510,7 +553,7 @@ class SyncController:
         expected = self._algorithm.num_prompts_per_step
         if len(sample_list) != expected:
             raise ValueError(
-                f"run_step expects num_prompts_per_step={expected} samples, "
+                f"expected num_prompts_per_step={expected} samples, "
                 f"got {len(sample_list)}"
             )
         return sample_list
@@ -588,30 +631,60 @@ class SyncController:
     def _classify(self, groups: Sequence[RolloutGroup]) -> _BatchSelection:
         """Split resolved groups into training batch vs excluded.
 
-        A group is admitted only when every rollout is trainable and carries
-        a finite reward, and the group advantages exist — a zero-variance or
-        non-finite group never creates training data (fail closed). Excluded
-        groups count all of their rollouts as excluded so the step's counts
-        stay closed.
+        Admission runs in two passes. First, every group whose rollouts are
+        not all trainable with rewards present is excluded whole; its rewards
+        never reach the advantage estimator, so an untrainable group cannot
+        pollute the PPO batch-level baseline. Then one
+        :func:`advantages_for_groups` call over the trainable subset computes
+        the algorithm's advantages — GRPO per group, PPO once over the whole
+        pre-DP batch — and every group with an advantage tuple is admitted as
+        ``dataclasses.replace(group, advantages=...)`` carrying those exact
+        values (a PPO group-local zero variance stays trainable whenever the
+        global batch has variance). A group without advantage signal (GRPO
+        group zero variance, PPO global zero variance) never creates training
+        data (fail closed); excluded groups count all of their rollouts as
+        excluded so the step's counts stay closed.
         """
-        admitted: list[RolloutGroup] = []
-        accepted = 0
+        trainable: list[RolloutGroup] = []
         excluded = 0
         for group in groups:
-            rewards: list[float] = []
-            trainable = True
-            for rollout in group.rollouts:
-                if not rollout.status.is_trainable or rollout.reward is None:
-                    trainable = False
-                    break
-                rewards.append(rollout.reward.reward)
-            advantages = group_advantages(rewards, self._algorithm) if trainable else None
-            if advantages is None:
+            if all(
+                rollout.status.is_trainable and rollout.reward is not None
+                for rollout in group.rollouts
+            ):
+                trainable.append(group)
+            else:
+                excluded += len(group.rollouts)
+        # An empty trainable subset is no batch to estimate over (the PPO
+        # estimator is loud about empty input): every group is already
+        # excluded and the step takes the existing empty-step path.
+        advantages = (
+            advantages_for_groups(trainable, self._algorithm) if trainable else ()
+        )
+        admitted: list[RolloutGroup] = []
+        accepted = 0
+        for group, group_advantages in zip(trainable, advantages, strict=True):
+            if group_advantages is None:
                 excluded += len(group.rollouts)
             else:
-                admitted.append(group)
+                admitted.append(replace(group, advantages=group_advantages))
                 accepted += len(group.rollouts)
         return _BatchSelection(tuple(admitted), accepted, excluded)
+
+    def _barrier_step_serial(self) -> int:
+        """The step serial stamped into the committed-barrier snapshot.
+
+        Defaults to the live in-memory serial, which is exactly the
+        committing batch's serial on the strictly serial sync path and on
+        the age-0 pipeline (its single admission slot never lets a next
+        prepare advance the serial before the commit's barrier). A bounded
+        age-one commit pins ``_committing_batch_serial`` for the duration of
+        its transaction, so the lookahead prepare incrementing the live
+        serial can never leak into the committing batch's durable barrier.
+        """
+        if self._committing_batch_serial is not None:
+            return self._committing_batch_serial
+        return self._step_serial
 
     async def _save_barrier(
         self,
@@ -623,16 +696,30 @@ class SyncController:
         receipt: Any = None,
         verification: WeightVerification | None = None,
     ) -> None:
+        # The complete committed-barrier snapshot is built synchronously here:
+        # every controller-state read (the barrier serial through
+        # _barrier_step_serial above all) happens at commit time, so a
+        # deferred _persist_barrier never observes a later in-memory serial.
         state = {
             "schema_version": 1,
             "state": RunState.COMMITTED.value,
             "policy_version": version,
             "data_cursor": data_cursor,
-            "step_serial": self._step_serial,
+            "step_serial": self._barrier_step_serial(),
             "totals": dict(totals),
             "weight_receipt": _checkpoint_record(receipt),
             "weight_verification": _checkpoint_record(verification),
         }
+        await self._persist_barrier(state, optimizer_updated=optimizer_updated)
+
+    async def _persist_barrier(self, state: Mapping[str, Any], *, optimizer_updated: bool) -> None:
+        """Persist one committed-barrier snapshot built by ``_save_barrier``.
+
+        The sync path awaits this inline. A pipelined subclass may defer the
+        RPC, but ``state`` is always the commit-time snapshot constructed by
+        ``_save_barrier`` — implementations must never rebuild it from later
+        controller state.
+        """
         await self._trainer_service.save_checkpoint(
             state, optimizer_updated=optimizer_updated
         )

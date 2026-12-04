@@ -40,8 +40,8 @@ Expected production surface:
 
 Scope limits (deliberate): the fake superclass proves orchestration and
 cleanup contracts only; real GPU numerics of the replayed forward/backward
-stay on the GPU dev node (``tests/rl/test_expert_replay_router.py`` owns the router
-numerics, Task 3 passed there).
+stay on H20 (``tests/rl/test_expert_replay_router.py`` owns the router
+numerics, Task 3 passed there on H20).
 """
 
 from __future__ import annotations
@@ -566,7 +566,7 @@ def test_failed_microbatch_counters_are_isolated_by_the_next_forward_backward():
 
 
 # ---------------------------------------------------------------------------
-# Real engine composition (torchtitan present: GPU dev node only)
+# Real engine composition (torchtitan present: H20-only)
 # ---------------------------------------------------------------------------
 
 
@@ -1193,7 +1193,7 @@ def test_rl_trainer_threads_record_artifacts_into_both_raw_record_sites():
 
 
 # ---------------------------------------------------------------------------
-# Real selection against the pinned Kimi config (torchtitan present: GPU dev node only)
+# Real selection against the pinned Kimi config (torchtitan present: H20-only)
 # ---------------------------------------------------------------------------
 
 

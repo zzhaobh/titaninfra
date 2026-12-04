@@ -25,8 +25,9 @@ the positions, not the mask.
 
 The RL presentation contracts (``TokenSpan`` / ``StopPolicy`` /
 ``RenderReceipt`` / ``RenderedPrompt``) also live here — they are
-pure-data views over the same family segments (design §4), kept in
-this module so the assembler can emit spans without a circular import.
+pure-data views over the same family segments (the message-system
+design's presentation contract), kept in this module so the assembler
+can emit spans without a circular import.
 """
 
 from __future__ import annotations
@@ -210,7 +211,7 @@ class EncodedSample:
 #
 # These live here — rather than in ``renderer.py`` — so the assembler can
 # emit ``TokenSpan`` without a circular import (renderer imports assembler).
-# See design §4.
+# See the message-system design's presentation contract.
 # ---------------------------------------------------------------------------
 @dataclass(frozen=True)
 class TokenSpan:

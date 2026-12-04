@@ -1,7 +1,8 @@
 """Model architecture, attention, precision, and parallel-strategy configuration.
 
 ModelConfig selects a family/flavor and maps it to TorchTitan model and
-parallelism configs. Flex is the only attention backend. Algorithm-defining
+parallelism configs. Attention supports Flex and family-specific varlen
+backends, with causal or packed block-causal masking. Algorithm-defining
 fields have no hidden defaults so recipes are reproducible."""
 
 import warnings

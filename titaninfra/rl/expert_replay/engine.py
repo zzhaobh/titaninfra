@@ -34,8 +34,7 @@ raw arrays never leave the engine.
 
 ``ExpertReplayTrainingEngine`` composes the mixin with
 ``titaninfra.engine.train_step.TitanInfraTrainingEngine`` and exists only
-where torchtitan is installed (the GPU training node); the RL trainer service
-selects it (via
+where torchtitan is installed (H20); the RL trainer service selects it (via
 ``_select_engine_base``) only when ``algorithm.expert_replay.enabled``, with
 the expected-layer tuple produced by
 :func:`~titaninfra.rl.expert_replay.transform.apply_expert_replay_transform`

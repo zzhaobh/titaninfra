@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import os
+import subprocess
+import sys
 from dataclasses import asdict, dataclass, field, replace
+from pathlib import Path
 
 import pytest
 
@@ -411,3 +416,342 @@ def test_pool_cancellation_drains_replica_cleanup_before_returning():
             assert generator.cleanup_done.is_set()
 
     asyncio.run(exercise())
+
+
+def test_session_key_removes_only_a_trailing_numeric_turn_suffix():
+    from titaninfra.rl.services.generator_pool import session_key_for_request_id
+
+    assert session_key_for_request_id("g-turn-01-turn-2") == "g-turn-01"
+    assert session_key_for_request_id("g-turn-x") == "g-turn-x"
+    assert session_key_for_request_id("rl-probe-v1-3") == "rl-probe-v1-3"
+
+
+def test_session_key_rejects_empty_and_non_string_request_ids():
+    from titaninfra.rl.services.generator_pool import session_key_for_request_id
+
+    for bad_request_id in ("", None, 0, 1.5, b"g-0-1"):
+        with pytest.raises(ValueError, match="nonempty string"):
+            session_key_for_request_id(bad_request_id)
+
+
+def test_turns_share_one_lease_and_new_sessions_keep_round_robin_balance():
+    async def exercise():
+        generators = [_FakeGenerator("g0"), _FakeGenerator("g1")]
+        pool = _pool(generators)
+        await pool.generate("g-0-1-turn-0", (1,))
+        await pool.generate("g-0-1-turn-1", (2,))
+        await pool.generate("g-1-2-turn-0", (3,))
+        await pool.generate("g-1-2-turn-1", (4,))
+        assert [call[1] for call in generators[0].calls] == ["g-0-1-turn-0", "g-0-1-turn-1"]
+        assert [call[1] for call in generators[1].calls] == ["g-1-2-turn-0", "g-1-2-turn-1"]
+        assert pool.active_session_leases == ("g-0-1", "g-1-2")
+        pool.release_session("g-0-1")
+        pool.release_session("g-0-1")
+        pool.release_session("g-0-1-turn-1")
+        pool.release_session("g-1-2")
+        assert pool.active_session_leases == ()
+
+    asyncio.run(exercise())
+
+
+def test_new_sessions_advance_the_counter_only_on_acquire():
+    async def exercise():
+        generators = [_FakeGenerator("g0"), _FakeGenerator("g1")]
+        pool = _pool(generators)
+        await pool.generate("s-0-1-turn-0", (1,))
+        await pool.generate("s-0-1-turn-1", (2,))
+        await pool.generate("s-0-1-turn-2", (3,))
+        await pool.generate("s-1-2-turn-0", (4,))
+        await pool.generate("s-2-3-turn-0", (5,))
+        return generators, pool
+
+    generators, pool = asyncio.run(exercise())
+    assert [call[1] for call in generators[0].calls] == [
+        "s-0-1-turn-0",
+        "s-0-1-turn-1",
+        "s-0-1-turn-2",
+        "s-2-3-turn-0",
+    ]
+    assert [call[1] for call in generators[1].calls] == ["s-1-2-turn-0"]
+    assert pool.active_session_leases == ("s-0-1", "s-1-2", "s-2-3")
+
+
+class _FailingGenerateGenerator(_FakeGenerator):
+    def __init__(self, name, failure):
+        super().__init__(name)
+        self.failure = failure
+
+    async def generate(self, request_id, token_ids, *, max_tokens=None):
+        self.calls.append(("generate", request_id, tuple(token_ids), max_tokens))
+        raise self.failure
+
+
+def test_replica_failure_keeps_the_session_lease_and_never_fails_over():
+    failure = RuntimeError("engine died mid generation")
+
+    async def exercise():
+        generators = [_FakeGenerator("g0"), _FailingGenerateGenerator("g1", failure)]
+        pool = _pool(generators)
+        await pool.generate("s-0-1-turn-0", (1,))
+        with pytest.raises(RuntimeError) as first:
+            await pool.generate("s-1-2-turn-0", (2,))
+        assert first.value is failure
+        with pytest.raises(RuntimeError) as second:
+            await pool.generate("s-1-2-turn-1", (3,))
+        assert second.value is failure
+        assert [call[1] for call in generators[0].calls] == ["s-0-1-turn-0"]
+        assert [call[1] for call in generators[1].calls] == ["s-1-2-turn-0", "s-1-2-turn-1"]
+        assert pool.active_session_leases == ("s-0-1", "s-1-2")
+        await pool.generate("s-2-3-turn-0", (4,))
+        assert [call[1] for call in generators[0].calls] == ["s-0-1-turn-0", "s-2-3-turn-0"]
+
+    asyncio.run(exercise())
+
+
+def test_release_session_is_idempotent_local_and_never_calls_replicas():
+    async def exercise():
+        generators = [_FakeGenerator("g0"), _FakeGenerator("g1")]
+        pool = _pool(generators)
+        await pool.generate("s-0-1-turn-0", (1,))
+        calls_before = [list(generator.calls) for generator in generators]
+        pool.release_session("s-0-1")
+        pool.release_session("s-0-1")
+        pool.release_session("s-0-1-turn-0")
+        pool.release_session("never-seen")
+        pool.release_session("never-seen-turn-4")
+        assert [list(generator.calls) for generator in generators] == calls_before
+        assert pool.active_session_leases == ()
+        await pool.generate("s-0-1-turn-1", (2,))
+        return generators, pool
+
+    generators, pool = asyncio.run(exercise())
+    assert [call[1] for call in generators[0].calls] == ["s-0-1-turn-0"]
+    assert [call[1] for call in generators[1].calls] == ["s-0-1-turn-1"]
+    assert pool.active_session_leases == ("s-0-1",)
+
+
+def test_single_replica_pool_keeps_sessions_on_the_only_replica():
+    async def exercise():
+        generator = _FakeGenerator("g0")
+        pool = _pool([generator])
+        await pool.generate("s-0-1-turn-0", (1,))
+        await pool.generate("s-0-1-turn-1", (2,))
+        assert pool.active_session_leases == ("s-0-1",)
+        pool.release_session("s-0-1-turn-0")
+        assert pool.active_session_leases == ()
+        return generator
+
+    generator = asyncio.run(exercise())
+    assert [call[1] for call in generator.calls] == ["s-0-1-turn-0", "s-0-1-turn-1"]
+
+
+def test_probe_generations_take_no_session_lease():
+    async def exercise():
+        generators = [_FakeGenerator("g0"), _FakeGenerator("g1")]
+        pool = _pool(generators)
+        probes = await pool.probe(2)
+        assert pool.active_session_leases == ()
+        return probes
+
+    probes = asyncio.run(exercise())
+    assert [probe.request_id for probe in probes] == ["g0-probe-v2", "g1-probe-v2"]
+
+
+def test_session_lifecycle_logs_acquired_reused_and_released_once(caplog):
+    logger_name = "titaninfra.rl.services.generator_pool"
+
+    async def exercise():
+        generators = [_FakeGenerator("g0"), _FakeGenerator("g1")]
+        pool = _pool(generators)
+        await pool.generate("s-0-1-turn-0", (1,))
+        await pool.generate("s-0-1-turn-1", (2,))
+        await pool.generate("s-1-2-turn-0", (3,))
+        pool.release_session("s-0-1")
+        pool.release_session("s-0-1")
+        pool.release_session("never-seen")
+
+    with caplog.at_level(logging.INFO, logger=logger_name):
+        asyncio.run(exercise())
+    messages = [
+        record.getMessage() for record in caplog.records if record.name == logger_name
+    ]
+    assert messages == [
+        "rl_session acquired session=s-0-1 request=s-0-1-turn-0 replica=0",
+        "rl_session reused session=s-0-1 request=s-0-1-turn-1 replica=0",
+        "rl_session acquired session=s-1-2 request=s-1-2-turn-0 replica=1",
+        "rl_session released session=s-0-1 request=s-0-1 replica=0",
+    ]
+
+
+def test_generator_client_delegates_session_leases_to_its_local_pool():
+    async def exercise():
+        from titaninfra.rl.actors.monarch import _GeneratorClient
+
+        actors = [_ActorHandle(_FakeGenerator("g0")), _ActorHandle(_FakeGenerator("g1"))]
+        client = _GeneratorClient(actors)
+        await client.generate("s-0-1-turn-0", (1,))
+        await client.generate("s-0-1-turn-1", (2,))
+        assert client.active_session_leases == ("s-0-1",)
+        client.release_session("s-0-1-turn-1")
+        client.release_session("s-0-1")
+        assert client.active_session_leases == ()
+        return actors
+
+    actors = asyncio.run(exercise())
+    assert [completion.request_id for completion in actors[0].service.completions] == [
+        "s-0-1-turn-0",
+        "s-0-1-turn-1",
+    ]
+    assert actors[1].service.completions == []
+
+
+def test_session_key_uses_a_strict_string_end_for_the_turn_suffix():
+    from titaninfra.rl.services.generator_pool import session_key_for_request_id
+
+    # ``\Z`` anchors at the absolute end of the string: a trailing newline
+    # defeats the strip, unlike ``$`` which would match before it.
+    assert session_key_for_request_id("s-turn-3\n") == "s-turn-3\n"
+    assert session_key_for_request_id("g-0-1-turn-12") == "g-0-1"
+    # An ID that is nothing but the turn suffix would key to the empty
+    # string; that is a loud error, not a valid session.
+    with pytest.raises(ValueError, match="session key"):
+        session_key_for_request_id("-turn-3")
+
+
+def test_release_session_still_rejects_malformed_request_ids():
+    pool = _pool([_FakeGenerator("g0")])
+
+    for bad_request_id in ("", None, 1.5):
+        with pytest.raises(ValueError, match="nonempty string"):
+            pool.release_session(bad_request_id)
+    assert pool.active_session_leases == ()
+
+
+def test_concurrent_first_calls_of_one_session_acquire_one_lease(caplog):
+    logger_name = "titaninfra.rl.services.generator_pool"
+
+    async def exercise():
+        generators = [_FakeGenerator("g0"), _FakeGenerator("g1")]
+        pool = _pool(generators)
+        await asyncio.gather(*[pool.generate("s-0-1-turn-0", (index,)) for index in range(8)])
+        # The counter advanced exactly once for the contended session, so the
+        # next new session lands on the second replica, not back on the first.
+        await pool.generate("s-1-2-turn-0", (99,))
+        return generators
+
+    with caplog.at_level(logging.INFO, logger=logger_name):
+        generators = asyncio.run(exercise())
+    assert [call[1] for call in generators[0].calls] == ["s-0-1-turn-0"] * 8
+    assert [call[1] for call in generators[1].calls] == ["s-1-2-turn-0"]
+    messages = [
+        record.getMessage() for record in caplog.records if record.name == logger_name
+    ]
+    assert messages == [
+        "rl_session acquired session=s-0-1 request=s-0-1-turn-0 replica=0",
+        *(["rl_session reused session=s-0-1 request=s-0-1-turn-0 replica=0"] * 7),
+        "rl_session acquired session=s-1-2 request=s-1-2-turn-0 replica=1",
+    ]
+
+
+def test_configure_session_logging_emits_one_plain_line_in_a_clean_process():
+    # A rollout worker is a fresh process with no logging setup: simulate it
+    # in a clean subprocess (under pytest the root logger always carries the
+    # capture handler, so this path is only reachable out of process).
+    root = Path(__file__).resolve().parents[2]
+    code = (
+        "import logging\n"
+        "from titaninfra.rl.services import generator_pool\n"
+        "generator_pool._configure_session_logging()\n"
+        "generator_pool._configure_session_logging()\n"
+        "assert generator_pool.logger.level == logging.INFO\n"
+        "assert len(generator_pool.logger.handlers) == 1\n"
+        "assert generator_pool.logger.propagate is False\n"
+        "generator_pool.logger.info("
+        "'rl_session acquired session=s-0-1 request=s-0-1-turn-0 replica=0')\n"
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(root) + os.pathsep + env.get("PYTHONPATH", "")
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ""
+    # Exactly one emitted line, in the bare-message shape the sticky-session
+    # verifier parses; a second configure call added no duplicate handler.
+    session_lines = [
+        line for line in result.stderr.splitlines() if "rl_session" in line
+    ]
+    assert session_lines == [
+        "rl_session acquired session=s-0-1 request=s-0-1-turn-0 replica=0"
+    ]
+
+
+def test_configure_session_logging_leaves_existing_handler_paths_untouched(caplog):
+    # With a handler already present (here: pytest's root capture handler,
+    # standing in for any application-configured root) the seam must add
+    # nothing and leave propagation alone, so caplog keeps working.
+    from titaninfra.rl.services import generator_pool
+
+    logger = generator_pool.logger
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        before_handlers = list(logger.handlers)
+        before_propagate = logger.propagate
+        generator_pool._configure_session_logging()
+        generator_pool._configure_session_logging()
+        assert logger.handlers == before_handlers
+        assert logger.propagate is before_propagate
+        logger.info("rl_session acquired session=s-9-9 request=s-9-9-turn-0 replica=1")
+    messages = [
+        record.getMessage() for record in caplog.records if record.name == logger.name
+    ]
+    assert messages == [
+        "rl_session acquired session=s-9-9 request=s-9-9-turn-0 replica=1"
+    ]
+
+
+def test_configure_session_logging_delegates_to_the_shared_worker_logging(monkeypatch):
+    # The pool's session-logging seam is a thin delegation to the shared
+    # worker-logging helper with the pool's own logger — the behavior pins
+    # above stay the source of truth; this pins the wiring so the two worker
+    # kinds can never drift apart.
+    from titaninfra.rl.services import generator_pool
+
+    calls = []
+    monkeypatch.setattr(
+        generator_pool,
+        "configure_worker_logging",
+        lambda logger: calls.append(logger),
+    )
+    generator_pool._configure_session_logging()
+    assert calls == [generator_pool.logger]
+
+
+def test_generator_client_init_configures_session_logging_before_building_pool(
+    monkeypatch,
+):
+    from titaninfra.rl.actors.monarch import _GeneratorClient
+    from titaninfra.rl.services import generator_pool
+
+    calls = []
+    sentinel_pool = object()
+    monkeypatch.setattr(
+        generator_pool,
+        "_configure_session_logging",
+        lambda: calls.append("configure"),
+    )
+
+    def fake_from_actors(actors):
+        calls.append(("from_actors", actors))
+        return sentinel_pool
+
+    monkeypatch.setattr(generator_pool.GeneratorPool, "from_actors", fake_from_actors)
+    actor = _ActorHandle(_FakeGenerator("g0"))
+
+    client = _GeneratorClient(actor)
+
+    assert calls == ["configure", ("from_actors", actor)]
+    assert client._pool is sentinel_pool

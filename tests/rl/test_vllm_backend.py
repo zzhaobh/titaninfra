@@ -543,7 +543,7 @@ def test_generate_accepts_exact_request_id_echo(server):
 
 def test_generate_accepts_prefixed_request_id_echo(server):
     # The scale-out serving layer prefixes internal request ids with
-    # "generate-tokens-" (observed on the real serving node); the Completion
+    # "generate-tokens-" (observed on the real H20 server); the Completion
     # keeps the caller-supplied id.
     base_url, handler = server
     handler.canned_body = _tokens_response(request_id="generate-tokens-req-abc")

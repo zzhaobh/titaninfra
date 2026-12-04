@@ -43,7 +43,11 @@ mirroring) runs on the final object instead of trusting partial edits.
 
 from __future__ import annotations
 
-from examples.rl.kimi_math import SMOKE_SAMPLE_ID, make_kimi_math_config
+from examples.rl.kimi_math import (
+    KIMI_STARTUP_TIMEOUT_SECONDS,
+    SMOKE_SAMPLE_ID,
+    make_kimi_math_config,
+)
 from titaninfra.rl import (
     FunctionEnvConfig,
     MonarchConfig,
@@ -123,6 +127,7 @@ def _assemble_group16_config(
             generator_gpus=2,
             rollout_workers=1,
             max_concurrent_rollouts=_GROUP_SIZE * _NUM_PROMPTS_PER_STEP,
+            startup_timeout_seconds=KIMI_STARTUP_TIMEOUT_SECONDS,
             device_ids=_DEVICE_IDS,
         ),
         generator=generator.model_copy(

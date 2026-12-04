@@ -127,13 +127,14 @@ from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
-from titaninfra.rl.config import RLConfig
+from titaninfra.rl.config import PipelinedConfig, RLConfig
 from titaninfra.rl.controller import RunState, StepResult
 from titaninfra.rl.diagnostics import (
     paired_prompt_metrics,
     rollout_json_records,
     summarize_rollout_groups,
 )
+from titaninfra.rl.pipelined import PipelineCommit
 from titaninfra.rl.types import Completion, RolloutGroup, Sample
 
 __all__ = ["RLResult", "RLTrainer"]
@@ -935,9 +936,13 @@ def _step_record(
     reward observability from the step: a JSON object mapping each resolved
     group's ``group_id`` to the list of finite rollout rewards in rollout
     order (missing entries omitted, never faked as 0.0); ``{}`` when the step
-    resolved no groups.
+    resolved no groups. ``policy_age`` — the consumption-time policy age the
+    pipelined controller attaches to every commit — is written only when the
+    StepResult carries one: pipeline records gain the field (0 included),
+    while synchronous records, whose producer leaves it ``None``, stay
+    byte-identical.
     """
-    return {
+    record = {
         "index": index,
         "sample_ids": [sample.sample_id for sample in samples],
         "state": result.state.value,
@@ -960,6 +965,9 @@ def _step_record(
         "training_metrics": getattr(result, "training_metrics", None),
         "weight_ulp_metrics": getattr(result, "weight_ulp_metrics", None),
     }
+    if result.policy_age is not None:
+        record["policy_age"] = result.policy_age
+    return record
 
 
 def _append_rollout_records(
@@ -985,7 +993,8 @@ class RLTrainer:
 
     Args:
         config: the frozen :class:`RLConfig` recipe (shared ModelConfig /
-            TrainConfig identity, token_mean GRPO, controlled sampling).
+            TrainConfig identity, token_mean GRPO or critic-free PPO,
+            controlled sampling).
         hf_ckpt_path: resolved path to the pinned HF snapshot; passed through
             verbatim to the runtime factory (the facade never touches it).
         runtime_factory: keyword-only **internal test seam** — the default
@@ -1036,13 +1045,30 @@ class RLTrainer:
         self._runtime_factory = runtime_factory or _default_runtime_factory
 
     def run(self) -> RLResult:
-        """Run the synchronous RL loop and return the run result.
+        """Run the RL loop and return the run result.
 
         Exactly one ``runtime_factory`` call; the runtime's ``initial_state``
         is validated as the resume record (loud on missing, negative or
-        mistyped fields, or a version past ``train.steps``). Then sequential
-        ``runtime.run_step`` calls over one lazy dataset iterator until the
-        persisted version plus this run's updates reaches ``train.steps`` —
+        mistyped fields, or a version past ``train.steps``). The schedule
+        config type then selects the loop. A ``SyncConfig`` schedule drives
+        sequential ``runtime.run_step`` calls over one lazy dataset iterator
+        until the persisted version plus this run's updates reaches
+        ``train.steps``. A ``PipelinedConfig`` schedule drives the on-policy
+        pipeline through ``runtime.prepare_step`` / ``commit_prepared`` /
+        ``wait_checkpoint``: the next batch's rollout overlaps the current
+        commit's deferred DCP save, a manifest entry lands only after the
+        durable wait succeeds, a failed next prepare is deferred until the
+        current commit is durable and recorded, and the final update never
+        prepares another batch. With ``max_policy_age=1`` the next batch's
+        samples instead ride the current commit as ``lookahead_samples`` —
+        its rollout overlaps the current batch's optimizer update under the
+        pre-publish version — the next iteration commits the drained
+        ``commit.next_prepared`` directly (a vacuous step re-prepares the
+        same samples publicly), a commit's ``next_error`` is raised only
+        after the current commit is durable and recorded, and the manifest
+        attaches ``policy_age`` to every step record the controller stamped
+        one on (synchronous records never gain the field). Both loops share
+        the same step contracts:
         resumed runs skip the persisted data cursor (no replay) and step
         indexes continue from the persisted serial — empty steps
         (COMMITTED with ``optimizer_updated=False``) do not count toward the
@@ -1055,11 +1081,12 @@ class RLTrainer:
         num_prompts_per_step``); a malformed one is a loud contract error.
         Writes ``resolved_config.json`` and ``manifest.json`` under a
         fresh ``run_dir`` below ``train.dump_folder``. With
-        ``config.evaluation`` set, fixed-sample evaluations run before
-        training (``before_training``), at ``interval`` boundaries after
-        real optimizer updates, and once at the final version on normal
-        completion if not already evaluated; each evaluation rolls the
-        fixed snapshot through ``runtime.run_rollout_test(samples,
+        ``config.evaluation`` set (synchronous schedules only — the pipeline
+        rejects it at config validation), fixed-sample evaluations run
+        before training (``before_training``), at ``interval`` boundaries
+        after real optimizer updates, and once at the final version on
+        normal completion if not already evaluated; each evaluation rolls
+        the fixed snapshot through ``runtime.run_rollout_test(samples,
         include_groups=True)`` and lands in the manifest ``evaluations``
         list, and a failed evaluation aborts the run loud. With
         ``config.diagnostics.record_rollouts=True``, every training step's
@@ -1158,8 +1185,394 @@ class RLTrainer:
             expected_slots = (
                 config.algorithm.group_size * config.algorithm.num_prompts_per_step
             )
+
+            def record_step_result(
+                index: int,
+                batch: tuple[Sample, ...],
+                step_result: object,
+            ) -> StepResult:
+                """Validate one finished step and record its evidence.
+
+                Shared by the synchronous and pipeline branches so both close
+                the same hard contracts before a step enters the manifest:
+                the runtime must return a real ``StepResult``; its counts must
+                close (``accepted + excluded + pending == group_size *
+                num_prompts_per_step``); with ``diagnostics.record_rollouts``
+                a step whose groups resolved must carry the raw rollout
+                groups; and the aggregate totals only ever accumulate a
+                validated result.
+                """
+                if not isinstance(step_result, StepResult):
+                    raise TypeError(
+                        "runtime.run_step must return StepResult, "
+                        f"got {type(step_result).__name__}"
+                    )
+                resolved = (
+                    step_result.accepted
+                    + step_result.excluded
+                    + step_result.pending
+                )
+                if resolved != expected_slots:
+                    # Count closure is a hard contract: a malformed StepResult
+                    # fails loud instead of entering the manifest totals.
+                    raise ValueError(
+                        f"RL step {index + 1} of {train.steps} violated count "
+                        "closure: accepted + excluded + pending = "
+                        f"{step_result.accepted} + {step_result.excluded} + "
+                        f"{step_result.pending} = {resolved}, expected {expected_slots} "
+                        "(algorithm.group_size * algorithm.num_prompts_per_step); "
+                        "the runtime returned a malformed StepResult"
+                    )
+                step_records.append(_step_record(index, batch, step_result))
+                if record_rollouts and (
+                    step_result.state is RunState.COMMITTED
+                    or step_result.rollout_metrics is not None
+                ):
+                    # A failure after groups resolve retains their raw evidence.
+                    # A failure before resolution has no groups to record and
+                    # must preserve the original backend error.
+                    rollout_groups = getattr(step_result, "rollout_groups", None)
+                    if rollout_groups is None:
+                        raise ValueError(
+                            f"RL step {index + 1} returned a StepResult "
+                            "without rollout_groups while "
+                            "diagnostics.record_rollouts=True; the raw rollout "
+                            "records are required evidence"
+                        )
+                    _append_rollout_records(
+                        run_dir,
+                        tuple(rollout_groups),
+                        record_artifacts=config.algorithm.expert_replay.record_artifacts,
+                    )
+                for key in totals:
+                    totals[key] += getattr(step_result, key)
+                return step_result
+
             max_empty = config.schedule.max_consecutive_empty_steps
             consecutive_empty = 0
+
+            def note_empty_step(index: int, step_result: StepResult) -> None:
+                """Bookkeep one COMMITTED-but-vacuous step (both branches).
+
+                An empty step consumes data but produces no optimizer update:
+                it never counts toward the update target, and only a bounded
+                streak of them is tolerated
+                (``schedule.max_consecutive_empty_steps``). Emits the
+                zero-variance dataset warning once the streak reaches the
+                configured threshold and fails the run loud past the budget.
+                """
+                nonlocal consecutive_empty, failure_recorded
+                consecutive_empty += 1
+                reward_mean = _zero_variance_reward_mean(
+                    step_result,
+                    expected_groups=config.algorithm.num_prompts_per_step,
+                    expected_slots=expected_slots,
+                )
+                if (
+                    reward_mean is not None
+                    and consecutive_empty == config.schedule.zero_variance_warning_threshold
+                ):
+                    logger.warning(
+                        "RL dataset may be too easy or insufficiently varied: %d "
+                        "consecutive zero-variance steps produced no policy update "
+                        "(mean reward %.6f, %d siblings per step). Consider harder "
+                        "or more diverse prompts; the empty-step budget remains %d",
+                        consecutive_empty,
+                        reward_mean,
+                        expected_slots,
+                        max_empty,
+                    )
+                if consecutive_empty > max_empty:
+                    error_text = (
+                        f"{consecutive_empty} consecutive empty steps exceeded "
+                        f"schedule.max_consecutive_empty_steps={max_empty} "
+                        "without an optimizer update"
+                    )
+                    failures.append({"index": index, "error": error_text})
+                    failure_recorded = True
+                    raise RuntimeError(f"RL step {index + 1}: {error_text}")
+
+            def run_pipeline() -> None:
+                """Drive the on-policy pipeline loop (PipelinedConfig only).
+
+                Per committed update: commit the prepared batch, start the
+                next prepare while the freshly installed policy is born-fresh
+                (never on the final update), await the current durable
+                checkpoint, record the manifest entry, then await the next
+                prepare — the next batch's rollout overlaps the current
+                commit's deferred DCP save. The manifest entry never lands
+                before ``wait_checkpoint`` succeeds. A next-batch failure —
+                dataset sampling, the prepare bridge or the prepare future —
+                is deferred until the current commit is durable and recorded,
+                then attributed to the next step. An already-complete resume
+                prepares nothing.
+                """
+                nonlocal step_index, samples, updates, consecutive_empty, failure_recorded
+                if initial_version + updates >= train.steps:
+                    # An already-complete checkpoint reads no data at all.
+                    return
+                step_index += 1
+                samples = (
+                    fixed_samples
+                    if fixed_samples is not None
+                    else _take_samples(
+                        iterator,
+                        config.algorithm.num_prompts_per_step,
+                        step_index,
+                        config.environment.dataset,
+                    )
+                )
+                # The first batch has no previous commit to overlap with, so
+                # its prepare is awaited immediately; the controller
+                # identity-checks the resolved PreparedBatch at commit time.
+                prepared = runtime.prepare_step(samples).result()
+                while initial_version + updates < train.steps:
+                    commit = runtime.commit_prepared(prepared)
+                    if not isinstance(commit, PipelineCommit):
+                        raise TypeError(
+                            "runtime.commit_prepared must return PipelineCommit, "
+                            f"got {type(commit).__name__}"
+                        )
+                    hinted = commit.result
+                    if not isinstance(hinted, StepResult):
+                        raise TypeError(
+                            "runtime.commit_prepared must carry a StepResult, "
+                            f"got {type(hinted).__name__}"
+                        )
+                    # The next batch starts only when this commit claimed
+                    # COMMITTED (born-fresh), more updates are needed after
+                    # it, and an empty outcome would not already exhaust the
+                    # empty-step budget — a doomed batch is never rolled out.
+                    should_prepare = (
+                        hinted.state is RunState.COMMITTED
+                        and (
+                            hinted.optimizer_updated
+                            or consecutive_empty + 1 <= max_empty
+                        )
+                        and initial_version
+                        + updates
+                        + int(hinted.optimizer_updated)
+                        < train.steps
+                    )
+                    next_index = step_index + 1
+                    next_samples: tuple[Sample, ...] = ()
+                    next_handle = None
+                    next_error: Exception | None = None
+                    if should_prepare:
+                        try:
+                            next_samples = (
+                                fixed_samples
+                                if fixed_samples is not None
+                                else _take_samples(
+                                    iterator,
+                                    config.algorithm.num_prompts_per_step,
+                                    next_index,
+                                    config.environment.dataset,
+                                )
+                            )
+                            next_handle = runtime.prepare_step(next_samples)
+                        except Exception as exc:
+                            # Deferred, never swallowed: the current commit
+                            # still becomes durable and is recorded first;
+                            # the next batch's failure is then attributed to
+                            # the next step, exactly like a prepare future
+                            # that fails at ``.result()``.
+                            next_error = exc
+                    step_result = runtime.wait_checkpoint(commit)
+                    if not isinstance(step_result, StepResult):
+                        raise TypeError(
+                            "runtime.wait_checkpoint must return StepResult, "
+                            f"got {type(step_result).__name__}"
+                        )
+                    record_step_result(step_index, samples, step_result)
+                    if step_result.state is not RunState.COMMITTED:
+                        # A failed durable wait (or a commit whose transaction
+                        # failed before the barrier) stops the run; the
+                        # in-flight next prepare's cancellation is the same
+                        # failure, never re-awaited here.
+                        error_text = (
+                            step_result.error
+                            or f"terminal state {step_result.state.value!r}"
+                        )
+                        failures.append({"index": step_index, "error": error_text})
+                        failure_recorded = True
+                        raise RuntimeError(
+                            f"RL step {step_index + 1} of {train.steps} failed: "
+                            f"{error_text}"
+                        )
+                    if step_result.optimizer_updated:
+                        updates += 1
+                        consecutive_empty = 0
+                    else:
+                        note_empty_step(step_index, step_result)
+                    if initial_version + updates >= train.steps:
+                        break
+                    step_index = next_index
+                    samples = next_samples
+                    if next_error is not None:
+                        raise next_error
+                    if next_handle is None:
+                        raise RuntimeError(
+                            "pipelined controller committed without preparing "
+                            "the next required batch"
+                        )
+                    prepared = next_handle.result()
+
+            def run_pipeline_age1() -> None:
+                """Drive the bounded age-one pipeline loop (``max_policy_age=1``).
+
+                Per committed update: take the next batch's samples BEFORE the
+                current commit and hand them to ``commit_prepared`` as the
+                lookahead — never on the final update, never when a vacuous
+                outcome would already exhaust the empty-step budget, and never
+                when the next batch cannot be sampled (that failure is
+                deferred exactly like age 0's). The lookahead rollout overlaps
+                the current batch's optimizer update inside the controller;
+                the facade then awaits the current durable checkpoint, records
+                the manifest entry, and commits the drained
+                ``commit.next_prepared`` directly — no second prepare ever
+                starts for a lookahead batch. A vacuous step starts no
+                lookahead, so the same next samples are re-prepared through
+                the public ``prepare_step`` bridge under the unchanged
+                version. A commit's ``next_error`` (a failed lookahead) is
+                raised only after the current commit is durable and recorded,
+                attributed to the next step's sample identity. An
+                already-complete resume prepares nothing.
+                """
+                nonlocal step_index, samples, updates, consecutive_empty, failure_recorded
+                if initial_version + updates >= train.steps:
+                    # An already-complete checkpoint reads no data at all.
+                    return
+                step_index += 1
+                samples = (
+                    fixed_samples
+                    if fixed_samples is not None
+                    else _take_samples(
+                        iterator,
+                        config.algorithm.num_prompts_per_step,
+                        step_index,
+                        config.environment.dataset,
+                    )
+                )
+                # The first batch has no in-flight train to overlap with, so
+                # its prepare is awaited immediately, exactly like age 0.
+                prepared = runtime.prepare_step(samples).result()
+                while initial_version + updates < train.steps:
+                    next_index = step_index + 1
+                    next_samples: tuple[Sample, ...] = ()
+                    next_error: Exception | None = None
+                    lookahead_samples: tuple[Sample, ...] | None = None
+                    # The lookahead rides the current commit only when this
+                    # step is certainly not the final update — even when it
+                    # updates, more updates remain — and a vacuous outcome
+                    # would not already exhaust the empty-step budget. The
+                    # commit may still turn out vacuous: the controller then
+                    # starts no lookahead and the same samples are re-prepared
+                    # publicly below.
+                    if (
+                        initial_version + updates + 1 < train.steps
+                        and consecutive_empty + 1 <= max_empty
+                    ):
+                        try:
+                            next_samples = (
+                                fixed_samples
+                                if fixed_samples is not None
+                                else _take_samples(
+                                    iterator,
+                                    config.algorithm.num_prompts_per_step,
+                                    next_index,
+                                    config.environment.dataset,
+                                )
+                            )
+                            lookahead_samples = next_samples
+                        except Exception as exc:
+                            # Deferred, never swallowed: the current commit
+                            # still becomes durable and is recorded first; the
+                            # next batch's failure is then attributed to the
+                            # next step, exactly like a failed lookahead.
+                            next_error = exc
+                    if lookahead_samples is None:
+                        commit = runtime.commit_prepared(prepared)
+                    else:
+                        commit = runtime.commit_prepared(
+                            prepared, lookahead_samples=lookahead_samples
+                        )
+                    if not isinstance(commit, PipelineCommit):
+                        raise TypeError(
+                            "runtime.commit_prepared must return PipelineCommit, "
+                            f"got {type(commit).__name__}"
+                        )
+                    hinted = commit.result
+                    if not isinstance(hinted, StepResult):
+                        raise TypeError(
+                            "runtime.commit_prepared must carry a StepResult, "
+                            f"got {type(hinted).__name__}"
+                        )
+                    step_result = runtime.wait_checkpoint(commit)
+                    if not isinstance(step_result, StepResult):
+                        raise TypeError(
+                            "runtime.wait_checkpoint must return StepResult, "
+                            f"got {type(step_result).__name__}"
+                        )
+                    record_step_result(step_index, samples, step_result)
+                    if step_result.state is not RunState.COMMITTED:
+                        # A failed durable wait (or a commit whose transaction
+                        # failed before the barrier) stops the run; the
+                        # discarded lookahead's cancellation is the same
+                        # failure, never re-raised as a second exception.
+                        error_text = (
+                            step_result.error
+                            or f"terminal state {step_result.state.value!r}"
+                        )
+                        failures.append({"index": step_index, "error": error_text})
+                        failure_recorded = True
+                        raise RuntimeError(
+                            f"RL step {step_index + 1} of {train.steps} failed: "
+                            f"{error_text}"
+                        )
+                    if step_result.optimizer_updated:
+                        updates += 1
+                        consecutive_empty = 0
+                    else:
+                        note_empty_step(step_index, step_result)
+                    if initial_version + updates >= train.steps:
+                        break
+                    step_index = next_index
+                    samples = next_samples
+                    if next_error is not None:
+                        raise next_error
+                    if commit.next_error is not None:
+                        # The lookahead failed inside the commit: the current
+                        # commit is durable and recorded, so the failure now
+                        # propagates attributed to the next step and its
+                        # sample identity.
+                        raise commit.next_error
+                    prepared = commit.next_prepared
+                    if prepared is None:
+                        # A vacuous step starts no lookahead: re-prepare the
+                        # same next samples through the public bridge (the
+                        # next batch is born under the unchanged version).
+                        if not next_samples:
+                            next_samples = (
+                                fixed_samples
+                                if fixed_samples is not None
+                                else _take_samples(
+                                    iterator,
+                                    config.algorithm.num_prompts_per_step,
+                                    step_index,
+                                    config.environment.dataset,
+                                )
+                            )
+                            samples = next_samples
+                        prepared = runtime.prepare_step(next_samples).result()
+
+            if isinstance(config.schedule, PipelinedConfig):
+                if config.schedule.max_policy_age == 1:
+                    run_pipeline_age1()
+                else:
+                    run_pipeline()
+                # The pipeline loop either reaches the update target or
+                # raises; the synchronous loop below is then a no-op.
             while initial_version + updates < train.steps:
                 step_index += 1
                 samples = ()
@@ -1172,49 +1585,9 @@ class RLTrainer:
                         step_index,
                         config.environment.dataset,
                     )
-                step_result = runtime.run_step(samples)
-                if not isinstance(step_result, StepResult):
-                    raise TypeError(
-                        "runtime.run_step must return StepResult, "
-                        f"got {type(step_result).__name__}"
-                    )
-                resolved = (
-                    step_result.accepted + step_result.excluded + step_result.pending
+                step_result = record_step_result(
+                    step_index, samples, runtime.run_step(samples)
                 )
-                if resolved != expected_slots:
-                    # Count closure is a hard contract: a malformed StepResult
-                    # fails loud instead of entering the manifest totals.
-                    raise ValueError(
-                        f"RL step {step_index + 1} of {train.steps} violated count "
-                        "closure: accepted + excluded + pending = "
-                        f"{step_result.accepted} + {step_result.excluded} + "
-                        f"{step_result.pending} = {resolved}, expected {expected_slots} "
-                        "(algorithm.group_size * algorithm.num_prompts_per_step); "
-                        "the runtime returned a malformed StepResult"
-                    )
-                step_records.append(_step_record(step_index, samples, step_result))
-                if record_rollouts and (
-                    step_result.state is RunState.COMMITTED
-                    or step_result.rollout_metrics is not None
-                ):
-                    # A failure after groups resolve retains their raw evidence.
-                    # A failure before resolution has no groups to record and
-                    # must preserve the original backend error.
-                    rollout_groups = getattr(step_result, "rollout_groups", None)
-                    if rollout_groups is None:
-                        raise ValueError(
-                            f"RL step {step_index + 1} returned a StepResult "
-                            "without rollout_groups while "
-                            "diagnostics.record_rollouts=True; the raw rollout "
-                            "records are required evidence"
-                        )
-                    _append_rollout_records(
-                        run_dir,
-                        tuple(rollout_groups),
-                        record_artifacts=config.algorithm.expert_replay.record_artifacts,
-                    )
-                for key in totals:
-                    totals[key] += getattr(step_result, key)
                 if step_result.state is not RunState.COMMITTED:
                     # Infra failures never become policy reward: the failed
                     # step is recorded verbatim and the run stops here.
@@ -1242,40 +1615,7 @@ class RLTrainer:
                         # boundary: evaluate the freshly committed version.
                         evaluator.run(step_result.committed_version)
                 else:
-                    # An empty (vacuous) step consumes data but produces no
-                    # update: it never counts toward the update target, and
-                    # only a bounded streak of them is tolerated.
-                    consecutive_empty += 1
-                    reward_mean = _zero_variance_reward_mean(
-                        step_result,
-                        expected_groups=config.algorithm.num_prompts_per_step,
-                        expected_slots=expected_slots,
-                    )
-                    if (
-                        reward_mean is not None
-                        and consecutive_empty == config.schedule.zero_variance_warning_threshold
-                    ):
-                        logger.warning(
-                            "RL dataset may be too easy or insufficiently varied: %d "
-                            "consecutive zero-variance steps produced no GRPO update "
-                            "(mean reward %.6f, %d siblings per step). Consider harder "
-                            "or more diverse prompts; the empty-step budget remains %d",
-                            consecutive_empty,
-                            reward_mean,
-                            expected_slots,
-                            max_empty,
-                        )
-                    if consecutive_empty > max_empty:
-                        error_text = (
-                            f"{consecutive_empty} consecutive empty steps exceeded "
-                            f"schedule.max_consecutive_empty_steps={max_empty} "
-                            "without an optimizer update"
-                        )
-                        failures.append({"index": step_index, "error": error_text})
-                        failure_recorded = True
-                        raise RuntimeError(
-                            f"RL step {step_index + 1}: {error_text}"
-                        )
+                    note_empty_step(step_index, step_result)
             final_policy_version = (
                 step_records[-1]["committed_version"] if step_records else initial_version
             )

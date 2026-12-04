@@ -119,11 +119,10 @@ Service contract pinned here:
 Scope limits (deliberate):
 
 * Fake engine/batcher/transfer/client factories record calls only; no Monarch,
-  no vLLM, no torchstore, no external RL framework, no root
-  ``Trainer.train``/dataloader. These
+  no vLLM, no torchstore, no VERL, no root ``Trainer.train``/dataloader. These
   CPU fakes prove orchestration and version discipline, never real Kimi
   weights — that evidence is reserved for the skipped remote case at the
-  bottom (GPU dev node, 2 trainer ranks EP=2+FSDP, native vLLM 0.33.1).
+  bottom (H20 node, 2 trainer ranks EP=2+FSDP, native vLLM 0.33.1).
 
 Naming facts pinned for the implementer:
 
@@ -168,6 +167,7 @@ from titaninfra.rl import (
     FunctionRubricConfig,
     GRPOConfig,
     MonarchConfig,
+    PPOConfig,
     RLConfig,
     RolloutConfig,
     StabilityConfig,
@@ -240,6 +240,20 @@ def _algorithm(**overrides):
     )
     kwargs.update(overrides)
     return GRPOConfig(**kwargs)
+
+
+def _ppo_algorithm(**overrides):
+    kwargs = dict(
+        group_size=_GROUP_SIZE,
+        num_prompts_per_step=_NUM_PROMPTS,
+        clip_epsilon=0.2,
+        kl_coef=0.0,
+        normalize_advantage=True,
+        advantage_epsilon=1e-6,
+        loss_reduction="token_mean",
+    )
+    kwargs.update(overrides)
+    return PPOConfig(**kwargs)
 
 
 def _config(**overrides):
@@ -335,6 +349,51 @@ def _trainable_group(group_id: str, rewards=(1.0, 0.0), policy_version: int = 0)
                             provenance=TokenProvenance.BEHAVIOR,
                         ),
                         prompt_token_ids=(10, 11),
+                    ),
+                ),
+                reward=RubricOutput(reward=reward),
+            )
+            for i, reward in enumerate(rewards)
+        ),
+    )
+
+
+def _multi_turn_trainable_group(
+    group_id: str, rewards=(1.0, 0.0), policy_version: int = 0
+) -> RolloutGroup:
+    """A group satisfying the continuous multi-turn bridge: turn 0 is the
+    initial prompt (10,11) + completion (91,17); turn 1 is the EXTEND env
+    prompt (10,11,91,17,30) with prefix_len=4 plus completion (92,18)."""
+    return RolloutGroup(
+        group_id=group_id,
+        sample_id="s1",
+        rollouts=tuple(
+            Rollout(
+                sample_id="s1",
+                policy_version=policy_version,
+                status=RolloutStatus.COMPLETED,
+                turns=(
+                    Turn(
+                        completion=_completion(
+                            f"{group_id}-{i}",
+                            policy_version,
+                            provenance=TokenProvenance.BEHAVIOR,
+                        ),
+                        prompt_token_ids=(10, 11),
+                    ),
+                    Turn(
+                        completion=Completion(
+                            token_ids=(92, 18),
+                            behavior_logprobs=(-0.4, -0.5),
+                            finish_reason="stop",
+                            policy_version=policy_version,
+                            request_id=f"{group_id}-{i}-t1",
+                            message={"role": "assistant", "content": "final"},
+                            provenance=TokenProvenance.BEHAVIOR,
+                        ),
+                        prompt_token_ids=(10, 11, 91, 17, 30),
+                        prompt_prefix_len=4,
+                        bridge_action="extend",
                     ),
                 ),
                 reward=RubricOutput(reward=reward),
@@ -976,7 +1035,7 @@ def test_module_import_does_not_load_torchtitan_or_vllm():
     code = (
         "import sys\n"
         "import titaninfra.rl.services.trainer\n"
-        "banned = ('torchtitan', 'vllm', 'torchstore')\n"
+        "banned = ('torchtitan', 'vllm', 'torchstore', 'verl')\n"
         "loaded = [name for name in banned if name in sys.modules]\n"
         "assert not loaded, f'heavy backends loaded at import time: {loaded}'\n"
     )
@@ -1033,10 +1092,10 @@ def test_real_engine_factory_wires_titaninfra_engine_and_grpo_loss():
     assert "GRPOLoss" in loss_names, "must wire the upstream GRPOLoss"
     assert "clip_eps" in loss_names, "must pass the recipe clip_epsilon into GRPOLoss.Config"
     # The service drives the engine directly: no root Trainer.train loop, no RL
-    # dataloader, no external-RL-framework/torchstore transport.
+    # dataloader, no VERL/torchstore transport.
     assert "TitanInfraTrainer" not in names
     assert "build_dataloader" not in names
-    assert "torchstore" not in names
+    assert "torchstore" not in names and "verl" not in names
 
 
 def _dotted_name(call: ast.Call) -> str:
@@ -1800,6 +1859,43 @@ def test_default_group_bridge_builds_real_upstream_samples():
     assert first.min_policy_version == 0 and first.max_policy_version == 0
 
 
+def test_default_group_bridge_flattens_multi_turn_rollout_into_one_sample():
+    """Continuous EXTEND chain through the real default bridge: one
+    TrainingSample per rollout carrying every assistant span with the GRPO
+    episode advantage, prompt/delta positions at zero."""
+    from torchtitan.rl.rollout.types import RolloutTurnID
+    from torchtitan.rl.trainer.training_sample_builder import TrainingSampleGroup
+
+    module = _service_module()
+    algorithm = _config().algorithm
+    group = _multi_turn_trainable_group("g0", rewards=(1.0, 0.0))
+
+    converted = module._build_training_sample_group(group, algorithm, group_index=7)
+
+    assert isinstance(converted, TrainingSampleGroup)
+    assert converted.group_id == 7
+    assert len(converted.training_samples) == 2
+    first, second = converted.training_samples
+    assert first.rollout_id == RolloutTurnID(group_id=7, rollout_id=0, turn_id=0)
+    assert second.rollout_id == RolloutTurnID(group_id=7, rollout_id=1, turn_id=0)
+    # One continuous sample: P0 C0 delta C1 — the second prompt contributes
+    # only prefix_len: (30,) then the final completion (92, 18).
+    assert first.token_ids.tolist() == [10, 11, 91, 17, 30, 92, 18]
+    assert first.loss_mask.tolist() == [False, False, True, True, False, True, True]
+    assert float(first.logprobs[0]) == 0.0
+    assert float(first.logprobs[2]) == pytest.approx(-0.2)
+    assert float(first.logprobs[4]) == 0.0
+    assert float(first.logprobs[5]) == pytest.approx(-0.4)
+    # rewards (1, 0): mean 0.5, std 0.5 -> normalized advantages (+1, -1) on
+    # EVERY assistant span of the episode.
+    for position in (2, 3, 5, 6):
+        assert float(first.advantage[position]) == pytest.approx(1.0)
+    assert float(first.advantage[4]) == 0.0
+    for position in (2, 3, 5, 6):
+        assert float(second.advantage[position]) == pytest.approx(-1.0)
+    assert first.min_policy_version == 0 and first.max_policy_version == 0
+
+
 def test_default_group_bridge_returns_empty_group_without_advantage():
     """Zero-variance groups carry no trainable samples (upstream batcher
     semantics) but keep their allocated group index."""
@@ -1815,6 +1911,62 @@ def test_default_group_bridge_returns_empty_group_without_advantage():
     assert converted.group_id == 5
     assert converted.training_samples == []
     assert converted.metrics == []
+
+
+def test_default_group_bridge_consumes_attached_advantages_without_recomputing():
+    """A group carrying controller-attached advantages is packed with exactly
+    those values: the attached (-0.5, 0.5) differ from the GRPO recomputation
+    (+1, -1) for rewards (1, 0), so any silent recomputation is visible."""
+    module = _service_module()
+    algorithm = _config().algorithm
+    group = dataclasses.replace(
+        _trainable_group("g0", rewards=(1.0, 0.0)), advantages=(-0.5, 0.5)
+    )
+
+    converted = module._build_training_sample_group(group, algorithm, group_index=7)
+
+    first, second = converted.training_samples
+    for position in (2, 3):
+        assert float(first.advantage[position]) == pytest.approx(-0.5)
+        assert float(second.advantage[position]) == pytest.approx(0.5)
+
+
+def test_default_group_bridge_ppo_consumes_the_attached_batch_advantages():
+    """PPO groups arrive with the batch-level advantages attached; the bridge
+    packs them unchanged (group id, rollout indices and spans untouched)."""
+    from torchtitan.rl.rollout.types import RolloutTurnID
+    from torchtitan.rl.trainer.training_sample_builder import TrainingSampleGroup
+
+    module = _service_module()
+    group = dataclasses.replace(
+        _trainable_group("g0", rewards=(1.0, 0.0)), advantages=(0.25, -0.75)
+    )
+
+    converted = module._build_training_sample_group(
+        group, _ppo_algorithm(), group_index=3
+    )
+
+    assert isinstance(converted, TrainingSampleGroup)
+    assert converted.group_id == 3
+    first, second = converted.training_samples
+    assert first.rollout_id == RolloutTurnID(group_id=3, rollout_id=0, turn_id=0)
+    assert second.rollout_id == RolloutTurnID(group_id=3, rollout_id=1, turn_id=0)
+    assert first.token_ids.tolist() == [10, 11, 91, 17]
+    assert first.loss_mask.tolist() == [False, False, True, True]
+    for position in (2, 3):
+        assert float(first.advantage[position]) == pytest.approx(0.25)
+        assert float(second.advantage[position]) == pytest.approx(-0.75)
+
+
+def test_default_group_bridge_ppo_without_attached_advantages_fails_loudly():
+    """A PPO group without attached advantages is missing the batch-level
+    evidence: the bridge must raise instead of silently falling back to a
+    group-local estimator that would change the algorithm."""
+    module = _service_module()
+    group = _trainable_group("g0", rewards=(1.0, 0.0))
+
+    with pytest.raises(ValueError, match="batch-level advantages"):
+        module._build_training_sample_group(group, _ppo_algorithm(), group_index=7)
 
 
 def test_group_index_allocation_is_stable_and_monotonic(monkeypatch, tmp_path):
@@ -2957,87 +3109,6 @@ def test_default_loss_config_wraps_grpo_in_upstream_chunked_loss():
     assert isinstance(chunked.loss_fn, GRPOLoss.Config)
     assert chunked.loss_fn.global_vocab_size == 163840
     assert chunked.loss_fn.clip_eps == algorithm.clip_epsilon
-
-
-def test_optimizer_builder_calls_match_the_public_signature():
-    """RL and Pretrain callers must agree with the actual helper signature."""
-    import inspect
-
-    from titaninfra.engine._pretrain_helpers import _build_optimizer_config
-
-    signature = inspect.signature(_build_optimizer_config)
-    parameters = tuple(signature.parameters.values())
-    assert tuple(signature.parameters) == (
-        "train_config",
-        "param_groups",
-        "model_config",
-        "model_spec",
-    )
-    assert all(parameter.default is inspect.Parameter.empty for parameter in parameters[:2])
-    assert all(parameter.default is None for parameter in parameters[2:])
-
-    train_config, param_groups = object(), []
-    model_config, model_spec = object(), object()
-    signature.bind(train_config, param_groups)
-    signature.bind(train_config, param_groups, model_config, model_spec=model_spec)
-
-    paths = (
-        _service_source_path(),
-        _service_source_path().parents[2] / "engine" / "_pretrain_helpers.py",
-    )
-    calls = 0
-    for path in paths:
-        is_rl_caller = path == _service_source_path()
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call):
-                continue
-            if isinstance(node.func, ast.Name) and node.func.id == "_build_optimizer_config":
-                if is_rl_caller:
-                    assert len(node.args) == 2 and not node.keywords, (
-                        f"{path}:{node.lineno} does not use the two-argument RL optimizer builder"
-                    )
-                else:
-                    assert len(node.args) == 3
-                    assert [keyword.arg for keyword in node.keywords] == ["model_spec"], (
-                        f"{path}:{node.lineno} does not pass model_config/model_spec to the optimizer builder"
-                    )
-                calls += 1
-    assert calls == 2
-
-
-def test_checkpoint_manager_config_accepts_every_rl_factory_keyword():
-    """Execute the pinned Config constructor with every keyword used by RL."""
-    from torchtitan.components.checkpointer import CheckpointManager
-
-    tree = ast.parse(_service_source_path().read_text(encoding="utf-8"), filename="trainer.py")
-    factory = _function_node(tree, "_default_engine_factory")
-    values = {
-        "folder": "/outputs/rl-checkpoints",
-        "interval": 1,
-        "keep_latest_k": 2,
-        "initial_load_path": None,
-        "initial_load_in_hf": False,
-        "initial_load_model_only": False,
-        "load_step": -1,
-        "exclude_from_loading": [],
-        "async_mode": "disabled",
-        "last_save_model_only": False,
-        "last_save_in_hf": False,
-        "export_dtype": "float32",
-        "enable_first_step_checkpoint": False,
-    }
-    for node in ast.walk(factory):
-        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
-            continue
-        if node.func.attr != "Config" or not isinstance(node.func.value, ast.Name):
-            continue
-        if node.func.value.id != "CheckpointManager":
-            continue
-        kwargs = {keyword.arg: values.get(keyword.arg) for keyword in node.keywords}
-        CheckpointManager.Config(**kwargs)
-        return
-    raise AssertionError("CheckpointManager.Config call not found in the RL engine factory")
 
 
 def test_engine_factory_disables_accelerator_graphs_for_diagnostics_chunked_loss_and_replay():

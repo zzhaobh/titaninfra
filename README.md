@@ -8,7 +8,7 @@
 
 **A full-stack LM development framework built around elastic data streams.**
 
-We built TitanInfra to make large-model training data easier to compose, scale, and resume. We build on TorchTitan and unify Pretrain, SFT, and CPT, so you can keep your model and distributed strategy while changing text and message streams, packing, mixing, and checkpoints. **New in 1.2.0:** the first native message-centric synchronous GRPO RL module is public under `titaninfra.rl`, replacing the legacy externally backed RL engine — see the [RL guide](docs/en/rl.md).
+We built TitanInfra to make large-model training data easier to compose, scale, and resume. We build on TorchTitan and unify Pretrain, SFT, and CPT, so you can keep your model and distributed strategy while changing text and message streams, packing, mixing, and checkpoints. **New in 1.3.0:** the native message-centric RL module under `titaninfra.rl` grows from synchronous GRPO to bounded multi-turn rollouts, critic-free PPO, on-policy/overlap pipeline schedules, an instruction-following gym, and a standalone CPU environment actor — see the [RL guide](docs/en/rl.md).
 
 ## Project goal
 
@@ -215,7 +215,7 @@ entry point instead of reading the whole tree first.
 | **Message system** | Training-native rich blocks, loss masks, history policy, thinking/effort, tools, and HF/IR conversion. | `data/schema.py`, `sft/dispatch.py`, `sft/message_converter.py`, [Message specification](docs/en/message-system.md) |
 | **Multimodal data** | Lance/image decoding, patch/token estimation, image decode pooling, and multimodal collation. | `titaninfra/data/multimodal/` |
 | **Training engine** | One engine for Pretrain, SFT, and CPT with shared model, optimizer, checkpoint, and data-loader setup. | `titaninfra/trainer.py`, `engine/pretrain.py`, `engine/train_step.py` |
-| **RL training** | Native message-centric synchronous GRPO: typed recipe, functional environment/rubric, Monarch + vLLM rollout, NCCL weight publishing, committed-barrier DCP resume. | `titaninfra/rl/`, [RL guide](docs/en/rl.md) |
+| **RL training** | Native message-centric GRPO and critic-free PPO: typed recipe, function/message environments with bounded multi-turn rollouts, instruction-following and task gyms, Monarch + vLLM rollout, NCCL weight publishing, committed-barrier DCP resume, and on-policy DCP-save / age-one pipeline schedules. | `titaninfra/rl/`, [RL guide](docs/en/rl.md) |
 | **Model registry** | Family configs, attention/model implementations, sharding, and HF/DCP adapters. | `titaninfra/models/`, `engine/pretrain.py::_load_model_spec` |
 | **Distributed runtime** | FSDP2/HSDP, TP/CP/EP declarations, compilation, and upstream compatibility. | `titaninfra/distributed/` |
 | **Custom kernels** | Opt-in GPU kernels with registration, wiring, parity checks, and fallback paths. | `titaninfra/kernels/` |
@@ -263,11 +263,15 @@ Both recipes expose `build_config()` and explicitly set every required algorithm
 | [Pretrain](examples/pretrain.py) | Two text MDS streams, `proportion=0.7/0.3`, hard truncation, 100K steps, bf16 compute with fp32 master/state. | `python examples/pretrain.py` |
 | [SFT](examples/sft.py) | Native Qwen3 message encoding, `repeat=3.0`, full-sample packing, three epochs, fp32 master/state. | `python examples/sft.py` |
 
-Native GRPO RL recipes live under `examples/rl/`: [kimi_math.py](examples/rl/kimi_math.py)
-and [kimi_openmath16.py](examples/rl/kimi_openmath16.py). Like the Pretrain/SFT recipes they are
-import-safe and construct their frozen configuration on CPU through no-argument
-`build_config()` factories; a real run needs GPUs. RL is a separate public API (`from titaninfra.rl import RLConfig, RLTrainer,
-RLResult, GRPOConfig`) with its own narrow support matrix — see the [RL guide](docs/en/rl.md).
+Native RL recipes live under `examples/rl/`: single-turn GRPO ([kimi_math.py](examples/rl/kimi_math.py),
+[kimi_openmath16.py](examples/rl/kimi_openmath16.py)), bounded two-turn tool recipes
+([kimi_tool_math.py](examples/rl/kimi_tool_math.py), [kimi_gsm8k_tool.py](examples/rl/kimi_gsm8k_tool.py),
+[kimi_search_qa.py](examples/rl/kimi_search_qa.py)), critic-free PPO ([kimi_ppo.py](examples/rl/kimi_ppo.py)),
+the instruction-following gym ([kimi_if.py](examples/rl/kimi_if.py)) and the deterministic task gym
+([kimi_rl_gym.py](examples/rl/kimi_rl_gym.py)). Like the Pretrain/SFT recipes they are import-safe and
+construct their frozen configuration on CPU; a real run needs GPUs. RL is a separate public API
+(`from titaninfra.rl import RLConfig, RLTrainer, RLResult, GRPOConfig, PPOConfig`) with its own narrow
+support matrix — see the [RL guide](docs/en/rl.md).
 
 Replace the neutral `/data/...`, `/models/...`, and `/outputs/...` paths first. The [training guide](docs/en/training.md) walks through data conversion, all required fields, launch, checkpoint resume, and HF export.
 
@@ -438,9 +442,9 @@ from titaninfra import (
 
 ## Current scope and future direction
 
-- **Available:** Pretrain, SFT, CPT, native synchronous GRPO RL (1.2.0, pinned `kimi_k2_7/Kimi-VL-A3B` matrix — see the [RL guide](docs/en/rl.md)), text/message streams, MDS conversion, DCP/HF conversion, FSDP2/TP/CP/EP configurations, monitoring, and checkpoint resume.
+- **Available:** Pretrain, SFT, CPT, native RL (synchronous GRPO and critic-free PPO with single-turn or bounded multi-turn environments, on-policy DCP-save and age-one pipeline schedules, instruction-following and task gyms — pinned `kimi_k2_7/Kimi-VL-A3B` matrix, see the [RL guide](docs/en/rl.md)), text/message streams, MDS conversion, DCP/HF conversion, FSDP2/TP/CP/EP configurations, monitoring, and checkpoint resume.
 - **Model registry:** Qwen3, Qwen2.5, Llama3, DeepSeek V3/V4, GPT-OSS, Gemma4, Qwen3.5, and Kimi-VL configurations, with TorchTitan fallback for additional families.
-- **Not in this release:** Pipeline Parallelism is outside the current supported scope. For RL: multi-turn or agentic training, prefill/decode disaggregation, asynchronous RL schedules, and models or optimizers outside the RL support matrix are not included.
+- **Not in this release:** Pipeline Parallelism is outside the current supported scope. For RL: actor-critic PPO (GAE/value models), multi-turn expert replay, prefill/decode disaggregation, policy age beyond the bounded age-one schedule, and models or optimizers outside the RL support matrix are not included.
 
 ## Documentation
 

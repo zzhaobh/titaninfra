@@ -27,7 +27,16 @@ __all__ = [
     "PoolWeightVerification",
     "RolloutStatus",
     "TokenProvenance",
+    "BridgeAction",
 ]
+
+
+class BridgeAction(str, Enum):
+    """How a newly rendered prompt relates to the preceding sampled turn."""
+
+    EXTEND = "extend"
+    FULL_RENDER = "full_render"
+    REJECT = "reject"
 
 
 class TokenProvenance(str, Enum):
@@ -58,6 +67,7 @@ class RolloutStatus(str, Enum):
     ERROR_UNKNOWN = "error_unknown"
     TRUNCATED_MAX_LENGTH = "truncated_max_length"
     TRUNCATED_MAX_TURNS = "truncated_max_turns"
+    TRUNCATED_PROMPT_TOO_LONG = "truncated_prompt_too_long"
     FIRST_PROMPT_TOO_LONG = "first_prompt_too_long"
 
     @property
@@ -65,8 +75,8 @@ class RolloutStatus(str, Enum):
         """Whether the rollout may contribute to a training batch.
 
         True only for completed rollouts, policy-side failures and
-        length/turn truncations. Infra failures, unknown errors and prompts
-        that never fit are never trainable.
+        length/max-turn truncations. Infra failures, unknown errors and prompt
+        budget rejections/truncations are never trainable.
         """
         return self in _TRAINABLE_STATUSES
 
@@ -229,10 +239,15 @@ class Turn:
     through verbatim by the rollout service; they are never re-tokenized from
     message text. The default empty tuple keeps the pre-prompt domain path
     working; the training-sample bridge rejects a turn whose prompt is empty.
+    ``prompt_prefix_len`` and ``bridge_action`` record the verified relationship
+    with the preceding sampled history; both default to ``None`` for legacy
+    single-turn records.
     """
 
     completion: Completion
     prompt_token_ids: tuple[int, ...] = ()
+    prompt_prefix_len: int | None = None
+    bridge_action: BridgeAction | str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.completion, Completion):
@@ -242,6 +257,27 @@ class Turn:
             if isinstance(token_id, bool) or not isinstance(token_id, int):
                 raise ValueError(f"prompt_token_ids must contain integers, got {token_id!r}")
         object.__setattr__(self, "prompt_token_ids", prompt_token_ids)
+        if self.prompt_prefix_len is not None:
+            _require_nonnegative_int(self.prompt_prefix_len, "prompt_prefix_len")
+            if self.prompt_prefix_len > len(prompt_token_ids):
+                raise ValueError(
+                    "prompt_prefix_len must not exceed the full prompt length "
+                    f"({self.prompt_prefix_len} > {len(prompt_token_ids)})"
+                )
+        action = self.bridge_action
+        if isinstance(action, str):
+            try:
+                action = BridgeAction(action)
+            except ValueError:
+                valid = ", ".join(sorted(member.value for member in BridgeAction))
+                raise ValueError(
+                    f"bridge_action must be one of: {valid}; got {self.bridge_action!r}"
+                ) from None
+        if action is not None and not isinstance(action, BridgeAction):
+            raise ValueError(
+                f"bridge_action must be a BridgeAction, string or None, got {type(action).__name__}"
+            )
+        object.__setattr__(self, "bridge_action", action)
 
 
 @dataclass(frozen=True, slots=True)
@@ -333,11 +369,18 @@ class Rollout:
 
 @dataclass(frozen=True, slots=True)
 class RolloutGroup:
-    """The group of rollouts sharing one prompt, used for GRPO advantages."""
+    """The group of rollouts sharing one prompt, used for GRPO advantages.
+
+    ``advantages`` optionally carries the algorithm-dispatched per-rollout
+    advantages in original sibling order (for PPO they are attached once per
+    controller batch); the trailing default ``None`` keeps every legacy
+    construction site source-compatible.
+    """
 
     group_id: str
     sample_id: str
     rollouts: tuple[Rollout, ...]
+    advantages: tuple[float, ...] | None = None
 
     def __post_init__(self) -> None:
         _require_nonempty_id(self.group_id, "group_id")
@@ -349,3 +392,20 @@ class RolloutGroup:
             if not isinstance(rollout, Rollout):
                 raise ValueError(f"rollouts must contain Rollout records, got {type(rollout).__name__}")
         object.__setattr__(self, "rollouts", rollouts)
+        if self.advantages is not None:
+            advantages = tuple(self.advantages)
+            if len(advantages) != len(rollouts):
+                raise ValueError(
+                    "advantages must have exactly one entry per rollout "
+                    f"({len(advantages)} advantages for {len(rollouts)} rollouts)"
+                )
+            for advantage in advantages:
+                if (
+                    isinstance(advantage, bool)
+                    or not isinstance(advantage, (int, float))
+                    or not math.isfinite(advantage)
+                ):
+                    raise ValueError(
+                        f"advantages must be finite real numbers, got {advantage!r}"
+                    )
+            object.__setattr__(self, "advantages", advantages)

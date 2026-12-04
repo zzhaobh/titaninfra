@@ -34,11 +34,9 @@ SFT vs RL split: dispatch is the **SFT-only** entrypoint. RL prompt
 construction goes through ``assembler.assemble(mode='rl_prompt',
 add_generation_prompt=True)`` directly — exposing the flag on this SFT
 entrypoint is a footgun (any True call pollutes training data with an
-unfinished assistant header) and is intentionally absent. The single
-exception is ``gemma4``, whose encoder still routes through jinja-render
-+ boundary scan and therefore appends the trailer inside its own
-``encode``; that branch is internal to the encoder and never reachable
-from this dispatch path.
+unfinished assistant header) and is intentionally absent. All registered
+families use native segment encoders; the RL helper owns generation-trailer
+assembly and keeps it separate from this SFT-only dispatch path.
 """
 
 from __future__ import annotations

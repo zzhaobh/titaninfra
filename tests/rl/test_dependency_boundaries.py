@@ -1,12 +1,12 @@
 """Static dependency boundary guard for the RL domain layer.
 
 Scans the domain modules under ``titaninfra/rl`` — ``types.py``,
-``config.py`` and the ``algorithms``, ``datasets``, ``environments`` and
-``rubrics`` packages — with the ``ast`` module and rejects imports of
-inference/training backends that domain code must not depend on. Backend
-adapters under ``titaninfra/rl/backends`` live outside the domain layer and
-are not scanned. This test runs no external tools and prints no external
-output.
+``config.py`` and the ``algorithms``, ``datasets``, ``environments``,
+``rubrics``, ``rl_gym`` and ``if_gym`` packages — with the ``ast`` module and
+rejects imports of inference/training backends that domain code must not
+depend on. Backend adapters under ``titaninfra/rl/backends`` live outside the
+domain layer and are not scanned. This test runs no external tools and prints
+no external output.
 """
 
 import ast
@@ -24,6 +24,8 @@ _DOMAIN_PATHS = (
     "datasets",
     "environments",
     "rubrics",
+    "rl_gym",
+    "if_gym",
 )
 _BANNED_ROOT_MODULES = frozenset({"monarch", "torchstore", "verl", "vllm", "torch"})
 

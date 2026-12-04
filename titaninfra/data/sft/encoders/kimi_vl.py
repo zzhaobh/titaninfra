@@ -82,7 +82,7 @@ def kimi_stop_policy(tokenizer) -> StopPolicy:
 
     Records the server EOS (``tokenizer.eos_token_id``, may be ``None``)
     alongside — and never conflated with — the family end-of-turn id.
-    The pinned Kimi-VL-A3B / vLLM 0.33 probe retained ``<|im_end|>``
+    The pinned Kimi-VL-A3B / H20 / vLLM 0.33 probe retained ``<|im_end|>``
     as the last completion token with a matching behavior logprob. This
     evidence is scoped to that validated serving path, not other engines.
     """
@@ -238,7 +238,7 @@ def _block_text(blocks: tuple[Block, ...]) -> str:
 def _require_text_only_blocks(msg: NormalizedMessage, msg_index: int | None) -> None:
     """Fail loud on any block species P0 does not render.
 
-    RL prompt assembly (``assemble(mode="rl_prompt")``) calls ``encode_segments``
+    RL prompt construction (``rl_prompt.py``) calls ``encode_segments``
     directly without dispatch's capability prune, so the encoder is the
     last line of defense — silently dropping a ThinkingBlock here would
     train on a wire the data author never intended.

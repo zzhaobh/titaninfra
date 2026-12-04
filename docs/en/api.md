@@ -2,7 +2,7 @@
 
 [简体中文](../zh-CN/api.md) · [README](../../README.md) · [Configuration reference](config.md) · [Architecture](architecture.md) · [Research](research.md)
 
-We provide a unified API for data conversion, model configuration, training, and checkpoint management. Pretrain, SFT, and CPT share `Trainer`. Native RL (GRPO, 1.2.0) is a separate public API under `titaninfra.rl` — see the [RL guide](rl.md).
+We provide a unified API for data conversion, model configuration, training, and checkpoint management. Pretrain, SFT, and CPT share `Trainer`. Native RL (GRPO and critic-free PPO, 1.3.0) is a separate public API under `titaninfra.rl` — see the [RL guide](rl.md).
 
 ## Root exports
 
@@ -116,24 +116,28 @@ For `TrainConfig + list[StreamConfig]`, `Trainer` validates scheduling and preci
 
 ## RL API
 
-Native RL (GRPO, 1.2.0) lives in its own package and is imported explicitly; the
-root `titaninfra` namespace does not re-export RL names:
+Native RL lives in its own package and is imported explicitly; the root
+`titaninfra` namespace does not re-export RL names:
 
 ```python
-from titaninfra.rl import RLConfig, RLTrainer, RLResult, GRPOConfig
+from titaninfra.rl import RLConfig, RLTrainer, RLResult, GRPOConfig, PPOConfig
 ```
 
 `RLConfig` nests the same `ModelConfig` and `TrainConfig` described above, plus
-frozen sections for the GRPO algorithm, the functional environment and rubric,
-rollout budgets, Monarch resources, the vLLM generator, weight transfer, the
-synchronous schedule, and stability gates. `RLTrainer(config, hf_ckpt_path=...)`
-constructs side-effect free; `run()` executes the synchronous loop and returns
-`RLResult` (`stage`, `ckpt_dir`, `steps`, `model_name`, `run_dir`,
+frozen sections for the algorithm (`GRPOConfig` or critic-free `PPOConfig`),
+the environment (single-turn function, bounded N-turn message, RLGym, IF gym,
+or the opt-in CPU environment actor), the rubric (function or composed), the
+schedule (`SyncConfig` or `PipelinedConfig` with age-0 DCP-save / age-1
+lookahead overlap), rollout budgets, Monarch resources, the vLLM generator,
+weight transfer, and stability gates. `RLTrainer(config, hf_ckpt_path=...)`
+constructs side-effect free; `run()` executes the configured schedule and
+returns `RLResult` (`stage`, `ckpt_dir`, `steps`, `model_name`, `run_dir`,
 `manifest_path`, `final_policy_version`).
 
 The supported matrix is narrow (pinned `kimi_k2_7/Kimi-VL-A3B`, TP=PP=CP=1,
-EP=2/4 over FSDP, synchronous single-turn GRPO, AdamW, fp32 master/state,
-`kl_coef=0`, `token_mean`, controlled sampling, committed-barrier checkpoints).
+EP=2/4 over FSDP, synchronous GRPO or critic-free PPO with single-turn or
+bounded multi-turn environments, AdamW, fp32 master/state, `kl_coef=0`,
+`token_mean`, controlled sampling, committed-barrier checkpoints).
 Constructing and validating a configuration is the only supported CPU path. See
 the [RL guide](rl.md) for the full contract, recipes, and diagnostics.
 

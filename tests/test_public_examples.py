@@ -71,6 +71,70 @@ def test_openmath_rl_recipe_is_import_safe_and_valid() -> None:
     assert (config.rollout.temperature, config.rollout.top_p, config.rollout.top_k) == (1, 1, 0)
 
 
+def _build_rl_example(name: str, factory: str):
+    module = _load_example(f"rl/{name}")
+    return getattr(module, factory)(dump_folder="/outputs/rl", ckpt_subdir="/outputs/rl-checkpoints")
+
+
+def test_tool_math_message_recipe_is_import_safe_and_valid() -> None:
+    """The two-turn calculator recipe builds offline with a bounded turn budget."""
+    config = _build_rl_example("kimi_tool_math", "make_kimi_tool_math_config")
+    assert config.model.name == "kimi_k2_7/Kimi-VL-A3B"
+    assert config.environment.max_turns == 2
+    assert config.environment.dataset_mode == "fixed_batch"
+    assert config.train.global_batch_size == (
+        config.algorithm.group_size * config.algorithm.num_prompts_per_step
+    )
+    assert (config.rollout.temperature, config.rollout.top_p, config.rollout.top_k) == (1, 1, 0)
+
+
+def test_ppo_recipe_is_critic_free_batch_mean() -> None:
+    """The PPO recipe swaps only the algorithm arm of the tool-math recipe."""
+    config = _build_rl_example("kimi_ppo", "make_kimi_ppo_config")
+    assert type(config.algorithm).__name__ == "PPOConfig"
+    assert config.algorithm.advantage_estimator == "batch_mean"
+    assert config.algorithm.kl_coef == 0
+    assert config.algorithm.loss_reduction == "token_mean"
+    assert config.environment.max_turns == 2
+    assert config.train.global_batch_size == (
+        config.algorithm.group_size * config.algorithm.num_prompts_per_step
+    )
+
+
+def test_if_recipe_uses_if_gym_and_group_rubric() -> None:
+    """The instruction-following recipe pairs the IF gym with per-turn scoring."""
+    config = _build_rl_example("kimi_if", "make_kimi_if_config")
+    assert type(config.algorithm).__name__ == "PPOConfig"
+    assert config.environment.gym.source == "builtin_single"
+    assert config.environment.max_turns == 1
+    assert config.algorithm.num_prompts_per_step == config.environment.gym.size
+    assert config.train.global_batch_size == (
+        config.algorithm.group_size * config.algorithm.num_prompts_per_step
+    )
+    assert config.rubric.group.fn == "titaninfra.rl.if_gym:if_turn_rewards"
+    assert config.rubric.group.weight == 1.0
+
+
+def test_rl_gym_recipe_uses_project_gym() -> None:
+    """The RLGym recipe pins the project-owned deterministic task gym."""
+    config = _build_rl_example("kimi_rl_gym", "make_kimi_rl_gym_config")
+    assert config.environment.dataset == "titaninfra.rl.rl_gym:rl_gym_dataset"
+    assert config.environment.dataset_mode == "fixed_batch"
+    assert config.environment.gym.size == config.algorithm.num_prompts_per_step
+    assert config.environment.max_turns == 2
+
+
+def test_tool_recipes_reuse_the_bounded_two_turn_contract() -> None:
+    """The GSM8K-tool and search-QA recipes keep the two-turn message contract."""
+    gsm8k = _build_rl_example("kimi_gsm8k_tool", "make_kimi_gsm8k_tool_config")
+    assert gsm8k.environment.dataset == "examples.rl.kimi_gsm8k_tool:gsm8k_tool_dataset"
+    assert gsm8k.environment.max_turns == 2
+    search = _build_rl_example("kimi_search_qa", "make_kimi_search_qa_config")
+    assert search.environment.factory == "examples.rl.kimi_search_qa:make_environment"
+    assert search.environment.max_turns == 2
+    assert search.rubric.fn == "titaninfra.rl.rubrics.qa:qa_reward"
+
+
 def test_pretrain_recipe_uses_token_proportions() -> None:
     """Pretrain combines two text streams with explicit steps and packing."""
     from titaninfra.config.data import PackStrategy

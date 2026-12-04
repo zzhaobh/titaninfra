@@ -210,5 +210,6 @@ def test_non_trainable_statuses():
         RolloutStatus.ERROR_INFRA,
         RolloutStatus.ERROR_UNKNOWN,
         RolloutStatus.FIRST_PROMPT_TOO_LONG,
+        RolloutStatus.TRUNCATED_PROMPT_TOO_LONG,
     ):
         assert not status.is_trainable, status

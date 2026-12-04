@@ -52,10 +52,9 @@ renderers = pytest.importorskip("renderers", reason="renderers package not insta
 from renderers import Gemma4RendererConfig, build_training_sample, create_renderer  # noqa: E402
 
 from tests.oracle._renderers_oracle.diff import classify_label_divergence  # noqa: E402
-from titaninfra.data.sft import normalize  # noqa: E402
 from titaninfra.data.sft.dispatch import tokenize_sample  # noqa: E402
-from titaninfra.data.sft.encoders import get_encoder  # noqa: E402
 from titaninfra.data.sft.message_converter import normalize_to_hf_messages  # noqa: E402
+from titaninfra.data.sft.rl_prompt import build_rl_prompt_ids  # noqa: E402
 from titaninfra.data.sft.types import IGNORE_INDEX, EncodedSample  # noqa: E402
 
 _EMPTY_THOUGHT = "<|channel>thought\n<channel|>"
@@ -474,37 +473,36 @@ def test_gemma4_bos_is_single_despite_tokenizer_auto_bos(
 def test_gemma4_generation_thought_preface_native_strips_renderers_preserves(
     gemma4_tokenizer,
 ):
-    """Native strips only the generation preface; official Jinja/renderers retain it."""
-    sample = {
-        "messages": [
-            {"role": "user", "content": "hello"},
-            {"role": "assistant", "content": "world"},
-        ]
-    }
+    """Native RL prompt carries only the generation trailer; official Jinja/renderers retain the channel-thought preface.
+
+    The native side goes through the production rollout path
+    (``build_rl_prompt_ids``, segment pipeline + synthesized
+    ``generation_prompt_for("gemma4")`` trailer). The protocol-external
+    ``Gemma4Encoder.encode(add_generation_prompt=...)`` backdoor was removed
+    in Phase 1, so this test exercises the same entry point the RL runtime
+    uses. The trailer stays loss-masked by construction (rl_prompt mode
+    labels the whole prompt side IGNORE_INDEX), which the rl-assembler
+    contract tests already pin; the ids-only return no longer exposes
+    labels to assert here.
+    """
+    sample = {"messages": [{"role": "user", "content": "hello"}]}
     messages, _weights = normalize_to_hf_messages(sample["messages"])
-    normalized = normalize.from_sft_sample(sample)
-    native = get_encoder("gemma4", gemma4_tokenizer).encode(
-        normalized, add_generation_prompt=True
-    )
+    native_ids = build_rl_prompt_ids(sample, gemma4_tokenizer, "gemma4")
     renderer = create_renderer(gemma4_tokenizer, Gemma4RendererConfig())
     rendered = renderer.render(messages, add_generation_prompt=True)
     official_text = gemma4_tokenizer.apply_chat_template(
         messages, tokenize=False, add_generation_prompt=True,
         enable_thinking=False,
     )
-    native_text = gemma4_tokenizer.decode(native.input_ids, skip_special_tokens=False)
+    native_text = gemma4_tokenizer.decode(native_ids, skip_special_tokens=False)
     renderers_text = gemma4_tokenizer.decode(rendered.token_ids, skip_special_tokens=False)
     trailer = "<|turn>model\n"
     assert native_text.endswith(trailer)
     assert not native_text.endswith(trailer + _EMPTY_THOUGHT)
     assert official_text == native_text + _EMPTY_THOUGHT
     assert renderers_text.endswith(trailer + _EMPTY_THOUGHT)
-    # The renderer also re-emits the prefill on the completed assistant turn;
-    # that separate training-history behavior is the named raw-L1 span above.
-    assert renderers_text.count(_EMPTY_THOUGHT) == 2
     trailer_ids = gemma4_tokenizer.encode(trailer, add_special_tokens=False)
-    assert native.input_ids[-len(trailer_ids):] == tuple(trailer_ids)
-    assert native.labels[-len(trailer_ids):] == (IGNORE_INDEX,) * len(trailer_ids)
+    assert native_ids[-len(trailer_ids):] == trailer_ids
 
 
 def test_gemma4_tool_arguments_renderers_selects_official_mapping_branch(

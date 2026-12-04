@@ -1,9 +1,13 @@
 """Group rollout service for the synchronous Monarch RL MVP (P2 Task 3 seam).
 
-:class:`RolloutService` drives the existing single-turn function
-environment (``titaninfra.rl.environments.function.run_function_rollout``)
-for one GRPO group: exactly ``group_size`` siblings of the same sample
-under one policy version. ``max_concurrent_rollouts`` bounds intra-group
+:class:`RolloutService` drives the environment rollout for one GRPO group:
+exactly ``group_size`` siblings of the same sample under one policy
+version. The default path uses the existing single-turn function
+environment (``titaninfra.rl.environments.function.run_function_rollout``);
+a keyword-only ``environment_factory`` switches each sibling onto the
+bounded multi-turn message environment (``run_message_rollout``) with a
+fresh ``MessageEnv`` per sibling.
+``max_concurrent_rollouts`` bounds intra-group
 parallelism: ``None`` (or ``1``) keeps the original serial execution in
 index order; a positive integer ``N`` fans the siblings out as async tasks
 with at most ``N`` of them in flight at any moment (a plain per-group
@@ -22,6 +26,15 @@ sibling order no matter the completion order. Every sibling:
 * evaluates the injected ``reward_fn`` independently against that
   original completion; rubric exceptions propagate to the caller.
 
+A keyword-only ``group_reward_fn`` adds post-group scoring: after every
+sibling resolved — on the serial and the parallel path alike — it is
+called exactly once with ``(sample, rollouts)`` in sibling order, and only
+when at least one sibling is scoreable (trainable status with at least one
+turn). Its ordered per-sibling outputs replace the rollout rewards in
+place (``None`` exactly where a sibling is not scoreable); scorer
+exceptions propagate like rubric exceptions, and the pre-generation
+``FIRST_PROMPT_TOO_LONG`` rejection never calls it.
+
 If any sibling fails -- a rubric exception, a fail-loud policy-version
 mismatch or an external ``asyncio.CancelledError`` -- every inflight
 sibling task is cancelled and awaited before the original exception
@@ -32,6 +45,21 @@ loud with ``ValueError`` instead of being silently scored. Invalid
 ``group_size`` (zero, negative, non-integer) raises ``ValueError`` before
 any generator call, as does an invalid ``max_concurrent_rollouts``
 (non-``None``, non-positive-integer) at construction time.
+
+Sticky session leases: when the generator exposes the local lease seam
+(``active_session_leases`` / ``release_session``, e.g. the rollout-side
+generator client over a ``GeneratorPool``), :meth:`run_group` refuses to
+start a group while a previous group left leases behind -- the leak check
+runs before rendering and before any generator call, raising
+``RuntimeError`` naming the stale sessions. Every sibling that actually
+starts releases its session lease exactly once in a ``finally`` on every
+exit path -- success, policy-version mismatch, rubric or environment
+failure, timeout and external cancellation alike; the release is
+synchronous, local and never awaited. The pre-generation
+``FIRST_PROMPT_TOO_LONG`` rejection starts no sibling and therefore never
+acquires or releases a lease, and a configured ``group_reward_fn`` runs
+only after every sibling's lease was released. Generators without the
+lease seam (raw test fakes) are used exactly as before.
 
 ``max_prompt_tokens`` (keyword-only) is a real preflight budget: after the
 one render per group, a prompt longer than the budget rejects the whole
@@ -51,10 +79,14 @@ no Monarch, vLLM, TorchStore, torch or external-RL-framework imports.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 from typing import Any
 
+from titaninfra.rl.config import MessageEnvironmentConfig
 from titaninfra.rl.environments.function import FunctionEnvConfig, run_function_rollout
+from titaninfra.rl.environments.message import MessageRolloutConfig, run_message_rollout
+from titaninfra.rl.rubrics.composed import GroupRewardCallable, is_scoreable
 from titaninfra.rl.types import Rollout, RolloutGroup, RolloutStatus
 
 __all__ = ["RolloutService"]
@@ -77,7 +109,32 @@ class RolloutService:
     rendered prompt length: when set, a prompt over budget rejects the
     whole group before generation (every sibling reported as
     ``RolloutStatus.FIRST_PROMPT_TOO_LONG``, no reward, no request ids);
-    ``None`` keeps generation unconstrained.
+    ``None`` keeps generation unconstrained. Keyword-only
+    ``environment_factory`` selects the message environment: each sibling
+    invokes the factory once for a fresh ``MessageEnv`` and runs
+    ``run_message_rollout`` under the sibling's own request-id prefix (turn
+    ids append ``-turn-{i}``), sharing the group's one rendered initial
+    prompt while the per-sibling environments may diverge afterwards.
+    ``environment_factory=None`` (the default) keeps the legacy
+    single-turn function environment path, which requires a
+    ``FunctionEnvConfig``; the message branch requires a
+    :class:`~titaninfra.rl.config.MessageEnvironmentConfig` and never reads
+    ``rollout_fn``. When the factory-produced environment exposes an
+    optional ``bind_session`` hook (the actor-backed
+    :class:`~titaninfra.rl.environments.actor.ActorMessageEnv`), it is
+    invoked once with the sibling root request id immediately after the
+    factory returns, before ``run_message_rollout`` initializes the
+    environment; environments without the hook are used exactly as before.
+    Keyword-only ``group_reward_fn`` (default ``None``) is
+    called at most once per group — after all siblings resolved, in sibling
+    order, and only when at least one sibling is scoreable — and its
+    ordered outputs replace the per-sibling rewards; the
+    ``FIRST_PROMPT_TOO_LONG`` pre-generation rejection never calls it.
+    When the generator exposes the sticky-lease seam, a group is rejected
+    up front only while session leases no live sibling of this service
+    owns are still active (concurrent groups sharing the service stay
+    legal), and every started sibling's lease is released in a ``finally``
+    on every exit.
     """
 
     def __init__(
@@ -90,6 +147,8 @@ class RolloutService:
         max_concurrent_rollouts: int | None = None,
         *,
         max_prompt_tokens: int | None = None,
+        environment_factory: Any | None = None,
+        group_reward_fn: GroupRewardCallable | None = None,
     ) -> None:
         self._renderer = renderer
         self._generator = generator
@@ -98,8 +157,16 @@ class RolloutService:
         self._config = config if config is not None else FunctionEnvConfig()
         self._max_concurrent_rollouts = self._validate_max_concurrent_rollouts(max_concurrent_rollouts)
         self._max_prompt_tokens = self._validate_max_prompt_tokens(max_prompt_tokens)
+        if environment_factory is not None and not isinstance(self._config, MessageEnvironmentConfig):
+            raise ValueError(
+                "config must be a MessageEnvironmentConfig when environment_factory "
+                f"is set, got {type(self._config).__name__}"
+            )
+        self._environment_factory = environment_factory
+        self._group_reward_fn = group_reward_fn
         self._closed = False
         self._request_serial = 0
+        self._inflight_request_ids: set[str] = set()
 
     async def run_group(
         self,
@@ -118,14 +185,35 @@ class RolloutService:
         ``max_prompt_tokens`` is set and the rendered prompt is longer, the
         whole group is rejected before generation: all siblings come back
         as ``RolloutStatus.FIRST_PROMPT_TOO_LONG`` with empty turns and no
-        reward, and no request id is allocated. If a sibling raises
-        -- a rubric exception, a fail-loud policy-version mismatch -- or the
-        group is cancelled externally, every inflight sibling task is
+        reward, and no request id is allocated. Once every sibling resolved,
+        a configured ``group_reward_fn`` is called exactly once with the
+        ordered rollouts — provided at least one sibling is scoreable — and
+        its ordered outputs replace the per-sibling rewards. If a sibling
+        raises -- a rubric exception, a fail-loud policy-version mismatch --
+        or the group is cancelled externally, every inflight sibling task is
         cancelled and awaited before the original exception propagates.
+        When the generator exposes the sticky-lease seam, session leases
+        that no live in-flight sibling of this service owns reject the
+        group with ``RuntimeError`` before rendering or any generator call
+        (a concurrent group's live leases are subtracted, so groups sharing
+        one service stay legal), and every started sibling releases its
+        session lease exactly once in a ``finally`` on every exit path.
         """
         if self._closed:
             raise RuntimeError("rollout service is closed")
         siblings = self._validate_group_size(group_size)
+        # Only leases no live sibling of this service owns are stale: a
+        # concurrent group's in-flight leases are subtracted, so groups
+        # sharing one service stay legal while a genuinely leaked lease
+        # (its sibling long gone) still rejects the group before rendering
+        # or any generator call. Session keys equal sibling root request
+        # ids, so the inflight set subtracts directly.
+        active_leases = getattr(self._generator, "active_session_leases", ())
+        stale_leases = set(active_leases) - self._inflight_request_ids
+        if stale_leases:
+            raise RuntimeError(
+                f"unreleased generator session leases: {tuple(sorted(stale_leases))!r}"
+            )
         # Render once per group: all siblings share the same audited prompt.
         rendered = self._renderer.render(sample.messages)
         prompt_ids = rendered.token_ids
@@ -185,6 +273,17 @@ class RolloutService:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
                 raise
+        if self._group_reward_fn is not None and any(
+            is_scoreable(rollout) for rollout in rollouts
+        ):
+            # Post-group scoring: exactly one call over the ordered siblings,
+            # only when at least one sibling is scoreable; the ordered outputs
+            # replace the per-sibling rewards in place (None for the rest).
+            outputs = self._group_reward_fn(sample, tuple(rollouts))
+            rollouts = [
+                dataclasses.replace(rollout, reward=output)
+                for rollout, output in zip(rollouts, outputs, strict=True)
+            ]
         logger.info(
             "rollout group %s finished (%d siblings, policy_version=%d)",
             group_id,
@@ -204,6 +303,34 @@ class RolloutService:
         prompt_ids: tuple[int, ...],
         policy_version: int,
     ) -> Rollout:
+        # Both environment branches share one release path: every sibling
+        # that actually started releases its session lease exactly once, on
+        # success and on any failure or cancellation alike. The release is
+        # synchronous, local and non-throwing by contract, so it is never
+        # awaited; generators without the lease seam are left untouched. The
+        # inflight marker brackets the whole sibling so the entry guard can
+        # tell this service's live leases from genuinely stale ones; the
+        # nested finally keeps the discard running even if release raises.
+        self._inflight_request_ids.add(request_id)
+        try:
+            if self._environment_factory is not None:
+                return await self._run_message_sibling(sample, request_id, prompt_ids, policy_version)
+            return await self._run_function_sibling(sample, request_id, prompt_ids, policy_version)
+        finally:
+            try:
+                release = getattr(self._generator, "release_session", None)
+                if release is not None:
+                    release(request_id)
+            finally:
+                self._inflight_request_ids.discard(request_id)
+
+    async def _run_function_sibling(
+        self,
+        sample: Any,
+        request_id: str,
+        prompt_ids: tuple[int, ...],
+        policy_version: int,
+    ) -> Rollout:
         async def generate_fn(messages: Any) -> Any:
             # The renderer's ids are the only prompt representation on this
             # path; ``messages`` is accepted for the env contract but never
@@ -217,6 +344,45 @@ class RolloutService:
             self._reward_fn,
             policy_version,
             config=self._config,
+            prompt_token_ids=prompt_ids,
+        )
+
+    async def _run_message_sibling(
+        self,
+        sample: Any,
+        request_id: str,
+        prompt_ids: tuple[int, ...],
+        policy_version: int,
+    ) -> Rollout:
+        # The message branch is selected only for a validated
+        # MessageEnvironmentConfig (see __init__), so the turn bound, context
+        # budget and timeout are present here and forwarded verbatim.
+        config = self._config
+        assert isinstance(config, MessageEnvironmentConfig)
+        environment = self._environment_factory()
+        bind = getattr(environment, "bind_session", None)
+        if bind is not None:
+            # Actor-backed environments pin the sibling root request id (the
+            # remote session key) before init; inline envs have no hook and
+            # are used exactly as before.
+            bind(request_id)
+
+        async def generate_ids_fn(request_id_: str, token_ids: tuple[int, ...]) -> Any:
+            return await self._generator.generate(request_id_, tuple(token_ids))
+
+        return await run_message_rollout(
+            sample,
+            environment=environment,
+            renderer=self._renderer,
+            generate_ids_fn=generate_ids_fn,
+            reward_fn=self._reward_fn,
+            request_id_prefix=request_id,
+            policy_version=policy_version,
+            config=MessageRolloutConfig(
+                max_turns=config.max_turns,
+                timeout_seconds=config.timeout_seconds,
+                max_context_tokens=config.max_context_tokens,
+            ),
             prompt_token_ids=prompt_ids,
         )
 

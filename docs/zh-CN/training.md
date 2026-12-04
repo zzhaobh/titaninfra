@@ -126,16 +126,20 @@ to_hf(
 
 如果需要从 HF 权重以 DCP 形式开始训练，使用 `from_hf(...)`。详见 [API 参考](api.md)。
 
-## 8. 原生 RL（GRPO）
+## 8. 原生 RL（GRPO 与 PPO）
 
-原生 RL 于 1.2.0 加入 release，是 `titaninfra.rl` 下的独立公开 API
-（`from titaninfra.rl import RLConfig, RLTrainer, RLResult, GRPOConfig`）。
-它复用 `ModelConfig`/`TrainConfig`，但运行自己严格同步、以 message 为核心
-的 GRPO 循环，支持矩阵固定（`kimi_k2_7/Kimi-VL-A3B`，TP=PP=CP=1，FSDP 之上
-EP=2/4，AdamW，fp32 master/state，`kl_coef=0`，`token_mean`，受控采样，
-committed-barrier checkpoint）。多轮或 agentic 训练、PD 分离、异步调度以及
-其他模型/优化器都不在本 release。
+原生 RL 是 `titaninfra.rl` 下的独立公开 API（`from titaninfra.rl import
+RLConfig, RLTrainer, RLResult, GRPOConfig, PPOConfig`）。它复用
+`ModelConfig`/`TrainConfig`，但运行自己以 message 为核心的
+rollout/update 运行时：同步 GRPO 或 critic-free PPO、单轮或有界多轮环境、
+指令遵循 gym、on-policy DCP-save 与 age-one 流水线调度，以及
+committed-barrier DCP 恢复；支持矩阵固定（`kimi_k2_7/Kimi-VL-A3B`，
+TP=PP=CP=1，FSDP 之上 EP=2/4，AdamW，fp32 master/state，`kl_coef=0`，
+`token_mean`，受控采样）。actor-critic PPO、多轮 expert replay、PD 分离、
+超过 1 的 policy age，以及其他模型/优化器都不在本 release。
 
-Recipe [examples/rl/kimi_math.py](../../examples/rl/kimi_math.py) 与
-[examples/rl/kimi_openmath16.py](../../examples/rl/kimi_openmath16.py) 可安全导入，分别
-提供无参 `build_config()` 工厂；CPU 上仅支持构造配置。完整契约见 [RL 指南](rl.md)。
+[examples/rl/](../../examples/rl/) 下的 recipe——从
+[kimi_math.py](../../examples/rl/kimi_math.py) 到
+[kimi_ppo.py](../../examples/rl/kimi_ppo.py) 与
+[kimi_if.py](../../examples/rl/kimi_if.py)——都可安全导入并在 CPU 上构造
+冻结配置；CPU 上仅支持构造配置。完整契约见 [RL 指南](rl.md)。

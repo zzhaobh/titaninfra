@@ -1,55 +1,61 @@
-# Native RL (GRPO)
+# Native RL (GRPO and PPO)
 
 [简体中文](../zh-CN/rl.md) · [README](../../README.md) · [API reference](api.md) · [Training](training.md)
 
-**New in 1.2.0.** TitanInfra ships its first native RL module: a message-centric,
-strictly synchronous GRPO trainer. It is a standalone public API under
-`titaninfra.rl` — it reuses the same `ModelConfig` and `TrainConfig` as
-Pretrain/SFT/CPT, but it has its own trainer facade and its own rollout/update
-runtime. The root `titaninfra` package does not re-export RL names, and there is
-no separate pip extra: RL ships in the same package.
+**New in 1.3.0.** The native RL module under `titaninfra.rl` grows from the
+1.2.0 strictly synchronous single-turn GRPO trainer into a message-centric RL
+stack with bounded multi-turn environments, critic-free PPO, on-policy and
+overlap pipeline schedules, an instruction-following gym, a project-owned task
+gym, and an opt-in standalone CPU environment actor. It remains a standalone
+public API: it reuses the same `ModelConfig` and `TrainConfig` as
+Pretrain/SFT/CPT, the root `titaninfra` package does not re-export RL names,
+and there is no separate pip extra.
 
 ```python
-from titaninfra.rl import RLConfig, RLTrainer, RLResult, GRPOConfig
+from titaninfra.rl import RLConfig, RLTrainer, RLResult, GRPOConfig, PPOConfig
 ```
 
-This release is intentionally narrow. It replaces the legacy externally backed
-RL engine with one native, fully typed recipe surface whose supported matrix is
-stated explicitly below. Dedicated guards reject invalid combinations, but a
-successfully constructed recipe is not evidence that an undocumented feature is
-supported.
+This release is intentionally narrow. Dedicated guards reject invalid
+combinations, but a successfully constructed recipe is not evidence that an
+undocumented feature is supported — the validated matrix is stated explicitly
+below.
 
 ## Quick Start
 
-Two complete recipes live in the repository:
+Complete recipes live in the repository. All of them are import-safe: importing
+a recipe module or calling its factory performs no I/O, starts no servers, and
+touches no GPU; it only constructs and validates the frozen `RLConfig`. This is
+the supported CPU path — real training requires GPUs (see the support matrix
+and the runtime environment below).
 
 | Recipe | What it demonstrates |
 |---|---|
-| [examples/rl/kimi_math.py](../../examples/rl/kimi_math.py) | Minimal GRPO run: small groups from GSM8K-style math prompts, a frozen-policy preflight, and the full strict-native consistency configuration. |
-| [examples/rl/kimi_openmath16.py](../../examples/rl/kimi_openmath16.py) | Wider recipe: larger sibling groups and concurrent rollout groups, chunked lm_head+loss, preflight and periodic frozen-policy evaluation, and opt-in diagnostics. |
-
-Both expose a no-argument `build_config()` factory. Importing either example or
-calling `build_config()` performs no I/O, starts no servers, and touches no GPU;
-it only constructs and validates the frozen `RLConfig`. This is the supported CPU
-path: **on a CPU-only machine you can construct and validate configurations,
-nothing more.** Real training requires GPUs (see the support matrix and the
-runtime environment below).
+| [examples/rl/kimi_math.py](../../examples/rl/kimi_math.py) | Minimal single-turn GRPO: small groups from GSM8K-style math prompts, a frozen-policy preflight, and the full strict-native consistency configuration. |
+| [examples/rl/kimi_openmath16.py](../../examples/rl/kimi_openmath16.py) | Wider single-turn GRPO: larger sibling groups and concurrent rollout groups, chunked lm_head+loss, preflight and periodic frozen-policy evaluation, and opt-in diagnostics. |
+| [examples/rl/kimi_math16.py](../../examples/rl/kimi_math16.py) | Sixteen siblings per prompt over two single-GPU vLLM replicas (four-GPU topology). |
+| [examples/rl/kimi_tool_math.py](../../examples/rl/kimi_tool_math.py) | Bounded two-turn message environment: a strict-JSON calculator tool, per-sibling second turns, and one continuous training sample per rollout. |
+| [examples/rl/kimi_gsm8k_tool.py](../../examples/rl/kimi_gsm8k_tool.py) | The same two-turn tool contract over pinned GSM8K calculator-annotation tasks. |
+| [examples/rl/kimi_search_qa.py](../../examples/rl/kimi_search_qa.py) | Two-turn local lexical retrieval over pinned SQuAD answerable rows with deterministic QA rewards. |
+| [examples/rl/kimi_rl_gym.py](../../examples/rl/kimi_rl_gym.py) | The project-owned deterministic task gym (arithmetic, local search, decimal arithmetic, leg counting, word sorting) behind one typed config. |
+| [examples/rl/kimi_ppo.py](../../examples/rl/kimi_ppo.py) | Critic-free PPO (`advantage_estimator="batch_mean"`): the tool-math recipe with only the algorithm arm swapped. |
+| [examples/rl/kimi_if.py](../../examples/rl/kimi_if.py) | Instruction-following PPO over the IF gym: single-turn or three-turn conversations with cumulative per-turn constraint scoring. |
 
 ```python
 from examples.rl.kimi_math import build_config
+from titaninfra.rl import RLTrainer
 
-config = build_config()  # recipe parameters: dump folder, server URL, ...
+config = build_config()  # or make_kimi_*_config(dump_folder=..., ckpt_subdir=...)
 trainer = RLTrainer(config=config, hf_ckpt_path="/models/Kimi-VL-A3B")
 result = trainer.run()
 ```
 
 Constructing `RLTrainer` has no side effects; `run()` validates the recipe,
-provisions the Monarch runtime, runs the strictly synchronous step loop, and
-returns an `RLResult` with `stage="rl"`,
-the checkpoint/run directories, the manifest path, the number of committed
-optimizer updates, and the final policy version. Each run also writes a
-resolved-config record and a manifest with per-step accepted/excluded/pending
-closure and failure accounting into the run directory.
+provisions the Monarch runtime, runs the configured schedule, and returns an
+`RLResult` with `stage="rl"`, the checkpoint/run directories, the manifest
+path, the number of committed optimizer updates, and the final policy version.
+Each run also writes a resolved-config record and a manifest with per-step
+accepted/excluded/pending closure and failure accounting into the run
+directory.
 
 ## Configuration shape
 
@@ -61,48 +67,99 @@ misspelled or unsupported field fails at construction time:
 
 | Section | Purpose |
 |---|---|
-| `algorithm` (`GRPOConfig`) | Group size, prompts per update, clipping, `kl_coef`, advantage normalization, loss reduction. |
-| `environment` (`FunctionEnvConfig`) | Trusted import paths for the prompt dataset and the rollout function, plus turn/token budgets. |
-| `rubric` (`FunctionRubricConfig`) | Trusted import path of the reward function. |
+| `algorithm` (`GRPOConfig` \| `PPOConfig`) | A typed union: group-relative GRPO or critic-free batch-mean PPO. Group size, prompts per update, clipping, `kl_coef`, advantage normalization, loss reduction. |
+| `environment` (typed union) | `FunctionEnvConfig` (trusted dataset/rollout import paths, single-turn), `MessageEnvironmentConfig` (bounded N-turn message environment), `RLGymEnvironmentConfig` (project task gym), `IFEnvironmentConfig` (instruction-following gym), or `ActorEnvironmentConfig` (any message environment on a standalone CPU env actor). |
+| `rubric` (`FunctionRubricConfig` \| `CompositeRubricConfig`) | A trusted reward function import path, or a composed rubric with weighted per-sibling terms and an optional group scorer. |
 | `rollout` (`RolloutConfig`) | Sampling point, prompt/response token budgets, logprob mode, seed. |
 | `resources` (`MonarchConfig`) | Trainer/generator GPU counts, rollout workers, concurrency, device ids, optional co-location. |
 | `generator` (`VLLMConfig`) | The native vLLM generate server: URL, sampling mirror, server context, prefix caching. |
 | `weights` (`VLLMWeightConfig`) | Weight-transfer backend and dtype between trainer and generator. |
-| `schedule` (`SyncConfig`) | Strictly synchronous schedule marker and empty-step budget. |
+| `schedule` (`SyncConfig` \| `PipelinedConfig`) | Strictly synchronous steps, the on-policy DCP-save overlap (age 0), or the bounded age-one lookahead. |
 | `stability` (`StabilityConfig`) | Consistency-gate mode and thresholds (recipe must state them explicitly). |
 | `rollout_test` / `evaluation` | Optional frozen-policy preflight and periodic fixed-sample evaluation; `None` by default. |
 | `diagnostics` (`DiagnosticsConfig`) | Optional heavy artifacts; scalar metrics and sample identity are always recorded. |
 
-## Functional environment and rubric
+`num_prompts_per_step × group_size = train.global_batch_size` holds for every
+recipe. `train.steps` is the total optimizer-update target across runs;
+`RLResult.steps` counts updates committed by this invocation.
 
-The environment is functional, not class-based: a trusted dataset import path
-yields `Sample` records (messages plus metadata), and a trusted rollout function
-turns each sample into a single-turn completion. The rubric is a trusted reward
-function import path that scores each rollout. Both are plain
-`module:attribute` import paths validated against a strict pattern, so a recipe
-names its code explicitly and the resolved config records it.
+## Algorithms: GRPO and critic-free PPO
 
-`environment.max_turns` must be `1`: the environment is strictly single-turn in
-this release. Multi-turn loops, tool-use agent trajectories, and environment
-state are out of scope.
+`GRPOConfig` keeps the 1.2.0 semantics: group-relative advantages with
+`group_size >= 2`, `kl_coef=0`, and `loss_reduction="token_mean"`.
 
-`environment.dataset_mode` defaults to `stream`: each update consumes new prompts
-and resume skips the persisted unique-sample cursor. Explicit `fixed_batch`
-instead reuses one unique `num_prompts_per_step` batch with fresh rollouts on
-every update; resume does not skip that fixed set. `num_prompts_per_step ×
-group_size = train.global_batch_size`. Reusing prompts with fresh generations is
-not the same as replaying old completions off-policy. Fixed-batch mode is a
-train-fit/overfit diagnostic, and its preflight uses exactly the same batch size.
-The OpenMath `build_config()` selects 16 fixed prompts with 16 generations each;
-an independent held-out evaluation requires a disjoint set of problem IDs.
+`PPOConfig(name="ppo", advantage_estimator="batch_mean")` is the second typed
+algorithm arm. It is explicitly **critic-free**: one population mean/std
+baseline over the whole pre-DP train batch (ddof=0, scale
+`max(std, advantage_epsilon)`), no value model, no GAE, no value loss, and no
+KL reference fields. Untrainable groups are excluded before estimation so
+infrastructure failures never pollute the global baseline, and group-locally
+flat batches stay admissible when the batch has variance. The loss is the same
+shared upstream ratio + symmetric PPO clip used by GRPO; `PPOConfig` admits
+`group_size >= 1`.
+
+## Environments: function, message, gyms, and the environment actor
+
+- **Function environment** (`FunctionEnvConfig`): trusted dataset and rollout
+  import paths produce single-turn completions. `max_turns` must be `1`.
+- **Message environment** (`MessageEnvironmentConfig`): a trusted per-sibling
+  environment factory drives a bounded N-turn loop. `max_turns` is a strict
+  integer in `[1, 8]` (default 2; bool/float/string/out-of-range values are
+  validation errors). Later turns extend the same rollout through the
+  renderer's token bridge: one rollout is one continuous training sample in
+  which every assistant span keeps its original tokens, behavior logprobs and
+  loss mask, and environment/user deltas are masked. The validated public
+  recipes are the pinned two-turn calculator/GSM8K/local-search tools and the
+  IF gym's fixed one/three-turn conversations; arbitrary multi-turn or
+  tool-agent workflows are outside this release's validated support.
+- **RLGym** (`RLGymEnvironmentConfig`): a project-owned deterministic task gym
+  with five typed per-task configs (`arithmetic`, `search`,
+  `decimal_arithmetic`, `leg_counting`, `word_sorting`). Tasks are generated
+  programmatically from a seed — no external registry, download, or LLM judge.
+  `gym.size` must equal `algorithm.num_prompts_per_step`.
+- **IF gym** (`IFEnvironmentConfig`): deterministic instruction-following
+  tasks; see the dedicated section below.
+- **Environment actor** (`ActorEnvironmentConfig`): an explicit opt-in
+  (`workers >= 1`) that schedules message-environment sessions on a standalone
+  CPU actor mesh instead of inline in the rollout worker. Environment
+  lifecycle, timeouts, cancellation, and idempotent close are managed per
+  session; the trainer GPUs are never consumed. The default remains inline
+  with zero env mesh. RLGym paths are rejected on the actor arm.
+
+## Schedules: sync, age-0 DCP-save overlap, age-1 lookahead
+
+- `SyncConfig` (default): the strictly synchronous 1.2.0 transaction — every
+  committed optimizer update quiesces rollouts, publishes weights over NCCL,
+  verifies every replica, and closes a DCP checkpoint barrier.
+- `PipelinedConfig(max_policy_age=0, overlap="dcp_save")`: the on-policy
+  pipeline. The next batch's rollout overlaps only the previous commit's DCP
+  checkpoint save; training never overlaps a save and nothing is generated
+  under an unpublished policy.
+- `PipelinedConfig(max_policy_age=1, overlap="train")`: the bounded age-one
+  schedule. One committing batch plus exactly one lookahead rollout run in the
+  current train window; the aged batch is admitted only with the algorithm
+  arm's explicit `off_policy_correction="ppo_clip"` declaration, which states
+  that the already-validated PPO ratio/clip corrects aged batches — never a
+  new loss term. Per-rollout ages are verified at consumption; stale, future
+  or mixed-version batches fail loudly.
+
+This is not general asynchronous RL: no policy age beyond 1, no wait/drop
+stale-policy policies, no partial rollout, and no async weight transfer. The
+age-0 schedule is validated on real hardware for GRPO and PPO; the age-1
+schedule is validated on real hardware for PPO only (GRPO age-1 remains an
+offline contract). The public examples use `SyncConfig`; the pipeline is
+selected through the typed schedule config.
 
 ## Message, token, and logprob path
 
 RL is message-centric end to end. Prompts are rich TitanInfra messages; the
 `renderer` records the native family template (`kimi_vl`) and shares the native
-SFT prompt-rendering contract. Completion token IDs and behavior logprobs remain
-the original generated values: the training-sample bridge never reconstructs
-them from decoded text. Token budgets are enforced on both the training path (`train.seq_len` covers
+SFT prompt-rendering contract. Completion token IDs and behavior logprobs
+remain the original generated values: the training-sample bridge never
+reconstructs them from decoded text. In multi-turn rollouts each later turn is
+bridged through the renderer's EXTEND action, so historical assistant tokens
+occur exactly once and every turn carries one policy version. Token budgets are
+enforced on both the training path (`train.seq_len` covers
 `max_prompt_tokens + max_response_tokens`) and the server path (the vLLM server
 context must cover the same budget).
 
@@ -110,8 +167,8 @@ The only supported sampling point is `temperature=1, top_p=1, top_k=0` with
 processed logprobs, enforced identically on the rollout config and the vLLM
 server config. Token provenance is retained explicitly, and processed behavior
 logprobs are not assumed to be bitwise-identical to trainer-recomputed values;
-the optional ULP observer measures that difference. The GRPO loss is computed
-from training-side logits over the original tokens, with behavior logprobs,
+the optional ULP observer measures that difference. The loss is computed from
+training-side logits over the original tokens, with behavior logprobs,
 advantages, and loss masks aligned per token.
 
 ## Runtime: Monarch, vLLM, NCCL weights, and DCP transactions
@@ -126,43 +183,87 @@ The runtime has two sides on the same NCCL world:
   published version, and a born-fresh probe rollouts against the served weights
   before any behavior rollout is admitted at the new policy version.
 - **Generator side.** One single-GPU vLLM replica per generator GPU serves
-  rollouts through a native generate-server interface. In the default static
-  schedule, trainer and generator GPUs are disjoint sets.
+  rollouts through a native generate-server interface. Multi-turn sessions are
+  sticky: the first request of a session acquires a replica and later turns
+  reuse it. With `resources.rollout_workers > 1`, deterministic group routing
+  assigns each rollout group to one worker; worker errors never fail over. In
+  the default static schedule, trainer and generator GPUs are disjoint sets.
 - **Checkpoints.** Every committed update also writes a DCP checkpoint. Resume
   is designed as a committed barrier: `train.ckpt_interval` must be `1` and
-  `train.async_checkpoint` must be `"disabled"`. Resume compatibility remains a
-  validation boundary; two-rank to four-rank optimizer resharding is not supported.
+  `train.async_checkpoint` must be `"disabled"`. On resume the engine restores
+  model/optimizer/scheduler/RNG state, the run sidecar restores the data cursor
+  and counters, and the trainer re-publishes the committed version before new
+  rollouts. Resume compatibility remains a validation boundary; two-rank to
+  four-rank optimizer resharding is not supported.
+
+## Instruction-following gym (IFEval/MultiIF compatible)
+
+`titaninfra.rl.if_gym` provides deterministic, project-owned
+instruction-following tasks plus pinned adapters for the public IFEval and
+Multi-IF datasets:
+
+- **25 verifiable instruction IDs.** The checker registry covers every active
+  ID in the official IFEval registry (`keywords:*`, `language:*`,
+  `length_constraints:*`, `detectable_content:*`, `detectable_format:*`,
+  `combination:*`, `startend:*`, `change_case:*`, `punctuation:*`). Kwargs are
+  strictly validated; unknown IDs, malformed kwargs, verifier exceptions and
+  non-finite rewards fail loudly — they never become model-negative rewards.
+  The `language:response_language` check uses the lightweight `langdetect`
+  package with a fixed seed (install the `data` extra or `langdetect>=0.1.9`).
+- **Data sources.** Original builtin fixtures (single-turn and three-turn) ship
+  with the repository. The IFEval adapter pins revision
+  `966cd89545d6b6acfd7638bc708b98261ca58e84` (541 rows, Apache-2.0); the
+  Multi-IF adapter pins revision `0ab97ce0b45c7f57772e8ba2ac1616f4b00bd3aa`
+  (4,501 rows, **CC-BY-NC-2.0**). External rows are validated, never silently
+  filtered; train/held-out splits are deterministic by normalized-content
+  digest and never overlap. Multi-IF data is **not vendored** into this
+  repository — the adapter downloads the pinned revision at run time and its
+  non-commercial license applies to your use.
+- **Cumulative per-turn scoring.** Every assistant turn is scored against that
+  turn's own cumulative constraint list; the rollout scalar is the fraction of
+  satisfied constraint instances across attempted plus missing turns, with
+  per-turn pass fractions reported separately. Unattempted turns of partial
+  rollouts count as failed; infrastructure failures never receive rewards.
+- **Turn budget.** `IFGymConfig.source` selects the conversation shape:
+  `builtin_single`/`ifeval` run single-turn, `builtin_multi`/`multi_if` run
+  three-turn conversations under the bounded message environment.
 
 ## Support matrix
 
-This table is the supported scope of the 1.2.0 RL release, not a promise about
+This table is the supported scope of the 1.3.0 RL release, not a promise about
 other combinations:
 
 | Dimension | Supported in this release |
 |---|---|
-| Model | `kimi_k2_7/Kimi-VL-A3B` (pinned upstream configuration) |
+| Model | `kimi_k2_7/Kimi-VL-A3B` (pinned upstream configuration; the Kimi recipes are examples — the core APIs are model-agnostic, but no other model has a validated renderer/weight adapter) |
 | Parallelism | TP=PP=CP=1; EP=2 or EP=4 over FSDP |
 | Topology | Static disjoint trainer/generator GPUs by default; 4-trainer + 4-generator co-location is **opt-in** (`resources.colocate_generators=True`) |
-| Algorithm | Synchronous, single-turn GRPO |
+| Algorithms | Synchronous GRPO; critic-free PPO (`batch_mean`) — no actor-critic PPO, GAE, or value models |
+| Environments | Single-turn function env; bounded N-turn message env (`max_turns` 1–8) with the pinned two-turn tool recipes and IF-gym conversations; RLGym; IF gym; opt-in CPU environment actor |
+| Schedules | `SyncConfig`; `PipelinedConfig` age 0 `dcp_save`; age 1 `train` with `off_policy_correction="ppo_clip"` (real-machine validated for PPO; GRPO age-1 is an offline contract only) |
 | Optimizer | AdamW with fp32 master weights and fp32 optimizer state |
 | Loss | `kl_coef=0`, `loss_reduction="token_mean"` |
 | Sampling | `temperature=1`, `top_p=1`, `top_k=0` |
 | Consistency | `stability.mode="strict_native"` only |
-| Checkpoints | `ckpt_interval=1`, `async_checkpoint="disabled"` |
+| Checkpoints | `ckpt_interval=1`, `async_checkpoint="disabled"`, committed-barrier DCP resume |
 
-Anything else — multi-turn or agentic training, prefill/decode (PD)
-disaggregation, asynchronous RL schedules, other models, and other optimizers —
-is **outside this release's validated support**. Do not infer support from a
-successfully constructed config. We also do not promise any convergence speed or
-performance level; the public recipes are bounded configurations for exercising
-the contract.
+Anything else — actor-critic PPO, multi-turn expert replay, prefill/decode (PD)
+disaggregation, policy age beyond one, worker or generator failover, cross-node
+routing, LLM-judged rubrics, RLGym on the environment actor, arbitrary
+multi-turn/tool-agent workflows beyond the pinned recipes, other models, and
+other optimizers — is **outside this release's validated support**. Do not
+infer support from a successfully constructed config. We also do not promise
+any convergence speed or performance level; the public recipes are bounded
+configurations for exercising the contract.
 
 ## Expert replay (experimental, off by default)
 
 `GRPOConfig.expert_replay` captures and can replay the MoE routed-expert
 decisions vLLM returns, pinned to the `kimi_k2_7/Kimi-VL-A3B` architecture.
-This is strictly experimental, defaults to disabled, and requires prefix
-caching on the generator. Do not build production workflows on it.
+This is strictly experimental, defaults to disabled, is limited to single-turn
+synchronous GRPO, and requires prefix caching on the generator. It is rejected
+in combination with the message environments and the pipelined schedule. Do not
+build production workflows on it.
 
 ## Diagnostics boundaries
 

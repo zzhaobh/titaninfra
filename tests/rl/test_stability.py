@@ -233,10 +233,16 @@ def test_replay_rollout_retrains_saved_tokens_without_resampling():
     assert result.rewards == {"saved-g1": (1.0, 0.0)}
 
     # Replay never resamples: no rollout call, saved records reused verbatim.
+    # Admission attaches the controller-computed advantages to a copy of the
+    # saved group (exactly like a rolled-out step); the saved rollout records
+    # themselves — token ids and behavior logprobs — are reused verbatim.
     assert [e for e in services.events if e[0] == "rollout"] == []
     assert len(services.trainer.received_groups) == 1
     trained = services.trainer.received_groups[0]
-    assert trained[0] is saved_group
+    assert trained[0] is not saved_group
+    assert trained[0].group_id == saved_group.group_id
+    assert trained[0].rollouts is saved_group.rollouts
+    assert trained[0].advantages == (1.0, -1.0)  # mean 0.5, std 0.5, GRPO
     trained_tokens = [
         turn.completion.token_ids
         for group in trained

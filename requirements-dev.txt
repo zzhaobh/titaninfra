@@ -12,6 +12,9 @@ pytest-xdist>=3.5
 pylance>=0.20.0
 datasets>=2.14.0
 
+# Deterministic language identification for the IF instruction verifier
+langdetect>=0.1.9
+
 # Optional SFT renderer and Harmony oracles (importorskip-guarded)
 renderers>=0.2.0
 openai-harmony>=0.0.4

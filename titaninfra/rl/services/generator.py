@@ -8,8 +8,7 @@ with the fresh-server weight label ``"default"`` and version ``N`` pairs with
 transaction committed that label. This module is pure orchestration over the
 HTTP clients in ``titaninfra.rl.backends.vllm`` — it never imports Monarch,
 vllm, torch, torchtitan, torchstore or any external RL framework, and it
-never touches the weight
-update lifecycle (no ``init_transfer_engine`` / ``start_update`` /
+never touches the weight update lifecycle (no ``init_transfer_engine`` / ``start_update`` /
 ``update_weights`` / ``finish_update`` / ``reset_weights`` / ``compare`` and no
 ``finish_update`` method at all): labeling the weights is
 ``TrainerService.publish_weights``'s one official transaction, and finishing the

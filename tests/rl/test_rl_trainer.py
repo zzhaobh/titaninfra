@@ -223,6 +223,7 @@ from titaninfra.rl import (
     FunctionRubricConfig,
     GRPOConfig,
     MonarchConfig,
+    PipelinedConfig,
     RLConfig,
     RLResult,
     RLTrainer,
@@ -235,6 +236,7 @@ from titaninfra.rl import (
 from titaninfra.rl.controller import RunState, StepResult
 from titaninfra.rl.datasets.arithmetic import ArithmeticDataset
 from titaninfra.rl.diagnostics import summarize_rollout_groups
+from titaninfra.rl.pipelined import PipelineCommit
 from titaninfra.rl.types import (
     Completion,
     Rollout,
@@ -2410,3 +2412,941 @@ def test_evaluation_raw_records_never_land_in_training_rollouts_jsonl(tmp_path):
     lines = (Path(result.run_dir) / "rollouts.jsonl").read_text(encoding="utf-8").splitlines()
     assert len(lines) == _NUM_PROMPTS * _GROUP_SIZE
     assert all(json.loads(line)["group_id"].startswith("train-") for line in lines)
+
+# ---------------------------------------------------------------------------
+# On-policy pipeline schedule (PipelinedConfig): prepare/commit/wait loop
+#
+# The pipeline branch is gated on the schedule config TYPE. The facade drives
+# the runtime's prepare_step (returns a future) / commit_prepared (returns a
+# real PipelineCommit) / wait_checkpoint (returns the durable StepResult)
+# bridges in this exact order per committed update: commit -> start the next
+# prepare (never on the final update) -> await the current durable checkpoint
+# -> append the manifest entry -> await the next prepare. The first batch has
+# no previous commit to overlap with, so its prepare future is awaited before
+# the first commit (one "prepare_awaited" per batch, immediately after the
+# first "prepare" for batch 0). A manifest entry
+# never lands before wait_checkpoint succeeds; a failed next prepare still
+# lets the current commit become durable and recorded first; a failed durable
+# wait never re-awaits the in-flight next prepare (its cancellation is the
+# same failure, never a second fabricated exception). The SyncConfig branch
+# above is unchanged.
+# ---------------------------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class _PreparedToken:
+    """Opaque prepared-batch stand-in handed back to commit_prepared."""
+
+    index: int
+    samples: tuple
+
+
+class _FakePipelineFuture:
+    """Future-like handle returned by the pipeline runtime's prepare_step."""
+
+    def __init__(self, runtime, index: int, error=None):
+        self._runtime = runtime
+        self.index = index
+        self._error = error
+        self.result_calls = 0
+
+    def result(self, timeout=None):
+        self.result_calls += 1
+        self._runtime.events.append(("prepare_awaited", self.index))
+        if self._error is not None:
+            raise self._error
+        return _PreparedToken(self.index, self._runtime.received_sample_batches[self.index])
+
+
+class _FakePipelineRuntime:
+    """Fake runtime implementing the pinned pipeline bridge protocol.
+
+    ``step_results`` are the canned per-commit results, each wrapped in a
+    real :class:`PipelineCommit`; ``wait_checkpoint`` returns the commit's own
+    result unless ``wait_results`` overrides it (e.g. a save-failure
+    reconstruction), and asserts it received the exact issued commit object —
+    never a rebuilt one. ``prepare_errors`` raises from that index's future
+    ``.result()``. With ``record_rollouts`` the commit result carries real
+    rollout groups built from the actual batch, mirroring the runtime's
+    ``include_groups`` bridge.
+
+    Age-1 mirroring: ``commit_prepared`` accepts the opt-in
+    ``lookahead_samples`` keyword and records every call in
+    ``lookahead_calls``; on a COMMITTED optimizer update the lookahead rides
+    the commit as ``next_prepared`` (a token carrying the next commit index),
+    unless ``lookahead_errors`` fails it — then the commit carries
+    ``next_error`` instead, exactly like the real controller. A vacuous or
+    failed commit never produces a ``next_prepared``. Every prepared token
+    handed back to ``commit_prepared`` is recorded in ``received_prepared``
+    so tests can assert object identity across iterations.
+    """
+
+    def __init__(
+        self,
+        step_results,
+        *,
+        initial_state=None,
+        prepare_errors=None,
+        wait_results=None,
+        record_rollouts=False,
+        lookahead_errors=None,
+    ):
+        self._step_results = list(step_results)
+        self._prepare_errors = dict(prepare_errors or {})
+        self._wait_results = dict(wait_results or {})
+        self._lookahead_errors = dict(lookahead_errors or {})
+        self._record_rollouts = record_rollouts
+        self.initial_state = dict(_FRESH_STATE) if initial_state is None else initial_state
+        self.events: list[tuple] = []
+        self.close_calls = 0
+        self.received_sample_batches: list[tuple] = []
+        self.futures: list[_FakePipelineFuture] = []
+        self.commits: list[PipelineCommit] = []
+        self.waited_commits: list[PipelineCommit] = []
+        self.lookahead_calls: list[tuple[int, tuple]] = []
+        self.received_prepared: list = []
+        self._group_serial = 0
+
+    def _build_groups(self, samples, version):
+        groups = []
+        for sample in samples:
+            self._group_serial += 1
+            serial = self._group_serial
+            rollouts = []
+            for index in range(_GROUP_SIZE):
+                reward = 1.0 if index == 0 else 0.0
+                rollouts.append(
+                    Rollout(
+                        sample_id=sample.sample_id,
+                        policy_version=version,
+                        status=RolloutStatus.COMPLETED,
+                        turns=(
+                            Turn(
+                                completion=Completion(
+                                    token_ids=(7100 + version, 7200 + index, 7300 + serial),
+                                    behavior_logprobs=(-0.5, -1.5, -2.5),
+                                    finish_reason="stop",
+                                    policy_version=version,
+                                    request_id=f"pipe-req-{serial}-{index}",
+                                    rollout_id=f"pipe-ro-{serial}-{index}",
+                                    message={
+                                        "role": "assistant",
+                                        "content": f"pipe response {serial}-{index} " + "y" * 80,
+                                    },
+                                ),
+                                prompt_token_ids=(101, 202, 303),
+                            ),
+                        ),
+                        reward=RubricOutput(reward=reward),
+                    )
+                )
+            groups.append(
+                RolloutGroup(
+                    group_id=f"pipe-{serial}",
+                    sample_id=sample.sample_id,
+                    rollouts=tuple(rollouts),
+                )
+            )
+        return tuple(groups)
+
+    def prepare_step(self, samples):
+        index = len(self.received_sample_batches)
+        batch = tuple(samples)
+        self.received_sample_batches.append(batch)
+        self.events.append(("prepare", index, tuple(sample.sample_id for sample in batch)))
+        future = _FakePipelineFuture(self, index, error=self._prepare_errors.get(index))
+        self.futures.append(future)
+        return future
+
+    def commit_prepared(self, prepared, *, lookahead_samples=None):
+        index = prepared.index
+        self.events.append(("commit", index))
+        self.received_prepared.append(prepared)
+        if lookahead_samples is not None:
+            self.lookahead_calls.append((index, tuple(lookahead_samples)))
+        result = self._step_results[index]
+        if self._record_rollouts:
+            groups = self._build_groups(prepared.samples, result.committed_version)
+            result = dataclasses.replace(
+                result,
+                rollout_groups=groups,
+                rollout_metrics=summarize_rollout_groups(groups),
+                rewards={
+                    group.group_id: tuple(rollout.reward.reward for rollout in group.rollouts)
+                    for group in groups
+                },
+            )
+        pre_commit = (
+            result.committed_version - 1 if result.optimizer_updated else result.committed_version
+        )
+        next_prepared = None
+        next_error = None
+        if lookahead_samples is not None and result.state is RunState.COMMITTED:
+            error = self._lookahead_errors.get(index)
+            if error is not None:
+                next_error = error
+            elif result.optimizer_updated:
+                next_prepared = _PreparedToken(index + 1, tuple(lookahead_samples))
+        commit = PipelineCommit(
+            result=result,
+            pre_commit_version=pre_commit,
+            batch_serial=index + 1,
+            save_started_ns=10_000 + index if result.optimizer_updated else None,
+            next_prepared=next_prepared,
+            next_error=next_error,
+        )
+        self.commits.append(commit)
+        return commit
+
+    def wait_checkpoint(self, commit):
+        index = commit.batch_serial - 1
+        self.events.append(("wait", index))
+        if index >= len(self.commits) or commit is not self.commits[index]:
+            raise AssertionError(
+                "wait_checkpoint must receive the exact PipelineCommit the "
+                "runtime issued, never a rebuilt one"
+            )
+        self.waited_commits.append(commit)
+        override = self._wait_results.get(index)
+        if override is not None:
+            if (
+                self._record_rollouts
+                and override.rollout_groups is None
+                and commit.result.rollout_groups is not None
+            ):
+                # The real save-failure reconstruction keeps the resolved
+                # rollout evidence while dropping the install claims.
+                override = dataclasses.replace(
+                    override,
+                    rollout_groups=commit.result.rollout_groups,
+                    rollout_metrics=commit.result.rollout_metrics,
+                )
+            return override
+        return commit.result
+
+    def close(self):
+        self.close_calls += 1
+        self.events.append(("close",))
+
+
+def _pipeline_config(tmp_path: Path, **overrides) -> RLConfig:
+    overrides.setdefault("schedule", PipelinedConfig())
+    return _make_config(tmp_path, **overrides)
+
+
+def _event_names(runtime) -> list:
+    return [event[0] for event in runtime.events]
+
+
+def test_pipeline_loop_overlaps_the_next_prepare_with_the_durable_wait(tmp_path):
+    config = _pipeline_config(tmp_path)
+    runtime = _FakePipelineRuntime([_committed(1), _committed(2)])
+
+    result, factory = _run_trainer(config, runtime)
+
+    assert result.steps == 2
+    assert result.final_policy_version == 2
+    assert factory.calls == [(config, _HF_CKPT_PATH)]
+    # The exact pipeline order: the first prepare is awaited before the
+    # first commit (no previous commit exists to overlap it with); each next
+    # prepare STARTS before the current commit's durable wait (the DCP-save
+    # overlap), and its result is awaited only after the current step was
+    # recorded.
+    assert _event_names(runtime) == [
+        "prepare",
+        "prepare_awaited",
+        "commit",
+        "prepare",
+        "wait",
+        "prepare_awaited",
+        "commit",
+        "wait",
+        "close",
+    ]
+    assert runtime.events[0][1:] == (0, ("arith-0-0", "arith-0-1"))
+    assert runtime.events[3][1:] == (1, ("arith-0-2", "arith-0-3"))
+    # The final update never started another prepare.
+    assert len(runtime.received_sample_batches) == 2
+    # wait_checkpoint received the exact issued commit objects.
+    assert runtime.waited_commits == runtime.commits
+    assert runtime.close_calls == 1
+
+    manifest = json.loads(Path(result.manifest_path).read_text(encoding="utf-8"))
+    assert [record["state"] for record in manifest["step_results"]] == [
+        "committed",
+        "committed",
+    ]
+    assert [record["committed_version"] for record in manifest["step_results"]] == [1, 2]
+    assert manifest["totals"] == {"accepted": 8, "excluded": 0, "pending": 0}
+    assert manifest["failure_rate"] == 0.0
+
+
+def test_pipeline_final_update_never_prepares_another_batch(tmp_path):
+    config = _pipeline_config(tmp_path, train=_train(tmp_path, steps=1))
+    runtime = _FakePipelineRuntime([_committed(1)])
+
+    result, _ = _run_trainer(config, runtime)
+
+    assert result.steps == 1
+    assert _event_names(runtime) == ["prepare", "prepare_awaited", "commit", "wait", "close"]
+    assert len(runtime.received_sample_batches) == 1
+    assert runtime.futures[0].result_calls == 1
+
+
+def test_pipeline_manifest_entry_lands_only_after_the_durable_wait(tmp_path):
+    config = _pipeline_config(tmp_path)
+    save_failed = StepResult(
+        state=RunState.FAILED,
+        committed_version=0,
+        accepted=_GROUP_SIZE * _NUM_PROMPTS,
+        excluded=0,
+        pending=0,
+        optimizer_updated=False,
+        error="RuntimeError: dcp boom",
+    )
+    runtime = _FakePipelineRuntime(
+        [_committed(1), _committed(2)],
+        wait_results={0: save_failed},
+    )
+
+    with pytest.raises(RuntimeError, match="dcp boom"):
+        _run_trainer(config, runtime)
+
+    # The commit claimed COMMITTED v1, but the failed durable wait rewrote it:
+    # only the durable record entered the manifest.
+    assert runtime.commits[0].result.state is RunState.COMMITTED
+    manifest = json.loads((_only_run_dir(tmp_path) / "manifest.json").read_text(encoding="utf-8"))
+    (record,) = manifest["step_results"]
+    assert record["state"] == "failed"
+    assert record["committed_version"] == 0
+    assert record["optimizer_updated"] is False
+    assert "dcp boom" in record["error"]
+    assert manifest["failures"] == [{"index": 0, "error": record["error"]}]
+    # The next prepare was started before the wait... and never re-awaited
+    # after the failure: its cancellation is the same failure, never a second
+    # fabricated exception.
+    assert _event_names(runtime)[:4] == ["prepare", "prepare_awaited", "commit", "prepare"]
+    assert runtime.futures[1].result_calls == 0
+    assert runtime.close_calls == 1
+
+
+def test_pipeline_next_prepare_failure_is_raised_after_the_current_commit_is_recorded(tmp_path):
+    config = _pipeline_config(tmp_path)
+    runtime = _FakePipelineRuntime(
+        [_committed(1), _committed(2)],
+        prepare_errors={1: RuntimeError("rollout boom")},
+    )
+
+    with pytest.raises(RuntimeError, match="rollout boom"):
+        _run_trainer(config, runtime)
+
+    manifest = json.loads((_only_run_dir(tmp_path) / "manifest.json").read_text(encoding="utf-8"))
+    committed, failed = manifest["step_results"]
+    # The current commit was awaited and recorded BEFORE the prepare error
+    # propagated; the failed next prepare is the following step's record.
+    assert committed["state"] == "committed"
+    assert committed["committed_version"] == 1
+    assert failed["state"] == "failed"
+    assert failed["index"] == 1
+    assert failed["sample_ids"] == ["arith-0-2", "arith-0-3"]
+    assert "rollout boom" in failed["error"]
+    assert runtime.events.index(("wait", 0)) < runtime.events.index(("prepare_awaited", 1))
+    assert runtime.close_calls == 1
+
+
+def test_pipeline_failed_commit_starts_no_next_prepare(tmp_path):
+    config = _pipeline_config(tmp_path)
+    failed_commit = StepResult(
+        state=RunState.FAILED,
+        committed_version=0,
+        accepted=_GROUP_SIZE * _NUM_PROMPTS,
+        excluded=0,
+        pending=0,
+        optimizer_updated=False,
+        error="RuntimeError: probe boom",
+    )
+    runtime = _FakePipelineRuntime([failed_commit, _committed(2)])
+
+    with pytest.raises(RuntimeError, match="probe boom"):
+        _run_trainer(config, runtime)
+
+    # A commit whose transaction failed before the barrier never opens the
+    # gate: no next prepare was started.
+    assert _event_names(runtime) == ["prepare", "prepare_awaited", "commit", "wait", "close"]
+    manifest = json.loads((_only_run_dir(tmp_path) / "manifest.json").read_text(encoding="utf-8"))
+    (record,) = manifest["step_results"]
+    assert record["state"] == "failed"
+    assert "probe boom" in record["error"]
+    assert runtime.close_calls == 1
+
+
+def test_pipeline_empty_steps_do_not_count_toward_the_update_target(tmp_path):
+    config = _pipeline_config(tmp_path, train=_train(tmp_path, steps=1))
+    runtime = _FakePipelineRuntime([_empty_step(0), _committed(1)])
+
+    result, _ = _run_trainer(config, runtime)
+
+    assert result.steps == 1
+    assert result.final_policy_version == 1
+    assert _event_names(runtime) == [
+        "prepare",
+        "prepare_awaited",
+        "commit",
+        "prepare",
+        "wait",
+        "prepare_awaited",
+        "commit",
+        "wait",
+        "close",
+    ]
+    manifest = json.loads(Path(result.manifest_path).read_text(encoding="utf-8"))
+    assert [record["optimizer_updated"] for record in manifest["step_results"]] == [False, True]
+    assert manifest["totals"] == {"accepted": 4, "excluded": 4, "pending": 0}
+
+
+def test_pipeline_empty_step_budget_exhaustion_fails_loud(tmp_path):
+    config = _pipeline_config(
+        tmp_path,
+        train=_train(tmp_path, steps=1),
+        schedule=PipelinedConfig(max_consecutive_empty_steps=2),
+    )
+    runtime = _FakePipelineRuntime([_empty_step(0), _empty_step(0), _empty_step(0)])
+
+    with pytest.raises(RuntimeError, match="max_consecutive_empty_steps"):
+        _run_trainer(config, runtime)
+
+    manifest = json.loads((_only_run_dir(tmp_path) / "manifest.json").read_text(encoding="utf-8"))
+    assert len(manifest["step_results"]) == 3
+    assert all(record["optimizer_updated"] is False for record in manifest["step_results"])
+    assert "max_consecutive_empty_steps" in manifest["failures"][0]["error"]
+    assert runtime.close_calls == 1
+
+
+def test_pipeline_fixed_batch_reuses_one_materialized_batch(tmp_path):
+    config = _pipeline_config(
+        tmp_path,
+        environment=_environment(dataset_mode="fixed_batch"),
+    )
+    runtime = _FakePipelineRuntime([_committed(1), _committed(2)])
+
+    result, _ = _run_trainer(config, runtime)
+
+    assert result.steps == 2
+    batches = runtime.received_sample_batches
+    assert len(batches) == 2
+    assert batches[0] == batches[1]
+    expected = tuple(ArithmeticDataset.Config(seed=0, num_samples=16).build())[: config.algorithm.num_prompts_per_step]
+    assert batches[0] == expected
+
+
+def test_pipeline_resume_continues_from_the_persisted_cursor_and_serial(tmp_path):
+    config = _pipeline_config(tmp_path)  # steps=2 is the TOTAL update target
+    initial_state = {
+        "policy_version": 1,
+        "data_cursor": 3,
+        "step_serial": 3,
+        "totals": {"accepted": 4, "excluded": 0, "pending": 0},
+    }
+    runtime = _FakePipelineRuntime([_committed(2)], initial_state=initial_state)
+
+    result, _ = _run_trainer(config, runtime)
+
+    assert result.steps == 1
+    assert result.final_policy_version == 2
+    assert len(runtime.received_sample_batches) == 1
+    first_batch = runtime.received_sample_batches[0]
+    assert tuple(sample.sample_id for sample in first_batch) == ("arith-0-3", "arith-0-4")
+
+    manifest = json.loads(Path(result.manifest_path).read_text(encoding="utf-8"))
+    assert manifest["initial_policy_version"] == 1
+    assert manifest["initial_data_cursor"] == 3
+    assert [record["index"] for record in manifest["step_results"]] == [3]
+    assert manifest["step_results"][0]["committed_version"] == 2
+    assert manifest["totals"] == {"accepted": 8, "excluded": 0, "pending": 0}
+    assert runtime.close_calls == 1
+
+
+def test_pipeline_resume_already_complete_prepares_nothing(tmp_path):
+    _RECORDED_PULLS.clear()
+    recording_path = f"{__name__}:_RecordingDataset.Config"
+    config = _pipeline_config(tmp_path, dataset_path=recording_path)  # steps=2
+    initial_state = {
+        "policy_version": 2,
+        "data_cursor": 3,
+        "step_serial": 3,
+        "totals": {"accepted": 8, "excluded": 0, "pending": 0},
+    }
+    runtime = _FakePipelineRuntime([], initial_state=initial_state)
+
+    result, _ = _run_trainer(config, runtime)
+
+    assert result.steps == 0
+    assert result.final_policy_version == 2
+    assert _RECORDED_PULLS == []
+    assert runtime.received_sample_batches == []
+    assert runtime.events == [("close",)]
+    assert runtime.close_calls == 1
+
+    manifest = json.loads(Path(result.manifest_path).read_text(encoding="utf-8"))
+    assert manifest["initial_policy_version"] == 2
+    assert manifest["step_results"] == []
+    assert manifest["final_policy_version"] == 2
+
+
+def test_pipeline_count_closure_violation_fails_loud_and_closes_once(tmp_path):
+    config = _pipeline_config(tmp_path)
+    malformed = StepResult(
+        state=RunState.COMMITTED,
+        committed_version=1,
+        accepted=1,
+        excluded=0,
+        pending=0,
+        optimizer_updated=True,
+        error=None,
+    )
+    runtime = _FakePipelineRuntime([malformed, _committed(2)])
+
+    with pytest.raises(ValueError, match="count closure"):
+        _run_trainer(config, runtime)
+
+    manifest = json.loads((_only_run_dir(tmp_path) / "manifest.json").read_text(encoding="utf-8"))
+    # The malformed result never entered the totals; the failure is recorded.
+    assert manifest["totals"] == {"accepted": 0, "excluded": 0, "pending": 0}
+    assert "count closure" in manifest["failures"][0]["error"]
+    assert runtime.close_calls == 1
+
+
+def test_pipeline_wait_result_must_be_a_step_result(tmp_path):
+    config = _pipeline_config(tmp_path)
+    runtime = _FakePipelineRuntime([_committed(1)], wait_results={0: "not-a-result"})
+
+    with pytest.raises(TypeError, match="wait_checkpoint must return StepResult"):
+        _run_trainer(config, runtime)
+
+    assert runtime.close_calls == 1
+
+
+def test_pipeline_commit_must_be_a_pipeline_commit(tmp_path):
+    config = _pipeline_config(tmp_path, train=_train(tmp_path, steps=1))
+    runtime = _FakePipelineRuntime([_committed(1)])
+    runtime.commit_prepared = lambda prepared: object()
+
+    with pytest.raises(TypeError, match="commit_prepared must return PipelineCommit"):
+        _run_trainer(config, runtime)
+
+    assert runtime.close_calls == 1
+
+
+def test_pipeline_record_rollouts_appends_the_durable_step_evidence(tmp_path):
+    config = _pipeline_config(
+        tmp_path,
+        diagnostics=DiagnosticsConfig(record_rollouts=True),
+    )
+    runtime = _FakePipelineRuntime(
+        [_committed(1), _committed(2)],
+        record_rollouts=True,
+    )
+
+    result, _ = _run_trainer(config, runtime)
+
+    manifest = json.loads(Path(result.manifest_path).read_text(encoding="utf-8"))
+    train_ids = [
+        [sample.sample_id for sample in batch]
+        for batch in runtime.received_sample_batches
+    ]
+    for record in manifest["step_results"]:
+        assert record["sample_ids"] == train_ids[record["index"]]
+        assert record["rollout_metrics"]["num_groups"] == _NUM_PROMPTS
+        assert record["rollout_metrics"]["num_rollouts"] == _GROUP_SIZE * _NUM_PROMPTS
+        assert record["rewards"] != {}
+
+    lines = (Path(result.run_dir) / "rollouts.jsonl").read_text(encoding="utf-8").splitlines()
+    # 2 steps x 2 prompts x group_size 2 rollouts x 1 turn each.
+    assert len(lines) == 2 * _NUM_PROMPTS * _GROUP_SIZE
+    for line in lines:
+        record = json.loads(line)
+        assert record["group_id"].startswith("pipe-")
+        assert len(record["completion_token_ids"]) == 3
+        assert record["reward"] in (0.0, 1.0)
+
+
+def test_pipeline_zero_variance_warning_fires_at_the_threshold(tmp_path, caplog):
+    config = _pipeline_config(
+        tmp_path,
+        train=_train(tmp_path, steps=1),
+        schedule=PipelinedConfig(zero_variance_warning_threshold=2),
+    )
+    zero_variance = dataclasses.replace(
+        _empty_step(0),
+        rewards={"g1-0": (1.0, 1.0), "g1-1": (0.5, 0.5)},
+    )
+    runtime = _FakePipelineRuntime([zero_variance, zero_variance, _committed(1)])
+
+    with caplog.at_level("WARNING", logger="titaninfra.rl.trainer"):
+        result, _ = _run_trainer(config, runtime)
+
+    assert result.steps == 1
+    warnings = [
+        record
+        for record in caplog.records
+        if "too easy or insufficiently varied" in record.getMessage()
+    ]
+    assert len(warnings) == 1
+
+
+# ---------------------------------------------------------------------------
+# Age-1 pipeline schedule (PipelinedConfig max_policy_age=1): lookahead flow
+#
+# Gated on the schedule's ``max_policy_age == 1``. Per committed update the
+# facade takes the next batch's samples BEFORE the current commit and hands
+# them to ``commit_prepared(prepared, lookahead_samples=...)`` — the next
+# batch's rollout overlaps the current batch's optimizer update inside the
+# controller. The next iteration commits ``commit.next_prepared`` directly:
+# no ``prepare_step`` call happens for a lookahead batch, and the final
+# update never carries a lookahead. A vacuous step starts no lookahead, so
+# its ``next_prepared`` is None and the facade re-prepares the same next
+# samples through the public ``prepare_step`` bridge. A commit's
+# ``next_error`` (a failed lookahead) is raised only after the current
+# commit's durable wait succeeded and its manifest entry landed, attributed
+# to the next step's sample identity. The age-0 branch above is byte-for-byte
+# unchanged, and the manifest attaches ``policy_age`` only when the StepResult
+# carries one.
+# ---------------------------------------------------------------------------
+
+
+def _age1_config(tmp_path: Path, **overrides) -> RLConfig:
+    overrides.setdefault("schedule", PipelinedConfig(max_policy_age=1, overlap="train"))
+    overrides.setdefault("algorithm", _algorithm(off_policy_correction="ppo_clip"))
+    return _make_config(tmp_path, **overrides)
+
+
+def _aged(result: StepResult, age: int) -> StepResult:
+    """Attach the consumption-time policy age the real controller computes."""
+    return dataclasses.replace(result, policy_age=age)
+
+
+def test_age1_passes_the_lookahead_into_the_current_commit_and_uses_next_prepared(tmp_path):
+    config = _age1_config(tmp_path)
+    runtime = _FakePipelineRuntime([_aged(_committed(1), 0), _aged(_committed(2), 1)])
+
+    result, factory = _run_trainer(config, runtime)
+
+    assert result.steps == 2
+    assert result.final_policy_version == 2
+    assert factory.calls == [(config, _HF_CKPT_PATH)]
+    # The next batch rides the current commit: no prepare_step call exists
+    # for it, and the final update carries no lookahead.
+    assert _event_names(runtime) == [
+        "prepare",
+        "prepare_awaited",
+        "commit",
+        "wait",
+        "commit",
+        "wait",
+        "close",
+    ]
+    (lookahead_index, lookahead_samples) = runtime.lookahead_calls[0]
+    assert lookahead_index == 0
+    assert tuple(sample.sample_id for sample in lookahead_samples) == ("arith-0-2", "arith-0-3")
+    # The lookahead samples are the exact objects the drained next_prepared
+    # batch carries.
+    assert runtime.commits[0].next_prepared.samples == lookahead_samples
+    # The second commit received the exact next_prepared object issued by the
+    # first commit — never a rebuilt batch.
+    assert runtime.received_prepared[1] is runtime.commits[0].next_prepared
+    assert runtime.waited_commits == runtime.commits
+    assert runtime.close_calls == 1
+
+    manifest = json.loads(Path(result.manifest_path).read_text(encoding="utf-8"))
+    assert [record["state"] for record in manifest["step_results"]] == [
+        "committed",
+        "committed",
+    ]
+    assert [record["policy_age"] for record in manifest["step_results"]] == [0, 1]
+    assert [record["committed_version"] for record in manifest["step_results"]] == [1, 2]
+    assert manifest["totals"] == {"accepted": 8, "excluded": 0, "pending": 0}
+
+
+def test_age1_final_update_never_carries_a_lookahead(tmp_path):
+    config = _age1_config(tmp_path, train=_train(tmp_path, steps=1))
+    runtime = _FakePipelineRuntime([_aged(_committed(1), 0)])
+
+    result, _ = _run_trainer(config, runtime)
+
+    assert result.steps == 1
+    assert _event_names(runtime) == ["prepare", "prepare_awaited", "commit", "wait", "close"]
+    assert runtime.lookahead_calls == []
+    assert len(runtime.received_sample_batches) == 1
+    manifest = json.loads(Path(result.manifest_path).read_text(encoding="utf-8"))
+    assert [record["policy_age"] for record in manifest["step_results"]] == [0]
+
+
+def test_age1_vacuous_step_reprepares_the_same_next_samples_publicly(tmp_path):
+    config = _age1_config(tmp_path)
+    runtime = _FakePipelineRuntime(
+        [_aged(_empty_step(0), 0), _aged(_committed(1), 0), _aged(_committed(2), 1)]
+    )
+
+    result, _ = _run_trainer(config, runtime)
+
+    assert result.steps == 2
+    assert result.final_policy_version == 2
+    assert _event_names(runtime) == [
+        "prepare",
+        "prepare_awaited",
+        "commit",
+        "wait",
+        "prepare",
+        "prepare_awaited",
+        "commit",
+        "wait",
+        "commit",
+        "wait",
+        "close",
+    ]
+    # The vacuous commit consumed its lookahead request without rolling it
+    # out (next_prepared is None); the facade re-prepared the SAME next
+    # samples through the public bridge, then that batch's own commit carried
+    # the following lookahead.
+    assert [index for index, _ in runtime.lookahead_calls] == [0, 1]
+    vacuous_lookahead = runtime.lookahead_calls[0][1]
+    reprepare_batch = runtime.received_sample_batches[1]
+    assert tuple(sample.sample_id for sample in vacuous_lookahead) == (
+        "arith-0-2",
+        "arith-0-3",
+    )
+    assert reprepare_batch == vacuous_lookahead
+    assert runtime.received_prepared[2] is runtime.commits[1].next_prepared
+    manifest = json.loads(Path(result.manifest_path).read_text(encoding="utf-8"))
+    assert [record["policy_age"] for record in manifest["step_results"]] == [0, 0, 1]
+    assert [record["optimizer_updated"] for record in manifest["step_results"]] == [
+        False,
+        True,
+        True,
+    ]
+    assert runtime.close_calls == 1
+
+
+def test_age1_next_error_is_raised_after_the_current_commit_is_recorded(tmp_path):
+    config = _age1_config(tmp_path)
+    runtime = _FakePipelineRuntime(
+        [_aged(_committed(1), 0), _aged(_committed(2), 1)],
+        lookahead_errors={0: RuntimeError("lookahead boom")},
+    )
+
+    with pytest.raises(RuntimeError, match="lookahead boom"):
+        _run_trainer(config, runtime)
+
+    manifest = json.loads((_only_run_dir(tmp_path) / "manifest.json").read_text(encoding="utf-8"))
+    committed, failed = manifest["step_results"]
+    # The current commit became durable and was recorded BEFORE the lookahead
+    # failure propagated; the failure is attributed to the next step and its
+    # sample identity.
+    assert committed["state"] == "committed"
+    assert committed["committed_version"] == 1
+    assert committed["policy_age"] == 0
+    assert failed["state"] == "failed"
+    assert failed["index"] == 1
+    assert failed["sample_ids"] == ["arith-0-2", "arith-0-3"]
+    assert "lookahead boom" in failed["error"]
+    assert manifest["failures"] == [{"index": 1, "error": failed["error"]}]
+    # The failed lookahead never became a public prepare.
+    assert _event_names(runtime) == ["prepare", "prepare_awaited", "commit", "wait", "close"]
+    assert runtime.close_calls == 1
+
+
+def test_age1_failed_durable_wait_wins_over_the_lookahead_error(tmp_path):
+    config = _age1_config(tmp_path)
+    save_failed = StepResult(
+        state=RunState.FAILED,
+        committed_version=0,
+        accepted=_GROUP_SIZE * _NUM_PROMPTS,
+        excluded=0,
+        pending=0,
+        optimizer_updated=False,
+        error="RuntimeError: dcp boom",
+    )
+    runtime = _FakePipelineRuntime(
+        [_aged(_committed(1), 0), _aged(_committed(2), 1)],
+        wait_results={0: save_failed},
+        lookahead_errors={0: RuntimeError("lookahead boom")},
+    )
+
+    with pytest.raises(RuntimeError, match="dcp boom"):
+        _run_trainer(config, runtime)
+
+    manifest = json.loads((_only_run_dir(tmp_path) / "manifest.json").read_text(encoding="utf-8"))
+    (record,) = manifest["step_results"]
+    assert record["state"] == "failed"
+    assert record["committed_version"] == 0
+    assert "dcp boom" in record["error"]
+    assert "lookahead boom" not in json.dumps(manifest)
+    assert runtime.close_calls == 1
+
+
+def test_age1_lookahead_respects_the_empty_step_budget(tmp_path):
+    config = _age1_config(
+        tmp_path,
+        schedule=PipelinedConfig(
+            max_policy_age=1, overlap="train", max_consecutive_empty_steps=1
+        ),
+    )
+    runtime = _FakePipelineRuntime(
+        [_aged(_empty_step(0), 0), _aged(_empty_step(0), 0), _aged(_committed(1), 0)]
+    )
+
+    with pytest.raises(RuntimeError, match="max_consecutive_empty_steps"):
+        _run_trainer(config, runtime)
+
+    # The first (vacuous-bound) commit still carried a lookahead — the budget
+    # allowed one more empty step — but the second commit, whose vacuous
+    # outcome would exhaust the budget, carried none.
+    assert [index for index, _ in runtime.lookahead_calls] == [0]
+    manifest = json.loads((_only_run_dir(tmp_path) / "manifest.json").read_text(encoding="utf-8"))
+    assert len(manifest["step_results"]) == 2
+    assert "max_consecutive_empty_steps" in manifest["failures"][0]["error"]
+    assert runtime.close_calls == 1
+
+
+def test_age1_dataset_exhaustion_before_the_commit_is_deferred_and_attributed(tmp_path):
+    config = _age1_config(
+        tmp_path,
+        environment=_environment(dataset_kwargs={"seed": 0, "num_samples": 2}),
+    )
+    runtime = _FakePipelineRuntime([_aged(_committed(1), 0), _aged(_committed(2), 1)])
+
+    with pytest.raises(RuntimeError, match="exhausted"):
+        _run_trainer(config, runtime)
+
+    manifest = json.loads((_only_run_dir(tmp_path) / "manifest.json").read_text(encoding="utf-8"))
+    committed, failed = manifest["step_results"]
+    # The current commit still became durable and was recorded first; the
+    # next batch's sampling failure is attributed to the next step. No
+    # lookahead was passed — the samples never existed.
+    assert committed["state"] == "committed"
+    assert failed["state"] == "failed"
+    assert failed["index"] == 1
+    assert "exhausted" in failed["error"]
+    assert runtime.lookahead_calls == []
+    assert _event_names(runtime) == ["prepare", "prepare_awaited", "commit", "wait", "close"]
+    assert runtime.close_calls == 1
+
+
+def test_age1_record_rollouts_appends_the_lookahead_step_evidence(tmp_path):
+    config = _age1_config(
+        tmp_path,
+        diagnostics=DiagnosticsConfig(record_rollouts=True),
+    )
+    runtime = _FakePipelineRuntime(
+        [_aged(_committed(1), 0), _aged(_committed(2), 1)],
+        record_rollouts=True,
+    )
+
+    result, _ = _run_trainer(config, runtime)
+
+    manifest = json.loads(Path(result.manifest_path).read_text(encoding="utf-8"))
+    # The manifest's sample identity for the lookahead step is the batch that
+    # rode the previous commit, and the raw rollout records align with it.
+    lookahead_samples = runtime.commits[0].next_prepared.samples
+    assert manifest["step_results"][1]["sample_ids"] == [
+        sample.sample_id for sample in lookahead_samples
+    ]
+    for record in manifest["step_results"]:
+        assert record["rollout_metrics"]["num_rollouts"] == _GROUP_SIZE * _NUM_PROMPTS
+        assert record["rewards"] != {}
+        assert "policy_age" in record
+
+    lines = (Path(result.run_dir) / "rollouts.jsonl").read_text(encoding="utf-8").splitlines()
+    # 2 steps x 2 prompts x group_size 2 rollouts x 1 turn each.
+    assert len(lines) == 2 * _NUM_PROMPTS * _GROUP_SIZE
+    for line in lines:
+        record = json.loads(line)
+        assert record["group_id"].startswith("pipe-")
+    assert runtime.close_calls == 1
+
+
+def test_age1_fixed_batch_reuses_one_materialized_batch_as_the_lookahead(tmp_path):
+    config = _age1_config(
+        tmp_path,
+        environment=_environment(dataset_mode="fixed_batch"),
+    )
+    runtime = _FakePipelineRuntime([_aged(_committed(1), 0), _aged(_committed(2), 1)])
+
+    result, _ = _run_trainer(config, runtime)
+
+    assert result.steps == 2
+    (lookahead_index, lookahead_samples) = runtime.lookahead_calls[0]
+    assert lookahead_index == 0
+    assert lookahead_samples == runtime.received_sample_batches[0]
+    assert runtime.received_prepared[1] is runtime.commits[0].next_prepared
+
+
+def test_age1_resume_continues_from_the_persisted_cursor_and_serial(tmp_path):
+    config = _age1_config(tmp_path)  # steps=2 is the TOTAL update target
+    initial_state = {
+        "policy_version": 1,
+        "data_cursor": 3,
+        "step_serial": 3,
+        "totals": {"accepted": 4, "excluded": 0, "pending": 0},
+    }
+    runtime = _FakePipelineRuntime([_aged(_committed(2), 0)], initial_state=initial_state)
+
+    result, _ = _run_trainer(config, runtime)
+
+    assert result.steps == 1
+    assert result.final_policy_version == 2
+    # A resumed run's first batch is a public prepare at age 0; the final
+    # (only) update of the phase carries no lookahead.
+    assert _event_names(runtime) == ["prepare", "prepare_awaited", "commit", "wait", "close"]
+    assert runtime.lookahead_calls == []
+    first_batch = runtime.received_sample_batches[0]
+    assert tuple(sample.sample_id for sample in first_batch) == ("arith-0-3", "arith-0-4")
+
+    manifest = json.loads(Path(result.manifest_path).read_text(encoding="utf-8"))
+    assert manifest["initial_policy_version"] == 1
+    assert manifest["initial_data_cursor"] == 3
+    assert [record["index"] for record in manifest["step_results"]] == [3]
+    assert manifest["step_results"][0]["policy_age"] == 0
+    assert manifest["totals"] == {"accepted": 8, "excluded": 0, "pending": 0}
+    assert runtime.close_calls == 1
+
+
+def test_sync_manifest_records_never_carry_policy_age(tmp_path):
+    config = _make_config(tmp_path)  # SyncConfig
+    runtime = _FakeRuntime([_committed(1), _committed(2)])
+
+    result, _ = _run_trainer(config, runtime)
+
+    manifest = json.loads(Path(result.manifest_path).read_text(encoding="utf-8"))
+    assert len(manifest["step_results"]) == 2
+    for record in manifest["step_results"]:
+        assert "policy_age" not in record
+
+
+def test_pipeline_age0_manifest_omits_policy_age_when_the_runtime_attaches_none(tmp_path):
+    """The facade writes ``policy_age`` only when the StepResult carries one:
+    a runtime that leaves it None (every pre-age-1 producer) keeps the
+    manifest byte-identical."""
+    config = _pipeline_config(tmp_path)
+    runtime = _FakePipelineRuntime([_committed(1), _committed(2)])
+
+    result, _ = _run_trainer(config, runtime)
+
+    manifest = json.loads(Path(result.manifest_path).read_text(encoding="utf-8"))
+    assert len(manifest["step_results"]) == 2
+    for record in manifest["step_results"]:
+        assert "policy_age" not in record
+
+
+def test_sync_branch_never_touches_the_pipeline_bridges(tmp_path):
+    """A SyncConfig recipe on a runtime WITHOUT the pipeline bridges runs the
+    legacy loop unchanged — the pipeline branch is gated on the schedule type.
+    """
+    config = _make_config(tmp_path)  # SyncConfig
+    runtime = _FakeRuntime([_committed(1), _committed(2)])
+    assert not hasattr(runtime, "prepare_step")
+
+    result, _ = _run_trainer(config, runtime)
+
+    assert result.steps == 2
+    assert [event[0] for event in runtime.events] == ["run_step", "run_step", "close"]

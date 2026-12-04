@@ -13,6 +13,10 @@ Topology (single node, one host):
 
 * rollout worker mesh — CPU procs on the controller host (upstream
   ``spawn_cpu_procs``), sized by ``resources.rollout_workers``;
+* environment mesh — only for an ``ActorEnvironmentConfig`` recipe: the
+  config's ``workers`` CPU procs hosting the environment actor, spawned
+  before the rollout actor that holds its handle; inline recipes spawn no
+  env mesh at all;
 * trainer mesh — ``resources.trainer_gpus`` GPU procs;
 * generator mesh — ``resources.generator_gpus`` GPU procs (P2: one
   generator).
@@ -28,12 +32,18 @@ controller (``torchtitan.rl.actors.system`` / ``torchtitan.rl.controller`` /
 :titaninfra.rl.controller.SyncController`, driven through thin endpoint
 adapters.
 
-All three actors are spawned with picklable factories (see
+All actors are spawned with picklable factories (see
 ``titaninfra.rl.actors.monarch``): the multi-rank trainer actor builds its
 ``TrainerService`` per rank, the generator factory builds the
 ``(GeneratorService, VLLMServerProcess)`` pair on the generator rank (the
-server process owns locks and is never shipped across the boundary), and the
-rollout factory receives the generator actor handle as a spawn keyword. After
+server process owns locks and is never shipped across the boundary), the
+rollout factory receives the generator actor handle as a spawn keyword, and
+— for an ``ActorEnvironmentConfig`` recipe only — the environment factory
+builds the ``EnvironmentSessionService`` on the env rank (resolving the
+trusted ``environment.factory`` there) while the rollout factory receives
+the environment actor handle and the configured ``workers`` count as spawn
+keywords, so a rollout-side client can pin each session to one environment
+worker without guessing the mesh shape. After
 the spawns the runtime brings the services up explicitly — trainer
 ``initialize`` (fan-out: engine init is a mesh-wide collective) and generator
 ``start`` (fan-out: vLLM server up plus born evidence). The runtime reads the
@@ -43,11 +53,15 @@ controller receives that same initial state.
 
 Monarch messaging shapes are honored, never flattened silently: ``.call``
 fans out and awaits to a ``ValueMesh`` (the trainer's version/receipt is read
-off rank 0 via ``.get(0)`` after full-rank participation), while the
-single-actor rollout/generator seams address a deterministic rank-0 slice
-with ``call_one`` and see bare domain values. P2 runs exactly one rollout
-worker (``resources.rollout_workers != 1`` is a loud ``NotImplementedError``:
-fan-out would duplicate every group instead of routing it).
+off rank 0 via ``.get(0)`` after full-rank participation), the generator seam
+addresses a deterministic rank-0 slice with ``call_one`` and sees bare domain
+values, and the rollout seam is a
+:class:`~titaninfra.rl.services.rollout_router.RolloutGroupRouter` that routes
+each controller group to exactly one rollout rank by the group id's trailing
+index (``index % resources.rollout_workers``) with ``run_group.call_one``; a
+fan-out there would duplicate every group on every rank. The rollout mesh is
+one Monarch mesh with ``resources.rollout_workers`` procs, owned and closed as
+one object.
 
 No reward, sampling, loss, checkpointing or routing logic lives here — this
 module only moves bytes of orchestration; every domain decision stays in the
@@ -67,13 +81,29 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from titaninfra.rl.backends.vllm.config import DEFAULT_SERVER_MAX_MODEL_LEN
-from titaninfra.rl.config import RLConfig, ScheduleMode, VLLMConfig
-from titaninfra.rl.controller import SyncController
+from titaninfra.rl.config import (
+    ActorEnvironmentConfig,
+    FunctionRubricConfig,
+    MessageEnvironmentConfig,
+    PipelinedConfig,
+    RLConfig,
+    ScheduleMode,
+    VLLMConfig,
+)
+from titaninfra.rl.controller import ControllerStateError, SyncController
 from titaninfra.rl.expert_replay import ExpertReplayConfig
+from titaninfra.rl.pipelined import PipelinedController
+from titaninfra.rl.rubrics.composed import (
+    ComposedRewardFn,
+    GroupRewardFn,
+    ResolvedGroupTerm,
+    ResolvedRewardTerm,
+)
 from titaninfra.rl.train_metrics import combine_rank_metrics
 from titaninfra.rl.types import Sample
 
 __all__ = [
+    "EnvironmentActorFactory",
     "GeneratorServiceFactory",
     "MonarchRuntime",
     "RolloutServiceFactory",
@@ -102,6 +132,17 @@ variable opts in. The co-located schedule runs one trainer rank and one
 vLLM server on the same card, so both GPU roles carry it. It is shared by
 every role's bootstrap env and the vLLM server launch contract so the two
 sides can never drift apart.
+"""
+
+_PIPELINE_SYNC_API_REFUSAL = (
+    "the pipelined runtime does not run synchronous steps: drive the "
+    "on-policy pipeline through prepare_step/commit_prepared/wait_checkpoint"
+)
+"""Refusal text for a direct ``run_step`` on a pipelined runtime.
+
+Mirrors the ``PipelinedController`` refusal so the error names the pipeline
+operations regardless of whether the call is rejected at the runtime bridge
+or inside the controller.
 """
 
 
@@ -194,6 +235,15 @@ _TEARDOWN_GRACE_SECONDS = 5.0
 The teardown bounds itself to the shutdown budget through a shared deadline;
 this grace only covers a loop so stuck it cannot even start the coroutine, and
 is never reached on the cooperative path.
+"""
+
+_CONTROLLER_CLOSE_FLOOR_SECONDS = 0.1
+"""Floor for the controller-close share of the one shutdown budget.
+
+An already-spent budget still hands the controller's ``aclose`` this small
+positive timeout so it can cancel-and-abandon its in-flight work instead of
+raising on a non-positive one; it never extends a healthy close, which is
+bounded by the real remaining budget.
 """
 
 
@@ -381,14 +431,61 @@ def _generator_configs(config: RLConfig) -> tuple[VLLMConfig, ...]:
     )
 
 
+def _resolve_rubric_callables(config: RLConfig) -> tuple[Any, Any]:
+    """Resolve the recipe's rubric into ``(reward_fn, group_reward_fn)``.
+
+    A legacy :class:`FunctionRubricConfig` keeps the exact existing
+    resolution — the trusted ``rubric.fn`` callable and no group callable. A
+    composite rubric resolves every trusted term path on the rollout worker:
+    per-sibling terms build a :class:`ComposedRewardFn` (``None`` when only
+    the group term is configured), and the group term builds a
+    :class:`GroupRewardFn` carrying the per-sibling weight sum (``None`` when
+    no group term is configured).
+    """
+    rubric = config.rubric
+    if isinstance(rubric, FunctionRubricConfig):
+        return _resolve_trusted_path(rubric.fn, what="rubric.fn"), None
+    terms = tuple(
+        ResolvedRewardTerm(
+            path=term.fn,
+            fn=_resolve_trusted_path(term.fn, what=f"rubric.terms[{index}].fn"),
+            weight=term.weight,
+        )
+        for index, term in enumerate(rubric.terms)
+    )
+    reward_fn = ComposedRewardFn(terms) if terms else None
+    group_fn = None
+    if rubric.group is not None:
+        group = ResolvedGroupTerm(
+            path=rubric.group.fn,
+            fn=_resolve_trusted_path(rubric.group.fn, what="rubric.group.fn"),
+            weight=rubric.group.weight,
+        )
+        group_fn = GroupRewardFn(group=group, term_weight_sum=sum(term.weight for term in terms))
+    return reward_fn, group_fn
+
+
 @dataclasses.dataclass(frozen=True, slots=True)
 class RolloutServiceFactory:
     """Picklable spawn argument of the ``RolloutWorkerActor``.
 
     Builds the per-rank ``RolloutService``: the renderer is constructed from
     the pinned HF snapshot on the worker rank, the trusted rollout/reward
-    paths resolve there, and the generator arrives as the actor's
-    ``generator`` keyword (wrapped in the rollout-side client by the actor).
+    (or message-environment factory/reward) paths resolve there, and the
+    generator arrives as the actor's ``generator`` keyword (wrapped in the
+    rollout-side client by the actor). The rubric resolves through
+    :func:`_resolve_rubric_callables` — a legacy function rubric keeps its
+    single ``reward_fn`` and no group callable, a composite rubric wires
+    ``ComposedRewardFn`` / ``GroupRewardFn`` — identically for the function
+    and message environment branches.
+
+    Environment actor mode (``ActorEnvironmentConfig``) requires the
+    ``environment`` keyword — the shared rollout-side session client the
+    actor wrapped from the env actor handle — and builds one fresh
+    ``ActorMessageEnv`` adapter per sibling over it; the trusted
+    ``environment.factory`` is NOT resolved here (it resolves on the env
+    worker inside ``EnvironmentActorFactory.build``). Inline modes reject a
+    non-``None`` ``environment`` as a wiring error.
     """
 
     config: RLConfig
@@ -398,16 +495,64 @@ class RolloutServiceFactory:
         _require_ckpt_path(self.hf_ckpt_path)
         _resolve_renderer_family(self.config)
 
-    def build(self, *, generator: Any) -> Any:
+    def build(self, *, generator: Any, environment: Any | None = None) -> Any:
         from titaninfra.rl.services.rollout import RolloutService
 
+        environment_config = self.config.environment
+        actor_mode = isinstance(environment_config, ActorEnvironmentConfig)
+        if actor_mode and environment is None:
+            raise ValueError(
+                "actor environment mode requires the environment actor handle "
+                "(pass environment=<actor mesh> at spawn time)"
+            )
+        if not actor_mode and environment is not None:
+            raise ValueError(
+                "an inline environment does not accept the environment actor "
+                "handle; only ActorEnvironmentConfig spawns an environment actor"
+            )
         renderer = _build_renderer(
             self.hf_ckpt_path,
             model_family=self.config.model.family,
             renderer_family=_resolve_renderer_family(self.config),
         )
+        if actor_mode:
+            from titaninfra.rl.environments.actor import ActorMessageEnv
+
+            def environment_factory() -> Any:
+                # One fresh adapter per sibling over the one shared client;
+                # the rollout service binds the sibling root request id.
+                return ActorMessageEnv(environment)
+
+            reward_fn, group_reward_fn = _resolve_rubric_callables(self.config)
+            return RolloutService(
+                renderer,
+                generator,
+                None,
+                reward_fn,
+                config=environment_config,
+                max_concurrent_rollouts=self.config.resources.max_concurrent_rollouts,
+                max_prompt_tokens=self.config.rollout.max_prompt_tokens,
+                environment_factory=environment_factory,
+                group_reward_fn=group_reward_fn,
+            )
+        if isinstance(environment_config, MessageEnvironmentConfig):
+            environment_factory = _resolve_trusted_path(
+                environment_config.factory, what="environment.factory"
+            )
+            reward_fn, group_reward_fn = _resolve_rubric_callables(self.config)
+            return RolloutService(
+                renderer,
+                generator,
+                None,
+                reward_fn,
+                config=environment_config,
+                max_concurrent_rollouts=self.config.resources.max_concurrent_rollouts,
+                max_prompt_tokens=self.config.rollout.max_prompt_tokens,
+                environment_factory=environment_factory,
+                group_reward_fn=group_reward_fn,
+            )
         rollout_fn = _resolve_trusted_path(self.config.environment.rollout_fn, what="environment.rollout_fn")
-        reward_fn = _resolve_trusted_path(self.config.rubric.fn, what="rubric.fn")
+        reward_fn, group_reward_fn = _resolve_rubric_callables(self.config)
         return RolloutService(
             renderer,
             generator,
@@ -416,7 +561,43 @@ class RolloutServiceFactory:
             config=self.config.environment,
             max_concurrent_rollouts=self.config.resources.max_concurrent_rollouts,
             max_prompt_tokens=self.config.rollout.max_prompt_tokens,
+            group_reward_fn=group_reward_fn,
         )
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class EnvironmentActorFactory:
+    """Picklable spawn argument of the ``EnvironmentActor``.
+
+    Carries only the frozen recipe; the single env rank unpickles it and
+    builds its own ``EnvironmentSessionService`` via :meth:`build`. The
+    trusted ``environment.factory`` resolves HERE — on the env worker —
+    never in the rollout worker, so the rollout side only ever holds the
+    actor handle.
+    """
+
+    config: RLConfig
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.config.environment, ActorEnvironmentConfig):
+            raise ValueError(
+                "EnvironmentActorFactory requires an ActorEnvironmentConfig "
+                f"environment, got {type(self.config.environment).__name__}"
+            )
+
+    def build(self) -> Any:
+        from titaninfra.rl.services.environment import EnvironmentSessionService
+
+        environment = self.config.environment
+        if not isinstance(environment, ActorEnvironmentConfig):
+            # Unreachable through __post_init__; kept as a loud guard against
+            # a hand-built clone drifting from the validated shape.
+            raise ValueError(
+                "EnvironmentActorFactory requires an ActorEnvironmentConfig "
+                f"environment, got {type(environment).__name__}"
+            )
+        factory = _resolve_trusted_path(environment.factory, what="environment.factory")
+        return EnvironmentSessionService(factory)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -487,10 +668,9 @@ def _default_generator_server_spec(
 ) -> tuple[tuple[str, ...], int, tuple[tuple[str, str], ...]]:
     """Default dev-mode ``vllm serve`` launch spec for the P2 generator.
 
-    Mirrors ``scripts/gpu_tests/rl/vllm_process_live.py`` (flags read from
-    the locked vLLM 0.33.1 node build); the pinned HF snapshot doubles as
-    the served model path and the client ``base_url`` port as the server
-    port. The CUDA mask is NOT set here — it comes from the generator proc
+    The flags follow the locked vLLM 0.33.1 server build; the pinned HF
+    snapshot doubles as the served model path and the client ``base_url``
+    port as the server port. The CUDA mask is NOT set here — it comes from the generator proc
     mesh's bootstrap env, and the server subprocess inherits it. Co-located
     runs additionally set ``NCCL_MULTI_RANK_GPU_ENABLE=1`` on this launch
     contract (the same switch as the role bootstrap envs): the server joins
@@ -663,13 +843,10 @@ async def _default_setup_elastic_env(mesh: Any) -> None:
 # deterministic. The trainer keeps the ``.call`` fan-out (every rank runs the
 # FSDP/EP collectives inside ``train``/``publish_weights``) and takes the
 # version/receipt/release mapping off rank 0, exactly like torchtitan's
-# ``_get_rank_0_value(...).get(0)``. The single-actor rollout/generator seams
-# address rank 0 deterministically and never touch a ValueMesh.
-
-
-def _rank0(actor: Any) -> Any:
-    """Deterministic rank-0 view of an actor mesh (upstream ``ServiceHandle.rank0``)."""
-    return actor.flatten("rank").slice(rank=0)
+# ``_get_rank_0_value(...).get(0)``. The rollout seam is the multi-rank
+# ``RolloutGroupRouter`` (one deterministic rank slice per group), and the
+# generator seam addresses a deterministic rank-0 slice; neither touches a
+# ValueMesh on the data plane.
 
 
 class _TrainerServiceAdapter:
@@ -739,21 +916,6 @@ class _TrainerServiceAdapter:
         """
         result_mesh = await self._actor.release_unused_memory.call()
         return result_mesh.get(0)
-
-
-class _RolloutServiceAdapter:
-    """``SyncController`` rollout seam over the single RolloutWorkerActor.
-
-    P2 runs exactly one rollout worker (``rollout_workers != 1`` is refused
-    in ``MonarchRuntime._start``); the call addresses rank 0 via ``call_one``
-    and the bare ``RolloutGroup`` is what the controller validates.
-    """
-
-    def __init__(self, actor: Any) -> None:
-        self._rank0 = _rank0(actor)
-
-    async def run_group(self, sample: Any, group_id: str, group_size: int, policy_version: int) -> Any:
-        return await self._rank0.run_group.call_one(sample, group_id, group_size, policy_version)
 
 
 class _GeneratorServiceAdapter:
@@ -844,7 +1006,9 @@ class MonarchRuntime:
     optimizer or the weight-swap path), sharing the ``_step_lock``
     serialization. :meth:`close` is synchronous and idempotent, bounded by
     ``resources.shutdown_timeout_seconds``: drain the actors (consumers
-    first: rollout, generator, trainer), then — in ``finally``, so a wedged
+    first: rollout, environment, generator, trainer — the environment actor
+    closes before the generators so no new session can race its
+    ``close_all_sessions`` sweep), then — in ``finally``, so a wedged
     actor close cannot skip it — stop every mesh through :func:`stop_meshes`
     with per-mesh error isolation, and stop only the loop the runtime owns.
     One overall budget covers the whole teardown (never a per-actor/per-mesh
@@ -853,10 +1017,16 @@ class MonarchRuntime:
     never raised.
 
     Keyword-only seams (``device_ids``, ``spawn_rollout_mesh``,
-    ``spawn_gpu_meshes``, ``setup_elastic_env``, ``controller_factory``,
-    ``loop``) are internal test hooks, not a user plugin API. ``device_ids``
-    overrides the recipe's ``resources.device_ids``; when both are unset the
-    plan is the zero-based range.
+    ``spawn_env_mesh``, ``spawn_gpu_meshes``, ``setup_elastic_env``,
+    ``controller_factory``, ``loop``) are internal test hooks, not a user
+    plugin API. ``device_ids`` overrides the recipe's
+    ``resources.device_ids``; when both are unset the plan is the zero-based
+    range. ``spawn_env_mesh`` is consulted only for an
+    :class:`~titaninfra.rl.config.ActorEnvironmentConfig` recipe: the
+    environment actor runs on its own CPU mesh sized by the config's
+    ``workers``, spawned before the rollout actor that holds its handle; the
+    same count is passed to that actor as ``environment_workers``. An inline
+    recipe spawns no env mesh and passes neither the handle nor a count.
     """
 
     def __init__(
@@ -866,6 +1036,7 @@ class MonarchRuntime:
         *,
         device_ids: Sequence[str] | None = None,
         spawn_rollout_mesh: Callable[[int], Any] | None = None,
+        spawn_env_mesh: Callable[[int], Any] | None = None,
         spawn_gpu_meshes: Callable[[list[str]], tuple[Any, list[Any]]] | None = None,
         setup_elastic_env: Callable[[Any], Awaitable[None]] | None = None,
         controller_factory: Callable[[Any, Any, Any, Any], Any] | None = None,
@@ -887,6 +1058,7 @@ class MonarchRuntime:
         else:
             self._explicit_device_ids = None
         self._spawn_rollout_mesh = spawn_rollout_mesh
+        self._spawn_env_mesh = spawn_env_mesh
         self._spawn_gpu_meshes = spawn_gpu_meshes
         self._setup_elastic_env = setup_elastic_env
         self._controller_factory = controller_factory
@@ -900,10 +1072,12 @@ class MonarchRuntime:
         self._start_future: concurrent.futures.Future[Any] | None = None
 
         self._rollout_mesh: Any | None = None
+        self._environment_mesh: Any | None = None
         self._trainer_mesh: Any | None = None
         self._generator_meshes: list[Any] = []
         self._rollout_actors: list[Any] = []
         self._generator_actors: list[Any] = []
+        self._environment_actor: Any | None = None
         self._trainer_actor: Any | None = None
         self._controller: Any | None = None
 
@@ -949,7 +1123,74 @@ class MonarchRuntime:
         """
         if self._closed:
             raise RuntimeError("MonarchRuntime is closed; run_step is refused")
+        if isinstance(self._config.schedule, PipelinedConfig):
+            raise ControllerStateError(_PIPELINE_SYNC_API_REFUSAL)
         return self._submit(self._run_step_async(samples)).result()
+
+    def prepare_step(self, samples: Sequence[Sample]) -> Any:
+        """Start one pipelined prepare on the runtime's event loop.
+
+        Returns the ``concurrent.futures.Future`` of the controller's
+        ``prepare_step`` coroutine: the caller overlaps it with the previous
+        commit's durable wait and awaits it with ``.result()``. This is the
+        only non-blocking bridge — the concurrency between this prepare and
+        the previous commit's deferred save IS the pipeline — and it is
+        refused on a synchronous schedule, where no such operation exists.
+        ``include_groups`` is bridged from ``config.diagnostics.record_rollouts``
+        exactly like ``run_step``.
+        """
+        if self._closed:
+            raise RuntimeError("MonarchRuntime is closed; prepare_step is refused")
+        self._require_pipelined_schedule("prepare_step")
+        if self._config.diagnostics.record_rollouts:
+            return self._submit(self._controller.prepare_step(samples, include_groups=True))
+        # Legacy shape, mirroring ``_run_step_async``: no keyword is forwarded
+        # so controller fakes without the opt-in parameter keep working.
+        return self._submit(self._controller.prepare_step(samples))
+
+    def commit_prepared(
+        self, batch: Any, *, lookahead_samples: Sequence[Sample] | None = None
+    ) -> Any:
+        """Commit one prepared batch through the pipelined controller.
+
+        Blocking bridge: returns the controller's ``PipelineCommit`` verbatim.
+        ``lookahead_samples`` (age-1 schedules only) is forwarded to the same
+        controller object unchanged, so the drained lookahead rides the
+        returned commit as ``next_prepared`` and the commit keeps its identity
+        for :meth:`wait_checkpoint`. Refused on a synchronous schedule; an
+        age-0 pipeline rejects lookahead samples inside the controller, loudly
+        and before the transaction.
+        """
+        if self._closed:
+            raise RuntimeError("MonarchRuntime is closed; commit_prepared is refused")
+        self._require_pipelined_schedule("commit_prepared")
+        if lookahead_samples is None:
+            # Legacy shape: no keyword is forwarded so controller fakes
+            # without the opt-in parameter keep working unchanged.
+            return self._submit(self._controller.commit_prepared(batch)).result()
+        return self._submit(
+            self._controller.commit_prepared(batch, lookahead_samples=lookahead_samples)
+        ).result()
+
+    def wait_checkpoint(self, commit: Any) -> Any:
+        """Await one commit's durable checkpoint and return its StepResult.
+
+        Blocking bridge over the controller's ``wait_checkpoint``; ``commit``
+        must be the exact ``PipelineCommit`` object ``commit_prepared``
+        returned — the controller binds durability to that identity and
+        rejects a rebuilt one. Refused on a synchronous schedule.
+        """
+        if self._closed:
+            raise RuntimeError("MonarchRuntime is closed; wait_checkpoint is refused")
+        self._require_pipelined_schedule("wait_checkpoint")
+        return self._submit(self._controller.wait_checkpoint(commit)).result()
+
+    def _require_pipelined_schedule(self, operation: str) -> None:
+        if not isinstance(self._config.schedule, PipelinedConfig):
+            raise ControllerStateError(
+                f"MonarchRuntime.{operation} is a pipelined-schedule operation; "
+                "the synchronous schedule drives run_step/run_rollout_test only"
+            )
 
     async def _run_step_async(self, samples: Sequence[Sample]) -> Any:
         async with self._step_lock:
@@ -987,13 +1228,15 @@ class MonarchRuntime:
     def close(self) -> None:
         """Synchronous idempotent teardown bounded by the shutdown budget.
 
-        The whole teardown — every actor close and every mesh stop — shares
-        one overall ``resources.shutdown_timeout_seconds`` budget through a
+        The whole teardown — the controller close (the pipelined controller
+        drains its in-flight prepare/commit/save work first), every actor
+        close and every mesh stop — shares one overall
+        ``resources.shutdown_timeout_seconds`` budget through a
         single remaining-deadline accounting (never a per-actor timeout).
         ``stop_meshes`` runs in ``finally`` inside the teardown, so a wedged
-        actor close is cancelled at the deadline, recorded, and never prevents
-        the remaining actor closes, the mesh stops or the loop stop. Teardown
-        errors are logged, never raised.
+        controller/actor close is cancelled at the deadline, recorded, and
+        never prevents the remaining actor closes, the mesh stops or the
+        loop stop. Teardown errors are logged, never raised.
         """
         if self._closed:
             return
@@ -1024,17 +1267,6 @@ class MonarchRuntime:
         config = self._config
         resources = config.resources
 
-        # P2 drives exactly one rollout worker: the controller's rollout seam
-        # addresses a single actor deterministically, and fan-out would
-        # broadcast the same group to every worker. Multi-worker rollout is a
-        # later task; refusing loudly beats silently duplicating work.
-        if resources.rollout_workers != 1:
-            raise NotImplementedError(
-                "P2 MonarchRuntime supports exactly one rollout worker "
-                f"(resources.rollout_workers=1), got {resources.rollout_workers}; "
-                "multi-worker rollout needs a routing layer and is not implemented"
-            )
-
         required_gpus = (
             max(resources.trainer_gpus, resources.generator_gpus)
             if resources.colocate_generators
@@ -1044,7 +1276,16 @@ class MonarchRuntime:
 
         spawn_rollout = self._spawn_rollout_mesh or _default_spawn_rollout_mesh
         self._phase = "spawning meshes"
+        # One rollout ActorMesh with N procs: the router routes each group to
+        # exactly one rank, so the mesh stays a single owned/closed object.
         self._rollout_mesh = spawn_rollout(resources.rollout_workers)
+        actor_environment = isinstance(config.environment, ActorEnvironmentConfig)
+        if actor_environment:
+            # The environment actor runs on its own CPU mesh (sized by the
+            # config's ``workers``), spawned before the rollout actor that
+            # will hold its handle. Inline mode spawns nothing here.
+            spawn_env = self._spawn_env_mesh or _default_spawn_rollout_mesh
+            self._environment_mesh = spawn_env(config.environment.workers)
 
         spawn_gpu = self._spawn_gpu_meshes or _make_default_spawn_gpu_meshes(
             resources.trainer_gpus,
@@ -1060,6 +1301,7 @@ class MonarchRuntime:
             await setup_elastic(mesh)
 
         from titaninfra.rl.actors.monarch import (
+            EnvironmentActor,
             GeneratorActor,
             RolloutWorkerActor,
             TrainerActor,
@@ -1084,16 +1326,30 @@ class MonarchRuntime:
                 expert_replay=config.algorithm.expert_replay,
             )
             self._generator_actors.append(mesh.spawn(name, GeneratorActor, factory))
+        if actor_environment:
+            self._environment_actor = self._environment_mesh.spawn(
+                "environment", EnvironmentActor, EnvironmentActorFactory(config)
+            )
+        rollout_spawn_kwargs: dict[str, Any] = {
+            "generator": (
+                self._generator_actors[0]
+                if len(self._generator_actors) == 1
+                else self._generator_actors
+            ),
+        }
+        if actor_environment:
+            # Monarch ships the handle out-of-band as a remote reference,
+            # exactly like the generator handle above. The configured mesh
+            # size travels next to it as the explicit lease count; nothing
+            # downstream infers it from the handle's shape.
+            rollout_spawn_kwargs["environment"] = self._environment_actor
+            rollout_spawn_kwargs["environment_workers"] = config.environment.workers
         self._rollout_actors.append(
             self._rollout_mesh.spawn(
                 "rollout_worker",
                 RolloutWorkerActor,
                 RolloutServiceFactory(config, ckpt_path),
-                generator=(
-                    self._generator_actors[0]
-                    if len(self._generator_actors) == 1
-                    else self._generator_actors
-                ),
+                **rollout_spawn_kwargs,
             )
         )
 
@@ -1125,7 +1381,20 @@ class MonarchRuntime:
             await generator_service.restore(version, receipt)
 
         self._phase = "creating controller"
-        controller_factory = self._controller_factory or SyncController
+        # The schedule config TYPE selects the controller, never a truthy
+        # mode string: a PipelinedConfig builds the on-policy pipeline
+        # controller (whose constructor takes no ``schedule`` — it always
+        # runs the base transaction as STATIC_DISJOINT — but does take the
+        # schedule's ``max_policy_age`` bound, forwarded verbatim), a
+        # SyncConfig keeps the synchronous controller with its phase-table
+        # selection. The custom ``controller_factory`` test seam is honored
+        # for both and receives the same ``max_policy_age`` keyword, so a
+        # custom pipelined controller can never silently drift from the
+        # recipe's age bound.
+        pipelined = isinstance(config.schedule, PipelinedConfig)
+        controller_factory = self._controller_factory or (
+            PipelinedController if pipelined else SyncController
+        )
         controller_kwargs: dict[str, Any] = {
             "initial_state": dict(self._initial_state)
         }
@@ -1133,10 +1402,16 @@ class MonarchRuntime:
             controller_kwargs["max_concurrent_rollout_groups"] = (
                 resources.max_concurrent_rollout_groups
             )
-        if config.schedule.mode is not ScheduleMode.STATIC_DISJOINT:
+        if pipelined:
+            controller_kwargs["max_policy_age"] = config.schedule.max_policy_age
+        elif config.schedule.mode is not ScheduleMode.STATIC_DISJOINT:
             controller_kwargs["schedule"] = config.schedule.mode
+        from titaninfra.rl.services.rollout_router import RolloutGroupRouter
+
         self._controller = controller_factory(
-            _RolloutServiceAdapter(self._rollout_actors[0]),
+            RolloutGroupRouter.from_actor(
+                self._rollout_actors[0], resources.rollout_workers
+            ),
             trainer_service,
             _GeneratorServiceAdapter(self._generator_actors),
             config.algorithm,
@@ -1178,14 +1453,26 @@ class MonarchRuntime:
         ``budget`` is one overall shutdown budget shared by every actor close
         and mesh stop through a single absolute deadline (never an independent
         per-actor/per-mesh timeout, which would multiply the teardown by the
-        item count). Mesh stops run in ``finally``: a wedged or failing actor
-        close is cancelled/recorded at the deadline and never prevents them.
+        item count). The controller close runs FIRST — the pipelined
+        controller's ``aclose`` cancels/drains in-flight prepare/commit work
+        and makes the last deferred save durable within the same budget —
+        then the actors, and mesh stops run in ``finally``: a wedged or
+        failing controller/actor close is cancelled/recorded at the deadline
+        and never prevents them.
         """
         deadline = asyncio.get_running_loop().time() + budget
         meshes = [
-            mesh for mesh in (self._rollout_mesh, *self._generator_meshes, self._trainer_mesh) if mesh is not None
+            mesh
+            for mesh in (
+                self._rollout_mesh,
+                self._environment_mesh,
+                *self._generator_meshes,
+                self._trainer_mesh,
+            )
+            if mesh is not None
         ]
         try:
+            await self._close_controller(deadline)
             await self._close_actors(deadline)
         finally:
             failures = await stop_meshes(meshes, deadline=deadline)
@@ -1195,15 +1482,47 @@ class MonarchRuntime:
             # the loop is stopped behind us.
             await asyncio.sleep(0)
 
+    async def _close_controller(self, deadline: float) -> None:
+        """Bounded controller close before any actor teardown.
+
+        The pipelined controller's ``aclose`` gets the remaining share of the
+        one shutdown budget (clamped to a small floor so an already-spent
+        budget still lets it cancel-and-abandon rather than raise on a
+        non-positive timeout); it drains in-flight prepare/commit work and
+        awaits the last deferred save before the actors it calls into are
+        torn down. Controllers without ``aclose`` (SyncController, legacy
+        fakes) skip the phase unchanged. A failing close is logged, never
+        raised — the actor and mesh teardown must still run.
+        """
+        controller = self._controller
+        if controller is None:
+            return
+        aclose = getattr(controller, "aclose", None)
+        if not callable(aclose):
+            return
+        remaining = deadline - asyncio.get_running_loop().time()
+        try:
+            await aclose(max(remaining, _CONTROLLER_CLOSE_FLOOR_SECONDS))
+        except Exception:
+            logger.exception("RL controller close failed (isolated; continuing teardown)")
+
     async def _close_actors(self, deadline: float) -> None:
         """Close every spawned actor, including partially started replicas.
 
-        Each close gets the *remaining* budget; one that fails or times out is
-        recorded and the remaining actors are still attempted.
+        Consumers first: rollout workers, then the environment actor (so no
+        new session can race its ``close_all_sessions`` sweep), then the
+        generators, then the trainer. Each close gets the *remaining* budget;
+        one that fails or times out is recorded and the remaining actors are
+        still attempted.
         """
         actors = [
             actor
-            for actor in (*self._rollout_actors, *self._generator_actors, self._trainer_actor)
+            for actor in (
+                *self._rollout_actors,
+                self._environment_actor,
+                *self._generator_actors,
+                self._trainer_actor,
+            )
             if actor is not None
         ]
         for actor in actors:
@@ -1217,12 +1536,13 @@ class MonarchRuntime:
                 logger.exception("RL actor close failed (isolated; continuing teardown)")
 
     async def _close_async(self) -> None:
-        # Consumers first: rollout workers, then the generator, then the
-        # trainer. A failing or wedged actor close is isolated so the
-        # remaining teardown always runs.
+        # Consumers first: rollout workers, then the environment actor, then
+        # the generator, then the trainer. A failing or wedged actor close is
+        # isolated so the remaining teardown always runs.
         await self._teardown_async(self._config.resources.shutdown_timeout_seconds)
         self._controller = None
         self._rollout_actors, self._generator_actors = [], []
+        self._environment_actor = None
         self._trainer_actor = None
 
 

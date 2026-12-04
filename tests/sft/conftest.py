@@ -22,6 +22,14 @@ def _load(family: str):
     return AutoTokenizer.from_pretrained(str(_TOKENIZER_ROOT / family))
 
 
+def _load_trust_remote(family: str):
+    from transformers import AutoTokenizer
+
+    return AutoTokenizer.from_pretrained(
+        str(_TOKENIZER_ROOT / family), trust_remote_code=True,
+    )
+
+
 @pytest.fixture(scope="session")
 def qwen3_tokenizer():
     return _load("qwen3")
@@ -55,3 +63,9 @@ def gpt_oss_tokenizer():
 @pytest.fixture(scope="session")
 def gemma4_tokenizer():
     return _load("gemma4")
+
+
+@pytest.fixture(scope="session")
+def kimi_vl_tokenizer():
+    """Kimi-VL TikTokenTokenizer — remote-code module ships in the fixture."""
+    return _load_trust_remote("kimi_vl")

@@ -1,7 +1,6 @@
 """Narrow async client for the native vLLM 0.33.1 sleep/wake_up HTTP API.
 
-Verified against the pinned 0.33.1.dev0+g4ba787ec9.d20261108 GPU dev-router
-build:
+Verified against the H20 build 0.33.1.dev0+g4ba787ec9.d20261108 RL dev router:
 
 * ``POST /sleep?level=1|2&mode=wait|abort|keep`` -> ``{"status": "sleeping", "level": N}``
 * ``POST /wake_up?tags=...&tags=...``           -> ``{"status": "awake"|"sleeping", "tags": [...]}``

@@ -33,6 +33,7 @@ def test_math16_smoke_uses_sixteen_siblings_and_all_four_gpus():
     assert config.resources.rollout_workers == 1
     assert config.resources.max_concurrent_rollouts == 16
     assert config.resources.device_ids == ("0", "1", "2", "3")
+    assert config.resources.startup_timeout_seconds == 1800.0
     assert config.weights.nccl_base_port == 29500
     assert config.generator.request_timeout_seconds == 120.0
     assert config.environment.dataset_kwargs["sample_id"] == SMOKE_SAMPLE_ID

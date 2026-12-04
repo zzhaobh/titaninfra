@@ -126,19 +126,22 @@ to_hf(
 
 Use `from_hf(...)` when a training run must start from HF weights in DCP form. See the [API reference](api.md).
 
-## 8. Native RL (GRPO)
+## 8. Native RL (GRPO and PPO)
 
-Native RL joined the release in 1.2.0 as a separate public API under
-`titaninfra.rl` (`from titaninfra.rl import RLConfig, RLTrainer, RLResult,
-GRPOConfig`). It reuses `ModelConfig`/`TrainConfig` but runs its own strictly
-synchronous, message-centric GRPO loop with a pinned support matrix
-(`kimi_k2_7/Kimi-VL-A3B`, TP=PP=CP=1, EP=2/4 over FSDP, AdamW, fp32
-master/state, `kl_coef=0`, `token_mean`, controlled sampling,
-committed-barrier checkpoints). Multi-turn or agentic training, PD
-disaggregation, asynchronous schedules, and other models/optimizers are not in
-this release.
+Native RL is a separate public API under `titaninfra.rl` (`from titaninfra.rl
+import RLConfig, RLTrainer, RLResult, GRPOConfig, PPOConfig`). It reuses
+`ModelConfig`/`TrainConfig` but runs its own message-centric rollout/update
+runtime: synchronous GRPO or critic-free PPO, single-turn or bounded
+multi-turn environments, an instruction-following gym, on-policy DCP-save and
+age-one pipeline schedules, and committed-barrier DCP resume, with a pinned
+support matrix (`kimi_k2_7/Kimi-VL-A3B`, TP=PP=CP=1, EP=2/4 over FSDP, AdamW,
+fp32 master/state, `kl_coef=0`, `token_mean`, controlled sampling).
+Actor-critic PPO, multi-turn expert replay, PD disaggregation, policy age
+beyond one, and other models/optimizers are not in this release.
 
-The recipes [examples/rl/kimi_math.py](../../examples/rl/kimi_math.py) and
-[examples/rl/kimi_openmath16.py](../../examples/rl/kimi_openmath16.py) are import-safe and
-expose no-argument `build_config()` factories; only configuration construction is
+The recipes under [examples/rl/](../../examples/rl/) — from
+[kimi_math.py](../../examples/rl/kimi_math.py) to
+[kimi_ppo.py](../../examples/rl/kimi_ppo.py) and
+[kimi_if.py](../../examples/rl/kimi_if.py) — are import-safe and construct
+their frozen configuration on CPU; only configuration construction is
 supported on CPU. See the [RL guide](rl.md) for the full contract.

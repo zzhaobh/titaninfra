@@ -7,8 +7,7 @@ Expected production interface (``titaninfra.rl.training``):
   :class:`~titaninfra.rl.types.Rollout` and a finite scalar advantage, and
   returns the UPSTREAM
   ``torchtitan.rl.trainer.training_sample_builder.TrainingSample`` — the
-  real upstream dataclass, not a titaninfra copy and not an
-  external-framework
+  real upstream dataclass, not a titaninfra copy and not a VERL
   ``RLEncodedSample``. Token layout is ``prompt + original completion`` with
   the renderer's actual ``prompt_token_ids`` (never re-tokenized from text):
   prompt entries carry zero mask/logprob/advantage, completion logprobs stay
@@ -25,10 +24,24 @@ Expected production interface (``titaninfra.rl.training``):
   completion positions and 0.0 elsewhere), and the text-only defaults
   ``images == ()`` / ``image_placeholders == ()``.
 
-Fail-loud contract: a non-trainable status (including ``ERROR_INFRA``), a
-rollout that is not exactly one turn, a turn missing ``prompt_token_ids``,
-a nonfinite or length-mismatched behavior-logprob field, or a non-scalar /
-nonfinite advantage raises ``ValueError`` instead of producing a sample.
+Fail-loud contract: a non-trainable status (including ``ERROR_INFRA``), an
+empty rollout, a turn missing ``prompt_token_ids``, a nonfinite or
+length-mismatched behavior-logprob field, or a non-scalar / nonfinite
+advantage raises ``ValueError`` instead of producing a sample.
+
+Continuous multi-turn contract (P2 multi-turn slice): a rollout whose later
+turns all bridge with ``BridgeAction.EXTEND`` and an exact
+``prompt_token_ids[:prompt_prefix_len]`` prefix of the accumulated sequence
+packs into ONE continuous sample — turn 0 contributes the full prompt +
+completion, every later turn contributes only ``prompt_token_ids[prefix_len:]``
++ completion. Every appended assistant span carries the original behavior
+logprobs, loss_mask=True (BEHAVIOR provenance) and the scalar episode
+advantage; prompt/environment deltas carry zeros in all three fields.
+Invalid chains still raise ``ValueError``: a later turn whose
+``bridge_action`` is not EXTEND (or missing), a wrong ``prompt_prefix_len``
+(length or token mismatch against the accumulated sequence), assistant turns
+whose ``policy_version`` differs from the rollout's (or from each other), or
+any routed-experts artifact on a multi-turn rollout.
 
 The token_mean GRPO oracle pinned by this task (one-token ratio 1.0 and
 three-token ratio 1.2 -> loss ``-1.15`` vs the sequence_mean ``-1.1``)
@@ -191,13 +204,6 @@ def test_non_trainable_rollout_is_rejected(status):
         rollout_to_training_sample(rollout, 1.0)
 
 
-def test_multi_turn_rollout_is_rejected():
-    turn = Turn(completion=_completion(request_id="r2"), prompt_token_ids=(10, 11, 12, 13))
-    rollout = _rollout(turns=_rollout().turns + (turn,))
-    with pytest.raises(ValueError, match="single-turn"):
-        rollout_to_training_sample(rollout, 1.0)
-
-
 def test_rollout_without_turns_is_rejected():
     rollout = _rollout(turns=())
     with pytest.raises(ValueError, match="turn"):
@@ -237,6 +243,214 @@ def test_nonfinite_advantage_is_rejected(advantage):
 def test_non_scalar_advantage_is_rejected(advantage):
     with pytest.raises(ValueError, match="advantage"):
         rollout_to_training_sample(_rollout(), advantage)
+
+
+# ---------------------------------------------------------------------------
+# Continuous multi-turn: every EXTEND turn appends delta + completion to ONE sample
+# ---------------------------------------------------------------------------
+
+
+def _extend_turn(
+    *,
+    token_ids=(16, 17),
+    behavior_logprobs=(-0.4, -0.5),
+    request_id="r2",
+    policy_version=3,
+    prompt_token_ids=(10, 11, 12, 13, 14, 15),
+    prompt_prefix_len=4,
+    bridge_action="extend",
+    routed_experts=None,
+) -> Turn:
+    return Turn(
+        completion=_completion(
+            token_ids=token_ids,
+            behavior_logprobs=behavior_logprobs,
+            request_id=request_id,
+            policy_version=policy_version,
+            routed_experts=routed_experts,
+        ),
+        prompt_token_ids=prompt_token_ids,
+        prompt_prefix_len=prompt_prefix_len,
+        bridge_action=bridge_action,
+    )
+
+
+def _extend_rollout(**turn_overrides) -> Rollout:
+    """The brief's canonical two-turn chain: P0=(10,11) C0=(12,13), then the
+    env prompt (10,11,12,13,14,15) whose prefix_len=4 prefix is exactly the
+    accumulated sequence, plus C1=(16,17)."""
+    return _rollout(turns=(_rollout().turns[0], _extend_turn(**turn_overrides)))
+
+
+def test_multi_turn_extend_rollout_builds_one_continuous_sample():
+    """Replaces the old blanket multi-turn rejection: a valid EXTEND chain is
+    accepted and flattens into a single continuous TrainingSample."""
+    sample = rollout_to_training_sample(_extend_rollout(), 1.0, group_index=7, rollout_index=2)
+
+    assert type(sample) is TrainingSample
+    assert sample.token_ids.tolist() == [10, 11, 12, 13, 14, 15, 16, 17]
+    assert sample.loss_mask.tolist() == [False, False, True, True, False, False, True, True]
+    np.testing.assert_allclose(
+        sample.logprobs, [0.0, 0.0, -0.2, -0.3, 0.0, 0.0, -0.4, -0.5], rtol=1e-6
+    )
+    np.testing.assert_allclose(sample.advantage, [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0])
+    assert sample.min_policy_version == 3
+    assert sample.max_policy_version == 3
+    # The continuous segment starts at turn 0 of the rollout identity.
+    assert sample.rollout_id == RolloutTurnID(group_id=7, rollout_id=2, turn_id=0)
+    assert sample.images == () and sample.image_placeholders == ()
+
+
+def test_multi_turn_extend_chain_three_turns_appends_each_delta_and_completion():
+    turns = (
+        _rollout().turns[0],
+        _extend_turn(),
+        _extend_turn(
+            token_ids=(20, 21),
+            behavior_logprobs=(-0.6, -0.7),
+            request_id="r3",
+            prompt_token_ids=(10, 11, 12, 13, 14, 15, 16, 17, 18, 19),
+            prompt_prefix_len=8,
+        ),
+    )
+    sample = rollout_to_training_sample(_rollout(turns=turns), 0.25)
+
+    assert sample.token_ids.tolist() == [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
+    assert sample.loss_mask.tolist() == [
+        False,
+        False,
+        True,
+        True,
+        False,
+        False,
+        True,
+        True,
+        False,
+        False,
+        True,
+        True,
+    ]
+    np.testing.assert_allclose(
+        sample.logprobs,
+        [0.0, 0.0, -0.2, -0.3, 0.0, 0.0, -0.4, -0.5, 0.0, 0.0, -0.6, -0.7],
+        rtol=1e-6,
+    )
+    np.testing.assert_allclose(
+        sample.advantage,
+        [0.0, 0.0, 0.25, 0.25, 0.0, 0.0, 0.25, 0.25, 0.0, 0.0, 0.25, 0.25],
+    )
+    assert sample.min_policy_version == 3 and sample.max_policy_version == 3
+
+
+@pytest.mark.parametrize("prompt_prefix_len", (0, 3, 5))
+def test_multi_turn_extend_chain_rejects_wrong_prefix_length(prompt_prefix_len):
+    rollout = _extend_rollout(prompt_prefix_len=prompt_prefix_len)
+    with pytest.raises(ValueError, match="prefix"):
+        rollout_to_training_sample(rollout, 1.0)
+
+
+def test_multi_turn_extend_chain_rejects_prefix_token_mismatch():
+    # prefix_len is correct (4) but the prefix tokens diverge from the
+    # accumulated sequence at index 3.
+    rollout = _extend_rollout(prompt_token_ids=(10, 11, 12, 99, 14, 15))
+    with pytest.raises(ValueError, match="prefix"):
+        rollout_to_training_sample(rollout, 1.0)
+
+
+@pytest.mark.parametrize("bridge_action", ("full_render", "reject", None))
+def test_multi_turn_extend_chain_rejects_non_extend_action(bridge_action):
+    rollout = _extend_rollout(bridge_action=bridge_action)
+    with pytest.raises(ValueError, match="EXTEND"):
+        rollout_to_training_sample(rollout, 1.0)
+
+
+def test_multi_turn_extend_chain_rejects_missing_prompt_prefix_len():
+    rollout = _rollout(
+        turns=(
+            _rollout().turns[0],
+            Turn(
+                completion=_completion(request_id="r2"),
+                prompt_token_ids=(10, 11, 12, 13, 14, 15),
+                bridge_action="extend",
+            ),
+        )
+    )
+    with pytest.raises(ValueError, match="prefix"):
+        rollout_to_training_sample(rollout, 1.0)
+
+
+def test_multi_turn_extend_chain_rejects_missing_prompt_token_ids_on_later_turn():
+    rollout = _rollout(
+        turns=(
+            _rollout().turns[0],
+            _extend_turn(prompt_token_ids=(), prompt_prefix_len=0),
+        )
+    )
+    with pytest.raises(ValueError, match="prompt"):
+        rollout_to_training_sample(rollout, 1.0)
+
+
+@pytest.mark.parametrize(
+    "first_version, second_version, rollout_version",
+    (
+        (3, 4, 3),  # later turn sampled by a newer policy
+        (3, 2, 3),  # later turn sampled by an older policy
+        (4, 4, 3),  # both completions agree but differ from the rollout
+    ),
+)
+def test_multi_turn_extend_chain_rejects_mixed_policy_versions(
+    first_version, second_version, rollout_version
+):
+    first = Turn(
+        completion=_completion(policy_version=first_version),
+        prompt_token_ids=(10, 11),
+    )
+    second = _extend_turn(policy_version=second_version)
+    rollout = _rollout(turns=(first, second), policy_version=rollout_version)
+    with pytest.raises(ValueError, match="policy_version"):
+        rollout_to_training_sample(rollout, 1.0)
+
+
+@pytest.mark.parametrize("artifact_turn", (0, 1))
+def test_multi_turn_extend_chain_rejects_routed_experts_on_any_turn(artifact_turn):
+    payload = np.arange(8 * 27 * 6, dtype=np.uint8).reshape(8, 27, 6) % 64
+    artifact = _artifact(payload)
+    if artifact_turn == 0:
+        turns = (
+            Turn(
+                completion=_completion(
+                    token_ids=(12, 13, 14),
+                    behavior_logprobs=(-0.2, -0.3, -0.4),
+                    routed_experts=artifact,
+                ),
+                prompt_token_ids=(10, 11),
+            ),
+            _extend_turn(),
+        )
+    else:
+        turns = (
+            _rollout().turns[0],
+            _extend_turn(
+                token_ids=(16, 17, 18),
+                behavior_logprobs=(-0.4, -0.5, -0.6),
+                routed_experts=artifact,
+            ),
+        )
+    rollout = _rollout(turns=turns)
+    with pytest.raises(ValueError, match="routed_experts"):
+        rollout_to_training_sample(rollout, 1.0)
+
+
+def test_multi_turn_extend_chain_rejects_non_trainable_status():
+    rollout = _extend_rollout()
+    rollout = Rollout(
+        sample_id=rollout.sample_id,
+        policy_version=rollout.policy_version,
+        status=RolloutStatus.ERROR_INFRA,
+        turns=rollout.turns,
+    )
+    with pytest.raises(ValueError, match="trainable"):
+        rollout_to_training_sample(rollout, 1.0)
 
 
 # ---------------------------------------------------------------------------
@@ -286,3 +500,50 @@ def test_completion_without_routed_experts_keeps_the_plain_upstream_sample():
 
     assert type(sample) is TrainingSample
     assert not hasattr(sample, "routed_experts")
+
+
+# ---------------------------------------------------------------------------
+# IF-shaped three-turn rollout: continuous EXTEND invariants
+# ---------------------------------------------------------------------------
+
+
+def test_if_shaped_three_turn_rollout_packs_each_assistant_span_exactly_once():
+    """The IF three-turn shape — two user follow-up deltas between three
+    sampled completions — packs into ONE continuous TrainingSample with every
+    historical assistant span occurring exactly once, zero loss/logprob/
+    advantage on prompt and user/environment deltas, and one policy version
+    across all turns (multi-turn R3 stays rejected by the existing guard)."""
+    turns = (
+        _rollout().turns[0],
+        _extend_turn(),  # delta (14, 15) is the first user follow-up
+        _extend_turn(
+            token_ids=(20, 21),
+            behavior_logprobs=(-0.6, -0.7),
+            request_id="r3",
+            prompt_token_ids=(10, 11, 12, 13, 14, 15, 16, 17, 18, 19),
+            prompt_prefix_len=8,
+        ),
+    )
+    sample = rollout_to_training_sample(_rollout(turns=turns), 0.5)
+
+    tokens = sample.token_ids.tolist()
+    assert tokens == [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
+    # Historical assistant spans occur exactly once each — never re-rendered.
+    for token in (12, 13, 16, 17, 20, 21):
+        assert tokens.count(token) == 1
+    # Prompt and user/environment deltas carry zero loss, logprob, advantage.
+    for position in (0, 1, 4, 5, 8, 9):
+        assert not sample.loss_mask[position]
+        assert sample.logprobs[position] == 0.0
+        assert sample.advantage[position] == 0.0
+    # Every assistant span trains with the original behavior logprobs.
+    assistant_positions = [2, 3, 6, 7, 10, 11]
+    assert sample.loss_mask[assistant_positions].all()
+    np.testing.assert_allclose(
+        sample.logprobs[assistant_positions], [-0.2, -0.3, -0.4, -0.5, -0.6, -0.7], rtol=1e-6
+    )
+    np.testing.assert_allclose(sample.advantage[assistant_positions], 0.5)
+    # One policy version across all three turns.
+    assert sample.min_policy_version == 3
+    assert sample.max_policy_version == 3
+    assert sample.rollout_id == RolloutTurnID(group_id=0, rollout_id=0, turn_id=0)
