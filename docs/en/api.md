@@ -2,7 +2,7 @@
 
 [简体中文](../zh-CN/api.md) · [README](../../README.md) · [Configuration reference](config.md) · [Architecture](architecture.md) · [Research](research.md)
 
-We provide a unified API for data conversion, model configuration, training, and checkpoint management. Pretrain, SFT, and CPT share `Trainer`. Native RL (GRPO and critic-free PPO, 1.3.0) is a separate public API under `titaninfra.rl` — see the [RL guide](rl.md).
+We provide a unified API for data conversion, model configuration, training, and checkpoint management. Pretrain, SFT, and CPT share `Trainer`. Native RL (GRPO and critic-free PPO, 1.3.0; actor-critic PPO, 1.4.0) is a separate public API under `titaninfra.rl` — see the [RL guide](rl.md).
 
 ## Root exports
 
@@ -120,11 +120,13 @@ Native RL lives in its own package and is imported explicitly; the root
 `titaninfra` namespace does not re-export RL names:
 
 ```python
-from titaninfra.rl import RLConfig, RLTrainer, RLResult, GRPOConfig, PPOConfig
+from titaninfra.rl import RLConfig, RLTrainer, RLResult, GRPOConfig, PPOConfig, CriticConfig
 ```
 
 `RLConfig` nests the same `ModelConfig` and `TrainConfig` described above, plus
-frozen sections for the algorithm (`GRPOConfig` or critic-free `PPOConfig`),
+frozen sections for the algorithm (`GRPOConfig`, critic-free `PPOConfig`, or
+actor-critic `PPOConfig(advantage_estimator="gae", critic=CriticConfig(...))`
+with a shared value head and token-level GAE),
 the environment (single-turn function, bounded N-turn message, RLGym, IF gym,
 or the opt-in CPU environment actor), the rubric (function or composed), the
 schedule (`SyncConfig` or `PipelinedConfig` with age-0 DCP-save / age-1
@@ -135,11 +137,12 @@ returns `RLResult` (`stage`, `ckpt_dir`, `steps`, `model_name`, `run_dir`,
 `manifest_path`, `final_policy_version`).
 
 The supported matrix is narrow (pinned `kimi_k2_7/Kimi-VL-A3B`, TP=PP=CP=1,
-EP=2/4 over FSDP, synchronous GRPO or critic-free PPO with single-turn or
-bounded multi-turn environments, AdamW, fp32 master/state, `kl_coef=0`,
-`token_mean`, controlled sampling, committed-barrier checkpoints).
-Constructing and validating a configuration is the only supported CPU path. See
-the [RL guide](rl.md) for the full contract, recipes, and diagnostics.
+EP=2/4 over FSDP, synchronous GRPO, critic-free PPO or actor-critic PPO with
+single-turn or bounded multi-turn environments, AdamW, fp32 master/state,
+`kl_coef=0`, `token_mean`, controlled sampling, committed-barrier
+checkpoints). Constructing and validating a configuration is the only
+supported CPU path. See the [RL guide](rl.md) for the full contract, recipes,
+and diagnostics.
 
 ## Checkpoint conversion
 

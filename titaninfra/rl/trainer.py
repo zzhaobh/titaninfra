@@ -995,8 +995,20 @@ class RLTrainer:
 
     Args:
         config: the frozen :class:`RLConfig` recipe (shared ModelConfig /
-            TrainConfig identity, token_mean GRPO or critic-free PPO,
-            controlled sampling).
+            TrainConfig identity, token_mean GRPO or PPO, controlled
+            sampling). PPO executes either the default critic-free
+            ``batch_mean`` arm or the actor-critic arm
+            (``advantage_estimator="gae"`` with an explicit
+            :class:`~titaninfra.rl.config.CriticConfig`): the shared-backbone
+            value head, the no-grad value pre-pass, token-level GAE targets
+            and the value loss all run inside the synchronous trainer
+            transaction — one backward and one optimizer step update actor
+            and value head together. The actor-critic arm is
+            synchronous-only: pipelined schedules and PP/CP/TP/MTP model
+            configurations are loud configuration errors. R3 expert replay
+            composes with every synchronous arm — GRPO, critic-free PPO and
+            (since Task 5) actor-critic PPO, whose value pre-pass replays the
+            identical routed experts as the training forward.
         hf_ckpt_path: resolved path to the pinned HF snapshot; passed through
             verbatim to the runtime factory (the facade never touches it).
         runtime_factory: keyword-only **internal test seam** — the default

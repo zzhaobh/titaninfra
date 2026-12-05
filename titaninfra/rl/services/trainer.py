@@ -100,6 +100,28 @@ loudly, a GRPO group without them keeps the legacy
 :func:`group_advantages` fallback), and packs each rollout
 with :func:`rollout_to_training_sample` (``rollout_index`` = sibling order).
 Custom bridges stay injectable through the ``group_bridge`` seam.
+
+Actor-critic arm (``PPOConfig(advantage_estimator="gae")`` with a
+:class:`~titaninfra.rl.config.CriticConfig`): the same
+``train_with_metrics`` transaction additionally runs, BEFORE the training
+forward and inside the same version discipline, a no-grad
+``engine.forward_values`` pre-pass over the exact microbatch objects the
+training forward consumes, computes per-sample token-level GAE
+(:func:`titaninfra.rl.algorithms.gae.compute_gae` with
+``critic.gae_gamma``/``gae_lambda`` and the PPO-level
+``normalize_advantage``/``advantage_epsilon``) and writes
+advantages/returns/old_values back into the packed microbatches. The engine
+is the :class:`ActorCriticTrainingEngine` (shared value head attached before
+the optimizer/checkpointer exist), the loss is the
+``ActorCriticChunkedLossWrapper`` composition (one backward, one optimizer
+step, one combined grad clip), the batcher is the ``ActorCriticBatcher``,
+groups carry NO scalar advantages (the batch estimator is bypassed; a gae
+group arriving with attached advantages is a loud contract violation), the
+value head is DCP ``ParamCheckpointType.NEW`` and never enters the HF/NCCL
+weight source, and the step manifest gains ``critic/explained_variance``
+computed from the real write-back arrays. Non-finite behavior values
+(checked after the float32 cast), span corruption, empty streams and
+BEHAVIOR-free samples fail loudly before the version advances.
 """
 
 from __future__ import annotations
@@ -603,6 +625,56 @@ def _release_unused_cuda_memory() -> Mapping[str, int]:
     }
 
 
+def _build_gae_rng_state() -> Any:
+    """RNG continuity for the actor-critic arm through the existing
+    extra-state checkpoint channel.
+
+    The upstream engine train state persists only ``step``/``ntokens_seen``,
+    so without this record a resume would silently restart the global torch
+    RNG from the init seed. The state rides the SAME ``extra_states``
+    mechanism as the mirrored joint state (no new control plane, no DCP
+    schema change for the critic-free arms): ``state_dict`` snapshots the
+    CPU RNG (and every CUDA device RNG when available) as plain tensors,
+    ``load_state_dict`` restores them. Registered only for the gae arm.
+    """
+    import torch
+    from torch.distributed.checkpoint.stateful import Stateful
+
+    class _GaeRngState(Stateful):
+        def state_dict(self) -> dict[str, Any]:
+            state: dict[str, Any] = {"cpu": torch.get_rng_state(), "num_cuda": 0}
+            if torch.cuda.is_available():
+                cuda_states = torch.cuda.get_rng_state_all()
+                state["num_cuda"] = len(cuda_states)
+                for index, item in enumerate(cuda_states):
+                    state[f"cuda.{index}"] = item
+            return state
+
+        def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+            torch.set_rng_state(state_dict["cpu"])
+            num_cuda = int(state_dict.get("num_cuda", 0))
+            if num_cuda and torch.cuda.is_available():
+                torch.cuda.set_rng_state_all(
+                    [state_dict[f"cuda.{index}"] for index in range(num_cuda)]
+                )
+
+    return _GaeRngState()
+
+
+def _gae_critic(algorithm: Any) -> Any:
+    """The ``CriticConfig`` of the actor-critic arm, else ``None``.
+
+    ``PPOConfig``'s pairing validator guarantees the critic is present exactly
+    when ``advantage_estimator == "gae"``; every other arm (GRPO, batch_mean
+    PPO) returns ``None`` and keeps the legacy wiring byte-identical.
+    """
+    from titaninfra.rl.config import PPOConfig
+
+    if isinstance(algorithm, PPOConfig) and algorithm.advantage_estimator == "gae":
+        return algorithm.critic
+    return None
+
+
 def _build_training_sample_group(group: RolloutGroup, algorithm: Any, group_index: int) -> Any:
     """Convert one admitted rollout group into the upstream ``TrainingSampleGroup``.
 
@@ -619,12 +691,39 @@ def _build_training_sample_group(group: RolloutGroup, algorithm: Any, group_inde
     group without advantage signal (zero variance or non-finite reward)
     yields an empty, metric-free group — the batcher rides it along without
     trainable samples, matching upstream semantics.
+
+    The actor-critic (gae) arm packs :func:`rollout_to_actor_critic_training_sample`
+    instead: token-level GAE advantages land in the trainer's value pre-pass
+    write-back, so the samples carry the episode reward/terminated flags and
+    zero-filled returns/old_values — and NO scalar advantages. A gae group
+    arriving with attached scalar advantages is a loud contract violation
+    (the controller never attaches them; consuming them would silently
+    resurrect the batch estimator the arm replaces).
     """
     from torchtitan.rl.trainer.training_sample_builder import TrainingSampleGroup
 
     from titaninfra.rl.algorithms.grpo import group_advantages
     from titaninfra.rl.config import PPOConfig
-    from titaninfra.rl.training import rollout_to_training_sample
+    from titaninfra.rl.training import (
+        rollout_to_actor_critic_training_sample,
+        rollout_to_training_sample,
+    )
+
+    if _gae_critic(algorithm) is not None:
+        if group.advantages is not None:
+            raise ValueError(
+                "actor-critic (gae) training groups must not carry scalar "
+                "batch advantages: token-level GAE replaces the batch "
+                f"estimator, and group {group.group_id!r} arrived with "
+                "attached advantages"
+            )
+        samples = [
+            rollout_to_actor_critic_training_sample(
+                rollout, group_index=group_index, rollout_index=index
+            )
+            for index, rollout in enumerate(group.rollouts)
+        ]
+        return TrainingSampleGroup(group_id=group_index, training_samples=samples, metrics=[])
 
     advantages = group.advantages
     if advantages is None:
@@ -656,6 +755,25 @@ def _default_loss_config(algorithm: Any, *, global_vocab_size: int) -> Any:
         clip_eps=algorithm.clip_epsilon,
         global_vocab_size=global_vocab_size,
     )
+    critic = _gae_critic(algorithm)
+    if critic is not None:
+        # The critic arm always runs the _skip_lm_head hidden-state protocol:
+        # the ActorCriticChunkedLossWrapper owns the lm_head application (the
+        # upstream ChunkedLossWrapper lifecycle) and the value head, with the
+        # Task 2 actor-critic loss as the chunked inner loss.
+        from titaninfra.rl.services.actor_critic.engine import (
+            ActorCriticChunkedLossWrapper,
+        )
+        from titaninfra.rl.services.actor_critic.loss import ActorCriticLossWrapper
+
+        return ActorCriticChunkedLossWrapper.Config(
+            num_chunks=algorithm.num_loss_chunks,
+            loss_fn=ActorCriticLossWrapper.Config(
+                policy_loss=loss,
+                value_coef=critic.value_coef,
+                value_clip_eps=critic.value_clip_eps,
+            ),
+        )
     if algorithm.num_loss_chunks == 1:
         return loss
     return ChunkedLossWrapper.Config(
@@ -667,6 +785,14 @@ def _default_loss_config(algorithm: Any, *, global_vocab_size: int) -> Any:
 def _select_engine_base(config: RLConfig, model_spec: Any) -> tuple[Any, dict[str, Any]]:
     """Select the training-engine base class (and extra constructor kwargs).
 
+    Actor-critic (gae): the ``ActorCriticTrainingEngine`` attaches the shared
+    value head after the upstream model init/parallelization and before the
+    optimizer/checkpointer exist. MTP architectures and PP/CP/TP parallelism
+    are rejected loudly here (the engine mixin re-checks at construction) —
+    value targets align exactly one value per packed main-decoder input
+    position and TP would amplify the value gradients through the
+    hidden-state gather.
+
     Expert replay (R3): when ``algorithm.expert_replay.enabled`` the
     router-substitution transform is applied to the resolved model spec HERE,
     before the engine constructor ever builds the model; the returned MoE
@@ -674,51 +800,143 @@ def _select_engine_base(config: RLConfig, model_spec: Any) -> tuple[Any, dict[st
     ``ExpertReplayTrainingEngine``. MTP architectures and PP/CP parallelism
     are rejected loudly here (the engine mixin re-checks at construction) —
     the recorded routes align exactly one row per packed main-decoder input
-    position and only the eager non-PP path consumes them. Disabled returns
-    the legacy ``TitanInfraTrainingEngine`` base with no extra kwargs, so the
-    disabled engine/Batcher/kwargs stay exactly as before.
+    position and only the eager non-PP path consumes them.
+
+    Both arms together (gae x R3, Task 5): the combined
+    ``ActorCriticExpertReplayTrainingEngine`` composes the two mixins over
+    the same base — the training microbatch path replays the recorded routes
+    exactly like the critic-free R3 arm, and the no-grad value pre-pass
+    activates its own ``ReplayState`` over the identical packed routes per
+    microbatch, with the value/train observations drained under separate
+    keys. Disabled replay + no critic returns the legacy
+    ``TitanInfraTrainingEngine`` base with no extra kwargs, so the disabled
+    engine/Batcher/kwargs stay exactly as before.
     """
+    critic = _gae_critic(config.algorithm)
+    if critic is not None:
+        if getattr(model_spec, "mtp_layers", None):
+            raise ValueError(
+                "actor-critic PPO does not support MTP models "
+                "(model_config.mtp_layers is non-empty); value targets align "
+                "exactly one value per main-decoder position."
+            )
+        if config.model.pp > 1:
+            raise ValueError(
+                "actor-critic PPO supports only the non-pipeline eager path "
+                f"(pp=1): the value head reads decoder hidden states on the "
+                f"last stage only; got pp={config.model.pp}."
+            )
+        if config.model.cp > 1:
+            raise ValueError(
+                "actor-critic PPO does not support context parallelism "
+                "(cp=1 required): value targets align one value per packed "
+                f"sequence position; got cp={config.model.cp}."
+            )
+        if config.model.tp > 1:
+            raise ValueError(
+                "actor-critic PPO requires tensor parallelism tp=1: the "
+                "gathered decoder hidden states would replicate the value "
+                "head on every TP rank and the hidden-gather backward would "
+                "sum the redundant value gradients into a TP-fold "
+                f"amplification; got tp={config.model.tp}."
+            )
     spec = config.algorithm.expert_replay
-    if not spec.enabled:
-        from titaninfra.engine.train_step import TitanInfraTrainingEngine
+    expected_layers: tuple[int, ...] = ()
+    if spec.enabled:
+        if getattr(model_spec, "mtp_layers", None):
+            raise ValueError(
+                "expert replay does not support MTP models (model_config.mtp_layers is "
+                "non-empty); the recorded routes align exactly one row per packed input "
+                "position of the main decoder."
+            )
+        # PP/CP hard boundary, rejected before any engine is constructed (and
+        # before the transform imports torchtitan): PP schedules never reach the
+        # non-PP microbatch override, and CP shards the inputs per rank while the
+        # recorded routes cover the full packed sequence, so replay rows would
+        # misalign with tokens — a configuration error, not a mid-step failure.
+        # The disabled legacy path is intentionally left untouched.
+        if config.model.pp > 1:
+            raise ValueError(
+                "expert replay supports only the non-pipeline eager path (pp=1): "
+                "pipeline schedules never reach _non_pp_forward_backward_microbatch, "
+                "so the recorded routes would never be consumed."
+            )
+        if config.model.cp > 1:
+            raise ValueError(
+                "expert replay does not support context parallelism (cp=1 required): "
+                "the recorded routes cover the full packed sequence while CP shards "
+                "the inputs per rank, so replay rows would misalign with tokens."
+            )
+        from titaninfra.rl.expert_replay.transform import apply_expert_replay_transform
 
-        return TitanInfraTrainingEngine, {}
-    if getattr(model_spec, "mtp_layers", None):
-        raise ValueError(
-            "expert replay does not support MTP models (model_config.mtp_layers is "
-            "non-empty); the recorded routes align exactly one row per packed input "
-            "position of the main decoder."
+        expected_layers = apply_expert_replay_transform(model_spec, spec)
+        logger.info(
+            "RL expert replay enabled: %d MoE layers (global indices %d..%d) will replay "
+            "recorded rollout routes",
+            len(expected_layers),
+            expected_layers[0],
+            expected_layers[-1],
         )
-    # PP/CP hard boundary, rejected before any engine is constructed (and
-    # before the transform imports torchtitan): PP schedules never reach the
-    # non-PP microbatch override, and CP shards the inputs per rank while the
-    # recorded routes cover the full packed sequence, so replay rows would
-    # misalign with tokens — a configuration error, not a mid-step failure.
-    # The disabled legacy path is intentionally left untouched.
-    if config.model.pp > 1:
-        raise ValueError(
-            "expert replay supports only the non-pipeline eager path (pp=1): "
-            "pipeline schedules never reach _non_pp_forward_backward_microbatch, "
-            "so the recorded routes would never be consumed."
+    if critic is not None and spec.enabled:
+        from titaninfra.rl.services.actor_critic.engine import (
+            ActorCriticExpertReplayTrainingEngine,
         )
-    if config.model.cp > 1:
-        raise ValueError(
-            "expert replay does not support context parallelism (cp=1 required): "
-            "the recorded routes cover the full packed sequence while CP shards "
-            "the inputs per rank, so replay rows would misalign with tokens."
-        )
-    from titaninfra.rl.expert_replay.engine import ExpertReplayTrainingEngine
-    from titaninfra.rl.expert_replay.transform import apply_expert_replay_transform
 
-    expected_layers = apply_expert_replay_transform(model_spec, spec)
-    logger.info(
-        "RL expert replay enabled: %d MoE layers (global indices %d..%d) will replay "
-        "recorded rollout routes",
-        len(expected_layers),
-        expected_layers[0],
-        expected_layers[-1],
-    )
-    return ExpertReplayTrainingEngine, {"expert_replay_expected_layers": expected_layers}
+        return ActorCriticExpertReplayTrainingEngine, {
+            "expert_replay_expected_layers": expected_layers
+        }
+    if critic is not None:
+        from titaninfra.rl.services.actor_critic.engine import (
+            ActorCriticTrainingEngine,
+        )
+
+        return ActorCriticTrainingEngine, {}
+    if spec.enabled:
+        from titaninfra.rl.expert_replay.engine import ExpertReplayTrainingEngine
+
+        return ExpertReplayTrainingEngine, {"expert_replay_expected_layers": expected_layers}
+    from titaninfra.engine.train_step import TitanInfraTrainingEngine
+
+    return TitanInfraTrainingEngine, {}
+
+
+def _rl_param_groups(train_config: Any, critic: Any, adamw_shared: dict) -> list:
+    """Optimizer param groups in FIRST-MATCH-WINS priority order.
+
+    The upstream optimizer claims each parameter for the FIRST group whose
+    pattern matches, so the optional critic value-head group is placed BEFORE
+    the generic ``layer_lr_overrides``: a ``layer_lr_overrides`` pattern that
+    also matches ``value_head`` (a broad ``layers``/``.*`` pattern) can never
+    silently shadow the critic's dedicated ``lr_multiplier`` — the value head
+    always trains at ``lr * critic.lr_multiplier`` while every other
+    parameter falls through to the layer overrides unchanged. The critic
+    group rides the EXISTING param-group mechanism (the same pattern/lr shape
+    as ``layer_lr_overrides``); the shared LR scheduler container scales
+    every group, so no new control plane exists.
+
+    Edge case, deliberately not hidden: a ``layer_lr_overrides`` pattern that
+    matches ONLY ``value_head`` parameters is redundant with the critic group
+    (the critic group claims them first), so that override group matches no
+    parameters of its own — the upstream optimizer then fails loudly with
+    "matched no parameters" rather than silently accepting a dead override.
+    Remove such a redundant override when setting ``lr_multiplier``.
+    """
+    from torchtitan.components.optim import AdamW
+
+    param_groups: list[AdamW.Config] = []
+    if critic is not None and critic.lr_multiplier is not None:
+        param_groups.append(
+            AdamW.Config(
+                pattern=".*value_head.*",
+                lr=train_config.lr * critic.lr_multiplier,
+                **adamw_shared,
+            )
+        )
+    for pattern, multiplier in (train_config.layer_lr_overrides or {}).items():
+        param_groups.append(
+            AdamW.Config(pattern=f".*{pattern}.*", lr=train_config.lr * multiplier, **adamw_shared)
+        )
+    return param_groups
 
 
 def _default_engine_factory(config: RLConfig, hf_ckpt_path: str) -> Any:
@@ -726,7 +944,6 @@ def _default_engine_factory(config: RLConfig, hf_ckpt_path: str) -> Any:
     model-spec path (no root Trainer, no dataloader, no external RL
     framework/TorchStore)."""
     from torchtitan.components.checkpointer import CheckpointManager
-    from torchtitan.components.optim import AdamW
     from torchtitan.components.optim.lr_scheduler import LRSchedulersContainer
     from torchtitan.components.optim.optim import Optim
     from torchtitan.config.configs import CommConfig, DebugConfig, PrecisionConfig, TrainingConfig
@@ -813,12 +1030,17 @@ def _default_engine_factory(config: RLConfig, hf_ckpt_path: str) -> Any:
     )
     validate_initial_checkpoint(ckpt_setup)
 
+    model_param_checkpoint_type_map = None
+    if _gae_critic(config.algorithm) is not None:
+        from torchtitan.config.function import CallableFunction
+
+        from titaninfra.rl.services.actor_critic.engine import critic_checkpoint_type
+
+        model_param_checkpoint_type_map = CallableFunction.Config(fn=critic_checkpoint_type)
+
     _adamw_shared = _adamw_shared_kwargs(train_config)
-    param_groups: list[AdamW.Config] = []
-    for pattern, multiplier in (train_config.layer_lr_overrides or {}).items():
-        param_groups.append(
-            AdamW.Config(pattern=f".*{pattern}.*", lr=train_config.lr * multiplier, **_adamw_shared)
-        )
+    critic = _gae_critic(config.algorithm)
+    param_groups = _rl_param_groups(train_config, critic, _adamw_shared)
     tt_dtype = model_config.torchtitan_dtype()
     master_dtype = model_config.torchtitan_param_dtype()
     # Upstream split: TrainingEngine.Config has NO precision field (a real
@@ -838,6 +1060,7 @@ def _default_engine_factory(config: RLConfig, hf_ckpt_path: str) -> Any:
                 or logprob_ulp
                 or config.algorithm.num_loss_chunks > 1
                 or config.algorithm.expert_replay.enabled
+                or critic is not None
             ),
         ),
         parallelism=model_config.to_torchtitan_parallelism_config(),
@@ -877,7 +1100,12 @@ def _default_engine_factory(config: RLConfig, hf_ckpt_path: str) -> Any:
             last_save_in_hf=train_config.last_save_in_hf,
             export_dtype=train_config.export_dtype,
             enable_first_step_checkpoint=train_config.enable_first_step_checkpoint,
-            model_param_checkpoint_type_map=None,
+            # Critic arm: value_head.* is DCP NEW (fresh starts keep the zero
+            # init — the HF base carries no value head — and resumes read the
+            # step checkpoint; an old critic-free checkpoint misses the NEW
+            # keys and fails loudly). Every other parameter stays CHECKPOINT,
+            # the pre-Task-3 behavior. Critic-free arms keep the legacy None.
+            model_param_checkpoint_type_map=model_param_checkpoint_type_map,
         ),
         debug=DebugConfig(seed=train_config.seed),
         activation_remat=model_config.to_torchtitan_activation_checkpoint_config(),
@@ -939,8 +1167,12 @@ def _default_batcher_factory(**kwargs: Any) -> Any:
 
     When the ``expert_replay`` spec is present (expert replay enabled) the
     same ``.build(...)`` path constructs the ``ExpertReplayBatcher`` subclass
-    instead; without it the config is the plain upstream ``Batcher.Config``
-    with the exact legacy kwargs.
+    instead; when the ``actor_critic`` marker is present (the gae arm) it
+    constructs the ``ActorCriticBatcher`` subclass packing the value fields.
+    Both markers together (gae x R3, Task 5) construct the
+    ``ActorCriticExpertReplayBatcher``, which packs the value fields AND the
+    routing rows into one microbatch. Without either the config is the plain
+    upstream ``Batcher.Config`` with the exact legacy kwargs.
     """
     from torchtitan.rl.trainer.batcher import Batcher
 
@@ -949,11 +1181,25 @@ def _default_batcher_factory(**kwargs: Any) -> Any:
     if rdma_min_tensor_bytes is not None:
         raise ValueError("the RL trainer batcher must run in-process: rdma_min_tensor_bytes=None")
     expert_replay = kwargs.pop("expert_replay", None)
+    actor_critic = kwargs.pop("actor_critic", None)
     hf_assets_path = kwargs.pop("hf_assets_path")
     pad_id = kwargs.pop("pad_id")
     if pad_id is None:
         pad_id = _pad_id_from_assets(hf_assets_path)
-    if expert_replay is None:
+    if actor_critic is not None and expert_replay is not None:
+        from titaninfra.rl.services.actor_critic.batcher import (
+            ActorCriticExpertReplayBatcher,
+        )
+
+        config = ActorCriticExpertReplayBatcher.Config(
+            rdma_min_tensor_bytes=None,
+            expert_replay=expert_replay,
+        )
+    elif actor_critic is not None:
+        from titaninfra.rl.services.actor_critic.batcher import ActorCriticBatcher
+
+        config = ActorCriticBatcher.Config(rdma_min_tensor_bytes=None)
+    elif expert_replay is None:
         config = Batcher.Config(rdma_min_tensor_bytes=None)
     else:
         from titaninfra.rl.expert_replay.batcher import ExpertReplayBatcher
@@ -1112,9 +1358,15 @@ class TrainerService:
         freeze_patterns = tuple(self._config.train.freeze_params or ())
         if freeze_patterns and hasattr(engine, "model_parts"):
             _apply_explicit_freeze(engine.model_parts, freeze_patterns)
+        extra_states: dict[str, Any] = {"resume": self._resume_state}
+        if _gae_critic(self._config.algorithm) is not None:
+            # RNG continuity across resume for the actor-critic arm, through
+            # the existing extra-state channel; critic-free arms keep the
+            # legacy checkpoint schema untouched.
+            extra_states["gae_rng"] = _build_gae_rng_state()
         engine.initialize(
             hf_assets_path=self._hf_ckpt_path,
-            extra_states={"resume": self._resume_state},
+            extra_states=extra_states,
         )
         engine.load_checkpoint()
         if freeze_patterns:
@@ -1145,6 +1397,11 @@ class TrainerService:
             # batch rebuilds from these same kwargs, so the subclass
             # selection carries over automatically.
             self._batcher_kwargs["expert_replay"] = self._config.algorithm.expert_replay
+        if _gae_critic(self._config.algorithm) is not None:
+            # Routes the default factory to ActorCriticBatcher (packed value
+            # fields + sample spans); partial batches inherit the marker from
+            # these same kwargs, exactly like the expert-replay spec.
+            self._batcher_kwargs["actor_critic"] = True
         self._batcher = self._batcher_factory(**self._batcher_kwargs)
         self._version = engine.num_completed_steps
         self._joint_state = self._restore_joint_state(engine)
@@ -1179,8 +1436,8 @@ class TrainerService:
                 "loss at initialize and a swapped loss_fn would never be read"
             )
         loss_owner = (
-            getattr(engine, "loss_fn", None)
-            if self._config.algorithm.num_loss_chunks > 1
+            engine.loss_fn
+            if self._is_chunked_engine_loss(engine)
             else engine
         )
         inner = getattr(loss_owner, "loss_fn", None)
@@ -1199,6 +1456,23 @@ class TrainerService:
             self._config.algorithm.num_loss_chunks,
         )
         return observer
+
+    def _is_chunked_engine_loss(self, engine: Any) -> bool:
+        """Whether the engine's loss is the chunked wrapper (any chunk count).
+
+        True when the config selects more than one loss chunk (the legacy
+        rule) or when ``engine.loss_fn`` actually IS a ``ChunkedLossWrapper``
+        — the actor-critic arm always runs the chunked wrapper, even with
+        ``num_loss_chunks == 1``, so the observer-owner resolution keys off
+        the actual loss type too: for a chunked loss the observer must wrap
+        the INNER loss (the one that sees logits), for a plain loss it
+        replaces ``engine.loss_fn``.
+        """
+        if self._config.algorithm.num_loss_chunks > 1:
+            return True
+        from torchtitan.components.loss import ChunkedLossWrapper
+
+        return isinstance(getattr(engine, "loss_fn", None), ChunkedLossWrapper)
 
     async def close(self) -> None:
         """Close actor-local resources idempotently; never destroy the PG."""
@@ -1330,6 +1604,23 @@ class TrainerService:
                 [microbatch.preprocess_images() for microbatch in group]
                 for group in column_groups
             ]
+            # Actor-critic (gae) arm: the no-grad value pre-pass runs over the
+            # EXACT microbatch objects the training forward consumes, then the
+            # per-sample GAE write-back overwrites the packed
+            # advantages/returns/old_values in place. Everything here happens
+            # before forward_backward, so a failure (non-finite values, span
+            # corruption, empty streams, BEHAVIOR-free samples, a missing
+            # engine seam) propagates with the version un-advanced and the
+            # batch released in the finally below. Critic-free arms skip the
+            # whole block and keep the legacy call sequence.
+            critic_metrics: dict[str, Any] = {}
+            gae_evidence: list[dict[str, Any]] | None = None
+            if _gae_critic(self._config.algorithm) is not None:
+                critic_metrics, gae_evidence = self._run_gae_value_writeback(
+                    microbatch_groups,
+                    batch,
+                    record_evidence=self._config.diagnostics.record_gae_evidence,
+                )
             if self._logprob_observer is not None:
                 self._logprob_observer.reset()
             fb_result = self._engine.forward_backward(
@@ -1367,6 +1658,16 @@ class TrainerService:
                 if per_microbatch_keys:
                     metrics[PER_MICROBATCH_KEYS_METRIC] = per_microbatch_keys
             self._extract_batch_metrics(batch, metrics, nonfinite)
+            # The actor-critic write-back metrics were computed from the real
+            # packed arrays before forward_backward; they join the manifest in
+            # the same pre-commit extraction window. An undefined value (e.g.
+            # explained variance over zero-variance returns) is None — never a
+            # fabricated number — and is listed like the other non-finite
+            # signals.
+            for key, value in critic_metrics.items():
+                metrics[key] = value
+                if value is None:
+                    nonfinite.append(key)
             for key, value in lr_metrics.items():
                 coerced = coerce_scalar(value)
                 metrics[key] = coerced
@@ -1397,6 +1698,10 @@ class TrainerService:
             if batch is not None:
                 await batcher.maybe_release_oldest_batch()
         self._version = self._engine.num_completed_steps
+        if gae_evidence is not None:
+            # Post-commit: only a committed update leaves an evidence record,
+            # so a step-{N} record always belongs to a real optimizer update.
+            self._persist_gae_evidence(self._version, gae_evidence)
         return TrainStepResult(policy_version=self._version, metrics=metrics)
 
     def _current_lr_metrics(self) -> Mapping[str, Any]:
@@ -1497,6 +1802,304 @@ class TrainerService:
             metrics[key] = coerced
             if coerced is None:
                 nonfinite.append(key)
+
+    def _run_gae_value_writeback(
+        self, microbatch_groups: list[Any], batch: Any, *, record_evidence: bool
+    ) -> tuple[dict[str, Any], list[dict[str, Any]] | None]:
+        """Value pre-pass + per-sample GAE write-back for the actor-critic arm.
+
+        One no-grad ``engine.forward_values`` call over the exact
+        preprocessed microbatch objects, then per microbatch the packed
+        ``advantages``/``returns``/``old_values`` tensors are overwritten in
+        place with the per-sample GAE outputs (``CriticConfig.gae_gamma`` /
+        ``gae_lambda``; the normalization switch and epsilon come from
+        ``PPOConfig.normalize_advantage`` / ``advantage_epsilon`` — the
+        ``CriticConfig`` deliberately carries no normalize knobs). Returns the
+        critic metrics computed from the real write-back arrays
+        (``critic/explained_variance``; ``None`` when the returns have zero
+        variance) plus the per-span evidence records when ``record_evidence``
+        is set (``diagnostics.record_gae_evidence``); the scalar metrics are
+        always computed, only the heavy npz evidence is opt-in. Every failure —
+        a missing engine seam, non-finite values (checked after the float32
+        cast), span corruption, an empty stream or a BEHAVIOR-free sample —
+        raises before the training forward runs.
+        """
+        forward_values = getattr(self._engine, "forward_values", None)
+        if not callable(forward_values):
+            raise TrainerStateError(
+                "the actor-critic (gae) arm requires a training engine exposing "
+                "forward_values (ActorCriticTrainingEngine); got "
+                f"{type(self._engine).__name__}"
+            )
+        values_groups = forward_values(
+            microbatch_groups=microbatch_groups,
+            global_routing_token_counts=batch.global_routing_token_counts,
+        )
+        stats: dict[str, Any] = {}
+        if len(values_groups) != len(microbatch_groups):
+            raise TrainerStateError(
+                "engine.forward_values must return one value list per "
+                f"microbatch group: got {len(values_groups)} for "
+                f"{len(microbatch_groups)} groups"
+            )
+        evidence: list[dict[str, Any]] | None = [] if record_evidence else None
+        for group, values_group in zip(microbatch_groups, values_groups, strict=True):
+            if len(values_group) != len(group):
+                raise TrainerStateError(
+                    "engine.forward_values must return one value tensor per "
+                    f"microbatch: got {len(values_group)} for {len(group)} "
+                    "microbatches in one group"
+                )
+            for microbatch, values in zip(group, values_group, strict=True):
+                self._writeback_microbatch_gae(microbatch, values, stats, evidence)
+        num_positions = stats.get("num_positions", 0)
+        explained_variance: float | None = None
+        if num_positions:
+            mean_err = stats["sum_err"] / num_positions
+            mean_ret = stats["sum_ret"] / num_positions
+            var_err = stats["sum_err2"] / num_positions - mean_err * mean_err
+            var_ret = stats["sum_ret2"] / num_positions - mean_ret * mean_ret
+            if var_ret > 0:
+                explained_variance = float(1.0 - var_err / var_ret)
+        return {"critic/explained_variance": explained_variance}, evidence
+
+    def _writeback_microbatch_gae(
+        self,
+        microbatch: Any,
+        values: Any,
+        stats: dict[str, Any],
+        evidence: list[dict[str, Any]] | None = None,
+    ) -> None:
+        """Overwrite one packed microbatch's GAE targets in place.
+
+        Packed row ``i`` of a span describes sample position ``i + 1`` (the
+        upstream shift), so the continuous GAE stream of one sample is
+        ``[position 0 (prompt), *span rows]``: the episode reward and the
+        loss mask ride the same shift, position 0 contributes a zero reward,
+        an all-False mask entry and an unused value. The GAE outputs are
+        written back shifted by the same convention. Behavior values are cast
+        to float32 BEFORE the finite check (a float64 value can be finite yet
+        overflow the float32 packing dtype), and span corruption (out of
+        bounds, overlapping, empty) fails loudly.
+        """
+        import numpy as np
+        import torch
+
+        from titaninfra.rl.services.actor_critic.batcher import (
+            ActorCriticTrainingMicrobatch,
+        )
+
+        if not isinstance(microbatch, ActorCriticTrainingMicrobatch):
+            raise TypeError(
+                "the actor-critic (gae) arm requires ActorCriticTrainingMicrobatch "
+                "records from the ActorCriticBatcher (packed value fields and "
+                f"sample spans), got {type(microbatch).__name__}"
+            )
+        algorithm = self._config.algorithm
+        critic = _gae_critic(algorithm)
+        from titaninfra.rl.algorithms.gae import compute_gae
+
+        num_tokens = microbatch.input.numel()
+        if not isinstance(values, torch.Tensor):
+            raise ValueError(
+                "engine.forward_values must return torch tensors, got "
+                f"{type(values).__name__}"
+            )
+        values_f32 = values.detach().to(device="cpu", dtype=torch.float32)
+        if values_f32.shape != (num_tokens,):
+            raise ValueError(
+                "engine.forward_values must return one value per packed token: "
+                f"got shape {tuple(values_f32.shape)} for {num_tokens} tokens"
+            )
+        values_np = values_f32.numpy()
+        if not bool(np.isfinite(values_np).all()):
+            raise ValueError(
+                "behavior values must be finite in the float32 packing dtype "
+                "before the GAE write-back"
+            )
+        rewards = microbatch.rewards.numpy()
+        loss_mask = microbatch.loss_mask.numpy()
+        cursor = 0
+        for span_index, span in enumerate(microbatch.sample_spans):
+            start, rows = int(span.start), int(span.num_tokens)
+            if rows < 1:
+                raise ValueError(
+                    f"sample span {span_index} is an empty stream "
+                    f"(num_tokens={rows}): every actor-critic sample carries "
+                    "at least one packed row"
+                )
+            if start < cursor or start + rows > num_tokens:
+                raise ValueError(
+                    f"sample span {span_index} (start={start}, num_tokens={rows}) "
+                    f"is corrupt: spans must ascend without overlap inside the "
+                    f"{num_tokens} packed rows"
+                )
+            cursor = start + rows
+            length = rows + 1
+            rewards_stream = np.zeros(length, dtype=np.float64)
+            rewards_stream[1:] = rewards[start : start + rows]
+            mask_stream = np.zeros(length, dtype=np.bool_)
+            mask_stream[1:] = loss_mask[start : start + rows]
+            values_stream = np.zeros(length, dtype=np.float64)
+            values_stream[1:] = values_np[start : start + rows]
+            gae = compute_gae(
+                rewards_stream,
+                values_stream,
+                response_mask=mask_stream,
+                terminated=bool(span.terminated),
+                gamma=critic.gae_gamma,
+                lam=critic.gae_lambda,
+                normalize=algorithm.normalize_advantage,
+                epsilon=algorithm.advantage_epsilon,
+            )
+            # The recursion runs in float64 but the packing dtype is float32:
+            # finite inputs can still overflow the packing range (large
+            # rewards/values accumulate), so all three outputs are checked
+            # AFTER the cast and BEFORE any tensor is overwritten.
+            advantages_f32 = gae.advantages[1:].astype(np.float32)
+            returns_f32 = gae.returns[1:].astype(np.float32)
+            old_values_f32 = gae.old_values[1:].astype(np.float32)
+            if not (
+                bool(np.isfinite(advantages_f32).all())
+                and bool(np.isfinite(returns_f32).all())
+                and bool(np.isfinite(old_values_f32).all())
+            ):
+                raise ValueError(
+                    f"GAE outputs for sample span {span_index} are non-finite "
+                    "in the float32 packing dtype (the float64 recursion "
+                    "overflowed the packing range); check reward/value "
+                    "magnitudes and gamma/lambda"
+                )
+            microbatch.advantages[start : start + rows] = torch.from_numpy(advantages_f32)
+            microbatch.returns[start : start + rows] = torch.from_numpy(returns_f32)
+            microbatch.old_values[start : start + rows] = torch.from_numpy(old_values_f32)
+            if evidence is not None:
+                # Compact per-span diagnostic record (stream-aligned, position
+                # 0 included): the acceptance verifier recomputes GAE for
+                # EVERY update from these pre-update values plus the raw
+                # rewards — training diagnostics only, never DCP state and
+                # never an algorithm input.
+                stream_tokens = torch.cat(
+                    (microbatch.input[start : start + 1], microbatch.labels[start : start + rows])
+                )
+                evidence.append(
+                    {
+                        "tokens": stream_tokens.numpy().astype(np.int64),
+                        "terminated": bool(span.terminated),
+                        "reward": float(rewards_stream[-1]),
+                        "values": values_stream.astype(np.float32),
+                        "returns": gae.returns.astype(np.float32),
+                        "advantages": gae.advantages.astype(np.float32),
+                        "mask": mask_stream,
+                    }
+                )
+            masked_returns = gae.returns[mask_stream]
+            masked_errors = masked_returns - gae.old_values[mask_stream]
+            stats["num_positions"] = stats.get("num_positions", 0) + int(
+                masked_returns.size
+            )
+            stats["sum_err"] = stats.get("sum_err", 0.0) + float(masked_errors.sum())
+            stats["sum_err2"] = stats.get("sum_err2", 0.0) + float(
+                (masked_errors * masked_errors).sum()
+            )
+            stats["sum_ret"] = stats.get("sum_ret", 0.0) + float(masked_returns.sum())
+            stats["sum_ret2"] = stats.get("sum_ret2", 0.0) + float(
+                (masked_returns * masked_returns).sum()
+            )
+
+    def _persist_gae_evidence(self, version: int, records: list[dict[str, Any]]) -> None:
+        """Persist one committed update's per-rank GAE evidence record.
+
+        One compressed ``step-{version}-rank-{rank}.npz`` under
+        ``{ckpt_root}/gae_evidence/`` (temp file + ``os.replace``), carrying
+        the span identities (SHA-256 over the int64 stream tokens), the
+        pre-update behavior values and the written-back GAE targets, all
+        stream-aligned. Diagnostics only: the file is never DCP state and
+        never read back by training. The records grow O(tokens) per admitted
+        sample per update — negligible for the acceptance recipes; future
+        long-sequence/long-run recipes must budget the ``gae_evidence/``
+        disk growth explicitly. A persistence failure happens AFTER the
+        optimizer commit, so it raises :class:`TrainerStateError` naming the
+        committed version — the transaction state stays knowable.
+        """
+        import hashlib
+        import os
+        import tempfile
+
+        import numpy as np
+
+        try:
+            offsets = [0]
+            tokens: list[Any] = []
+            values: list[Any] = []
+            returns: list[Any] = []
+            advantages: list[Any] = []
+            mask: list[Any] = []
+            num_tokens: list[int] = []
+            terminated: list[bool] = []
+            rewards: list[float] = []
+            digests: list[str] = []
+            for record in records:
+                stream = np.asarray(record["tokens"], dtype=np.int64)
+                offsets.append(offsets[-1] + stream.shape[0])
+                tokens.append(stream)
+                values.append(np.asarray(record["values"], dtype=np.float32))
+                returns.append(np.asarray(record["returns"], dtype=np.float32))
+                advantages.append(np.asarray(record["advantages"], dtype=np.float32))
+                mask.append(np.asarray(record["mask"], dtype=bool))
+                num_tokens.append(int(stream.shape[0]) - 1)
+                terminated.append(bool(record["terminated"]))
+                rewards.append(float(record["reward"]))
+                digests.append(hashlib.sha256(stream.tobytes()).hexdigest())
+            directory = _checkpoint_root(self._config) / "gae_evidence"
+            directory.mkdir(parents=True, exist_ok=True)
+            path = directory / f"step-{version}-rank-{_trainer_rank()}.npz"
+            payload = {
+                "schema_version": np.int64(1),
+                "version": np.int64(version),
+                "rank": np.int64(_trainer_rank()),
+                "num_spans": np.int64(len(records)),
+                "span_offsets": np.asarray(offsets, dtype=np.int64),
+                "span_num_tokens": np.asarray(num_tokens, dtype=np.int64),
+                "span_terminated": np.asarray(terminated, dtype=bool),
+                "span_reward": np.asarray(rewards, dtype=np.float64),
+                "span_token_sha256": np.asarray(digests, dtype="S64"),
+                "stream_tokens": (
+                    np.concatenate(tokens) if tokens else np.zeros(0, dtype=np.int64)
+                ),
+                "values": np.concatenate(values) if values else np.zeros(0, dtype=np.float32),
+                "returns": np.concatenate(returns) if returns else np.zeros(0, dtype=np.float32),
+                "advantages": (
+                    np.concatenate(advantages) if advantages else np.zeros(0, dtype=np.float32)
+                ),
+                "mask": np.concatenate(mask) if mask else np.zeros(0, dtype=bool),
+            }
+            tmp_name: str | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="wb",
+                    dir=directory,
+                    prefix=f"{path.name}.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as handle:
+                    tmp_name = handle.name
+                    np.savez_compressed(handle, **payload)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp_name, path)
+            except BaseException:
+                if tmp_name is not None:
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+                raise
+        except Exception as exc:
+            raise TrainerStateError(
+                f"optimizer step committed policy_version {version} but persisting "
+                f"the actor-critic GAE evidence record failed: {exc}"
+            ) from exc
 
     async def save_checkpoint(self, state: Mapping[str, Any], *, optimizer_updated: bool = True) -> None:
         """Persist the controller-owned committed-barrier state.
@@ -1688,12 +2291,17 @@ class TrainerService:
     def _build_weight_source(self) -> Any:
         import torch
 
+        from titaninfra.rl.services.actor_critic.engine import (
+            VALUE_HEAD_STATE_DICT_PREFIX,
+        )
+
         source_cls, export_scope_cls = _hf_source_classes()
         engine = self._engine
         state_dict = {
             name: tensor
             for model_part in engine.model_parts
             for name, tensor in model_part.state_dict().items()
+            if not name.startswith(VALUE_HEAD_STATE_DICT_PREFIX)
         }
         scope = export_scope_cls(
             trainable_prefixes=_LM_TRAINABLE_PREFIXES,

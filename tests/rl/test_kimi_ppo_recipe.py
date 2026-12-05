@@ -78,12 +78,14 @@ def test_ppo_recipe_is_critic_free_batch_mean():
 
     assert config.algorithm.name == "ppo"
     assert config.algorithm.advantage_estimator == "batch_mean"
-    # No value model / GAE / value-loss / KL-reference knob exists on the arm
-    # (extra="forbid" keeps it that way); kl_coef stays pinned to 0 by the
-    # root recipe validator.
+    # No GAE/value-loss knob exists on the arm (extra="forbid" keeps it that
+    # way); kl_coef stays pinned to 0 by the root recipe validator. The typed
+    # critic field exists on the schema but is None on the default arm —
+    # critic-free by value, enforced by the pairing validator.
     dumped = config.algorithm.model_dump()
-    for absent in ("gae", "gamma", "lam", "value_coef", "value_model", "critic"):
+    for absent in ("gae", "gamma", "lam", "value_coef", "value_model"):
         assert absent not in dumped
+    assert dumped["critic"] is None
     assert config.algorithm.kl_coef == 0.0
     with pytest.raises(ValidationError):
         PPOConfig(

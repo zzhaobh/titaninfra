@@ -8,7 +8,7 @@
 
 **以弹性数据流为核心的全栈 LM 模型开发框架。**
 
-我们做 TitanInfra，是为了让大模型训练数据更容易组合、扩展和恢复。我们基于 TorchTitan 统一 Pretrain、SFT 和 CPT，让你可以保留模型与分布式策略，灵活调整文本流、消息流、packing、混合方式和 checkpoint。**1.3.0 新增：** `titaninfra.rl` 下的原生、以 message 为核心的 RL 模块从同步 GRPO 扩展到有界多轮 rollout、critic-free PPO、on-policy/重叠流水线调度、指令遵循 gym 和独立 CPU 环境 actor——见 [RL 指南](docs/zh-CN/rl.md)。
+我们做 TitanInfra，是为了让大模型训练数据更容易组合、扩展和恢复。我们基于 TorchTitan 统一 Pretrain、SFT 和 CPT，让你可以保留模型与分布式策略，灵活调整文本流、消息流、packing、混合方式和 checkpoint。**1.4.0 新增：** RL 模块新增 actor-critic PPO（共享 value head、token 级 GAE）与同步多轮 expert replay，以及二者的组合——见 [RL 指南](docs/zh-CN/rl.md)。**1.3.0 新增：** `titaninfra.rl` 下的原生、以 message 为核心的 RL 模块从同步 GRPO 扩展到有界多轮 rollout、critic-free PPO、on-policy/重叠流水线调度、指令遵循 gym 和独立 CPU 环境 actor——见 [RL 指南](docs/zh-CN/rl.md)。
 
 ## 项目目标
 

@@ -2,6 +2,10 @@
 
 [English](../en/rl.md) · [README](../../README.zh-CN.md) · [API 参考](api.md) · [训练指南](training.md)
 
+**1.4.0 新增。** RL 模块新增 actor-critic PPO（共享 value head + token 级
+GAE）与同步多轮 expert replay，以及二者的组合——见下文算法与 expert
+replay 章节。
+
 **1.3.0 新增。** `titaninfra.rl` 下的原生 RL 模块从 1.2.0 的严格同步单轮
 GRPO trainer 扩展为一套以 message 为核心的 RL 栈：有界多轮环境、
 critic-free PPO、on-policy 与重叠流水线调度、指令遵循 gym、项目自有的任务
@@ -75,7 +79,7 @@ RL 专用副本，也没有字段翻译。其余 section 是冻结的小型 Pyda
 train.global_batch_size`。`train.steps` 是跨运行的总 optimizer update
 目标；`RLResult.steps` 统计本次调用提交的 update 数。
 
-## 算法：GRPO 与 critic-free PPO
+## 算法：GRPO、critic-free PPO 与 actor-critic PPO
 
 `GRPOConfig` 保持 1.2.0 语义：组相对优势、`group_size >= 2`、
 `kl_coef=0`、`loss_reduction="token_mean"`。
@@ -87,6 +91,20 @@ GAE、value loss 或 KL 参考策略字段。不可训练组在估计前即被�
 失败永远不会污染全局基线；组内零方差而全批有方差的批仍然可采纳。loss 与
 GRPO 共用同一套上游 ratio + 对称 PPO clip；`PPOConfig` 允许
 `group_size >= 1`。
+
+`PPOConfig(advantage_estimator="gae", critic=CriticConfig(...))` 是
+actor-critic 臂。一个小型共享主干 value head（在策略 loss 消费的同一
+decoder hidden states 上做一个带 bias 的线性投影，零初始化）与策略一起
+训练：no-grad value pre-pass 在完全相同的训练输入上计算行为价值，token
+级 GAE 将其与 episode 奖励转为逐 token 优势/回报
+（`CriticConfig.gae_gamma`/`gae_lambda`；归一化开关与 epsilon 仍在
+`PPOConfig` 上），随后一次 backward + 一次 optimizer step 在同一个
+combined grad-norm clip 下同时更新策略与 value head。value loss 是带掩码、
+可选 clip 的 token-mean（`value_coef`、`value_clip_eps`），value head
+永远不会发布到推理侧。该臂仅支持同步调度，且要求 TP=1、PP=CP=1、无
+MTP；流水线调度、PP/CP/TP > 1 与 MTP 模型配置都是响亮的配置错误。奖励
+方差不是准入门禁（token 级 GAE 自带信号），因此全局平坦奖励批也会提交
+真实更新。`CriticConfig` 模型无关——不含模型名、层数或架构开关。
 
 ## 环境：函数、消息、gym 与环境 actor
 
@@ -198,14 +216,14 @@ loss mask 逐 token 对齐。
 
 ## 支持矩阵
 
-下表是 1.3.0 RL release 的支持范围，不构成对其他组合的许诺：
+下表是 1.4.0 RL release 的支持范围，不构成对其他组合的许诺：
 
 | 维度 | 本 release 支持 |
 |---|---|
 | 模型 | `kimi_k2_7/Kimi-VL-A3B`（固定上游配置；Kimi recipe 只是示例——核心 API 模型无关，但其他模型没有已验证的 renderer/weight adapter） |
 | 并行 | TP=PP=CP=1；FSDP 之上 EP=2 或 EP=4 |
 | 拓扑 | 默认 trainer/generator GPU 静态分离；4 trainer + 4 generator 同卡为 **opt-in**（`resources.colocate_generators=True`） |
-| 算法 | 同步 GRPO；critic-free PPO（`batch_mean`）——无 actor-critic PPO、GAE 或 value model |
+| 算法 | 同步 GRPO；critic-free PPO（`batch_mean`）；actor-critic PPO（`gae` + `CriticConfig`，共享 value head，token 级 GAE，仅同步） |
 | 环境 | 单轮函数环境；有界 N 轮消息环境（`max_turns` 1–8），含固定两轮工具 recipe 与 IF gym 对话；RLGym；IF gym；可选 CPU 环境 actor |
 | 调度 | `SyncConfig`；`PipelinedConfig` age 0 `dcp_save`；age 1 `train` 需 `off_policy_correction="ppo_clip"`（PPO 已真机验证；GRPO age-1 仅为离线契约） |
 | 优化器 | AdamW，fp32 master 权重与 fp32 optimizer state |
@@ -214,20 +232,23 @@ loss mask 逐 token 对齐。
 | 一致性 | 仅 `stability.mode="strict_native"` |
 | Checkpoint | `ckpt_interval=1`，`async_checkpoint="disabled"`，committed-barrier DCP 恢复 |
 
-其余一切——actor-critic PPO、多轮 expert replay、prefill/decode（PD）
-分离、超过 1 的 policy age、worker 或 generator 故障转移、跨节点路由、
-LLM 评判 rubric、环境 actor 上的 RLGym、固定 recipe 之外的任意多轮/工具
-agent 工作流、其他模型与其他优化器——都在本 release 的验证支持范围之外。
-不要从成功构造的配置推断支持。我们也不承诺任何收敛速度或性能水平；公开
-recipe 是用于检验契约的有界配置。
+其余一切——prefill/decode（PD）分离、超过 1 的 policy age、worker 或
+generator 故障转移、跨节点路由、LLM 评判 rubric、环境 actor 上的 RLGym、
+固定 recipe 之外的任意多轮/工具 agent 工作流、其他模型与其他优化器——都在
+本 release 的验证支持范围之外。不要从成功构造的配置推断支持。我们也不承诺
+任何收敛速度或性能水平；公开 recipe 是用于检验契约的有界配置。
 
 ## Expert replay（实验性，默认关闭）
 
-`GRPOConfig.expert_replay` 捕获并可重放 vLLM 返回的 MoE 路由专家决策，
-固定于 `kimi_k2_7/Kimi-VL-A3B` 架构。它严格实验性、默认关闭，且仅在单轮
-同步 GRPO 下完成过验证；启用它要求 generator 开启 prefix caching。配置
-校验器拒绝它与消息环境和流水线调度组合；其他组合属于未验证而非受支持。
-不要在其上构建生产工作流。
+`GRPOConfig.expert_replay`（`PPOConfig` 同名字段）捕获并可重放 vLLM 返回的
+MoE 路由专家决策，固定于 `kimi_k2_7/Kimi-VL-A3B` 架构。它严格实验性、默认
+关闭。真机验证覆盖单轮同步 GRPO，以及 PPO + R3 在同步多轮消息环境（每一轮
+的捕获经拼接形成 EXTEND 桥接流上的一条连续路由数组）下的组合，含
+actor-critic 组合臂（value pre-pass 与训练前向重放完全相同的路由专家，两个
+阶段的 replay 观测分开上报）；单轮 PPO + R3 未单独真机验证。启用它要求
+generator 开启 prefix caching。配置校验器拒绝它与流水线调度组合；
+actor-critic 臂额外要求 TP=1、PP=CP=1 且无 MTP；其他组合属于未验证而非受
+支持。不要在其上构建生产工作流。
 
 ## 诊断边界
 
@@ -240,6 +261,13 @@ recipe 是用于检验契约的有界配置。
   不是逐位一致证明。
 - `logprob_ulp` 用现有训练 logits 重算逐 token logprob 做 ULP 诊断；不改变
   训练数学。
+- `record_gae_evidence`（仅 actor-critic 臂）为每个 committed 更新在
+  `{ckpt_root}/gae_evidence/` 下持久化一个压缩 `step-{N}-rank-{R}.npz`，携带
+  span 身份、更新前行为价值与写回的 GAE 目标——量级为每 admitted 样本每更新
+  O(tokens)，长 run recipe 必须显式预算磁盘增长。默认关闭（普通 actor-critic
+  run 不写 `gae_evidence/` 记录；标量 `critic/explained_variance` 与
+  `value_loss/*` 指标始终记录）。需要独立重算 GAE 的验收 harness 显式开启。
+  critic-free 臂无论开关如何都不产生这些记录。
 - chunked lm_head+loss（`num_loss_chunks > 1`）在保持全局 token-mean 归一
   的同时约束激活显存；chunking 不是逐位一致声明。
 - 周期冻结策略评估在固定样本快照上报告带 bootstrap 区间的奖励。它是当前

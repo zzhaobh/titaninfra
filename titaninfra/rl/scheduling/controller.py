@@ -65,7 +65,13 @@ from titaninfra.rl.algorithms import advantages_for_groups
 from titaninfra.rl.algorithms.grpo import GRPOConfig
 from titaninfra.rl.config import PPOConfig, ScheduleMode
 from titaninfra.rl.diagnostics.rollouts import summarize_rollout_groups
-from titaninfra.rl.types import Completion, RolloutGroup, Sample, WeightVerification
+from titaninfra.rl.types import (
+    Completion,
+    RolloutGroup,
+    Sample,
+    TokenProvenance,
+    WeightVerification,
+)
 
 __all__ = [
     "ControllerStateError",
@@ -186,6 +192,27 @@ class _BatchSelection:
 
 def _describe(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {exc}"
+
+
+def _is_gae_arm(algorithm: Any) -> bool:
+    """Whether the algorithm is the actor-critic (gae) PPO arm."""
+    return (
+        isinstance(algorithm, PPOConfig)
+        and algorithm.advantage_estimator == "gae"
+    )
+
+
+def _has_behavior_tokens(rollout: Any) -> bool:
+    """Whether any completion of the rollout carries BEHAVIOR provenance.
+
+    Only BEHAVIOR completion tokens carry policy/value loss; a rollout whose
+    completions are all RENDERED (or foreign) has no assistant position for
+    the GAE recursion to target.
+    """
+    return any(
+        turn.completion.provenance is TokenProvenance.BEHAVIOR
+        for turn in rollout.turns
+    )
 
 
 def _initial_int(state: Mapping[str, Any], key: str) -> int:
@@ -644,7 +671,20 @@ class SyncController:
         group zero variance, PPO global zero variance) never creates training
         data (fail closed); excluded groups count all of their rollouts as
         excluded so the step's counts stay closed.
+
+        The actor-critic (``gae``) arm bypasses the batch estimator entirely:
+        ``advantages_for_groups`` is never called (the Task 1
+        ``NotImplementedError`` guard in that entry stays as
+        defense-in-depth), admitted groups carry NO scalar advantages, and
+        reward variance is not an admission requirement — token-level GAE
+        against the learned values supplies the signal even for a flat
+        reward batch. One extra exclusion applies: a rollout without any
+        BEHAVIOR completion token carries no policy/value target, so its
+        group is excluded whole and counted exactly like an untrainable
+        group; when nothing is admitted the step takes the existing honest
+        empty path (no fabricated reward, no update).
         """
+        gae_arm = _is_gae_arm(self._algorithm)
         trainable: list[RolloutGroup] = []
         excluded = 0
         for group in groups:
@@ -652,9 +692,24 @@ class SyncController:
                 rollout.status.is_trainable and rollout.reward is not None
                 for rollout in group.rollouts
             ):
+                if gae_arm and not all(
+                    _has_behavior_tokens(rollout) for rollout in group.rollouts
+                ):
+                    # No BEHAVIOR completion token anywhere in the rollout:
+                    # no policy/value target exists, so GAE would have no
+                    # assistant position to estimate over. Excluded and
+                    # counted, never trained on fabricated zeros.
+                    excluded += len(group.rollouts)
+                    continue
                 trainable.append(group)
             else:
                 excluded += len(group.rollouts)
+        if gae_arm:
+            return _BatchSelection(
+                tuple(trainable),
+                sum(len(group.rollouts) for group in trainable),
+                excluded,
+            )
         # An empty trainable subset is no batch to estimate over (the PPO
         # estimator is loud about empty input): every group is already
         # excluded and the step takes the existing empty-step path.

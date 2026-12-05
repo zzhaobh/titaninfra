@@ -8,7 +8,7 @@
 
 **A full-stack LM development framework built around elastic data streams.**
 
-We built TitanInfra to make large-model training data easier to compose, scale, and resume. We build on TorchTitan and unify Pretrain, SFT, and CPT, so you can keep your model and distributed strategy while changing text and message streams, packing, mixing, and checkpoints. **New in 1.3.0:** the native message-centric RL module under `titaninfra.rl` grows from synchronous GRPO to bounded multi-turn rollouts, critic-free PPO, on-policy/overlap pipeline schedules, an instruction-following gym, and a standalone CPU environment actor — see the [RL guide](docs/en/rl.md).
+We built TitanInfra to make large-model training data easier to compose, scale, and resume. We build on TorchTitan and unify Pretrain, SFT, and CPT, so you can keep your model and distributed strategy while changing text and message streams, packing, mixing, and checkpoints. **New in 1.4.0:** the RL module adds actor-critic PPO (shared value head, token-level GAE) and synchronous multi-turn expert replay, including their combination — see the [RL guide](docs/en/rl.md). **New in 1.3.0:** the native message-centric RL module under `titaninfra.rl` grows from synchronous GRPO to bounded multi-turn rollouts, critic-free PPO, on-policy/overlap pipeline schedules, an instruction-following gym, and a standalone CPU environment actor — see the [RL guide](docs/en/rl.md).
 
 ## Project goal
 

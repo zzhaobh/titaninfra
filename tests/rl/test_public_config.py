@@ -143,17 +143,24 @@ def test_diagnostics_ulp_controls_are_typed_and_default_compatible():
     defaults = DiagnosticsConfig()
     assert defaults.weight_ulp_sample_size == 1024
     assert defaults.logprob_ulp is False
+    assert defaults.record_gae_evidence is False
 
     enabled = DiagnosticsConfig(weight_ulp_sample_size=128, logprob_ulp=True)
     assert enabled.weight_ulp_sample_size == 128
     assert enabled.logprob_ulp is True
     assert _make_config().diagnostics == defaults
 
+    gae = DiagnosticsConfig(record_gae_evidence=True)
+    assert gae.record_gae_evidence is True
+    assert gae.record_rollouts is False
+
     for value in (0, -1, True, 1.5, "1024"):
         with pytest.raises(ValidationError):
             DiagnosticsConfig(weight_ulp_sample_size=value)
     with pytest.raises(ValidationError):
         DiagnosticsConfig(logprob_ulp=1)
+    with pytest.raises(ValidationError):
+        DiagnosticsConfig(record_gae_evidence=1)
 
 
 def test_rollout_test_truncation_gate_is_optional_and_bounded():
@@ -678,6 +685,7 @@ def test_diagnostics_config_defaults_and_contract():
         "record_rollouts": False,
         "weight_ulp_sample_size": 1024,
         "logprob_ulp": False,
+        "record_gae_evidence": False,
     }
     # lax coercion would silently turn 1 into True; the switch is strict.
     with pytest.raises(ValidationError):
@@ -806,6 +814,7 @@ def test_rl_config_diagnostics_default_preserves_legacy_behavior():
         "record_rollouts": False,
         "weight_ulp_sample_size": 1024,
         "logprob_ulp": False,
+        "record_gae_evidence": False,
     }
 
 
@@ -1246,19 +1255,77 @@ def test_message_context_plus_response_must_fit_server_context():
     assert config.environment.max_context_tokens == 1400
 
 
-def test_message_environment_rejects_r3_expert_replay():
-    with pytest.raises(ValueError, match="expert_replay"):
-        _make_config(
-            environment=_message_environment(),
-            algorithm=_algorithm(expert_replay=ExpertReplayConfig(enabled=True)),
-            generator=_generator(enable_prefix_caching=True),
-        )
+def test_message_environment_accepts_r3_expert_replay_on_the_sync_schedule():
+    # Task 5: the synchronous multi-turn message environment composes with R3
+    # — every turn's capture stitches into one continuous routing array.
+    config = _make_config(
+        environment=_message_environment(),
+        algorithm=_algorithm(expert_replay=ExpertReplayConfig(enabled=True)),
+        generator=_generator(enable_prefix_caching=True),
+    )
+    assert config.algorithm.expert_replay.enabled is True
     # The same R3 recipe stays valid on the legacy function environment.
     config = _make_config(
         algorithm=_algorithm(expert_replay=ExpertReplayConfig(enabled=True)),
         generator=_generator(enable_prefix_caching=True),
     )
     assert config.algorithm.expert_replay.enabled is True
+
+
+def test_rlgym_if_and_actor_environments_accept_r3_expert_replay():
+    from titaninfra.rl.config import (
+        ActorEnvironmentConfig,
+        RLGymEnvironmentConfig,
+    )
+    from titaninfra.rl.gym import RLGymConfig
+
+    algorithm = _algorithm(expert_replay=ExpertReplayConfig(enabled=True))
+    generator = _generator(enable_prefix_caching=True)
+
+    rlgym = _make_config(
+        environment=RLGymEnvironmentConfig(
+            max_context_tokens=1536, gym=RLGymConfig(size=2), timeout_seconds=30
+        ),
+        algorithm=algorithm,
+        generator=generator,
+    )
+    assert type(rlgym.environment) is RLGymEnvironmentConfig
+    assert rlgym.algorithm.expert_replay.enabled is True
+
+    if_config = _make_config(
+        environment=_if_environment(),
+        algorithm=algorithm,
+        generator=generator,
+    )
+    assert if_config.algorithm.expert_replay.enabled is True
+
+    actor = _make_config(
+        environment=ActorEnvironmentConfig(
+            dataset=_DATASET_PATH,
+            factory=_MESSAGE_FACTORY_PATH,
+            max_context_tokens=1536,
+            timeout_seconds=30,
+            workers=1,
+        ),
+        algorithm=algorithm,
+        generator=generator,
+    )
+    assert type(actor.environment) is ActorEnvironmentConfig
+    assert actor.algorithm.expert_replay.enabled is True
+
+
+def test_message_environment_r3_keeps_the_pipelined_rejection():
+    # Opening the sync message family must not weaken the pipeline gate:
+    # R3 x pipelined stays a loud configuration error on any environment.
+    from titaninfra.rl import PipelinedConfig
+
+    with pytest.raises(ValueError, match="pipelined.*R3|R3|expert_replay"):
+        _make_config(
+            environment=_message_environment(),
+            algorithm=_algorithm(expert_replay=ExpertReplayConfig(enabled=True)),
+            generator=_generator(enable_prefix_caching=True),
+            schedule=PipelinedConfig(),
+        )
 
 
 def test_pipelined_config_is_a_public_lazy_export():
@@ -1546,3 +1613,289 @@ def test_if_factory_path_alone_also_triggers_the_invariants():
     with pytest.raises(ValueError, match="max_turns"):
         _make_config(environment={**payload, "max_turns": 1})
     assert IFGymConfig(source="builtin_multi", size=2).max_turns == 3
+
+
+# ---------------------------------------------------------------------------
+# CriticConfig (typed actor-critic arm: GAE + shared value head, Task 1)
+# ---------------------------------------------------------------------------
+
+
+def _critic(**overrides):
+    from titaninfra.rl import CriticConfig
+
+    kwargs = dict(gae_gamma=0.99, gae_lambda=0.95, value_coef=0.5)
+    kwargs.update(overrides)
+    return CriticConfig(**kwargs)
+
+
+def _gae_ppo_algorithm(**overrides):
+    kwargs = dict(advantage_estimator="gae", critic=_critic())
+    kwargs.update(overrides)
+    return _ppo_algorithm(**kwargs)
+
+
+def test_critic_config_is_a_public_lazy_export():
+    import titaninfra.rl as rl_package
+    from titaninfra.rl.config import CriticConfig
+
+    assert "CriticConfig" in rl_package.__all__
+    assert "CriticConfig" in dir(rl_package)
+    assert rl_package.CriticConfig is CriticConfig
+
+
+def test_critic_config_defaults_and_dump_round_trip():
+    critic = _critic()
+
+    assert critic.gae_gamma == 0.99
+    assert critic.gae_lambda == 0.95
+    assert critic.value_coef == 0.5
+    assert critic.value_clip_eps is None
+    assert critic.value_loss_reduction == "token_mean"
+    assert critic.value_head_init == "zeros"
+    assert critic.lr_multiplier is None
+    dumped = critic.model_dump()
+    assert dumped == {
+        "gae_gamma": 0.99,
+        "gae_lambda": 0.95,
+        "value_coef": 0.5,
+        "value_clip_eps": None,
+        "value_loss_reduction": "token_mean",
+        "value_head_init": "zeros",
+        "lr_multiplier": None,
+    }
+    assert json.loads(json.dumps(dumped)) == dumped
+
+    from titaninfra.rl import CriticConfig
+
+    assert CriticConfig.model_validate(dumped) == critic
+    configured = _critic(value_clip_eps=0.2, lr_multiplier=0.1)
+    assert configured.value_clip_eps == 0.2
+    assert configured.lr_multiplier == 0.1
+
+
+def test_critic_config_gamma_lambda_are_finite_unit_interval_numbers():
+    # Both endpoints stay admissible (gamma=0 bandit, lambda=0 TD(0),
+    # lambda=1 Monte Carlo are real estimator choices).
+    assert _critic(gae_gamma=0).gae_gamma == 0.0
+    assert _critic(gae_gamma=1).gae_gamma == 1.0
+    assert _critic(gae_lambda=0).gae_lambda == 0.0
+    assert _critic(gae_lambda=1).gae_lambda == 1.0
+    for field in ("gae_gamma", "gae_lambda"):
+        for bad in (-0.1, 1.1, float("nan"), float("inf"), float("-inf"), True, False, "0.5", None):
+            with pytest.raises(ValidationError):
+                _critic(**{field: bad})
+
+
+def test_critic_config_value_coef_is_a_finite_positive_number():
+    for bad in (0, 0.0, -0.5, float("nan"), float("inf"), True, "0.5", None):
+        with pytest.raises(ValidationError):
+            _critic(value_coef=bad)
+
+
+def test_critic_config_optional_knobs_are_none_or_finite_positive():
+    for field in ("value_clip_eps", "lr_multiplier"):
+        for bad in (0, 0.0, -0.1, float("nan"), float("inf"), True, "0.1"):
+            with pytest.raises(ValidationError):
+                _critic(**{field: bad})
+
+
+def test_critic_config_pins_value_loss_reduction_and_head_init():
+    for bad in ("sequence_mean", "batch_mean", "token_sum", "", None):
+        with pytest.raises(ValidationError):
+            _critic(value_loss_reduction=bad)
+    for bad in ("xavier", "normal", "uniform", "", None):
+        with pytest.raises(ValidationError):
+            _critic(value_head_init=bad)
+
+
+def test_critic_config_is_frozen_and_forbids_extras():
+    from titaninfra.rl import CriticConfig
+
+    with pytest.raises(ValidationError):
+        _critic(unknown=True)
+    # No pipeline/R3-style switches hide on the critic arm.
+    with pytest.raises(ValidationError):
+        _critic(expert_replay={"enabled": True})
+    critic = _critic()
+    with pytest.raises(ValidationError):
+        critic.value_coef = 1.0
+    assert CriticConfig(
+        gae_gamma=0.99, gae_lambda=0.95, value_coef=0.5
+    ) == critic
+
+
+def test_ppo_gae_estimator_requires_an_explicit_critic():
+    with pytest.raises(ValidationError, match="critic"):
+        _ppo_algorithm(advantage_estimator="gae")
+    algorithm = _gae_ppo_algorithm()
+    assert algorithm.advantage_estimator == "gae"
+    assert algorithm.critic is not None
+
+
+def test_ppo_critic_requires_the_gae_estimator():
+    # The reverse pairing is equally loud: a critic never rides the default
+    # batch_mean arm silently.
+    with pytest.raises(ValidationError, match="gae"):
+        _ppo_algorithm(critic=_critic())
+    with pytest.raises(ValidationError, match="gae"):
+        _ppo_algorithm(advantage_estimator="batch_mean", critic=_critic())
+
+
+def test_ppo_default_arm_stays_critic_free_batch_mean():
+    algorithm = _ppo_algorithm()
+
+    assert algorithm.advantage_estimator == "batch_mean"
+    assert algorithm.critic is None
+    # Legacy dumps carry the new key as None and round-trip unchanged.
+    dumped = algorithm.model_dump()
+    assert dumped["critic"] is None
+    assert dumped["advantage_estimator"] == "batch_mean"
+    from titaninfra.rl import PPOConfig
+
+    assert PPOConfig.model_validate(dumped) == algorithm
+
+
+def test_grpo_arm_carries_no_critic_fields():
+    with pytest.raises(ValidationError):
+        _algorithm(critic=_critic())
+    with pytest.raises(ValidationError):
+        _algorithm(advantage_estimator="gae")
+
+
+def test_rl_config_admits_a_sync_critic_recipe_and_preserves_identity():
+    from titaninfra.rl import PPOConfig
+
+    algorithm = _gae_ppo_algorithm()
+    config = _make_config(algorithm=algorithm)
+
+    assert config.algorithm is algorithm
+    assert type(config.algorithm) is PPOConfig
+    assert config.algorithm.critic is algorithm.critic
+    resolved = config.model_dump()
+    assert resolved["algorithm"]["advantage_estimator"] == "gae"
+    assert resolved["algorithm"]["critic"]["gae_gamma"] == 0.99
+    assert json.loads(json.dumps(resolved["algorithm"])) == resolved["algorithm"]
+
+    restored = RLConfig.model_validate(config.model_dump(mode="json"))
+    assert type(restored.algorithm) is PPOConfig
+    assert restored.algorithm == algorithm
+
+    # The bounded multi-turn message environment is the actor-critic target
+    # and stays admissible at the root.
+    message_config = _make_config(
+        algorithm=_gae_ppo_algorithm(),
+        environment=_message_environment(),
+    )
+    assert message_config.algorithm.critic is not None
+
+
+def test_critic_rejects_the_pipelined_schedule():
+    from titaninfra.rl import PipelinedConfig
+
+    with pytest.raises(ValueError, match="critic.*pipelined|pipelined.*critic"):
+        _make_config(
+            algorithm=_gae_ppo_algorithm(),
+            schedule=PipelinedConfig(),
+        )
+    # Age 1 with the off-policy declaration still fails on the critic gate,
+    # not on the declaration check.
+    with pytest.raises(ValueError, match="critic.*pipelined|pipelined.*critic"):
+        _make_config(
+            algorithm=_gae_ppo_algorithm(off_policy_correction="ppo_clip"),
+            schedule=PipelinedConfig(max_policy_age=1, overlap="train"),
+        )
+
+
+def test_critic_accepts_r3_expert_replay_on_the_sync_schedule():
+    from titaninfra.rl import ExpertReplayConfig
+
+    # Task 5: the combined engine proves the value pre-pass consumes the
+    # identical replay input/state as training, so the root gate opens.
+    config = _make_config(
+        algorithm=_gae_ppo_algorithm(expert_replay=ExpertReplayConfig(enabled=True)),
+        generator=_generator(enable_prefix_caching=True),
+    )
+    assert config.algorithm.expert_replay.enabled is True
+    assert config.algorithm.critic is not None
+    # The critic-free PPO arm keeps its existing R3 admissibility... on the
+    # function environment with prefix caching, exactly as before.
+    config = _make_config(
+        algorithm=_ppo_algorithm(expert_replay=ExpertReplayConfig(enabled=True)),
+        generator=_generator(enable_prefix_caching=True),
+    )
+    assert config.algorithm.expert_replay.enabled is True
+
+
+def test_critic_r3_keeps_the_pipelined_and_parallelism_rejections():
+    from titaninfra.rl import ExpertReplayConfig, PipelinedConfig
+
+    replay = ExpertReplayConfig(enabled=True)
+    with pytest.raises(ValueError, match="pipelined.*R3|R3|expert_replay"):
+        _make_config(
+            algorithm=_gae_ppo_algorithm(expert_replay=replay, off_policy_correction="ppo_clip"),
+            generator=_generator(enable_prefix_caching=True),
+            schedule=PipelinedConfig(max_policy_age=1, overlap="train"),
+        )
+    with pytest.raises(ValueError, match="pp=1"):
+        _make_config(
+            algorithm=_gae_ppo_algorithm(expert_replay=replay),
+            generator=_generator(enable_prefix_caching=True),
+            model=_model().model_copy(update={"pp": 2}),
+        )
+    with pytest.raises(ValueError, match="cp=1"):
+        _make_config(
+            algorithm=_gae_ppo_algorithm(expert_replay=replay),
+            generator=_generator(enable_prefix_caching=True),
+            model=_model().model_copy(update={"cp": 2}),
+        )
+    with pytest.raises(ValueError, match="tp=1|tensor parallel"):
+        _make_config(
+            algorithm=_gae_ppo_algorithm(expert_replay=replay),
+            generator=_generator(enable_prefix_caching=True),
+            model=_model().model_copy(update={"tp": 2}),
+        )
+
+
+def test_critic_rejects_pipeline_and_context_parallelism():
+    with pytest.raises(ValueError, match="pp=1"):
+        _make_config(
+            algorithm=_gae_ppo_algorithm(),
+            model=_model().model_copy(update={"pp": 2}),
+        )
+    with pytest.raises(ValueError, match="cp=1"):
+        _make_config(
+            algorithm=_gae_ppo_algorithm(),
+            model=_model().model_copy(update={"cp": 2}),
+        )
+    # The critic-free default arm is untouched by the new gates.
+    config = _make_config(algorithm=_ppo_algorithm())
+    assert config.algorithm.critic is None
+
+
+def test_critic_rejects_mtp_model_configs():
+    # MTP layers are a resolved-model-spec property invisible to today's
+    # ModelConfig; a config object carrying one anyway (subclass, future
+    # field, forged attribute) must fail at the root, not mid-training.
+    model = _model()
+    object.__setattr__(model, "mtp_layers", [object()])
+    with pytest.raises(ValueError, match="MTP"):
+        _make_config(algorithm=_gae_ppo_algorithm(), model=model)
+
+
+def test_critic_rejects_tensor_parallelism_with_the_critic_gate():
+    # TP>1 would replicate the value head on every TP rank behind the
+    # hidden-state gather and the gather backward would sum the redundant
+    # value gradients into a TP-fold amplification. The critic-specific gate
+    # must fire (not just the generic P2 tp gate), so the message names the
+    # critic arm.
+    with pytest.raises(ValueError, match=r"critic\) requires model\.tp=1"):
+        _make_config(
+            algorithm=_gae_ppo_algorithm(),
+            model=_model().model_copy(update={"tp": 2}),
+        )
+    # The critic-free arms keep the generic gate and its message.
+    with pytest.raises(ValueError, match="P2 requires model.tp=1"):
+        _make_config(
+            algorithm=_ppo_algorithm(),
+            model=_model().model_copy(update={"tp": 2}),
+        )

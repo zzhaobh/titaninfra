@@ -13,7 +13,7 @@ build-backend = "setuptools.build_meta"
 # -------------------------------
 [project]
 name = "titaninfra"
-version = "1.3.0"
+version = "1.4.0"
 description = "A full-stack LM development framework with elastic data pipelines and unified Pretrain, SFT, and CPT"
 readme = {file = "README.md", content-type = "text/markdown"}
 license = "BSD-3-Clause"

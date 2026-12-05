@@ -12,6 +12,7 @@ _LAZY_EXPORTS = {
     "ActorEnvironmentConfig": ("titaninfra.rl.config", "ActorEnvironmentConfig"),
     "VLLMConfig": ("titaninfra.rl.backends.vllm.config", "VLLMConfig"),
     "CompositeRubricConfig": ("titaninfra.rl.config", "CompositeRubricConfig"),
+    "CriticConfig": ("titaninfra.rl.config", "CriticConfig"),
     "DiagnosticsConfig": ("titaninfra.rl.config", "DiagnosticsConfig"),
     "EvaluationConfig": ("titaninfra.rl.config", "EvaluationConfig"),
     "ExpertReplayConfig": ("titaninfra.rl.config", "ExpertReplayConfig"),
@@ -45,6 +46,7 @@ _LAZY_EXPORTS = {
 __all__ = [
     "ActorEnvironmentConfig",
     "CompositeRubricConfig",
+    "CriticConfig",
     "DiagnosticsConfig",
     "EvaluationConfig",
     "ExpertReplayConfig",

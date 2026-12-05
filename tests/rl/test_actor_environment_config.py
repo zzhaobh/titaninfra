@@ -5,8 +5,9 @@ sessions onto independently scheduled CPU actors. ``workers`` is a required
 strict positive integer so the arms stay disjoint under dict validation: an
 inline dump never carries ``workers`` and cannot validate as actor, while an
 actor dump carries it and the extra-forbidden inline classes reject it.
-All message-environment invariants (context budgets, R3 rejection) are
-inherited unchanged through the root :class:`RLConfig` validator.
+All message-environment invariants (context budgets, the synchronous-only
+R3 composition opened in Task 5) are inherited unchanged through the root
+:class:`RLConfig` validator.
 """
 
 from __future__ import annotations
@@ -161,12 +162,14 @@ def test_actor_environment_inherits_the_context_budget_validation():
     assert config.environment.max_context_tokens == 768
 
 
-def test_actor_environment_inherits_the_r3_rejection():
+def test_actor_environment_accepts_r3_expert_replay_on_the_sync_schedule():
+    # Task 5 opened the synchronous message family (Actor included) to R3:
+    # the per-turn captures stitch into one continuous routing array.
     payload = _actor_payload()
     payload["algorithm"]["expert_replay"]["enabled"] = True
     payload["generator"]["enable_prefix_caching"] = True
-    with pytest.raises(ValueError, match="expert_replay"):
-        RLConfig(**payload)
+    config = RLConfig(**payload)
+    assert config.algorithm.expert_replay.enabled is True
 
     # The same R3 payload stays valid on the single-turn function arm.
     base = make_kimi_tool_math_config(**_RECIPE_KWARGS)
