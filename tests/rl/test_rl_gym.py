@@ -37,7 +37,7 @@ def _sample(kind: str, answer: str = "0.25", **metadata) -> Sample:
 
 
 def _only_task(config: str, task_config):
-    from titaninfra.rl.rl_gym import RLGymConfig
+    from titaninfra.rl.gym import RLGymConfig
 
     return RLGymConfig(
         size=3,
@@ -48,7 +48,7 @@ def _only_task(config: str, task_config):
 
 
 def test_default_tasks_have_reproducible_identity_and_metadata():
-    from titaninfra.rl.rl_gym import RLGymConfig, RLGymDataset
+    from titaninfra.rl.gym import RLGymConfig, RLGymDataset
 
     samples = list(RLGymDataset(RLGymConfig()).build())
 
@@ -70,7 +70,7 @@ def test_default_tasks_have_reproducible_identity_and_metadata():
 
 
 def test_default_search_prompt_uses_disjoint_barometer_few_shot():
-    from titaninfra.rl.rl_gym import RLGymConfig, RLGymDataset
+    from titaninfra.rl.gym import RLGymConfig, RLGymDataset
 
     _, search = RLGymDataset(RLGymConfig()).build()
     messages = search.messages
@@ -110,7 +110,7 @@ def test_default_search_prompt_uses_disjoint_barometer_few_shot():
 def test_search_few_shot_must_be_disjoint_from_task_questions_and_references():
     from pydantic import ValidationError
 
-    from titaninfra.rl.rl_gym import SearchConfig, SearchTaskConfig
+    from titaninfra.rl.gym import SearchConfig, SearchTaskConfig
 
     barometer = SearchTaskConfig(
         question="Which instrument measures atmospheric pressure?",
@@ -160,7 +160,7 @@ def test_search_few_shot_must_be_disjoint_from_task_questions_and_references():
 def test_search_few_shot_reference_overlap_is_whitespace_normalized():
     from pydantic import ValidationError
 
-    from titaninfra.rl.rl_gym import SearchConfig, SearchTaskConfig
+    from titaninfra.rl.gym import SearchConfig, SearchTaskConfig
 
     # The default task answers "Paris"; padding the few-shot reference with
     # leading/trailing whitespace must not dodge the duplicate-answer check.
@@ -177,7 +177,7 @@ def test_search_few_shot_reference_overlap_is_whitespace_normalized():
 def test_search_task_config_query_is_optional_and_validated():
     from pydantic import ValidationError
 
-    from titaninfra.rl.rl_gym import SearchTaskConfig
+    from titaninfra.rl.gym import SearchTaskConfig
 
     assert SearchTaskConfig().query is None
     task = SearchTaskConfig(query="Eiffel Tower city")
@@ -189,7 +189,7 @@ def test_search_task_config_query_is_optional_and_validated():
 
 
 def test_dataset_config_is_deterministic_and_round_robin():
-    from titaninfra.rl.rl_gym import RLGymConfig, RLGymDataset, rl_gym_dataset
+    from titaninfra.rl.gym import RLGymConfig, RLGymDataset, rl_gym_dataset
 
     config = RLGymConfig(size=4, seed=17)
     first = list(RLGymDataset(config).build())
@@ -207,7 +207,7 @@ def test_dataset_config_is_deterministic_and_round_robin():
 
 
 def test_environment_dispatches_tools_and_has_clean_lifecycle():
-    from titaninfra.rl.rl_gym import RLGym, RLGymConfig, RLGymDataset
+    from titaninfra.rl.gym import RLGym, RLGymConfig, RLGymDataset
 
     arithmetic, search = RLGymDataset(RLGymConfig()).build()
 
@@ -256,7 +256,7 @@ def test_environment_dispatches_tools_and_has_clean_lifecycle():
 
 
 def test_environment_rejects_unknown_task_and_closes_after_failed_init():
-    from titaninfra.rl.rl_gym import RLGym
+    from titaninfra.rl.gym import RLGym
 
     async def exercise():
         env = RLGym()
@@ -269,7 +269,7 @@ def test_environment_rejects_unknown_task_and_closes_after_failed_init():
 
 
 def test_search_environment_uses_full_corpus_across_local_documents():
-    from titaninfra.rl.rl_gym import RLGym, RLGymConfig, RLGymDataset, SearchConfig, SearchTaskConfig
+    from titaninfra.rl.gym import RLGym, RLGymConfig, RLGymDataset, SearchConfig, SearchTaskConfig
 
     config = RLGymConfig(
         size=2,
@@ -322,7 +322,7 @@ def test_search_environment_uses_full_corpus_across_local_documents():
 
 
 def test_search_corpus_never_exposes_answers_to_the_tool():
-    from titaninfra.rl.rl_gym import RLGym
+    from titaninfra.rl.gym import RLGym
 
     sample = _sample(
         "search",
@@ -362,7 +362,7 @@ def test_search_corpus_never_exposes_answers_to_the_tool():
 
 
 def test_search_environment_requires_search_corpus_metadata():
-    from titaninfra.rl.rl_gym import RLGym
+    from titaninfra.rl.gym import RLGym
 
     async def exercise():
         legacy = _sample(
@@ -391,7 +391,7 @@ def test_search_environment_requires_search_corpus_metadata():
 
 
 def test_decimal_tasks_use_seed_index_and_bounded_decimal_arithmetic():
-    from titaninfra.rl.rl_gym import (
+    from titaninfra.rl.gym import (
         DecimalArithmeticConfig,
         RLGymDataset,
         decimal_arithmetic_reward,
@@ -414,8 +414,8 @@ def test_decimal_tasks_use_seed_index_and_bounded_decimal_arithmetic():
 
 
 def test_leg_counting_generation_and_pluralization():
-    from titaninfra.rl.rl_gym import LegCountingConfig, RLGymDataset
-    from titaninfra.rl.rl_gym.tasks import ANIMAL_LEGS, plural_animal
+    from titaninfra.rl.gym import LegCountingConfig, RLGymDataset
+    from titaninfra.rl.gym.tasks import ANIMAL_LEGS, plural_animal
 
     config = _only_task(
         "leg_counting",
@@ -438,7 +438,7 @@ def test_leg_counting_generation_and_pluralization():
 
 
 def test_word_sorting_supports_unicode_direction_and_partial_scores():
-    from titaninfra.rl.rl_gym import RLGymDataset, WordSortingConfig, word_sorting_score
+    from titaninfra.rl.gym import RLGymDataset, WordSortingConfig, word_sorting_score
 
     config = _only_task(
         "word_sorting",
@@ -460,7 +460,7 @@ def test_word_sorting_supports_unicode_direction_and_partial_scores():
 
 
 def test_word_sorting_can_finish_without_a_tool_call():
-    from titaninfra.rl.rl_gym import RLGym, RLGymDataset, WordSortingConfig
+    from titaninfra.rl.gym import RLGym, RLGymDataset, WordSortingConfig
 
     sample = next(RLGymDataset(_only_task("word_sorting", WordSortingConfig())).build())
 
@@ -477,7 +477,7 @@ def test_word_sorting_can_finish_without_a_tool_call():
 
 @pytest.mark.parametrize("task", ["decimal_arithmetic", "leg_counting"])
 def test_direct_answer_tasks_complete_without_a_tool_call(task):
-    from titaninfra.rl.rl_gym import (
+    from titaninfra.rl.gym import (
         DecimalArithmeticConfig,
         LegCountingConfig,
         RLGym,
@@ -509,7 +509,7 @@ def test_direct_answer_tasks_complete_without_a_tool_call(task):
 
 
 def test_rl_gym_reward_dispatches_without_a_judge_model():
-    from titaninfra.rl.rl_gym import RLGymConfig, RLGymDataset, rl_gym_reward
+    from titaninfra.rl.gym import RLGymConfig, RLGymDataset, rl_gym_reward
 
     arithmetic, search = RLGymDataset(RLGymConfig()).build()
     assert rl_gym_reward(arithmetic, _completion("\\boxed{0.25}")).reward == 1.0
@@ -526,7 +526,7 @@ def test_rl_gym_reward_dispatches_without_a_judge_model():
 def test_config_validation_is_explicit_and_strict():
     from pydantic import ValidationError
 
-    from titaninfra.rl.rl_gym import (
+    from titaninfra.rl.gym import (
         DecimalArithmeticConfig,
         LegCountingConfig,
         RLGymConfig,
@@ -553,12 +553,12 @@ def test_config_validation_is_explicit_and_strict():
 
 def test_environment_config_is_a_typed_rl_environment():
     from titaninfra.rl import RLGymEnvironmentConfig
-    from titaninfra.rl.rl_gym import RLGymConfig
+    from titaninfra.rl.gym import RLGymConfig
 
     config = RLGymEnvironmentConfig(max_context_tokens=1024)
 
-    assert config.dataset == "titaninfra.rl.rl_gym:rl_gym_dataset"
-    assert config.factory == "titaninfra.rl.rl_gym:make_environment"
+    assert config.dataset == "titaninfra.rl.gym:rl_gym_dataset"
+    assert config.factory == "titaninfra.rl.gym:make_rl_gym_environment"
     assert config.dataset_mode == "fixed_batch"
     assert config.gym == RLGymConfig()
     assert config.dataset_kwargs["size"] == 2
@@ -569,14 +569,14 @@ def test_recipe_preserves_rl_gym_type_on_round_trip_and_checks_batch_size():
     from examples.rl.kimi_rl_gym import make_kimi_rl_gym_config
     from examples.rl.kimi_tool_math import make_kimi_tool_math_config
     from titaninfra.rl import MessageEnvironmentConfig, RLConfig, RLGymEnvironmentConfig
-    from titaninfra.rl.rl_gym import RLGymConfig
+    from titaninfra.rl.gym import RLGymConfig
 
     config = make_kimi_rl_gym_config(
         dump_folder="/nonexistent/runs",
         ckpt_subdir="/nonexistent/ckpt",
     )
     assert type(config.environment) is RLGymEnvironmentConfig
-    assert config.rubric.fn == "titaninfra.rl.rl_gym:rl_gym_reward"
+    assert config.rubric.fn == "titaninfra.rl.gym:rl_gym_reward"
     assert config.train.global_batch_size == 16
     assert config.train.steps == 2
     assert config.algorithm.expert_replay.enabled is False
@@ -601,7 +601,52 @@ def test_recipe_preserves_rl_gym_type_on_round_trip_and_checks_batch_size():
 
 def test_recipe_factory_and_existing_tools_remain_compatible():
     from examples.rl import kimi_rl_gym, kimi_tool_math
-    from titaninfra.rl.rl_gym import RLGym
+    from titaninfra.rl.gym import RLGym
 
     assert isinstance(kimi_rl_gym.make_environment(), RLGym)
     assert kimi_tool_math.calculator({"expression": "15/60"}) == "0.25"
+
+
+def test_legacy_rl_gym_trusted_paths_normalize_to_the_unified_gym():
+    """Historical resolved configs carrying ``titaninfra.rl.rl_gym`` paths keep
+    validating and resolving through the one shared normalizer — no shim
+    modules, no duplicate gym tree."""
+    from examples.rl.kimi_rl_gym import make_kimi_rl_gym_config
+    from titaninfra.rl import RLConfig, RLGymEnvironmentConfig
+    from titaninfra.rl.gym.config import normalize_trusted_path
+
+    assert normalize_trusted_path("titaninfra.rl.rl_gym:rl_gym_dataset") == "titaninfra.rl.gym:rl_gym_dataset"
+    assert normalize_trusted_path("titaninfra.rl.rl_gym:make_environment") == "titaninfra.rl.gym:make_rl_gym_environment"
+    assert normalize_trusted_path("titaninfra.rl.rl_gym:rl_gym_reward") == "titaninfra.rl.gym:rl_gym_reward"
+    assert (
+        normalize_trusted_path("titaninfra.rl.rl_gym.scoring:rl_gym_reward")
+        == "titaninfra.rl.gym.scoring:rl_gym_reward"
+    )
+    # Non-gym paths and non-string values pass through untouched.
+    assert (
+        normalize_trusted_path("examples.rl.kimi_tool_math:make_environment")
+        == "examples.rl.kimi_tool_math:make_environment"
+    )
+    assert normalize_trusted_path(None) is None
+
+    config = make_kimi_rl_gym_config(dump_folder="/nonexistent/runs", ckpt_subdir="/nonexistent/ckpt")
+    payload = config.model_dump(mode="json")
+    payload["environment"]["dataset"] = "titaninfra.rl.rl_gym:rl_gym_dataset"
+    payload["environment"]["factory"] = "titaninfra.rl.rl_gym:make_environment"
+    payload["rubric"]["fn"] = "titaninfra.rl.rl_gym:rl_gym_reward"
+    restored = RLConfig.model_validate(payload)
+    assert type(restored.environment) is RLGymEnvironmentConfig
+    assert restored.environment.dataset == "titaninfra.rl.gym:rl_gym_dataset"
+    assert restored.environment.factory == "titaninfra.rl.gym:make_rl_gym_environment"
+    assert restored.rubric.fn == "titaninfra.rl.gym:rl_gym_reward"
+
+
+def test_runtime_resolvers_accept_legacy_gym_paths():
+    from titaninfra.rl.gym import make_rl_gym_environment, rl_gym_dataset
+    from titaninfra.rl.runtime.monarch import _resolve_trusted_path
+    from titaninfra.rl.trainer import _resolve_dataset_iterator
+
+    resolved = _resolve_trusted_path("titaninfra.rl.rl_gym:make_environment", what="environment.factory")
+    assert resolved is make_rl_gym_environment
+    samples = list(_resolve_dataset_iterator("titaninfra.rl.rl_gym:rl_gym_dataset"))
+    assert samples == list(rl_gym_dataset())

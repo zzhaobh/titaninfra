@@ -21,8 +21,8 @@ from __future__ import annotations
 
 from examples.rl.kimi_tool_math import make_kimi_tool_math_config
 from titaninfra.rl import RLConfig, RLGymEnvironmentConfig
-from titaninfra.rl.rl_gym import RLGym, RLGymConfig, rl_gym_dataset
-from titaninfra.rl.rl_gym.config import REWARD_FN_PATH
+from titaninfra.rl.gym import RLGym, RLGymConfig, rl_gym_dataset
+from titaninfra.rl.gym.config import RL_GYM_REWARD_FN_PATH
 
 
 def make_environment() -> RLGym:
@@ -48,7 +48,7 @@ def make_kimi_rl_gym_config(
     )
     data = base.model_dump(mode="python")
     data["environment"] = environment.model_dump(mode="python")
-    data["rubric"] = base.rubric.model_copy(update={"fn": REWARD_FN_PATH})
+    data["rubric"] = base.rubric.model_copy(update={"fn": RL_GYM_REWARD_FN_PATH})
     return RLConfig(**data)
 
 

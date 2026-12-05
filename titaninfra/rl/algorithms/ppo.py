@@ -42,8 +42,19 @@ def batch_advantages(
     The contract is loud where GRPO's per-group estimator is silent: an empty
     batch, a non-group entry, a rollout without a reward and any non-finite
     reward all raise ``ValueError`` instead of silently excluding data (a
-    skipped reward would misalign the per-rollout advantage tuples).
+    skipped reward would misalign the per-rollout advantage tuples). A
+    non-``batch_mean`` estimator (the config-admitted ``gae`` arm) raises
+    ``NotImplementedError`` before any validation: GAE execution requires the
+    actor-critic trainer wiring, and this entry never silently recomputes it
+    as ``batch_mean``.
     """
+    if config.advantage_estimator != "batch_mean":
+        raise NotImplementedError(
+            "batch_advantages implements only the 'batch_mean' estimator; "
+            f"advantage_estimator={config.advantage_estimator!r} requires the "
+            "actor-critic trainer wiring (value pre-pass and GAE targets) and "
+            "is never silently recomputed as batch_mean"
+        )
     if not groups:
         raise ValueError("batch_advantages requires at least one group")
     per_group_rewards: list[tuple[float, ...]] = []

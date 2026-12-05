@@ -31,7 +31,7 @@ Expected production surface:
   ``expert_replay/*`` with a sample count read from the real upstream
   ``train_batch/num_training_samples`` batch metric (never fabricated);
   engines without the drain seam (disabled replay) add no keys at all.
-* ``titaninfra.rl.diagnostics.rollout_json_records`` — records carry the
+* ``titaninfra.rl.diagnostics.rollouts.rollout_json_records`` — records carry the
   base64-encoded artifact bytes under ``routed_experts`` only when
   ``record_artifacts=True``; the default adds no field and never emits the
   raw array. ``titaninfra.rl.trainer`` threads
@@ -996,7 +996,7 @@ def _artifact_group(artifact=None) -> RolloutGroup:
 
 
 def test_rollout_records_emit_base64_artifact_bytes_only_when_record_artifacts_is_on():
-    from titaninfra.rl.diagnostics import rollout_json_records
+    from titaninfra.rl.diagnostics.rollouts import rollout_json_records
 
     artifact = _artifact()
     groups = [_artifact_group(artifact)]
@@ -1017,14 +1017,14 @@ def test_rollout_records_emit_base64_artifact_bytes_only_when_record_artifacts_i
 
 
 def test_rollout_records_emit_null_artifact_for_completions_without_one():
-    from titaninfra.rl.diagnostics import rollout_json_records
+    from titaninfra.rl.diagnostics.rollouts import rollout_json_records
 
     records = rollout_json_records([_artifact_group(None)], record_artifacts=True)
     assert records[0]["routed_experts"] is None
 
 
 def test_rollout_records_reject_a_non_bool_record_artifacts_flag():
-    from titaninfra.rl.diagnostics import rollout_json_records
+    from titaninfra.rl.diagnostics.rollouts import rollout_json_records
 
     with pytest.raises(ValueError, match="record_artifacts"):
         rollout_json_records([], record_artifacts="yes")

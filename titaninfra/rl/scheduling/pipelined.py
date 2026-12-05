@@ -1,7 +1,7 @@
 """On-policy pipelined controller: bounded policy age 0 or 1 (age-1 Task 2).
 
 A :class:`PipelinedController` reuses the synchronous transaction of
-:class:`~titaninfra.rl.controller.SyncController` but splits one step into
+:class:`~titaninfra.rl.scheduling.controller.SyncController` but splits one step into
 explicit ``prepare_step`` (group rollouts under the committed in-memory
 version) and ``commit_prepared`` (the inherited train -> pause -> publish ->
 verify -> probe transaction), with ``wait_checkpoint`` as the durable barrier
@@ -78,7 +78,7 @@ pending durability.
 
 The inherited synchronous entry points (``run_step``, ``freeze_step``,
 ``commit_saved_groups``) refuse loudly with
-:class:`~titaninfra.rl.controller.ControllerStateError`: the pipeline is
+:class:`~titaninfra.rl.scheduling.controller.ControllerStateError`: the pipeline is
 driven only through prepare/commit/wait. The constructor always runs the base
 transaction with ``schedule=ScheduleMode.STATIC_DISJOINT`` — ``PIPELINED``
 selects this controller by config type and never receives a second
@@ -124,7 +124,7 @@ from typing import Any
 
 from titaninfra.rl.algorithms.grpo import GRPOConfig
 from titaninfra.rl.config import PPOConfig, ScheduleMode
-from titaninfra.rl.controller import (
+from titaninfra.rl.scheduling.controller import (
     ControllerStateError,
     RunState,
     StepResult,

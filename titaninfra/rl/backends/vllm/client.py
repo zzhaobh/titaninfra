@@ -101,7 +101,7 @@ DetokenizeFn = Callable[[Sequence[int]], str]
 
 @runtime_checkable
 class ParsedCompletionProtocol(Protocol):
-    """Precise structural type of ``titaninfra.rl.renderer.ParsedCompletion``.
+    """Precise structural type of ``titaninfra.rl.environments.renderer.ParsedCompletion``.
 
     Declared structurally here — field for field, type for type — so the
     narrow backend client does not import the renderer layer (the dependency
@@ -225,7 +225,7 @@ class VLLMGenerateClient:
 
         The parser contract is a Mapping with ``role="assistant"`` and
         string ``content`` (empty for a stop-only turn). ``KimiVLRenderer.parse_completion``
-        returns the structured :class:`~titaninfra.rl.renderer.ParsedCompletion`
+        returns the structured :class:`~titaninfra.rl.environments.renderer.ParsedCompletion`
         dataclass instead (its ``context`` stays renderer-defaulted); that
         exact shape — declared as :class:`ParsedCompletionProtocol` — is
         adapted here into the Phase-1 assistant message.

@@ -1,4 +1,4 @@
-"""Contract tests for ``titaninfra.rl.loss_observer.LogprobULPObserver``.
+"""Contract tests for ``titaninfra.rl.diagnostics.loss_observer.LogprobULPObserver``.
 
 The observer is a compositional wrapper over the upstream trainer loss
 (``engine.loss_fn``): it forwards to the inner loss verbatim — the original
@@ -16,7 +16,7 @@ Contract pinned here:
   effective_mask)`` stash is recorded, where
   ``effective_mask = loss_mask & isfinite(generator_logprobs)``;
 * ``drain()`` concatenates every stashed microbatch of the current step and
-  runs :func:`titaninfra.rl.logprob_ulp.logprob_ulp_metrics` once, producing
+  runs :func:`titaninfra.rl.diagnostics.logprob_ulp.logprob_ulp_metrics` once, producing
   rank-local full-step exact quantiles — never an average of per-microbatch
   quantiles;
 * failures are loud: draining without any observation, non-2D logits,
@@ -33,8 +33,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from titaninfra.rl.logprob_ulp import logprob_ulp_metrics
-from titaninfra.rl.loss_observer import LogprobULPObserver
+from titaninfra.rl.diagnostics.logprob_ulp import logprob_ulp_metrics
+from titaninfra.rl.diagnostics.loss_observer import LogprobULPObserver
 
 _VOCAB = 11
 

@@ -18,7 +18,7 @@ The actor surfaces mirror the landed services exactly:
   policy version; there is no ``get_policy_version`` endpoint.
 * ``RolloutWorkerActor.run_group`` follows the controller seam
   ``run_group(sample, group_id, group_size, policy_version)`` used by
-  ``titaninfra.rl.controller.SyncController`` (the rollout service itself is
+  ``titaninfra.rl.scheduling.controller.SyncController`` (the rollout service itself is
   Task 3 domain code, injected here as an object).
 * ``GeneratorActor`` follows ``titaninfra.rl.services.generator.GeneratorService``
   (``start`` / ``generate`` / ``probe`` / ``pause`` / ``resume`` /
@@ -61,7 +61,7 @@ cleanup in ``start``).
 
 Every actor constructor accepts either a built service (single-proc tests and
 direct injection, unchanged from Task 4) or a **picklable service factory**
-(the multi-rank spawn path used by ``titaninfra.rl.runtime``): the factory
+(the multi-rank spawn path used by ``titaninfra.rl.runtime.monarch``): the factory
 crosses the process boundary as a spawn argument and each rank builds its own
 service from it. A factory is recognized by a callable ``build()`` plus the
 absence of the built service's lifecycle method (``initialize`` /

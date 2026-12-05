@@ -1,4 +1,4 @@
-"""Tests for ``titaninfra.rl.logprob_ulp`` — ULP-distance between trainer and behavior logprobs.
+"""Tests for ``titaninfra.rl.diagnostics.logprob_ulp`` — ULP-distance between trainer and behavior logprobs.
 
 Executable contract for the precision comparison the RL trainer needs before
 trusting recomputed logprobs: per *valid* token (``loss_mask``), how far is the
@@ -27,7 +27,7 @@ import json
 import pytest
 import torch
 
-from titaninfra.rl.logprob_ulp import fp32_ulp, logprob_ulp_metrics
+from titaninfra.rl.diagnostics.logprob_ulp import fp32_ulp, logprob_ulp_metrics
 
 # ---------------------------------------------------------------------------
 # fp32 ULP grid anchors

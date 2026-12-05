@@ -71,7 +71,7 @@ from titaninfra.rl.environments import (
     MessageRolloutConfig,
     run_message_rollout,
 )
-from titaninfra.rl.renderer import KimiVLRenderer
+from titaninfra.rl.environments.renderer import KimiVLRenderer
 from titaninfra.rl.types import BridgeAction, Completion, RolloutStatus, Sample
 
 _IM_END = 163586

@@ -19,11 +19,29 @@ Callers pass deterministic ``group_index``/``rollout_index`` integers (the
 serving layer's sequence numbers, not hashes) so the upstream
 ``RolloutTurnID`` stays stable and routeable; ``turn_id`` is always 0 for the
 continuous segment, single- or multi-turn.
+
+R3 routed-experts captures are all-or-none per turn: a single-turn capture
+rides its sample verbatim, an all-captured multi-turn EXTEND chain is folded
+by the Task 5 continuous stitch into ONE ``(L - 1, num_layers, top_k)``
+routing array over the identical continuous stream, an all-absent chain
+keeps the plain upstream sample class-for-class, and a mixed chain fails
+loudly naming the missing turns.
+
+The actor-critic bridge (:func:`rollout_to_actor_critic_training_sample`)
+reuses the exact same packing with a ``0.0`` scalar-advantage placeholder —
+token ids, loss mask and behavior logprobs are identical to the critic-free
+bridge by construction — and adds the value fields on
+:class:`ActorCriticTrainingSample`: the episode reward lands only at the final
+completion action position (the last token of the last completion, regardless
+of that completion's provenance), ``terminated`` records the explicit
+terminal/truncated status mapping, and ``returns``/``old_values`` start as
+aligned zero arrays for the Task 3 value pre-pass + GAE write-back.
 """
 
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -31,9 +49,22 @@ from torchtitan.rl.rollout.types import RolloutTurnID
 from torchtitan.rl.trainer.training_sample_builder import TrainingSample
 
 from titaninfra.rl.expert_replay.sample import ExpertReplayTrainingSample
-from titaninfra.rl.types import BridgeAction, Completion, Rollout, TokenProvenance
+from titaninfra.rl.expert_replay.stitch import stitch_turn_artifacts
+from titaninfra.rl.types import (
+    BridgeAction,
+    Completion,
+    Rollout,
+    RolloutStatus,
+    TokenProvenance,
+)
 
-__all__ = ["TrainingSample", "rollout_to_training_sample"]
+__all__ = [
+    "ActorCriticExpertReplayTrainingSample",
+    "ActorCriticTrainingSample",
+    "TrainingSample",
+    "rollout_to_actor_critic_training_sample",
+    "rollout_to_training_sample",
+]
 
 
 def rollout_to_training_sample(
@@ -74,12 +105,18 @@ def rollout_to_training_sample(
     sequence — only ``prompt_token_ids[prefix_len:] + completion`` is
     appended. Every assistant completion carries its original behavior
     logprobs, the episode advantage and (for ``BEHAVIOR`` provenance) the loss
-    mask; appended prompt/delta spans are all-zero. This slice rejects loudly:
-    a later turn that is not EXTEND (or lacks ``prompt_prefix_len``), a prefix
-    length/token mismatch against the accumulated sequence, assistant turns
-    whose ``policy_version`` differs from ``rollout.policy_version`` (or from
-    each other), or a routed-experts artifact on any turn of a multi-turn
-    rollout.
+    mask; appended prompt/delta spans are all-zero. Routed-experts artifacts
+    are all-or-none per turn: a chain with no captures keeps the plain
+    upstream ``TrainingSample`` class-for-class; a chain with a capture on
+    EVERY turn yields the :class:`ExpertReplayTrainingSample` subclass whose
+    ``routed_experts`` is the Task 5 continuous stitch of the per-turn
+    artifacts (``L - 1`` rows over the same continuous stream). This slice
+    rejects loudly: a later turn that is not EXTEND (or lacks
+    ``prompt_prefix_len``), a prefix length/token mismatch against the
+    accumulated sequence, assistant turns whose ``policy_version`` differs
+    from ``rollout.policy_version`` (or from each other), a mixed
+    per-turn artifact presence (naming the missing turns), or per-turn
+    artifacts whose shapes/dtypes disagree with each other.
     """
     if not rollout.status.is_trainable:
         raise ValueError(
@@ -162,21 +199,46 @@ def _continuous_multi_turn_sample(
     behavior logprobs and the scalar episode advantage, training under
     ``BEHAVIOR`` provenance; appended prompt/delta spans stay all-zero. All
     assistant turns must share ``rollout.policy_version`` (it covers the whole
-    ``min_policy_version``/``max_policy_version`` span) and no turn may carry
-    a routed-experts artifact in this slice — any violation raises
-    ``ValueError`` before a sample exists.
+    ``min_policy_version``/``max_policy_version`` span).
+
+    Routed-experts artifacts are resolved all-or-none up front — after the
+    structural Completion-record check (a corrupt non-Completion turn is a
+    structural error, never a "missing artifact") and before any other
+    structural work: a chain with no
+    captures returns the plain upstream ``TrainingSample`` exactly as before;
+    a chain with a capture on every turn stitches the per-turn artifacts into
+    ONE continuous ``(L - 1, num_layers, top_k)`` routing array (the expected
+    topology is read from turn 0's recorded artifact shape — the stitch
+    re-validates every turn against it and the Batcher pins it against the
+    configured ``ExpertReplayConfig``) and returns the
+    :class:`ExpertReplayTrainingSample` subclass with every other field
+    identical to the plain twin. A mixed chain raises ``ValueError`` naming
+    the missing turns. Any other violation — non-EXTEND later turn, missing
+    ``prompt_prefix_len``, prefix length/token mismatch, policy-version
+    divergence — raises ``ValueError`` before a sample exists.
     """
     advantage_value = _validate_advantage(advantage)
+
+    # Structural record checks come BEFORE the presence resolution: a
+    # non-Completion turn is a corrupt record, never a "missing artifact".
+    for index, turn in enumerate(rollout.turns):
+        if not isinstance(turn.completion, Completion):
+            raise ValueError(
+                f"turn {index} completion must be a Completion, "
+                f"got {type(turn.completion).__name__}"
+            )
+    artifacts = [turn.completion.routed_experts for turn in rollout.turns]
+    missing = [index for index, artifact in enumerate(artifacts) if artifact is None]
+    if missing and len(missing) != len(rollout.turns):
+        raise ValueError(
+            "routed_experts artifacts are all-or-none per turn; turn(s) "
+            f"{missing} carry none"
+        )
 
     spans: list[tuple[tuple[int, ...], Completion]] = []
     accumulated: list[int] = []
     for index, turn in enumerate(rollout.turns):
         completion = turn.completion
-        if not isinstance(completion, Completion):
-            raise ValueError(
-                f"turn {index} completion must be a Completion, "
-                f"got {type(completion).__name__}"
-            )
         if not turn.prompt_token_ids:
             raise ValueError(
                 f"turn {index} is missing prompt_token_ids: the rollout service "
@@ -184,12 +246,6 @@ def _continuous_multi_turn_sample(
                 "re-tokenization is not allowed)"
             )
         _validate_completion(completion)
-        if completion.routed_experts is not None:
-            raise ValueError(
-                "multi-turn rollouts reject routed_experts artifacts in this "
-                f"slice (turn {index} carries one): expert replay is "
-                "single-turn only"
-            )
         if completion.policy_version != rollout.policy_version:
             raise ValueError(
                 "multi-turn rollouts require every assistant turn to share "
@@ -247,7 +303,7 @@ def _continuous_multi_turn_sample(
             advantage_array[position : position + num_completion] = advantage_value
         position += num_completion
 
-    return TrainingSample(
+    sample_kwargs: dict[str, Any] = dict(
         rollout_id=RolloutTurnID(
             group_id=group_index, rollout_id=rollout_index, turn_id=0
         ),
@@ -260,6 +316,17 @@ def _continuous_multi_turn_sample(
         images=(),
         image_placeholders=(),
     )
+    if not missing:
+        # Every turn carries a capture: stitch the per-turn artifacts into
+        # the one continuous routing array (L - 1 rows over the identical
+        # stream). The expected topology comes from turn 0's recorded shape;
+        # the stitch re-validates every turn against it.
+        num_layers, top_k = artifacts[0].shape[1], artifacts[0].shape[2]
+        sample_kwargs["routed_experts"] = stitch_turn_artifacts(
+            rollout.turns, num_layers=num_layers, top_k=top_k
+        )
+        return ExpertReplayTrainingSample(**sample_kwargs)
+    return TrainingSample(**sample_kwargs)
 
 
 def _validate_completion(completion: Completion) -> None:
@@ -284,3 +351,132 @@ def _validate_advantage(advantage: float) -> float:
     if not math.isfinite(advantage_value):
         raise ValueError(f"advantage must be a finite scalar, got {advantage!r}")
     return advantage_value
+
+
+# Rollout statuses whose episodes were cut short by a budget rather than
+# ending: the final position bootstraps from its own visible value (GAE
+# terminated=False) instead of a zero terminal next value. Every other
+# trainable status (completed, parse/policy/timeout failures) is terminal.
+_TRUNCATED_STATUSES = frozenset(
+    {
+        RolloutStatus.TRUNCATED_MAX_LENGTH,
+        RolloutStatus.TRUNCATED_MAX_TURNS,
+    }
+)
+
+
+@dataclass(kw_only=True, slots=True)
+class ActorCriticTrainingSample(TrainingSample):
+    """Upstream ``TrainingSample`` plus the actor-critic value fields.
+
+    ``rewards`` is the per-token reward stream (the episode reward at the
+    final completion action position, ``0.0`` elsewhere), ``terminated`` the
+    explicit terminal/truncated episode flag, and ``returns``/``old_values``
+    the GAE targets — aligned zero arrays until the Task 3 value pre-pass
+    writes the real GAE outputs back. All four default to ``None`` so the
+    record stays source-compatible with the upstream dataclass (the fields
+    trail every inherited one); the actor-critic Batcher rejects incomplete
+    samples loudly instead of packing fabricated zeros.
+    """
+
+    rewards: np.ndarray | None = None
+    terminated: bool | None = None
+    returns: np.ndarray | None = None
+    old_values: np.ndarray | None = None
+
+
+@dataclass(kw_only=True, slots=True)
+class ActorCriticExpertReplayTrainingSample(ExpertReplayTrainingSample):
+    """Captured/stitched routing rows plus the actor-critic value fields.
+
+    The combined actor-critic x R3 sample (Task 5): an
+    :class:`ExpertReplayTrainingSample` (single-turn capture or the
+    continuous multi-turn stitch) that ALSO carries the
+    :class:`ActorCriticTrainingSample` value fields for the value pre-pass
+    and GAE write-back — ``rewards``/``terminated``/``returns``/
+    ``old_values`` with the same ``None`` defaults and semantics. The value
+    fields are re-declared rather than inherited because both single-purpose
+    samples are ``slots=True`` siblings: a multiple-inheritance diamond has
+    no consistent instance layout, so the combined record extends the
+    expert-replay sample in a single chain and the actor-critic Batcher
+    admits it explicitly. A hand-built record missing either field set is
+    rejected loudly by the combined Batcher instead of training on
+    fabricated zeros or native routing.
+    """
+
+    rewards: np.ndarray | None = None
+    terminated: bool | None = None
+    returns: np.ndarray | None = None
+    old_values: np.ndarray | None = None
+
+
+def rollout_to_actor_critic_training_sample(
+    rollout: Rollout,
+    *,
+    group_index: int = 0,
+    rollout_index: int = 0,
+) -> ActorCriticTrainingSample:
+    """Pack one trainable ``rollout`` into an actor-critic ``TrainingSample``.
+
+    The token layout, loss mask, behavior logprobs, policy versions and
+    ``RolloutTurnID`` are byte-identical to the critic-free bridge: the same
+    :func:`rollout_to_training_sample` packing runs with a ``0.0`` scalar
+    advantage placeholder (the per-token GAE advantages land in the Task 3
+    write-back, so ``advantage`` is all zeros here). On top of that skeleton:
+
+    * ``rewards`` carries the episode reward at the final completion action
+      position — the last token of the last completion, whether or not that
+      completion trains — and ``0.0`` everywhere else;
+    * ``terminated`` is False exactly for the length/max-turn truncations
+      (which bootstrap from the last visible value) and True for every other
+      trainable status;
+    * ``returns``/``old_values`` are aligned zero arrays awaiting the GAE
+      write-back.
+
+    A rollout without an episode reward, or with a non-finite one, raises
+    ``ValueError`` — GAE cannot run without the reward. Routed-experts
+    captures follow the critic-free bridge exactly (single-turn capture or
+    all-or-none per-turn multi-turn captures): a rollout carrying them yields
+    the combined :class:`ActorCriticExpertReplayTrainingSample` whose value
+    pre-pass and training forward replay the identical routing rows, while a
+    rollout without them keeps the plain :class:`ActorCriticTrainingSample`.
+    """
+    base = rollout_to_training_sample(
+        rollout, 0.0, group_index=group_index, rollout_index=rollout_index
+    )
+    if rollout.reward is None:
+        raise ValueError(
+            "rollout_to_actor_critic_training_sample requires an episode reward; "
+            f"rollout {rollout.sample_id!r} has none"
+        )
+    reward = rollout.reward.reward
+    if not math.isfinite(reward):
+        raise ValueError(f"episode reward must be finite, got {reward!r}")
+
+    length = base.token_ids.size
+    rewards = np.zeros(length, dtype=np.float32)
+    # The stream always ends with the last turn's completion, so the final
+    # position is the final completion action — the episode reward's only slot.
+    rewards[length - 1] = reward
+    sample_cls: type[ActorCriticTrainingSample] | type[ActorCriticExpertReplayTrainingSample]
+    sample_cls = ActorCriticTrainingSample
+    extra: dict[str, Any] = {}
+    if isinstance(base, ExpertReplayTrainingSample):
+        sample_cls = ActorCriticExpertReplayTrainingSample
+        extra["routed_experts"] = base.routed_experts
+    return sample_cls(
+        rollout_id=base.rollout_id,
+        min_policy_version=base.min_policy_version,
+        max_policy_version=base.max_policy_version,
+        token_ids=base.token_ids,
+        loss_mask=base.loss_mask,
+        logprobs=base.logprobs,
+        advantage=base.advantage,
+        images=base.images,
+        image_placeholders=base.image_placeholders,
+        rewards=rewards,
+        terminated=rollout.status not in _TRUNCATED_STATUSES,
+        returns=np.zeros(length, dtype=np.float32),
+        old_values=np.zeros(length, dtype=np.float32),
+        **extra,
+    )

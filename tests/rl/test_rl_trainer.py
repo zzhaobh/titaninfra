@@ -149,7 +149,7 @@ Fixed evaluation (``config.evaluation``, pinned here):
   final evaluation. ``runtime.close()`` stays exactly-once on every path.
 * The manifest gains ``evaluations``: one record per evaluation with
   ``status`` / ``policy_version`` / ``sample_ids``, the lightweight
-  :func:`titaninfra.rl.diagnostics.summarize_rollout_groups` summary, the
+  :func:`titaninfra.rl.diagnostics.rollouts.summarize_rollout_groups` summary, the
   mean reward and per-sample rewards. The first evaluation keeps its raw
   :func:`rollout_json_records` only in memory as the pairing baseline;
   every later evaluation adds ``comparison`` from
@@ -185,7 +185,7 @@ Scope limits (deliberate):
 
 Naming facts pinned for the implementer:
 
-* ``StepResult`` / ``RunState`` come from ``titaninfra.rl.controller``
+* ``StepResult`` / ``RunState`` come from ``titaninfra.rl.scheduling.controller``
   (landed; imported here directly).
 * ``RLTrainer`` / ``RLResult`` must be importable from the package root
   ``titaninfra.rl`` (the design recipe does ``from titaninfra.rl import
@@ -233,10 +233,10 @@ from titaninfra.rl import (
     VLLMConfig,
     VLLMWeightConfig,
 )
-from titaninfra.rl.controller import RunState, StepResult
 from titaninfra.rl.datasets.arithmetic import ArithmeticDataset
-from titaninfra.rl.diagnostics import summarize_rollout_groups
-from titaninfra.rl.pipelined import PipelineCommit
+from titaninfra.rl.diagnostics.rollouts import summarize_rollout_groups
+from titaninfra.rl.scheduling.controller import RunState, StepResult
+from titaninfra.rl.scheduling.pipelined import PipelineCommit
 from titaninfra.rl.types import (
     Completion,
     Rollout,

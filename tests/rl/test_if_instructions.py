@@ -1,6 +1,6 @@
 """Pass/fail matrix and strict-kwargs contract for the 25-ID IFEval verifier.
 
-Contract for ``titaninfra.rl.if_gym.instructions`` (landed; this file pins the
+Contract for ``titaninfra.rl.gym.instructions`` (landed; this file pins the
 behavior):
 
 * ``SUPPORTED_INSTRUCTION_IDS: frozenset[str]`` — exactly the 25 active
@@ -44,7 +44,7 @@ from typing import Any
 
 import pytest
 
-from titaninfra.rl.if_gym.instructions import SUPPORTED_INSTRUCTION_IDS, check_instruction
+from titaninfra.rl.gym.instructions import SUPPORTED_INSTRUCTION_IDS, check_instruction
 
 EXPECTED_25_IDS = frozenset(
     {
@@ -805,7 +805,7 @@ def test_language_check_without_langdetect_raises_install_hint(monkeypatch: pyte
 def test_language_detect_runs_under_module_lock(monkeypatch: pytest.MonkeyPatch):
     import langdetect
 
-    import titaninfra.rl.if_gym.instructions as instructions_module
+    import titaninfra.rl.gym.instructions as instructions_module
 
     observed = []
     real_detect = langdetect.detect

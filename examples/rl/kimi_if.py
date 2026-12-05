@@ -9,14 +9,14 @@ what the instruction-following run needs:
 
 * the environment becomes the fixed-batch
   :class:`~titaninfra.rl.config.IFEnvironmentConfig`: the trusted
-  ``titaninfra.rl.if_gym`` dataset/factory paths, the serialized
-  :class:`~titaninfra.rl.if_gym.IFGymConfig` as the sole dataset-kwargs
+  ``titaninfra.rl.gym`` dataset/factory paths, the serialized
+  :class:`~titaninfra.rl.gym.IFGymConfig` as the sole dataset-kwargs
   source and ``max_turns`` derived from the gym source (1 for
   ``builtin_single``/``ifeval``, 3 for ``builtin_multi``/``multi_if``);
 * the rubric becomes the group-only
   :class:`~titaninfra.rl.config.CompositeRubricConfig` —
   ``CompositeRubricConfig(terms=(), group=GroupTermConfig(
-  fn="titaninfra.rl.if_gym:if_turn_rewards", weight=1.0),
+  fn="titaninfra.rl.gym:if_turn_rewards", weight=1.0),
   normalize="weight_sum")`` — so every assistant turn is scored against its
   own cumulative constraints instead of only the final completion;
 * the batch shape follows the gym: ``num_prompts_per_step = gym.size`` and
@@ -38,7 +38,7 @@ from __future__ import annotations
 from examples.rl.kimi_ppo import make_kimi_ppo_config
 from titaninfra.rl import CompositeRubricConfig, GroupTermConfig, RLConfig
 from titaninfra.rl.config import IFEnvironmentConfig
-from titaninfra.rl.if_gym import IFGymConfig, if_gym_dataset, make_environment
+from titaninfra.rl.gym import IFGymConfig, if_gym_dataset, make_if_environment
 
 # Three-turn token budgets: a 512-token prompt, a 256-token response per turn
 # and a 1536-token per-sibling context; both the training sequence and the
@@ -96,7 +96,7 @@ def make_kimi_if_config(
         ),
         rubric=CompositeRubricConfig(
             terms=(),
-            group=GroupTermConfig(fn="titaninfra.rl.if_gym:if_turn_rewards", weight=1.0),
+            group=GroupTermConfig(fn="titaninfra.rl.gym:if_turn_rewards", weight=1.0),
             normalize="weight_sum",
         ),
         rollout=base.rollout,
@@ -111,4 +111,4 @@ def make_kimi_if_config(
     )
 
 
-__all__ = ["if_gym_dataset", "make_environment", "make_kimi_if_config"]
+__all__ = ["if_gym_dataset", "make_if_environment", "make_kimi_if_config"]

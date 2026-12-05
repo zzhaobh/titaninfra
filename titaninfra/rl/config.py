@@ -22,24 +22,20 @@ from titaninfra.rl.backends.vllm.config import (
 )
 from titaninfra.rl.environments.function import FunctionEnvConfig
 from titaninfra.rl.expert_replay import ExpertReplayConfig
-from titaninfra.rl.if_gym.config import (
+from titaninfra.rl.gym.config import (
     IF_DATASET_PATH,
     IF_FACTORY_PATH,
+    RL_GYM_DATASET_PATH,
+    RL_GYM_FACTORY_PATH,
     IFGymConfig,
-)
-from titaninfra.rl.rl_gym.config import (
-    DATASET_PATH as RL_GYM_DATASET_PATH,
-)
-from titaninfra.rl.rl_gym.config import (
-    FACTORY_PATH as RL_GYM_FACTORY_PATH,
-)
-from titaninfra.rl.rl_gym.config import (
     RLGymConfig,
+    normalize_trusted_path,
 )
 
 __all__ = [
     "ActorEnvironmentConfig",
     "CompositeRubricConfig",
+    "CriticConfig",
     "DiagnosticsConfig",
     "EvaluationConfig",
     "ExpertReplayConfig",
@@ -119,16 +115,70 @@ class GRPOConfig(BaseModel):
         return value
 
 
+class CriticConfig(BaseModel):
+    """Typed value-critic hyperparameters for actor-critic PPO.
+
+    The critic is a shared-backbone value head trained with GAE targets; this
+    config is the single source for its estimator and loss knobs and is
+    model-agnostic (no model names, layer counts or architecture switches).
+    ``gae_gamma``/``gae_lambda`` admit both unit-interval endpoints
+    (gamma=0 bandit, lambda=0 TD(0), lambda=1 Monte Carlo are real estimator
+    choices). ``value_coef`` must be positive — a zero coefficient would
+    leave the value head untrained while still paying for it.
+    ``value_clip_eps`` is optional value clipping (``None`` keeps the
+    unclipped value loss); ``lr_multiplier`` optionally scales the value
+    head's learning rate relative to the actor's. ``value_loss_reduction``
+    and ``value_head_init`` are pinned literals: token-mean reduction and
+    zero-initialized head are the only supported selections.
+
+    Integer/boolean strictness is stronger than :class:`GRPOConfig`: every
+    numeric field is ``strict=True`` (strings and booleans are never
+    lax-coerced into estimator knobs; plain ints stay admissible numbers)
+    and every float is finite.
+
+    The critic arm is admitted only with ``advantage_estimator="gae"`` on
+    :class:`PPOConfig`; the root :class:`RLConfig` rejects it in combination
+    with the pipelined schedule and PP/CP/TP > 1 or MTP model configs. R3
+    expert replay composes with the critic arm since Task 5: the combined
+    engine's value pre-pass replays the identical routed experts as the
+    training forward, with the two phases' observations reported separately.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    gae_gamma: float = Field(strict=True, ge=0, le=1, allow_inf_nan=False)
+    gae_lambda: float = Field(strict=True, ge=0, le=1, allow_inf_nan=False)
+    value_coef: float = Field(strict=True, gt=0, allow_inf_nan=False)
+    value_clip_eps: float | None = Field(default=None, strict=True, gt=0, allow_inf_nan=False)
+    """Optional value clipping range around the behavior values; ``None``
+    (the default) keeps the unclipped masked value loss."""
+    value_loss_reduction: Literal["token_mean"] = "token_mean"
+    value_head_init: Literal["zeros"] = "zeros"
+    lr_multiplier: float | None = Field(default=None, strict=True, gt=0, allow_inf_nan=False)
+    """Optional value-head learning-rate multiplier; ``None`` (the default)
+    shares the actor's learning rate."""
+
+
 class PPOConfig(BaseModel):
-    """Hyperparameters for critic-free PPO training.
+    """Hyperparameters for PPO training (critic-free default, actor-critic opt-in).
 
     ``name`` discriminates the algorithm union arm ("ppo" ->
-    ``(PPOConfig, batch_advantages)``). ``advantage_estimator`` is pinned to
-    ``"batch_mean"``: one global baseline over the whole pre-DP train batch —
-    a population mean plus, when ``normalize_advantage`` is set, a population
-    standard-deviation normalization. It is not GRPO's per-group mean and not
-    RLOO's leave-one-out baseline, and this arm introduces no value model,
-    GAE, value loss or KL reference policy.
+    ``(PPOConfig, batch_advantages)``). The default ``advantage_estimator``
+    is ``"batch_mean"``: one global baseline over the whole pre-DP train
+    batch — a population mean plus, when ``normalize_advantage`` is set, a
+    population standard-deviation normalization. It is not GRPO's per-group
+    mean and not RLOO's leave-one-out baseline, and the default arm
+    introduces no value model, GAE or value loss (no KL reference policy on
+    either arm).
+
+    ``advantage_estimator="gae"`` is the actor-critic arm and requires an
+    explicit immutable :class:`CriticConfig`; the reverse pairing is equally
+    loud — a ``critic`` on the ``batch_mean`` arm is a configuration error,
+    never a silently ignored field. Token-level GAE targets, the value loss
+    and value clipping live behind that pairing; the root :class:`RLConfig`
+    rejects the critic arm with pipelined schedules and PP/CP/TP > 1 or MTP
+    model configs (R3 expert replay composes with it since Task 5 — see
+    :class:`CriticConfig`).
 
     The remaining fields carry the same meaning and strictness as
     :class:`GRPOConfig` (strict integers, no bool-as-number coercion), except
@@ -139,7 +189,11 @@ class PPOConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     name: Literal["ppo"] = "ppo"
-    advantage_estimator: Literal["batch_mean"] = "batch_mean"
+    advantage_estimator: Literal["batch_mean", "gae"] = "batch_mean"
+    critic: CriticConfig | None = None
+    """Typed critic knobs; required with ``advantage_estimator="gae"`` and
+    forbidden with the default ``"batch_mean"`` arm (the pairing validator
+    rejects both missing-pair directions)."""
     group_size: int = Field(strict=True, ge=1)
     num_prompts_per_step: int = Field(strict=True, ge=1)
     clip_epsilon: float = Field(gt=0)
@@ -168,6 +222,22 @@ class PPOConfig(BaseModel):
         if isinstance(value, bool):
             raise ValueError(f"value must be a number, not a boolean: {value!r}")
         return value
+
+    @model_validator(mode="after")
+    def _validate_critic_pairing(self) -> PPOConfig:
+        if self.advantage_estimator == "gae" and self.critic is None:
+            raise ValueError(
+                "advantage_estimator='gae' is the actor-critic arm and "
+                "requires an explicit critic=CriticConfig(...); token-level "
+                "GAE has no default estimator knobs"
+            )
+        if self.advantage_estimator == "batch_mean" and self.critic is not None:
+            raise ValueError(
+                "critic is only valid with advantage_estimator='gae'; the "
+                "default 'batch_mean' arm is critic-free and would silently "
+                "ignore the value model"
+            )
+        return self
 
 
 class RolloutConfig(BaseModel):
@@ -232,7 +302,7 @@ class MonarchConfig(BaseModel):
     ``max_concurrent_rollout_groups <= algorithm.num_prompts_per_step``.
     """
     startup_timeout_seconds: float = Field(default=600.0, gt=0, allow_inf_nan=False)
-    """Overall budget for one :class:`~titaninfra.rl.runtime.MonarchRuntime`
+    """Overall budget for one :class:`~titaninfra.rl.runtime.monarch.MonarchRuntime`
     construction (mesh spawns, elastic env, actor spawns, service bring-up).
 
     A single overall budget — not a per-stage one. When provisioning exceeds
@@ -355,6 +425,19 @@ class DiagnosticsConfig(BaseModel):
     """Deterministic per-tensor sample budget for served-weight ULP metrics."""
     logprob_ulp: bool = Field(default=False, strict=True)
     """Recompute per-token logprobs from existing logits for ULP diagnostics."""
+    record_gae_evidence: bool = Field(default=False, strict=True)
+    """Persist the actor-critic per-rank GAE evidence npz per committed update.
+
+    Off by default: an ordinary actor-critic run writes no ``gae_evidence/``
+    records (the scalar ``critic/explained_variance`` / ``value_loss/*``
+    metrics stay always-on). When enabled, each committed gae-arm update
+    persists one compressed ``step-{N}-rank-{R}.npz`` under
+    ``{ckpt_root}/gae_evidence/`` carrying the span identities, pre-update
+    behavior values and written-back GAE targets — O(tokens) per admitted
+    sample per update, so long-run recipes must budget the disk growth.
+    Acceptance harnesses that independently recompute GAE enable it
+    explicitly. Critic-free arms never produce these records regardless of
+    the switch."""
 
 
 class EvaluationConfig(BaseModel):
@@ -399,6 +482,7 @@ class EvaluationConfig(BaseModel):
     @field_validator("dataset")
     @classmethod
     def _validate_dataset_path(cls, value: str) -> str:
+        value = normalize_trusted_path(value)
         if not _TRUSTED_IMPORT_PATH.fullmatch(value):
             raise ValueError(
                 "evaluation.dataset must be a trusted 'module:attr' import "
@@ -570,6 +654,13 @@ class FunctionRubricConfig(BaseModel):
 
     fn: str = Field(min_length=1)
 
+    @field_validator("fn", mode="before")
+    @classmethod
+    def _normalize_gym_fn_path(cls, value: Any) -> Any:
+        # Legacy titaninfra.rl.{rl_gym,if_gym} reward paths in historical
+        # recipes normalize to the canonical titaninfra.rl.gym home.
+        return normalize_trusted_path(value)
+
 
 class RewardTermConfig(BaseModel):
     """One per-sibling reward term: a trusted function and its explicit weight.
@@ -587,6 +678,7 @@ class RewardTermConfig(BaseModel):
     @field_validator("fn")
     @classmethod
     def _validate_fn_path(cls, value: str) -> str:
+        value = normalize_trusted_path(value)
         if not _TRUSTED_IMPORT_PATH.fullmatch(value):
             raise ValueError(
                 f"reward term fn must be a trusted 'module:attr' import path, got {value!r}"
@@ -610,6 +702,7 @@ class GroupTermConfig(BaseModel):
     @field_validator("fn")
     @classmethod
     def _validate_fn_path(cls, value: str) -> str:
+        value = normalize_trusted_path(value)
         if not _TRUSTED_IMPORT_PATH.fullmatch(value):
             raise ValueError(
                 f"group term fn must be a trusted 'module:attr' import path, got {value!r}"
@@ -672,6 +765,14 @@ class MessageEnvironmentConfig(FunctionEnvConfig):
     max_turns: int = Field(default=2, strict=True, ge=1, le=8)
     max_context_tokens: int = Field(..., ge=1, strict=True)
 
+    @field_validator("factory", mode="before")
+    @classmethod
+    def _normalize_gym_factory_path(cls, value: Any) -> Any:
+        # Legacy titaninfra.rl.{rl_gym,if_gym} factory paths in historical
+        # recipes normalize to the canonical titaninfra.rl.gym factories
+        # before the trusted-path (or pinned Literal) validation runs.
+        return normalize_trusted_path(value)
+
     @field_validator("factory")
     @classmethod
     def _validate_factory_path(cls, value: str) -> str:
@@ -701,9 +802,13 @@ class ActorEnvironmentConfig(MessageEnvironmentConfig):
     """Message environment executed on independently scheduled CPU actors.
 
     The explicit opt-in arm for the CPU environment actor: every field and
-    every context-budget/R3 invariant of :class:`MessageEnvironmentConfig`
+    every context-budget invariant of :class:`MessageEnvironmentConfig`
     applies unchanged, and the sessions run on a dedicated CPU proc mesh
-    instead of inside the rollout worker. ``workers`` is a required strict
+    instead of inside the rollout worker. R3 expert replay composes with
+    this arm on the synchronous schedule exactly like the inline message
+    arm (per-turn captures stitch into one continuous routing array); the
+    pipelined schedule stays a loud configuration error, as do the RLGym
+    actor paths below. ``workers`` is a required strict
     positive integer (``Field(strict=True, ge=1)``): the key keeps the arms
     disjoint under dict validation — an inline dump never carries it and
     cannot validate as actor, while an actor dump carries it and the
@@ -756,8 +861,8 @@ class RLGymEnvironmentConfig(MessageEnvironmentConfig):
 class IFEnvironmentConfig(MessageEnvironmentConfig):
     """Fixed-batch instruction-following gym with one serialized task config.
 
-    ``dataset``/``factory`` are pinned to the trusted ``if_gym`` import paths
-    and ``dataset_mode`` to ``fixed_batch``. Both ``dataset_kwargs`` and
+    ``dataset``/``factory`` are pinned to the trusted ``titaninfra.rl.gym``
+    import paths and ``dataset_mode`` to ``fixed_batch``. Both ``dataset_kwargs`` and
     ``max_turns`` are derived from ``gym`` — the serialized ``IFGymConfig`` is
     the sole dataset-kwargs source and the source selection pins the turn
     budget (1 for single-turn sources, 3 for multi-turn sources) — so an
@@ -916,6 +1021,57 @@ class RLConfig(BaseModel):
                     "schedule pipelined does not support rollout_test: the "
                     "preflight rollout gate is only wired for the synchronous "
                     "schedule"
+                )
+        if isinstance(self.algorithm, PPOConfig) and self.algorithm.critic is not None:
+            # Actor-critic PPO is synchronous-only at introduction: the
+            # pipelined schedule, PP/CP/TP parallelism and MTP models are loud
+            # configuration errors here, never silently degraded runs. R3
+            # expert replay composes with the critic arm since Task 5 — the
+            # combined engine's value pre-pass activates the same replay
+            # state over the identical packed routes as the training forward,
+            # with the value/train observations reported separately; the
+            # pipelined x R3 gate above keeps that combination
+            # synchronous-only too. (TP != 1 is additionally rejected for
+            # every arm below; the critic gate above names the value-head
+            # gradient-amplification mechanism explicitly.)
+            if isinstance(self.schedule, PipelinedConfig):
+                raise ValueError(
+                    "actor-critic PPO (algorithm.critic) does not support the "
+                    "pipelined schedule: the value pre-pass and GAE targets are "
+                    "only wired for the synchronous transaction"
+                )
+            if self.model.pp > 1:
+                raise ValueError(
+                    "actor-critic PPO (algorithm.critic) requires model.pp=1: "
+                    "the shared-backbone value head reads decoder hidden states "
+                    "on the non-pipeline path only; got "
+                    f"pp={self.model.pp}"
+                )
+            if self.model.cp > 1:
+                raise ValueError(
+                    "actor-critic PPO (algorithm.critic) requires model.cp=1: "
+                    "value targets align one value per packed sequence position "
+                    "and context parallelism shards that alignment; got "
+                    f"cp={self.model.cp}"
+                )
+            if self.model.tp > 1:
+                raise ValueError(
+                    "actor-critic PPO (algorithm.critic) requires model.tp=1: "
+                    "under TP the gathered decoder hidden states would "
+                    "replicate the value head on every TP rank and the "
+                    "hidden-gather backward would sum the redundant value "
+                    "gradients into a TP-fold amplification; got "
+                    f"tp={self.model.tp}"
+                )
+            if getattr(self.model, "mtp_layers", None):
+                # MTP layers are a resolved-model-spec property; today's
+                # ModelConfig carries no such field, so this getattr is
+                # defense in depth for configs that carry one anyway — the
+                # engine seam re-checks the resolved spec.
+                raise ValueError(
+                    "actor-critic PPO (algorithm.critic) does not support MTP "
+                    "models: value targets align exactly one value per main-"
+                    "decoder position"
                 )
         if self.schedule.mode is ScheduleMode.COLOCATED_SLEEP:
             if not self.resources.colocate_generators:
@@ -1179,12 +1335,12 @@ class RLConfig(BaseModel):
                     f"({if_gym.size} != {self.algorithm.num_prompts_per_step})"
                 )
         if isinstance(self.environment, MessageEnvironmentConfig):
-            if self.algorithm.expert_replay.enabled:
-                raise ValueError(
-                    "message environment does not support R3: "
-                    "algorithm.expert_replay.enabled requires the single-turn "
-                    "function environment rollout path"
-                )
+            # R3 expert replay composes with the whole synchronous message
+            # family (Message/RLGym/IF/Actor) since Task 5: every turn's
+            # capture stitches into one continuous routing array over the
+            # EXTEND-bridged stream. The pipelined x R3 gate above keeps the
+            # combination synchronous-only; the function single-turn path is
+            # unchanged.
             response_budget = self.rollout.max_response_tokens
             context_floor = self.rollout.max_prompt_tokens + response_budget
             if self.environment.max_context_tokens < context_floor:

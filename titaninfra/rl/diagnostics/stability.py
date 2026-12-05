@@ -23,7 +23,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from titaninfra.rl.config import StabilityConfig
-from titaninfra.rl.controller import StepResult, SyncController
+from titaninfra.rl.scheduling.controller import StepResult, SyncController
 from titaninfra.rl.types import RolloutGroup
 
 __all__ = ["StabilityError", "StabilityManager", "check_drift"]

@@ -6,7 +6,7 @@ import re
 
 import pytest
 
-from titaninfra.rl.renderer import BridgeResult, KimiVLRenderer
+from titaninfra.rl.environments.renderer import BridgeResult, KimiVLRenderer
 from titaninfra.rl.types import BridgeAction, Completion, Turn
 
 _IM_END = 163586

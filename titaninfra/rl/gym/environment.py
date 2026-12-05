@@ -1,4 +1,12 @@
-"""Message-only task dispatch, reusing the existing local-tool lifecycle."""
+"""Unified gym message environments: RL-gym task dispatch and IF conversations.
+
+The RL-gym half dispatches per-sample task kinds onto the existing local-tool
+lifecycle; the instruction-following half owns only the message interaction
+(single-turn terminal or follow-up turns carried in the sample metadata).
+Both factories build one fresh environment per sibling; task state is never
+shared. The same implementations run inline and behind the CPU
+environment-actor session adapter.
+"""
 
 from __future__ import annotations
 
@@ -9,6 +17,7 @@ from titaninfra.rl.environments.message import (
     EnvInit,
     EnvStep,
     LocalToolEnv,
+    Message,
     MessageEnv,
 )
 from titaninfra.rl.types import RolloutStatus, Sample
@@ -110,8 +119,78 @@ class RLGym:
             await self._delegate.close()
 
 
-def make_environment() -> RLGym:
+def make_rl_gym_environment() -> RLGym:
+    """Fresh ``RLGym`` per sibling rollout (trusted factory path)."""
     return RLGym()
 
 
-__all__ = ["RLGym", "make_environment"]
+def _validated_followups(sample: Sample) -> tuple[Message, ...]:
+    metadata = sample.metadata if isinstance(sample.metadata, Mapping) else {}
+    raw = metadata.get("followup_messages", ())
+    if raw is None:
+        return ()
+    if isinstance(raw, (str, bytes)) or not isinstance(raw, (list, tuple)):
+        raise ValueError(f"metadata.followup_messages must be a sequence of user messages, got {raw!r}")
+    followups = []
+    for position, message in enumerate(raw):
+        if not isinstance(message, Mapping):
+            raise ValueError(f"followup_messages[{position}] must be a mapping, got {message!r}")
+        if message.get("role") != "user":
+            raise ValueError(f"followup_messages[{position}] must have role 'user', got {message.get('role')!r}")
+        content = message.get("content")
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError(f"followup_messages[{position}] must have nonempty string content")
+        followups.append({"role": "user", "content": content})
+    return tuple(followups)
+
+
+class IFMessageEnv:
+    """One instruction-following conversation; follow-ups come from the sample."""
+
+    def __init__(self) -> None:
+        self._closed = False
+        self._initialized = False
+        self._done = False
+        self._followups: tuple[Message, ...] = ()
+        self._next_followup = 0
+
+    async def init(self, env_input: Sample) -> EnvInit:
+        if self._closed:
+            raise ValueError("environment is closed")
+        if self._initialized:
+            raise ValueError("environment is already initialized")
+        followups = _validated_followups(env_input)
+        self._followups = followups
+        self._next_followup = 0
+        self._initialized = True
+        return EnvInit(messages=tuple(env_input.messages))
+
+    async def step(self, assistant_message: Mapping[str, Any]) -> EnvStep:
+        if self._closed:
+            raise ValueError("environment is closed")
+        if not self._initialized:
+            raise ValueError("environment.init must run before step")
+        if self._done:
+            raise ValueError("environment is already done")
+        if self._next_followup < len(self._followups):
+            message = self._followups[self._next_followup]
+            self._next_followup += 1
+            return EnvStep(messages=(message,), done=False)
+        self._done = True
+        return EnvStep(done=True, status=RolloutStatus.COMPLETED)
+
+    async def close(self) -> None:
+        self._closed = True
+
+
+def make_if_environment() -> IFMessageEnv:
+    """Fresh ``IFMessageEnv`` per sibling rollout (trusted factory path)."""
+    return IFMessageEnv()
+
+
+__all__ = [
+    "IFMessageEnv",
+    "RLGym",
+    "make_if_environment",
+    "make_rl_gym_environment",
+]

@@ -2,7 +2,7 @@
 
 Scans the domain modules under ``titaninfra/rl`` — ``types.py``,
 ``config.py`` and the ``algorithms``, ``datasets``, ``environments``,
-``rubrics``, ``rl_gym`` and ``if_gym`` packages — with the ``ast`` module and
+``rubrics`` and ``gym`` packages — with the ``ast`` module and
 rejects imports of inference/training backends that domain code must not
 depend on. Backend adapters under ``titaninfra/rl/backends`` live outside the
 domain layer and are not scanned. This test runs no external tools and prints
@@ -24,8 +24,7 @@ _DOMAIN_PATHS = (
     "datasets",
     "environments",
     "rubrics",
-    "rl_gym",
-    "if_gym",
+    "gym",
 )
 _BANNED_ROOT_MODULES = frozenset({"monarch", "torchstore", "verl", "vllm", "torch"})
 

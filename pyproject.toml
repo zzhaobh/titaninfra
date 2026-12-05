@@ -13,7 +13,7 @@ build-backend = "setuptools.build_meta"
 # -------------------------------
 [project]
 name = "titaninfra"
-version = "1.3.0"
+version = "1.4.0"
 description = "A full-stack LM development framework with elastic data pipelines and unified Pretrain, SFT, and CPT"
 readme = {file = "README.md", content-type = "text/markdown"}
 license = "BSD-3-Clause"
@@ -150,6 +150,9 @@ known-first-party = ["titaninfra"]
 # sys.path manipulation, and one-line conditional clauses. Production
 # code in titaninfra/ stays strict.
 "scripts/**" = ["E402", "E501", "E701"]
+"internal/scripts/**" = ["E402", "E501", "E701"]
+"internal/legacy/tests/**" = ["E501"]
+"internal/tests/**" = ["E501"]
 "tests/fixtures/**" = ["E402", "E501", "E701", "E722"]
 "tests/**" = ["E501"]
 

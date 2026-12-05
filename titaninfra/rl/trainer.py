@@ -14,7 +14,7 @@ Runtime seam (deliberately narrow):
 * ``runtime_factory(config, hf_ckpt_path) -> runtime`` is a keyword-only
   **internal test seam, not a user plugin API**. The default
   (:func:`_default_runtime_factory`) lazily imports the Monarch-backed
-  runtime from ``titaninfra.rl.runtime``; injected runtimes remain a narrow
+  runtime from ``titaninfra.rl.runtime.monarch``; injected runtimes remain a narrow
   internal test seam.
 * The runtime object is opaque to the facade except for one resume record
   and two synchronous methods: ``initial_state`` — fresh runs expose the
@@ -57,7 +57,7 @@ the training cursor is never advanced) and computes the mean reward as accuracy.
 above ``max_accuracy`` rejects the dataset: a warning is logged and the run
 stops with ``RuntimeError`` before the first optimizer update. When
 ``rollout_test.max_truncation_rate`` is set, every batch must also carry its
-real :func:`~titaninfra.rl.diagnostics.summarize_rollout_groups`
+real :func:`~titaninfra.rl.diagnostics.rollouts.summarize_rollout_groups`
 ``rollout_metrics`` evidence -- validated loudly per batch (mapping shape,
 ``num_rollouts`` closing against the batch, finite count/ratio consistent
 within 1e-12; missing or forged evidence fails loud, never as zero) -- and the
@@ -87,11 +87,11 @@ evaluation. Every evaluation is validated loudly (COMMITTED at exactly the
 evaluated version, count and reward closure, raw rollout-group identity
 matching the batch). Manifest ``evaluations`` records carry status /
 policy_version / sample_ids, the lightweight
-:func:`~titaninfra.rl.diagnostics.summarize_rollout_groups` summary, the mean
+:func:`~titaninfra.rl.diagnostics.rollouts.summarize_rollout_groups` summary, the mean
 reward and per-sample rewards; the first evaluation keeps its raw records
 in memory as the pairing baseline and every later evaluation adds a
 ``comparison`` from
-:func:`~titaninfra.rl.diagnostics.paired_prompt_metrics`
+:func:`~titaninfra.rl.diagnostics.rollouts.paired_prompt_metrics`
 (``resamples=config.evaluation.bootstrap_samples``) — raw records never
 enter the manifest. A failed evaluation records ``status="failed"`` with the
 error and raises. The preflight rollout test and the evaluation compose
@@ -99,7 +99,7 @@ freely: separate datasets, iterators and semantics.
 
 Training rollout diagnostics: when ``config.diagnostics.record_rollouts`` is
 ``True``, the runtime bridges ``include_groups`` for training steps and the
-facade appends the raw :func:`~titaninfra.rl.diagnostics.rollout_json_records`
+facade appends the raw :func:`~titaninfra.rl.diagnostics.rollouts.rollout_json_records`
 — full text, token ids and behavior logprobs, never truncated — to
 ``run_dir/rollouts.jsonl``, one JSON object per line, per step. The captured
 MoE routing artifact (base64 artifact bytes) rides along only when
@@ -128,13 +128,14 @@ from pathlib import Path
 from typing import Any
 
 from titaninfra.rl.config import PipelinedConfig, RLConfig
-from titaninfra.rl.controller import RunState, StepResult
-from titaninfra.rl.diagnostics import (
+from titaninfra.rl.diagnostics.rollouts import (
     paired_prompt_metrics,
     rollout_json_records,
     summarize_rollout_groups,
 )
-from titaninfra.rl.pipelined import PipelineCommit
+from titaninfra.rl.gym.config import normalize_trusted_path
+from titaninfra.rl.scheduling.controller import RunState, StepResult
+from titaninfra.rl.scheduling.pipelined import PipelineCommit
 from titaninfra.rl.types import Completion, RolloutGroup, Sample
 
 __all__ = ["RLResult", "RLTrainer"]
@@ -195,7 +196,7 @@ def _default_runtime_factory(config: RLConfig, hf_ckpt_path: str | None) -> Any:
     ``titaninfra.rl`` package — imports cleanly without loading the heavy
     runtime dependencies.
     """
-    from titaninfra.rl.runtime import build_runtime
+    from titaninfra.rl.runtime.monarch import build_runtime
 
     return build_runtime(config, hf_ckpt_path)
 
@@ -322,6 +323,7 @@ def _resolve_dataset_iterator(
     returns the same object without consuming anything.
     """
     kwargs: dict[str, Any] = dict(dataset_kwargs) if dataset_kwargs else {}
+    dataset_path = normalize_trusted_path(dataset_path)
     module_name, sep, attr_path = dataset_path.partition(":")
     if not sep or not module_name or not attr_path:
         raise ValueError(
@@ -408,7 +410,7 @@ def _rollout_test_truncation_evidence(
     """Extract and validate one batch's truncated count/ratio evidence.
 
     ``result.rollout_metrics`` must be the real
-    :func:`~titaninfra.rl.diagnostics.summarize_rollout_groups` output of the
+    :func:`~titaninfra.rl.diagnostics.rollouts.summarize_rollout_groups` output of the
     batch the runtime actually resolved: a mapping whose ``num_rollouts``
     closes against ``expected_slots`` (``algorithm.group_size *
     algorithm.num_prompts_per_step``) and whose ``truncated`` block reports a
@@ -502,7 +504,7 @@ def _run_rollout_test_preflight(
     cannot move the optimizer: the record is stamped ``rejected`` and a
     :class:`RuntimeError` stops the run before any optimizer update. When
     ``max_truncation_rate`` is set, each batch must also carry its real
-    :func:`~titaninfra.rl.diagnostics.summarize_rollout_groups`
+    :func:`~titaninfra.rl.diagnostics.rollouts.summarize_rollout_groups`
     ``rollout_metrics``; the gate compares the cross-batch truncation rate
     (total truncated count over total rollouts) against the threshold, and a
     rate at or above it rejects exactly like the accuracy gate. The default
@@ -993,8 +995,20 @@ class RLTrainer:
 
     Args:
         config: the frozen :class:`RLConfig` recipe (shared ModelConfig /
-            TrainConfig identity, token_mean GRPO or critic-free PPO,
-            controlled sampling).
+            TrainConfig identity, token_mean GRPO or PPO, controlled
+            sampling). PPO executes either the default critic-free
+            ``batch_mean`` arm or the actor-critic arm
+            (``advantage_estimator="gae"`` with an explicit
+            :class:`~titaninfra.rl.config.CriticConfig`): the shared-backbone
+            value head, the no-grad value pre-pass, token-level GAE targets
+            and the value loss all run inside the synchronous trainer
+            transaction — one backward and one optimizer step update actor
+            and value head together. The actor-critic arm is
+            synchronous-only: pipelined schedules and PP/CP/TP/MTP model
+            configurations are loud configuration errors. R3 expert replay
+            composes with every synchronous arm — GRPO, critic-free PPO and
+            (since Task 5) actor-critic PPO, whose value pre-pass replays the
+            identical routed experts as the training forward.
         hf_ckpt_path: resolved path to the pinned HF snapshot; passed through
             verbatim to the runtime factory (the facade never touches it).
         runtime_factory: keyword-only **internal test seam** — the default

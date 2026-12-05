@@ -1,10 +1,10 @@
 """Contract tests for the on-policy pipelined controller (pipeline Task 2).
 
-Expected production interface (``titaninfra.rl.pipelined``):
+Expected production interface (``titaninfra.rl.scheduling.pipelined``):
 
 * ``PipelinedController(rollout_service, trainer_service, generator_service,
   algorithm, *, initial_state=None, max_concurrent_rollout_groups=1)`` — a
-  :class:`~titaninfra.rl.controller.SyncController` subclass whose constructor
+  :class:`~titaninfra.rl.scheduling.controller.SyncController` subclass whose constructor
   always runs the base transaction with ``schedule=STATIC_DISJOINT`` (the
   ``PIPELINED`` schedule selects this controller; it never receives a second
   weight-swap phase table) and whose public surface is
@@ -13,7 +13,7 @@ Expected production interface (``titaninfra.rl.pipelined``):
   ``wait_checkpoint(commit) -> StepResult`` and
   ``aclose(timeout_seconds)``. The inherited synchronous entry points
   (``run_step``, ``freeze_step``, ``commit_saved_groups``) refuse loudly with
-  :class:`~titaninfra.rl.controller.ControllerStateError`.
+  :class:`~titaninfra.rl.scheduling.controller.ControllerStateError`.
 * ``PreparedBatch`` / ``PipelineCommit`` are frozen, slotted dataclasses.
   ``PreparedBatch`` carries ``samples``, ``groups``, ``policy_version``,
   ``batch_serial``, ``started_ns`` and ``finished_ns``; ``PipelineCommit``
@@ -51,7 +51,7 @@ Expected production interface (``titaninfra.rl.pipelined``):
   hang close), then bounded-awaits or cancels the remaining save; cancelling
   a commit that is parked on the previous save never destroys that save's
   durability.
-* Structured timing logs on the ``titaninfra.rl.pipelined`` logger:
+* Structured timing logs on the ``titaninfra.rl.scheduling.pipelined`` logger:
   ``rl_pipeline event=<name> batch=<serial> version=<version> ts_ns=<monotonic
   ns>`` for ``prepare_start``/``prepare_done``/``train_start``/``train_end``/
   ``save_scheduled``/``save_done``/``gate_open`` (Task 3's overlap verifier
@@ -95,13 +95,13 @@ import pytest
 
 from titaninfra.rl.algorithms.grpo import GRPOConfig
 from titaninfra.rl.config import ScheduleMode
-from titaninfra.rl.controller import (
+from titaninfra.rl.scheduling.controller import (
     ControllerStateError,
     RunState,
     StepResult,
     weight_swap_phases,
 )
-from titaninfra.rl.pipelined import (
+from titaninfra.rl.scheduling.pipelined import (
     PipelineCommit,
     PipelinedController,
     PreparedBatch,
@@ -1019,12 +1019,12 @@ def test_pipeline_events_are_logged_with_monotonic_timestamps(caplog):
             commit = await controller.commit_prepared(batch)
             await controller.wait_checkpoint(commit)
 
-    with caplog.at_level(logging.INFO, logger="titaninfra.rl.pipelined"):
+    with caplog.at_level(logging.INFO, logger="titaninfra.rl.scheduling.pipelined"):
         _run(scenario())
 
     records = []
     for record in caplog.records:
-        if record.name != "titaninfra.rl.pipelined":
+        if record.name != "titaninfra.rl.scheduling.pipelined":
             continue
         match = _LOG_PATTERN.fullmatch(record.getMessage())
         assert match is not None, record.getMessage()
@@ -1295,7 +1295,7 @@ def test_a_commit_surviving_close_cannot_schedule_a_save_afterwards():
 def test_controller_construction_configures_worker_logging(monkeypatch):
     """The constructor routes the module logger through the shared helper —
     the same handler discipline as the router/environment/generator services."""
-    import titaninfra.rl.pipelined as pipelined_module
+    import titaninfra.rl.scheduling.pipelined as pipelined_module
 
     calls = []
     monkeypatch.setattr(pipelined_module, "configure_worker_logging", calls.append)
@@ -1309,7 +1309,7 @@ import logging
 import sys
 
 from titaninfra.rl.algorithms.grpo import GRPOConfig
-from titaninfra.rl.pipelined import PipelinedController
+from titaninfra.rl.scheduling.pipelined import PipelinedController
 from titaninfra.rl.types import Rollout, RolloutGroup, RolloutStatus, RubricOutput, Sample
 
 if sys.argv[1] == "root-handler":
@@ -1839,12 +1839,12 @@ def test_age1_commit_log_records_the_consumption_age(caplog):
         second_commit = await controller.commit_prepared(first_commit.next_prepared)
         await controller.wait_checkpoint(second_commit)
 
-    with caplog.at_level(logging.INFO, logger="titaninfra.rl.pipelined"):
+    with caplog.at_level(logging.INFO, logger="titaninfra.rl.scheduling.pipelined"):
         _run(scenario())
 
     commits = []
     for record in caplog.records:
-        if record.name != "titaninfra.rl.pipelined":
+        if record.name != "titaninfra.rl.scheduling.pipelined":
             continue
         match = _AGE_LOG_PATTERN.fullmatch(record.getMessage())
         assert match is not None, record.getMessage()

@@ -2,6 +2,10 @@
 
 [简体中文](../zh-CN/rl.md) · [README](../../README.md) · [API reference](api.md) · [Training](training.md)
 
+**New in 1.4.0.** The RL module adds actor-critic PPO (a shared value head
+with token-level GAE) and synchronous multi-turn expert replay, including
+their combination — see the algorithm and expert-replay sections below.
+
 **New in 1.3.0.** The native RL module under `titaninfra.rl` grows from the
 1.2.0 strictly synchronous single-turn GRPO trainer into a message-centric RL
 stack with bounded multi-turn environments, critic-free PPO, on-policy and
@@ -84,7 +88,7 @@ misspelled or unsupported field fails at construction time:
 recipe. `train.steps` is the total optimizer-update target across runs;
 `RLResult.steps` counts updates committed by this invocation.
 
-## Algorithms: GRPO and critic-free PPO
+## Algorithms: GRPO, critic-free PPO, and actor-critic PPO
 
 `GRPOConfig` keeps the 1.2.0 semantics: group-relative advantages with
 `group_size >= 2`, `kl_coef=0`, and `loss_reduction="token_mean"`.
@@ -98,6 +102,24 @@ infrastructure failures never pollute the global baseline, and group-locally
 flat batches stay admissible when the batch has variance. The loss is the same
 shared upstream ratio + symmetric PPO clip used by GRPO; `PPOConfig` admits
 `group_size >= 1`.
+
+`PPOConfig(advantage_estimator="gae", critic=CriticConfig(...))` is the
+actor-critic arm. A small shared-backbone value head (one bias-carrying
+linear projection over the same decoder hidden states the policy loss
+consumes, zero-initialized) is trained together with the policy: a no-grad
+value pre-pass computes the behavior values over the exact training inputs,
+token-level GAE turns them plus the episode reward into per-token
+advantages/returns (`CriticConfig.gae_gamma`/`gae_lambda`; the normalization
+switch and epsilon stay on the `PPOConfig`), and one backward + one optimizer
+step updates the policy and the value head together under one combined
+grad-norm clip. The value loss is a masked, optionally clipped token-mean
+(`value_coef`, `value_clip_eps`), and the value head is never published to
+the inference side. The arm is synchronous-only and runs at TP=1, PP=CP=1,
+no MTP; pipelined schedules, PP/CP/TP > 1 and MTP model configs are loud
+configuration errors. Reward variance is not an admission requirement (the
+token-level GAE supplies the signal), so a globally flat reward batch still
+commits a real update. The `CriticConfig` is model-neutral — no model names,
+layer counts, or architecture switches.
 
 ## Environments: function, message, gyms, and the environment actor
 
@@ -199,7 +221,7 @@ The runtime has two sides on the same NCCL world:
 
 ## Instruction-following gym (IFEval/MultiIF compatible)
 
-`titaninfra.rl.if_gym` provides deterministic, project-owned
+`titaninfra.rl.gym` provides deterministic, project-owned
 instruction-following tasks plus pinned adapters for the public IFEval and
 Multi-IF datasets:
 
@@ -231,7 +253,7 @@ Multi-IF datasets:
 
 ## Support matrix
 
-This table is the supported scope of the 1.3.0 RL release, not a promise about
+This table is the supported scope of the 1.4.0 RL release, not a promise about
 other combinations:
 
 | Dimension | Supported in this release |
@@ -239,7 +261,7 @@ other combinations:
 | Model | `kimi_k2_7/Kimi-VL-A3B` (pinned upstream configuration; the Kimi recipes are examples — the core APIs are model-agnostic, but no other model has a validated renderer/weight adapter) |
 | Parallelism | TP=PP=CP=1; EP=2 or EP=4 over FSDP |
 | Topology | Static disjoint trainer/generator GPUs by default; 4-trainer + 4-generator co-location is **opt-in** (`resources.colocate_generators=True`) |
-| Algorithms | Synchronous GRPO; critic-free PPO (`batch_mean`) — no actor-critic PPO, GAE, or value models |
+| Algorithms | Synchronous GRPO; critic-free PPO (`batch_mean`); actor-critic PPO (`gae` + `CriticConfig`, shared value head, token-level GAE, synchronous-only) |
 | Environments | Single-turn function env; bounded N-turn message env (`max_turns` 1–8) with the pinned two-turn tool recipes and IF-gym conversations; RLGym; IF gym; opt-in CPU environment actor |
 | Schedules | `SyncConfig`; `PipelinedConfig` age 0 `dcp_save`; age 1 `train` with `off_policy_correction="ppo_clip"` (real-machine validated for PPO; GRPO age-1 is an offline contract only) |
 | Optimizer | AdamW with fp32 master weights and fp32 optimizer state |
@@ -248,24 +270,31 @@ other combinations:
 | Consistency | `stability.mode="strict_native"` only |
 | Checkpoints | `ckpt_interval=1`, `async_checkpoint="disabled"`, committed-barrier DCP resume |
 
-Anything else — actor-critic PPO, multi-turn expert replay, prefill/decode (PD)
-disaggregation, policy age beyond one, worker or generator failover, cross-node
-routing, LLM-judged rubrics, RLGym on the environment actor, arbitrary
-multi-turn/tool-agent workflows beyond the pinned recipes, other models, and
-other optimizers — is **outside this release's validated support**. Do not
-infer support from a successfully constructed config. We also do not promise
-any convergence speed or performance level; the public recipes are bounded
-configurations for exercising the contract.
+Anything else — prefill/decode (PD) disaggregation, policy age beyond one,
+worker or generator failover, cross-node routing, LLM-judged rubrics, RLGym
+on the environment actor, arbitrary multi-turn/tool-agent workflows beyond
+the pinned recipes, other models, and other optimizers — is **outside this
+release's validated support**. Do not infer support from a successfully
+constructed config. We also do not promise any convergence speed or
+performance level; the public recipes are bounded configurations for
+exercising the contract.
 
 ## Expert replay (experimental, off by default)
 
-`GRPOConfig.expert_replay` captures and can replay the MoE routed-expert
-decisions vLLM returns, pinned to the `kimi_k2_7/Kimi-VL-A3B` architecture.
-This is strictly experimental, defaults to disabled, and has been validated
-only for single-turn synchronous GRPO; enabling it requires prefix caching on
-the generator. The config validators reject it in combination with the message
-environments and the pipelined schedule; other combinations are unvalidated
-rather than supported. Do not build production workflows on it.
+`GRPOConfig.expert_replay` (also on `PPOConfig`) captures and can replay the
+MoE routed-expert decisions vLLM returns, pinned to the
+`kimi_k2_7/Kimi-VL-A3B` architecture. This is strictly experimental and
+defaults to disabled. Real-machine validation covers single-turn synchronous
+GRPO, and PPO + R3 in synchronous multi-turn message environments (every
+turn's capture is stitched into one continuous routing array over the
+EXTEND-bridged stream) including the combined actor-critic arm, where the
+value pre-pass replays the identical routed experts as the training forward
+and the two phases' replay observations are reported separately; single-turn
+PPO + R3 is not separately live-validated. Enabling it requires prefix
+caching on the generator. The config validators reject it in combination
+with the pipelined schedule, and the actor-critic arm additionally requires
+TP=1, PP=CP=1 and no MTP; other combinations are unvalidated rather than
+supported. Do not build production workflows on it.
 
 ## Diagnostics boundaries
 
@@ -280,6 +309,15 @@ switched off. Everything heavier is opt-in through `DiagnosticsConfig`:
   certificate.
 - `logprob_ulp` recomputes per-token logprobs from existing training logits for
   ULP diagnostics; it does not change training math.
+- `record_gae_evidence` (actor-critic arm only) persists one compressed
+  `step-{N}-rank-{R}.npz` per committed update under `{ckpt_root}/gae_evidence/`
+  carrying the span identities, pre-update behavior values and written-back GAE
+  targets — O(tokens) per admitted sample per update, so long-run recipes must
+  budget the disk growth. It is off by default (an ordinary actor-critic run
+  writes no `gae_evidence/` records; the scalar `critic/explained_variance` and
+  `value_loss/*` metrics stay always-on). Acceptance harnesses that
+  independently recompute GAE enable it explicitly. Critic-free arms never
+  produce these records regardless of the switch.
 - Chunked lm_head+loss (`num_loss_chunks > 1`) bounds activation memory while
   preserving global token-mean normalization; chunking is not a bitwise parity
   claim.

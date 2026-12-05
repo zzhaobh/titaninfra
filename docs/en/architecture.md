@@ -32,12 +32,14 @@ The stage follows the stream types:
 - messages only → SFT;
 - text + messages → CPT.
 
-Native RL (GRPO and critic-free PPO, 1.3.0) is a separate public module,
-`titaninfra.rl`, with its own facade and rollout/update runtime: it reuses
-`ModelConfig`/`TrainConfig` but does not share the stream-driven trainer. Its
-synchronous and pipelined schedules, bounded multi-turn message environments,
-Monarch + vLLM runtime, NCCL weight publishing, and committed-barrier
-checkpoints are described in the [RL guide](rl.md).
+Native RL (GRPO and critic-free PPO, 1.3.0; actor-critic PPO, 1.4.0) is a separate
+public module, `titaninfra.rl`, with its own facade and rollout/update
+runtime: it reuses `ModelConfig`/`TrainConfig` but does not share the
+stream-driven trainer. Its synchronous and pipelined schedules, bounded
+multi-turn message environments, shared value head with token-level GAE,
+synchronous multi-turn expert replay, Monarch + vLLM runtime, NCCL weight
+publishing, and committed-barrier checkpoints are described in the
+[RL guide](rl.md).
 
 ## End-to-end path
 

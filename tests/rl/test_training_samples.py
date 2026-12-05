@@ -39,9 +39,12 @@ logprobs, loss_mask=True (BEHAVIOR provenance) and the scalar episode
 advantage; prompt/environment deltas carry zeros in all three fields.
 Invalid chains still raise ``ValueError``: a later turn whose
 ``bridge_action`` is not EXTEND (or missing), a wrong ``prompt_prefix_len``
-(length or token mismatch against the accumulated sequence), assistant turns
-whose ``policy_version`` differs from the rollout's (or from each other), or
-any routed-experts artifact on a multi-turn rollout.
+(length or token mismatch against the accumulated sequence), or assistant
+turns whose ``policy_version`` differs from the rollout's (or from each
+other). Routed-experts artifacts are all-or-none per turn: all-absent keeps
+the plain upstream sample class-for-class, all-present stitches into ONE
+``ExpertReplayTrainingSample`` through the Task 5 continuous stitch, and a
+mixed chain fails loudly naming the missing turns.
 
 The token_mean GRPO oracle pinned by this task (one-token ratio 1.0 and
 three-token ratio 1.2 -> loss ``-1.15`` vs the sequence_mean ``-1.1``)
@@ -411,34 +414,201 @@ def test_multi_turn_extend_chain_rejects_mixed_policy_versions(
         rollout_to_training_sample(rollout, 1.0)
 
 
-@pytest.mark.parametrize("artifact_turn", (0, 1))
-def test_multi_turn_extend_chain_rejects_routed_experts_on_any_turn(artifact_turn):
+@pytest.mark.parametrize("missing_turn", (0, 1))
+def test_multi_turn_extend_chain_rejects_mixed_routed_experts_presence(missing_turn):
+    """Artifacts are all-or-none per turn: a chain where only one turn
+    carries a capture fails loudly, naming the missing turn."""
     payload = np.arange(8 * 27 * 6, dtype=np.uint8).reshape(8, 27, 6) % 64
     artifact = _artifact(payload)
-    if artifact_turn == 0:
-        turns = (
-            Turn(
-                completion=_completion(
-                    token_ids=(12, 13, 14),
-                    behavior_logprobs=(-0.2, -0.3, -0.4),
-                    routed_experts=artifact,
-                ),
-                prompt_token_ids=(10, 11),
+    turn0 = Turn(
+        completion=_completion(routed_experts=None if missing_turn == 0 else artifact),
+        prompt_token_ids=(10, 11),
+    )
+    turn1 = _extend_turn(routed_experts=None if missing_turn == 1 else artifact)
+    with pytest.raises(ValueError, match="all-or-none") as excinfo:
+        rollout_to_training_sample(_rollout(turns=(turn0, turn1)), 1.0)
+    assert str(missing_turn) in str(excinfo.value)
+
+
+def test_multi_turn_extend_chain_with_a_non_completion_turn_is_structural_not_missing():
+    """A corrupt/foreign turn record (non-Completion completion) fails as a
+    STRUCTURAL error before the all-or-none presence resolution — it is
+    never reported as a missing artifact, even when another turn carries a
+    capture. (Turn validates at construction, so the corruption is forged
+    the way a hand-built adapter could.)"""
+    from types import SimpleNamespace
+
+    artifact = _artifact(np.zeros((3, 27, 6), dtype=np.uint8))
+    corrupt = _extend_turn()
+    object.__setattr__(corrupt, "completion", SimpleNamespace(token_ids=(16, 17)))
+    turns = (
+        Turn(
+            completion=_completion(routed_experts=artifact),
+            prompt_token_ids=(10, 11),
+        ),
+        corrupt,
+    )
+    with pytest.raises(ValueError, match="must be a Completion"):
+        rollout_to_training_sample(_rollout(turns=turns), 1.0)
+
+
+def test_multi_turn_extend_chain_with_artifacts_on_every_turn_stitches_one_sample():
+    """Every turn carrying a capture yields ONE ExpertReplayTrainingSample:
+    the token layout, mask, logprobs, advantage, versions and identity are
+    byte-identical to the artifact-free twin, and ``routed_experts`` is the
+    continuous stitch (turn 0's full rows, then each later turn's rows from
+    the previous completion's final-token boundary)."""
+    from titaninfra.rl.expert_replay.sample import ExpertReplayTrainingSample
+
+    turn0_payload = np.arange(3 * 27 * 6, dtype=np.uint8).reshape(3, 27, 6) % 64
+    turn1_payload = (np.arange(7 * 27 * 6, dtype=np.uint8).reshape(7, 27, 6) + 1) % 64
+    turns = (
+        Turn(
+            completion=_completion(routed_experts=_artifact(turn0_payload)),
+            prompt_token_ids=(10, 11),
+        ),
+        _extend_turn(routed_experts=_artifact(turn1_payload)),
+    )
+    sample = rollout_to_training_sample(
+        _rollout(turns=turns), 1.0, group_index=7, rollout_index=2
+    )
+    plain = rollout_to_training_sample(
+        _rollout(turns=(_rollout().turns[0], _extend_turn())),
+        1.0,
+        group_index=7,
+        rollout_index=2,
+    )
+
+    assert isinstance(sample, ExpertReplayTrainingSample)
+    assert type(plain) is TrainingSample
+    np.testing.assert_array_equal(sample.token_ids, plain.token_ids)
+    np.testing.assert_array_equal(sample.loss_mask, plain.loss_mask)
+    np.testing.assert_array_equal(sample.logprobs, plain.logprobs)
+    np.testing.assert_array_equal(sample.advantage, plain.advantage)
+    assert sample.min_policy_version == plain.min_policy_version == 3
+    assert sample.max_policy_version == plain.max_policy_version == 3
+    assert sample.rollout_id == plain.rollout_id == RolloutTurnID(
+        group_id=7, rollout_id=2, turn_id=0
+    )
+    # Continuous stream is 8 tokens, so 7 rows: turn 0's 3 rows, then turn
+    # 1's rows from index 3 (the boundary row routing turn 0's last token).
+    expected = np.concatenate([turn0_payload, turn1_payload[3:]], axis=0)
+    assert sample.routed_experts.shape == (7, 27, 6)
+    np.testing.assert_array_equal(sample.routed_experts, expected)
+    assert sample.routed_experts.flags.c_contiguous
+    assert not sample.routed_experts.flags.writeable
+
+
+def test_multi_turn_extend_chain_three_turn_artifacts_cover_every_position_once():
+    """Three turns: the stitched rows equal continuous tokens - 1 exactly,
+    with per-turn constant payloads proving each row's source turn."""
+    from titaninfra.rl.expert_replay.sample import ExpertReplayTrainingSample
+
+    turns = (
+        Turn(
+            completion=_completion(routed_experts=_artifact(np.full((3, 27, 6), 1, dtype=np.uint8))),
+            prompt_token_ids=(10, 11),
+        ),
+        _extend_turn(routed_experts=_artifact(np.full((7, 27, 6), 2, dtype=np.uint8))),
+        _extend_turn(
+            token_ids=(20, 21),
+            behavior_logprobs=(-0.6, -0.7),
+            request_id="r3",
+            prompt_token_ids=(10, 11, 12, 13, 14, 15, 16, 17, 18, 19),
+            prompt_prefix_len=8,
+            routed_experts=_artifact(np.full((11, 27, 6), 3, dtype=np.uint8)),
+        ),
+    )
+    sample = rollout_to_training_sample(_rollout(turns=turns), 0.25)
+
+    assert isinstance(sample, ExpertReplayTrainingSample)
+    assert sample.token_ids.size == 12
+    assert sample.routed_experts.shape == (11, 27, 6)
+    # 3 rows from turn 0, 4 from turn 1 (delta 2 + completion 2), 4 from
+    # turn 2 — every continuous position routed exactly once.
+    np.testing.assert_array_equal(
+        sample.routed_experts[:, 0, 0],
+        np.array([1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3], dtype=np.uint8),
+    )
+
+
+def test_multi_turn_extend_chain_artifact_layer_or_top_k_mismatch_is_rejected():
+    """A turn whose capture disagrees with the chain's (layers, top_k)
+    topology fails before a sample exists."""
+    import base64
+    import io
+
+    from titaninfra.rl.expert_replay import ExpertReplayConfig, decode_routed_experts
+
+    narrow = np.zeros((7, 27, 5), dtype=np.uint8)
+    buffer = io.BytesIO()
+    np.save(buffer, narrow)
+    narrow_artifact = decode_routed_experts(
+        base64.b64encode(buffer.getvalue()).decode("ascii"),
+        rows=narrow.shape[0],
+        spec=ExpertReplayConfig(enabled=True, top_k=5),
+    )
+    turns = (
+        Turn(
+            completion=_completion(
+                routed_experts=_artifact(np.zeros((3, 27, 6), dtype=np.uint8))
             ),
-            _extend_turn(),
-        )
-    else:
-        turns = (
-            _rollout().turns[0],
-            _extend_turn(
-                token_ids=(16, 17, 18),
-                behavior_logprobs=(-0.4, -0.5, -0.6),
-                routed_experts=artifact,
+            prompt_token_ids=(10, 11),
+        ),
+        _extend_turn(routed_experts=narrow_artifact),
+    )
+    with pytest.raises(ValueError, match="shape"):
+        rollout_to_training_sample(_rollout(turns=turns), 1.0)
+
+
+@pytest.mark.parametrize("bridge_action", ("full_render", "reject", None))
+def test_multi_turn_extend_chain_with_artifacts_still_rejects_non_extend(bridge_action):
+    artifact = _artifact(np.zeros((7, 27, 6), dtype=np.uint8))
+    turns = (
+        Turn(
+            completion=_completion(
+                routed_experts=_artifact(np.zeros((3, 27, 6), dtype=np.uint8))
             ),
-        )
-    rollout = _rollout(turns=turns)
-    with pytest.raises(ValueError, match="routed_experts"):
-        rollout_to_training_sample(rollout, 1.0)
+            prompt_token_ids=(10, 11),
+        ),
+        _extend_turn(bridge_action=bridge_action, routed_experts=artifact),
+    )
+    with pytest.raises(ValueError, match="EXTEND"):
+        rollout_to_training_sample(_rollout(turns=turns), 1.0)
+
+
+def test_multi_turn_extend_chain_with_artifacts_still_rejects_mixed_policy_versions():
+    artifact0 = _artifact(np.zeros((3, 27, 6), dtype=np.uint8))
+    artifact1 = _artifact(np.zeros((7, 27, 6), dtype=np.uint8))
+    turns = (
+        Turn(
+            completion=_completion(policy_version=3, routed_experts=artifact0),
+            prompt_token_ids=(10, 11),
+        ),
+        _extend_turn(policy_version=4, routed_experts=artifact1),
+    )
+    with pytest.raises(ValueError, match="policy_version"):
+        rollout_to_training_sample(_rollout(turns=turns), 1.0)
+
+
+def test_multi_turn_extend_chain_with_artifacts_still_rejects_nonfinite_logprobs():
+    import math
+
+    artifact0 = _artifact(np.zeros((3, 27, 6), dtype=np.uint8))
+    artifact1 = _artifact(np.zeros((7, 27, 6), dtype=np.uint8))
+    # Domain records validate at construction; corrupt a frozen record the
+    # way a foreign/hand-built adapter could — the bridge re-checks.
+    corrupt = _extend_turn(routed_experts=artifact1)
+    object.__setattr__(corrupt.completion, "behavior_logprobs", (-0.4, math.nan))
+    turns = (
+        Turn(
+            completion=_completion(routed_experts=artifact0),
+            prompt_token_ids=(10, 11),
+        ),
+        corrupt,
+    )
+    with pytest.raises(ValueError, match="finite"):
+        rollout_to_training_sample(_rollout(turns=turns), 1.0)
 
 
 def test_multi_turn_extend_chain_rejects_non_trainable_status():
@@ -512,7 +682,8 @@ def test_if_shaped_three_turn_rollout_packs_each_assistant_span_exactly_once():
     sampled completions — packs into ONE continuous TrainingSample with every
     historical assistant span occurring exactly once, zero loss/logprob/
     advantage on prompt and user/environment deltas, and one policy version
-    across all turns (multi-turn R3 stays rejected by the existing guard)."""
+    across all turns (the artifact-free chain keeps the plain sample class;
+    the stitched R3 variant is pinned above)."""
     turns = (
         _rollout().turns[0],
         _extend_turn(),  # delta (14, 15) is the first user follow-up

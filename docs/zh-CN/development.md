@@ -73,6 +73,8 @@ bash scripts/verify_install.sh
 
 `tests/test_public_snapshot.py` 检查必需文档、本地 Markdown 链接、内部目录清理、私有信息残留、BSD 元数据和原生 RL 公共接口（独立的 `titaninfra.rl` API，根包不 re-export，且无 legacy externally backed RL engine）。`tests/test_public_examples.py` 使用真实配置模型和调度校验器验证完整 Pretrain/SFT 配置和可安全导入的原生 RL recipe（GRPO、PPO、工具/消息环境、RLGym 与 IF gym）。
 
+公开树由内部开发树确定性推导：公开树恰好等于内部源提交减去根目录 `CLAUDE.md` 工程指南和 `internal/` 目录，由内部发布工具落地，逐文件校验 `(path, mode, blob)` 一致，发布时不改写任何内容。快照门禁是双视图的——在开发树上扫描推导出的公开视图，在发布树上扫描全部已跟踪文件——因此同一组测试命令在两棵树中保持不变。
+
 ## 文档修改
 
 在同一个改动中同步两种语言：

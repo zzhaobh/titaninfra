@@ -73,6 +73,8 @@ bash scripts/verify_install.sh
 
 `tests/test_public_snapshot.py` checks required documents, local Markdown links, internal-path cleanup, private residue, BSD metadata, and the native RL public surface (a dedicated `titaninfra.rl` API with no root re-export and no legacy externally backed RL engine). `tests/test_public_examples.py` validates the complete Pretrain/SFT configurations and the import-safe native RL recipes (GRPO, PPO, tool/message environments, RLGym, and the IF gym) against the real models and scheduling validators.
 
+The published tree is derived deterministically from the internal development tree: it is exactly the internal source commit minus the root `CLAUDE.md` engineering guide and the `internal/` directory, materialized by an internal release tool that verifies `(path, mode, blob)` equality and never rewrites content at release time. The snapshot gates are dual-view — on the development tree they scan that derived public view, and on a published tree they scan every tracked file — so the same test commands run unchanged in both.
+
 ## Documentation changes
 
 Update both languages in the same change:

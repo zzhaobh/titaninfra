@@ -1,6 +1,6 @@
 """Contract tests for the explicit stability diagnostic modes (P2 Task 3).
 
-Expected production interface (``titaninfra.rl.stability``):
+Expected production interface (``titaninfra.rl.diagnostics.stability``):
 
 * ``StabilityError`` — raised for rejected drift measurements and for
   mode misuse;
@@ -9,7 +9,7 @@ Expected production interface (``titaninfra.rl.stability``):
   measurements and finite values above either threshold raise
   ``StabilityError``, values within thresholds pass;
 * ``StabilityManager(config, controller)`` — explicit diagnostic wrapper
-  around the :class:`~titaninfra.rl.controller.SyncController` services:
+  around the :class:`~titaninfra.rl.scheduling.controller.SyncController` services:
 
   * ``mode="strict_native"``: ``run_step(samples)`` delegates to the
     controller's normal synchronous transaction;
@@ -36,8 +36,8 @@ import pytest
 
 from titaninfra.rl.algorithms.grpo import GRPOConfig
 from titaninfra.rl.config import StabilityConfig
-from titaninfra.rl.controller import RunState, SyncController
-from titaninfra.rl.stability import StabilityError, StabilityManager, check_drift
+from titaninfra.rl.diagnostics.stability import StabilityError, StabilityManager, check_drift
+from titaninfra.rl.scheduling.controller import RunState, SyncController
 from titaninfra.rl.types import (
     Completion,
     Rollout,

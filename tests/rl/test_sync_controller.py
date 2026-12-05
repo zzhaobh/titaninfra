@@ -1,6 +1,6 @@
 """Contract tests for the synchronous controller state machine (P2 Task 3).
 
-Expected production interface (``titaninfra.rl.controller``):
+Expected production interface (``titaninfra.rl.scheduling.controller``):
 
 * ``SyncController(rollout_service, trainer_service, generator_service,
   algorithm)`` where ``algorithm`` is the existing ``GRPOConfig``;
@@ -37,7 +37,7 @@ Expected production interface (``titaninfra.rl.controller``):
 * Rollout diagnostics evidence: ``run_step``/``freeze_step`` take a
   keyword-only ``include_groups=False``. Every result whose rollout phase
   resolved groups carries ``rollout_metrics`` (the
-  ``titaninfra.rl.diagnostics.summarize_rollout_groups`` dict, built from
+  ``titaninfra.rl.diagnostics.rollouts.summarize_rollout_groups`` dict, built from
   the real groups); ``rollout_groups`` (the raw
   :class:`~titaninfra.rl.types.RolloutGroup` tuple) is attached only when
   ``include_groups=True``. A failure before/within the rollout phase
@@ -86,7 +86,7 @@ Agreed service seams (faked below, real ones land in ``services/``):
   With the default ``ScheduleMode.STATIC_DISJOINT`` the controller never
   touches the sleep/wake seam or the memory release and keeps the legacy
   per-call order exactly. The per-mode weight-swap phase table is the pure,
-  immutable ``titaninfra.rl.controller.weight_swap_phases(schedule)`` tuple.
+  immutable ``titaninfra.rl.scheduling.controller.weight_swap_phases(schedule)`` tuple.
 
 These tests are fake-service only: no Monarch, no vLLM, no torch.
 """
@@ -100,7 +100,7 @@ import pytest
 
 from titaninfra.rl.algorithms.grpo import GRPOConfig
 from titaninfra.rl.config import PPOConfig, ScheduleMode
-from titaninfra.rl.controller import (
+from titaninfra.rl.scheduling.controller import (
     ControllerStateError,
     RunState,
     StepResult,
@@ -114,6 +114,7 @@ from titaninfra.rl.types import (
     RolloutStatus,
     RubricOutput,
     Sample,
+    TokenProvenance,
     Turn,
 )
 
@@ -906,6 +907,199 @@ def test_grpo_admitted_groups_also_carry_their_group_advantages():
     (admitted,) = services.trainer.received_groups[0]
     assert admitted.sample_id == "s1"
     assert admitted.advantages == (-1.0, 1.0)
+
+
+# ---------------------------------------------------------------------------
+# Actor-critic (gae) admission: the batch estimator is bypassed entirely
+# ---------------------------------------------------------------------------
+
+
+def _gae_algorithm(**overrides):
+    from titaninfra.rl import CriticConfig
+
+    kwargs = dict(
+        group_size=_GROUP_SIZE,
+        num_prompts_per_step=_NUM_PROMPTS,
+        clip_epsilon=0.2,
+        kl_coef=0.0,
+        normalize_advantage=True,
+        advantage_epsilon=1e-6,
+        advantage_estimator="gae",
+        critic=CriticConfig(gae_gamma=0.5, gae_lambda=0.5, value_coef=0.5),
+    )
+    kwargs.update(overrides)
+    return PPOConfig(**kwargs)
+
+
+def _rendered_completion(request_id: str, policy_version: int) -> Completion:
+    return Completion(
+        token_ids=(91, 17),
+        behavior_logprobs=(-0.2, -0.3),
+        finish_reason="stop",
+        policy_version=policy_version,
+        request_id=request_id,
+        message={"role": "assistant", "content": "ok"},
+        provenance=TokenProvenance.RENDERED,
+    )
+
+
+def _rendered_group(sample_id, group_id, rewards, policy_version) -> RolloutGroup:
+    """A trainable-status group whose completions carry no BEHAVIOR tokens."""
+    return RolloutGroup(
+        group_id=group_id,
+        sample_id=sample_id,
+        rollouts=tuple(
+            Rollout(
+                sample_id=sample_id,
+                policy_version=policy_version,
+                status=RolloutStatus.COMPLETED,
+                turns=(
+                    Turn(completion=_rendered_completion(f"{group_id}-{index}", policy_version)),
+                ),
+                reward=RubricOutput(reward=reward),
+            )
+            for index, reward in enumerate(rewards)
+        ),
+    )
+
+
+def test_gae_admits_group_local_and_global_zero_reward_variance():
+    # Zero reward variance never excludes the critic arm: token-level GAE
+    # against learned values still yields a learning signal.
+    services = _services({"s1": (1.0, 1.0), "s2": (1.0, 1.0)})
+    controller = _controller(services, algorithm=_gae_algorithm())
+
+    result = _run(controller.run_step(_SAMPLES))
+
+    assert result.state is RunState.COMMITTED
+    assert result.committed_version == 1
+    assert result.optimizer_updated is True
+    assert (result.accepted, result.excluded, result.pending) == (4, 0, 0)
+    assert len(services.trainer.received_groups) == 1
+
+
+def test_gae_admitted_groups_carry_no_scalar_advantages():
+    services = _services({"s1": (1.0, 0.0), "s2": (0.5, 0.25)})
+    controller = _controller(services, algorithm=_gae_algorithm())
+
+    result = _run(controller.run_step(_SAMPLES))
+
+    assert result.state is RunState.COMMITTED
+    admitted = services.trainer.received_groups[0]
+    assert len(admitted) == 2
+    for group in admitted:
+        assert group.advantages is None, (
+            "the gae arm never fabricates scalar batch-mean advantages; "
+            "token-level GAE lands in the trainer transaction"
+        )
+
+
+def test_gae_never_calls_the_batch_advantage_estimator(monkeypatch):
+    import titaninfra.rl.scheduling.controller as controller_module
+
+    def _forbidden(groups, algorithm):
+        raise AssertionError("advantages_for_groups must not run for the gae arm")
+
+    monkeypatch.setattr(controller_module, "advantages_for_groups", _forbidden)
+    services = _services({"s1": (1.0, 0.0), "s2": (0.0, 3.0)})
+    controller = _controller(services, algorithm=_gae_algorithm())
+
+    result = _run(controller.run_step(_SAMPLES))
+
+    assert result.state is RunState.COMMITTED
+    assert result.optimizer_updated is True
+
+
+def test_gae_excludes_groups_without_behavior_tokens_and_counts_them():
+    events = []
+    services = SimpleNamespace(
+        events=events,
+        rollout=None,
+        trainer=_FakeTrainerService(events),
+        generator=_FakeGeneratorService(events),
+    )
+
+    class _MixedProvenanceRolloutService:
+        async def run_group(self, sample, group_id, group_size, policy_version):
+            events.append(("rollout", sample.sample_id, group_id, group_size, policy_version))
+            if sample.sample_id == "s1":
+                return _group(sample.sample_id, group_id, (1.0, 0.0), policy_version)
+            return _rendered_group(sample.sample_id, group_id, (1.0, 0.0), policy_version)
+
+    services.rollout = _MixedProvenanceRolloutService()
+    controller = _controller(services, algorithm=_gae_algorithm())
+
+    result = _run(controller.run_step(_SAMPLES))
+
+    assert result.state is RunState.COMMITTED
+    assert result.optimizer_updated is True
+    # The RENDERED-only group is explicitly excluded and counted; its rewards
+    # never fabricate a training signal.
+    assert (result.accepted, result.excluded, result.pending) == (2, 2, 0)
+    (admitted,) = services.trainer.received_groups[0]
+    assert admitted.sample_id == "s1"
+
+
+def test_gae_all_behavior_free_groups_take_the_honest_empty_step():
+    events = []
+    services = SimpleNamespace(
+        events=events,
+        rollout=None,
+        trainer=_FakeTrainerService(events),
+        generator=_FakeGeneratorService(events),
+    )
+
+    class _AllRenderedRolloutService:
+        async def run_group(self, sample, group_id, group_size, policy_version):
+            events.append(("rollout", sample.sample_id, group_id, group_size, policy_version))
+            return _rendered_group(sample.sample_id, group_id, (1.0, 0.0), policy_version)
+
+    services.rollout = _AllRenderedRolloutService()
+    controller = _controller(services, algorithm=_gae_algorithm())
+
+    result = _run(controller.run_step(_SAMPLES))
+
+    assert result.state is RunState.COMMITTED
+    assert result.committed_version == 0  # no optimizer update, no fake commit
+    assert result.optimizer_updated is False
+    assert (result.accepted, result.excluded, result.pending) == (0, 4, 0)
+    for untouched in ("train", "release_train_memory", "pause", "publish", "verify", "probe"):
+        assert [e for e in services.events if e[0] == untouched] == []
+
+
+def test_gae_untrainable_groups_are_still_excluded_whole():
+    plans = {
+        "s1": ((1.0, RolloutStatus.COMPLETED), (3.0, RolloutStatus.COMPLETED)),
+        "s2": ((100.0, RolloutStatus.COMPLETED), (100.0, RolloutStatus.ERROR_INFRA)),
+    }
+    events = []
+    services = SimpleNamespace(
+        events=events,
+        rollout=_FakePlannedRolloutService(events, plans),
+        trainer=_FakeTrainerService(events),
+        generator=_FakeGeneratorService(events),
+    )
+    controller = _controller(services, algorithm=_gae_algorithm())
+
+    result = _run(controller.run_step(_SAMPLES))
+
+    assert result.state is RunState.COMMITTED
+    assert (result.accepted, result.excluded, result.pending) == (2, 2, 0)
+    (admitted,) = services.trainer.received_groups[0]
+    assert admitted.sample_id == "s1"
+    assert admitted.advantages is None
+
+
+def test_batch_mean_still_requires_reward_variance_after_the_gae_change():
+    # The critic-free PPO arm keeps the global-zero-variance empty step.
+    services = _services({"s1": (0.5, 0.5), "s2": (0.5, 0.5)})
+    controller = _controller(services, algorithm=_ppo_algorithm())
+
+    result = _run(controller.run_step(_SAMPLES))
+
+    assert result.state is RunState.COMMITTED
+    assert result.optimizer_updated is False
+    assert (result.accepted, result.excluded, result.pending) == (0, 4, 0)
 
 
 def test_frozen_diagnostic_does_not_advance_persistent_step_serial():

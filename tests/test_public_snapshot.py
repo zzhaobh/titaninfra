@@ -1,4 +1,11 @@
-"""Executable checks for the public open-source snapshot contract."""
+"""Executable checks for the public open-source snapshot contract.
+
+Dual-view: on the internal development tree the public surface is the tracked
+tree minus ``CLAUDE.md`` and ``internal/**`` (exactly what
+``internal/release/sync_public_tree.py`` publishes); on a generated public
+tree every tracked file is scanned. The same pytest command works in both
+trees because the view is derived from the tree itself.
+"""
 
 import ast
 import io
@@ -35,32 +42,21 @@ REQUIRED_PUBLIC_DOCS = (
     "docs/zh-CN/rl.md",
 )
 
+# Paths that must never appear on the published surface. On the internal tree
+# the view already excludes CLAUDE.md and internal/** by construction, so the
+# remaining entries guard against internal material reappearing at the root;
+# on a generated public tree every entry is a live release blocker.
 FORBIDDEN_PUBLIC_PATHS = (
     "CLAUDE.md",
     ".claude",
     "docs/superpowers",
+    "docs/research",
     "experiments",
     "amp",
     "data",
     "env_scripts",
+    "internal",
 )
-
-
-def test_required_public_docs_exist() -> None:
-    """A public reader receives every document in the bilingual release set."""
-    missing = [path for path in REQUIRED_PUBLIC_DOCS if not (REPO_ROOT / path).is_file()]
-    assert not missing, f"missing public documents: {missing}"
-
-
-def test_forbidden_public_paths_absent() -> None:
-    """Internal agent notes, experiments, and root datasets stay out of the release."""
-    tracked = _tracked_files()
-    present = [
-        path
-        for path in FORBIDDEN_PUBLIC_PATHS
-        if path in tracked or any(relative.startswith(path + "/") for relative in tracked)
-    ]
-    assert not present, f"internal paths still tracked: {present}"
 
 
 def _tracked_files() -> list[str]:
@@ -74,6 +70,122 @@ def _tracked_files() -> list[str]:
     return [path for path in result.stdout.splitlines() if path]
 
 
+def _is_internal_layout(tracked: list[str]) -> bool:
+    """The internal development tree tracks both CLAUDE.md and internal/**."""
+    return "CLAUDE.md" in tracked and any(path.startswith("internal/") for path in tracked)
+
+
+def _derive_public_view(tracked: list[str]) -> list[str]:
+    """Mirror of the sync tool's derivation: on the internal layout the view
+    drops root CLAUDE.md, a root entry named ``internal`` (file or directory)
+    and everything under internal/; on a public tree it is the whole list."""
+    if not _is_internal_layout(tracked):
+        return tracked
+    return [
+        path
+        for path in tracked
+        if path != "CLAUDE.md" and path != "internal" and not path.startswith("internal/")
+    ]
+
+
+def _public_view_files() -> list[str]:
+    """Files that make up (or would become) the published public tree."""
+    return _derive_public_view(_tracked_files())
+
+
+def test_public_view_derivation() -> None:
+    """The scanned public view is exactly source - CLAUDE.md - internal/**."""
+    # One snapshot only: deriving the view from a second listing races with
+    # tests that transiently create untracked files (e.g. the probe below).
+    tracked = _tracked_files()
+    view = _derive_public_view(tracked)
+    if _is_internal_layout(tracked):
+        assert "CLAUDE.md" not in view
+        assert not any(path.startswith("internal/") for path in view)
+        excluded = [path for path in tracked if path not in set(view)]
+        assert all(path == "CLAUDE.md" or path == "internal" or path.startswith("internal/") for path in excluded)
+        # The deterministic sync tool that derives the public tree is itself
+        # internal-only and must never enter the view it publishes.
+        assert "internal/release/sync_public_tree.py" in tracked
+        assert "internal/release/sync_public_tree.py" not in view
+    else:
+        assert view == tracked
+
+
+def test_required_public_docs_exist() -> None:
+    """A public reader receives every document in the bilingual release set."""
+    missing = [path for path in REQUIRED_PUBLIC_DOCS if not (REPO_ROOT / path).is_file()]
+    assert not missing, f"missing public documents: {missing}"
+
+
+def test_forbidden_public_paths_absent() -> None:
+    """Internal agent notes, experiments, and root datasets stay out of the release."""
+    view = _public_view_files()
+    present = [
+        path
+        for path in FORBIDDEN_PUBLIC_PATHS
+        if path in view or any(relative.startswith(path + "/") for relative in view)
+    ]
+    assert not present, f"internal paths still tracked: {present}"
+
+
+# Downloadable tokenizer/model blobs are bootstrapped by
+# tests/fixtures/tokenizers/download_all.py (or copied between dev checkouts)
+# and must never be tracked on the published surface — at any path, so a copy
+# dropped under assets/ or elsewhere cannot bypass the gate.
+_DOWNLOADABLE_TOKENIZER_BLOBS = frozenset({
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "special_tokens_map.json",
+    "generation_config.json",
+    "tiktoken.model",
+    "tokenization_moonshot.py",
+})
+
+
+def _downloadable_blob_offenders(paths: list[str]) -> list[str]:
+    return [
+        path
+        for path in paths
+        if path.rsplit("/", 1)[-1] in _DOWNLOADABLE_TOKENIZER_BLOBS
+    ]
+
+
+def test_no_tracked_downloadable_tokenizer_blobs() -> None:
+    """Tokenizer/model blobs stay ignored runtime assets, never release content."""
+    offenders = _downloadable_blob_offenders(_public_view_files())
+    assert not offenders, f"downloadable tokenizer blobs tracked in the public view: {offenders}"
+
+
+def test_downloadable_blob_gate_matches_any_directory() -> None:
+    """The blob ban keys on the basename, not the fixtures directory."""
+    planted = [
+        "assets/qwen3/tokenizer.json",
+        "examples/tiktoken.model",
+        "docs/generation_config.json",
+        "tokenizer_config.json",
+    ]
+    assert _downloadable_blob_offenders(planted) == planted
+    assert _downloadable_blob_offenders(["tests/fixtures/tokenizers/qwen3/chat_template.jinja"]) == []
+
+
+def test_public_view_includes_untracked_commit_candidates() -> None:
+    """The scanned view is tracked files plus untracked, non-ignored candidates."""
+    probe = REPO_ROOT / "public-view-probe.txt"
+    probe.write_text("probe\n", encoding="utf-8")
+    try:
+        assert "public-view-probe.txt" in _public_view_files()
+    finally:
+        probe.unlink()
+
+
+def test_public_view_excludes_a_root_file_named_internal() -> None:
+    """The view mirrors the sync tool exactly: root CLAUDE.md, a root entry
+    named ``internal`` (file or directory), and internal/** are all excluded."""
+    tracked = ["CLAUDE.md", "internal", "internal/x.py", "src/ok.py", "docs/CLAUDE.md"]
+    assert _derive_public_view(tracked) == ["src/ok.py", "docs/CLAUDE.md"]
+
+
 def test_no_forbidden_release_content() -> None:
     """Private workstation/cluster details cannot leak into the public snapshot."""
     forbidden = re.compile(
@@ -84,7 +196,7 @@ def test_no_forbidden_release_content() -> None:
         re.IGNORECASE,
     )
     findings = []
-    for relative in _tracked_files():
+    for relative in _public_view_files():
         if relative == "tests/test_public_snapshot.py":
             continue
         path = REPO_ROOT / relative
@@ -128,7 +240,7 @@ def test_h20_gate_pattern_boundaries() -> None:
 def test_no_internal_node_wording() -> None:
     """Internal GPU-node names stay out of the release; only hardware spec/build-target references may say H20."""
     findings = []
-    for relative in _tracked_files():
+    for relative in _public_view_files():
         if relative == "tests/test_public_snapshot.py" or relative in _H20_HARDWARE_ALLOWLIST:
             continue
         path = REPO_ROOT / relative
@@ -144,6 +256,47 @@ def test_no_internal_node_wording() -> None:
             if _H20_NODE_PATTERN.search(line):
                 findings.append(f"{relative}:{line_number}: {line.strip()[:160]}")
     assert not findings, "internal node wording outside the hardware allowlist:\n" + "\n".join(findings[:20])
+
+
+# Public files that legitimately name internal-only paths: ignore/ruff rules
+# must cover the internal tree on the development checkout, and this gate
+# declares the pattern itself. Everything else must reference public paths.
+_INTERNAL_REFERENCE_ALLOWLIST = frozenset({
+    ".gitignore",
+    "pyproject.toml",
+    "tests/test_public_snapshot.py",
+})
+
+# A root-anchored reference into the internal tree: internal docs, harnesses,
+# live tests, legacy code, datasets, or release tooling. The bare word
+# "internal/" with no concrete subpath (e.g. the release-contract sentence in
+# docs/*/development.md) is deliberately allowed — the pattern requires at
+# least one path character after the slash. Bibliographic
+# docs/superpowers/... citations that the reviewed public tree already ships
+# are link-level concerns covered by test_no_removed_doc_links instead.
+_INTERNAL_REFERENCE_PATTERN = re.compile(r"(?<![\w./-])internal/[\w./-]+")
+
+
+def test_no_internal_tree_references() -> None:
+    """Public files must not point readers or code at internal-only material."""
+    findings = []
+    for relative in _public_view_files():
+        if relative in _INTERNAL_REFERENCE_ALLOWLIST:
+            continue
+        path = REPO_ROOT / relative
+        if not path.is_file() or path.suffix.lower() not in {
+            ".py", ".md", ".txt", ".toml", ".sh", ".json", ".jsonl", ".yml", ".yaml", ".dockerfile", ".mjs",
+        }:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+        for line_number, line in enumerate(text.splitlines(), start=1):
+            match = _INTERNAL_REFERENCE_PATTERN.search(line)
+            if match:
+                findings.append(f"{relative}:{line_number}: {match.group(0)[:80]}")
+    assert not findings, "references into the internal tree from the public view:\n" + "\n".join(findings[:20])
 
 
 def test_small_dataset_fixtures_exist() -> None:
@@ -196,7 +349,7 @@ def test_native_rl_without_legacy_rl_api() -> None:
     } <= rl_exports
 
     findings = []
-    for relative in _tracked_files():
+    for relative in _public_view_files():
         if not relative.startswith(("titaninfra/", "docs/", "tests/")) and relative not in {
             "pyproject.toml", "requirements.txt", "requirements-dev.txt", "THIRD_PARTY_NOTICES.md",
         }:
@@ -232,7 +385,7 @@ def test_standard_docker_runtime() -> None:
     assert "1381ca1213fc95b6573efb44e5ec9f85c765ce1c" in text
     dockerfiles = [
         relative
-        for relative in _tracked_files()
+        for relative in _public_view_files()
         if relative == "Dockerfile" or relative.lower().endswith(".dockerfile")
     ]
     assert dockerfiles == ["Dockerfile", "docker/titaninfra-full.Dockerfile"]
@@ -276,7 +429,9 @@ def test_bsd_license_metadata() -> None:
 
 
 def _public_markdown_files() -> list[Path]:
-    return sorted(REPO_ROOT.glob("*.md")) + sorted((REPO_ROOT / "docs").rglob("*.md"))
+    view = set(_public_view_files())
+    candidates = list(REPO_ROOT.glob("*.md")) + list((REPO_ROOT / "docs").rglob("*.md"))
+    return sorted(path for path in candidates if str(path.relative_to(REPO_ROOT)) in view)
 
 
 def _markdown_links(path: Path) -> list[str]:
@@ -410,7 +565,7 @@ def test_python_comments_and_docstrings_are_english() -> None:
     """Public Python comments and docstrings contain no Chinese characters."""
     cjk = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
     findings = []
-    for relative in _tracked_files():
+    for relative in _public_view_files():
         if not relative.endswith(".py") or not relative.startswith(("titaninfra/", "tests/", "scripts/", "examples/")):
             continue
         path = REPO_ROOT / relative

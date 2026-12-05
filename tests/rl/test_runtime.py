@@ -1,4 +1,4 @@
-"""Tests for ``titaninfra.rl.runtime`` (P2 synchronous Monarch RL runtime).
+"""Tests for ``titaninfra.rl.runtime.monarch`` (P2 synchronous Monarch RL runtime).
 
 Executable specification for the runtime seam behind the landed
 :class:`titaninfra.rl.trainer.RLTrainer` facade. The facade stays synchronous
@@ -29,7 +29,7 @@ Pinned public surface:
   spawn path reuses upstream ``torchtitan.rl.actors.monarch.provisioning``
   (``PerHostProvisioner`` / ``spawn_cpu_procs`` / the Config-free mesh spawn)
   and ``...torch_elastic.setup_torch_elastic_env``; the controller is
-  ``titaninfra.rl.controller.SyncController`` driven through thin endpoint
+  ``titaninfra.rl.scheduling.controller.SyncController`` driven through thin endpoint
   adapters that honor Monarch's messaging shapes: ``.call`` fans out and
   awaits to a ``ValueMesh`` (the trainer seam keeps the full-rank fan-out and
   unwraps rank 0 via ``.get(0)``), while the generator seam addresses a
@@ -121,14 +121,13 @@ from titaninfra.rl import (
     VLLMConfig,
     VLLMWeightConfig,
 )
-from titaninfra.rl.actors.monarch import (  # noqa: F401  (landed; spawn targets)
+from titaninfra.rl.runtime.actors import (  # noqa: F401  (landed; spawn targets)
     EnvironmentActor,
     GeneratorActor,
     RolloutWorkerActor,
     TrainerActor,
 )
-from titaninfra.rl.controller import RunState, StepResult, SyncController
-from titaninfra.rl.runtime import (
+from titaninfra.rl.runtime.monarch import (
     EnvironmentActorFactory,
     GeneratorServiceFactory,
     MonarchRuntime,
@@ -143,6 +142,7 @@ from titaninfra.rl.runtime import (
     plan_device_ids,
     stop_meshes,
 )
+from titaninfra.rl.scheduling.controller import RunState, StepResult, SyncController
 from titaninfra.rl.services.rollout_router import RolloutGroupRouter
 from titaninfra.rl.services.trainer import TrainerService
 from titaninfra.rl.types import (
@@ -779,9 +779,9 @@ def test_generator_factory_rejects_renderer_mismatch_before_spawn():
 
 
 def test_generator_factory_build_wires_native_parser_and_stop_policy(monkeypatch):
-    import titaninfra.rl.runtime as runtime_module
+    import titaninfra.rl.runtime.monarch as runtime_module
     import titaninfra.rl.services.generator as generator_module
-    from titaninfra.rl.actors import monarch as monarch_module
+    from titaninfra.rl.runtime import actors as monarch_module
 
     def detokenize(token_ids):
         return "text"
@@ -843,9 +843,9 @@ def test_generator_factory_build_wires_native_parser_and_stop_policy(monkeypatch
 
 
 def test_generator_factory_forwards_expert_replay_spec_to_service(monkeypatch):
-    import titaninfra.rl.runtime as runtime_module
+    import titaninfra.rl.runtime.monarch as runtime_module
     import titaninfra.rl.services.generator as generator_module
-    from titaninfra.rl.actors import monarch as monarch_module
+    from titaninfra.rl.runtime import actors as monarch_module
 
     renderer = SimpleNamespace(
         stop_token_ids=(163586,),
@@ -1237,7 +1237,7 @@ def test_runtime_forwards_bounded_group_concurrency_to_real_controller():
 
 
 def test_rollout_factory_forwards_prompt_budget(monkeypatch):
-    from titaninfra.rl import runtime as runtime_module
+    from titaninfra.rl.runtime import monarch as runtime_module
     from titaninfra.rl.services import rollout as rollout_module
 
     captured = {}
@@ -1277,8 +1277,8 @@ def _message_environment(**overrides):
 
 
 def test_rollout_factory_message_path_resolves_real_environment_factory(monkeypatch):
-    from titaninfra.rl import runtime as runtime_module
     from titaninfra.rl.environments.message import LocalToolEnv
+    from titaninfra.rl.runtime import monarch as runtime_module
     from titaninfra.rl.services import rollout as rollout_module
 
     captured = {}
@@ -1305,7 +1305,7 @@ def test_rollout_factory_message_path_resolves_real_environment_factory(monkeypa
 
 
 def test_rollout_factory_message_path_never_resolves_rollout_fn(monkeypatch):
-    from titaninfra.rl import runtime as runtime_module
+    from titaninfra.rl.runtime import monarch as runtime_module
     from titaninfra.rl.services import rollout as rollout_module
 
     captured = {}
@@ -1332,7 +1332,7 @@ def test_rollout_factory_message_path_never_resolves_rollout_fn(monkeypatch):
 
 
 def test_rollout_factory_legacy_path_keeps_rollout_fn_without_environment_factory(monkeypatch):
-    from titaninfra.rl import runtime as runtime_module
+    from titaninfra.rl.runtime import monarch as runtime_module
     from titaninfra.rl.services import rollout as rollout_module
 
     captured = {}
@@ -1531,7 +1531,7 @@ def test_actor_mode_provisioning_failure_after_env_spawn_still_cleans_up():
 
 
 def test_environment_actor_factory_is_frozen_picklable_and_resolves_in_the_worker(monkeypatch):
-    from titaninfra.rl import runtime as runtime_module
+    from titaninfra.rl.runtime import monarch as runtime_module
     from titaninfra.rl.services.environment import EnvironmentSessionService
 
     config = _make_config(environment=_actor_environment())
@@ -1608,8 +1608,8 @@ def test_rollout_factory_inline_mode_rejects_an_environment_handle():
 # RolloutServiceFactory composite rubric wiring (terms + group)
 # ---------------------------------------------------------------------------
 
-_COMPOSITE_TERM_PATH = "titaninfra.rl.rl_gym.scoring:decimal_exact_reward"
-_COMPOSITE_GROUP_PATH = "titaninfra.rl.rl_gym.scoring:word_sorting_rank_reward"
+_COMPOSITE_TERM_PATH = "titaninfra.rl.gym.scoring:decimal_exact_reward"
+_COMPOSITE_GROUP_PATH = "titaninfra.rl.gym.scoring:word_sorting_rank_reward"
 
 
 def _composite_rubric(*, terms=True, group=True):
@@ -1624,7 +1624,7 @@ def _composite_rubric(*, terms=True, group=True):
 
 def _capture_service_construction(monkeypatch, *, track_resolver=False):
     """Monkeypatch the service/renderer (and optionally the trusted resolver)."""
-    from titaninfra.rl import runtime as runtime_module
+    from titaninfra.rl.runtime import monarch as runtime_module
     from titaninfra.rl.services import rollout as rollout_module
 
     captured: dict = {}
@@ -2164,7 +2164,7 @@ def test_generator_launch_can_offload_cuda_graph_memory_for_sleep():
 
 
 def test_role_device_plan_reuses_cards_only_for_colocated_generators():
-    from titaninfra.rl.runtime import plan_role_device_ids
+    from titaninfra.rl.runtime.monarch import plan_role_device_ids
 
     assert plan_role_device_ids(["0", "1", "2", "3"], 2, 2) == (
         ["0", "1"],
@@ -2183,7 +2183,7 @@ def test_merge_role_bootstrap_env_sets_nccl_switch_only_when_colocated():
     trainer rank and one vLLM server on the same card, so both GPU roles get
     the switch; static disjoint roles must keep the provisioned mask alone.
     """
-    from titaninfra.rl.runtime import _merge_role_bootstrap_env
+    from titaninfra.rl.runtime.monarch import _merge_role_bootstrap_env
 
     mask = {"CUDA_VISIBLE_DEVICES": "0,1"}
     merged = _merge_role_bootstrap_env(mask, colocate_generators=True)
@@ -2200,7 +2200,7 @@ def test_merge_role_bootstrap_env_sets_nccl_switch_only_when_colocated():
 
 
 def test_merge_role_bootstrap_env_keeps_existing_mask_entries():
-    from titaninfra.rl.runtime import _merge_role_bootstrap_env
+    from titaninfra.rl.runtime.monarch import _merge_role_bootstrap_env
 
     merged = _merge_role_bootstrap_env(
         {"CUDA_VISIBLE_DEVICES": "2", "OTHER": "x"}, colocate_generators=True
@@ -2878,7 +2878,7 @@ def test_trainer_service_factory_builds_a_fresh_service_per_rank():
 
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-_RUNTIME_MODULE = "titaninfra.rl.runtime"
+_RUNTIME_MODULE = "titaninfra.rl.runtime.monarch"
 _HEAVY_BACKENDS = ("torch", "vllm", "monarch", "torchtitan", "torchstore", "verl")
 # Upstream modules the real spawn path may reuse (Config-free provisioning and
 # the elastic env setup). Anything else under torchtitan.rl is TitanRL
@@ -2917,7 +2917,7 @@ def test_runtime_module_imports_heavy_backends_lazily():
     tree = parse(source, filename=origin)
     violations = [m for m in _top_level_imports(tree) if m.split(".")[0] in _HEAVY_BACKENDS]
     assert not violations, (
-        f"titaninfra.rl.runtime must import monarch/torch/torchtitan inside the "
+        f"titaninfra.rl.runtime.monarch must import monarch/torch/torchtitan inside the "
         f"real spawn path, not at module level: {violations}"
     )
 
@@ -2927,12 +2927,12 @@ def test_runtime_reuses_provisioning_and_sync_controller_only():
     tree = parse(source, filename=origin)
     modules = _top_level_imports(tree)
     runtime_imports = {m for m in modules if m == _RUNTIME_MODULE or m.startswith("titaninfra.rl.")}
-    assert "titaninfra.rl.controller" in runtime_imports, (
-        "the runtime must drive titaninfra.rl.controller.SyncController, not a copy"
+    assert "titaninfra.rl.scheduling.controller" in runtime_imports, (
+        "the runtime must drive titaninfra.rl.scheduling.controller.SyncController, not a copy"
     )
     banned = [m for m in modules if m.startswith("torchtitan.rl.") and m not in _ALLOWED_TORCHTITAN_RL_IMPORTS]
     assert not banned, (
-        f"titaninfra.rl.runtime must not copy the TitanRL controller "
+        f"titaninfra.rl.runtime.monarch must not copy the TitanRL controller "
         f"(allowed torchtitan.rl imports: {sorted(_ALLOWED_TORCHTITAN_RL_IMPORTS)}): {banned}"
     )
 

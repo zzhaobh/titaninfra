@@ -42,7 +42,7 @@ from importlib.metadata import version as _pkg_version
 try:
     __version__ = _pkg_version("titaninfra")
 except PackageNotFoundError:
-    __version__ = "1.3.0"
+    __version__ = "1.4.0"
 
 _LAZY_EXPORTS = {
     "ModelConfig": ("titaninfra.config", "ModelConfig"),

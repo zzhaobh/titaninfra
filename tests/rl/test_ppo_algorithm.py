@@ -45,6 +45,17 @@ def _ppo_config(**overrides):
     return PPOConfig(**kwargs)
 
 
+def _gae_ppo_config(**overrides):
+    from titaninfra.rl.config import CriticConfig
+
+    kwargs = dict(
+        advantage_estimator="gae",
+        critic=CriticConfig(gae_gamma=0.99, gae_lambda=0.95, value_coef=0.5),
+    )
+    kwargs.update(overrides)
+    return _ppo_config(**kwargs)
+
+
 def _grpo_config(**overrides):
     kwargs = dict(
         group_size=2,
@@ -116,7 +127,8 @@ def test_ppo_config_pins_name_and_batch_mean_estimator():
     assert config.advantage_estimator == "batch_mean"
     with pytest.raises(ValidationError):
         _ppo_config(name="grpo")
-    # batch_mean is an advantage estimator, never a value-model/GAE arm.
+    # "gae" is the actor-critic arm and fails HERE only because no critic is
+    # paired (see test_public_config.py); the other estimators do not exist.
     for estimator in ("gae", "group_mean", "rloo", "value"):
         with pytest.raises(ValidationError):
             _ppo_config(advantage_estimator=estimator)
@@ -379,6 +391,34 @@ def test_advantages_for_groups_rejects_an_unknown_algorithm():
 
     with pytest.raises(ValueError, match="algorithm"):
         advantages_for_groups((_group("g1", [1.0, 2.0]),), _AlienConfig())
+
+
+# ---------------------------------------------------------------------------
+# Unwired GAE arm: loud rejection at the batch-advantage entries
+# ---------------------------------------------------------------------------
+
+
+def test_batch_advantages_rejects_the_unwired_gae_estimator():
+    # The groups carry real variance, so a silent batch_mean fallback WOULD
+    # produce advantages; the raise proves the estimator is never substituted.
+    config = _gae_ppo_config()
+    groups = (_group("g1", [1.0, 2.0]),)
+
+    with pytest.raises(NotImplementedError, match="gae"):
+        batch_advantages(groups, config)
+    # The estimator guard fires before any batch-shape/reward validation.
+    with pytest.raises(NotImplementedError, match="gae"):
+        batch_advantages((), config)
+
+
+def test_advantages_for_groups_never_falls_back_to_batch_mean_for_gae():
+    config = _gae_ppo_config()
+    groups = (_group("g1", [1.0, 2.0]),)
+
+    with pytest.raises(NotImplementedError, match="actor-critic"):
+        advantages_for_groups(groups, config)
+    # The batch_mean arm still dispatches exactly as before.
+    assert advantages_for_groups(groups, _ppo_config(normalize_advantage=False)) == ((-0.5, 0.5),)
 
 
 # ---------------------------------------------------------------------------

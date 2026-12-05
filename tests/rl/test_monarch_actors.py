@@ -1,4 +1,4 @@
-"""Contract tests for ``titaninfra.rl.actors.monarch`` (synchronous Monarch RL MVP, plan Task 4).
+"""Contract tests for ``titaninfra.rl.runtime.actors`` (synchronous Monarch RL MVP, plan Task 4).
 
 Executable specification for the thin Monarch actor layer. The actor surfaces
 mirror the landed standalone services and the controller seams exactly:
@@ -24,7 +24,7 @@ mirror the landed standalone services and the controller seams exactly:
   update round a second time from the generator side would double-commit it).
 * ``RolloutWorkerActor.run_group`` follows the controller seam
   ``run_group(sample, group_id, group_size, policy_version)`` used by
-  ``titaninfra.rl.controller.SyncController``; the rollout service itself is
+  ``titaninfra.rl.scheduling.controller.SyncController``; the rollout service itself is
   Task 3 domain code injected as an object. Its factory spawn additionally
   accepts the environment actor handle as the ``environment`` keyword and the
   configured mesh size as the ``environment_workers`` keyword (wrapped in
@@ -94,7 +94,9 @@ from typing import Any
 import pytest
 from monarch._src.actor.concurrent import _ConcurrentEndpointProperty
 
-from titaninfra.rl.actors.monarch import (
+from titaninfra.rl.environments.actor import EnvRemoteError
+from titaninfra.rl.environments.message import EnvInit, EnvStep
+from titaninfra.rl.runtime.actors import (
     EnvironmentActor,
     GeneratorActor,
     RolloutWorkerActor,
@@ -103,8 +105,6 @@ from titaninfra.rl.actors.monarch import (
     VLLMServerProcessError,
     _EnvironmentClient,
 )
-from titaninfra.rl.environments.actor import EnvRemoteError
-from titaninfra.rl.environments.message import EnvInit, EnvStep
 from titaninfra.rl.types import Completion, Sample
 
 # ---------------------------------------------------------------------------
@@ -1749,16 +1749,13 @@ def test_server_process_cancelled_close_leaves_latch_unset_and_can_retry(process
 # ---------------------------------------------------------------------------
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-_ACTORS_PACKAGE = _REPO_ROOT / "titaninfra" / "rl" / "actors"
+_RUNTIME_ACTORS_MODULE = _REPO_ROOT / "titaninfra" / "rl" / "runtime" / "actors.py"
 
 
 def _iter_actors_sources():
-    if not _ACTORS_PACKAGE.is_dir():
-        pytest.skip(f"RL actors package not present: {_ACTORS_PACKAGE}")
-    sources = sorted(_ACTORS_PACKAGE.rglob("*.py"))
-    if not sources:
-        pytest.skip(f"No actor sources found under {_ACTORS_PACKAGE}")
-    return sources
+    if not _RUNTIME_ACTORS_MODULE.is_file():
+        pytest.skip(f"No actor sources found at {_RUNTIME_ACTORS_MODULE}")
+    return [_RUNTIME_ACTORS_MODULE]
 
 
 def test_actors_layer_has_no_vllm_imports():
@@ -1786,7 +1783,7 @@ def test_actors_layer_has_no_vllm_imports():
 
 def test_importing_actors_module_does_not_import_vllm():
     before = "vllm" in sys.modules
-    import titaninfra.rl.actors.monarch  # noqa: F401
+    import titaninfra.rl.runtime.actors  # noqa: F401
 
     assert ("vllm" in sys.modules) is before
 
@@ -1796,7 +1793,7 @@ def test_importing_actors_module_does_not_import_vllm():
 # ---------------------------------------------------------------------------
 #
 # The runtime ships every actor its service as a picklable factory (see
-# ``titaninfra.rl.runtime``); each rank unpickles it and builds its own
+# ``titaninfra.rl.runtime.monarch``); each rank unpickles it and builds its own
 # service. The actor constructors detect a factory by its ``build()`` plus
 # the absence of the built service's lifecycle method, so the direct
 # injection shape used by every test above keeps working unchanged. The
@@ -1954,7 +1951,7 @@ def test_real_cpu_proc_environment_actor_session_lifecycle():
 
     from examples.rl.kimi_tool_math import make_kimi_tool_math_config
     from titaninfra.rl import ActorEnvironmentConfig, RLConfig
-    from titaninfra.rl.runtime import EnvironmentActorFactory
+    from titaninfra.rl.runtime.monarch import EnvironmentActorFactory
 
     base = make_kimi_tool_math_config(dump_folder="/tmp/runs", ckpt_subdir="ckpt")
     payload = base.model_dump(mode="python")

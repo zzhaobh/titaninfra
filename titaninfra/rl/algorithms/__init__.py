@@ -3,8 +3,13 @@
 ``advantages_for_groups`` is the single dispatch point for computing
 advantages once per controller batch: GRPO keeps its existing per-group
 estimator unchanged, PPO computes one batch-level baseline over the whole
-batch. Unknown algorithm config types fail loudly instead of falling through
-to a default estimator.
+batch. The controller routes the actor-critic (``gae``) arm around this
+entry entirely — token-level GAE targets are computed in the trainer
+transaction — and the hard ``NotImplementedError`` guard here (and in
+``batch_advantages``) stays as defense-in-depth so a ``gae``-armed config
+reaching this entry can never silently degrade to ``batch_mean``.
+Unknown algorithm config types fail loudly instead of
+falling through to a default estimator.
 """
 
 from __future__ import annotations
@@ -30,10 +35,21 @@ def advantages_for_groups(
     exclusion); an empty input yields an empty result, matching the
     controller's per-group loop. PPO computes one batch-level baseline over
     all groups via :func:`batch_advantages`, whose empty/non-finite/missing
-    reward contract is loud. Any other algorithm config type raises
-    ``ValueError``.
+    reward contract is loud. The controller never routes the actor-critic
+    (``gae``) arm through this entry — its token-level GAE targets are
+    computed in the trainer transaction — so the ``NotImplementedError``
+    raised here for any non-``batch_mean`` estimator is defense-in-depth:
+    the batch_mean baseline is never silently substituted for an unwired or
+    misrouted estimator. Any other algorithm config type raises ``ValueError``.
     """
     if isinstance(algorithm, PPOConfig):
+        if algorithm.advantage_estimator != "batch_mean":
+            raise NotImplementedError(
+                "advantage_estimator='gae' requires the actor-critic trainer "
+                "wiring (value pre-pass and GAE targets, actor-critic R3 plan "
+                "Task 3); the batch-advantage dispatch never substitutes the "
+                "batch_mean baseline for an unwired estimator"
+            )
         return batch_advantages(groups, algorithm)
     if isinstance(algorithm, GRPOConfig):
         advantages: list[tuple[float, ...] | None] = []

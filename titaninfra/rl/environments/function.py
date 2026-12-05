@@ -16,6 +16,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from titaninfra.rl.gym.config import normalize_trusted_path
 from titaninfra.rl.types import Completion, Rollout, RolloutStatus, RubricOutput, Turn
 
 logger = logging.getLogger(__name__)
@@ -61,6 +62,14 @@ class FunctionEnvConfig(BaseModel):
     recipe dump — kwargs included — is hashed into the resolved config. The
     default empty mapping keeps the legacy default-construction semantics.
     """
+
+    @field_validator("dataset", "rollout_fn", mode="before")
+    @classmethod
+    def _normalize_gym_trusted_paths(cls, value: Any) -> Any:
+        # Legacy titaninfra.rl.{rl_gym,if_gym} gym paths in historical recipes
+        # normalize to the canonical titaninfra.rl.gym home before any Literal
+        # or trusted-path validation runs.
+        return normalize_trusted_path(value)
 
     @field_validator("dataset_kwargs", mode="before")
     @classmethod

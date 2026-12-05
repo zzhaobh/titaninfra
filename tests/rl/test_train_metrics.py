@@ -1,4 +1,4 @@
-"""Contract tests for ``titaninfra.rl.train_metrics`` (pure conversion helpers).
+"""Contract tests for ``titaninfra.rl.diagnostics.train_metrics`` (pure conversion helpers).
 
 The trainer service builds its per-step manifest through these helpers; this
 file pins the conversion contract itself, independent of any engine fake:
@@ -27,7 +27,7 @@ import json
 import pytest
 import torch
 
-from titaninfra.rl.train_metrics import (
+from titaninfra.rl.diagnostics.train_metrics import (
     NONFINITE_KEYS_METRIC,
     PER_MICROBATCH_KEYS_METRIC,
     PRENORMALIZED_KEYS_METRIC,
