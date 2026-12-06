@@ -7,16 +7,13 @@ from __future__ import annotations
 
 import hashlib
 import random
-import re
 from collections.abc import Iterator, Mapping
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from titaninfra.rl.rubrics.math import extract_gsm8k_final_answer
 from titaninfra.rl.types import Sample
 
-# Same numeric-token pattern as titaninfra.rl.rubrics.math: only the number
-# after ``####`` is captured, so trailing prose never enters the answer.
-_FINAL_ANSWER_RE = re.compile(r"####\s*\$?\s*([-+]?\d[\d,]*(?:\.\d+)?)")
 _GENERATOR_DOC = "Compute the expression step by step, then report the final answer."
 
 
@@ -56,10 +53,9 @@ def gsm8k_sample(row: Mapping) -> Sample:
     """
     question = str(row["question"])
     solution = str(row.get("answer", ""))
-    match = _FINAL_ANSWER_RE.search(solution)
-    if match is None:
-        raise ValueError("GSM8K row has no '####' final answer")
-    expected = match.group(1).replace(",", "").replace("$", "").strip()
+    expected = extract_gsm8k_final_answer(solution)
+    if expected is None:
+        raise ValueError("GSM8K row has no valid '####' final decimal answer")
     digest = hashlib.sha1(question.encode("utf-8")).hexdigest()[:12]
     sample_id = str(row.get("id") or f"gsm8k-{digest}")
     return Sample(

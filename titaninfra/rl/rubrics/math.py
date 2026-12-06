@@ -10,7 +10,7 @@ sides are canonicalized by :func:`canonical_math_value` into exact
 used.
 
 ``math_reward`` keeps the original lenient behavior: last boxed answer or the
-final GSM8K ``####`` value, falling back to the last number in the text, with
+final GSM8K ``####`` value, falling back to the last number in unmarked text, with
 ``decimal.Decimal`` comparison on canonical values (thousands separators
 removed).
 """
@@ -24,35 +24,61 @@ from fractions import Fraction
 
 from titaninfra.rl.types import Completion, Rollout, RubricOutput
 
-_BOXED_RE = re.compile(r"\\boxed\{([^{}]+)\}")
-# Same numeric-token pattern as titaninfra.rl.datasets.arithmetic: only the
-# number after ``####`` is captured so trailing prose never enters Decimal.
-_FINAL_VALUE_RE = re.compile(r"####\s*\$?\s*([-+]?\d[\d,]*(?:\.\d+)?)")
-_NUMBER_RE = re.compile(r"-?\d[\d,]*(?:\.\d+)?")
+_NUMBER_RE = re.compile(
+    r"(?:(?:[+−-][ \t]*\$|\$[ \t]*[+−-]|[+$−-])[ \t]*)?"
+    r"(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d*)?|\.\d+)(?:[eE][+−-]?\d+)?\$?"
+)
+_NUMBER_FORMATTING = str.maketrans("−", "-", ",$ \t")
+_PROSE_END = re.compile(r"""%?[)\]"'”]*[.,;:!?]?(?:\s*\Z|\s+(?![eE][ \t]*[+−-]?\d)(?=[^\W\d_]))""")
 
 
-def _clean_number(token: str) -> str:
-    return token.strip().replace(",", "").replace("$", "").strip()
+def _number_text(match: re.Match[str] | None, *, prose: bool = False) -> str | None:
+    """Normalize a complete decimal, allowing units or sentence punctuation in prose."""
+    if match is None or (prose and not _PROSE_END.match(match.string, match.end())):
+        return None
+    token = match.group().translate(_NUMBER_FORMATTING)
+    if prose:
+        token = token.removesuffix(".")
+    return token if _canonical_decimal(token) is not None else None
+
+
+def _starts_prose_number(text: str, start: int) -> bool:
+    """Check the left boundary of the last number, including spaces around operators."""
+    pos = start
+    while pos and (text[pos - 1].isspace() or text[pos - 1] in "([\"'“"):
+        pos -= 1
+    if pos == 0:
+        return True
+    prev = text[pos - 1]
+    if pos >= 2 and text[pos - 2].isdecimal() and prev in ",eE:":
+        return False
+    if prev in "=:":
+        return True
+    if prev.isdecimal():
+        return "\n" in text[pos:start]
+    return pos < start and text[pos].isspace() and (prev.isalpha() or prev in ".,;!?")
+
+
+def extract_gsm8k_final_answer(text: str) -> str | None:
+    """Read the complete decimal after the last GSM8K marker."""
+    _, marker, tail = text.rpartition("####")
+    return _number_text(_NUMBER_RE.match(tail.lstrip()), prose=True) if marker else None
 
 
 def extract_boxed_or_last_number(text: str) -> str | None:
-    """Return the last ``\\boxed{...}`` content, else the final ``####`` numeric token, else the last number.
-
-    Only the numeric token after ``####`` is captured, so trailing prose such
-    as ``#### 72 clips`` never reaches the decimal comparison.
-    """
-    boxed = _BOXED_RE.findall(text)
-    if boxed:
-        cleaned = _clean_number(boxed[-1])
-        return cleaned or None
-    hashes = _FINAL_VALUE_RE.findall(text)
-    if hashes:
-        cleaned = _clean_number(hashes[-1])
-        return cleaned or None
-    numbers = _NUMBER_RE.findall(text)
-    if numbers:
-        return _clean_number(numbers[-1])
-    return None
+    """Read the last box, then the final GSM8K marker, then the last standalone number."""
+    box = text.rfind(_BOXED_MARKER)
+    if box >= 0:
+        boxed = _extract_last_boxed(text[box:]) or ""
+        return _number_text(_NUMBER_RE.fullmatch(boxed.strip()))
+    if "####" in text:
+        return extract_gsm8k_final_answer(text)
+    last = None
+    for match in _NUMBER_RE.finditer(text):
+        last = match
+    if last is None or not _starts_prose_number(text, last.start()):
+        return None
+    return _number_text(last, prose=True)
 
 
 def _canonical_decimal(value: str) -> Decimal | None:
@@ -112,12 +138,11 @@ def math_reward(sample: object, rollout: object) -> RubricOutput:
     """
     metadata = getattr(sample, "metadata", {}) or {}
     expected_raw = str(metadata.get("expected", metadata.get("answer", "")))
-    expected = _canonical_decimal(_clean_number(expected_raw))
+    expected = _number_text(_NUMBER_RE.fullmatch(expected_raw.strip()))
     if expected is None:
         raise ValueError(f"expected answer is not a finite decimal: {expected_raw!r}")
     extracted = extract_boxed_or_last_number(_rollout_text(rollout))
-    predicted = _canonical_decimal(extracted) if extracted is not None else None
-    correct = predicted is not None and predicted == expected
+    correct = extracted is not None and Decimal(extracted) == Decimal(expected)
     reward = 1.0 if correct else 0.0
     return RubricOutput(
         reward=reward,
