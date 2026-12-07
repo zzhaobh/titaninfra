@@ -69,6 +69,29 @@ Moving from Pretrain to SFT or CPT does not require a different trainer, model
 registry, distributed runtime, or checkpoint format. Initial HF weights or a
 resume checkpoint are still supplied when the recipe requires them.
 
+## Native RL: GRPO and PPO on the same runtime
+
+The `titaninfra.rl` module grows RL out of the same distributed runtime instead
+of bolting on a separate stack. Environments speak **messages**; a symmetric
+pure-Python template system renders the exact token stream for both training
+and vLLM inference, so the policy you sample is the policy you train.
+
+| Capability | What you get |
+|---|---|
+| **Algorithms** | GRPO, critic-free PPO, and actor-critic PPO (shared value head, token-level GAE). Each algorithm ships its own typed config — new algorithms extend the config union instead of forking the trainer. |
+| **Rollout & weight sync** | vLLM rollout backend with NCCL weight broadcast, born-fresh checksum verification on every replica, and ULP-level train/inference consistency metrics. |
+| **Scheduling** | Synchronous static-disjoint placement, pipelined age-0/age-1 overlap, and **co-located sleep mode**: vLLM level-1 sleep plus trainer memory release time-multiplexes training and rollout on the *same* GPUs — a 16B MoE recipe that OOMs a 4-GPU static split completes two committed updates on the same 4 cards. |
+| **Environments & rubrics** | Slime-style function environments, bounded multi-turn tool loops, `rl_gym` (math and IFEval/MultiIF-compatible instruction following), composable rubrics with full reward breakdowns. |
+| **Reliability** | DCP checkpoints with committed-barrier resume — a fresh process restores model/optimizer/scheduler/RNG/policy version/data cursor, replays weights to every replica, passes a born-fresh probe, and continues training with closed accepted/excluded/pending counts. Fixed held-out evaluation tracks reward without touching training data. |
+| **Observability** | Unified run logging across pretrain/SFT/CPT/RL, metrics export to JSONL/TensorBoard/offline W&B, opt-in resource health (GPU/allocator/vLLM serving), and checkpoint progress heartbeats. |
+
+Validated end to end on **Kimi-VL-A3B (16B MoE), 4×H20**: math GRPO with a
+fixed held-out set improved mean reward 0.227 → 0.391 over two committed
+updates, and a fresh-process resume from the step-2 checkpoint passed weight
+replay, born-fresh probes, one more committed update, and checkpoint/held-out
+verification (`RESUME_AND_HELDOUT_PASS`). See the [RL guide](docs/en/rl.md) and
+[examples/rl](examples/rl) for recipes.
+
 ## One Python example: the public API tour
 
 We put the complete, import-safe tour in [examples/api_tour.py](examples/api_tour.py).

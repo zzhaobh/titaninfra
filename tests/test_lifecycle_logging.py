@@ -610,7 +610,7 @@ def test_ordinary_training_memory_config_reaches_engine_observer(tmp_path, monke
     from titaninfra.monitoring.ordinary import OrdinaryRunOutput
 
     train = make_test_train_config(dump_folder=str(tmp_path), logging={
-        'resources': {'training_memory': enabled},
+        'resources': {'enabled': True, 'training_memory': enabled},
     })
     model = SimpleNamespace(model_dump=lambda **kw: {})
     install = Mock()

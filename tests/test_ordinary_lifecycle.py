@@ -498,3 +498,26 @@ def test_fresh_offline_sdk_generated_id_updates_run_lineage(tmp_path, monkeypatc
         state_file = output.paths.attempt_root / "wandb_state.json"
         assert json.loads(state_file.read_text()) == {"run_id": sdk_id}
     assert json.loads(output.paths.run_manifest.read_text())["wandb"]["effective_run_id"] == sdk_id
+
+
+@pytest.mark.parametrize('task', ['pretrain', 'sft', 'cpt'])
+def test_ordinary_default_does_not_construct_resource_journal(tmp_path, monkeypatch, task):
+    from titaninfra.monitoring import resources
+    from titaninfra.monitoring.evidence import bind_engine_evidence
+    from titaninfra.monitoring.ordinary import OrdinaryRunOutput
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('default ordinary training must not create a resource journal')
+
+    monkeypatch.setattr(resources, 'ResourceJournal', forbidden)
+    train = make_test_train_config(dump_folder=str(tmp_path))
+    engine = SimpleNamespace(model_parts=[], checkpointer=SimpleNamespace())
+    with OrdinaryRunOutput(make_test_model_config(name='qwen3/8B'), train, _streams(task),
+                           stage=task, hf_ckpt_path=None, task_name=None) as output:
+        assert output.monitor is None
+        assert output.monitor_config.enabled is False
+        bind_engine_evidence(output, engine)
+        assert output.state['resource_journal'] is None
+        assert engine.checkpointer.event_observer == output.observe_checkpoint
+        resource_dir = output.paths.resources
+    assert not list(resource_dir.rglob('*.jsonl'))

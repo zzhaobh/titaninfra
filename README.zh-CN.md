@@ -66,6 +66,27 @@ result = Trainer(
 迁移到 SFT 或 CPT，不需要更换 Trainer、模型注册、分布式运行时或 checkpoint
 格式。Recipe 需要时，仍应提供初始 HF 权重或 resume checkpoint。
 
+## 原生 RL：同一运行时上的 GRPO 与 PPO
+
+`titaninfra.rl` 模块从同一套分布式运行时生长出 RL 能力，而不是外挂一套独立
+技术栈。环境侧只讲 **message**；对称的纯 Python 模板系统为训练和 vLLM 推理
+渲染完全一致的 token 流——你采样的策略就是你在训练的策略。
+
+| 能力 | 说明 |
+|---|---|
+| **算法** | GRPO、无 critic 的 PPO、actor-critic PPO（共享 value head、token 级 GAE）。每种算法有独立的 typed config——新算法扩展 config union，而不是分叉 trainer。 |
+| **Rollout 与权重同步** | vLLM rollout 后端，NCCL 权重广播，每个 replica 的 born-fresh checksum 校验，以及 ULP 级训推一致性指标。 |
+| **调度** | 同步 static-disjoint 放置、pipelined age-0/age-1 重叠，以及**同卡 sleep 模式**：vLLM level-1 睡眠 + trainer 显存释放，让训练与 rollout 在*同一批* GPU 上时间复用——一个在 4 卡静态切分下 OOM 的 16B MoE 配方，同 4 卡即可完成两次 committed update。 |
+| **环境与 rubric** | slime 风格函数环境、有界多轮工具循环、`rl_gym`（数学与 IFEval/MultiIF 兼容的指令遵循）、可组合 rubric 与完整 reward 分解。 |
+| **可靠性** | DCP checkpoint 与 committed-barrier resume——新进程恢复模型/optimizer/scheduler/RNG/policy version/数据游标，向每个 replica 重放权重，通过 born-fresh 探针后继续训练，accepted/excluded/pending 计数闭包。固定 held-out 评估在不接触训练数据的情况下追踪 reward。 |
+| **可观测性** | pretrain/SFT/CPT/RL 统一 run 日志，指标导出 JSONL/TensorBoard/offline W&B，opt-in 资源健康（GPU/allocator/vLLM serving），checkpoint 进度心跳。 |
+
+已在 **Kimi-VL-A3B（16B MoE）、4×H20** 上完成端到端验证：数学 GRPO 在固定
+held-out 集上两次 committed update 将 mean reward 从 0.227 提升到 0.391；
+从 step-2 checkpoint 全新进程 resume 通过权重重放、born-fresh 探针、再一次
+committed update 与 checkpoint/held-out 验收（`RESUME_AND_HELDOUT_PASS`）。
+详见 [RL 指南](docs/zh-CN/rl.md)与 [examples/rl](examples/rl)。
+
 ## 一个 Python 示例看遍公开 API
 
 我们把完整、可安全导入的示例放在 [examples/api_tour.py](examples/api_tour.py)。

@@ -226,7 +226,7 @@ an effect.
 
 ## Run logging and resource monitoring
 
-`TrainConfig.logging` groups run identity and resource-monitor settings. Python logging, structured logs, and the local metrics journal are wired by default; resource sampling is enabled by default at a five-second interval. Training-memory boundary observation is opt-in (`logging.resources.training_memory=False`) and records host-side memory evidence without claiming a synchronized GPU peak. Set `logging.run_id` to keep attempts under an explicit run identity; otherwise each fresh run gets a generated ID. W&B remains disabled unless `enable_wandb=True`.
+`TrainConfig.logging` groups run identity and resource-monitor settings. Python logging, structured logs, and the local metrics journal are wired by default. Resource monitoring is disabled by default (`logging.resources.enabled=False`) for pretrain, SFT, CPT, and RL. Explicitly set `logging={"resources": {"enabled": True}}` on `TrainConfig` to enable resource journals and sampling (five-second interval). Optional `training_memory=True` and `vllm_scrape=True` require `enabled=True`; otherwise configuration fails rather than silently disabling diagnostics. Training-memory observation records host-side memory evidence without claiming a synchronized GPU peak. Monitoring remains opt-in because the overhead promotion gate has not passed; enabling it retains all diagnostic capabilities. Set `logging.run_id` to keep attempts under an explicit run identity; otherwise each fresh run gets a generated ID. W&B remains disabled unless `enable_wandb=True`.
 
 ## StreamConfig
 

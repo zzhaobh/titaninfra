@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 Task = Literal["pretrain", "sft", "cpt", "rl"]
 
@@ -16,13 +16,19 @@ def validate_run_id(value: str) -> str:
 class ResourceMonitorConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    enabled: bool = Field(default=True, strict=True)
+    enabled: bool = Field(default=False, strict=True)
     interval_seconds: float = Field(default=5.0, gt=0, allow_inf_nan=False)
     queue_capacity: int = Field(default=32, strict=True, ge=1, le=1024)
     vllm_scrape: bool = Field(default=False, strict=True)
     training_memory: bool = Field(default=False, strict=True)
     scrape_timeout_seconds: float = Field(default=0.5, gt=0, le=5, allow_inf_nan=False)
     scrape_max_bytes: int = Field(default=262144, strict=True, ge=1024, le=1048576)
+
+    @model_validator(mode="after")
+    def _require_enabled(self):
+        if not self.enabled and (self.vllm_scrape or self.training_memory):
+            raise ValueError("vllm_scrape and training_memory require resources.enabled=True")
+        return self
 
 
 class LoggingConfig(BaseModel):

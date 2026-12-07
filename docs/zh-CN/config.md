@@ -219,7 +219,7 @@ HF 冷启动不包含 expert bias，需要从 0 校准；DCP resume 会从 check
 
 ## 运行日志与资源监控
 
-`TrainConfig.logging` 集中配置运行身份和资源监控。Python 日志、结构化日志及本地指标 journal 默认接入；资源采样默认启用，间隔为 5 秒。训练内存边界观测默认关闭（`logging.resources.training_memory=False`），启用后记录主机侧内存证据，不代表已同步的 GPU 峰值。设置 `logging.run_id` 可显式固定 run 身份；省略时新运行会生成 ID。W&B 仍需通过 `enable_wandb=True` 显式启用。
+`TrainConfig.logging` 集中配置运行身份和资源监控。Python 日志、结构化日志及本地指标 journal 默认接入。pretrain、SFT、CPT 和 RL 的资源监控均默认关闭（`logging.resources.enabled=False`）；在 `TrainConfig` 中显式设置 `logging={"resources": {"enabled": True}}` 才开启资源 journal 与采样（间隔 5 秒）。可选 `training_memory=True`、`vllm_scrape=True` 必须同时设置 `enabled=True`，否则配置直接报错，避免静默关闭诊断。训练内存观测记录主机侧证据，不代表已同步的 GPU 峰值。由于开销推广门槛尚未通过，监控保持 opt-in，显式开启后全部诊断能力保留。设置 `logging.run_id` 可显式固定 run 身份；省略时新运行会生成 ID。W&B 仍需通过 `enable_wandb=True` 显式启用。
 
 ## StreamConfig
 
