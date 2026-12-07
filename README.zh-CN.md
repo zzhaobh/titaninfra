@@ -8,7 +8,7 @@
 
 **以弹性数据流为核心的全栈 LM 模型开发框架。**
 
-我们做 TitanInfra，是为了让大模型训练数据更容易组合、扩展和恢复。我们基于 TorchTitan 统一 Pretrain、SFT 和 CPT，让你可以保留模型与分布式策略，灵活调整文本流、消息流、packing、混合方式和 checkpoint。**1.4.0 新增：** RL 模块新增 actor-critic PPO（共享 value head、token 级 GAE）与同步多轮 expert replay，以及二者的组合——见 [RL 指南](docs/zh-CN/rl.md)。**1.3.0 新增：** `titaninfra.rl` 下的原生、以 message 为核心的 RL 模块从同步 GRPO 扩展到有界多轮 rollout、critic-free PPO、on-policy/重叠流水线调度、指令遵循 gym 和独立 CPU 环境 actor——见 [RL 指南](docs/zh-CN/rl.md)。
+我们做 TitanInfra，是为了让大模型训练数据更容易组合、扩展和恢复。我们基于 TorchTitan 统一 Pretrain、SFT、CPT 和 RL，让你可以保留模型与分布式策略，灵活调整文本流、消息流、packing、混合方式、RL 算法和 checkpoint。**1.4.0 新增：** RL 模块新增 actor-critic PPO（共享 value head、token 级 GAE）与同步多轮 expert replay，以及二者的组合——见 [RL 指南](docs/zh-CN/rl.md)。**1.3.0 新增：** `titaninfra.rl` 下的原生、以 message 为核心的 RL 模块从同步 GRPO 扩展到有界多轮 rollout、critic-free PPO、on-policy/重叠流水线调度、指令遵循 gym 和独立 CPU 环境 actor——见 [RL 指南](docs/zh-CN/rl.md)。
 
 ## 项目目标
 
@@ -28,7 +28,42 @@
 监控与诊断**。下面的章节会用具体 API 和 recipe 展示这些能力，而不是把它们
 拆成彼此独立的产品。
 
-## 一套 API 定义 Pretrain、SFT 和 CPT
+## 一个模型、一套运行时：Pretrain → SFT → RL 全生命周期
+
+TitanInfra 覆盖模型的完整开发周期。每个阶段把 checkpoint 交给下一阶段；
+模型定义、分布式策略、checkpoint 格式与监控自始至终保持一致。
+
+```text
+              同一 ModelConfig · 同一分布式运行时 · 同一 DCP checkpoint 格式
+┌──────────────┐   DCP    ┌──────────────┐   DCP→HF   ┌──────────────┐
+│ 1. PRETRAIN  │─────────▶│ 2. SFT       │───────────▶│ 3. RL        │
+│ 文本流        │          │ 富消息        │            │ GRPO / PPO   │
+│ MDS packing  │          │ loss masks   │            │ vLLM rollout │
+└──────────────┘          └──────────────┘            └──────────────┘
+      └──── 统一 run 日志 · 指标导出 · 监控 · resume ────┘
+```
+
+```python
+# 1. Pretrain：文本流 → DCP checkpoint。
+pretrain = Trainer(model=model, train=train, streams=[pretrain_stream])
+
+# 2. SFT：同一模型与运行时，从 pretrain checkpoint 热启动。
+sft_train = train.model_copy(
+    update={"resume_from": "/outputs/pretrain/checkpoints/step-100000"}
+)
+sft = Trainer(model=model, train=sft_train, streams=[sft_stream])
+
+# 3. RL：导出一次 SFT 权重，然后基于 vLLM rollout 训练 GRPO。
+to_hf("/outputs/sft/checkpoints/step-3000", "/exports/sft-hf", model_name="qwen3/8B")
+rl_config = make_kimi_math_config(dump_folder="/outputs/rl", ckpt_subdir="ckpt")
+rl_result = RLTrainer(rl_config, hf_ckpt_path="/exports/sft-hf").run()
+```
+
+每个阶段也都可以从自己的 committed checkpoint 恢复，模型因此可以在
+pretrain → SFT → RL 之间流转——需要时还能回到上一阶段再来一轮——全程
+不离开框架。
+
+## 一套 API 定义 Pretrain、SFT、CPT 和 RL
 
 我们的核心易用性目标是：**设计训练流程就像设计数据流程一样自然。**
 运行时和模型资产准备好之后，你可以保留同一份 `ModelConfig`、分布式策略、
@@ -60,11 +95,19 @@ result = Trainer(
     ],
     hf_ckpt_path="/models/Qwen3-8B",
 )
+# 4. RL：同一套 ModelConfig/TrainConfig，加上 typed 算法 recipe。
+from titaninfra.rl import RLTrainer
+from examples.rl.kimi_math import make_kimi_math_config
+
+rl_config = make_kimi_math_config(dump_folder="/outputs/rl", ckpt_subdir="ckpt")
+# rl_config 在相同 model/train 之上组合 GRPOConfig、message 原生环境、
+# rubric、rollout、vLLM 权重同步与调度。
+result = RLTrainer(rl_config, hf_ckpt_path="/models/Kimi-VL-A3B").run()
 ```
 
 核心工作流就是：**准备数据、定义 streams、调用同一套 API**。从 Pretrain
-迁移到 SFT 或 CPT，不需要更换 Trainer、模型注册、分布式运行时或 checkpoint
-格式。Recipe 需要时，仍应提供初始 HF 权重或 resume checkpoint。
+迁移到 SFT、CPT 或 RL，不需要更换 Trainer、模型注册、分布式运行时或
+checkpoint 格式。Recipe 需要时，仍应提供初始 HF 权重或 resume checkpoint。
 
 ## 原生 RL：同一运行时上的 GRPO 与 PPO
 
@@ -101,7 +144,9 @@ from titaninfra import (
 )
 from titaninfra.data.converter import DataConvertConfig, DataConverter, convert_messages_to_mds
 from titaninfra.data.sft.message_converter import normalize_to_hf_messages, to_ir_messages
+from titaninfra.rl import GRPOConfig, PPOConfig, RLConfig, RLResult, RLTrainer
 from examples.api_tour import MODEL_DEFAULTS, MODEL_NAMES
+from examples.rl.kimi_math import make_kimi_math_config
 
 # 用同一套策略定义多个模型家族。
 models = {name: ModelConfig(name=name, **MODEL_DEFAULTS) for name in MODEL_NAMES}
@@ -158,6 +203,12 @@ convert_messages_to_mds(
 result: TrainResult = Trainer(
     model=model, train=train, streams=streams, hf_ckpt_path="/models/Qwen3-8B"
 )
+
+# 同一运行时上的原生 RL：typed 算法配置（GRPOConfig/PPOConfig）、message
+# 原生环境、NCCL 权重同步与 DCP resume。recipe 工厂在相同
+# ModelConfig/TrainConfig 之上组合；完整 recipe 见 examples/rl/。
+rl_config: RLConfig = make_kimi_math_config(dump_folder="/outputs/rl", ckpt_subdir="ckpt")
+rl_result: RLResult = RLTrainer(rl_config, hf_ckpt_path="/models/Kimi-VL-A3B").run()
 
 # Rich blocks <-> Hugging Face messages。
 hf_messages, weights = normalize_to_hf_messages(rich_messages, system="Be helpful.")
@@ -271,23 +322,20 @@ Trainer → DCP checkpoint → 恢复训练或导出 HF
 
 ## 完整 recipe
 
-两个 recipe 都提供 `build_config()`，并显式写出全部必填算法字段。导入它们不会读取数据，也不会启动训练。
+每个 recipe 都在 CPU 上构造冻结配置并显式写出全部必填字段；导入不会读取数据，也不会启动训练。真实运行需要相应的数据/模型资产（RL 还需要 GPU）。
 
 | Recipe | 数据与调度 | 运行 |
 |---|---|---|
 | [Pretrain](examples/pretrain.py) | 两路文本 MDS，`proportion=0.7/0.3`，硬截断，100K steps，bf16 计算 + fp32 master/state。 | `python examples/pretrain.py` |
 | [SFT](examples/sft.py) | Qwen3 原生消息编码，`repeat=3.0`，完整样本 packing，三轮训练，fp32 master/state。 | `python examples/sft.py` |
+| [数学 GRPO](examples/rl/kimi_math.py) | 固定版本 GSM8K train split，2 样本组，token-mean GRPO，vLLM NCCL 权重同步，2 次更新。 | `RLTrainer(make_kimi_math_config(...)).run()` |
+| [OpenMath GRPO 16×16](examples/rl/kimi_openmath16.py) | fixed_batch 16 题 × 16 采样，static-disjoint 或同卡 sleep 放置，固定 held-out 评估。 | `RLTrainer(make_kimi_openmath16_config(...)).run()` |
+| [PPO](examples/rl/kimi_ppo.py) / [actor-critic PPO](examples/rl/kimi_ppo_critic.py) | critic-free PPO，或共享 value head + token 级 GAE。 | `RLTrainer(make_kimi_ppo_config(...)).run()`<br>`RLTrainer(make_kimi_ppo_critic_config(...)).run()` |
+| [工具 recipe](examples/rl/kimi_gsm8k_tool.py) | 有界两轮工具循环（[kimi_tool_math.py](examples/rl/kimi_tool_math.py)、[kimi_search_qa.py](examples/rl/kimi_search_qa.py)）。 | `RLTrainer(make_kimi_gsm8k_tool_config(...)).run()` |
+| [指令遵循 gym](examples/rl/kimi_if.py) | `rl_gym` 中 IFEval/MultiIF 兼容 rubric。 | `RLTrainer(make_kimi_if_config(...)).run()` |
+| [确定性任务 gym](examples/rl/kimi_rl_gym.py) | 程序化 `rl_gym` 任务与精确 verifier。 | `RLTrainer(make_kimi_rl_gym_config(...)).run()` |
 
-原生 RL recipe 位于 `examples/rl/`：单轮 GRPO（[kimi_math.py](examples/rl/kimi_math.py)、
-[kimi_qa.py](examples/rl/kimi_qa.py)、[kimi_math16.py](examples/rl/kimi_math16.py)、
-[kimi_openmath16.py](examples/rl/kimi_openmath16.py)）、有界两轮工具 recipe
-（[kimi_tool_math.py](examples/rl/kimi_tool_math.py)、[kimi_gsm8k_tool.py](examples/rl/kimi_gsm8k_tool.py)、
-[kimi_search_qa.py](examples/rl/kimi_search_qa.py)）、critic-free PPO（[kimi_ppo.py](examples/rl/kimi_ppo.py)）、
-指令遵循 gym（[kimi_if.py](examples/rl/kimi_if.py)）与确定性任务 gym
-（[kimi_rl_gym.py](examples/rl/kimi_rl_gym.py)）。与 Pretrain/SFT recipe 一样，它们可安全导入并
-在 CPU 上构造冻结配置；真实运行需要 GPU。RL 是独立的公开 API
-（`from titaninfra.rl import RLConfig, RLTrainer, RLResult, GRPOConfig, PPOConfig`），支持矩阵
-较窄——见 [RL 指南](docs/zh-CN/rl.md)。
+RL 是独立的公开 API（`from titaninfra.rl import RLConfig, RLTrainer, RLResult, GRPOConfig, PPOConfig`），支持矩阵较窄——见 [RL 指南](docs/zh-CN/rl.md)。
 
 运行前请替换中性的 `/data/...`、`/models/...` 和 `/outputs/...` 路径。[训练指南](docs/zh-CN/training.md) 逐步说明数据转换、全部必填字段、启动、checkpoint 恢复与 HF 导出。
 

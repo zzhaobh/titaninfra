@@ -8,7 +8,7 @@
 
 **A full-stack LM development framework built around elastic data streams.**
 
-We built TitanInfra to make large-model training data easier to compose, scale, and resume. We build on TorchTitan and unify Pretrain, SFT, and CPT, so you can keep your model and distributed strategy while changing text and message streams, packing, mixing, and checkpoints. **New in 1.4.0:** the RL module adds actor-critic PPO (shared value head, token-level GAE) and synchronous multi-turn expert replay, including their combination — see the [RL guide](docs/en/rl.md). **New in 1.3.0:** the native message-centric RL module under `titaninfra.rl` grows from synchronous GRPO to bounded multi-turn rollouts, critic-free PPO, on-policy/overlap pipeline schedules, an instruction-following gym, and a standalone CPU environment actor — see the [RL guide](docs/en/rl.md).
+We built TitanInfra to make large-model training data easier to compose, scale, and resume. We build on TorchTitan and unify Pretrain, SFT, CPT, and RL, so you can keep your model and distributed strategy while changing text and message streams, packing, mixing, RL algorithms, and checkpoints. **New in 1.4.0:** the RL module adds actor-critic PPO (shared value head, token-level GAE) and synchronous multi-turn expert replay, including their combination — see the [RL guide](docs/en/rl.md). **New in 1.3.0:** the native message-centric RL module under `titaninfra.rl` grows from synchronous GRPO to bounded multi-turn rollouts, critic-free PPO, on-policy/overlap pipeline schedules, an instruction-following gym, and a standalone CPU environment actor — see the [RL guide](docs/en/rl.md).
 
 ## Project goal
 
@@ -29,7 +29,43 @@ The full path is **data preparation → model definition → distributed executi
 checkpoint/export → monitoring and diagnosis**. The sections below show the
 concrete APIs and recipes rather than treating these as separate products.
 
-## One API for Pretrain, SFT, and CPT
+## One model, one runtime: the full Pretrain → SFT → RL lifecycle
+
+TitanInfra covers a model's whole development lifecycle. Each stage hands its
+checkpoint to the next; the model definition, distributed strategy, checkpoint
+format, and monitoring stay identical throughout.
+
+```text
+              one ModelConfig · one distributed runtime · one DCP checkpoint format
+┌──────────────┐   DCP    ┌──────────────┐   DCP→HF   ┌──────────────┐
+│ 1. PRETRAIN  │─────────▶│ 2. SFT       │───────────▶│ 3. RL        │
+│ text streams │          │ rich messages│            │ GRPO / PPO   │
+│ MDS packing  │          │ loss masks   │            │ vLLM rollout │
+└──────────────┘          └──────────────┘            └──────────────┘
+      └──── unified run logging · metrics export · monitoring · resume ────┘
+```
+
+```python
+# 1. Pretrain: text streams → DCP checkpoint.
+pretrain = Trainer(model=model, train=train, streams=[pretrain_stream])
+
+# 2. SFT: same model and runtime, warm-started from the pretrain checkpoint.
+sft_train = train.model_copy(
+    update={"resume_from": "/outputs/pretrain/checkpoints/step-100000"}
+)
+sft = Trainer(model=model, train=sft_train, streams=[sft_stream])
+
+# 3. RL: export the SFT weights once, then train GRPO against vLLM rollouts.
+to_hf("/outputs/sft/checkpoints/step-3000", "/exports/sft-hf", model_name="qwen3/8B")
+rl_config = make_kimi_math_config(dump_folder="/outputs/rl", ckpt_subdir="ckpt")
+rl_result = RLTrainer(rl_config, hf_ckpt_path="/exports/sft-hf").run()
+```
+
+Every stage resumes from its own committed checkpoints as well, so a model can
+move pretrain → SFT → RL — and back for another round — without leaving the
+framework.
+
+## One API for Pretrain, SFT, CPT, and RL
 
 Our main usability goal is to make training-stage design feel like data design.
 Once the runtime and model assets are ready, you can keep the same
@@ -62,12 +98,21 @@ result = Trainer(
     ],
     hf_ckpt_path="/models/Qwen3-8B",
 )
+
+# 4. RL: the same ModelConfig/TrainConfig plus a typed algorithm recipe.
+from titaninfra.rl import RLTrainer
+from examples.rl.kimi_math import make_kimi_math_config
+
+rl_config = make_kimi_math_config(dump_folder="/outputs/rl", ckpt_subdir="ckpt")
+# rl_config composes the same model/train sections with GRPOConfig, a
+# message-native environment, rubric, rollout, vLLM weights, and schedule.
+result = RLTrainer(rl_config, hf_ckpt_path="/models/Kimi-VL-A3B").run()
 ```
 
 That is the core workflow: **prepare data, define streams, run the same API**.
-Moving from Pretrain to SFT or CPT does not require a different trainer, model
-registry, distributed runtime, or checkpoint format. Initial HF weights or a
-resume checkpoint are still supplied when the recipe requires them.
+Moving from Pretrain to SFT, CPT, or RL does not require a different trainer,
+model registry, distributed runtime, or checkpoint format. Initial HF weights
+or a resume checkpoint are still supplied when the recipe requires them.
 
 ## Native RL: GRPO and PPO on the same runtime
 
@@ -107,7 +152,9 @@ from titaninfra import (
 )
 from titaninfra.data.converter import DataConvertConfig, DataConverter, convert_messages_to_mds
 from titaninfra.data.sft.message_converter import normalize_to_hf_messages, to_ir_messages
+from titaninfra.rl import GRPOConfig, PPOConfig, RLConfig, RLResult, RLTrainer
 from examples.api_tour import MODEL_DEFAULTS, MODEL_NAMES
+from examples.rl.kimi_math import make_kimi_math_config
 
 # Define several model families with one shared policy.
 models = {name: ModelConfig(name=name, **MODEL_DEFAULTS) for name in MODEL_NAMES}
@@ -164,6 +211,13 @@ convert_messages_to_mds(
 result: TrainResult = Trainer(
     model=model, train=train, streams=streams, hf_ckpt_path="/models/Qwen3-8B"
 )
+
+# Native RL on the same runtime: typed algorithm configs (GRPOConfig/PPOConfig),
+# message-native environments, NCCL weight sync, and DCP resume. The recipe
+# factory composes the same ModelConfig/TrainConfig sections; full recipes
+# live under examples/rl/.
+rl_config: RLConfig = make_kimi_math_config(dump_folder="/outputs/rl", ckpt_subdir="ckpt")
+rl_result: RLResult = RLTrainer(rl_config, hf_ckpt_path="/models/Kimi-VL-A3B").run()
 
 # Rich blocks <-> Hugging Face message dictionaries.
 hf_messages, weights = normalize_to_hf_messages(rich_messages, system="Be helpful.")
@@ -279,23 +333,22 @@ optimized path.
 
 ## Complete recipes
 
-Both recipes expose `build_config()` and explicitly set every required algorithm field. Importing them performs no I/O and starts no training.
+Every recipe constructs its frozen configuration on CPU with all required
+fields explicit; importing one performs no I/O and starts no training. A real
+run needs the referenced data/model assets (and GPUs for RL).
 
 | Recipe | Data and schedule | Run |
 |---|---|---|
 | [Pretrain](examples/pretrain.py) | Two text MDS streams, `proportion=0.7/0.3`, hard truncation, 100K steps, bf16 compute with fp32 master/state. | `python examples/pretrain.py` |
 | [SFT](examples/sft.py) | Native Qwen3 message encoding, `repeat=3.0`, full-sample packing, three epochs, fp32 master/state. | `python examples/sft.py` |
+| [Math GRPO](examples/rl/kimi_math.py) | Pinned GSM8K train split, 2-sample groups, token-mean GRPO, vLLM NCCL weight sync, 2 updates. | `RLTrainer(make_kimi_math_config(...)).run()` |
+| [OpenMath GRPO 16×16](examples/rl/kimi_openmath16.py) | Fixed-batch 16 prompts × 16 samples, static-disjoint or co-located sleep placement, fixed held-out evaluation. | `RLTrainer(make_kimi_openmath16_config(...)).run()` |
+| [PPO](examples/rl/kimi_ppo.py) / [actor-critic PPO](examples/rl/kimi_ppo_critic.py) | Critic-free PPO, or the shared value head with token-level GAE. | `RLTrainer(make_kimi_ppo_config(...)).run()`<br>`RLTrainer(make_kimi_ppo_critic_config(...)).run()` |
+| [Tool recipes](examples/rl/kimi_gsm8k_tool.py) | Bounded two-turn tool loops ([kimi_tool_math.py](examples/rl/kimi_tool_math.py), [kimi_search_qa.py](examples/rl/kimi_search_qa.py)). | `RLTrainer(make_kimi_gsm8k_tool_config(...)).run()` |
+| [Instruction-following gym](examples/rl/kimi_if.py) | IFEval/MultiIF-compatible rubrics in `rl_gym`. | `RLTrainer(make_kimi_if_config(...)).run()` |
+| [Deterministic task gym](examples/rl/kimi_rl_gym.py) | Programmatic `rl_gym` tasks with exact verifiers. | `RLTrainer(make_kimi_rl_gym_config(...)).run()` |
 
-Native RL recipes live under `examples/rl/`: single-turn GRPO ([kimi_math.py](examples/rl/kimi_math.py),
-[kimi_qa.py](examples/rl/kimi_qa.py), [kimi_math16.py](examples/rl/kimi_math16.py),
-[kimi_openmath16.py](examples/rl/kimi_openmath16.py)), bounded two-turn tool recipes
-([kimi_tool_math.py](examples/rl/kimi_tool_math.py), [kimi_gsm8k_tool.py](examples/rl/kimi_gsm8k_tool.py),
-[kimi_search_qa.py](examples/rl/kimi_search_qa.py)), critic-free PPO ([kimi_ppo.py](examples/rl/kimi_ppo.py)),
-the instruction-following gym ([kimi_if.py](examples/rl/kimi_if.py)) and the deterministic task gym
-([kimi_rl_gym.py](examples/rl/kimi_rl_gym.py)). Like the Pretrain/SFT recipes they are import-safe and
-construct their frozen configuration on CPU; a real run needs GPUs. RL is a separate public API
-(`from titaninfra.rl import RLConfig, RLTrainer, RLResult, GRPOConfig, PPOConfig`) with its own narrow
-support matrix — see the [RL guide](docs/en/rl.md).
+RL is a separate public API (`from titaninfra.rl import RLConfig, RLTrainer, RLResult, GRPOConfig, PPOConfig`) with its own narrow support matrix — see the [RL guide](docs/en/rl.md).
 
 Replace the neutral `/data/...`, `/models/...`, and `/outputs/...` paths first. The [training guide](docs/en/training.md) walks through data conversion, all required fields, launch, checkpoint resume, and HF export.
 
