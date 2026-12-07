@@ -219,10 +219,14 @@ an effect.
 | `profile_active` | `2` | Active steps per cycle. |
 | `profile_warmup` | `3` | Warmup steps before active profiling. |
 | `profile_skip_first` | `5` | Steps skipped before the first cycle. |
-| `profile_export_dir` | `"profile_traces"` | Trace output subdirectory under `dump_folder`. |
+| `profile_export_dir` | `"profile_traces"` | Fallback trace output directory; managed runs place traces under the run's `profiles/traces` directory. |
 | `profile_memory` | `False` | Enable memory snapshots for OOM diagnosis. |
 | `profile_with_stack` | `False` | Record Python stacks; significant overhead. |
 | `profile_with_flops` | `True` | Collect FLOPs estimates for MFU analysis. |
+
+## Run logging and resource monitoring
+
+`TrainConfig.logging` groups run identity and resource-monitor settings. Python logging, structured logs, and the local metrics journal are wired by default; resource sampling is enabled by default at a five-second interval. Training-memory boundary observation is opt-in (`logging.resources.training_memory=False`) and records host-side memory evidence without claiming a synchronized GPU peak. Set `logging.run_id` to keep attempts under an explicit run identity; otherwise each fresh run gets a generated ID. W&B remains disabled unless `enable_wandb=True`.
 
 ## StreamConfig
 

@@ -15,12 +15,14 @@ import asyncio
 import dataclasses
 import json
 import logging
+import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from titaninfra.monitoring.resources import observe_event, observed, phase
 from titaninfra.rl.environments.function import (
     _coerce_reward,
     _infra_failure,
@@ -164,7 +166,8 @@ class LocalToolEnv:
             return EnvStep(done=True, status=RolloutStatus.ERROR_PARSE)
 
         try:
-            result = self._tool_fn(arguments)
+            with phase("tool.call", tool=self._tool_name, tool_calls=1):
+                result = self._tool_fn(arguments)
         except ToolCallError:
             # The model's arguments were rejected by the tool: a model-negative
             # parse signal, not an infrastructure failure.
@@ -193,6 +196,7 @@ def _terminal_rollout(
     )
 
 
+@observed("rollout.message")
 async def run_message_rollout(
     sample: Sample,
     *,
@@ -219,7 +223,8 @@ async def run_message_rollout(
         try:
             if not isinstance(request_id_prefix, str) or not request_id_prefix:
                 raise ValueError("request_id_prefix must be a nonempty string")
-            initialized = await environment.init(sample)
+            with phase("env.init"):
+                initialized = await environment.init(sample)
             if not isinstance(initialized, EnvInit):
                 raise TypeError("environment.init must return EnvInit")
             messages = initialized.messages
@@ -285,7 +290,8 @@ async def run_message_rollout(
                     "content": parsed.content,
                 }
                 try:
-                    step = await environment.step(assistant_message)
+                    with phase("env.step", turn_index=turn_index):
+                        step = await environment.step(assistant_message)
                 except ValueError:
                     logger.exception(
                         "environment transition failed (sample_id=%s)",
@@ -348,16 +354,33 @@ async def run_message_rollout(
 
             raise AssertionError("message rollout exhausted without a terminal state")
         finally:
-            await environment.close()
+            with phase("env.close"):
+                await environment.close()
 
+    inner_timeout = False
+
+    async def execute_identified():
+        nonlocal inner_timeout
+        try:
+            return await execute()
+        except asyncio.TimeoutError:
+            inner_timeout = True
+            raise
+
+    started = time.monotonic()
     try:
         if config.timeout_seconds is None:
-            rollout = await execute()
+            rollout = await execute_identified()
         else:
             rollout = await asyncio.wait_for(
-                execute(),
+                execute_identified(),
                 timeout=config.timeout_seconds,
             )
+    except asyncio.TimeoutError:
+        observe_event(event="environment", timeout_count=1,
+                      timeout_scope="inner_operation" if inner_timeout else "message_rollout_budget",
+                      elapsed_seconds=time.monotonic() - started, status="timeout", unsynchronized=True)
+        return _infra_failure(sample, policy_version)
     except ValueError:
         raise
     except asyncio.CancelledError:
@@ -374,6 +397,7 @@ async def run_message_rollout(
         and rollout.turns
         and rollout.status.is_trainable
     ):
-        reward = _coerce_reward(reward_fn(sample, rollout.turns[-1].completion))
+        with phase("reward"):
+            reward = _coerce_reward(reward_fn(sample, rollout.turns[-1].completion))
         rollout = dataclasses.replace(rollout, reward=reward)
     return rollout

@@ -8,6 +8,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from titaninfra.monitoring.config import LoggingConfig
+
 _MUON_REQUIRED_FIELDS = (
     "muon_lr",
     "muon_momentum",
@@ -59,6 +61,8 @@ from titaninfra.config.data import StreamConfig  # noqa: E402 — placed below M
 class TrainConfig(BaseModel):
     model_config = ConfigDict(extra="ignore")
     """Model architecture and parallel-strategy configuration."""
+
+    logging: LoggingConfig = Field(default_factory=LoggingConfig)
 
     local_batch_size: int = Field(..., ge=1, description="每个 GPU 的 micro batch size")
     global_batch_size: int = Field(

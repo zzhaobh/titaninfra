@@ -124,6 +124,48 @@ def test_rl_gym_recipe_uses_project_gym() -> None:
     assert config.environment.max_turns == 2
 
 
+def test_rl_gym_actor_environment_example_uses_fixed_batch() -> None:
+    """The documented actor-arm RLGym construction validates end to end.
+
+    ``ActorEnvironmentConfig`` inherits ``dataset_mode="stream"`` from the
+    function environment, which would exhaust the fixed size-N gym after one
+    pass; the public docs example therefore pins ``fixed_batch`` so every
+    update reuses the same ``num_prompts_per_step`` samples. This test builds
+    exactly that documented construction inside a full recipe.
+    """
+    from titaninfra.rl import ActorEnvironmentConfig, RLConfig
+    from titaninfra.rl.gym import RL_GYM_DATASET_PATH, RL_GYM_FACTORY_PATH, RLGymConfig
+
+    base = _build_rl_example("kimi_rl_gym", "make_kimi_rl_gym_config")
+    gym = RLGymConfig(size=base.algorithm.num_prompts_per_step)
+    environment = ActorEnvironmentConfig(
+        dataset=RL_GYM_DATASET_PATH,
+        factory=RL_GYM_FACTORY_PATH,
+        dataset_mode="fixed_batch",
+        dataset_kwargs=gym.model_dump(mode="json"),
+        max_context_tokens=base.environment.max_context_tokens,
+        workers=2,
+    )
+    data = base.model_dump(mode="python")
+    data["environment"] = environment.model_dump(mode="python")
+    config = RLConfig(**data)
+    assert type(config.environment) is ActorEnvironmentConfig
+    assert config.environment.dataset_mode == "fixed_batch"
+    assert config.environment.workers == 2
+    assert config.environment.max_turns == 2
+    assert config.environment.dataset_kwargs == gym.model_dump(mode="json")
+    # Omitting the pin keeps the inherited stream default — the reason the
+    # documented construction sets it explicitly.
+    stream_default = ActorEnvironmentConfig(
+        dataset=RL_GYM_DATASET_PATH,
+        factory=RL_GYM_FACTORY_PATH,
+        dataset_kwargs=gym.model_dump(mode="json"),
+        max_context_tokens=base.environment.max_context_tokens,
+        workers=2,
+    )
+    assert stream_default.dataset_mode == "stream"
+
+
 def test_tool_recipes_reuse_the_bounded_two_turn_contract() -> None:
     """The GSM8K-tool and search-QA recipes keep the two-turn message contract."""
     gsm8k = _build_rl_example("kimi_gsm8k_tool", "make_kimi_gsm8k_tool_config")

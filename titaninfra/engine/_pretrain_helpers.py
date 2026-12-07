@@ -779,9 +779,9 @@ def build_torchtitan_trainer_config(
     ckpt_setup,
     ckpt_dir: str,  # ckpt_subdir from caller, named ckpt_dir for TorchTitan compat
     build_quantization_config_fn,
+    run_paths=None,
 ):
     """Build and return the configured objects."""
-    from torchtitan.components.checkpointer import CheckpointManager
     from torchtitan.components.loss import ChunkedLossWrapper, CrossEntropyLoss
     from torchtitan.components.optim import AdamW
     from torchtitan.components.optim.lr_scheduler import LRSchedulersContainer
@@ -790,6 +790,7 @@ def build_torchtitan_trainer_config(
     from torchtitan.config.configs import CommConfig, DebugConfig, PrecisionConfig, TrainingConfig
     from torchtitan.trainer import Trainer as TorchTitanTrainer
 
+    from titaninfra.checkpointing import TitanInfraCheckpointManager
     from titaninfra.config.train import resolve_warmup_steps
     from titaninfra.profiling import build_profiler_config
     from titaninfra.utils.wandb import build_metrics_config
@@ -874,7 +875,7 @@ def build_torchtitan_trainer_config(
             max_norm=train_config.max_grad_norm,
         ),
 
-        checkpointer=CheckpointManager.Config(
+        checkpointer=TitanInfraCheckpointManager.Config(
             folder=ckpt_dir,
             interval=train_config.ckpt_interval,
             keep_latest_k=train_config.keep_latest_k,
@@ -899,9 +900,9 @@ def build_torchtitan_trainer_config(
 
         activation_remat=model_config.to_torchtitan_activation_checkpoint_config(),
 
-        metrics=build_metrics_config(train_config),
+        metrics=build_metrics_config(train_config, run_paths=run_paths),
 
-        profiler=build_profiler_config(train_config),
+        profiler=build_profiler_config(train_config, run_paths=run_paths),
 
 
         comm=CommConfig(

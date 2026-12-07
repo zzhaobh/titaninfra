@@ -93,8 +93,8 @@ Run-loop contract pinned here:
 
 Run artifacts (all local, no network):
 
-* ``run_dir`` is created under ``config.train.dump_folder`` (exactly one run
-  directory per run), is distinct from ``ckpt_dir``
+* ``run_dir`` is an absolute attempt under ``config.train.dump_folder/logs/rl``
+  (exactly one logical run and attempt per fresh invocation), distinct from ``ckpt_dir``
   (``== config.train.ckpt_subdir``), and holds two files:
   ``resolved_config.json`` — the full ``RLConfig.model_dump()`` plus a
   ``"sha256"`` key holding the hex digest of
@@ -395,9 +395,21 @@ class _FakeRuntime:
             serial = self._group_serial
             rollouts = []
             for index in range(_GROUP_SIZE):
-                reward = float(
-                    self._reward_pattern(sample.sample_id, version, index)
-                )
+                reward = self._reward_pattern(sample.sample_id, version, index)
+                if reward is None:
+                    # Non-scoreable rollout (parse/infrastructure failure):
+                    # zero turns, reward None — legitimate model behavior.
+                    rollouts.append(
+                        Rollout(
+                            sample_id=sample.sample_id,
+                            policy_version=version,
+                            status=RolloutStatus.ERROR_PARSE,
+                            turns=(),
+                            reward=None,
+                        )
+                    )
+                    continue
+                reward = float(reward)
                 rollouts.append(
                     Rollout(
                         sample_id=sample.sample_id,
@@ -444,7 +456,9 @@ class _FakeRuntime:
             rollout_metrics=summarize_rollout_groups(groups),
             rewards={
                 group.group_id: tuple(
-                    rollout.reward.reward for rollout in group.rollouts
+                    rollout.reward.reward
+                    for rollout in group.rollouts
+                    if rollout.reward is not None
                 )
                 for group in groups
             },
@@ -633,11 +647,40 @@ def _run_trainer(config, runtime):
     return trainer.run(), factory
 
 
+def _assert_invocation_config(factory, config, result):
+    assert len(factory.calls) == 1
+    received, hf_path = factory.calls[0]
+    assert hf_path == _HF_CKPT_PATH
+    assert received is not config
+    assert received.train is not config.train
+    assert received.train.logging is not config.train.logging
+    run_dir = Path(result.run_dir)
+    state = json.loads((run_dir / 'run.json').read_text(encoding='utf-8'))
+    requested = json.loads((run_dir / 'resolved_config.json').read_text(encoding='utf-8'))
+    requested.pop('sha256')
+    assert config.model_dump(mode='json') == requested
+    assert received.train.logging.run_id == state['run_id'] == run_dir.parent.name
+    assert received.train.logging.attempt == state['attempt'] == 1
+    assert run_dir.name == 'attempt-0001'
+    expected = config.model_dump(mode='json')
+    expected['train']['logging']['run_id'] = state['run_id']
+    expected['train']['logging']['attempt'] = state['attempt']
+    if config.train.enable_wandb:
+        wandb_id = state['wandb']['effective_run_id']
+        assert isinstance(wandb_id, str) and wandb_id
+        assert received.train.wandb_run_id == wandb_id
+        expected['train']['wandb_run_id'] = wandb_id
+    assert received.model_dump(mode='json') == expected
+
+
 def _only_run_dir(tmp_path: Path) -> Path:
-    outputs = tmp_path / "outputs"
-    children = list(outputs.iterdir())
-    assert len(children) == 1, f"expected exactly one run dir under {outputs}, got {children}"
-    assert children[0].is_dir()
+    outputs = tmp_path / "outputs" / "logs" / "rl"
+    runs = list(outputs.iterdir())
+    assert len(runs) == 1, f"expected exactly one logical run under {outputs}, got {runs}"
+    children = list(runs[0].iterdir())
+    assert len(children) == 1, f"expected exactly one attempt under {runs[0]}, got {children}"
+    assert children[0].is_dir() and children[0].name == "attempt-0001"
+    assert (children[0] / "run.json").is_file()
     return children[0]
 
 
@@ -760,8 +803,8 @@ def test_run_executes_exactly_two_sequential_steps_and_returns_rl_result(tmp_pat
     assert result.model_name == config.model.name
     assert result.final_policy_version == 2
 
-    # The seam fired exactly once, with the recipe and ckpt path verbatim.
-    assert factory.calls == [(config, _HF_CKPT_PATH)]
+    # The seam receives one isolated recipe with the claimed runtime identity.
+    _assert_invocation_config(factory, config, result)
 
     # Exactly two sequential updates: batches arrive in real dataset order
     # (num_prompts_per_step per step), and close() is the final call.
@@ -1093,12 +1136,15 @@ def test_manifest_records_per_step_rewards_with_mixed_and_failed_steps(tmp_path)
 
 def test_run_materializes_full_resolved_config_with_hash(tmp_path):
     config = _make_config(tmp_path)
+    requested = config.model_dump(mode='json')
     runtime = _FakeRuntime([_committed(1), _committed(2)])
 
     result, _ = _run_trainer(config, runtime)
+    assert config.model_dump(mode='json') == requested
 
     resolved_path = Path(result.run_dir) / "resolved_config.json"
     resolved = json.loads(resolved_path.read_text(encoding="utf-8"))
+    assert {key: value for key, value in resolved.items() if key != 'sha256'} == requested
     for key in (
         "model",
         "train",
@@ -2225,6 +2271,63 @@ def test_evaluation_requires_unique_sample_ids(tmp_path):
     assert runtime.close_calls == 1
 
 
+def test_evaluation_accepts_honest_non_scoreable_rollouts(tmp_path):
+    """Multi-turn-style partial scoring: a non-scoreable evaluation rollout
+    (parse/infrastructure failure) carries no reward; the record reports the
+    honest scored/expected counts and the per-group scored subset, and the
+    run proceeds — first observed blocking the real three-turn IF held-out
+    smoke (10 of 16 rewards at v0)."""
+    config = _make_config(
+        tmp_path,
+        evaluation=_evaluation(sample_count=2, before_training=True),
+    )
+    runtime = _FakeRuntime(
+        [_committed(1), _committed(2)],
+        rollout_test_results=[_empty_step(0), _empty_step(1), _empty_step(2)],
+        reward_pattern=lambda sample_id, version, index: (
+            None if version == 0 and index >= 1 else 1.0
+        ),
+    )
+
+    result, _factory = _run_trainer(config, runtime)
+
+    assert result.steps == 2
+    manifest = json.loads((_only_run_dir(tmp_path) / "manifest.json").read_text(encoding="utf-8"))
+    evaluations = manifest["evaluations"]
+    assert [record["status"] for record in evaluations] == ["ok", "ok", "ok"]
+    baseline = evaluations[0]
+    assert baseline["expected_rewards"] == 2 * _GROUP_SIZE
+    assert baseline["scored_rewards"] == 2
+    per_group = baseline["summary"]["rewards"]["per_group"]
+    assert all(
+        group["num_rollouts"] == _GROUP_SIZE and group["num_rewards"] == 1
+        for group in per_group
+    )
+    assert baseline["mean_reward"] == 1.0
+    # Later versions are fully scored and still pair against the baseline.
+    assert evaluations[-1]["scored_rewards"] == 2 * _GROUP_SIZE
+    assert evaluations[-1]["comparison"]["reward_mean"]["per_sample_delta"]
+
+
+def test_evaluation_rejects_an_all_non_scoreable_evaluation(tmp_path):
+    """Zero scored rollouts anywhere: no evaluation evidence, fail loud."""
+    config = _make_config(
+        tmp_path,
+        evaluation=_evaluation(sample_count=2, before_training=True),
+    )
+    runtime = _FakeRuntime(
+        [_committed(1), _committed(2)],
+        rollout_test_results=[_empty_step(0)],
+        reward_pattern=lambda sample_id, version, index: None,
+    )
+
+    with pytest.raises(ValueError, match="all-non-scoreable|no scored"):
+        _run_trainer(config, runtime)
+
+    manifest = json.loads((_only_run_dir(tmp_path) / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["evaluations"][0]["status"] == "failed"
+
+
 def test_evaluation_runs_single_final_eval_on_already_complete_resume(tmp_path):
     """An already-complete checkpoint trains nothing but still gets its final
     evaluation; before_training and the final eval dedup to one record."""
@@ -2646,7 +2749,7 @@ def test_pipeline_loop_overlaps_the_next_prepare_with_the_durable_wait(tmp_path)
 
     assert result.steps == 2
     assert result.final_policy_version == 2
-    assert factory.calls == [(config, _HF_CKPT_PATH)]
+    _assert_invocation_config(factory, config, result)
     # The exact pipeline order: the first prepare is awaited before the
     # first commit (no previous commit exists to overlap it with); each next
     # prepare STARTS before the current commit's durable wait (the DCP-save
@@ -3033,7 +3136,7 @@ def test_age1_passes_the_lookahead_into_the_current_commit_and_uses_next_prepare
 
     assert result.steps == 2
     assert result.final_policy_version == 2
-    assert factory.calls == [(config, _HF_CKPT_PATH)]
+    _assert_invocation_config(factory, config, result)
     # The next batch rides the current commit: no prepare_step call exists
     # for it, and the final update carries no lookahead.
     assert _event_names(runtime) == [

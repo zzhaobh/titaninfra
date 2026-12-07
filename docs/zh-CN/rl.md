@@ -121,13 +121,45 @@ MTP；流水线调度、PP/CP/TP > 1 与 MTP 模型配置都是响亮的配置�
 - **RLGym**（`RLGymEnvironmentConfig`）：项目自有确定性任务 gym，五个类型化
   任务配置（`arithmetic`、`search`、`decimal_arithmetic`、`leg_counting`、
   `word_sorting`）。任务由种子程序化生成——无外部注册表、下载或 LLM 评判。
-  `gym.size` 必须等于 `algorithm.num_prompts_per_step`。
+  `gym.size` 必须等于 `algorithm.num_prompts_per_step`。这些不变量跟随固定
+  gym dataset/factory 路径作用于每个环境臂（类型化、plain message 或
+  actor），手写 payload 无法通过 union 回落绕过。
 - **IF gym**（`IFEnvironmentConfig`）：确定性指令遵循任务，见下方专节。
 - **环境 actor**（`ActorEnvironmentConfig`）：显式 opt-in
   （`workers >= 1`），把消息环境 session 调度到独立的 CPU actor mesh 而非
   内联在 rollout worker 中。环境生命周期、超时、取消与幂等 close 按 session
-  管理；不占用 trainer GPU。默认仍是内联、零 env mesh。RLGym 路径在 actor
-  臂上被拒绝。
+  管理；不占用 trainer GPU。默认仍是内联、零 env mesh。固定 RLGym 路径在
+  actor 臂上被接纳，并受与类型化臂相同的根校验约束（canonical
+  `dataset_kwargs`、`gym.size == algorithm.num_prompts_per_step`），gym 的
+  `MessageEnv` 因此在环境 actor 后运行、每个 sibling 一个全新环境。与模型
+  无关的构造方式（不含任何模型名称）：
+
+  ```python
+  from titaninfra.rl import ActorEnvironmentConfig
+  from titaninfra.rl.gym import (
+      RL_GYM_DATASET_PATH,
+      RL_GYM_FACTORY_PATH,
+      RLGymConfig,
+  )
+
+  gym = RLGymConfig(size=8)  # size 必须等于 algorithm.num_prompts_per_step
+  environment = ActorEnvironmentConfig(
+      dataset=RL_GYM_DATASET_PATH,
+      factory=RL_GYM_FACTORY_PATH,
+      dataset_mode="fixed_batch",  # 每个 update 复用固定 gym 样本
+      dataset_kwargs=gym.model_dump(mode="json"),
+      max_context_tokens=1024,
+      workers=2,
+  )
+  ```
+
+  该组合已在真实 GPU 开发节点上验收（2026-12-06）：arithmetic（两回合计算器
+  tool）+ word_sorting（单回合 direct）混合 gym 在两个 environment
+  worker 上完成两次真实 update——每个 environment session 固定在同一
+  worker PID，全部 32 个 session 完整 started/stepped/closed 且两个
+  worker 的 teardown 均 remaining=0，generator lease 跨两个副本闭合，
+  每个样本在两个 committed version 都带本族证据（tool 循环 / direct
+  完成）。仅工程闭环，不声明收敛。
 
 ## 调度：同步、age-0 DCP-save 重叠、age-1 lookahead
 
@@ -233,7 +265,7 @@ loss mask 逐 token 对齐。
 | Checkpoint | `ckpt_interval=1`，`async_checkpoint="disabled"`，committed-barrier DCP 恢复 |
 
 其余一切——prefill/decode（PD）分离、超过 1 的 policy age、worker 或
-generator 故障转移、跨节点路由、LLM 评判 rubric、环境 actor 上的 RLGym、
+generator 故障转移、跨节点路由、LLM 评判 rubric、
 固定 recipe 之外的任意多轮/工具 agent 工作流、其他模型与其他优化器——都在
 本 release 的验证支持范围之外。不要从成功构造的配置推断支持。我们也不承诺
 任何收敛速度或性能水平；公开 recipe 是用于检验契约的有界配置。

@@ -650,3 +650,284 @@ def test_runtime_resolvers_accept_legacy_gym_paths():
     assert resolved is make_rl_gym_environment
     samples = list(_resolve_dataset_iterator("titaninfra.rl.rl_gym:rl_gym_dataset"))
     assert samples == list(rl_gym_dataset())
+
+
+# ---------------------------------------------------------------------------
+# RLGym behind the CPU environment-actor session seam
+# ---------------------------------------------------------------------------
+
+
+def _session_service():
+    from titaninfra.rl.gym import make_rl_gym_environment
+    from titaninfra.rl.services.environment import EnvironmentSessionService
+
+    return EnvironmentSessionService(make_rl_gym_environment)
+
+
+def test_rl_gym_paths_are_public_lazy_gym_exports():
+    import titaninfra.rl.gym as gym_package
+    from titaninfra.rl.gym.config import (
+        RL_GYM_DATASET_PATH,
+        RL_GYM_FACTORY_PATH,
+        RL_GYM_REWARD_FN_PATH,
+    )
+
+    for name in ("RL_GYM_DATASET_PATH", "RL_GYM_FACTORY_PATH", "RL_GYM_REWARD_FN_PATH"):
+        assert name in gym_package.__all__
+        assert name in dir(gym_package)
+    assert gym_package.RL_GYM_DATASET_PATH == RL_GYM_DATASET_PATH
+    assert gym_package.RL_GYM_FACTORY_PATH == RL_GYM_FACTORY_PATH
+    assert gym_package.RL_GYM_REWARD_FN_PATH == RL_GYM_REWARD_FN_PATH
+
+
+def test_rl_gym_tool_task_runs_a_two_turn_session_behind_the_service():
+    from titaninfra.rl.gym import RLGymConfig, RLGymDataset
+
+    arithmetic, _ = RLGymDataset(RLGymConfig()).build()
+
+    async def exercise():
+        service = _session_service()
+        init = await service.start_session("req-calc-1", arithmetic)
+        assert init.messages == tuple(arithmetic.messages)
+        observation = await service.step_session(
+            "req-calc-1",
+            {
+                "role": "assistant",
+                "content": '{"name":"calculator","arguments":{"expression":"15/60"}}',
+            },
+        )
+        assert observation.done is False
+        assert observation.messages[0]["content"] == "Observation: 0.25"
+        final = await service.step_session(
+            "req-calc-1", {"role": "assistant", "content": "\\boxed{0.25}"}
+        )
+        # The tool env's terminal step carries no explicit status; the
+        # message runner maps a done step to COMPLETED.
+        assert final.done is True
+        assert final.status is None
+        assert await service.close_session("req-calc-1") is None
+        # The session left the registry: the teardown sweep finds nothing.
+        assert await service.close_all_sessions() == 0
+
+    asyncio.run(exercise())
+
+
+def test_rl_gym_direct_task_completes_in_one_service_step():
+    from titaninfra.rl.gym import RLGymDataset, WordSortingConfig
+    from titaninfra.rl.types import RolloutStatus
+
+    sample = next(RLGymDataset(_only_task("word_sorting", WordSortingConfig())).build())
+
+    async def exercise():
+        service = _session_service()
+        init = await service.start_session("req-direct-1", sample)
+        assert init.messages == tuple(sample.messages)
+        step = await service.step_session(
+            "req-direct-1", {"role": "assistant", "content": sample.metadata["answer"]}
+        )
+        assert step.done is True
+        assert step.status is RolloutStatus.COMPLETED
+        assert await service.close_session("req-direct-1") is None
+        assert await service.close_all_sessions() == 0
+
+    asyncio.run(exercise())
+
+
+def test_rl_gym_session_failures_travel_as_value_envelopes_and_close_cleanly():
+    from titaninfra.rl.environments.actor import EnvRemoteError
+    from titaninfra.rl.environments.message import EnvInit
+    from titaninfra.rl.gym import RLGymConfig, RLGymDataset
+
+    async def exercise():
+        service = _session_service()
+        # An unknown task kind fails init: the failure is a value_error
+        # envelope, the partially created env is closed exactly once and no
+        # session registers.
+        failed = await service.start_session("req-bad-1", _sample("not_registered"))
+        assert failed == EnvRemoteError(
+            kind="value_error",
+            type_name="ValueError",
+            message="unsupported rl_gym task kind 'not_registered'",
+        )
+        unknown = await service.step_session(
+            "req-bad-1", {"role": "assistant", "content": "x"}
+        )
+        assert unknown.kind == "value_error"
+        assert "unknown environment session" in unknown.message
+        assert await service.close_all_sessions() == 0
+
+        arithmetic, _ = RLGymDataset(RLGymConfig()).build()
+        assert isinstance(await service.start_session("req-dup-1", arithmetic), EnvInit)
+        duplicate = await service.start_session("req-dup-1", arithmetic)
+        assert duplicate.kind == "value_error"
+        assert "already active" in duplicate.message
+        assert await service.close_session("req-dup-1") is None
+        after_close = await service.step_session(
+            "req-dup-1", {"role": "assistant", "content": "x"}
+        )
+        assert after_close.kind == "value_error"
+        assert await service.close_all_sessions() == 0
+
+    asyncio.run(exercise())
+
+
+class _ServiceEndpoint:
+    """One session endpoint dispatching ``call_one`` to a real service method."""
+
+    def __init__(self, fn):
+        self._fn = fn
+        self.calls = []
+
+    async def call_one(self, *args):
+        self.calls.append(args)
+        return await self._fn(*args)
+
+
+class _ServiceRank:
+    """One environment worker: a real session service behind three endpoints."""
+
+    def __init__(self, service):
+        self.service = service
+        self.start_session = _ServiceEndpoint(service.start_session)
+        self.step_session = _ServiceEndpoint(service.step_session)
+        self.close_session = _ServiceEndpoint(service.close_session)
+
+
+class _ServiceHandle:
+    """Minimal multi-rank environment-actor double over real session services."""
+
+    def __init__(self, services):
+        self.ranks = [_ServiceRank(service) for service in services]
+
+    def flatten(self, dimension):
+        assert dimension == "rank"
+        return self
+
+    def slice(self, *, rank):
+        return self.ranks[rank]
+
+
+def test_rl_gym_sessions_pin_to_two_environment_workers():
+    """Each gym session's start/step/close stays on the worker that accepted
+    its start: the rollout-side client leases two real session services."""
+    from titaninfra.rl.environments.message import EnvInit
+    from titaninfra.rl.gym import RLGymConfig, RLGymDataset, WordSortingConfig
+    from titaninfra.rl.runtime.actors import _EnvironmentClient
+    from titaninfra.rl.types import RolloutStatus
+
+    arithmetic, _ = RLGymDataset(RLGymConfig()).build()
+    direct = next(RLGymDataset(_only_task("word_sorting", WordSortingConfig())).build())
+    services = [_session_service(), _session_service()]
+
+    async def exercise():
+        handle = _ServiceHandle(services)
+        client = _EnvironmentClient(handle, 2)
+
+        # Round-robin: the tool session lands on worker 0, the direct one on
+        # worker 1, and every later call of a session reuses its lease.
+        assert isinstance(await client.start_session("req-w0", arithmetic), EnvInit)
+        assert isinstance(await client.start_session("req-w1", direct), EnvInit)
+        observation = await client.step_session(
+            "req-w0",
+            {
+                "role": "assistant",
+                "content": '{"name":"calculator","arguments":{"expression":"15/60"}}',
+            },
+        )
+        assert observation.messages[0]["content"] == "Observation: 0.25"
+        final = await client.step_session(
+            "req-w0", {"role": "assistant", "content": "\\boxed{0.25}"}
+        )
+        assert final.done is True
+        direct_step = await client.step_session(
+            "req-w1", {"role": "assistant", "content": direct.metadata["answer"]}
+        )
+        assert direct_step.done is True and direct_step.status is RolloutStatus.COMPLETED
+        assert await client.close_session("req-w0") is None
+        assert await client.close_session("req-w1") is None
+
+        rank0, rank1 = handle.ranks
+        assert [call[0] for call in rank0.start_session.calls] == ["req-w0"]
+        assert [call[0] for call in rank1.start_session.calls] == ["req-w1"]
+        assert [call[0] for call in rank0.step_session.calls] == ["req-w0", "req-w0"]
+        assert [call[0] for call in rank1.step_session.calls] == ["req-w1"]
+        assert [call[0] for call in rank0.close_session.calls] == ["req-w0"]
+        assert [call[0] for call in rank1.close_session.calls] == ["req-w1"]
+        # Both services closed every gym session: nothing is left to sweep.
+        assert await services[0].close_all_sessions() == 0
+        assert await services[1].close_all_sessions() == 0
+
+    asyncio.run(exercise())
+
+
+def test_inline_and_actor_rl_gym_environments_receive_the_same_task():
+    """The gym message env behaves identically inline and behind the actor
+    session adapter: same init messages, tool observation and terminal step."""
+    from titaninfra.rl.environments.actor import ActorMessageEnv
+    from titaninfra.rl.gym import RLGym, RLGymConfig, RLGymDataset
+
+    arithmetic, _ = RLGymDataset(RLGymConfig()).build()
+
+    class _ServiceSessionClient:
+        """Session-client double over one real single-worker service."""
+
+        def __init__(self):
+            self.service = _session_service()
+
+        async def start_session(self, session_id, env_input):
+            return await self.service.start_session(session_id, env_input)
+
+        async def step_session(self, session_id, assistant_message):
+            return await self.service.step_session(session_id, assistant_message)
+
+        async def close_session(self, session_id):
+            return await self.service.close_session(session_id)
+
+    async def exercise():
+        client = _ServiceSessionClient()
+        inline = RLGym()
+        actor = ActorMessageEnv(client)
+        actor.bind_session("req-gym-1")
+
+        inline_init = await inline.init(arithmetic)
+        actor_init = await actor.init(arithmetic)
+        assert actor_init == inline_init
+        assert actor_init.messages == tuple(arithmetic.messages)
+
+        call = {
+            "role": "assistant",
+            "content": '{"name":"calculator","arguments":{"expression":"15/60"}}',
+        }
+        assert await actor.step(call) == await inline.step(call)
+        final = {"role": "assistant", "content": "\\boxed{0.25}"}
+        inline_final = await inline.step(final)
+        actor_final = await actor.step(final)
+        assert actor_final == inline_final
+        assert actor_final.done is True
+
+        await inline.close()
+        assert await actor.close() is None
+        # The adapter's close closed the remote session: nothing to sweep.
+        assert await client.service.close_all_sessions() == 0
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize('mode', [None, 'stream'])
+@pytest.mark.parametrize('resume', [False, True])
+def test_actor_gym_rejects_non_fixed_batch_on_fresh_and_resume(mode, resume):
+    from examples.rl.kimi_rl_gym import make_kimi_rl_gym_config
+    from titaninfra.rl import RLConfig
+
+    config = make_kimi_rl_gym_config(dump_folder='/nonexistent/runs', ckpt_subdir='/nonexistent/ckpt')
+    payload = config.model_dump(mode='json')
+    payload['environment'].pop('gym')
+    payload['environment']['workers'] = 1
+    if mode is None:
+        payload['environment'].pop('dataset_mode')
+    else:
+        payload['environment']['dataset_mode'] = mode
+    if resume:
+        payload['train']['resume_from'] = '/nonexistent/source/step-1'
+    with pytest.raises(ValueError, match='fixed_batch'):
+        RLConfig.model_validate(payload)

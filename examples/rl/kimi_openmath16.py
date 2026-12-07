@@ -73,6 +73,14 @@ def _strict_positive_int(name: str, value: int) -> int:
     return value
 
 
+def _strict_nonnegative_int(name: str, value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer, got {value!r}")
+    if value < 0:
+        raise ValueError(f"{name} must be >= 0, got {value}")
+    return value
+
+
 def _validate_min_lr_ratio(value: float) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"min_lr_ratio must be a number, got {value!r}")
@@ -155,6 +163,9 @@ def make_kimi_openmath16_config(
     num_loss_chunks: int = 8,
     fixed_batch: bool = False,
     held_out_evaluation: bool = False,
+    dataset_seed: int = 0,
+    evaluation_samples: int | None = None,
+    evaluation_interval: int = 8,
     colocate_generators: bool = False,
     colocated_gpu_memory_utilization: float = DEFAULT_COLOCATED_GPU_MEMORY_UTILIZATION,
     trainer_gpus: int = 2,
@@ -207,6 +218,16 @@ def make_kimi_openmath16_config(
         held_out_evaluation: when True, evaluate on the disjoint window directly
             after the training window in the same seeded, content-deduplicated
             candidate pool. False preserves the existing train-fit evaluation.
+        dataset_seed: deterministic selection seed shared by the training and
+            evaluation windows (the held-out window stays disjoint through its
+            offset, not through a different seed). Default 0 preserves the
+            original recipe.
+        evaluation_samples: fixed evaluation prompt count. The default keeps
+            the original recipe (``num_prompts_per_step`` in fixed-batch mode,
+            else 16); an explicit value must stay divisible by
+            ``num_prompts_per_step`` (the root config enforces it).
+        evaluation_interval: committed optimizer updates between two
+            frozen-policy evaluations (default 8, the original recipe).
         max_concurrent_rollout_groups: bounded prompt-group fan-out per step.
         rollout_timeout_seconds: shared function-environment and HTTP request
             deadline, covering queueing plus long generation. The default is
@@ -232,6 +253,11 @@ def make_kimi_openmath16_config(
     lr = _validate_lr(lr)
     rollout_timeout_seconds = _validate_rollout_timeout(rollout_timeout_seconds)
     num_loss_chunks = _strict_positive_int("num_loss_chunks", num_loss_chunks)
+    dataset_seed = _strict_nonnegative_int("dataset_seed", dataset_seed)
+    if evaluation_samples is None:
+        evaluation_samples = num_prompts_per_step if fixed_batch else 16
+    evaluation_samples = _strict_positive_int("evaluation_samples", evaluation_samples)
+    evaluation_interval = _strict_positive_int("evaluation_interval", evaluation_interval)
     # Validated on the raw arguments before any model_copy below, so no
     # construction path can bypass the budget check.
     if max_model_len < max_prompt_tokens + max_response_tokens:
@@ -250,14 +276,13 @@ def make_kimi_openmath16_config(
         base_url=base_url,
     )
     train_samples = num_prompts_per_step if fixed_batch else 128
-    evaluation_samples = num_prompts_per_step if fixed_batch else 16
     train_dataset_kwargs = {
-        "seed": 0,
+        "seed": dataset_seed,
         "max_samples": train_samples,
         "max_prompt_chars": 4096,
     }
     evaluation_dataset_kwargs = {
-        "seed": 0,
+        "seed": dataset_seed,
         "max_samples": evaluation_samples,
         "max_prompt_chars": 4096,
     }
@@ -344,7 +369,7 @@ def make_kimi_openmath16_config(
             dataset=OPENMATH_DATASET_PATH,
             dataset_kwargs=evaluation_dataset_kwargs,
             sample_count=evaluation_samples,
-            interval=8,
+            interval=evaluation_interval,
             before_training=True,
         ),
         diagnostics=DiagnosticsConfig(

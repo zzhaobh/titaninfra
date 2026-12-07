@@ -82,6 +82,8 @@ claims distributed correctness from fakes.
 from __future__ import annotations
 
 import asyncio
+import functools
+import inspect
 import os
 import signal
 import urllib.error
@@ -273,7 +275,9 @@ class VLLMServerProcess:
     group is what makes whole-tree cleanup possible. If group leadership
     cannot be proven, the direct child is terminated and reaped and start
     fails loud: no group is ever signalled, so the caller's group is never
-    at risk.
+    at risk. A direct-child cleanup timeout or cancellation retains the child
+    for direct-only ``close`` retries; it cannot be restarted or mistaken for
+    a ready server.
 
     Lifecycle: ``start()`` spawns exactly once and returns only after the
     readiness probe succeeds; it fails fast when the owned process exits
@@ -286,7 +290,9 @@ class VLLMServerProcess:
     pretending the dead server is ready. ``close()`` is a no-op before ``start()`` and idempotent
     afterwards: signal the server's whole process group with SIGTERM, wait
     up to ``terminate_grace_seconds`` for the direct child, then signal the
-    group with SIGKILL and reap. The group signal is attempted even when the
+    group with SIGKILL and reap under a second equal budget. A reap timeout
+    propagates and leaves close retryable; SIGKILL cannot guarantee userspace
+    console buffers are flushed. The group signal is attempted even when the
     direct child is already dead (``ProcessLookupError`` means the group is
     empty — the idempotent no-op). The completion latch is set only after
     the cleanup actually finished, so a cancelled close can be retried and a
@@ -333,6 +339,7 @@ class VLLMServerProcess:
         self._probe = probe if probe is not None else _http_readiness_probe
         self._process: Any | None = None
         self._pgid: int | None = None
+        self._direct_only = False
         self._start_lock = asyncio.Lock()
         self._close_lock = asyncio.Lock()
         self._closed = False
@@ -347,7 +354,7 @@ class VLLMServerProcess:
         returning as if the dead server were ready.
         """
         async with self._start_lock:
-            if self._closed:
+            if self._closed or self._direct_only:
                 raise VLLMServerProcessError(
                     "vLLM server process is in a terminal state (closed or failed) and cannot be restarted"
                 )
@@ -359,7 +366,10 @@ class VLLMServerProcess:
             try:
                 await self._wait_until_ready()
             except BaseException:
-                await self.close()
+                try:
+                    await self.close()
+                except BaseException:
+                    pass
                 raise
 
     async def close(self) -> None:
@@ -380,6 +390,11 @@ class VLLMServerProcess:
         async with self._close_lock:
             if self._closed:
                 return
+            if self._direct_only:
+                await self._terminate_direct_child(process)
+                self._process = None
+                self._closed = True
+                return
             _signal_server_group(self._pgid, signal.SIGTERM)
             try:
                 await asyncio.wait_for(process.wait(), timeout=self._terminate_grace_seconds)
@@ -390,7 +405,7 @@ class VLLMServerProcess:
             # already-empty group makes this an idempotent no-op.
             _signal_server_group(self._pgid, signal.SIGKILL)
             if process.returncode is None:
-                await process.wait()
+                await asyncio.wait_for(process.wait(), timeout=self._terminate_grace_seconds)
             self._closed = True
 
     async def _spawn(self) -> tuple[Any, int]:
@@ -406,6 +421,8 @@ class VLLMServerProcess:
             process = await self._spawn_factory(self._command, env=env, start_new_session=True)
         else:
             process = await asyncio.create_subprocess_exec(*self._command, env=env, start_new_session=True)
+        self._process = process
+        self._direct_only = True
         try:
             pgid = os.getpgid(process.pid)
         except ProcessLookupError as exc:
@@ -414,7 +431,7 @@ class VLLMServerProcess:
                 "group could be recorded; refusing to own an unmanaged tree"
             ) from exc
         if pgid != process.pid:
-            await self._terminate_direct_child(process)
+            await self.close()
             raise VLLMServerProcessError(
                 f"vLLM server process {process.pid} is not a process-group "
                 f"leader (pgid={pgid} != pid): start_new_session did not take "
@@ -422,6 +439,7 @@ class VLLMServerProcess:
                 "direct child was terminated and reaped; no process group "
                 "was signalled."
             )
+        self._direct_only = False
         return process, pgid
 
     async def _terminate_direct_child(self, process: Any) -> None:
@@ -443,7 +461,7 @@ class VLLMServerProcess:
             process.kill()
         except ProcessLookupError:
             return
-        await process.wait()
+        await asyncio.wait_for(process.wait(), timeout=self._terminate_grace_seconds)
 
     async def _wait_until_ready(self) -> None:
         """Poll readiness, failing fast once the owned process exits.
@@ -493,6 +511,80 @@ class VLLMServerProcess:
             )
 
 
+def _worker_call(method):
+    async def call(self, *args, **kwargs):
+        output = self._worker_output
+        try:
+            from titaninfra.monitoring.resources import observation_context, phase
+
+            monitor = output.monitor if output is not None else None
+            with observation_context(monitor), phase(f"{self._worker_role}.{method.__name__}"):
+                result = await method(self, *args, **kwargs)
+            if output is not None and self._worker_role == "generator" and method.__name__ == "start":
+                server = self._server
+                process = getattr(server, "_process", None)
+                output.server_ownership(pid=getattr(process, "pid", None),
+                                        pgid=getattr(server, "_pgid", None), owned=process is not None)
+                output.configure_serving(getattr(server, "_readiness_url", None))
+        except BaseException as error:
+            if output is not None:
+                if self._worker_role == "generator" and hasattr(self, "_server"):
+                    server = self._server
+                    process = getattr(server, "_process", None)
+                    try:
+                        output.server_ownership(pid=getattr(process, "pid", None),
+                                                pgid=getattr(server, "_pgid", None), owned=process is not None)
+                    except BaseException:
+                        pass
+                output.failure(error)
+                if method.__name__ in {"close", "initialize", "start"}:
+                    try:
+                        output.close()
+                    except BaseException:
+                        pass
+            raise
+        if output is not None and method.__name__ == "close":
+            output.close()
+        return result
+    call.__signature__ = inspect.signature(method)
+    call.__name__ = method.__name__
+    call.__qualname__ = method.__qualname__
+    return call
+
+
+def _worker_lifecycle(role):
+    def decorate(cls):
+        original = cls.__init__
+
+        @functools.wraps(original)
+        def initialize(self, service, *args, **kwargs):
+            identity = getattr(service, "run_identity", None)
+            self._worker_output = None
+            self._worker_role = role
+            if identity is not None:
+                from monarch.actor import current_rank
+
+                from titaninfra.monitoring.workers import WorkerLoggingOutput
+
+                rank = current_rank().rank
+                self._worker_output = WorkerLoggingOutput(
+                    identity, role=role, rank=rank, replica_index=getattr(service, "replica_index", None),
+                    monitor_config=(service.config.train.logging.resources if hasattr(service, "config")
+                                    else getattr(service, "monitor_config", None)),
+                )
+            try:
+                original(self, service, *args, **kwargs)
+            except BaseException as error:
+                if self._worker_output is not None:
+                    self._worker_output.__exit__(type(error), error, error.__traceback__)
+                raise
+
+        cls.__init__ = initialize
+        return cls
+    return decorate
+
+
+@_worker_lifecycle("trainer")
 class TrainerActor(Actor):
     """Expose ``titaninfra.rl.services.trainer.TrainerService`` through Monarch endpoints.
 
@@ -508,14 +600,19 @@ class TrainerActor(Actor):
         self._closed = False
 
     @concurrent_endpoint
+    @_worker_call
     async def initialize(self) -> None:
+        if self._worker_output is not None:
+            self._service.monitoring_output = self._worker_output
         await self._service.initialize()
 
     @concurrent_endpoint
+    @_worker_call
     async def train(self, groups: Any, expected_version: int) -> int:
         return await self._service.train(groups, expected_version)
 
     @concurrent_endpoint
+    @_worker_call
     async def train_with_metrics(
         self, groups: Any, expected_version: int
     ) -> Any:
@@ -529,18 +626,22 @@ class TrainerActor(Actor):
         return await self._service.train_with_metrics(groups, expected_version)
 
     @concurrent_endpoint
+    @_worker_call
     async def publish_weights(self, version: int) -> Any:
         return await self._service.publish_weights(version)
 
     @concurrent_endpoint
+    @_worker_call
     async def save_checkpoint(self, state: Any, *, optimizer_updated: bool) -> None:
         await self._service.save_checkpoint(state, optimizer_updated=optimizer_updated)
 
     @concurrent_endpoint
+    @_worker_call
     async def resume_state(self) -> Any:
         return await self._service.resume_state()
 
     @concurrent_endpoint
+    @_worker_call
     async def release_unused_memory(self) -> Mapping[str, int | float]:
         """Per-rank CUDA allocator-cache release for the co-located train ->
         vLLM-wake window. Returns the service's mapping verbatim (the actor
@@ -548,6 +649,7 @@ class TrainerActor(Actor):
         return await self._service.release_unused_memory()
 
     @concurrent_endpoint
+    @_worker_call
     async def close(self) -> None:
         if self._closed:
             return
@@ -555,6 +657,7 @@ class TrainerActor(Actor):
         self._closed = True
 
 
+@_worker_lifecycle("rollout")
 class RolloutWorkerActor(Actor):
     """Expose a standalone rollout worker service through Monarch endpoints.
 
@@ -623,10 +726,12 @@ class RolloutWorkerActor(Actor):
         self._closed = False
 
     @concurrent_endpoint
+    @_worker_call
     async def run_group(self, sample: Any, group_id: str, group_size: int, policy_version: int) -> Any:
         return await self._service.run_group(sample, group_id, group_size, policy_version)
 
     @concurrent_endpoint
+    @_worker_call
     async def close(self) -> None:
         if self._closed:
             return
@@ -634,6 +739,7 @@ class RolloutWorkerActor(Actor):
         self._closed = True
 
 
+@_worker_lifecycle("generator")
 class GeneratorActor(Actor):
     """Expose ``titaninfra.rl.services.generator.GeneratorService`` and own its
     vLLM server process.
@@ -670,6 +776,7 @@ class GeneratorActor(Actor):
         self._closed = False
 
     @concurrent_endpoint
+    @_worker_call
     async def start(self) -> None:
         await self._server.start()
         try:
@@ -677,10 +784,14 @@ class GeneratorActor(Actor):
         except BaseException:
             # The born evidence failed (or was cancelled): never leak the
             # ready server process. CancelledError is re-raised unchanged.
-            await self._server.close()
+            try:
+                await self._server.close()
+            except BaseException:
+                pass
             raise
 
     @concurrent_endpoint
+    @_worker_call
     async def generate(
         self,
         request_id: str,
@@ -691,56 +802,74 @@ class GeneratorActor(Actor):
         return await self._service.generate(request_id, token_ids, max_tokens=max_tokens)
 
     @concurrent_endpoint
+    @_worker_call
     async def probe(self, version: int) -> Completion:
         return await self._service.probe(version)
 
     @concurrent_endpoint
+    @_worker_call
     async def pause(self, mode: str = "abort", *, clear_cache: bool = True) -> None:
         await self._service.pause(mode, clear_cache=clear_cache)
 
     @concurrent_endpoint
+    @_worker_call
     async def resume(self) -> None:
         await self._service.resume()
 
     @concurrent_endpoint
+    @_worker_call
     async def verify_and_resume(self, version: int, receipt: Any) -> Any:
         return await self._service.verify_and_resume(version, receipt)
 
     @concurrent_endpoint
+    @_worker_call
     async def restore(self, version: int, receipt: Any) -> Any:
         return await self._service.restore(version, receipt)
 
     @concurrent_endpoint
+    @_worker_call
     async def hibernate(self) -> None:
         await self._service.hibernate()
 
     @concurrent_endpoint
+    @_worker_call
     async def wake_for_publish(self) -> None:
         await self._service.wake_for_publish()
 
     @concurrent_endpoint
+    @_worker_call
     async def complete_wakeup(self) -> None:
         await self._service.complete_wakeup()
 
     @concurrent_endpoint
+    @_worker_call
     async def current_version(self) -> str:
         return await self._service.current_version()
 
     @concurrent_endpoint
+    @_worker_call
     async def checksum(self) -> dict[str, str]:
         return await self._service.checksum()
 
     @concurrent_endpoint
+    @_worker_call
     async def close(self) -> None:
         if self._closed:
             return
         try:
             await self._service.close()
-        finally:
+        except BaseException:
+            try:
+                await self._server.close()
+            except BaseException:
+                pass
+            raise
+        else:
             await self._server.close()
         self._closed = True
 
 
+@_worker_lifecycle("environment")
 class EnvironmentActor(Actor):
     """Expose ``titaninfra.rl.services.environment.EnvironmentSessionService``
     through Monarch endpoints.
@@ -768,22 +897,27 @@ class EnvironmentActor(Actor):
         self._closed = False
 
     @concurrent_endpoint
+    @_worker_call
     async def start_session(self, session_id: str, env_input: Any) -> Any:
         return await self._service.start_session(session_id, env_input)
 
     @concurrent_endpoint
+    @_worker_call
     async def step_session(self, session_id: str, assistant_message: Any) -> Any:
         return await self._service.step_session(session_id, assistant_message)
 
     @concurrent_endpoint
+    @_worker_call
     async def close_session(self, session_id: str) -> Any:
         return await self._service.close_session(session_id)
 
     @concurrent_endpoint
+    @_worker_call
     async def close_all_sessions(self) -> int:
         return await self._service.close_all_sessions()
 
     @concurrent_endpoint
+    @_worker_call
     async def close(self) -> None:
         if self._closed:
             return

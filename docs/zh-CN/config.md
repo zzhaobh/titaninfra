@@ -212,10 +212,14 @@ HF 冷启动不包含 expert bias，需要从 0 校准；DCP resume 会从 check
 | `profile_active` | `2` | 每 cycle 活跃采集步数。 |
 | `profile_warmup` | `3` | 正式采集前 warmup 步数。 |
 | `profile_skip_first` | `5` | 首轮前跳过的步数。 |
-| `profile_export_dir` | `"profile_traces"` | `dump_folder` 下的 trace 输出子目录。 |
+| `profile_export_dir` | `"profile_traces"` | 兜底 trace 输出目录；受管理的训练运行会统一写入 run 的 `profiles/traces` 目录。 |
 | `profile_memory` | `False` | OOM 诊断时启用 memory snapshot。 |
 | `profile_with_stack` | `False` | 记录 Python 调用栈，开销较大。 |
 | `profile_with_flops` | `True` | 采集 FLOPs 估算用于 MFU 分析。 |
+
+## 运行日志与资源监控
+
+`TrainConfig.logging` 集中配置运行身份和资源监控。Python 日志、结构化日志及本地指标 journal 默认接入；资源采样默认启用，间隔为 5 秒。训练内存边界观测默认关闭（`logging.resources.training_memory=False`），启用后记录主机侧内存证据，不代表已同步的 GPU 峰值。设置 `logging.run_id` 可显式固定 run 身份；省略时新运行会生成 ID。W&B 仍需通过 `enable_wandb=True` 显式启用。
 
 ## StreamConfig
 

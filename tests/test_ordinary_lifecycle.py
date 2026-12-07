@@ -1,0 +1,500 @@
+import json
+import logging
+import os
+import socket
+import subprocess
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from tests.conftest import make_test_model_config, make_test_train_config
+from titaninfra import StreamConfig
+
+
+def _streams(task):
+    text = StreamConfig(tokenizer_name="qwen3", local="/unused/text")
+    message = StreamConfig(tokenizer_name="qwen3", family="qwen3", local="/unused/messages",
+                           data_type="messages", add_bos_eos=False)
+    return [text] if task == "pretrain" else [message] if task == "sft" else [text, message]
+
+
+@pytest.mark.parametrize("task", ["pretrain", "sft", "cpt"])
+def test_model_failure_has_complete_identity_before_load(tmp_path, monkeypatch, task):
+    from titaninfra.engine import pretrain
+
+    train = make_test_train_config(dump_folder=str(tmp_path), steps=1)
+    error = RuntimeError("model load failure")
+
+    def fail(*args, **kwargs):
+        attempts = list((tmp_path / "logs" / task).glob("*/attempt-*"))
+        assert len(attempts) == 1
+        assert (attempts[0] / "run.json").is_file()
+        assert (attempts[0] / "resolved_config.json").is_file()
+        logging.getLogger(__name__).warning("before-model-failure")
+        raise error
+
+    monkeypatch.setattr(pretrain, "_load_model_spec", fail)
+    with pytest.raises(RuntimeError) as caught:
+        pretrain.run_train(make_test_model_config(name="qwen3/8B"), train, _streams(task))
+    assert caught.value is error
+    root = next((tmp_path / "logs" / task).glob("*/attempt-*"))
+    state = json.loads((root / "run.json").read_text())
+    resolved = json.loads((root / "resolved_config.json").read_text())
+    assert state["status"] == "failed" and state["task"] == task
+    assert state["resolved_config_sha256"] == resolved["sha256"]
+    assert {"model", "train", "streams"} <= resolved.keys()
+    assert state["code"]["commit"] and state["software"]["python"]
+    assert "before-model-failure" in (root / "console.log").read_text()
+    assert list((root / "failures").glob("*.json"))
+
+
+@pytest.mark.parametrize("close_fails,body_fails", [(False, False), (True, False), (True, True)])
+def test_resource_close_once_and_exception_identity(tmp_path, monkeypatch, close_fails, body_fails):
+    from titaninfra.engine import pretrain
+
+    original = RuntimeError("body")
+    closing = OSError("close")
+    calls = []
+
+    class Trainer:
+        def close(self):
+            calls.append("close")
+            if close_fails:
+                raise closing
+
+    def body(*args, _run_output, **kwargs):
+        _run_output.trainer = Trainer()
+        logging.getLogger(__name__).warning("ordinary-body")
+        if body_fails:
+            raise original
+        return "result"
+
+    monkeypatch.setattr(pretrain, "_run_train", body)
+    train = make_test_train_config(dump_folder=str(tmp_path))
+    if close_fails or body_fails:
+        with pytest.raises(type(original if body_fails else closing)) as caught:
+            pretrain.run_train(make_test_model_config(name="qwen3/8B"), train, _streams("pretrain"))
+        assert caught.value is (original if body_fails else closing)
+    else:
+        assert pretrain.run_train(make_test_model_config(name="qwen3/8B"), train, _streams("pretrain")) == "result"
+    assert calls == ["close"]
+    state = json.loads(next((tmp_path / "logs/pretrain").glob("*/attempt-*/run.json")).read_text())
+    assert state["status"] == ("failed" if close_fails or body_fails else "completed")
+
+
+def test_repeated_entrypoint_override_and_cancel(tmp_path, monkeypatch):
+    from titaninfra.engine import pretrain
+
+    error = KeyboardInterrupt("cancel")
+    train = make_test_train_config(dump_folder=str(tmp_path), logging={"run_id": "repeat", "task": "cpt"})
+    count = 0
+
+    def body(*args, **kwargs):
+        nonlocal count
+        count += 1
+        logging.getLogger(__name__).warning("call-%s", count)
+        if count == 2:
+            raise error
+        return "first"
+
+    monkeypatch.setattr(pretrain, "_run_train", body)
+    pretrain.run_train(make_test_model_config(name="qwen3/8B"), train, _streams("pretrain"))
+    with pytest.raises(KeyboardInterrupt) as caught:
+        pretrain.run_train(make_test_model_config(name="qwen3/8B"), train, _streams("pretrain"))
+    assert caught.value is error
+    first, second = [tmp_path / "logs/cpt/repeat" / f"attempt-{i:04d}" for i in (1, 2)]
+    assert "call-1" in (first / "console.log").read_text() and "call-2" not in (first / "console.log").read_text()
+    assert "call-2" in (second / "console.log").read_text()
+    assert json.loads((second / "run.json").read_text())["status"] == "cancelled"
+
+
+def test_real_static_entrypoint_before_model_then_gloo(tmp_path):
+    worker = tmp_path / "worker.py"
+    worker.write_text('''
+import json, os, sys
+from pathlib import Path
+from types import SimpleNamespace
+from titaninfra import ModelConfig, TrainConfig, StreamConfig
+from titaninfra.engine import pretrain
+import torch.distributed as dist
+root = Path(sys.argv[1])
+rank = int(os.environ['RANK'])
+train = TrainConfig(dump_folder=str(root),local_batch_size=1,global_batch_size=-1,seq_len=128,optimizer_name='AdamW',lr=.001,beta1=.9,beta2=.95,eps=1e-8,weight_decay=.1,optimizer_state_dtype='fp32',min_lr_ratio=.1,lr_decay_type='cosine',max_grad_norm=1.,warmup_steps=0)
+model = ModelConfig(name='qwen3/8B',dtype='bf16',param_dtype='fp32',attn_backend='flex',attn_mask_type='causal',ac_mode='none',compile=False)
+def fail(*a,**kw):
+ assert not dist.is_initialized()
+ print('stdout-kept', flush=True)
+ print('stderr-kept', file=sys.stderr, flush=True)
+ raise RuntimeError('intentional-model-failure')
+pretrain._load_model_spec=fail
+try:
+ pretrain.run_train(model,train,[StreamConfig(tokenizer_name='qwen3',local='/unused')])
+except RuntimeError as e:
+ assert str(e)=='intentional-model-failure'
+else:
+ raise AssertionError('did not fail')
+dist.init_process_group('gloo')
+dist.barrier()
+dist.destroy_process_group()
+(root / f'rank-{rank}.json').write_text(json.dumps({'pid':os.getpid(),'gloo':True}))
+''')
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    result = subprocess.run([sys.executable, "-m", "torch.distributed.run", "--nproc_per_node=2",
+                             f"--master_port={port}", str(worker), str(tmp_path)],
+                            env={**os.environ, "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "1"},
+                            capture_output=True, text=True, timeout=65)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.count("stdout-kept") == 2 and result.stderr.count("stderr-kept") == 2
+    roots = list((tmp_path / "logs/pretrain").glob("*/attempt-*"))
+    assert len(roots) == 1
+    assert len(list((roots[0] / "workers").rglob("*.log"))) == 2
+    assert len(list((roots[0] / "failures").glob("*.json"))) == 2
+    assert all(json.loads((tmp_path / f"rank-{rank}.json").read_text())["gloo"] for rank in (0, 1))
+
+
+@pytest.mark.parametrize("task", ["pretrain", "sft", "cpt"])
+@pytest.mark.parametrize("absolute", [False, True])
+def test_real_entry_body_preserves_checkpoint_setup(tmp_path, monkeypatch, task, absolute):
+    from unittest.mock import MagicMock
+
+    from titaninfra.engine import pretrain, train_step
+    from titaninfra.utils.resume import resolve_checkpoint_config
+
+    train = make_test_train_config(dump_folder=str(tmp_path / "dump"), steps=2,
+                                   ckpt_subdir=str(tmp_path / "absolute") if absolute else "checkpoints",
+                                   logging={"task": "rl"}, enable_wandb=False)
+    model = make_test_model_config(name="qwen3/8B")
+    stream = _streams(task)
+    monkeypatch.chdir(tmp_path)
+    expected = resolve_checkpoint_config(resume_from=train.resume_from, ckpt_subdir=train.ckpt_subdir,
+                                         dump_folder=train.dump_folder, hf_ckpt_path=None, task_name="recipe", stage=task)
+    spec = MagicMock()
+    monkeypatch.setattr(pretrain, "_load_model_spec", lambda *a, **kw: spec)
+    monkeypatch.setattr(pretrain, "_apply_attn_backend", lambda s, *a: s)
+    monkeypatch.setattr(pretrain, "build_dataloader", lambda *a, **kw: ("data", None))
+    captured = {}
+
+    def config(**kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(training=SimpleNamespace(steps=train.steps))
+
+    monkeypatch.setattr(pretrain, "build_torchtitan_trainer_config", config)
+    for name in ("setup_training_hooks", "build_and_inject_data_metrics", "apply_calibration_schedule",
+                 "log_multi_stream_epoch_estimates"):
+        monkeypatch.setattr(pretrain, name, lambda *a, **kw: None)
+    monkeypatch.setattr("titaninfra.engine._pretrain_helpers.patch_dataloader_resilient_resume", lambda t: None)
+    monkeypatch.setattr("torch.distributed.barrier", lambda: None)
+    calls = []
+
+    class Trainer:
+        def __init__(self, cfg):
+            self.config = cfg
+            self.engine = SimpleNamespace(checkpointer=SimpleNamespace(load=lambda: None))
+
+        def train(self):
+            calls.append("train")
+            self.engine.checkpointer.event_observer(SimpleNamespace(operation="save", stage="returned", path="ckpt",
+                                                                   elapsed_seconds=.1, step=1))
+
+        def close(self):
+            calls.append("close")
+
+    monkeypatch.setattr(train_step, "TitanInfraTrainer", Trainer)
+    result = pretrain.run_train(model, train, stream, task_name="recipe")
+    assert result.stage == task and result.ckpt_dir == expected.ckpt_subdir
+    assert captured["ckpt_setup"] == expected and captured["dump_folder"] == expected.dump_folder
+    assert captured["ckpt_dir"] == expected.ckpt_subdir
+    assert captured["run_paths"].attempt_root.is_relative_to(tmp_path / "dump/logs/rl")
+    assert calls == ["train", "close"]
+    state = json.loads(captured["run_paths"].run_manifest.read_text())
+    assert state["checkpoint"] == vars(expected)
+    records = [json.loads(line) for path in captured["run_paths"].workers.rglob("*.jsonl")
+               for line in path.read_text().splitlines()]
+    assert any(r["log_type_name"] == "checkpoint_save_returned" for r in records)
+    assert not any("committed" in r["log_type_name"] for r in records)
+
+
+def test_previous_attempt_wandb_state_is_resume_candidate(tmp_path, monkeypatch):
+    from titaninfra.engine import pretrain
+
+    train = make_test_train_config(dump_folder=str(tmp_path), logging={"run_id": "resume"})
+    seen = []
+
+    def body(*args, _run_output, **kwargs):
+        seen.append(_run_output.resume_folders)
+        (_run_output.paths.attempt_root / "wandb_state.json").write_text('{"run_id":"old"}')
+
+    monkeypatch.setattr(pretrain, "_run_train", body)
+    model = make_test_model_config(name="qwen3/8B")
+    for _ in range(2):
+        pretrain.run_train(model, train, _streams("pretrain"))
+    assert str(tmp_path / "logs/pretrain/resume/attempt-0001") in seen[1]
+
+
+def test_sink_close_failure_has_failure_artifact(tmp_path, monkeypatch):
+    from titaninfra.engine import pretrain
+    from titaninfra.monitoring.logging import LocalLoggingSink
+
+    original_close = LocalLoggingSink.close
+    failure = OSError("sink-close-failure")
+
+    def close(self):
+        original_close(self)
+        raise failure
+
+    monkeypatch.setattr(LocalLoggingSink, "close", close)
+    monkeypatch.setattr(pretrain, "_run_train", lambda *a, **kw: None)
+    with pytest.raises(OSError) as caught:
+        pretrain.run_train(make_test_model_config(name="qwen3/8B"),
+                           make_test_train_config(dump_folder=str(tmp_path)), _streams("pretrain"))
+    assert caught.value is failure
+    root = next((tmp_path / "logs/pretrain").glob("*/attempt-*"))
+    assert json.loads((root / "run.json").read_text())["status"] == "failed"
+    assert "sink-close-failure" in next((root / "failures").glob("*.json")).read_text()
+
+
+def test_engine_constructor_failure_keeps_original_and_resolved_checkpoint(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+
+    from titaninfra.engine import pretrain, train_step
+
+    primary = RuntimeError("engine-construction")
+    spec = MagicMock()
+    monkeypatch.setattr(pretrain, "_load_model_spec", lambda *a, **kw: spec)
+    monkeypatch.setattr(pretrain, "_apply_attn_backend", lambda s, *a: s)
+    monkeypatch.setattr(pretrain, "build_dataloader", lambda *a, **kw: (None, None))
+    captured = {}
+
+    def config(**kwargs):
+        captured.update(kwargs)
+        return object()
+
+    def engine(*args):
+        assert captured["run_paths"].run_manifest.is_file()
+        raise primary
+
+    monkeypatch.setattr(pretrain, "build_torchtitan_trainer_config", config)
+    monkeypatch.setattr(train_step, "TitanInfraTrainer", engine)
+    train = make_test_train_config(dump_folder=str(tmp_path), ckpt_subdir=str(tmp_path / "ckpt"))
+    with pytest.raises(RuntimeError) as caught:
+        pretrain.run_train(make_test_model_config(name="qwen3/8B"), train, _streams("pretrain"))
+    assert caught.value is primary
+    state = json.loads(captured["run_paths"].run_manifest.read_text())
+    assert state["status"] == "failed" and state["checkpoint"]["ckpt_subdir"] == str(tmp_path / "ckpt")
+
+
+def test_checkpoint_config_failure_still_has_attempt(tmp_path):
+    from titaninfra.engine import pretrain
+
+    train = make_test_train_config(dump_folder=str(tmp_path), resume_from=str(tmp_path / "missing"))
+    from unittest.mock import patch
+
+    with patch.object(pretrain, "_load_model_spec", return_value=SimpleNamespace(max_context_length=128)), \
+         patch.object(pretrain, "_apply_attn_backend", side_effect=lambda s, *a: s):
+        with pytest.raises((ValueError, FileNotFoundError)):
+            pretrain.run_train(make_test_model_config(name="qwen3/8B"), train, _streams("pretrain"))
+    root = next((tmp_path / "logs/pretrain").glob("*/attempt-*"))
+    assert json.loads((root / "run.json").read_text())["status"] == "failed"
+    assert list((root / "failures").glob("*.json"))
+
+
+def test_resume_from_enables_wandb_legacy_lookup(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+
+    from titaninfra.engine import pretrain
+    from titaninfra.utils.resume import CheckpointSetup
+
+    spec = MagicMock()
+    monkeypatch.setattr(pretrain, "_load_model_spec", lambda *a, **kw: spec)
+    monkeypatch.setattr(pretrain, "_apply_attn_backend", lambda s, *a: s)
+    monkeypatch.setattr(pretrain, "resolve_checkpoint_config", lambda **kw: CheckpointSetup("ckpt", str(tmp_path), None, False))
+    monkeypatch.setattr(pretrain, "validate_initial_checkpoint", lambda setup: None)
+    calls = []
+    monkeypatch.setattr(pretrain, "setup_wandb_env", lambda *a, **kw: calls.append(kw))
+    stop = RuntimeError("after-resume-lookup")
+
+    def data(*a, **kw):
+        raise stop
+
+    monkeypatch.setattr(pretrain, "build_dataloader", data)
+    with pytest.raises(RuntimeError) as caught:
+        pretrain.run_train(make_test_model_config(name="qwen3/8B"),
+                           make_test_train_config(dump_folder=str(tmp_path), resume_from=str(tmp_path / "source")),
+                           _streams("pretrain"))
+    assert caught.value is stop
+    assert calls[0]["is_resume"] is True
+    assert str(tmp_path / "source") in calls[0]["resume_folders"]
+
+
+def test_sparse_attempt_numbers_only_use_existing_resume_candidates(tmp_path, monkeypatch):
+    from titaninfra.engine import pretrain
+
+    base = tmp_path / "logs/pretrain/sparse"
+    (base / "attempt-0001").mkdir(parents=True)
+    seen = []
+    monkeypatch.setattr(pretrain, "_run_train", lambda *a, _run_output, **kw: seen.append(_run_output.resume_folders))
+    pretrain.run_train(make_test_model_config(name="qwen3/8B"), make_test_train_config(
+        dump_folder=str(tmp_path), logging={"run_id": "sparse", "attempt": 5}), _streams("pretrain"))
+    assert seen == [(str(base / "attempt-0001"),)]
+
+
+@pytest.mark.parametrize("all_ranks", [False, True])
+def test_nonzero_actual_wandb_owner_writes_sdk_identity(tmp_path, monkeypatch, all_ranks):
+    from torchtitan.observability.metrics import WandBLogger
+
+    from titaninfra.monitoring.lifecycle import resolve_lifecycle
+    from titaninfra.monitoring.ordinary import OrdinaryRunOutput
+
+    train = make_test_train_config(dump_folder=str(tmp_path), enable_wandb=True)
+    model = make_test_model_config(name="qwen3/8B")
+    identity = resolve_lifecycle(train, inferred_task="pretrain")
+    monkeypatch.setenv("TITANINFRA_RUN_IDENTITY", identity.to_json())
+    with OrdinaryRunOutput(model, train, _streams("pretrain"), stage="pretrain",
+                           hf_ckpt_path=None, task_name=None):
+        pass
+    monkeypatch.setenv("WORLD_SIZE", "4")
+    monkeypatch.setenv("RANK", "3")
+    monkeypatch.setenv("WANDB_RUN_ID", "stale-env-id")
+    with OrdinaryRunOutput(model, train, _streams("pretrain"), stage="pretrain",
+                           hf_ckpt_path=None, task_name=None) as output:
+        exporter = object.__new__(WandBLogger)
+        exporter.wandb = SimpleNamespace(run=SimpleNamespace(id="fresh-sdk-id"))
+        assert output.rank == 3
+        output.trainer = SimpleNamespace(metrics_processor=SimpleNamespace(
+            loggers=[exporter], config=SimpleNamespace(save_for_all_ranks=all_ranks)), close=lambda: None)
+        output.record_wandb()
+        state = json.loads(output.worker_state.read_text())
+        assert state["wandb"]["effective_run_id"] == "fresh-sdk-id"
+        assert state["wandb"]["owner_rank"] == 3
+        path = (output.worker_state.parent if all_ranks else output.paths.attempt_root) / "wandb_state.json"
+        assert json.loads(path.read_text()) == {"run_id": "fresh-sdk-id"}
+        if all_ranks:
+            assert not (output.paths.attempt_root / "wandb_state.json").exists()
+        root_state = json.loads(output.paths.run_manifest.read_text())
+        assert "effective_run_id" not in root_state["wandb"]
+        assert "stale-env-id" not in output.paths.run_manifest.read_text()
+
+
+def test_nonowner_does_not_write_state_or_claim_env_identity(tmp_path, monkeypatch):
+    from titaninfra.monitoring.ordinary import OrdinaryRunOutput
+    from titaninfra.utils.resume import CheckpointSetup
+
+    monkeypatch.setenv("WANDB_RUN_ID", "not-authoritative")
+    with OrdinaryRunOutput(make_test_model_config(name="qwen3/8B"), make_test_train_config(dump_folder=str(tmp_path)),
+                           _streams("pretrain"), stage="pretrain", hf_ckpt_path=None, task_name=None) as output:
+        output.checkpoint(CheckpointSetup("ckpt", str(tmp_path), None, False))
+        output.trainer = SimpleNamespace(metrics_processor=SimpleNamespace(
+            loggers=[], config=SimpleNamespace(save_for_all_ranks=False)), close=lambda: None)
+        output.record_wandb()
+        state = json.loads(output.paths.run_manifest.read_text())
+        assert "effective_run_id" not in state["wandb"]
+        assert state["wandb"]["owner_records"] == "workers/*/trainer/*/run.json"
+        assert not (output.paths.attempt_root / "wandb_state.json").exists()
+
+
+def test_factory_failure_during_output_init_has_failed_artifact(tmp_path, monkeypatch):
+    from titaninfra.engine import pretrain
+    from titaninfra.monitoring import adapters
+
+    primary = KeyboardInterrupt("structured-factory-failure")
+
+    def fail(*args, **kwargs):
+        root = next((tmp_path / "logs/pretrain").glob("*/attempt-*"))
+        assert json.loads((root / "run.json").read_text())["status"] == "starting"
+        raise primary
+
+    monkeypatch.setattr(adapters, "open_structured_logging", fail)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        pretrain.run_train(make_test_model_config(name="qwen3/8B"), make_test_train_config(dump_folder=str(tmp_path)),
+                           _streams("pretrain"))
+    assert caught.value is primary
+    root = next((tmp_path / "logs/pretrain").glob("*/attempt-*"))
+    assert json.loads((root / "run.json").read_text())["status"] == "cancelled"
+    failure = json.loads(next((root / "failures").glob("*.json")).read_text())
+    assert failure["error"] == "structured-factory-failure" and "in fail" in failure["traceback"]
+
+
+def test_final_persist_failure_marks_failed_and_preserves_first_error(tmp_path, monkeypatch):
+    from titaninfra.engine import pretrain
+    from titaninfra.monitoring.logging import LocalLoggingSink
+    from titaninfra.monitoring.ordinary import OrdinaryRunOutput
+
+    original = OrdinaryRunOutput.persist
+    close = LocalLoggingSink.close
+    primary, secondary = OSError("final-persist"), OSError("secondary-close")
+    failed = False
+
+    def persist(self):
+        nonlocal failed
+        if self.state["status"] == "completed" and not failed:
+            failed = True
+            original(self)
+            raise primary
+        return original(self)
+
+    def broken_close(self):
+        close(self)
+        raise secondary
+
+    monkeypatch.setattr(OrdinaryRunOutput, "persist", persist)
+    monkeypatch.setattr(LocalLoggingSink, "close", broken_close)
+    monkeypatch.setattr(pretrain, "_run_train", lambda *a, **kw: None)
+    with pytest.raises(OSError) as caught:
+        pretrain.run_train(make_test_model_config(name="qwen3/8B"), make_test_train_config(dump_folder=str(tmp_path)),
+                           _streams("pretrain"))
+    assert caught.value is primary
+    root = next((tmp_path / "logs/pretrain").glob("*/attempt-*"))
+    assert json.loads((root / "run.json").read_text())["status"] == "failed"
+    assert "final-persist" in next((root / "failures").glob("*.json")).read_text()
+
+
+def test_save_for_all_ranks_has_distinct_worker_state_files(tmp_path, monkeypatch):
+    from torchtitan.observability.metrics import WandBLogger
+
+    from titaninfra.monitoring.lifecycle import resolve_lifecycle
+    from titaninfra.monitoring.ordinary import OrdinaryRunOutput
+
+    train = make_test_train_config(dump_folder=str(tmp_path))
+    identity = resolve_lifecycle(train, inferred_task="pretrain")
+    monkeypatch.setenv("TITANINFRA_RUN_IDENTITY", identity.to_json())
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    paths = []
+    for rank in (0, 1):
+        monkeypatch.setenv("RANK", str(rank))
+        with OrdinaryRunOutput(make_test_model_config(name="qwen3/8B"), train, _streams("pretrain"),
+                               stage="pretrain", hf_ckpt_path=None, task_name=None) as output:
+            exporter = object.__new__(WandBLogger)
+            exporter.wandb = SimpleNamespace(run=SimpleNamespace(id=f"sdk-rank-{rank}"))
+            output.trainer = SimpleNamespace(metrics_processor=SimpleNamespace(
+                loggers=[exporter], config=SimpleNamespace(save_for_all_ranks=True)), close=lambda: None)
+            output.record_wandb()
+            paths.append(output.worker_state.parent / "wandb_state.json")
+    assert paths[0] != paths[1]
+    assert [json.loads(path.read_text())["run_id"] for path in paths] == ["sdk-rank-0", "sdk-rank-1"]
+    assert not (identity.paths.attempt_root / "wandb_state.json").exists()
+
+
+def test_fresh_offline_sdk_generated_id_updates_run_lineage(tmp_path, monkeypatch):
+    from titaninfra.monitoring.adapters import RunWandBConfig
+    from titaninfra.monitoring.ordinary import OrdinaryRunOutput
+
+    monkeypatch.setenv("WANDB_MODE", "offline")
+    monkeypatch.setenv("WANDB_PROJECT", "ordinary-owner-test")
+    monkeypatch.delenv("WANDB_RUN_ID", raising=False)
+    monkeypatch.delenv("WANDB_RESUME", raising=False)
+    with OrdinaryRunOutput(make_test_model_config(name="qwen3/8B"),
+                           make_test_train_config(dump_folder=str(tmp_path), enable_wandb=True),
+                           _streams("pretrain"), stage="pretrain", hf_ckpt_path=None, task_name=None) as output:
+        exporter = RunWandBConfig(output_dir=str(output.paths.attempt_root)).build(log_dir="unused")
+        sdk_id = exporter.wandb.run.id
+        assert sdk_id
+        output.trainer = SimpleNamespace(metrics_processor=SimpleNamespace(
+            loggers=[exporter], config=SimpleNamespace(save_for_all_ranks=False)), close=exporter.close)
+        output.record_wandb()
+        assert json.loads(output.paths.run_manifest.read_text())["wandb"]["effective_run_id"] == sdk_id
+        state_file = output.paths.attempt_root / "wandb_state.json"
+        assert json.loads(state_file.read_text()) == {"run_id": sdk_id}
+    assert json.loads(output.paths.run_manifest.read_text())["wandb"]["effective_run_id"] == sdk_id

@@ -81,6 +81,16 @@ data/**/mds_sft/
 CLAUDE.md
 AGENTS.md
 .claude/
+!/internal/.claude/
+/internal/.claude/*
+!/internal/.claude/plans/
+/internal/.claude/plans/*
+!/internal/.claude/plans/archive/
+/internal/.claude/plans/archive/*
+!/internal/.claude/plans/archive/2026-03-17-sft-data-pipeline-refactor.md
+!/internal/.claude/workflows/
+/internal/.claude/workflows/*
+!/internal/.claude/workflows/sft-pipeline-audit.mjs
 .agents/
 
 # Raw datasets and generated multimodal fixtures

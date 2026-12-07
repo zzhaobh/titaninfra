@@ -3157,7 +3157,7 @@ def test_optimizer_builder_calls_match_the_public_signature():
 
 def test_checkpoint_manager_config_accepts_every_rl_factory_keyword():
     """Execute the pinned Config constructor with every keyword used by RL."""
-    from torchtitan.components.checkpointer import CheckpointManager
+    from titaninfra.checkpointing import TitanInfraCheckpointManager
 
     tree = ast.parse(_service_source_path().read_text(encoding="utf-8"), filename="trainer.py")
     factory = _function_node(tree, "_default_engine_factory")
@@ -3182,15 +3182,16 @@ def test_checkpoint_manager_config_accepts_every_rl_factory_keyword():
             continue
         if node.func.attr != "Config" or not isinstance(node.func.value, ast.Name):
             continue
-        if node.func.value.id != "CheckpointManager":
+        if node.func.value.id != "TitanInfraCheckpointManager":
             continue
         keywords = [keyword.arg for keyword in node.keywords]
         unknown = [name for name in keywords if name not in values]
         assert not unknown, f"RL factory uses keywords missing from the pinned values map: {unknown}"
         kwargs = {keyword.arg: values.get(keyword.arg) for keyword in node.keywords}
-        CheckpointManager.Config(**kwargs)
+        config = TitanInfraCheckpointManager.Config(**kwargs)
+        assert config._owner is TitanInfraCheckpointManager
         return
-    raise AssertionError("CheckpointManager.Config call not found in the RL engine factory")
+    raise AssertionError("TitanInfraCheckpointManager.Config call not found in the RL engine factory")
 
 
 def test_engine_factory_disables_accelerator_graphs_for_diagnostics_chunked_loss_and_replay():
@@ -3243,3 +3244,16 @@ def test_real_two_trainer_ranks_publish_remote_case():
       confirm the weights actually switched (v0 vs v1 fixed-output diff).
     """
     raise AssertionError("reserved remote case must be implemented and run on the node")
+
+
+@pytest.mark.parametrize('lineage', [None, {}, {'run_id': '../bad', 'attempt': 1},
+                                    {'run_id': 'ok', 'attempt': True},
+                                    {'run_id': 'ok', 'attempt': 0},
+                                    {'run_id': 'ok', 'attempt': 1, 'wandb_run_id': ''}])
+def test_committed_state_rejects_malformed_optional_logging_lineage(lineage):
+    from titaninfra.rl.services.trainer import _validate_joint_state_shape
+
+    state = _barrier_state(1, 2, 1)
+    state['logging_lineage'] = lineage
+    with pytest.raises(ValueError, match='logging_lineage'):
+        _validate_joint_state_shape(state)

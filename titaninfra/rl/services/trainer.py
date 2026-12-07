@@ -141,6 +141,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from titaninfra.monitoring.resources import observed, phase
 from titaninfra.rl.config import RLConfig
 from titaninfra.rl.diagnostics.train_metrics import (
     NONFINITE_KEYS_METRIC,
@@ -444,6 +445,13 @@ def _validate_joint_state_shape(state: Mapping[str, Any]) -> None:
             problems.append(f"{key} must be a non-negative integer, got {value!r}")
     if not isinstance(state.get("totals"), Mapping):
         problems.append(f"totals must be a mapping, got {state.get('totals')!r}")
+    if "logging_lineage" in state:
+        try:
+            from titaninfra.rl.lineage import validate_logging_lineage
+
+            validate_logging_lineage(state["logging_lineage"])
+        except ValueError as error:
+            problems.append(str(error))
     if problems:
         raise ValueError("invalid committed-barrier state: " + "; ".join(problems))
 
@@ -943,13 +951,13 @@ def _default_engine_factory(config: RLConfig, hf_ckpt_path: str) -> Any:
     """Construct the uninitialized ``TitanInfraTrainingEngine`` on the pretrain
     model-spec path (no root Trainer, no dataloader, no external RL
     framework/TorchStore)."""
-    from torchtitan.components.checkpointer import CheckpointManager
     from torchtitan.components.optim.lr_scheduler import LRSchedulersContainer
     from torchtitan.components.optim.optim import Optim
     from torchtitan.config.configs import CommConfig, DebugConfig, PrecisionConfig, TrainingConfig
     from torchtitan.config.validation import validate_model_training_config
     from torchtitan.training_engine import TrainingEngine
 
+    from titaninfra.checkpointing import TitanInfraCheckpointManager
     from titaninfra.config.train import resolve_warmup_steps
     from titaninfra.engine._pretrain_helpers import (
         _adamw_shared_kwargs,
@@ -1082,7 +1090,7 @@ def _default_engine_factory(config: RLConfig, hf_ckpt_path: str) -> Any:
             ),
             max_norm=train_config.max_grad_norm,
         ),
-        checkpointer=CheckpointManager.Config(
+        checkpointer=TitanInfraCheckpointManager.Config(
             folder=ckpt_setup.ckpt_subdir,
             interval=train_config.ckpt_interval,
             keep_latest_k=train_config.keep_latest_k,
@@ -1368,6 +1376,11 @@ class TrainerService:
             hf_assets_path=self._hf_ckpt_path,
             extra_states=extra_states,
         )
+        output = getattr(self, 'monitoring_output', None)
+        if output is not None:
+            from titaninfra.monitoring.evidence import bind_engine_evidence
+
+            bind_engine_evidence(output, engine)
         engine.load_checkpoint()
         if freeze_patterns:
             _assert_freeze_params_applied(engine, freeze_patterns)
@@ -1504,6 +1517,7 @@ class TrainerService:
         result = await self.train_with_metrics(groups, expected_version)
         return result.policy_version
 
+    @observed("trainer.train")
     async def train_with_metrics(self, groups: Any, expected_version: int) -> TrainStepResult:
         """Run exactly one optimizer step and return its real metric manifest.
 
@@ -1623,11 +1637,13 @@ class TrainerService:
                 )
             if self._logprob_observer is not None:
                 self._logprob_observer.reset()
-            fb_result = self._engine.forward_backward(
-                microbatch_groups=microbatch_groups,
-                global_loss_token_counts=batch.global_loss_token_counts,
-                global_routing_token_counts=batch.global_routing_token_counts,
-            )
+            with phase("trainer.forward_backward", policy_version=expected_version,
+                       microbatch_count=sum(map(len, microbatch_groups))):
+                fb_result = self._engine.forward_backward(
+                    microbatch_groups=microbatch_groups,
+                    global_loss_token_counts=batch.global_loss_token_counts,
+                    global_routing_token_counts=batch.global_routing_token_counts,
+                )
             # Logprob ULP drain is part of the pre-commit extraction
             # transaction: it runs after forward_backward and before
             # optim_step, so a drain failure (including a step that stashed
@@ -1673,7 +1689,8 @@ class TrainerService:
                 metrics[key] = coerced
                 if coerced is None:
                     nonfinite.append(key)
-            grad_norm_raw = self._engine.optim_step()
+            with phase("trainer.optimizer", policy_version=expected_version):
+                grad_norm_raw = self._engine.optim_step()
             if self._engine.num_completed_steps != expected_version + 1:
                 raise TrainerStateError(
                     f"engine completed {self._engine.num_completed_steps} steps, expected "
@@ -2126,6 +2143,13 @@ class TrainerService:
                 f"save_checkpoint state must be a Mapping, got {type(state).__name__}"
             )
         payload = dict(state)
+        logging = self._config.train.logging
+        if logging.run_id is not None and logging.attempt is not None:
+            payload["logging_lineage"] = {
+                "run_id": logging.run_id,
+                "attempt": logging.attempt,
+                "wandb_run_id": self._config.train.wandb_run_id,
+            }
         _validate_joint_state_shape(payload)
         try:
             json.dumps(payload)

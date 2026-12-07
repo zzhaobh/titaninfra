@@ -1,0 +1,195 @@
+import hashlib
+import importlib.metadata
+import json
+import logging
+import os
+import platform
+import socket
+import subprocess
+import traceback
+from contextlib import ExitStack
+from pathlib import Path
+
+from titaninfra.monitoring.lifecycle import resolve_lifecycle
+from titaninfra.monitoring.logging import LocalLoggingSink
+
+
+class RunOutput:
+    def __init__(self, train, payload_factory, *, inferred_task, role, hf_ckpt_path=None, rank=None):
+        self.identity = resolve_lifecycle(train, inferred_task=inferred_task)
+        self.paths = self.identity.paths
+        self.rank = int(os.environ.get("RANK", "0")) if rank is None else rank
+        self.role = role
+        self.resource = None
+        self.monitor = None
+        self.monitor_config = train.logging.resources
+        self.metrics_sink = None
+        self.native_console = None
+        self.stack = ExitStack()
+        coverage = ("rank0 Python logging only; not stdout/stderr or multi-node aggregation" if role == "trainer"
+                    else "driver Python logging only; not actor output or stdout/stderr capture")
+        self.state = {"task": self.identity.task, "run_id": self.identity.run_id, "attempt": self.identity.attempt,
+                      "bootstrap_config_sha256": self.identity.config_digest,
+                      "rank": self.rank, "role": role, "status": "starting",
+                      "resume": {"resume_from": train.resume_from, "hf_ckpt_path": hf_ckpt_path},
+                      "checkpoint": {"dump_folder": train.dump_folder, "ckpt_subdir": train.ckpt_subdir},
+                      "wandb": {"configured_run_id": train.wandb_run_id,
+                                "owner_records": f"workers/*/{role}/*/run.json"},
+                      "console_coverage": coverage}
+        worker = self.paths.workers / socket.gethostname() / role / f"{self.rank}-{os.getpid()}"
+        self.worker_state = worker / "run.json"
+        try:
+            worker.mkdir(parents=True, exist_ok=False)
+            self.persist()
+            if role == 'driver':
+                from titaninfra.monitoring.console import NativeConsoleCapture
+
+                directory = self.paths.attempt_root / 'console' / socket.gethostname() / role / worker.name
+                directory.mkdir(parents=True, exist_ok=False)
+                self.native_console = NativeConsoleCapture(directory)
+                for name in ('stdout', 'stderr'):
+                    (worker / f'native.{name}').symlink_to(directory / f'native.{name}')
+                self.state['console_coverage'] = ('driver Python logging plus fd 1/2; '
+                                                  'actors own separate console fragments')
+            previous = []
+            for path in self.paths.attempt_root.parent.iterdir():
+                prefix, separator, number = path.name.partition("-")
+                if (prefix == "attempt" and separator and number.isdecimal()
+                        and int(number) < self.identity.attempt and path.is_dir() and not path.is_symlink()):
+                    previous.append((int(number), str(path)))
+            self.resume_folders = tuple(path for _, path in sorted(previous, reverse=True))
+            payload = payload_factory()
+            digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+            self.state.update(resolved_config_sha256=digest, software=self._versions(), code=self._code())
+            self.persist()
+            handler = logging.FileHandler(worker.with_suffix(".log"), encoding="utf-8")
+            handler.setFormatter(logging.Formatter("%(message)s"))
+            root = logging.getLogger()
+            root.addHandler(handler)
+            self.stack.callback(handler.close)
+            self.stack.callback(root.removeHandler, handler)
+            if self.rank == 0:
+                self.paths.resolved_config.write_text(json.dumps({**payload, "sha256": digest}, indent=2) + "\n")
+                self.metrics_sink = self.stack.enter_context(LocalLoggingSink(self.paths, logger=root))
+            from titaninfra.monitoring.adapters import open_structured_logging
+
+            self.stack.enter_context(open_structured_logging(self.identity, role=role, rank=self.rank))
+            config = train.logging.resources
+            if config.enabled:
+                from titaninfra.monitoring.resources import ResourceJournal
+
+                self.monitor = ResourceJournal(self.paths.attempt_root, role=role, rank=self.rank,
+                                               identity=self.identity, interval=config.interval_seconds,
+                                               capacity=config.queue_capacity)
+                self.stack.callback(self.monitor.close)
+                self.monitor.activate()
+        except BaseException as error:
+            self._record_failure(error)
+            try:
+                self.close()
+            except BaseException:
+                pass
+            raise
+
+    def _close_native_console(self):
+        if self.native_console is not None:
+            self.state['native_console'] = self.native_console.close()
+            self.persist()
+
+    def close(self):
+        primary = None
+        try:
+            self.stack.close()
+        except BaseException as error:
+            primary = error
+        try:
+            self._close_native_console()
+        except BaseException as error:
+            if primary is None:
+                primary = error
+        if primary is not None:
+            raise primary
+
+    @staticmethod
+    def _versions():
+        versions = {"python": platform.python_version()}
+        for package in ("torch", "torchtitan", "titaninfra", "wandb", "tensorboard"):
+            try:
+                versions[package] = importlib.metadata.version(package)
+            except importlib.metadata.PackageNotFoundError:
+                versions[package] = "unavailable"
+        return versions
+
+    @staticmethod
+    def _code():
+        try:
+            commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parents[2],
+                                    capture_output=True, text=True, timeout=3, check=True).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            commit = "unavailable"
+        return {"commit": commit}
+
+    def persist(self):
+        text = json.dumps(self.state, indent=2) + "\n"
+        if self.rank == 0:
+            self.paths.run_manifest.write_text(text)
+        self.worker_state.write_text(text)
+
+    def failure(self, error):
+        self.paths.failures.mkdir(exist_ok=True)
+        trace = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+        payload = {"error_type": type(error).__name__, "error": str(error), "traceback": trace}
+        (self.paths.failures / f"{self.role}-{self.rank}-{os.getpid()}.json").write_text(json.dumps(payload) + "\n")
+
+    def _record_failure(self, error):
+        self.state["status"] = "cancelled" if isinstance(error, (KeyboardInterrupt, SystemExit)) else "failed"
+        try:
+            self.failure(error)
+        except BaseException:
+            pass
+        try:
+            self.persist()
+        except BaseException:
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        primary = exc
+        if exc is not None:
+            self._record_failure(exc)
+            if self.monitor is not None:
+                try:
+                    self.monitor.failure(exc)
+                except BaseException:
+                    pass
+        try:
+            if self.resource is not None:
+                self.resource.close()
+        except BaseException as error:
+            if primary is None:
+                primary = error
+            else:
+                try:
+                    self.state["cleanup_error"] = str(error)
+                except BaseException:
+                    pass
+        if primary is not None:
+            self._record_failure(primary)
+        else:
+            self.state["status"] = "completed"
+            try:
+                self.persist()
+            except BaseException as error:
+                primary = error
+                self._record_failure(primary)
+        try:
+            self.close()
+        except BaseException as error:
+            if primary is None:
+                primary = error
+                self._record_failure(primary)
+        if exc is None and primary is not None:
+            raise primary
+        return False

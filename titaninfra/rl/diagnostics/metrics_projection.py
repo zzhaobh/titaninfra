@@ -1,0 +1,379 @@
+"""Pure scalar projection of RL run evidence onto the unified panel axes.
+
+Maps durable ``StepResult`` / evaluation evidence to the bounded scalar keys
+of the unified RL monitor panels (the 2026-12-06 panel/export contract).
+Pure stdlib over plain mappings and frozen domain records: the driver-side
+exporter (``titaninfra.rl.metrics_export``) feeds the raw payloads and
+forwards the projections to the sinks; this module never touches torch,
+W&B, TensorBoard or the filesystem.
+
+Documented mapping contract (stable metric keys, original names preserved
+through the explicit tables below):
+
+* ``train/*`` + ``critic/*`` (axis ``trainer/step``): the rank-combined
+  training manifest's known keys via :data:`TRAIN_SCALAR_MAP`;
+  ``lr/<opt>[/<group>]`` keys map to ``train/lr/<opt>[/<group>]``.
+  Prenormalized loss keys keep the combiner's existing cross-rank reduction;
+  every other mapped key arrives as a per-rank list and is aggregated by the
+  documented max/mean rule (replicated quantities take the max, rank-local
+  observations the mean) — never blindly summed. A mapped key missing from
+  at least one rank (the combiner's ``rank_local_keys``) is not a complete
+  metric: it is omitted and counted in :data:`MISSING_COUNT_KEY`. Non-finite
+  values (``None``, inf/nan, poisoned or overflowing rank lists) are dropped
+  by the finite gate and counted in :data:`NONFINITE_COUNT_KEY`. Reserved
+  metadata keys (``nonfinite_keys`` / ``per_microbatch_keys`` /
+  ``prenormalized_metric_keys`` / ``rank_local_keys`` / ``per_rank``) and
+  unmapped keys are never projected — they stay in the JSONL journal
+  verbatim, and the raw rank arrays are preserved there faithfully. The
+  sampled trainer-minus-generator logprob difference keeps its original
+  estimator semantics (``train/logprob_diff_*``); it is not a reference KL
+  or a KL penalty.
+* ``reward/*``, ``admission/*``, ``rollout/*`` (axis ``rl/step_serial``):
+  reward mean/std/scored/missing/zero-variance, admission closure, rollout
+  token/finish/truncation/policy-version evidence from the rollout summary,
+  plus the per-status histogram when the raw groups are attached.
+* ``eval/*`` (axis ``eval/policy_version``): evaluation summary, paired
+  reward delta and bootstrap CI.
+
+Missing values are omitted, never zero-filled: an undefined (``None``)
+source produces no key.
+"""
+
+import math
+from collections.abc import Mapping
+from typing import Any
+
+from titaninfra.rl.types import RolloutGroup, RolloutStatus
+
+__all__ = [
+    "EVAL_AXIS",
+    "MISSING_COUNT_KEY",
+    "NAMESPACE_AXIS",
+    "NONFINITE_COUNT_KEY",
+    "STEP_AXIS",
+    "SYSTEM_AXIS",
+    "TRAINER_AXIS",
+    "TRAIN_SCALAR_MAP",
+    "admission_scalars",
+    "axis_for_metrics",
+    "eval_scalars",
+    "reward_scalars",
+    "rollout_scalars",
+    "status_counts",
+    "train_scalars",
+]
+
+STEP_AXIS = "rl/step_serial"
+"""Axis of every executed step (the manifest step index, resume-continued)."""
+
+TRAINER_AXIS = "trainer/step"
+"""Axis of durable optimizer commits: the committed policy version."""
+
+EVAL_AXIS = "eval/policy_version"
+"""Axis of fixed-sample evaluations: the actually evaluated version."""
+
+SYSTEM_AXIS = "system/sample_time"
+"""Axis of measured wall-clock resource, serving, environment and timing events."""
+
+NAMESPACE_AXIS = {
+    "train/": TRAINER_AXIS,
+    "critic/": TRAINER_AXIS,
+    "reward/": STEP_AXIS,
+    "admission/": STEP_AXIS,
+    "rollout/": STEP_AXIS,
+    "eval/": EVAL_AXIS,
+    "env/": SYSTEM_AXIS,
+    "tool/": SYSTEM_AXIS,
+    "resources/": SYSTEM_AXIS,
+    "serving/": SYSTEM_AXIS,
+    "timing/": SYSTEM_AXIS,
+}
+"""Panel namespace prefix -> step axis (the contract's panel table).
+
+Environment/tool collectors measure real service wall time and share the
+system axis with resource/serving/timing events; they do not invent a durable
+optimizer step for in-flight or failed work.
+"""
+
+TRAIN_SCALAR_MAP = {
+    "loss": "train/loss",
+    "loss/mean": "train/loss_mean",
+    "loss/ratio_mean": "train/ratio_mean",
+    "loss/ratio_clipped_frac": "train/ratio_clipped_frac",
+    # Sampled trainer-minus-generator log-ratio: the k1 Monte-Carlo estimate
+    # of -KL(q || p) over sampled tokens, never relabeled as reference KL.
+    "bit_wise/logprob_diff/mean": "train/logprob_diff_mean",
+    "bit_wise/logprob_diff/max": "train/logprob_diff_max",
+    "bit_wise/ratio_tokens_different/mean": "train/ratio_tokens_different_mean",
+    "trainer/entropy/mean": "train/entropy_mean",
+    "grad_norm": "train/grad_norm",
+    "batch/num_groups": "train/num_groups",
+    "batch/num_loss_tokens": "train/num_loss_tokens",
+    "batch/num_routing_tokens": "train/num_routing_tokens",
+    "train_batch/num_rollout_groups": "train/num_rollout_groups",
+    "train_batch/num_training_samples": "train/num_training_samples",
+    "value_loss/mean": "critic/value_loss_mean",
+    "value_loss/clip_frac": "critic/value_loss_clip_frac",
+    "critic/explained_variance": "critic/explained_variance",
+}
+"""Training-manifest key -> exported scalar key (the documented mapping)."""
+
+_LR_PREFIX = "lr/"
+_LR_EXPORT_PREFIX = "train/lr/"
+
+NONFINITE_COUNT_KEY = "train/nonfinite_count"
+"""Bounded counter of mapped training keys dropped for non-finite values."""
+
+MISSING_COUNT_KEY = "train/missing_count"
+"""Bounded counter of mapped training keys omitted for incomplete rank coverage."""
+
+# Rank-list aggregation for the non-prenormalized mapped keys. The real
+# ``combine_rank_metrics`` reduces prenormalized loss keys to scalars but
+# hands every other key as a per-rank list; those lists are summarized by a
+# documented rule, never blindly summed:
+# * max — the quantity is replicated across ranks by construction (the
+#   all-reduced global grad norm, the shared scheduler LRs, the global batch
+#   shape/token counts), so the max equals the common value and stays
+#   deterministic under tiny per-rank numerical drift;
+# * mean — genuinely rank-local observations (the rank's loss contribution,
+#   the rank-local explained variance), summarized by the cross-rank mean.
+_TRAIN_RANK_LIST_MEAN_KEYS = frozenset({
+    "loss",
+    "critic/explained_variance",
+})
+
+
+def _aggregate_rank_value(value, key):
+    """One finite scalar from a mapped training value, or ``None``.
+
+    Scalars pass through the finite gate. Per-rank lists are aggregated by
+    the documented rule (``lr/`` scheduler keys and the replicated batch/norm
+    keys take the max, rank-local keys the mean); any non-finite element
+    poisons the key, and an aggregation overflow is gated — the key is
+    dropped, never exported as inf/nan. ``None`` (the manifest's non-finite
+    marker) and non-numeric values are likewise dropped.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return value if math.isfinite(value) else None
+    if isinstance(value, (list, tuple)):
+        numbers = []
+        for item in value:
+            if isinstance(item, bool) or not isinstance(item, (int, float)):
+                return None
+            if not math.isfinite(item):
+                return None
+            numbers.append(float(item))
+        if not numbers:
+            return None
+        if key in _TRAIN_RANK_LIST_MEAN_KEYS:
+            try:
+                aggregated = math.fsum(numbers) / len(numbers)
+            except OverflowError:
+                return None
+        else:
+            # Replicated keys (and any lr/ scheduler key) take the max.
+            aggregated = max(numbers)
+        return aggregated if math.isfinite(aggregated) else None
+    return None
+
+
+def axis_for_metrics(metrics: Mapping[str, Any]) -> str:
+    """The single axis of one scalar projection, loud on mixed/unknown keys.
+
+    Every projected key must carry a known panel namespace and all keys of
+    one log call must share one axis; a metric that cannot be attributed is
+    a contract error, never silently mislabeled.
+    """
+    if not metrics:
+        raise ValueError("no metrics to assign an axis")
+    axes = set()
+    for key in metrics:
+        for prefix, axis in NAMESPACE_AXIS.items():
+            if key.startswith(prefix):
+                axes.add(axis)
+                break
+        else:
+            raise ValueError(f"metric key {key!r} has no RL namespace/axis mapping")
+    if len(axes) != 1:
+        raise ValueError(f"one log call must map to exactly one axis, got {sorted(axes)}")
+    return next(iter(axes))
+
+
+def train_scalars(training_metrics: Mapping[str, Any]) -> dict[str, Any]:
+    """Project the rank-combined training manifest to ``train/*``/``critic/*``.
+
+    Only documented scalar keys (plus ``lr/`` scheduler keys) are projected.
+    Prenormalized loss keys arrive as scalars (the existing cross-rank
+    reduction, kept as-is); every other mapped key arrives as a per-rank list
+    and is aggregated by the documented max/mean rule — never blindly summed.
+    The raw rank arrays stay in the JSONL journal verbatim.
+
+    Coverage is read from the combiner's ``rank_local_keys``: a mapped key
+    missing from at least one rank is NOT a complete metric — it is omitted
+    and counted in the bounded :data:`MISSING_COUNT_KEY` counter (never
+    aggregated as if every rank had reported it). A hard finite gate then
+    drops any remaining value that is non-finite (``None``, inf/nan, a
+    poisoned or overflowing rank list), counted in the bounded
+    :data:`NONFINITE_COUNT_KEY` counter. Both counters are always present
+    (never fabricated measurements); unmapped keys stay JSONL-only.
+    """
+    scalars: dict[str, Any] = {}
+    rank_local = set(training_metrics.get("rank_local_keys") or ())
+    missing = 0
+    nonfinite = 0
+    for key, value in training_metrics.items():
+        exported = TRAIN_SCALAR_MAP.get(key)
+        if exported is None and key.startswith(_LR_PREFIX):
+            exported = _LR_EXPORT_PREFIX + key[len(_LR_PREFIX):]
+        if exported is None:
+            continue
+        if key in rank_local:
+            missing += 1
+            continue
+        aggregated = _aggregate_rank_value(value, key)
+        if aggregated is None:
+            nonfinite += 1
+            continue
+        scalars[exported] = aggregated
+    scalars[MISSING_COUNT_KEY] = missing
+    scalars[NONFINITE_COUNT_KEY] = nonfinite
+    return scalars
+
+
+def _finite_or_none(value):
+    """The value if it is a finite number, else ``None`` (scalar exit gate)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def reward_scalars(rollout_metrics: Mapping[str, Any]) -> dict[str, Any]:
+    """Reward mean/std/scored/missing/zero-variance from the rollout summary.
+
+    ``scored``/``missing`` are explicit counts (a real 0 is reported);
+    ``mean``/``std`` are omitted when no rollout was scored (undefined, not
+    zero). Every float passes the finite exit gate.
+    """
+    rewards = rollout_metrics.get("rewards") or {}
+    scalars: dict[str, Any] = {}
+    if _finite_or_none(rewards.get("mean")) is not None:
+        scalars["reward/mean"] = rewards["mean"]
+    if _finite_or_none(rewards.get("std")) is not None:
+        scalars["reward/std"] = rewards["std"]
+    if rewards.get("zero_variance_groups") is not None:
+        scalars["reward/zero_variance_groups"] = rewards["zero_variance_groups"]
+    per_group = rewards.get("per_group") or []
+    scored = sum(group.get("num_rewards", 0) for group in per_group)
+    scalars["reward/scored"] = scored
+    num_rollouts = rollout_metrics.get("num_rollouts")
+    if num_rollouts is not None:
+        scalars["reward/missing"] = num_rollouts - scored
+    return scalars
+
+
+def admission_scalars(*, accepted: int, excluded: int, pending: int) -> dict[str, int]:
+    """The step's admission closure (accepted/excluded/pending)."""
+    return {
+        "admission/accepted": accepted,
+        "admission/excluded": excluded,
+        "admission/pending": pending,
+    }
+
+
+def rollout_scalars(
+    rollout_metrics: Mapping[str, Any], *, status_counts: Mapping[str, int] | None
+) -> dict[str, int | float]:
+    """Rollout token/finish/truncation/policy-version evidence.
+
+    ``status_counts`` (the per-``RolloutStatus`` histogram) is available only
+    when the raw groups were attached; ``None`` omits the histogram rather
+    than fabricating zeros. Empty token statistics (no turns) are omitted.
+    """
+    scalars: dict[str, int | float] = {}
+    for source, exported in (("num_groups", "rollout/num_groups"), ("num_rollouts", "rollout/num_rollouts")):
+        value = rollout_metrics.get(source)
+        if value is not None:
+            scalars[exported] = value
+    tokens = rollout_metrics.get("response_tokens") or {}
+    for source, exported in (
+        ("min", "rollout/response_tokens_min"),
+        ("max", "rollout/response_tokens_max"),
+        ("mean", "rollout/response_tokens_mean"),
+    ):
+        value = tokens.get(source)
+        if value is not None:
+            scalars[exported] = value
+    for section, count_key, ratio_key in (
+        ("truncated", "rollout/truncated_count", "rollout/truncated_ratio"),
+        ("empty_text", "rollout/empty_text_count", "rollout/empty_text_ratio"),
+    ):
+        block = rollout_metrics.get(section) or {}
+        if block.get("count") is not None:
+            scalars[count_key] = block["count"]
+        if block.get("ratio") is not None:
+            scalars[ratio_key] = block["ratio"]
+    for reason, count in (rollout_metrics.get("finish_reasons") or {}).items():
+        scalars[f"rollout/finish_{reason}"] = count
+    versions = rollout_metrics.get("policy_versions") or {}
+    for source, exported in (("min", "rollout/policy_version_min"), ("max", "rollout/policy_version_max")):
+        value = versions.get(source)
+        if value is not None:
+            scalars[exported] = value
+    if status_counts is not None:
+        for status, count in status_counts.items():
+            scalars[f"rollout/status_{status}"] = count
+    return scalars
+
+
+def status_counts(groups: Any) -> dict[str, int]:
+    """Per-``RolloutStatus`` rollout histogram over the raw resolved groups."""
+    counts: dict[str, int] = {}
+    for group in groups:
+        if not isinstance(group, RolloutGroup):
+            raise TypeError(f"status_counts expects RolloutGroup records, got {type(group).__name__}")
+        for rollout in group.rollouts:
+            status = rollout.status
+            value = status.value if isinstance(status, RolloutStatus) else str(status)
+            counts[value] = counts.get(value, 0) + 1
+    return counts
+
+
+def eval_scalars(record: Mapping[str, Any]) -> dict[str, Any]:
+    """Project one fixed-evaluation record to ``eval/*`` scalars.
+
+    Covers the summary (mean/std/scored/expected/zero-variance) and, when a
+    comparison exists, the paired reward delta and bootstrap CI. Undefined
+    (``None``) values — e.g. a delta over zero paired samples — are omitted,
+    and every float passes the finite exit gate.
+    """
+    scalars: dict[str, Any] = {}
+    if _finite_or_none(record.get("mean_reward")) is not None:
+        scalars["eval/mean_reward"] = record["mean_reward"]
+    sample_ids = record.get("sample_ids")
+    if sample_ids is not None:
+        scalars["eval/num_samples"] = len(sample_ids)
+    for source, exported in (("scored_rewards", "eval/scored_rewards"), ("expected_rewards", "eval/expected_rewards")):
+        value = record.get(source)
+        if value is not None:
+            scalars[exported] = value
+    summary = record.get("summary") or {}
+    rewards = summary.get("rewards") or {}
+    if _finite_or_none(rewards.get("std")) is not None:
+        scalars["eval/reward_std"] = rewards["std"]
+    if rewards.get("zero_variance_groups") is not None:
+        scalars["eval/zero_variance_groups"] = rewards["zero_variance_groups"]
+    comparison = record.get("comparison")
+    if comparison:
+        if comparison.get("baseline_policy_version") is not None:
+            scalars["eval/baseline_policy_version"] = comparison["baseline_policy_version"]
+        reward_mean = comparison.get("reward_mean") or {}
+        if _finite_or_none(reward_mean.get("mean_delta")) is not None:
+            scalars["eval/delta_mean"] = reward_mean["mean_delta"]
+        ci = comparison.get("bootstrap_ci") or {}
+        if _finite_or_none(ci.get("lower")) is not None:
+            scalars["eval/delta_ci_low"] = ci["lower"]
+        if _finite_or_none(ci.get("upper")) is not None:
+            scalars["eval/delta_ci_high"] = ci["upper"]
+    return scalars

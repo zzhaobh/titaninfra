@@ -25,7 +25,7 @@ from titaninfra.engine._pretrain_helpers import (
     validate_initial_checkpoint,
 )
 from titaninfra.utils.resume import resolve_checkpoint_config
-from titaninfra.utils.wandb import save_wandb_run_id, setup_wandb_env
+from titaninfra.utils.wandb import setup_wandb_env
 
 if TYPE_CHECKING:
     from titaninfra.trainer import TrainResult
@@ -54,12 +54,29 @@ def _infer_stage(streams) -> str:
 
 
 def run_train(
+    model_config, train_config, streams: list, hf_ckpt_path: str | None = None,
+    task_name: str | None = None, _batch_validator=None,
+) -> "TrainResult":
+    from torchtitan.observability.logging import init_logger
+
+    from titaninfra.monitoring.ordinary import OrdinaryRunOutput
+
+    init_logger()
+    with OrdinaryRunOutput(model_config, train_config, streams, stage=_infer_stage(streams),
+                           hf_ckpt_path=hf_ckpt_path, task_name=task_name) as output:
+        return _run_train(model_config, train_config, streams, hf_ckpt_path, task_name,
+                          _batch_validator=_batch_validator, _run_output=output)
+
+
+def _run_train(
     model_config,
     train_config,
     streams: list,
     hf_ckpt_path: str | None = None,
     task_name: str | None = None,
     _batch_validator=None,
+    *,
+    _run_output,
 ) -> "TrainResult":
     """Run train."""
     #
@@ -83,9 +100,6 @@ def run_train(
                     _os.remove(_os.path.join(_shm_dir, _name))
                 except OSError:
                     pass
-
-    from torchtitan.observability.logging import init_logger
-    init_logger()
 
     try:
         import torchtitan.trainer  # noqa: F401  # gate: verify torchtitan importable
@@ -212,8 +226,15 @@ def run_train(
     )
     validate_initial_checkpoint(ckpt_setup)
 
-    is_resume = ckpt_setup.initial_load_path is not None and not ckpt_setup.initial_load_in_hf
-    setup_wandb_env(train_config, dump_folder=dump_folder, is_resume=is_resume)
+    is_resume = bool(train_config.resume_from) or (
+        ckpt_setup.initial_load_path is not None and not ckpt_setup.initial_load_in_hf
+    )
+    setup_wandb_env(train_config, dump_folder=dump_folder, is_resume=is_resume,
+                    resume_folders=tuple(path for path in (
+                        ckpt_setup.initial_load_path, ckpt_subdir, train_config.resume_from,
+                        str(Path(train_config.resume_from).parent) if train_config.resume_from else None,
+                    ) if path) + _run_output.resume_folders)
+    _run_output.checkpoint(ckpt_setup)
 
     dataloader_cfg, validator_cfg = build_dataloader(
         streams,
@@ -234,6 +255,7 @@ def run_train(
         ckpt_setup=ckpt_setup,
         ckpt_dir=ckpt_subdir,
         build_quantization_config_fn=_build_quantization_config,
+        run_paths=_run_output.paths,
     )
 
     logger.info(
@@ -242,6 +264,15 @@ def run_train(
     )
 
     trainer = TitanInfraTrainer(trainer_cfg)
+    _run_output.trainer = trainer
+    trainer.engine.checkpointer.event_observer = _run_output.observe_checkpoint
+    if hasattr(trainer.engine, 'model_parts'):
+        from titaninfra.monitoring.evidence import bind_engine_evidence
+
+        bind_engine_evidence(_run_output, trainer.engine)
+        _run_output.stack.callback(_run_output.checkpoint_evidence.deactivate)
+    if hasattr(trainer, 'metrics_processor'):
+        _run_output.connect_metrics()
 
     if _batch_validator is not None:
         trainer._batch_validator = _batch_validator
@@ -319,7 +350,8 @@ def run_train(
 
     build_and_inject_data_metrics(trainer, train_config, streams, model_config=model_config)
 
-    save_wandb_run_id(dump_folder)
+    if train_config.enable_wandb:
+        _run_output.record_wandb()
 
     from titaninfra.profiling import install_op_region_hooks
     if train_config.enable_profiling:
@@ -341,9 +373,8 @@ def run_train(
 
     trainer.train()
 
-    save_wandb_run_id(dump_folder)
-
-    trainer.close()
+    if train_config.enable_wandb:
+        _run_output.record_wandb()
 
     from titaninfra.trainer import TrainResult
     return TrainResult(

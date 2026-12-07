@@ -30,8 +30,8 @@ Runtime seam (deliberately narrow):
 
 Run artifacts (all local, no network):
 
-* ``run_dir`` — one fresh directory directly under
-  ``config.train.dump_folder``, distinct from ``ckpt_dir``
+* ``run_dir`` — a fresh absolute attempt directory under the shared logging
+  root (by default ``config.train.dump_folder/logs/rl``), distinct from ``ckpt_dir``
   (``config.train.ckpt_subdir``), holding:
 * ``resolved_config.json`` — the full ``RLConfig.model_dump()`` plus a
   ``"sha256"`` key: the hex digest of
@@ -116,13 +116,10 @@ artifacts stay inside ``run_dir``; nothing touches the network.
 from __future__ import annotations
 
 import dataclasses
-import hashlib
 import importlib
 import json
 import logging
 import math
-import os
-import time
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
@@ -189,7 +186,7 @@ class RLResult:
         )
 
 
-def _default_runtime_factory(config: RLConfig, hf_ckpt_path: str | None) -> Any:
+def _default_runtime_factory(config: RLConfig, hf_ckpt_path: str | None, *, run_identity=None) -> Any:
     """Build the real Monarch-backed RL runtime.
 
     Imported lazily inside the function body so this module — and the whole
@@ -198,7 +195,9 @@ def _default_runtime_factory(config: RLConfig, hf_ckpt_path: str | None) -> Any:
     """
     from titaninfra.rl.runtime.monarch import build_runtime
 
-    return build_runtime(config, hf_ckpt_path)
+    if run_identity is None:
+        return build_runtime(config, hf_ckpt_path)
+    return build_runtime(config, hf_ckpt_path, run_identity=run_identity)
 
 
 _FRESH_INITIAL_STATE: dict[str, Any] = {
@@ -718,11 +717,18 @@ class _FixedEvaluator:
     in controller-compatible batches through
     ``runtime.run_rollout_test(samples, include_groups=True)`` and validates
     the result loudly (COMMITTED at exactly the evaluated version, count and
-    reward closure, raw rollout groups whose identities match the batch).
-    The first evaluation keeps its raw :func:`rollout_json_records` in
-    memory as the pairing baseline; every later evaluation adds a
-    ``comparison`` block from :func:`paired_prompt_metrics`. Records land in
-    ``self.records`` for the manifest; raw records never do.
+    group/rollout structure closure, raw rollout groups whose identities
+    match the batch, every present reward finite). Non-scoreable evaluation
+    rollouts — parse/infrastructure failures, legitimate model behavior —
+    carry no reward, exactly like training rollouts: the record reports the
+    honest ``scored_rewards``/``expected_rewards`` counts, per-group means
+    cover the scored subset (``None`` for a zero-scored group), and an
+    all-non-scoreable evaluation fails as no evidence. The first evaluation
+    keeps its raw :func:`rollout_json_records` in memory as the pairing
+    baseline; every later evaluation adds a ``comparison`` block from
+    :func:`paired_prompt_metrics` (samples without a scored reward at either
+    endpoint drop out of the pairing, per that function's contract).
+    Records land in ``self.records`` for the manifest; raw records never do.
     """
 
     def __init__(self, config: RLConfig, runtime: Any, snapshot: tuple[Sample, ...]) -> None:
@@ -768,6 +774,7 @@ class _FixedEvaluator:
         prompts_per_batch = self._algorithm.num_prompts_per_step
         group_size = self._algorithm.group_size
         expected_slots = group_size * prompts_per_batch
+        scored_rewards = 0
         groups: list[RolloutGroup] = []
         for start in range(0, len(self._snapshot), prompts_per_batch):
             batch = self._snapshot[start : start + prompts_per_batch]
@@ -837,12 +844,6 @@ class _FixedEvaluator:
                 for values in result.rewards.values()
                 for value in values
             ]
-            if len(reward_values) != expected_slots:
-                raise ValueError(
-                    f"RL evaluation at policy version {version} carried "
-                    f"{len(reward_values)} rewards, expected {expected_slots}; "
-                    "missing rewards cannot be treated as evaluation evidence"
-                )
             for value in reward_values:
                 if (
                     isinstance(value, bool)
@@ -853,7 +854,14 @@ class _FixedEvaluator:
                         f"RL evaluation at policy version {version} produced "
                         f"a non-finite reward: {value!r}"
                     )
+            scored_rewards += len(reward_values)
             groups.extend(batch_groups)
+        if scored_rewards == 0:
+            raise ValueError(
+                f"RL evaluation at policy version {version} carried no scored "
+                "rollout at all; an all-non-scoreable evaluation is not "
+                "evaluation evidence"
+            )
         summary = summarize_rollout_groups(groups)
         raw_records = rollout_json_records(groups, record_artifacts=self._record_artifacts)
         record: dict[str, Any] = {
@@ -865,6 +873,8 @@ class _FixedEvaluator:
                 group["sample_id"]: group["mean"]
                 for group in summary["rewards"]["per_group"]
             },
+            "scored_rewards": scored_rewards,
+            "expected_rewards": self._algorithm.group_size * len(self._snapshot),
             "summary": summary,
         }
         if self._baseline is None:
@@ -1057,8 +1067,61 @@ class RLTrainer:
         self._config = config
         self._hf_ckpt_path = hf_ckpt_path
         self._runtime_factory = runtime_factory or _default_runtime_factory
+        self._uses_default_runtime = runtime_factory is None
 
     def run(self) -> RLResult:
+        import copy
+
+        invocation = copy.copy(self)
+        invocation._config = self._config.model_copy(deep=True)
+        return invocation._run_with_output()
+
+    def _run_with_output(self) -> RLResult:
+        """Initialize driver evidence before provisioning, then run the existing transaction loop."""
+        import sys
+
+        from titaninfra.monitoring.output import RunOutput
+        from titaninfra.rl.lineage import restore_logging_lineage
+
+        restore_logging_lineage(self._config.train)
+        exporter = None
+        try:
+            with RunOutput(self._config.train, self._config.model_dump, inferred_task="rl", role="driver",
+                           hf_ckpt_path=self._hf_ckpt_path, rank=0) as output:
+                from titaninfra.rl.metrics_export import build_rl_metrics_exporter
+
+                exporter = build_rl_metrics_exporter(self._config, output)
+                return self._run(output, exporter)
+        finally:
+            # RunOutput.__exit__ has already closed the runtime (exactly
+            # once) by the time this runs, so the exporter always closes
+            # after the runtime. A close failure with no in-flight primary
+            # must not leave the run claiming "completed": the failed status
+            # and a failure artifact are persisted before the original close
+            # error propagates. With a primary, the close error is demoted
+            # to a guarded warning and never replaces it.
+            if exporter is not None:
+                in_flight = sys.exc_info()[0] is not None
+                try:
+                    exporter.close()
+                except BaseException as close_error:
+                    if not in_flight:
+                        output.state["status"] = "failed"
+                        try:
+                            output.failure(close_error)
+                        except BaseException:
+                            pass
+                        try:
+                            output.persist()
+                        except BaseException:
+                            pass
+                        raise
+                    try:
+                        logger.warning("rl metrics exporter close failed", exc_info=True)
+                    except BaseException:
+                        pass
+
+    def _run(self, output, exporter) -> RLResult:
         """Run the RL loop and return the run result.
 
         Exactly one ``runtime_factory`` call; the runtime's ``initial_state``
@@ -1094,7 +1157,7 @@ class RLTrainer:
         (``accepted + excluded + pending == group_size *
         num_prompts_per_step``); a malformed one is a loud contract error.
         Writes ``resolved_config.json`` and ``manifest.json`` under a
-        fresh ``run_dir`` below ``train.dump_folder``. With
+        fresh absolute attempt ``run_dir`` below the configured logging root. With
         ``config.evaluation`` set (synchronous schedules only — the pipeline
         rejects it at config validation), fixed-sample evaluations run
         before training (``before_training``), at ``interval`` boundaries
@@ -1104,12 +1167,20 @@ class RLTrainer:
         include_groups=True)`` and lands in the manifest ``evaluations``
         list, and a failed evaluation aborts the run loud. With
         ``config.diagnostics.record_rollouts=True``, every training step's
-        raw rollout records append to ``run_dir/rollouts.jsonl``.
+        raw rollout records append to ``run_dir/rollouts.jsonl``. The
+        driver-owned ``exporter`` (built before provisioning) projects every
+        recorded step and evaluation to the attempt's ``metrics.jsonl``
+        journal plus the TensorBoard/offline-W&B scalar sinks: durable
+        optimizer commits on ``trainer/step``, every executed step on
+        ``rl/step_serial``, evaluations on ``eval/policy_version`` — empty
+        and failed steps never fabricate a training commit.
         """
         config = self._config
         train = config.train
-        runtime = self._runtime_factory(config, self._hf_ckpt_path)
-        run_dir: Path | None = None
+        runtime = None
+        run_dir = output.paths.attempt_root
+        digest = output.state["resolved_config_sha256"]
+        rollout_test_record: dict[str, Any] | None = None
         step_index = -1
         failure_recorded = False
         step_records: list[dict[str, Any]] = []
@@ -1120,6 +1191,13 @@ class RLTrainer:
         evaluator: _FixedEvaluator | None = None
         samples: tuple[Sample, ...] = ()
         try:
+            if self._uses_default_runtime:
+                runtime = self._runtime_factory(config, self._hf_ckpt_path, run_identity=output.identity)
+            else:
+                runtime = self._runtime_factory(config, self._hf_ckpt_path)
+            output.resource = runtime
+            output.state["runtime"] = "initialized"
+            output.persist()
             initial_state = _validated_initial_state(
                 getattr(runtime, "initial_state", None), train.steps
             )
@@ -1129,8 +1207,6 @@ class RLTrainer:
             # Step indexes continue from the persisted serial: the first new
             # call lands at index step_serial.
             step_index = initial_state["step_serial"] - 1
-            run_dir = self._prepare_run_dir(train)
-            digest = self._write_resolved_config(config, run_dir)
             logger.info(
                 "RL run starting: run_dir=%s steps=%d initial_policy_version=%d "
                 "initial_data_cursor=%d global_batch_size=%d "
@@ -1183,6 +1259,34 @@ class RLTrainer:
                             "error": str(exc),
                         }
                         raise
+            def run_evaluation(version: int) -> None:
+                """Evaluate ``version`` and export the new manifest records.
+
+                The exporter sees every record the evaluator appended —
+                including a failed record on the raising path — exactly once.
+                When the evaluation itself failed (the primary exception),
+                a secondary export error is demoted to a warning so it never
+                replaces the primary failure.
+                """
+                before = len(evaluator.records)
+                try:
+                    evaluator.run(version)
+                except BaseException:
+                    for record in evaluator.records[before:]:
+                        try:
+                            exporter.export_evaluation(record)
+                        except BaseException:
+                            # The evaluation failure is the primary: a
+                            # secondary export error (and even a failing
+                            # warning) must never replace it.
+                            try:
+                                logger.warning("rl evaluation export failed", exc_info=True)
+                            except BaseException:
+                                pass
+                    raise
+                for record in evaluator.records[before:]:
+                    exporter.export_evaluation(record)
+
             if config.evaluation is not None:
                 # Fixed evaluation: its own dataset iterator snapshots the
                 # fixed prompts (never the training iterator), independent of
@@ -1194,7 +1298,7 @@ class RLTrainer:
                     # The initial version is evaluated before the first
                     # optimizer update; on an already-complete resume the
                     # post-loop final evaluation dedups against this one.
-                    evaluator.run(initial_version)
+                    run_evaluation(initial_version)
             record_rollouts = config.diagnostics.record_rollouts
             expected_slots = (
                 config.algorithm.group_size * config.algorithm.num_prompts_per_step
@@ -1260,6 +1364,10 @@ class RLTrainer:
                     )
                 for key in totals:
                     totals[key] += getattr(step_result, key)
+                # Export after the step is fully recorded: pipeline steps
+                # reach here only after the durable checkpoint wait, so the
+                # exporter never reports a commit that is not durable.
+                exporter.export_step(serial=index, result=step_result)
                 return step_result
 
             max_empty = config.schedule.max_consecutive_empty_steps
@@ -1627,7 +1735,7 @@ class RLTrainer:
                     ):
                         # A real optimizer update reached an interval
                         # boundary: evaluate the freshly committed version.
-                        evaluator.run(step_result.committed_version)
+                        run_evaluation(step_result.committed_version)
                 else:
                     note_empty_step(step_index, step_result)
             final_policy_version = (
@@ -1639,7 +1747,7 @@ class RLTrainer:
             ):
                 # Normal completion: the final version is evaluated once if
                 # no evaluation just covered it. Failed runs never reach this.
-                evaluator.run(final_policy_version)
+                run_evaluation(final_policy_version)
             manifest_path = _write_manifest(
                 config,
                 run_dir,
@@ -1669,15 +1777,22 @@ class RLTrainer:
                 manifest_path=str(manifest_path),
                 final_policy_version=final_policy_version,
             )
-        except Exception as exc:
+        except BaseException as exc:
             if not failure_recorded:
                 index = step_index if step_index >= 0 else 0
                 failures.append({"index": index, "error": str(exc)})
-                if step_index >= 0 and not (evaluator is not None and evaluator.failed):
+                if (
+                    step_index >= 0
+                    and not (evaluator is not None and evaluator.failed)
+                    and not (step_records and step_records[-1]["index"] == step_index)
+                ):
                     # The step that raised externally still counts as an
                     # executed, failed step so the manifest stays closed. An
                     # evaluation failure is run-level evidence only: the
-                    # executed steps stay recorded as they actually were.
+                    # executed steps stay recorded as they actually were. A
+                    # step already recorded at this index (e.g. a committed
+                    # step whose metrics export then failed) is never
+                    # duplicated as a synthetic failed record.
                     last_version = (
                         step_records[-1]["committed_version"]
                         if step_records
@@ -1722,31 +1837,12 @@ class RLTrainer:
                         rollout_test_record,
                         evaluator.records if evaluator is not None else None,
                     )
-                except Exception:
-                    logger.exception("failed to write RL run manifest for %s", run_dir)
+                except BaseException:
+                    try:
+                        logger.exception("failed to write RL run manifest for %s", run_dir)
+                    except BaseException:
+                        pass
             raise
-        finally:
-            runtime.close()
-
-    @staticmethod
-    def _prepare_run_dir(train: Any) -> Path:
-        run_id = f"rl_run_{time.strftime('%Y%m%d_%H%M%S')}_{time.time_ns()}_{os.getpid()}"
-        run_dir = Path(train.dump_folder) / run_id
-        run_dir.mkdir(parents=True, exist_ok=False)
-        return run_dir
-
-    @staticmethod
-    def _write_resolved_config(config: RLConfig, run_dir: Path) -> str:
-        resolved = config.model_dump()
-        digest = hashlib.sha256(
-            json.dumps(resolved, sort_keys=True).encode("utf-8")
-        ).hexdigest()
-        payload = {**resolved, "sha256": digest}
-        (run_dir / "resolved_config.json").write_text(
-            json.dumps(payload, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
-        return digest
 
 
 def _write_manifest(

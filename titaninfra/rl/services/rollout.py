@@ -83,6 +83,7 @@ import dataclasses
 import logging
 from typing import Any
 
+from titaninfra.monitoring.resources import observed
 from titaninfra.rl.config import MessageEnvironmentConfig
 from titaninfra.rl.environments.function import FunctionEnvConfig, run_function_rollout
 from titaninfra.rl.environments.message import MessageRolloutConfig, run_message_rollout
@@ -168,6 +169,7 @@ class RolloutService:
         self._request_serial = 0
         self._inflight_request_ids: set[str] = set()
 
+    @observed("rollout.group")
     async def run_group(
         self,
         sample: Any,

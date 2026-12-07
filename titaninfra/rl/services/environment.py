@@ -31,6 +31,7 @@ import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from titaninfra.monitoring.resources import observe_event, observed
 from titaninfra.rl.environments.actor import EnvRemoteError
 from titaninfra.rl.environments.message import EnvInit, EnvStep, Message, MessageEnv
 from titaninfra.rl.services.worker_logging import configure_worker_logging
@@ -42,6 +43,9 @@ logger = logging.getLogger(__name__)
 
 
 def _error_envelope(exc: Exception) -> EnvRemoteError:
+    if isinstance(exc, TimeoutError):
+        observe_event(event="environment", timeout_count=1, timeout_scope="environment_operation",
+                      status="timeout", error_type=type(exc).__name__)
     kind = "value_error" if isinstance(exc, ValueError) else "error"
     return EnvRemoteError(kind=kind, type_name=type(exc).__name__, message=str(exc))
 
@@ -74,6 +78,7 @@ class EnvironmentSessionService:
         configure_worker_logging(logger)
         logger.info("rl_env ready pid=%d", os.getpid())
 
+    @observed("env.start_session")
     async def start_session(
         self, session_id: str, env_input: Sample
     ) -> EnvInit | EnvRemoteError:
@@ -112,6 +117,7 @@ class EnvironmentSessionService:
         logger.info("rl_env started session=%s pid=%d", session_id, os.getpid())
         return result
 
+    @observed("env.step_session")
     async def step_session(
         self, session_id: str, assistant_message: Message
     ) -> EnvStep | EnvRemoteError:
@@ -152,6 +158,7 @@ class EnvironmentSessionService:
             except Exception as exc:
                 return _error_envelope(exc)
 
+    @observed("env.close_session")
     async def close_session(self, session_id: str) -> EnvRemoteError | None:
         """Close one session; unknown IDs are an idempotent no-op.
 

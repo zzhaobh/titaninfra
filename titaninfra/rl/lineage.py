@@ -1,0 +1,57 @@
+import json
+import logging
+from collections.abc import Mapping
+from pathlib import Path
+
+from titaninfra.monitoring.config import validate_run_id
+
+logger = logging.getLogger(__name__)
+
+
+def validate_logging_lineage(lineage):
+    if not isinstance(lineage, Mapping):
+        raise ValueError("logging_lineage must be a mapping")
+    if set(lineage) != {"run_id", "attempt", "wandb_run_id"}:
+        raise ValueError("logging_lineage must contain exactly run_id, attempt, and wandb_run_id")
+    try:
+        validate_run_id(lineage.get("run_id"))
+    except ValueError as error:
+        raise ValueError(f"logging_lineage.run_id: {error}") from error
+    attempt = lineage.get("attempt")
+    if type(attempt) is not int or attempt < 1:
+        raise ValueError("logging_lineage.attempt must be a positive integer")
+    wandb_id = lineage.get("wandb_run_id")
+    if wandb_id is not None and (not isinstance(wandb_id, str) or not wandb_id.strip()):
+        raise ValueError("logging_lineage.wandb_run_id must be a nonempty string or null")
+
+
+def restore_logging_lineage(train):
+    if not train.resume_from:
+        return
+    from titaninfra.utils.resume import _find_latest_step, _list_checkpoints, _resolve_resume_parent
+
+    parent = Path(_resolve_resume_parent(train.resume_from))
+    steps = _list_checkpoints(str(parent))
+    if not steps:
+        logger.debug("RL resume has no checkpoint logging lineage at %s", parent)
+        return
+    path = parent / _find_latest_step(steps) / "rl_state.json"
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        logger.debug("RL resume has no checkpoint logging lineage at %s", path)
+        return
+    if not isinstance(state, dict):
+        raise ValueError(f"committed sidecar {path} must hold a JSON object")
+    if "logging_lineage" not in state:
+        logger.debug("RL resume checkpoint has no logging lineage: %s; retaining configured defaults", path)
+        return
+    lineage = state["logging_lineage"]
+    validate_logging_lineage(lineage)
+    if train.logging.run_id is None:
+        train.logging.run_id = lineage["run_id"]
+        logger.info("Restored RL logging run_id=%s from checkpoint lineage", lineage["run_id"])
+    if train.wandb_run_id is None and lineage.get("wandb_run_id") is not None:
+        train.wandb_run_id = lineage["wandb_run_id"]
+    if lineage.get("wandb_run_id") is None:
+        logger.debug("RL checkpoint lineage has no W&B run id: %s", path)

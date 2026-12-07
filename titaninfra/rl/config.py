@@ -807,29 +807,22 @@ class ActorEnvironmentConfig(MessageEnvironmentConfig):
     instead of inside the rollout worker. R3 expert replay composes with
     this arm on the synchronous schedule exactly like the inline message
     arm (per-turn captures stitch into one continuous routing array); the
-    pipelined schedule stays a loud configuration error, as do the RLGym
-    actor paths below. ``workers`` is a required strict
-    positive integer (``Field(strict=True, ge=1)``): the key keeps the arms
-    disjoint under dict validation — an inline dump never carries it and
-    cannot validate as actor, while an actor dump carries it and the
-    extra-forbidden inline classes reject it — and it bounds the dedicated
-    environment mesh. Strictness is explicit: pydantic's lax int coercion
-    would silently accept ``True``/``1.0``/``"1"``, so only actual integers
-    are admitted. The project RLGym dataset/factory paths are rejected
-    loudly — RLGym actor mode is not supported yet.
+    pipelined schedule stays a loud configuration error. ``workers`` is a
+    required strict positive integer (``Field(strict=True, ge=1)``): the key
+    keeps the arms disjoint under dict validation — an inline dump never
+    carries it and cannot validate as actor, while an actor dump carries it
+    and the extra-forbidden inline classes reject it — and it bounds the
+    dedicated environment mesh. Strictness is explicit: pydantic's lax int
+    coercion would silently accept ``True``/``1.0``/``"1"``, so only actual
+    integers are admitted. The project RLGym dataset/factory paths are
+    admitted on this arm exactly like any other trusted message environment:
+    the gym ``MessageEnv`` runs behind the environment-actor session service
+    unchanged, and the root :class:`RLConfig` enforces the RLGym derived
+    invariants (canonical ``dataset_kwargs``, ``gym.size ==
+    algorithm.num_prompts_per_step``) here just as on the typed arm.
     """
 
     workers: int = Field(strict=True, ge=1)
-
-    @model_validator(mode="after")
-    def _reject_rlgym_actor_paths(self) -> ActorEnvironmentConfig:
-        if self.dataset == RL_GYM_DATASET_PATH or self.factory == RL_GYM_FACTORY_PATH:
-            raise ValueError(
-                "RLGym actor environment is not supported: the actor arm "
-                "schedules only message environments, got "
-                f"dataset={self.dataset!r}, factory={self.factory!r}"
-            )
-        return self
 
 
 class RLGymEnvironmentConfig(MessageEnvironmentConfig):
@@ -921,7 +914,11 @@ class RLConfig(BaseModel):
     :class:`RLGymEnvironmentConfig` (project-owned gym tasks with pinned
     dataset/factory import paths, ``dataset_mode="fixed_batch"``, the
     serialized ``gym`` as the sole ``dataset_kwargs`` source and
-    ``gym.size == algorithm.num_prompts_per_step``), the fixed-batch
+    ``gym.size == algorithm.num_prompts_per_step``; the same RLGym
+    invariants are enforced at the root whenever the pinned RLGym
+    dataset/factory paths appear, whichever union arm the payload resolved
+    to, so a hand-written message/actor payload cannot bypass them), the
+    fixed-batch
     :class:`IFEnvironmentConfig` (instruction-following gym tasks with pinned
     dataset/factory import paths, ``dataset_mode="fixed_batch"``, the
     serialized ``gym`` as the sole ``dataset_kwargs`` source, ``max_turns``
@@ -932,7 +929,9 @@ class RLConfig(BaseModel):
     payload cannot bypass them) or the CPU-actor
     :class:`ActorEnvironmentConfig` (a bounded multi-turn message environment
     with a required ``workers >= 1`` opt-in whose sessions run on a dedicated
-    CPU actor mesh); the recipe validator applies each branch's
+    CPU actor mesh; the pinned RLGym paths are admitted here under the same
+    root invariants, so the gym ``MessageEnv`` runs behind the environment
+    actor unchanged); the recipe validator applies each branch's
     rollout-budget and compatibility rules.
     ``evaluation`` and ``diagnostics`` default to ``None`` /
     :class:`DiagnosticsConfig` respectively, so legacy recipes need no new
@@ -1290,16 +1289,38 @@ class RLConfig(BaseModel):
             )
         if not self.environment.dataset:
             raise ValueError("environment.dataset must be a nonempty trusted import path")
-        if (
-            isinstance(self.environment, RLGymEnvironmentConfig)
-            and self.environment.gym.size != self.algorithm.num_prompts_per_step
-        ):
-            raise ValueError(
-                "environment.gym.size must equal algorithm.num_prompts_per_step "
-                "for the pinned fixed_batch RL gym; use stream scheduling separately "
-                f"({self.environment.gym.size} != {self.algorithm.num_prompts_per_step})"
-            )
         environment_factory = getattr(self.environment, "factory", None)
+        if self.environment.dataset == RL_GYM_DATASET_PATH or environment_factory == RL_GYM_FACTORY_PATH:
+            if self.environment.dataset_mode != "fixed_batch":
+                raise ValueError("environment.dataset_mode must be fixed_batch for the pinned RL gym")
+            # The RLGym pinned paths carry derived invariants no matter which
+            # union arm the payload resolved to (RLGymEnvironmentConfig, plain
+            # MessageEnvironmentConfig or ActorEnvironmentConfig): the
+            # dataset_kwargs must be exactly the canonical RLGymConfig
+            # serialization and gym.size must equal num_prompts_per_step. A
+            # hand-written payload can never bypass them through union
+            # fallback. Legacy titaninfra.rl.rl_gym paths already normalized
+            # to the canonical home in the field validators above.
+            try:
+                rl_gym = RLGymConfig.model_validate(self.environment.dataset_kwargs)
+            except ValidationError as exc:
+                raise ValueError(
+                    "environment with RLGym dataset/factory paths must carry the "
+                    "serialized RLGymConfig as environment.dataset_kwargs; got "
+                    f"{self.environment.dataset_kwargs!r}"
+                ) from exc
+            if self.environment.dataset_kwargs != rl_gym.model_dump(mode="json"):
+                raise ValueError(
+                    "environment.dataset_kwargs for the RL gym must be exactly the "
+                    "canonical RLGymConfig serialization (the sole derived task "
+                    f"configuration); got {self.environment.dataset_kwargs!r}"
+                )
+            if rl_gym.size != self.algorithm.num_prompts_per_step:
+                raise ValueError(
+                    "environment.gym.size must equal algorithm.num_prompts_per_step "
+                    "for the pinned fixed_batch RL gym; use stream scheduling separately "
+                    f"({rl_gym.size} != {self.algorithm.num_prompts_per_step})"
+                )
         if self.environment.dataset == IF_DATASET_PATH or environment_factory == IF_FACTORY_PATH:
             # The IF pinned paths carry derived invariants no matter which
             # union arm the payload resolved to (IFEnvironmentConfig, plain

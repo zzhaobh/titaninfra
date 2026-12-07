@@ -63,15 +63,17 @@ def _extended_kineto_profiler_cls():
     return ExtendedKinetoTraceProfiler
 
 
-def build_profiler_config(train_config):
-    """Translate TrainConfig fields into upstream's per-tool Profiler.Config."""
+def build_profiler_config(train_config, *, run_paths=None):
+    """Translate per-tool configs, optionally binding their paths to one attempt."""
     from torchtitan.observability.profiler import MemorySnapshotProfiler, Profiler
 
     trace = None
     if train_config.enable_profiling:
         trace_cls = _extended_kineto_profiler_cls()
         trace = trace_cls.Config(
-            save_folder=train_config.profile_export_dir,
+            save_folder=(
+                str(run_paths.profiles / "traces") if run_paths is not None else train_config.profile_export_dir
+            ),
             freq=train_config.profile_freq,
             warmup=train_config.profile_warmup,
             active=train_config.profile_active,
@@ -83,7 +85,10 @@ def build_profiler_config(train_config):
     # Memory snapshots remain independently switchable, matching the previous
     # titaninfra contract and upstream's new per-tool ownership model.
     memory_snapshot = (
-        MemorySnapshotProfiler.Config(freq=train_config.profile_freq)
+        MemorySnapshotProfiler.Config(
+            freq=train_config.profile_freq,
+            **({"save_folder": str(run_paths.profiles / "memory")} if run_paths is not None else {}),
+        )
         if train_config.profile_memory
         else None
     )

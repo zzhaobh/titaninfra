@@ -80,6 +80,7 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
+from titaninfra.monitoring.lifecycle import RunIdentity
 from titaninfra.rl.backends.vllm.config import DEFAULT_SERVER_MAX_MODEL_LEN
 from titaninfra.rl.config import (
     ActorEnvironmentConfig,
@@ -331,6 +332,7 @@ class TrainerServiceFactory:
 
     config: RLConfig
     hf_ckpt_path: str
+    run_identity: RunIdentity | None = None
 
     def __post_init__(self) -> None:
         _require_ckpt_path(self.hf_ckpt_path)
@@ -497,6 +499,7 @@ class RolloutServiceFactory:
 
     config: RLConfig
     hf_ckpt_path: str
+    run_identity: RunIdentity | None = None
 
     def __post_init__(self) -> None:
         _require_ckpt_path(self.hf_ckpt_path)
@@ -584,6 +587,7 @@ class EnvironmentActorFactory:
     """
 
     config: RLConfig
+    run_identity: RunIdentity | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.config.environment, ActorEnvironmentConfig):
@@ -629,6 +633,9 @@ class GeneratorServiceFactory:
     server_port: int
     server_env: tuple[tuple[str, str], ...] = ()
     expert_replay: ExpertReplayConfig | None = None
+    run_identity: RunIdentity | None = None
+    replica_index: int | None = None
+    monitor_config: Any = None
 
     def __post_init__(self) -> None:
         _require_ckpt_path(self.hf_ckpt_path)
@@ -1048,11 +1055,15 @@ class MonarchRuntime:
         setup_elastic_env: Callable[[Any], Awaitable[None]] | None = None,
         controller_factory: Callable[[Any, Any, Any, Any], Any] | None = None,
         loop: Any | None = None,
+        run_identity: RunIdentity | None = None,
     ) -> None:
         if not isinstance(config, RLConfig):
             raise TypeError(f"MonarchRuntime expects an RLConfig recipe, got {type(config).__name__}")
         if hf_ckpt_path is not None and not isinstance(hf_ckpt_path, str):
             raise TypeError(f"hf_ckpt_path must be a string or None, got {hf_ckpt_path!r}")
+        if run_identity is not None and not isinstance(run_identity, RunIdentity):
+            raise TypeError("run_identity must be a RunIdentity or None")
+        self._run_identity = run_identity
         self._config = config
         self._hf_ckpt_path = hf_ckpt_path
         # Explicit device plan: the keyword seam wins over the recipe's
@@ -1114,6 +1125,10 @@ class MonarchRuntime:
             raise
 
     # -- synchronous facade -------------------------------------------------
+
+    @property
+    def run_identity(self) -> RunIdentity | None:
+        return self._run_identity
 
     @property
     def initial_state(self) -> dict[str, Any]:
@@ -1316,8 +1331,9 @@ class MonarchRuntime:
 
         self._phase = "spawning actors"
         ckpt_path = _require_ckpt_path(self._hf_ckpt_path)
+        identity_kwargs = {"run_identity": self._run_identity} if self._run_identity is not None else {}
         self._trainer_actor = self._trainer_mesh.spawn(
-            "trainer", TrainerActor, TrainerServiceFactory(config, ckpt_path)
+            "trainer", TrainerActor, TrainerServiceFactory(config, ckpt_path, **identity_kwargs)
         )
         for index, mesh in enumerate(self._generator_meshes):
             name = "generator" if len(self._generator_meshes) == 1 else f"generator_{index}"
@@ -1331,11 +1347,13 @@ class MonarchRuntime:
                 server_port=port,
                 server_env=env,
                 expert_replay=config.algorithm.expert_replay,
+                **({**identity_kwargs, "replica_index": index,
+                    "monitor_config": config.train.logging.resources} if identity_kwargs else {}),
             )
             self._generator_actors.append(mesh.spawn(name, GeneratorActor, factory))
         if actor_environment:
             self._environment_actor = self._environment_mesh.spawn(
-                "environment", EnvironmentActor, EnvironmentActorFactory(config)
+                "environment", EnvironmentActor, EnvironmentActorFactory(config, **identity_kwargs)
             )
         rollout_spawn_kwargs: dict[str, Any] = {
             "generator": (
@@ -1355,7 +1373,7 @@ class MonarchRuntime:
             self._rollout_mesh.spawn(
                 "rollout_worker",
                 RolloutWorkerActor,
-                RolloutServiceFactory(config, ckpt_path),
+                RolloutServiceFactory(config, ckpt_path, **identity_kwargs),
                 **rollout_spawn_kwargs,
             )
         )

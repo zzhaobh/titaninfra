@@ -139,7 +139,10 @@ layer counts, or architecture switches.
   with five typed per-task configs (`arithmetic`, `search`,
   `decimal_arithmetic`, `leg_counting`, `word_sorting`). Tasks are generated
   programmatically from a seed — no external registry, download, or LLM judge.
-  `gym.size` must equal `algorithm.num_prompts_per_step`.
+  `gym.size` must equal `algorithm.num_prompts_per_step`. These invariants
+  follow the pinned gym dataset/factory paths onto every environment arm
+  (typed, plain message, or actor), so a hand-written payload cannot bypass
+  them through union fallback.
 - **IF gym** (`IFEnvironmentConfig`): deterministic instruction-following
   tasks; see the dedicated section below.
 - **Environment actor** (`ActorEnvironmentConfig`): an explicit opt-in
@@ -147,7 +150,38 @@ layer counts, or architecture switches.
   CPU actor mesh instead of inline in the rollout worker. Environment
   lifecycle, timeouts, cancellation, and idempotent close are managed per
   session; the trainer GPUs are never consumed. The default remains inline
-  with zero env mesh. RLGym paths are rejected on the actor arm.
+  with zero env mesh. The pinned RLGym paths are admitted on this arm under
+  the same root invariants as the typed arm, so the gym's `MessageEnv` runs
+  behind the environment actor with one fresh environment per sibling. The
+  model-agnostic construction (no model-specific names):
+
+  ```python
+  from titaninfra.rl import ActorEnvironmentConfig
+  from titaninfra.rl.gym import (
+      RL_GYM_DATASET_PATH,
+      RL_GYM_FACTORY_PATH,
+      RLGymConfig,
+  )
+
+  gym = RLGymConfig(size=8)  # size must equal algorithm.num_prompts_per_step
+  environment = ActorEnvironmentConfig(
+      dataset=RL_GYM_DATASET_PATH,
+      factory=RL_GYM_FACTORY_PATH,
+      dataset_mode="fixed_batch",  # reuse the fixed gym samples every update
+      dataset_kwargs=gym.model_dump(mode="json"),
+      max_context_tokens=1024,
+      workers=2,
+  )
+  ```
+
+  This combination is validated on a real GPU dev node run (2026-12-06): a mixed
+  `arithmetic` (two-turn calculator tool) + `word_sorting` (single-turn
+  direct) gym on two environment workers passed two real updates — every
+  environment session stayed pinned to one worker PID, all 32 sessions
+  started/stepped/closed with a zero-remaining teardown on both workers,
+  generator leases joined across both replicas, and each sample carried its
+  own family evidence (tool loop / direct completion) at both committed
+  versions. Engineering closure only; no convergence claim.
 
 ## Schedules: sync, age-0 DCP-save overlap, age-1 lookahead
 
@@ -271,8 +305,8 @@ other combinations:
 | Checkpoints | `ckpt_interval=1`, `async_checkpoint="disabled"`, committed-barrier DCP resume |
 
 Anything else — prefill/decode (PD) disaggregation, policy age beyond one,
-worker or generator failover, cross-node routing, LLM-judged rubrics, RLGym
-on the environment actor, arbitrary multi-turn/tool-agent workflows beyond
+worker or generator failover, cross-node routing, LLM-judged rubrics,
+arbitrary multi-turn/tool-agent workflows beyond
 the pinned recipes, other models, and other optimizers — is **outside this
 release's validated support**. Do not infer support from a successfully
 constructed config. We also do not promise any convergence speed or

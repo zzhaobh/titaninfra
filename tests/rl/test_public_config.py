@@ -1616,6 +1616,172 @@ def test_if_factory_path_alone_also_triggers_the_invariants():
 
 
 # ---------------------------------------------------------------------------
+# RLGym pinned paths cannot bypass the derived invariants through union fallback
+# ---------------------------------------------------------------------------
+
+_RL_GYM_DATASET = "titaninfra.rl.gym:rl_gym_dataset"
+_RL_GYM_FACTORY = "titaninfra.rl.gym:make_rl_gym_environment"
+
+
+def _rl_gym_payload(**overrides):
+    from titaninfra.rl.gym import RLGymConfig
+
+    # The explicit non-default kwargs conflict with the default gym the typed
+    # arm would derive, so this hand-written dict resolves to the plain
+    # message arm — the union-fallback shape the root invariants must cover.
+    # Fixed gym paths require explicit fixed_batch on these fallback arms.
+    payload = {
+        "dataset": _RL_GYM_DATASET,
+        "factory": _RL_GYM_FACTORY,
+        "dataset_mode": "fixed_batch",
+        "max_context_tokens": 1536,
+        "dataset_kwargs": RLGymConfig(size=2, seed=7).model_dump(mode="json"),
+    }
+    payload.update(overrides)
+    return payload
+
+
+def test_plain_message_payload_with_rlgym_paths_must_satisfy_the_derived_invariants():
+    from titaninfra.rl import MessageEnvironmentConfig
+
+    # Canonical kwargs with size == num_prompts_per_step satisfy the
+    # invariants on the plain message arm (not a bypass): the RLGym default
+    # two-turn budget is untouched.
+    config = _make_config(environment=_rl_gym_payload())
+    assert type(config.environment) is MessageEnvironmentConfig
+    assert config.environment.max_turns == 2
+
+    # Missing dataset_kwargs entirely: the root cannot accept a second,
+    # non-canonical task configuration.
+    with pytest.raises(ValueError, match="dataset_kwargs"):
+        _make_config(environment=_rl_gym_payload(dataset_kwargs={}))
+    # Non-canonical kwargs (missing keys): not the unique derived serialization.
+    with pytest.raises(ValueError, match="dataset_kwargs"):
+        _make_config(environment=_rl_gym_payload(dataset_kwargs={"size": 2}))
+    # An unknown task key inside the kwargs: not an RLGymConfig at all.
+    with pytest.raises(ValueError, match="dataset_kwargs"):
+        _make_config(environment=_rl_gym_payload(dataset_kwargs={"size": 2, "gsm8k": {}}))
+    # gym.size != algorithm.num_prompts_per_step (default recipe has 2).
+    from titaninfra.rl.gym import RLGymConfig
+
+    with pytest.raises(ValueError, match="gym.size"):
+        _make_config(
+            environment=_rl_gym_payload(
+                dataset_kwargs=RLGymConfig(size=3, seed=7).model_dump(mode="json")
+            )
+        )
+
+
+def test_rlgym_environment_payload_without_gym_derives_the_default_gym():
+    from titaninfra.rl.config import RLGymEnvironmentConfig
+
+    # An RLGym-arm dict without ``gym`` derives the default gym (size 2),
+    # which matches the default recipe's num_prompts_per_step.
+    config = _make_config(
+        environment={
+            "dataset": _RL_GYM_DATASET,
+            "factory": _RL_GYM_FACTORY,
+            "max_context_tokens": 1536,
+        }
+    )
+    assert type(config.environment) is RLGymEnvironmentConfig
+    assert config.environment.gym.size == 2
+    assert config.environment.dataset_mode == "fixed_batch"
+
+    # With num_prompts_per_step=4 the derived default (size 2) fails loudly
+    # at the root instead of silently training on a default task set.
+    with pytest.raises(ValueError, match="gym.size"):
+        _make_config(
+            algorithm=_algorithm(group_size=2, num_prompts_per_step=4),
+            train=_train(global_batch_size=8),
+            environment={
+                "dataset": _RL_GYM_DATASET,
+                "factory": _RL_GYM_FACTORY,
+                "max_context_tokens": 1536,
+            },
+        )
+
+
+def test_actor_payload_with_rlgym_paths_keeps_the_same_invariants():
+    from titaninfra.rl import ActorEnvironmentConfig
+
+    config = _make_config(environment=_rl_gym_payload(workers=2))
+    assert type(config.environment) is ActorEnvironmentConfig
+    assert config.environment.workers == 2
+    assert config.environment.max_turns == 2
+
+    with pytest.raises(ValueError, match="dataset_kwargs"):
+        _make_config(environment=_rl_gym_payload(workers=2, dataset_kwargs={}))
+    from titaninfra.rl.gym import RLGymConfig
+
+    with pytest.raises(ValueError, match="gym.size"):
+        _make_config(
+            environment=_rl_gym_payload(
+                workers=2,
+                dataset_kwargs=RLGymConfig(size=3, seed=7).model_dump(mode="json"),
+            )
+        )
+
+
+def test_rlgym_factory_path_alone_also_triggers_the_invariants():
+    from titaninfra.rl.gym import RLGymConfig
+
+    # dataset is a different trusted path but the factory is the RLGym
+    # factory: the RLGym invariants still apply (the factory produces the
+    # gym message environments).
+    payload = _rl_gym_payload(dataset="titaninfra.rl.datasets.arithmetic:ArithmeticDataset.Config")
+    config = _make_config(environment=payload)
+    assert config.environment.factory == _RL_GYM_FACTORY
+    with pytest.raises(ValueError, match="gym.size"):
+        _make_config(
+            environment={
+                **payload,
+                "dataset_kwargs": RLGymConfig(size=3, seed=7).model_dump(mode="json"),
+            }
+        )
+    assert RLGymConfig(size=2).size == 2
+
+
+def test_legacy_rlgym_paths_normalize_before_the_root_invariants_fire():
+    from titaninfra.rl.gym import RLGymConfig
+
+    # Legacy trusted paths normalize to the canonical gym home first; the
+    # root invariants then fire exactly as for the canonical paths.
+    config = _make_config(
+        environment=_rl_gym_payload(
+            dataset="titaninfra.rl.rl_gym:rl_gym_dataset",
+            factory="titaninfra.rl.rl_gym:make_environment",
+        )
+    )
+    assert config.environment.dataset == _RL_GYM_DATASET
+    assert config.environment.factory == _RL_GYM_FACTORY
+    with pytest.raises(ValueError, match="gym.size"):
+        _make_config(
+            environment=_rl_gym_payload(
+                dataset="titaninfra.rl.rl_gym:rl_gym_dataset",
+                factory="titaninfra.rl.rl_gym:make_environment",
+                dataset_kwargs=RLGymConfig(size=3, seed=7).model_dump(mode="json"),
+            )
+        )
+
+
+def test_rlgym_payload_with_conflicting_gym_and_dataset_kwargs_never_validates():
+    # A hand-written dict carrying both ``gym`` and a conflicting
+    # ``dataset_kwargs`` is rejected by the typed arm's derivation, and the
+    # ``gym`` key is extra-forbidden on every other arm: no union fallback
+    # can silently select a second task configuration.
+    from titaninfra.rl.gym import RLGymConfig
+
+    with pytest.raises(ValidationError, match="dataset_kwargs"):
+        _make_config(
+            environment=_rl_gym_payload(
+                gym=RLGymConfig(size=2, seed=7).model_dump(mode="json"),
+                dataset_kwargs=RLGymConfig(size=2, seed=8).model_dump(mode="json"),
+            )
+        )
+
+
+# ---------------------------------------------------------------------------
 # CriticConfig (typed actor-critic arm: GAE + shared value head, Task 1)
 # ---------------------------------------------------------------------------
 
@@ -1899,3 +2065,17 @@ def test_critic_rejects_tensor_parallelism_with_the_critic_gate():
             algorithm=_ppo_algorithm(),
             model=_model().model_copy(update={"tp": 2}),
         )
+
+
+@pytest.mark.parametrize('workers', [None, 2])
+@pytest.mark.parametrize('mode', [None, 'stream'])
+def test_rlgym_fallback_paths_reject_implicit_or_explicit_stream(workers, mode):
+    payload = _rl_gym_payload()
+    if workers is not None:
+        payload['workers'] = workers
+    if mode is None:
+        payload.pop('dataset_mode')
+    else:
+        payload['dataset_mode'] = mode
+    with pytest.raises(ValueError, match='fixed_batch'):
+        _make_config(environment=payload)

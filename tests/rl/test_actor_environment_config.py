@@ -76,16 +76,56 @@ def test_actor_environment_workers_requires_a_strict_positive_int(workers):
         make_actor_config(workers=workers)
 
 
-def test_actor_environment_rejects_the_rlgym_paths_loudly():
-    # RLGym actor mode is out of scope: a payload pointing the actor arm at
-    # the project RLGym dataset/factory paths must fail at construction time
-    # instead of silently scheduling gym tasks on the environment actor.
+def test_actor_environment_accepts_the_rlgym_paths_with_canonical_kwargs():
+    # The actor arm schedules the project RLGym MessageEnv exactly like any
+    # other message environment; the pinned paths carry the same derived
+    # invariants on this arm as on the typed arm (the root validates them
+    # whichever union arm the payload resolved to).
+    from titaninfra.rl import ActorEnvironmentConfig
+    from titaninfra.rl.gym import RLGymConfig
     from titaninfra.rl.gym.config import RL_GYM_DATASET_PATH, RL_GYM_FACTORY_PATH
 
-    with pytest.raises(ValueError, match="RLGym"):
+    config = RLConfig(
+        **_actor_payload(
+            dataset=RL_GYM_DATASET_PATH,
+            factory=RL_GYM_FACTORY_PATH,
+            dataset_kwargs=RLGymConfig(size=2).model_dump(mode="json"),
+        )
+    )
+    assert type(config.environment) is ActorEnvironmentConfig
+    assert config.environment.dataset == RL_GYM_DATASET_PATH
+    assert config.environment.factory == RL_GYM_FACTORY_PATH
+    assert config.environment.workers == 1
+    assert config.environment.max_turns == 2
+    assert config.environment.dataset_mode == "fixed_batch"
+    # The actor RLGym dump revalidates onto the same arm with the same
+    # canonical kwargs.
+    revalidated = RLConfig(**config.model_dump(mode="python"))
+    assert type(revalidated.environment) is ActorEnvironmentConfig
+    assert revalidated.environment.dataset_kwargs == config.environment.dataset_kwargs
+
+    # Missing/non-canonical kwargs and a gym size that misses
+    # num_prompts_per_step (2 in this recipe) fail loudly at the root.
+    with pytest.raises(ValueError, match="dataset_kwargs"):
         RLConfig(**_actor_payload(dataset=RL_GYM_DATASET_PATH, factory=RL_GYM_FACTORY_PATH))
-    # Either path alone is already the RLGym arm and is rejected the same way.
-    with pytest.raises(ValueError, match="RLGym"):
+    with pytest.raises(ValueError, match="dataset_kwargs"):
+        RLConfig(
+            **_actor_payload(
+                dataset=RL_GYM_DATASET_PATH,
+                factory=RL_GYM_FACTORY_PATH,
+                dataset_kwargs={"size": 2},
+            )
+        )
+    with pytest.raises(ValueError, match="gym.size"):
+        RLConfig(
+            **_actor_payload(
+                dataset=RL_GYM_DATASET_PATH,
+                factory=RL_GYM_FACTORY_PATH,
+                dataset_kwargs=RLGymConfig(size=3).model_dump(mode="json"),
+            )
+        )
+    # Either pinned path alone already carries the invariants.
+    with pytest.raises(ValueError, match="dataset_kwargs"):
         RLConfig(**_actor_payload(factory=RL_GYM_FACTORY_PATH))
     # The ordinary actor factory path stays valid.
     assert make_actor_config().environment.workers == 1

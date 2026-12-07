@@ -8,10 +8,12 @@ import importlib.util
 import json
 import logging
 import os
+import tempfile
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from titaninfra.config.train import TrainConfig
+    from titaninfra.monitoring.run import RunPaths
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +24,8 @@ def setup_wandb_env(
     config: "TrainConfig",
     dump_folder: str = "",
     is_resume: bool = False,
+    *,
+    resume_folders: tuple[str, ...] = (),
 ) -> None:
     """Configure WandB environment variables for a training run.
 
@@ -42,10 +46,13 @@ def setup_wandb_env(
     run_id = config.wandb_run_id
 
     # Restore the previous run ID during resume.
-    if is_resume and run_id is None and dump_folder:
-        run_id = _load_wandb_run_id(dump_folder)
-        if run_id is not None:
-            logger.info(f"从 {WANDB_STATE_FILE} 恢复 WandB run_id={run_id}")
+    if is_resume and run_id is None:
+        for folder in (dump_folder, *resume_folders):
+            if folder:
+                run_id = _load_wandb_run_id(folder)
+                if run_id is not None:
+                    logger.info(f"从 {WANDB_STATE_FILE} 恢复 WandB run_id={run_id}")
+                    break
 
     # Continue an existing run when an ID is available.
     if run_id is not None:
@@ -72,8 +79,14 @@ def setup_wandb_env(
     )
 
 
-def save_wandb_run_id(dump_folder: str) -> None:
-    """Persist the current WandB run ID for the next DCP resume."""
+def save_wandb_run_id(dump_folder: str, *, run_paths: "RunPaths | None" = None) -> None:
+    """Persist the run ID in the explicit attempt, or the legacy output folder."""
+    if run_paths is not None:
+        import wandb
+
+        if wandb.run is not None and wandb.run.id:
+            _write_wandb_run_id(str(run_paths.attempt_root), wandb.run.id)
+        return
     try:
         import wandb
 
@@ -89,6 +102,34 @@ def save_wandb_run_id(dump_folder: str) -> None:
         logger.warning(f"保存 WandB run_id 失败: {e}")
 
 
+def _write_wandb_run_id(directory: str, run_id: str) -> None:
+    path = os.path.join(directory, WANDB_STATE_FILE)
+    temporary = None
+    stream = None
+    try:
+        stream = tempfile.NamedTemporaryFile(mode="w", dir=directory, prefix=f".{WANDB_STATE_FILE}.",
+                                             suffix=".tmp", delete=False)
+        temporary = stream.name
+        json.dump({"run_id": run_id}, stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+        stream.close()
+        stream = None
+        os.replace(temporary, path)
+    except BaseException:
+        if stream is not None:
+            try:
+                stream.close()
+            except BaseException:
+                pass
+        if temporary is not None:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+        raise
+
+
 def _load_wandb_run_id(dump_folder: str) -> str | None:
     """Read a previously saved run ID, returning None when unavailable."""
     path = os.path.join(dump_folder, WANDB_STATE_FILE)
@@ -99,8 +140,8 @@ def _load_wandb_run_id(dump_folder: str) -> str | None:
         return None
 
 
-def build_metrics_config(train_config: "TrainConfig"):
-    """Build MetricsProcessor.Config from TrainConfig."""
+def build_metrics_config(train_config: "TrainConfig", *, run_paths: "RunPaths | None" = None):
+    """Build the existing metrics processor, optionally routing exporters to an attempt."""
     from torchtitan.observability.metrics import (
         MetricsProcessor,
         TensorBoardLogger,
@@ -109,9 +150,16 @@ def build_metrics_config(train_config: "TrainConfig"):
 
     # Upstream now accepts explicit logger configs. TensorBoard stays enabled
     # by default, while WandB remains controlled by enable_wandb.
-    loggers: list = [TensorBoardLogger.Config()]
-    if train_config.enable_wandb:
-        loggers.append(WandBLogger.Config())
+    if run_paths is None:
+        loggers: list = [TensorBoardLogger.Config()]
+        if train_config.enable_wandb:
+            loggers.append(WandBLogger.Config())
+    else:
+        from titaninfra.monitoring.adapters import RunTensorBoardConfig, RunWandBConfig
+
+        loggers = [RunTensorBoardConfig(output_dir=str(run_paths.tensorboard))]
+        if train_config.enable_wandb:
+            loggers.append(RunWandBConfig(output_dir=str(run_paths.attempt_root)))
 
     return MetricsProcessor.Config(
         log_freq=train_config.log_interval,

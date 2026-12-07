@@ -1,0 +1,444 @@
+import ast
+import logging
+import threading
+import time
+from dataclasses import asdict, fields
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import pytest
+import torch
+from torchtitan.components.checkpointer import CheckpointManager
+
+
+@pytest.fixture
+def manager_type():
+    import titaninfra.checkpointing as checkpointing
+
+    return checkpointing.TitanInfraCheckpointManager
+
+
+def test_inheritance_config_defaults_and_owner(manager_type):
+    assert issubclass(manager_type, CheckpointManager)
+    assert issubclass(manager_type.Config, CheckpointManager.Config)
+    assert manager_type.Config._owner is manager_type
+    assert CheckpointManager.Config._owner is CheckpointManager
+    config_values = asdict(manager_type.Config())
+    assert config_values.pop("heartbeat_enabled") is True
+    assert config_values.pop("heartbeat_interval_seconds") == 30.0
+    assert config_values.pop("heartbeat_join_timeout_seconds") == 5.0
+    assert config_values == asdict(CheckpointManager.Config())
+    assert {f.name for f in fields(manager_type.Config)} == set(config_values) | {
+        "heartbeat_enabled", "heartbeat_interval_seconds", "heartbeat_join_timeout_seconds",
+    }
+    with patch.object(CheckpointManager, "__init__", return_value=None) as init:
+        config = manager_type.Config(folder="custom")
+        built = config.build(model_parts=[], optimizers=None, lr_schedulers=None,
+                             ema=None, extra_states={}, sd_adapter=None)
+    assert type(built) is manager_type
+    assert init.call_count == 1
+    assert init.call_args.kwargs["config"].folder == "custom"
+
+
+@pytest.mark.parametrize("operation,args,kwargs,step", [
+    ("save", (7,), {"last_step": True}, 7),
+    ("load", (), {"step": 3}, 3),
+    ("close", (), {}, None),
+])
+@pytest.mark.parametrize("observed", [False, True])
+@pytest.mark.parametrize("fails", [False, True])
+def test_delegation(manager_type, operation, args, kwargs, step, observed, fails):
+    manager = object.__new__(manager_type)
+    manager.folder = "checkpoints"
+    order = []
+    result = object()
+    error = RuntimeError("parent failed")
+
+    def parent(*actual_args, **actual_kwargs):
+        assert actual_args == args
+        assert actual_kwargs == kwargs
+        order.append("parent")
+        if fails:
+            raise error
+        return result
+
+    events = []
+
+    def observer(event):
+        events.append(event)
+        order.append(event.stage)
+
+    if observed:
+        manager.event_observer = observer
+    with patch.object(CheckpointManager, operation, side_effect=parent) as call:
+        if fails:
+            with pytest.raises(RuntimeError) as raised:
+                getattr(manager, operation)(*args, **kwargs)
+            assert raised.value is error
+        else:
+            assert getattr(manager, operation)(*args, **kwargs) is result
+        assert call.call_count == 1
+    assert order == (["started", "parent", "failed" if fails else "returned"] if observed else ["parent"])
+    for event in events:
+        assert event.operation == operation
+        assert event.path == "checkpoints"
+        assert event.step == step
+        assert event.elapsed_seconds >= 0
+    if observed:
+        assert events[-1].error is (error if fails else None)
+        assert events[-1].result is (None if fails else result)
+
+
+@pytest.mark.parametrize("diagnostic_error", [RuntimeError, SystemExit])
+@pytest.mark.parametrize("fails", [False, True])
+def test_observer_failure_never_changes_parent(manager_type, fails, caplog, diagnostic_error):
+    manager = object.__new__(manager_type)
+    manager.folder = "checkpoints"
+    error = ValueError("save failed")
+
+    def observer(event):
+        raise diagnostic_error("diagnostics failed")
+
+    manager.event_observer = observer
+    with patch.object(CheckpointManager, "save", side_effect=error if fails else None, return_value=False) as call:
+        if fails:
+            with pytest.raises(ValueError) as raised:
+                manager.save(4)
+            assert raised.value is error
+        else:
+            assert manager.save(4) is False
+        assert call.call_count == 1
+    assert "checkpoint observer failed" in caplog.text
+
+
+def test_async_return_does_not_wait_or_claim_durability(manager_type):
+    from concurrent.futures import Future
+
+    from torchtitan.components.checkpointer.dcp import AsyncMode
+
+    manager = object.__new__(manager_type)
+    manager.folder = "checkpoints"
+    manager.async_mode = AsyncMode.ASYNC
+    manager.save_future = Future()
+    events = []
+    manager.event_observer = events.append
+    with patch.object(CheckpointManager, "save", return_value=True), \
+         patch.object(CheckpointManager, "maybe_wait_for_saving", side_effect=AssertionError("wait")), \
+         patch.object(CheckpointManager, "maybe_wait_for_staging", side_effect=AssertionError("stage")):
+        assert manager.save(5) is True
+    assert [event.stage for event in events] == ["started", "returned"]
+    assert not manager.save_future.done()
+    manager.save_future.set_result(None)
+
+
+def test_waits_and_backend_methods_are_inherited(manager_type):
+    for name in ("_save", "_load_checkpoint", "dcp_save", "_close",
+                 "maybe_wait_for_saving", "maybe_wait_for_staging", "_wait_for_saving",
+                 "_maybe_wait_for_staging", "_purge_stale_checkpoints"):
+        assert getattr(manager_type, name) is getattr(CheckpointManager, name)
+
+
+@pytest.mark.parametrize("relative,function", [
+    ("titaninfra/engine/_pretrain_helpers.py", "build_torchtitan_trainer_config"),
+    ("titaninfra/rl/services/trainer.py", "_default_engine_factory"),
+])
+def test_factories_select_subclass_without_changing_config_fields(relative, function):
+    source = Path(__file__).resolve().parents[1] / relative
+    tree = ast.parse(source.read_text())
+    node = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == function)
+    imports = [n for n in ast.walk(node) if isinstance(n, ast.ImportFrom)]
+    assert any(n.module == "titaninfra.checkpointing" and
+               any(a.name == "TitanInfraCheckpointManager" for a in n.names) for n in imports)
+    calls = [n for n in ast.walk(node) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+             and isinstance(n.func.value, ast.Name) and n.func.value.id == "TitanInfraCheckpointManager"]
+    assert len(calls) == 1
+    assert calls[0].func.attr == "Config"
+    assert {kw.arg for kw in calls[0].keywords} == {
+        "folder", "interval", "keep_latest_k", "initial_load_path", "initial_load_in_hf",
+        "initial_load_model_only", "load_step", "exclude_from_loading", "async_mode",
+        "last_save_model_only", "last_save_in_hf", "export_dtype", "enable_first_step_checkpoint",
+        "model_param_checkpoint_type_map",
+    }
+
+
+def test_real_cpu_dcp_roundtrip(manager_type, tmp_path):
+    class State:
+        def __init__(self):
+            self.value = torch.tensor([3.0])
+
+        def state_dict(self):
+            return {"value": self.value}
+
+        def load_state_dict(self, state):
+            self.value.copy_(state["value"])
+
+    model = torch.nn.Linear(2, 1)
+    expected = {name: value.clone() for name, value in model.state_dict().items()}
+    state = State()
+    manager = manager_type.Config(folder=str(tmp_path), interval=1, keep_latest_k=0,
+                                  last_save_model_only=False).build(
+        model_parts=[model], optimizers=state, lr_schedulers=State(), ema=None,
+        extra_states={"resume": state}, sd_adapter=None,
+    )
+    events = []
+    manager.event_observer = events.append
+    try:
+        assert manager.save(1) is True
+        assert (tmp_path / "step-1" / ".metadata").is_file()
+        with torch.no_grad():
+            for param in model.parameters():
+                param.zero_()
+            state.value.zero_()
+        assert manager.load(step=1) is True
+        for name, value in model.state_dict().items():
+            torch.testing.assert_close(value, expected[name], rtol=0, atol=0)
+        torch.testing.assert_close(state.value, torch.tensor([3.0]), rtol=0, atol=0)
+    finally:
+        manager.close()
+    assert [(e.operation, e.stage) for e in events] == [
+        (op, stage) for op in ("save", "load", "close") for stage in ("started", "returned")
+    ]
+
+
+def test_ordinary_factory_builds_subclass_config(manager_type):
+    from tests.test_checkpoint_state_audit import TestCheckpointConfigMapping
+
+    config = TestCheckpointConfigMapping._build_config(ckpt_interval=7, keep_latest_k=2)
+    assert type(config) is manager_type.Config
+    assert config._owner is manager_type
+    assert config.interval == 7
+    assert config.keep_latest_k == 2
+
+
+def test_no_observer_does_not_read_clock(manager_type):
+    manager = object.__new__(manager_type)
+    with patch("titaninfra.checkpointing.manager.monotonic", side_effect=AssertionError("clock")), \
+         patch.object(CheckpointManager, "load", return_value=False):
+        assert manager.load() is False
+
+
+def test_warning_handler_failure_cannot_mask_upstream(manager_type):
+    manager = object.__new__(manager_type)
+    manager.event_observer = lambda event: (_ for _ in ()).throw(RuntimeError("observer"))
+    error = RuntimeError("parent")
+    with patch("titaninfra.checkpointing.manager.logger.warning", side_effect=RuntimeError("handler")), \
+         patch.object(CheckpointManager, "close", side_effect=error):
+        with pytest.raises(RuntimeError) as raised:
+            manager.close()
+    assert raised.value is error
+
+
+def test_rl_factory_builds_subclass_config(manager_type, monkeypatch, tmp_path):
+    from unittest.mock import MagicMock
+
+    from tests.rl.test_trainer_service import _config
+    from titaninfra.engine import pretrain
+    from titaninfra.rl.services import trainer
+
+    class CaptureEngine:
+        def __init__(self, config, **kwargs):
+            self.config = config
+
+    spec = MagicMock()
+    spec.vocab_size = 128
+    monkeypatch.setattr(pretrain, "_load_model_spec", lambda *args, **kwargs: spec)
+    for name in ("_apply_attn_backend", "_apply_moe_config", "_apply_moe_comm_backend"):
+        monkeypatch.setattr(pretrain, name, lambda model, *args, **kwargs: model)
+    monkeypatch.setattr(pretrain, "_is_hf_path", lambda path: True)
+    monkeypatch.setattr("titaninfra.engine._pretrain_helpers.validate_initial_checkpoint", lambda setup: None)
+    monkeypatch.setattr("torchtitan.config.validation.validate_model_training_config", lambda *args, **kwargs: None)
+    monkeypatch.setattr(trainer, "_select_engine_base", lambda *args: (CaptureEngine, {}))
+    engine = trainer._default_engine_factory(_config(), str(tmp_path))
+    assert type(engine.config.checkpointer) is manager_type.Config
+    assert engine.config.checkpointer._owner is manager_type
+    assert engine.config.checkpointer.interval == 1
+    assert engine.config.checkpointer.async_mode == "disabled"
+
+
+@pytest.mark.parametrize("interval", [0.01, 0.03])
+@pytest.mark.parametrize("fails", [False, True])
+def test_save_heartbeat_periodic_and_joined(manager_type, caplog, interval, fails):
+    config = manager_type.Config(heartbeat_interval_seconds=interval)
+    with patch.object(CheckpointManager, "__init__", return_value=None):
+        manager = manager_type(config)
+    manager.folder = "checkpoints"
+    error = ValueError("save failed")
+    result = object()
+    threads = []
+    real_thread = threading.Thread
+
+    def make_thread(*args, **kwargs):
+        thread = real_thread(*args, **kwargs)
+        thread.join = Mock(wraps=thread.join)
+        threads.append(thread)
+        return thread
+
+    def parent(*args, **kwargs):
+        time.sleep(interval * 5)
+        deadline = time.monotonic() + 2
+        while sum("checkpoint save in progress" in r.message for r in caplog.records) < 2:
+            assert time.monotonic() < deadline
+            time.sleep(interval)
+        if fails:
+            raise error
+        return result
+
+    caplog.set_level(logging.INFO, logger="titaninfra.checkpointing.manager")
+    with patch("titaninfra.checkpointing.manager.Thread", side_effect=make_thread), \
+         patch.object(CheckpointManager, "save", side_effect=parent):
+        if fails:
+            with pytest.raises(ValueError) as raised:
+                manager.save(7)
+            assert raised.value is error
+        else:
+            assert manager.save(7) is result
+    records = [r for r in caplog.records if "checkpoint save in progress" in r.message]
+    assert all("elapsed_seconds=" in r.message and "step=7" in r.message for r in records)
+    elapsed = [r.args[-1] for r in records]
+    assert elapsed[0] >= interval
+    assert all(later > earlier for earlier, later in zip(elapsed, elapsed[1:], strict=False))
+    assert len(threads) == 1
+    assert threads[0].daemon
+    threads[0].join.assert_called_once_with(timeout=5.0)
+    assert not threads[0].is_alive()
+    count = len(caplog.records)
+    time.sleep(interval * 2)
+    assert len(caplog.records) == count
+
+
+def test_save_heartbeat_disabled(manager_type, caplog):
+    with patch.object(CheckpointManager, "__init__", return_value=None):
+        manager = manager_type(manager_type.Config(heartbeat_enabled=False, heartbeat_interval_seconds=0.01))
+    with patch("titaninfra.checkpointing.manager.Thread") as thread, \
+         patch.object(CheckpointManager, "save", side_effect=lambda *args: time.sleep(0.04)):
+        manager.save(1)
+    thread.assert_not_called()
+    assert "checkpoint save in progress" not in caplog.text
+
+
+@pytest.mark.parametrize("diagnostic_error", [RuntimeError, SystemExit])
+@pytest.mark.parametrize("fails", [False, True])
+@pytest.mark.parametrize("debug_fails", [False, True])
+def test_save_heartbeat_logging_failure_preserves_parent(manager_type, diagnostic_error, fails, debug_fails):
+    with patch.object(CheckpointManager, "__init__", return_value=None):
+        manager = manager_type(manager_type.Config(heartbeat_interval_seconds=0.01))
+    error = ValueError("parent save")
+    attempted = threading.Event()
+
+    def log(*args, **kwargs):
+        attempted.set()
+        raise diagnostic_error("heartbeat handler")
+
+    def parent(*args, **kwargs):
+        assert attempted.wait(2)
+        if fails:
+            raise error
+        return False
+
+    with patch("titaninfra.checkpointing.manager.logger.info", side_effect=log), \
+         patch("titaninfra.checkpointing.manager.logger.debug", side_effect=RuntimeError("debug") if debug_fails else None) as debug, \
+         patch.object(CheckpointManager, "save", side_effect=parent):
+        if fails:
+            with pytest.raises(ValueError) as raised:
+                manager.save(3)
+            assert raised.value is error
+        else:
+            assert manager.save(3) is False
+    debug.assert_called()
+    assert not any(t.name == "checkpoint-save-heartbeat" for t in threading.enumerate())
+
+
+@pytest.mark.parametrize("value", [0, -1, float("inf"), float("nan"), True, "30"])
+def test_save_heartbeat_interval_validation(manager_type, value):
+    with pytest.raises(ValueError, match="heartbeat_interval_seconds"):
+        manager_type.Config(heartbeat_interval_seconds=value)
+
+
+def test_save_heartbeat_enabled_validation(manager_type):
+    with pytest.raises(ValueError, match="heartbeat_enabled"):
+        manager_type.Config(heartbeat_enabled="false")
+
+
+def test_save_heartbeat_start_failure_preserves_parent(manager_type):
+    with patch.object(CheckpointManager, "__init__", return_value=None):
+        manager = manager_type(manager_type.Config())
+    error = ValueError("parent")
+    with patch("titaninfra.checkpointing.manager.Thread.start", side_effect=RuntimeError("start")), \
+         patch.object(CheckpointManager, "save", side_effect=error), \
+         patch("titaninfra.checkpointing.manager.logger.debug") as debug:
+        with pytest.raises(ValueError) as raised:
+            manager.save(1)
+    assert raised.value is error
+    debug.assert_called_once()
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_blocked_heartbeat_handler_has_bounded_join(manager_type, fails, caplog):
+    entered = threading.Event()
+    release = threading.Event()
+    returned = threading.Event()
+    heartbeat_threads = []
+    outcome = []
+    result = object()
+    primary = ValueError("parent save")
+    manager = object.__new__(manager_type)
+    manager.heartbeat_interval_seconds = 0.01
+    manager.heartbeat_join_timeout_seconds = 0.03
+    real_thread = threading.Thread
+
+    def make_thread(*args, **kwargs):
+        thread = real_thread(*args, **kwargs)
+        heartbeat_threads.append(thread)
+        return thread
+
+    class BlockedHandler(logging.Handler):
+        def emit(self, record):
+            if 'checkpoint save in progress' in record.getMessage():
+                entered.set()
+                release.wait()
+
+    log = logging.getLogger('titaninfra.checkpointing.manager')
+    handler = BlockedHandler()
+    log.addHandler(handler)
+    caplog.set_level(logging.INFO, logger=log.name)
+
+    def parent(*args, **kwargs):
+        assert entered.wait(2)
+        if fails:
+            raise primary
+        return result
+
+    def save():
+        try:
+            outcome.append(manager.save(1))
+        except BaseException as error:
+            outcome.append(error)
+        finally:
+            returned.set()
+
+    caller = real_thread(target=save, daemon=True)
+    try:
+        with patch("titaninfra.checkpointing.manager.Thread", side_effect=make_thread), \
+             patch.object(CheckpointManager, "save", side_effect=parent):
+            caller.start()
+            assert returned.wait(2), "completed parent must not wait indefinitely for its heartbeat"
+            assert outcome == [primary if fails else result]
+            assert heartbeat_threads[0].name == 'checkpoint-save-heartbeat'
+            assert heartbeat_threads[0].daemon and heartbeat_threads[0].is_alive()
+    finally:
+        release.set()
+        caller.join(2)
+        for thread in heartbeat_threads:
+            thread.join(2)
+        log.removeHandler(handler)
+        handler.close()
+    assert "checkpoint-save-heartbeat" in caplog.text
+    assert "alive=True" in caplog.text
+    assert not caller.is_alive()
+    assert all(not thread.is_alive() for thread in heartbeat_threads)
+
+
+@pytest.mark.parametrize("value", [0, -1, float("inf"), float("nan"), True, "5"])
+def test_heartbeat_join_timeout_validation(manager_type, value):
+    with pytest.raises(ValueError, match="heartbeat_join_timeout_seconds"):
+        manager_type.Config(heartbeat_join_timeout_seconds=value)
