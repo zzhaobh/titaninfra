@@ -63,6 +63,12 @@ class TrainConfig(BaseModel):
     """Model architecture and parallel-strategy configuration."""
 
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
+    use_torchtitan_npu: bool = Field(
+        default=False, description="Enable the experimental TorchTitan-NPU runtime."
+    )
+    torchtitan_overrides: list[str] = Field(
+        default_factory=list, description="TorchTitan override factory paths (module.function)."
+    )
 
     local_batch_size: int = Field(..., ge=1, description="每个 GPU 的 micro batch size")
     global_batch_size: int = Field(

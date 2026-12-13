@@ -89,6 +89,25 @@ optimizer_state_dtype, min_lr_ratio, lr_decay_type, max_grad_norm
 Also choose exactly one of `warmup_steps` or `warmup_ratio`. `steps` is required
 for `proportion`; `repeat` and `choose` derive it from stream statistics.
 
+### TorchTitan runtime and overrides
+
+For prerequisites and a runnable example, see the [Ascend NPU platform deployment guide](ascend.md).
+
+`use_torchtitan_npu` defaults to `False`. Enable it to load a compatible
+TorchTitan-NPU plugin before training. Independently, `torchtitan_overrides`
+accepts a list of trusted `module.function` paths to registered TorchTitan
+override factories. The default is an empty list.
+
+For a Kimi recipe on the Ascend NPU platform, pass these arguments to `TrainConfig`:
+
+```python
+use_torchtitan_npu=True,
+torchtitan_overrides=["torchtitan_npu.override.common.rope.workaround"],
+```
+
+TorchTitan imports the listed modules and applies each factory to matching
+components. Enabling the plugin alone does not select a RoPE override.
+
 ### Optimizer and LR scheduling
 
 | Field | Default | Meaning |

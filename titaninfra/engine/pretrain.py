@@ -57,6 +57,11 @@ def run_train(
     model_config, train_config, streams: list, hf_ckpt_path: str | None = None,
     task_name: str | None = None, _batch_validator=None,
 ) -> "TrainResult":
+    if train_config.use_torchtitan_npu:
+        # Activate the optional plugin before importing the training engine.
+        import torch_npu  # noqa: F401
+        import torchtitan_npu  # noqa: F401
+
     from torchtitan.observability.logging import init_logger
 
     from titaninfra.monitoring.ordinary import OrdinaryRunOutput

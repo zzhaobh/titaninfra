@@ -20,6 +20,44 @@ requires_torchtitan = pytest.mark.skipif(
 # =========================================================================
 
 
+@requires_torchtitan
+@pytest.mark.parametrize(
+    "model_name, options, expected",
+    [
+        ("qwen3/0.6B", {}, []),
+        ("kimi_k2_7/debugmodel", {"use_torchtitan_npu": True}, []),
+        (
+            "qwen3/0.6B",
+            {"torchtitan_overrides": ["pkg.first", "pkg.second"]},
+            ["pkg.first", "pkg.second"],
+        ),
+    ],
+)
+def test_torchtitan_overrides_are_recipe_driven(model_name, options, expected):
+    from unittest.mock import MagicMock
+
+    from tests.conftest import make_test_model_config
+    from titaninfra.engine._pretrain_helpers import build_torchtitan_trainer_config
+    from titaninfra.utils.resume import CheckpointSetup
+
+    train = make_test_train_config(**options)
+    cfg = build_torchtitan_trainer_config(
+        model_spec=MagicMock(),
+        model_config=make_test_model_config(name=model_name),
+        train_config=train,
+        hf_assets_path="/fake/tokenizer",
+        dump_folder="./outputs",
+        dataloader_cfg=MagicMock(),
+        validator_cfg=MagicMock(),
+        ckpt_setup=CheckpointSetup("checkpoints", "./outputs", None, False),
+        ckpt_dir="checkpoints",
+        build_quantization_config_fn=lambda mc: {},
+    )
+    assert train.use_torchtitan_npu is options.get("use_torchtitan_npu", False)
+    assert cfg.override.imports == expected
+    assert cfg.override.imports is not train.torchtitan_overrides
+
+
 class TestTrainConfigValidation:
     """Tests for test train config validation."""
 

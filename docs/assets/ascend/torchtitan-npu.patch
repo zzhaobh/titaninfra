@@ -1,0 +1,68 @@
+--- a/torchtitan_npu/patches/attn_gym/gather_attn.py
++++ b/torchtitan_npu/patches/attn_gym/gather_attn.py
+@@ -41,4 +41,6 @@
+     """Replace the broadcast gather in attention-gym's reference implementation."""
+     reference = importlib.import_module("attn_gym.sparse.gather_attn.impl.reference")
++    if not hasattr(reference, "_packed_gather_attn"):
++        return
+     source = inspect.getsource(vars(reference)["_packed_gather_attn"])
+     namespace = dict(vars(reference))
+--- a/torchtitan_npu/extensions/components/sdc/sdc.py
++++ b/torchtitan_npu/extensions/components/sdc/sdc.py
+@@ -15,6 +15,15 @@
+ from torch.distributed.tensor import DTensor
+ from torchtitan.config import Configurable
+-from torchtitan.distributed.cuda_graph import cuda_graphs_supported
+ from torchtitan.trainer import Trainer
++
++try:
++    from torchtitan.distributed.cuda_graph import cuda_graphs_supported
++except ModuleNotFoundError as exc:
++    if exc.name != "torchtitan.distributed.cuda_graph":
++        raise
++    from torchtitan.distributed.accelerator_graph import accelerator_graphs_supported
++
++    def cuda_graphs_supported() -> bool:
++        return torch.cuda.is_available() and accelerator_graphs_supported()
+
+ _SUPPORTED_DTYPES = (torch.bfloat16, torch.float32)
+--- a/torchtitan_npu/patches/torchtitan/__init__.py
++++ b/torchtitan_npu/patches/torchtitan/__init__.py
+@@ -37,10 +37,22 @@
+ import torchtitan.config  # noqa: F401
+
+-from .components import metrics, optimizer  # noqa: F401
++from inspect import signature
++
++from torchtitan.observability.metrics import MetricsProcessor
++
++# The num_flops-era Trainer already collects auxiliary losses in train_step.
++if "num_flops" not in signature(MetricsProcessor.log).parameters:
++    from .components import metrics  # noqa: F401
++from .components import optimizer  # noqa: F401
+ import torchtitan_npu.patches.torchtitan.distributed.checkpoint.filesystem  # noqa: F401
+
+ from . import observability  # noqa: F401
+
+-from .models.common import moe, rope, token_dispatcher  # noqa: F401
++from torchtitan.models.common.moe import RoutedExperts
++
++# Keep the routing-map API and its sharding layout together on newer builds.
++if "routing_map_TE" not in signature(RoutedExperts.forward).parameters:
++    from .models.common import moe, token_dispatcher  # noqa: F401
++from .models.common import rope  # noqa: F401
+
+
+--- a/torchtitan_npu/extensions/torchtitan/components/metrics.py
++++ b/torchtitan_npu/extensions/torchtitan/components/metrics.py
+@@ -26,8 +26,8 @@
+
+ @functools.wraps(_original_log)
+-def _patched_log(self, step, global_avg_loss, global_max_loss, grad_norm, extra_metrics=None):
++def _patched_log(self, step, global_avg_loss, global_max_loss, grad_norm, extra_metrics=None, **kwargs):
+     """Print elapsed_time_per_step in console output."""
+     time_delta = time.perf_counter() - self.time_last_log
+-    _original_log(self, step, global_avg_loss, global_max_loss, grad_norm, extra_metrics)
++    _original_log(self, step, global_avg_loss, global_max_loss, grad_norm, extra_metrics, **kwargs)
+     time_end_to_end = time_delta / self.config.log_freq
+     color = self.color

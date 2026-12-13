@@ -1,0 +1,16 @@
+--- a/torchtitan/trainer.py
++++ b/torchtitan/trainer.py
+@@ -472,5 +472,12 @@
+                     mean_num_flops = dist_utils.dist_mean(
+                         torch.tensor(
+-                            mean_num_flops, dtype=torch.float64, device=engine.device
++                            mean_num_flops,
++                            # HCCL cannot reduce a double-precision FLOP counter.
++                            dtype=(
++                                torch.float32
++                                if engine.device.type == "npu"
++                                else torch.float64
++                            ),
++                            device=engine.device,
+                         ),
+                         parallelism_context.get_mesh("dp"),

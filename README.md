@@ -354,6 +354,9 @@ Replace the neutral `/data/...`, `/models/...`, and `/outputs/...` paths first. 
 
 ## Installation
 
+For the Ascend NPU platform, follow the [experimental deployment guide](docs/en/ascend.md).
+It covers the required compatibility patches and a two-step training check on two NPUs with synthetic data.
+
 The verified training environment is **Python 3.12 + PyTorch 2.15**. We develop TitanInfra on a rolling basis: `open-source` is our public development branch, so pin both its commit and the TorchTitan revision below for reproducible CPU/GPU runs. The README, recipes, and API reference in the same commit are the source of truth.
 
 ```bash

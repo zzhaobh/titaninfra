@@ -787,6 +787,7 @@ def build_torchtitan_trainer_config(
     from torchtitan.components.optim.lr_scheduler import LRSchedulersContainer
     from torchtitan.components.optim.optim import Optim
     from torchtitan.components.tokenizer import HuggingFaceTokenizer
+    from torchtitan.config import OverrideConfig
     from torchtitan.config.configs import CommConfig, DebugConfig, PrecisionConfig, TrainingConfig
     from torchtitan.trainer import Trainer as TorchTitanTrainer
 
@@ -825,6 +826,7 @@ def build_torchtitan_trainer_config(
 
     return TorchTitanTrainer.Config(
         model=model_spec,
+        override=OverrideConfig(imports=list(train_config.torchtitan_overrides)),
         hf_assets_path=hf_assets_path,
         dump_folder=dump_folder,
         dataloader=dataloader_cfg,
