@@ -2196,6 +2196,49 @@ def _real_source_service(monkeypatch, tmp_path, **service_kwargs):
     return fakes
 
 
+def test_sparse_two_replicas(monkeypatch, tmp_path):
+    from unittest.mock import Mock
+
+    class NativePatch(SimpleNamespace):
+        pass
+
+    monkeypatch.setitem(
+        sys.modules, 'vllm.distributed.weight_transfer.sparse_nccl_engine',
+        SimpleNamespace(SparseWeightPatch=NativePatch),
+    )
+    config = _config(weights=VLLMWeightConfig(backend="sparse_nccl"))
+    generators = [config.generator.model_copy(update={"base_url": f"http://localhost:{8000+i}"})
+                  for i in range(2)]
+    fakes = _initialize(_real_source_service(monkeypatch, tmp_path, config=config,
+                                             generator_configs=generators))
+    service = fakes.service
+    clients = [_FakeInnerWeightClient(), _FakeInnerWeightClient()]
+    sent = [[], []]
+    service._weight_client_factory = lambda g: VLLMWeightSyncClientAdapter(clients[generators.index(g)])
+
+    def factory(*, master_port, **kwargs):
+        return SimpleNamespace(send_weight_chunk=sent[master_port - 29500].append)
+
+    service._transfer_factory = factory
+    assert _run(service.publish_weights(0)).timings['seed']
+    source = service._transfer_source
+    spy = Mock(wraps=source.diff)
+    monkeypatch.setattr(source, 'diff', spy)
+    fakes.engine.model_parts[0]._tensors['block0.weight'][0] = 9
+    version = _run(service.train(_admitted_groups(fakes), expected_version=0))
+    assert _run(service.publish_weights(version)).timings['changed_bf16_elements'] == 1
+    spy.assert_called_once_with()
+    assert sent[0] and all(a is b for a, b in zip(*sent, strict=True))
+    assert isinstance(sent[0][0][0], NativePatch)
+    version = _run(service.train(_admitted_groups(fakes), expected_version=version))
+    receipt = _run(service.publish_weights(version))
+    assert receipt.timings['changed_bf16_ratio'] == 0
+    json.dumps(receipt.timings)
+    for client in clients:
+        assert client.calls == [event for i in range(3) for event in
+                                [('start_update',), ('finish_update', str(i))]]
+
+
 def test_publish_receipt_attaches_real_ulp_metrics_across_two_versions(monkeypatch, tmp_path):
     """Two real publishes over the real monitored source: the first receipt
     carries the baseline-only manifest, the second carries real deltas, and
@@ -2242,6 +2285,79 @@ def test_publish_receipt_ulp_metrics_none_for_legacy_source(monkeypatch, tmp_pat
     version = _run(fakes.service.train(_admitted_groups(fakes), expected_version=0))
     receipt = _run(fakes.service.publish_weights(version))
     assert receipt.ulp_metrics is None
+
+
+@pytest.mark.parametrize("fail_update", [False, True])
+def test_publish_nccl_fanout_transaction(monkeypatch, tmp_path, fail_update):
+    import sys
+    from dataclasses import make_dataclass
+    from threading import Event
+    from unittest.mock import Mock
+
+    info = make_dataclass("UpdateInfo", ["names", "dtype_names", "shapes"])
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.distributed.weight_transfer.nccl_engine",
+        SimpleNamespace(NCCLWeightTransferUpdateInfo=info),
+    )
+    config = _config(train=_train(ckpt_subdir=str(tmp_path / "rl-ckpt")))
+    generators = [
+        config.generator.model_copy(update={"base_url": f"http://127.0.0.1:{18090 + i}"})
+        for i in range(2)
+    ]
+    fakes = _real_source_service(monkeypatch, tmp_path, config=config, generator_configs=generators)
+    service = fakes.service
+    clients = [Mock(), Mock()]
+    drained = Event()
+    error = RuntimeError("receiver failed after gather")
+
+    def fail_after_gather(info):
+        assert drained.wait(timeout=10)
+        raise error
+
+    if fail_update:
+        clients[1].update_weights.side_effect = fail_after_gather
+
+    def checked_iter(source, meta):
+        yield from source.iter_full()
+        drained.set()
+
+    def transfer_factory(*, source, client, **kwargs):
+        return SimpleNamespace(
+            source=source,
+            client=client,
+            is_sender=True,
+            packed=False,
+            packed_buffer_size_bytes=1024,
+            packed_num_buffers=2,
+            model_update_group=Mock(),
+            _sent_meta=None,
+            _checked_iter=checked_iter,
+            _post_send_sync=Mock(),
+        )
+
+    service._weight_client_factory = lambda gen: VLLMWeightSyncClientAdapter(clients[generators.index(gen)])
+    service._transfer_factory = transfer_factory
+    _initialize(fakes)
+    passes = Mock(wraps=KimiHFWeightSource.iter_full)
+    monkeypatch.setattr(KimiHFWeightSource, "iter_full", lambda self: passes(self))
+    if fail_update:
+        with pytest.raises(RuntimeError) as caught:
+            _run(service.publish_weights(0))
+        assert caught.value is error
+        assert service._transfer_source._ulp._pass_version == 0
+        assert service._transfer_source.consume_last_ulp_metrics() is None
+        for client in clients:
+            client.finish_update.assert_not_called()
+    else:
+        receipt = _run(service.publish_weights(0))
+        assert receipt.ulp_metrics["version"] == 1
+        assert receipt.timings["send_weights_s"] >= receipt.timings["fanout_s"] >= 0
+        assert not any(key.startswith("per_channel_s.") for key in receipt.timings)
+        for client in clients:
+            client.finish_update.assert_called_once_with("0")
+    passes.assert_called_once_with(service._transfer_source)
+    assert drained.is_set()
 
 
 def test_publish_consumes_first_replay_ulp_metrics_after_all_replica_sends(monkeypatch, tmp_path):
@@ -2295,7 +2411,15 @@ def test_publish_consumes_first_replay_ulp_metrics_after_all_replica_sends(monke
     version2 = _run(service.train(_admitted_groups(fakes), expected_version=version))
     receipt2 = _run(service.publish_weights(version2))
     assert [engine.send_calls for engine in engines] == [2, 2]
-    assert receipt2.ulp_metrics["version"] == 3
+    for result in (receipt, receipt2):
+        timings = result.timings
+        assert timings["build_source_s"] >= 0
+        assert timings["ulp_consume_s"] >= 0
+        assert timings["send_weights_s"] >= timings["per_channel_s.0"] >= 0
+        assert timings["send_weights_s"] >= timings["per_channel_s.1"] >= 0
+        json.dumps(timings, allow_nan=False)
+    assert receipt2.timings["build_source_s"] == 0
+    assert sources[0]._ulp._pass_version == receipt2.ulp_metrics["version"] == 2
     assert receipt2.ulp_metrics["delta"]["reason"] is None
     assert receipt2.ulp_metrics["delta"]["capture_ratio"] is not None
 

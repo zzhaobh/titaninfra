@@ -3,11 +3,8 @@
 Expected production interface (``titaninfra.rl.scheduling.pipelined``):
 
 * ``PipelinedController(rollout_service, trainer_service, generator_service,
-  algorithm, *, initial_state=None, max_concurrent_rollout_groups=1)`` — a
-  :class:`~titaninfra.rl.scheduling.controller.SyncController` subclass whose constructor
-  always runs the base transaction with ``schedule=STATIC_DISJOINT`` (the
-  ``PIPELINED`` schedule selects this controller; it never receives a second
-  weight-swap phase table) and whose public surface is
+  algorithm, *, schedule=ScheduleMode.STATIC_DISJOINT, ...)`` uses the
+  selected synchronous phase table. Its public surface is
   ``prepare_step(samples, *, include_groups=False) -> PreparedBatch``,
   ``commit_prepared(batch) -> PipelineCommit``,
   ``wait_checkpoint(commit) -> StepResult`` and
@@ -99,7 +96,6 @@ from titaninfra.rl.scheduling.controller import (
     ControllerStateError,
     RunState,
     StepResult,
-    weight_swap_phases,
 )
 from titaninfra.rl.scheduling.pipelined import (
     PipelineCommit,
@@ -239,6 +235,9 @@ class _FakeTrainerService:
             raise self.fail_train
         return SimpleNamespace(policy_version=expected_version + 1, metrics={"loss": 1.5})
 
+    async def release_unused_memory(self):
+        self._events.append(("release_unused_memory",))
+
     async def publish_weights(self, version):
         self._events.append(("publish", version))
         return f"receipt-v{version}"
@@ -268,6 +267,15 @@ class _FakeGeneratorService:
     async def pause(self, mode="wait", clear_cache=True):
         self._events.append(("pause", mode, clear_cache))
 
+    async def hibernate(self):
+        self._events.append(("hibernate",))
+
+    async def wake_for_publish(self):
+        self._events.append(("wake_for_publish",))
+
+    async def complete_wakeup(self):
+        self._events.append(("complete_wakeup",))
+
     async def verify_and_resume(self, version, receipt):
         self._events.append(("verify", version, receipt))
 
@@ -292,7 +300,12 @@ def _services(rewards_by_sample=_ADMITTED_REWARDS):
     )
 
 
-def _controller(services, initial_state=None, max_policy_age=0):
+@pytest.fixture(params=[ScheduleMode.STATIC_DISJOINT, ScheduleMode.COLOCATED_SLEEP])
+def physical_schedule(request):
+    return request.param
+
+
+def _controller(services, initial_state=None, max_policy_age=0, schedule=ScheduleMode.STATIC_DISJOINT):
     algorithm = GRPOConfig(
         group_size=_GROUP_SIZE,
         num_prompts_per_step=_NUM_PROMPTS,
@@ -301,7 +314,7 @@ def _controller(services, initial_state=None, max_policy_age=0):
         normalize_advantage=True,
         advantage_epsilon=1e-6,
     )
-    kwargs = {"initial_state": initial_state}
+    kwargs = {"initial_state": initial_state, "schedule": schedule}
     if max_policy_age:
         # Passed only when set so the age-0 tests below also run against a
         # controller whose constructor predates the age-1 parameter (RED).
@@ -360,27 +373,13 @@ def test_prepared_batch_and_pipeline_commit_are_frozen_slot_records():
     assert not hasattr(commit, "__dict__")
 
 
-def test_constructor_forces_static_disjoint_and_accepts_no_schedule():
+def test_constructor_requires_physical_schedule_and_disjoint_lookahead():
     services = _services()
-    controller = _controller(services)
-    assert controller._schedule is ScheduleMode.STATIC_DISJOINT
-    assert weight_swap_phases(controller._schedule) == ("train", "pause", "publish")
-    algorithm = GRPOConfig(
-        group_size=_GROUP_SIZE,
-        num_prompts_per_step=_NUM_PROMPTS,
-        clip_epsilon=0.2,
-        kl_coef=0.0,
-        normalize_advantage=True,
-        advantage_epsilon=1e-6,
-    )
-    with pytest.raises(TypeError):
-        PipelinedController(
-            services.rollout,
-            services.trainer,
-            services.generator,
-            algorithm,
-            schedule=ScheduleMode.PIPELINED,
-        )
+    assert _controller(services)._schedule is ScheduleMode.STATIC_DISJOINT
+    with pytest.raises(ValueError, match="max_policy_age"):
+        _controller(services, max_policy_age=1, schedule=ScheduleMode.COLOCATED_SLEEP)
+    with pytest.raises(ValueError, match="weight-swap"):
+        _controller(services, schedule=ScheduleMode.PIPELINED)
 
 
 def test_inherited_sync_entry_points_fail_loudly_and_leave_the_controller_usable():
@@ -578,10 +577,10 @@ def test_a_batch_from_an_older_policy_version_fails_before_the_trainer():
 # ---------------------------------------------------------------------------
 
 
-def test_commit_waits_for_the_previous_save_before_training():
+def test_commit_waits_for_the_previous_save_before_training(physical_schedule):
     async def scenario():
         services = _services()
-        controller = _controller(services)
+        controller = _controller(services, schedule=physical_schedule)
         services.trainer.save_entered = asyncio.Event()
         services.trainer.save_gate = asyncio.Event()
         first = await controller.prepare_step(_SAMPLES)
@@ -608,10 +607,10 @@ def test_commit_waits_for_the_previous_save_before_training():
     _run(scenario())
 
 
-def test_commit_surfaces_a_failed_previous_save_before_training():
+def test_commit_surfaces_a_failed_previous_save_before_training(physical_schedule):
     async def scenario():
         services = _services()
-        controller = _controller(services)
+        controller = _controller(services, schedule=physical_schedule)
         services.trainer.fail_save = RuntimeError("dcp boom")
         first = await controller.prepare_step(_SAMPLES)
         first_commit = await controller.commit_prepared(first)
@@ -621,6 +620,8 @@ def test_commit_surfaces_a_failed_previous_save_before_training():
             await controller.commit_prepared(second)
         # Only the first batch ever trained; the failure latched the run.
         assert len(services.trainer.received_groups) == 1
+        if physical_schedule is ScheduleMode.COLOCATED_SLEEP:
+            assert services.events.count(("hibernate",)) == 1
         with pytest.raises(ControllerStateError):
             await controller.prepare_step(_SAMPLES)
         await controller.aclose(5)
@@ -628,15 +629,22 @@ def test_commit_surfaces_a_failed_previous_save_before_training():
     _run(scenario())
 
 
-def test_deferred_save_overlaps_the_next_prepare():
+def test_deferred_save_overlaps_the_next_prepare(physical_schedule):
     async def scenario():
         services = _services()
-        controller = _controller(services)
+        controller = _controller(services, schedule=physical_schedule)
         services.trainer.save_entered = asyncio.Event()
         services.trainer.save_gate = asyncio.Event()
         first = await controller.prepare_step(_SAMPLES)
         first_commit = await controller.commit_prepared(first)
         await services.trainer.save_entered.wait()
+
+        if physical_schedule is ScheduleMode.COLOCATED_SLEEP:
+            assert [event[0] for event in services.events] == [
+                "rollout", "rollout", "pause", "hibernate", "train_with_metrics",
+                "release_unused_memory", "wake_for_publish", "publish", "complete_wakeup",
+                "verify", "probe", "save_checkpoint_start",
+            ]
 
         # The next batch rolls out to completion while the DCP save of the
         # committed batch is still in flight — the real pipeline overlap.
@@ -651,6 +659,16 @@ def test_deferred_save_overlaps_the_next_prepare():
         assert durable.state is RunState.COMMITTED
         events = services.events
         assert events.index(("rollout", "s1", "g2-0", 2, 1)) < events.index(("save_checkpoint_done", 1))
+        if physical_schedule is ScheduleMode.COLOCATED_SLEEP:
+            next_commit = await controller.commit_prepared(second)
+            await controller.wait_checkpoint(next_commit)
+            phases = [event[0] for event in services.events]
+            rollout = phases.index("rollout", phases.index("verify"))
+            done = phases.index("save_checkpoint_done")
+            sleep = phases.index("hibernate", phases.index("hibernate") + 1)
+            train = phases.index("train_with_metrics", phases.index("train_with_metrics") + 1)
+            assert phases.index("complete_wakeup") < phases.index("verify") < rollout
+            assert phases.index("save_checkpoint_start") < rollout < done < sleep < train
         await controller.aclose(5)
 
     _run(scenario())
@@ -730,9 +748,9 @@ def test_wait_checkpoint_rejects_foreign_and_replayed_commits():
     _run(scenario())
 
 
-def test_vacuous_commit_saves_inline_without_deferral_or_generation():
+def test_vacuous_commit_saves_inline_without_deferral_or_generation(physical_schedule):
     services = _services(_ZERO_VARIANCE_REWARDS)
-    controller = _controller(services)
+    controller = _controller(services, schedule=physical_schedule)
     batch = _run(controller.prepare_step(_SAMPLES))
     commit = _run(controller.commit_prepared(batch))
     result = commit.result
@@ -778,10 +796,10 @@ def test_a_failed_transaction_without_a_save_is_returned_unchanged():
         _run(controller.prepare_step(_SAMPLES))
 
 
-def test_save_failure_reconstructs_failed_pre_commit_and_latches():
+def test_save_failure_reconstructs_failed_pre_commit_and_latches(physical_schedule):
     async def scenario():
         services = _services()
-        controller = _controller(services)
+        controller = _controller(services, schedule=physical_schedule)
         services.trainer.fail_save = RuntimeError("dcp boom")
         batch = await controller.prepare_step(_SAMPLES)
         commit = await controller.commit_prepared(batch)
@@ -936,10 +954,10 @@ def test_aclose_cancels_a_blocked_prepare_and_a_pending_save():
     _run(scenario())
 
 
-def test_aclose_awaits_a_completing_save_within_the_budget():
+def test_aclose_awaits_a_completing_save_within_the_budget(physical_schedule):
     async def scenario():
         services = _services()
-        controller = _controller(services)
+        controller = _controller(services, schedule=physical_schedule)
         services.trainer.save_entered = asyncio.Event()
         services.trainer.save_gate = asyncio.Event()
         batch = await controller.prepare_step(_SAMPLES)

@@ -72,14 +72,14 @@ misspelled or unsupported field fails at construction time:
 
 | Section | Purpose |
 |---|---|
-| `algorithm` (`GRPOConfig` \| `PPOConfig`) | A typed union: group-relative GRPO or critic-free batch-mean PPO. Group size, prompts per update, clipping, `kl_coef`, advantage normalization, loss reduction. |
+| `algorithm` (`GRPOConfig` \| `PPOConfig`) | A typed union: group-relative GRPO or critic-free batch-mean PPO. Group size, prompts per update, clipping, `kl_coef`, advantage normalization, loss reduction, and optional decoupled `tis=TISConfig(...)`. |
 | `environment` (typed union) | `FunctionEnvConfig` (trusted dataset/rollout import paths, single-turn), `MessageEnvironmentConfig` (bounded N-turn message environment), `RLGymEnvironmentConfig` (project task gym), `IFEnvironmentConfig` (instruction-following gym), or `ActorEnvironmentConfig` (any message environment on a standalone CPU env actor). |
 | `rubric` (`FunctionRubricConfig` \| `CompositeRubricConfig`) | A trusted reward function import path, or a composed rubric with weighted per-sibling terms and an optional group scorer. |
 | `rollout` (`RolloutConfig`) | Sampling point, prompt/response token budgets, logprob mode, seed. |
 | `resources` (`MonarchConfig`) | Trainer/generator GPU counts, rollout workers, concurrency, device ids, optional co-location. |
 | `generator` (`VLLMConfig`) | The native vLLM generate server: URL, sampling mirror, server context, prefix caching. |
-| `weights` (`VLLMWeightConfig`) | Weight-transfer backend and dtype between trainer and generator. |
-| `schedule` (`SyncConfig` \| `PipelinedConfig`) | Strictly synchronous steps, the on-policy DCP-save overlap (age 0), or the bounded age-one lookahead. |
+| `weights` (`VLLMWeightConfig`) | Weight-transfer backend (`"nccl"` full BF16 or `"sparse_nccl"` sharded local BF16 delta) and dtype between trainer and generator. |
+| `schedule` (`SyncConfig` \| `PipelinedConfig` \| `AsyncConfig`) | Strictly synchronous steps, the on-policy DCP-save overlap (age 0), the bounded age-one lookahead, or bounded FIFO asynchronous rollout with `wait`/`drop`/`correct` stale-policy handling. |
 | `stability` (`StabilityConfig`) | Consistency-gate mode and thresholds (recipe must state them explicitly). |
 | `rollout_test` / `evaluation` | Optional frozen-policy preflight and periodic fixed-sample evaluation; `None` by default. |
 | `diagnostics` (`DiagnosticsConfig`) | Optional heavy artifacts; scalar metrics and sample identity are always recorded. |
@@ -121,6 +121,20 @@ token-level GAE supplies the signal), so a globally flat reward batch still
 commits a real update. The `CriticConfig` is model-neutral — no model names,
 layer counts, or architecture switches.
 
+Both `GRPOConfig` and `PPOConfig` (critic-free) accept `tis=TISConfig(...)` for
+**decoupled truncated importance sampling** between the behavior policy `b`
+(rollout) and the frozen old policy `o` (current trainer weights before the
+update). A `@torch.no_grad()` pre-pass reuses the exact `ChunkedLossWrapper`
+`lm_head` + `compute_logprobs` path to score `o`, then multiplies advantages by
+`sg[min(exp(o - b), cap)]`. With `replace_denominator=True` (default), `o` also
+replaces the PPO ratio denominator; `sequence_mask="geometric"` or `"upper_only"`
+additionally filters trajectories whose mean `o - b` leaves `[seq_low, seq_high]`,
+recomputing the global loss-token denominator with one DP `SUM` all-reduce (no
+extra collective when `sequence_mask="none"`). Tokens whose behavior logprob is
+non-finite stay excluded from both loss and denominator. R3, actor-critic GAE,
+MTP, TP/PP/CP > 1, and constrained training decoding are rejected; policy ages
+above 1 require `AsyncConfig(stale_policy="correct")`.
+
 ## Environments: function, message, gyms, and the environment actor
 
 - **Function environment** (`FunctionEnvConfig`): trusted dataset and rollout
@@ -143,6 +157,21 @@ layer counts, or architecture switches.
   follow the pinned gym dataset/factory paths onto every environment arm
   (typed, plain message, or actor), so a hand-written payload cannot bypass
   them through union fallback.
+- **Tool sandbox** (`titaninfra.rl.environments.SubprocessToolSandbox`): wraps
+  any picklable tool callable or `"module:attr"` path in a per-call POSIX worker
+  with wall-clock timeout, `RLIMIT_CPU`/`RLIMIT_AS`/`RLIMIT_NPROC`/`RLIMIT_FSIZE`
+  limits, process-group kill on expiry/cancellation, and idempotent `close()`.
+  `ToolCallError` still surfaces as model `ERROR_PARSE`; timeout, resource-limit,
+  protocol, or internal tool crashes raise `SandboxExecutionError` (an
+  infrastructure failure, never a model-negative reward). It isolates CPU/memory
+  and process lifetime only — it does not sandbox filesystem or network access.
+- **LLM judge rubric** (`titaninfra.rl.rubrics.llm_judge.LLMJudgeReward`): scores
+  open-ended QA or agent answers through any OpenAI-compatible
+  `/v1/chat/completions` endpoint (`LLMJudgeConfig`), composable as a weighted
+  `ComposedRewardFn` term. Credentials are read only from the environment
+  variable named by `api_key_env`; redirects are disabled. Timeouts, HTTP errors,
+  malformed verdicts, or out-of-range scores raise `LLMJudgeError` rather than
+  fabricating a zero reward.
 - **IF gym** (`IFEnvironmentConfig`): deterministic instruction-following
   tasks; see the dedicated section below.
 - **Environment actor** (`ActorEnvironmentConfig`): an explicit opt-in
@@ -200,12 +229,25 @@ layer counts, or architecture switches.
   new loss term. Per-rollout ages are verified at consumption; stale, future
   or mixed-version batches fail loudly.
 
-This is not general asynchronous RL: no policy age beyond 1, no wait/drop
-stale-policy policies, no partial rollout, and no async weight transfer. The
-age-0 schedule is validated on real hardware for GRPO and PPO; the age-1
+- `AsyncConfig(window_size=..., max_policy_age=..., stale_policy=...)`:
+  bounded FIFO asynchronous scheduling over disjoint trainer/generator GPUs.
+  Multiple rollout batches overlap the current optimizer step; all in-flight
+  generation is drained before the inherited pause/publish weight transaction,
+  so no request ever crosses a weight swap. `wait` applies predictive admission
+  backpressure (`effective_window = min(window_size, max_policy_age + 1)`),
+  `drop` excludes stale batches whole without blocking the window, and
+  `correct` admits aged batches only with an explicit algorithm correction
+  (`off_policy_correction` or `tis`). Each commit persists an `async_state`
+  snapshot (committed serial plus in-flight batch identities); on resume,
+  interrupted batches are recorded in the manifest and re-sampled from the
+  durable data cursor. Co-located sleep and PP > 1 are rejected; partial
+  rollout and async weight transfer remain out of scope.
+
+The age-0 schedule is validated on real hardware for GRPO and PPO; the age-1
 schedule is validated on real hardware for PPO only (GRPO age-1 remains an
-offline contract). The public examples use `SyncConfig`; the pipeline is
-selected through the typed schedule config.
+offline contract). `AsyncConfig` currently carries CPU contract coverage. The
+public examples use `SyncConfig`; pipeline and async modes are selected through
+the typed schedule config.
 
 ## Message, token, and logprob path
 
@@ -224,7 +266,10 @@ The only supported sampling point is `temperature=1, top_p=1, top_k=0` with
 processed logprobs, enforced identically on the rollout config and the vLLM
 server config. Token provenance is retained explicitly, and processed behavior
 logprobs are not assumed to be bitwise-identical to trainer-recomputed values;
-the optional ULP observer measures that difference. The loss is computed from
+the optional ULP observer measures that difference (floored at
+`ulp_reference_floor=1e-3` to avoid fp32 subnormal blowup near `log p = 0`, and
+reported alongside `abs_diff`, importance-ratio tails, k3 KL, Kish ESS, and
+geometric-mask shadow fractions). The loss is computed from
 training-side logits over the original tokens, with behavior logprobs,
 advantages, and loss masks aligned per token.
 
@@ -238,7 +283,12 @@ The runtime has two sides on the same NCCL world:
   quiesce, the trainer publishes the updated weights to every vLLM replica over
   NCCL (`weights.backend="nccl"`, bfloat16 transfer), each replica verifies the
   published version, and a born-fresh probe rollouts against the served weights
-  before any behavior rollout is admitted at the new policy version.
+  before any behavior rollout is admitted at the new policy version. With
+  `weights.backend="sparse_nccl"`, the first publish (fresh or resumed) sends a
+  full sparse seed and snapshots local BF16 shards on pinned CPU; steady-state
+  steps bitwise-diff local shards (`int16` view), gather only changed
+  coordinates/values to rank 0, and apply sparse chunks through vLLM's
+  `sparse_nccl` engine.
 - **Generator side.** One single-GPU vLLM replica per generator GPU serves
   rollouts through a native generate-server interface. Multi-turn sessions are
   sticky: the first request of a session acquires a replica and later turns
@@ -295,18 +345,20 @@ other combinations:
 | Model | `kimi_k2_7/Kimi-VL-A3B` (pinned upstream configuration; the Kimi recipes are examples — the core APIs are model-agnostic, but no other model has a validated renderer/weight adapter) |
 | Parallelism | TP=PP=CP=1; EP=2 or EP=4 over FSDP |
 | Topology | Static disjoint trainer/generator GPUs by default; 4-trainer + 4-generator co-location is **opt-in** (`resources.colocate_generators=True`) |
-| Algorithms | Synchronous GRPO; critic-free PPO (`batch_mean`); actor-critic PPO (`gae` + `CriticConfig`, shared value head, token-level GAE, synchronous-only) |
-| Environments | Single-turn function env; bounded N-turn message env (`max_turns` 1–8) with the pinned two-turn tool recipes and IF-gym conversations; RLGym; IF gym; opt-in CPU environment actor |
-| Schedules | `SyncConfig`; `PipelinedConfig` age 0 `dcp_save`; age 1 `train` with `off_policy_correction="ppo_clip"` (real-machine validated for PPO; GRPO age-1 is an offline contract only) |
+| Algorithms | GRPO; critic-free PPO (`batch_mean`); actor-critic PPO (`gae` + `CriticConfig`, shared value head, token-level GAE, synchronous-only); optional decoupled `tis=TISConfig(...)` on GRPO and critic-free PPO (real-machine validated on GRPO with synchronous fresh + DCP resume) |
+| Environments | Single-turn function env; bounded N-turn message env (`max_turns` 1–8) with the pinned two-turn tool recipes and IF-gym conversations; RLGym; IF gym; opt-in CPU environment actor; opt-in `SubprocessToolSandbox` (process/CPU/memory isolation only) |
+| Rubrics | Deterministic function/composed/group rubrics; opt-in `LLMJudgeReward` against an OpenAI-compatible `/v1/chat/completions` endpoint (CPU contract coverage) |
+| Schedules | `SyncConfig`; `PipelinedConfig` age 0 `dcp_save`; age 1 `train` with `off_policy_correction="ppo_clip"` (real-machine validated for PPO; GRPO age-1 is an offline contract only); `AsyncConfig` bounded FIFO async with `wait`/`drop`/`correct` (`correct` with `tis` on GRPO real-machine validated for `policy_age` 0–1, honest empty-step skip and DCP resume; `wait`/`drop` CPU contract coverage; no co-located sleep or PP>1) |
+| Weight transfer | `nccl` full BF16 single-gather fan-out (default, GPU validated); `sparse_nccl` sharded local BF16 delta with multi-replica chunk fan-out (`pp=cp=1`, GPU validated) |
 | Optimizer | AdamW with fp32 master weights and fp32 optimizer state |
 | Loss | `kl_coef=0`, `loss_reduction="token_mean"` |
-| Sampling | `temperature=1`, `top_p=1`, `top_k=0` |
+| Sampling | `temperature=1`, `top_p=1`, `top_k=0`; `generator.structured_outputs` is evaluation/client-only and rejected for RL training |
 | Consistency | `stability.mode="strict_native"` only |
 | Checkpoints | `ckpt_interval=1`, `async_checkpoint="disabled"`, committed-barrier DCP resume |
 
-Anything else — prefill/decode (PD) disaggregation, policy age beyond one,
-worker or generator failover, cross-node routing, LLM-judged rubrics,
-arbitrary multi-turn/tool-agent workflows beyond
+Anything else — prefill/decode (PD) disaggregation, partial rollouts,
+overlapping weight transfer with training, worker or generator failover,
+cross-node routing, arbitrary multi-turn/tool-agent workflows beyond
 the pinned recipes, other models, and other optimizers — is **outside this
 release's validated support**. Do not infer support from a successfully
 constructed config. We also do not promise any convergence speed or

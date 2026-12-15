@@ -9,6 +9,7 @@ does not import the full stack.
 from importlib import import_module
 
 _LAZY_EXPORTS = {
+    "AsyncConfig": ("titaninfra.rl.config", "AsyncConfig"),
     "ActorEnvironmentConfig": ("titaninfra.rl.config", "ActorEnvironmentConfig"),
     "VLLMConfig": ("titaninfra.rl.backends.vllm.config", "VLLMConfig"),
     "CompositeRubricConfig": ("titaninfra.rl.config", "CompositeRubricConfig"),
@@ -25,6 +26,7 @@ _LAZY_EXPORTS = {
     "MonarchConfig": ("titaninfra.rl.config", "MonarchConfig"),
     "PipelinedConfig": ("titaninfra.rl.config", "PipelinedConfig"),
     "PPOConfig": ("titaninfra.rl.config", "PPOConfig"),
+    "TISConfig": ("titaninfra.rl.config", "TISConfig"),
     "RendererConfig": ("titaninfra.rl.config", "RendererConfig"),
     "RewardTermConfig": ("titaninfra.rl.config", "RewardTermConfig"),
     "RLConfig": ("titaninfra.rl.config", "RLConfig"),
@@ -34,6 +36,7 @@ _LAZY_EXPORTS = {
     "RolloutTestConfig": ("titaninfra.rl.config", "RolloutTestConfig"),
     "ScheduleMode": ("titaninfra.rl.config", "ScheduleMode"),
     "StabilityConfig": ("titaninfra.rl.config", "StabilityConfig"),
+    "StructuredOutputConfig": ("titaninfra.rl.backends.vllm.config", "StructuredOutputConfig"),
     "SyncConfig": ("titaninfra.rl.config", "SyncConfig"),
     "VLLMWeightConfig": ("titaninfra.rl.config", "VLLMWeightConfig"),
     "FunctionEnvConfig": ("titaninfra.rl.environments.function", "FunctionEnvConfig"),
@@ -44,6 +47,7 @@ _LAZY_EXPORTS = {
 }
 
 __all__ = [
+    "AsyncConfig",
     "ActorEnvironmentConfig",
     "CompositeRubricConfig",
     "CriticConfig",
@@ -60,6 +64,7 @@ __all__ = [
     "MonarchConfig",
     "PipelinedConfig",
     "PPOConfig",
+    "TISConfig",
     "RLConfig",
     "RLGymConfig",
     "RLGymEnvironmentConfig",
@@ -72,6 +77,7 @@ __all__ = [
     "RoutedExpertsArtifact",
     "ScheduleMode",
     "StabilityConfig",
+    "StructuredOutputConfig",
     "SyncConfig",
     "VLLMConfig",
     "VLLMWeightConfig",

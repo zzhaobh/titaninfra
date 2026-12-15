@@ -50,6 +50,8 @@ silently feeding training with it.
 from __future__ import annotations
 
 import hashlib
+import json
+import logging
 import math
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Protocol, runtime_checkable
@@ -65,6 +67,7 @@ from .errors import (
 )
 from .http import Transport, UrllibTransport, decode_json, raise_for_api_error, raise_for_status
 
+_LOGGER = logging.getLogger(__name__)
 _GENERATE_PATH = "/inference/v1/generate"
 _OUTPUT_MODE = "tokens"
 _REQUESTED_TOP_LOGPROBS = 1
@@ -173,6 +176,17 @@ class VLLMGenerateClient:
         body = decode_json(response)
         raise_for_api_error(body)
         parsed = self._parse_choice(request_id, body, len(prompt_ids))
+        constraint = payload["sampling_params"].get("structured_outputs")
+        if constraint is not None and _LOGGER.isEnabledFor(logging.DEBUG):
+            kind = next(k for k in ("json", "regex", "choice", "grammar") if k in constraint)
+            digest = hashlib.sha256(json.dumps(constraint).encode()).hexdigest()[:12]
+            _LOGGER.debug(
+                "vLLM structured_outputs constrained behavior support: request=%s type=%s sha256=%s",
+                request_id,
+                kind,
+                digest,
+                extra={"request_id": request_id, "constraint_type": kind, "constraint_sha256": digest},
+            )
 
         message = self._build_message(
             parsed, detokenize=detokenize, parse_completion=parse_completion
@@ -325,6 +339,8 @@ class VLLMGenerateClient:
         # by accident.
         if config.seed is not None:
             sampling_params["seed"] = _derive_request_seed(config.seed, request_id)
+        if config.structured_outputs is not None:
+            sampling_params["structured_outputs"] = config.structured_outputs.to_sampling_param()
         payload: dict[str, Any] = {
             "request_id": request_id,
             "token_ids": token_ids,

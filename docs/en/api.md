@@ -129,9 +129,12 @@ actor-critic `PPOConfig(advantage_estimator="gae", critic=CriticConfig(...))`
 with a shared value head and token-level GAE),
 the environment (single-turn function, bounded N-turn message, RLGym, IF gym,
 or the opt-in CPU environment actor), the rubric (function or composed), the
-schedule (`SyncConfig` or `PipelinedConfig` with age-0 DCP-save / age-1
-lookahead overlap), rollout budgets, Monarch resources, the vLLM generator,
-weight transfer, and stability gates. `RLTrainer(config, hf_ckpt_path=...)`
+optional decoupled `tis=TISConfig(...)` on GRPO and critic-free PPO,
+schedule (`SyncConfig`, `PipelinedConfig` with age-0 DCP-save / age-1
+lookahead overlap, or `AsyncConfig` bounded FIFO async with `wait`/`drop`/`correct`),
+rollout budgets, Monarch resources, the vLLM generator,
+weight transfer (`nccl` full BF16 or `sparse_nccl` sharded local BF16 delta),
+and stability gates. `RLTrainer(config, hf_ckpt_path=...)`
 constructs side-effect free; `run()` executes the configured schedule and
 returns `RLResult` (`stage`, `ckpt_dir`, `steps`, `model_name`, `run_dir`,
 `manifest_path`, `final_policy_version`).

@@ -53,6 +53,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
@@ -304,10 +305,10 @@ class _TensorSample:
 class UlpPublishMonitor:
     """Samples every published tensor on the existing pass and diffs passes.
 
-    Lifecycle: ``begin_pass()`` -> one ``observe()`` per exported tensor ->
+    Lifecycle: ``begin_pass()`` -> one ``observe_component()`` per component ->
     ``finish_pass()`` (only a fully completed pass becomes the baseline and
     produces metrics; ``abort_pass()`` discards a partial one). Retained
-    state between passes is bounded by ``sample_size`` fp32 + bf16 elements
+    state between passes is bounded by ``sample_size`` fp32 + bf16 pairs and indices
     per exported tensor — never full previous weights.
     """
 
@@ -317,7 +318,7 @@ class UlpPublishMonitor:
         if sample_size <= 0:
             raise ValueError(f"sample_size must be strictly positive, got {sample_size!r}")
         self.sample_size = sample_size
-        self._index_cache: dict[tuple[str, tuple[int, ...]], torch.Tensor] = {}
+        self._index_cache: dict[tuple[str, tuple[int, ...], int, torch.device], torch.Tensor] = {}
         self._prev: dict[str, _TensorSample] | None = None
         self._current: dict[str, _TensorSample] | None = None
         self._pass_version = 0
@@ -351,13 +352,32 @@ class UlpPublishMonitor:
         non-floating served tensors and non-bf16 wire dtypes, where bf16-ULP
         monitoring does not apply.
         """
+        self.observe_component([(key, shape, master, served)])
+
+    def observe_component(
+        self, entries: Iterable[tuple[str, tuple[int, ...], torch.Tensor, torch.Tensor]]
+    ) -> None:
+        """Validate bounded samples before the component's first wire yield."""
         current = self._current
         if current is None:
             raise RuntimeError("observe() outside a pass; call begin_pass() first")
-        numel = 1
-        for dim in shape:
-            numel *= dim
-        sampled = numel > self.sample_size
+        groups: dict[torch.device, list[_TensorSample]] = {}
+        try:
+            for key, shape, master, served in entries:
+                sample = self._sample(key, shape, master, served)
+                current[key] = sample
+                if sample.master is not None:
+                    groups.setdefault(sample.master.device, []).append(sample)
+            for samples in groups.values():
+                self._copy_and_validate(samples)
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise ValueError(f"ULP monitor: sampling failed near {key!r}: {exc}") from exc
+
+    def _sample(
+        self, key: str, shape: tuple[int, ...], master: torch.Tensor, served: torch.Tensor
+    ) -> _TensorSample:
         if not isinstance(master, torch.Tensor) or not isinstance(served, torch.Tensor):
             raise ValueError(
                 f"ULP monitor: {key!r} master/served must be tensors, got "
@@ -371,43 +391,51 @@ class UlpPublishMonitor:
             )
         sampled = numel > self.sample_size
         if not served.dtype.is_floating_point:
-            current[key] = _TensorSample(
+            return _TensorSample(
                 key, shape, numel, min(numel, self.sample_size), sampled,
                 reason="non_float_dtype",
             )
-            return
         if served.dtype != torch.bfloat16 or master.dtype.is_complex:
-            current[key] = _TensorSample(
+            return _TensorSample(
                 key, shape, numel, min(numel, self.sample_size), sampled,
                 reason="served_dtype_not_bfloat16",
             )
-            return
         if master.dtype != torch.float32:
             raise ValueError(
                 f"ULP monitor: {key!r} master must be float32, got {master.dtype}; "
                 "upcasting a lower-precision master would fabricate zero lag"
             )
-        indices = self._indices_for(key, shape, numel)
-        master_sample = (
-            master.detach().reshape(-1).index_select(0, indices.to(master.device))
-        ).to(dtype=torch.float32, device="cpu").contiguous()
-        served_sample = (
-            served.detach().reshape(-1).index_select(0, indices.to(served.device))
-        ).to(device="cpu").contiguous()
-        if not torch.isfinite(master_sample).all():
-            raise ValueError(
-                f"ULP monitor: sampled non-finite value in {key!r} master; "
-                "aborting the publish pass"
-            )
-        if not torch.isfinite(served_sample).all():
-            raise ValueError(
-                f"ULP monitor: sampled non-finite value in {key!r} served; "
-                "aborting the publish pass"
-            )
-        current[key] = _TensorSample(
+        indices = self._indices_for(key, shape, numel, master.device)
+        return _TensorSample(
             key, shape, numel, min(numel, self.sample_size), sampled,
-            master=master_sample, served=served_sample,
+            master=master.detach().reshape(-1).index_select(0, indices),
+            served=served.detach().reshape(-1).index_select(0, indices.to(served.device)).to(master.device),
         )
+
+    @staticmethod
+    def _copy_and_validate(samples: list[_TensorSample]) -> None:
+        # All fp32 bytes first so every view stays aligned, even for odd sizes.
+        masters = []
+        payloads = []
+        for sample in samples:
+            assert sample.master is not None and sample.served is not None
+            masters.append(sample.master.view(torch.uint8))
+            payloads.append(sample.served.view(torch.uint8))
+        packed = torch.cat(masters + payloads).cpu()
+        sizes = [s.sample_size for s in samples]
+        boundary = sum(sizes) * 4
+        master = packed[:boundary].view(torch.float32)
+        served = packed[boundary:].view(torch.bfloat16)
+        finite = bool(torch.isfinite(master).all() and torch.isfinite(served).all())
+        for sample, m, s in zip(samples, master.split(sizes), served.split(sizes), strict=True):
+            if not finite:
+                for label, values in (("master", m), ("served", s)):
+                    if not torch.isfinite(values).all():
+                        raise ValueError(
+                            f"ULP monitor: sampled non-finite value in {sample.key!r} "
+                            f"{label}; aborting the publish pass"
+                        )
+            sample.master, sample.served = m, s
 
     def finish_pass(self) -> dict[str, Any]:
         if self._current is None:
@@ -490,11 +518,15 @@ class UlpPublishMonitor:
 
     # -- internals ----------------------------------------------------------
 
-    def _indices_for(self, key: str, shape: tuple[int, ...], numel: int) -> torch.Tensor:
-        cache_key = (key, tuple(shape))
+    def _indices_for(
+        self, key: str, shape: tuple[int, ...], numel: int, device: torch.device
+    ) -> torch.Tensor:
+        cache_key = (key, tuple(shape), numel, device)
         indices = self._index_cache.get(cache_key)
         if indices is None:
-            indices = sample_weight_indices(key, tuple(shape), numel, self.sample_size)
+            indices = sample_weight_indices(key, tuple(shape), numel, self.sample_size).to(
+                device, non_blocking=True
+            )
             self._index_cache[cache_key] = indices
         return indices
 

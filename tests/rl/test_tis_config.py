@@ -1,0 +1,66 @@
+from types import SimpleNamespace
+
+import pytest
+from pydantic import ValidationError
+
+from tests.rl.test_actor_critic_service import _config, _gae_algorithm, _model, _ppo_algorithm
+from titaninfra.rl import GRPOConfig, TISConfig
+from titaninfra.rl.services.trainer import _select_engine_base
+
+
+def test_optional_tis():
+    ppo = _ppo_algorithm()
+    grpo = GRPOConfig(**ppo.model_dump(exclude={"name", "critic", "advantage_estimator"}))
+    for algo in (ppo, grpo):
+        assert algo.tis is None
+        enabled = type(algo).model_validate({**algo.model_dump(), "tis": {"sequence_mask": "upper_only"}})
+        assert _config(algorithm=enabled).algorithm.tis == TISConfig(sequence_mask="upper_only")
+    with pytest.raises(ValidationError):
+        TISConfig().cap = 3
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"replace_denominator": 1},
+        {"replace_denominator": 0},
+        {"cap": 1},
+        {"cap": float("inf")},
+        {"seq_low": 0},
+        {"seq_low": 1},
+        {"seq_high": 1},
+        {"seq_high": float("nan")},
+        {"sequence_mask": "other"},
+        {"extra": True},
+    ],
+)
+def test_invalid_tis(kwargs):
+    with pytest.raises(ValidationError):
+        TISConfig(**kwargs)
+
+
+@pytest.mark.parametrize("axis", ["pp", "cp", "tp"])
+def test_parallelism(axis):
+    with pytest.raises(ValidationError, match=f"model.{axis}"):
+        _config(algorithm=_ppo_algorithm(tis={}), model=_model().model_copy(update={axis: 2}))
+
+
+def test_incompatible_arms():
+    with pytest.raises(ValidationError, match="algorithm.advantage_estimator"):
+        _config(algorithm=_gae_algorithm(tis={}))
+    with pytest.raises(ValidationError, match="algorithm.expert_replay.enabled"):
+        _config(algorithm=_ppo_algorithm(tis={}, expert_replay={"enabled": True}))
+    cfg = _config(algorithm=_ppo_algorithm(tis={}))
+    with pytest.raises(ValueError, match="mtp_layers"):
+        _select_engine_base(cfg, SimpleNamespace(mtp_layers=[object()]))
+
+
+@pytest.mark.parametrize(
+    "section,key,value",
+    [("model", "num_mtp_layers", 1), ("schedule", "max_policy_age", 2), ("generator", "structured_outputs", True)],
+)
+def test_extension_guards(section, key, value):
+    cfg = _config(algorithm=_ppo_algorithm(tis={}))
+    extended = getattr(cfg, section).model_copy(update={key: value})
+    with pytest.raises(ValidationError, match=f"{section}.{key}"):
+        _config(algorithm=cfg.algorithm, **{section: extended})

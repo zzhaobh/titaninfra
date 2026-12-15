@@ -151,8 +151,7 @@ def _read_tb_scalars(attempt_dir: Path) -> dict[str, list[tuple[int, float]]]:
     accumulator = EventAccumulator(str(tb_dir))
     accumulator.Reload()
     return {
-        tag: [(event.step, event.value) for event in accumulator.Scalars(tag)]
-        for tag in accumulator.Tags()["scalars"]
+        tag: [(event.step, event.value) for event in accumulator.Scalars(tag)] for tag in accumulator.Tags()["scalars"]
     }
 
 
@@ -229,9 +228,7 @@ def _read_wandb_history(attempt_dir: Path) -> list[dict]:
         record = wandb_internal_pb2.Record()
         record.ParseFromString(data)
         if record.WhichOneof("record_type") == "history":
-            rows.append(
-                {"/".join(item.nested_key): json.loads(item.value_json) for item in record.history.item}
-            )
+            rows.append({"/".join(item.nested_key): json.loads(item.value_json) for item in record.history.item})
     return rows
 
 
@@ -389,7 +386,12 @@ def test_reward_scalars_omit_undefined_mean_but_keep_explicit_counts():
     rollout_metrics = {
         "num_groups": 2,
         "num_rollouts": 4,
-        "rewards": {"per_group": [{"num_rewards": 0}, {"num_rewards": 0}], "mean": None, "std": None, "zero_variance_groups": 0},
+        "rewards": {
+            "per_group": [{"num_rewards": 0}, {"num_rewards": 0}],
+            "mean": None,
+            "std": None,
+            "zero_variance_groups": 0,
+        },
     }
     assert reward_scalars(rollout_metrics) == {
         "reward/zero_variance_groups": 0,
@@ -442,7 +444,9 @@ def test_rollout_scalars_cover_tokens_finish_truncation_and_status():
     assert not any(key.startswith("rollout/status_") for key in without_status)
     # Empty token stats are omitted, never zero-filled.
     empty_tokens = dict(rollout_metrics, response_tokens={"min": None, "max": None, "mean": None})
-    assert not any(key.startswith("rollout/response_tokens") for key in rollout_scalars(empty_tokens, status_counts=None))
+    assert not any(
+        key.startswith("rollout/response_tokens") for key in rollout_scalars(empty_tokens, status_counts=None)
+    )
 
 
 def test_status_counts_histogram_over_rollout_groups():
@@ -476,7 +480,12 @@ def test_eval_scalars_cover_summary_and_paired_delta_ci():
         "summary": {"rewards": {"std": 0.4, "zero_variance_groups": 0}},
         "comparison": {
             "baseline_policy_version": 0,
-            "reward_mean": {"previous_mean": 0.5, "current_mean": 0.6, "mean_delta": 0.1, "per_sample_delta": {"a": 0.1, "b": 0.1}},
+            "reward_mean": {
+                "previous_mean": 0.5,
+                "current_mean": 0.6,
+                "mean_delta": 0.1,
+                "per_sample_delta": {"a": 0.1, "b": 0.1},
+            },
             "bootstrap_ci": {"lower": -0.05, "upper": 0.2},
         },
     }
@@ -707,7 +716,14 @@ def test_evaluation_exports_summary_delta_and_ci_on_policy_version_axis(tmp_path
     )
     runtime = _FakeRuntime(
         [_trained(1), _trained(2)],
-        rollout_test_results=[_empty_step(0), _empty_step(0), _empty_step(1), _empty_step(1), _empty_step(2), _empty_step(2)],
+        rollout_test_results=[
+            _empty_step(0),
+            _empty_step(0),
+            _empty_step(1),
+            _empty_step(1),
+            _empty_step(2),
+            _empty_step(2),
+        ],
     )
 
     _run(config, runtime)
@@ -1035,9 +1051,7 @@ def test_setup_failure_keeps_original_when_partial_logger_close_fails(tmp_path, 
         def close(self):
             raise OSError("tb-close-failed")
 
-    monkeypatch.setattr(
-        RunTensorBoardConfig, "build", lambda self, *, log_dir, **kwargs: _TensorBoard()
-    )
+    monkeypatch.setattr(RunTensorBoardConfig, "build", lambda self, *, log_dir, **kwargs: _TensorBoard())
     monkeypatch.setattr(
         metrics_export.RLRunWandBConfig,
         "build",
@@ -1108,7 +1122,9 @@ def test_resource_environment_and_tool_events_reach_real_offline_sinks(tmp_path)
             exporter.close()
     attempt = _attempt_dir(config)
     events = _read_jsonl(attempt)
-    resource_events = [event for event in events if event.get("scalars", {}).get("resources/env/rank_0/rss_bytes") == 12345]
+    resource_events = [
+        event for event in events if event.get("scalars", {}).get("resources/env/rank_0/rss_bytes") == 12345
+    ]
     assert len(resource_events) == 1
     event = resource_events[0]
     assert "trainer/step" not in event
@@ -1118,7 +1134,9 @@ def test_resource_environment_and_tool_events_reach_real_offline_sinks(tmp_path)
     rows = _read_wandb_history(attempt)
     rows = [row for row in rows if any(key.startswith(("resources/", "tool/", "env/", "timing/")) for key in row)]
     assert rows
-    assert all("system/sample_time" in row and "trainer/step" not in row and "rl/step_serial" not in row for row in rows)
+    assert all(
+        "system/sample_time" in row and "trainer/step" not in row and "rl/step_serial" not in row for row in rows
+    )
     assert any(row.get("resources/env/rank_0/rss_bytes") == 12345 for row in rows)
     assert any(row.get("tool/env/rank_0/calls") == 1 for row in rows)
     assert any("env/env/rank_0/elapsed_seconds" in row for row in rows)
@@ -1130,8 +1148,16 @@ def test_resource_export_uses_one_ordered_sink_batch_and_closes_reader(tmp_path)
 
     folder = tmp_path / "host"
     folder.mkdir()
-    events = [{"event": "resource", "role": "env", "rank": 0, "system/sample_time": i + 1,
-               "snapshot": {"cpu": {"available": True, "rss_bytes": i}}} for i in range(10)]
+    events = [
+        {
+            "event": "resource",
+            "role": "env",
+            "rank": 0,
+            "system/sample_time": i + 1,
+            "snapshot": {"cpu": {"available": True, "rss_bytes": i}},
+        }
+        for i in range(10)
+    ]
     (folder / "a.jsonl").write_text("".join(json.dumps(row) + "\n" for row in events))
 
     class Sink:
@@ -1167,9 +1193,15 @@ def test_system_batch_invalid_scalar_never_emits_or_logs():
         exporter.export_system_many([{"system/sample_time": 1, "scalars": {"resources/x": float("nan")}}])
 
 
-@pytest.mark.parametrize('lineage_present,explicit', [
-    (True, None), (False, None), (True, 'logging'), (True, 'both'),
-])
+@pytest.mark.parametrize(
+    "lineage_present,explicit",
+    [
+        (True, None),
+        (False, None),
+        (True, "logging"),
+        (True, "both"),
+    ],
+)
 def test_default_run_id_resume_uses_only_checkpoint_lineage(tmp_path, monkeypatch, lineage_present, explicit):
     from titaninfra.rl.services.trainer import TrainerService
 
@@ -1183,15 +1215,20 @@ def test_default_run_id_resume_uses_only_checkpoint_lineage(tmp_path, monkeypatc
 
     RLTrainer(first, runtime_factory=first_factory).run()
     first_attempt = _attempt_dir(first)
-    wandb_id = json.loads((first_attempt / 'wandb_state.json').read_text())['run_id']
-    lineage = {'run_id': first_attempt.parent.name, 'attempt': 1, 'wandb_run_id': wandb_id}
-    assert captured[0].train.logging.run_id == lineage['run_id']
+    wandb_id = json.loads((first_attempt / "wandb_state.json").read_text())["run_id"]
+    lineage = {"run_id": first_attempt.parent.name, "attempt": 1, "wandb_run_id": wandb_id}
+    assert captured[0].train.logging.run_id == lineage["run_id"]
     assert captured[0].train.logging.attempt == 1
     assert captured[0].train.wandb_run_id == wandb_id
-    state = {'schema_version': 1, 'state': 'committed', 'policy_version': 1,
-             'data_cursor': 2, 'step_serial': 1,
-             'totals': {'accepted': _SLOTS, 'excluded': 0, 'pending': 0}}
-    checkpoint = tmp_path / 'source' / 'step-1'
+    state = {
+        "schema_version": 1,
+        "state": "committed",
+        "policy_version": 1,
+        "data_cursor": 2,
+        "step_serial": 1,
+        "totals": {"accepted": _SLOTS, "excluded": 0, "pending": 0},
+    }
+    checkpoint = tmp_path / "source" / "step-1"
     checkpoint.mkdir(parents=True)
     # Exercise the production sidecar writer, not a fabricated lineage payload.
     import asyncio
@@ -1204,22 +1241,23 @@ def test_default_run_id_resume_uses_only_checkpoint_lineage(tmp_path, monkeypatc
     service._version = 1
     service._engine = SimpleNamespace(num_completed_steps=1)
     service._resume_state = SimpleNamespace(value=None)
-    with patch.object(TrainerService, '_ensure_initialized'), \
-         patch('titaninfra.rl.services.trainer._trainer_rank', return_value=0):
+    with (
+        patch.object(TrainerService, "_ensure_initialized"),
+        patch("titaninfra.rl.services.trainer._trainer_rank", return_value=0),
+    ):
         asyncio.run(service.save_checkpoint(state, optimizer_updated=False))
-    payload = json.loads((checkpoint / 'rl_state.json').read_text())
-    assert payload['logging_lineage'] == lineage
+    payload = json.loads((checkpoint / "rl_state.json").read_text())
+    assert payload["logging_lineage"] == lineage
     if not lineage_present:
-        payload.pop('logging_lineage')
-        (checkpoint / 'rl_state.json').write_text(json.dumps(payload))
-    monkeypatch.delenv('WANDB_RUN_ID', raising=False)
-    monkeypatch.delenv('WANDB_RESUME', raising=False)
-    second = _make_config(tmp_path, train=_train(
-        tmp_path, steps=2, enable_wandb=True, resume_from=str(checkpoint)))
+        payload.pop("logging_lineage")
+        (checkpoint / "rl_state.json").write_text(json.dumps(payload))
+    monkeypatch.delenv("WANDB_RUN_ID", raising=False)
+    monkeypatch.delenv("WANDB_RESUME", raising=False)
+    second = _make_config(tmp_path, train=_train(tmp_path, steps=2, enable_wandb=True, resume_from=str(checkpoint)))
     if explicit:
-        second.train.logging.run_id = 'user-run'
-    if explicit == 'both':
-        second.train.wandb_run_id = 'user-wandb'
+        second.train.logging.run_id = "user-run"
+    if explicit == "both":
+        second.train.wandb_run_id = "user-wandb"
     second_configs = []
 
     def second_factory(config, hf_path):
@@ -1228,18 +1266,163 @@ def test_default_run_id_resume_uses_only_checkpoint_lineage(tmp_path, monkeypatc
 
     RLTrainer(second, runtime_factory=second_factory).run()
     resumed = {
-        'run_id': second_configs[0].train.logging.run_id,
-        'attempt': second_configs[0].train.logging.attempt,
-        'wandb_run_id': second_configs[0].train.wandb_run_id,
+        "run_id": second_configs[0].train.logging.run_id,
+        "attempt": second_configs[0].train.logging.attempt,
+        "wandb_run_id": second_configs[0].train.wandb_run_id,
     }
     if explicit:
-        assert resumed['run_id'] == 'user-run'
-        assert resumed['wandb_run_id'] == ('user-wandb' if explicit == 'both' else wandb_id)
+        assert resumed["run_id"] == "user-run"
+        assert resumed["wandb_run_id"] == ("user-wandb" if explicit == "both" else wandb_id)
     elif lineage_present:
-        assert resumed['run_id'] == lineage['run_id']
-        assert resumed['attempt'] == 2
-        assert resumed['wandb_run_id'] == wandb_id
+        assert resumed["run_id"] == lineage["run_id"]
+        assert resumed["attempt"] == 2
+        assert resumed["wandb_run_id"] == wandb_id
     else:
-        assert resumed['run_id'] != lineage['run_id']
-        assert resumed['wandb_run_id'] != wandb_id
-        assert resumed['attempt'] == 1
+        assert resumed["run_id"] != lineage["run_id"]
+        assert resumed["wandb_run_id"] != wandb_id
+        assert resumed["attempt"] == 1
+
+
+def _ulp_rank(n, x):
+    return {
+        "count": n,
+        "ulp": {"mean": x, "max": x + 8, "p99": x + 5},
+        "abs_diff": {"mean": x / 10},
+        "importance_ratio": {"mean": x, "max": x + 4, "p99": x + 2, "nonfinite_count": 0},
+        "ess": {"ess": x},
+        "tis_shadow": {"mean_weight": x / 2, "clip_fraction": x / 4},
+        "sequence": {
+            "count": n // 2,
+            "geometric_mask_shadow": {"rejected_count": 1},
+            "geo_mean_log_ratio": {"max_abs": x},
+            "max_abs_log_ratio": {"max": x + 1},
+        },
+    }
+
+
+def test_ulp_rank_projection():
+    from titaninfra.rl.diagnostics.metrics_projection import axis_for_metrics, train_scalars
+
+    ranks = [_ulp_rank(2, 1), _ulp_rank(6, 3)]
+    result = train_scalars({"diagnostics/logprob_ulp": ranks})
+    assert axis_for_metrics(result) == "trainer/step"
+    assert result == pytest.approx(
+        {
+            "train/missing_count": 0,
+            "train/nonfinite_count": 0,
+            "train/ulp_tokens": 8,
+            "train/ratio_nonfinite_count": 0,
+            "train/ulp_mean": 2.5,
+            "train/logprob_abs_diff_mean": 0.25,
+            "train/ratio_mean": 2.5,
+            "train/ess_mean": 2.5,
+            "train/tis_mean_weight": 1.25,
+            "train/tis_clip_fraction": 0.625,
+            "train/ulp_max": 11,
+            "train/ulp_p99_max": 8,
+            "train/ratio_max": 7,
+            "train/ratio_p99_max": 5,
+            "train/seq_count": 4,
+            "train/seq_geometric_rejected_count": 2,
+            "train/seq_geometric_reject_fraction": 0.5,
+            "train/seq_geo_mean_abs_max": 3,
+            "train/seq_max_abs_log_ratio": 4,
+        }
+    )
+
+
+def test_ulp_reference_and_k3_projection():
+    from titaninfra.rl.diagnostics.metrics_projection import logprob_ulp_scalars
+
+    a = {"count": 2, "near_zero_reference_fraction": 0.5, "kl": {"mean": 0.04, "max": 0.08}}
+    b = {"count": 6, "near_zero_reference_fraction": 0.0, "kl": {"mean": 0.02, "max": 0.05}}
+    result = logprob_ulp_scalars([a, b, {"count": 0}])
+    assert result["train/ulp_near_zero_fraction"] == pytest.approx(0.125)
+    assert result["train/kl_k3_mean"] == pytest.approx(0.025)
+    assert result["train/kl_k3_max"] == 0.08
+    partial = logprob_ulp_scalars([a, {"count": 1, "kl": {"mean": None, "max": None}}])
+    assert not {"train/ulp_near_zero_fraction", "train/kl_k3_mean", "train/kl_k3_max"} & partial.keys()
+
+
+def test_ulp_coverage_and_ratio_collision():
+    from titaninfra.rl.diagnostics.metrics_projection import train_scalars
+
+    key = "diagnostics/logprob_ulp"
+    base = {"train/missing_count": 0, "train/nonfinite_count": 0}
+    assert train_scalars({}) == base
+    assert train_scalars({key: [None], "rank_local_keys": [key]}) == {**base, "train/missing_count": 1}
+    result = train_scalars({key: [_ulp_rank(2, 1)], "loss/ratio_mean": 0.9})
+    assert result["train/ratio_mean"] == 0.9
+    assert result["train/ulp_ratio_mean"] == 1
+
+
+def test_ulp_partial_and_nonfinite():
+    from titaninfra.rl.diagnostics.metrics_projection import logprob_ulp_scalars
+
+    a, b = _ulp_rank(2, 1), _ulp_rank(6, 3)
+    seq = b.pop("sequence")
+    b["ess"]["ess"] = None
+    b["ulp"]["max"] = float("nan")
+    b["importance_ratio"].update(mean=None, max=float("inf"), nonfinite_count=2)
+    b["tis_shadow"]["nonfinite_input_count"] = 2
+    result = logprob_ulp_scalars([a, b])
+    assert result["train/ratio_nonfinite_count"] == 2
+    assert result["train/ratio_p99_max"] == 5
+    assert not {"train/ess_mean", "train/ulp_max", "train/ratio_mean", "train/ratio_max"} & result.keys()
+    assert not any(k.startswith("train/seq_") for k in result)
+    b.update(sequence=seq, sequence_skip_reason="chunked_loss")
+    assert not any(k.startswith("train/seq_") for k in logprob_ulp_scalars([a, b]))
+
+
+def test_ulp_empty_and_invalid_counts():
+    from titaninfra.rl.diagnostics.metrics_projection import logprob_ulp_scalars
+
+    empty = {
+        "count": 0,
+        "importance_ratio": {"nonfinite_count": None},
+        "sequence": {"count": 0, "geometric_mask_shadow": {"rejected_count": 0}},
+    }
+    assert logprob_ulp_scalars([]) == {}
+    assert logprob_ulp_scalars([empty]) == {
+        "train/ulp_tokens": 0,
+        "train/ratio_nonfinite_count": 0,
+        "train/seq_count": 0,
+        "train/seq_geometric_rejected_count": 0,
+    }
+    rank = _ulp_rank(2, 1)
+    assert logprob_ulp_scalars([empty, rank]) == logprob_ulp_scalars([rank])
+    for invalid in (True, -1, 1.5, None):
+        with pytest.raises(ValueError, match="count"):
+            logprob_ulp_scalars([{"count": invalid}])
+
+
+def test_tis_and_async_correction_projection():
+    from titaninfra.rl.diagnostics.metrics_projection import TRAINER_AXIS, axis_for_metrics, train_scalars
+
+    metrics = {
+        "correction/tis_clip_fraction": [0.1, 0.3],
+        "correction/tis_mean_weight": [0.9, 1.1],
+        "correction/ess_fraction": [0.8, 0.6],
+        "correction/seq_rejected_fraction": [0.0, 0.25],
+        "correction/old_policy_logprob_abs_diff_mean": [0.02, 0.04],
+        "async/dropped_stale_batches": 1,
+        "async/dropped_stale_rollouts": [16, 16],
+    }
+    result = train_scalars(metrics)
+    assert axis_for_metrics(result) == TRAINER_AXIS
+    assert result == pytest.approx(
+        {
+            "train/missing_count": 0,
+            "train/nonfinite_count": 0,
+            "train/tis_clip_fraction": 0.2,
+            "train/tis_mean_weight": 1.0,
+            "train/ess_fraction": 0.7,
+            "train/tis_seq_rejected_fraction": 0.125,
+            "train/old_policy_logprob_abs_diff_mean": 0.03,
+            "train/async_dropped_stale_batches": 1,
+            "train/async_dropped_stale_rollouts": 16,
+        }
+    )
+    poisoned = train_scalars({"correction/ess_fraction": [0.5, float("nan")]})
+    assert "train/ess_fraction" not in poisoned
+    assert poisoned["train/nonfinite_count"] == 1

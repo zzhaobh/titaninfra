@@ -51,8 +51,10 @@ __all__ = [
     "RolloutTestConfig",
     "MessageEnvironmentConfig",
     "MonarchConfig",
+    "AsyncConfig",
     "PipelinedConfig",
     "PPOConfig",
+    "TISConfig",
     "ScheduleMode",
     "SyncConfig",
     "StabilityConfig",
@@ -64,6 +66,18 @@ _TRUSTED_IMPORT_PATH = re.compile(
     r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*"
     r":[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*"
 )
+
+
+class TISConfig(BaseModel):
+    """Decoupled behavior-to-old truncated importance sampling."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    cap: float = Field(default=2.0, gt=1, allow_inf_nan=False)
+    replace_denominator: bool = Field(default=True, strict=True)
+    sequence_mask: Literal["none", "geometric", "upper_only"] = "none"
+    seq_low: float = Field(default=0.5, gt=0, lt=1, allow_inf_nan=False)
+    seq_high: float = Field(default=2.0, gt=1, allow_inf_nan=False)
 
 
 class GRPOConfig(BaseModel):
@@ -94,6 +108,7 @@ class GRPOConfig(BaseModel):
     loss_reduction: Literal["token_mean", "sequence_mean"] = "sequence_mean"
     num_loss_chunks: int = Field(default=1, strict=True, ge=1)
     """Sequence chunks for lm_head + loss; 1 keeps unchunked full logits."""
+    tis: TISConfig | None = None
     expert_replay: ExpertReplayConfig = Field(default_factory=ExpertReplayConfig)
     """MoE routed-expert capture/replay switch (R3); the default keeps the
     legacy behavior with no server flag and no response-field parsing."""
@@ -203,6 +218,7 @@ class PPOConfig(BaseModel):
     loss_reduction: Literal["token_mean", "sequence_mean"] = "sequence_mean"
     num_loss_chunks: int = Field(default=1, strict=True, ge=1)
     """Sequence chunks for lm_head + loss; 1 keeps unchunked full logits."""
+    tis: TISConfig | None = None
     expert_replay: ExpertReplayConfig = Field(default_factory=ExpertReplayConfig)
     """MoE routed-expert capture/replay switch (R3); the default keeps the
     legacy behavior with no server flag and no response-field parsing."""
@@ -549,6 +565,31 @@ class SyncConfig(BaseModel):
     """Consecutive zero-variance streak length that emits a warning."""
 
 
+class AsyncConfig(BaseModel):
+    """Bounded FIFO generation with the disjoint synchronous weight transaction."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    window_size: int = Field(default=2, strict=True, ge=1)
+    max_policy_age: int = Field(default=1, strict=True, ge=0)
+    stale_policy: Literal["wait", "drop", "correct"] = "wait"
+    max_consecutive_empty_steps: int = Field(default=8, strict=True, ge=1)
+
+    @property
+    def effective_window(self) -> int:
+        if self.stale_policy == "wait":
+            return min(self.window_size, self.max_policy_age + 1)
+        return self.window_size
+
+    def validate_algorithm(self, algorithm: GRPOConfig | PPOConfig) -> None:
+        if (
+            self.stale_policy == "correct"
+            and algorithm.off_policy_correction is None
+            and getattr(algorithm, "tis", None) is None
+        ):
+            raise ValueError("stale_policy='correct' requires algorithm.off_policy_correction or algorithm.tis")
+
+
 class PipelinedConfig(BaseModel):
     """On-policy pipeline schedule marker (bounded policy age 0 or 1).
 
@@ -574,7 +615,7 @@ class PipelinedConfig(BaseModel):
 
     The root :class:`RLConfig` selects the pipeline by this config's type —
     never by a truthy mode string — and rejects the combinations the pipeline
-    does not support: colocated generators, R3 expert replay, periodic
+    does not support: age-one colocated generators, R3 expert replay, periodic
     evaluation, the rollout-test preflight, engine async checkpointing and a
     non-unit checkpoint interval.
     """
@@ -634,14 +675,14 @@ class StabilityConfig(BaseModel):
 class VLLMWeightConfig(BaseModel):
     """Official vLLM weight-transfer data-plane selection.
 
-    Only the ``nccl`` backend validated on the target vLLM 0.33.1 build is
-    admitted; ``nccl_m2n`` stays unexposed until Kimi ownership/layout
-    evidence exists.
+    Dense NCCL remains the default; sparse checkpoint patches are opt-in.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    backend: Literal["nccl"] = "nccl"
+    backend: Literal["nccl", "sparse_nccl"] = "nccl"
+    sparse_cpu_offload: bool = Field(default=True, strict=True)
+    """Keep sparse BF16 snapshots on pinned CPU for CUDA masters, else on the master device when disabled."""
     transfer_dtype: Literal["bfloat16"] = "bfloat16"
     nccl_base_port: int = Field(default=29500, ge=1, le=65535, strict=True)
     """Base rendezvous port; replica ``i`` uses ``nccl_base_port + i``."""
@@ -957,10 +998,7 @@ class RLConfig(BaseModel):
     resources: MonarchConfig
     generator: VLLMConfig
     weights: VLLMWeightConfig
-    schedule: SyncConfig | PipelinedConfig
-    """Synchronous or on-policy-pipeline schedule; the root validator selects
-    pipeline behavior by the config type and rejects a
-    ``SyncConfig(mode="pipelined")`` fall-through."""
+    schedule: SyncConfig | PipelinedConfig | AsyncConfig
     stability: StabilityConfig
     rollout_test: RolloutTestConfig | None = None
     """Optional preflight rollout test; ``None`` keeps the legacy no-preflight
@@ -972,8 +1010,46 @@ class RLConfig(BaseModel):
     """Optional heavy diagnostics artifacts; the default records training
     scalar metrics and sample identity but not the raw rollout JSONL."""
 
+    @property
+    def physical_schedule(self) -> ScheduleMode:
+        """Weight-swap phases shared by validation and runtime provisioning."""
+        if isinstance(self.schedule, SyncConfig):
+            return self.schedule.mode
+        if self.resources.colocate_generators:
+            return ScheduleMode.COLOCATED_SLEEP
+        return ScheduleMode.STATIC_DISJOINT
+
     @model_validator(mode="after")
     def _validate_recipe(self) -> RLConfig:
+        if isinstance(self.schedule, AsyncConfig):
+            if self.resources.colocate_generators or self.physical_schedule is ScheduleMode.COLOCATED_SLEEP:
+                raise ValueError(
+                    "AsyncConfig requires resources.colocate_generators=False; colocated_sleep unsupported"
+                )
+            if self.model.pp > 1:
+                raise ValueError("AsyncConfig requires model.pp=1")
+            self.schedule.validate_algorithm(self.algorithm)
+        if self.algorithm.tis is not None:
+            if self.algorithm.expert_replay.enabled:
+                raise ValueError("algorithm.tis conflicts with algorithm.expert_replay.enabled=True")
+            if isinstance(self.algorithm, PPOConfig) and self.algorithm.advantage_estimator == "gae":
+                raise ValueError("algorithm.tis conflicts with algorithm.advantage_estimator='gae'")
+            if getattr(self.model, "num_mtp_layers", 0) or getattr(self.model, "mtp_layers", None):
+                raise ValueError("algorithm.tis requires model.num_mtp_layers=0 and empty model.mtp_layers")
+            for axis in ("pp", "cp", "tp"):
+                if getattr(self.model, axis) > 1:
+                    raise ValueError(f"algorithm.tis requires model.{axis}=1")
+            async_correct = (
+                isinstance(self.schedule, AsyncConfig) and self.schedule.stale_policy == "correct"
+            )
+            if not async_correct and getattr(self.schedule, "max_policy_age", 0) > 1:
+                raise ValueError(
+                    "algorithm.tis requires schedule.max_policy_age <= 1 unless "
+                    "schedule is AsyncConfig(stale_policy='correct')"
+                )
+            if getattr(self.generator, "structured_outputs", None):
+                raise ValueError("algorithm.tis conflicts with generator.structured_outputs during training")
+
         if isinstance(self.schedule, SyncConfig) and self.schedule.mode is ScheduleMode.PIPELINED:
             raise ValueError(
                 "schedule.mode='pipelined' is not a synchronous transaction "
@@ -996,12 +1072,10 @@ class RLConfig(BaseModel):
                     "declaration of the existing PPO ratio/clip; got "
                     f"{self.algorithm.off_policy_correction!r}"
                 )
-            if self.resources.colocate_generators:
+            if self.resources.colocate_generators and self.schedule.max_policy_age == 1:
                 raise ValueError(
-                    "schedule pipelined does not support "
-                    "resources.colocate_generators=True: the pipeline overlaps "
-                    "the checkpoint save with the next rollout on disjoint "
-                    "trainer/generator devices"
+                    "resources.colocate_generators=True requires max_policy_age=0 "
+                    "and overlap='dcp_save': training requires sleeping generators"
                 )
             if self.algorithm.expert_replay.enabled:
                 raise ValueError(
@@ -1072,7 +1146,7 @@ class RLConfig(BaseModel):
                     "models: value targets align exactly one value per main-"
                     "decoder position"
                 )
-        if self.schedule.mode is ScheduleMode.COLOCATED_SLEEP:
+        if self.physical_schedule is ScheduleMode.COLOCATED_SLEEP:
             if not self.resources.colocate_generators:
                 raise ValueError(
                     "schedule.mode='colocated_sleep' requires "
@@ -1098,6 +1172,8 @@ class RLConfig(BaseModel):
                     f"generator_gpus={self.resources.generator_gpus}, "
                     f"trainer_gpus={self.resources.trainer_gpus}"
                 )
+        if self.weights.backend == "sparse_nccl" and (self.model.pp != 1 or self.model.cp != 1):
+            raise ValueError("sparse_nccl requires model.pp=1 and model.cp=1")
         if self.model.tp != 1:
             raise ValueError(
                 "P2 requires model.tp=1: TP ranks replicate loss-metric values, "
@@ -1252,6 +1328,14 @@ class RLConfig(BaseModel):
                     "generator.enable_prefix_caching=True: vLLM refuses to start "
                     "with --enable-return-routed-experts with prefix caching disabled"
                 )
+        # Masking truncates behavior support and renormalizes probabilities.
+        # TIS, PPO clipping and R3 cannot restore absolute continuity; the trainer
+        # must replay the grammar mask and its logsumexp normalization.
+        if self.generator.structured_outputs is not None:
+            raise ValueError(
+                "generator.structured_outputs is evaluation/client-only until trainer grammar-mask "
+                "replay and support receipts are implemented; it cannot be used for RL training"
+            )
         sampling_mismatches = []
         if self.generator.temperature != self.rollout.temperature:
             sampling_mismatches.append(

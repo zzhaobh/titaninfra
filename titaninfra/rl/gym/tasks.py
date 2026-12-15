@@ -7,6 +7,7 @@ from decimal import Decimal, localcontext
 from random import Random
 from typing import Any
 
+from titaninfra.rl.environments.message import ToolCallError
 from titaninfra.rl.gym.config import (
     RL_GYM_VERSION,
     ArithmeticConfig,
@@ -16,6 +17,7 @@ from titaninfra.rl.gym.config import (
     SearchConfig,
     WordSortingConfig,
 )
+from titaninfra.rl.gym.tools import calculator, search_qa_messages, tool_math_messages
 from titaninfra.rl.types import Sample
 
 ANIMAL_LEGS = {
@@ -104,9 +106,6 @@ def _sample(
 
 
 def _arithmetic_task(config: ArithmeticConfig, index: int) -> Sample:
-    from examples.rl.kimi_tool_math import calculator, tool_math_messages
-    from titaninfra.rl.environments import ToolCallError
-
     expression = config.expressions[index % len(config.expressions)]
     try:
         answer = calculator({"expression": expression})
@@ -124,8 +123,6 @@ def _arithmetic_task(config: ArithmeticConfig, index: int) -> Sample:
 
 
 def _search_task(config: SearchConfig, index: int) -> Sample:
-    from examples.rl.kimi_search_qa import search_qa_messages
-
     task = config.tasks[index % len(config.tasks)]
     corpus = [{"question": item.question, "context": item.context} for item in config.tasks]
     return _sample(

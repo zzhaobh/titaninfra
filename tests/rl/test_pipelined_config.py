@@ -18,7 +18,7 @@ Expected production interface:
   budget reads stay schedule-agnostic.
 * ``RLConfig.schedule`` is the ``SyncConfig | PipelinedConfig`` union. The
   root validator keeps every existing sampling/loss/checkpoint invariant and
-  additionally rejects, for the pipelined schedule only: colocated
+  additionally rejects, for the pipelined schedule only: age-one colocated
   generators, R3 expert replay, periodic evaluation, the rollout-test
   preflight, engine async checkpointing and a non-unit checkpoint interval.
 * ``SyncController._save_barrier`` keeps building the complete committed
@@ -56,7 +56,7 @@ from titaninfra.rl import (
     VLLMConfig,
     VLLMWeightConfig,
 )
-from titaninfra.rl.config import PipelinedConfig
+from titaninfra.rl.config import CriticConfig, PipelinedConfig, PPOConfig
 from titaninfra.rl.scheduling.controller import RunState, SyncController
 from titaninfra.rl.types import (
     Completion,
@@ -282,9 +282,48 @@ def test_sync_config_with_pipelined_mode_is_rejected_at_the_root():
         _make_config(schedule=SyncConfig(mode=ScheduleMode.PIPELINED))
 
 
-def test_pipelined_schedule_rejects_colocated_generators():
+def _colocated(**overrides):
+    kwargs = dict(
+        resources=_resources(generator_gpus=2, colocate_generators=True),
+        generator=_generator(enable_sleep_mode=True, sleep_level=1),
+    )
+    kwargs.update(overrides)
+    return _make_config(**kwargs)
+
+
+def test_colocated_pipeline_resolves_sleep_phases():
+    config = _colocated(schedule=PipelinedConfig(mode="pipelined", max_policy_age=0, overlap="dcp_save"))
+    assert config.schedule.mode is ScheduleMode.PIPELINED
+    assert config.physical_schedule is ScheduleMode.COLOCATED_SLEEP
+    assert _make_config().physical_schedule is ScheduleMode.STATIC_DISJOINT
+
+
+def test_colocated_pipeline_requires_level_one_sleep_and_device_coverage():
+    with pytest.raises(ValidationError, match="enable_sleep_mode"):
+        _colocated(generator=_generator(enable_sleep_mode=False))
+    with pytest.raises(ValidationError, match="sleep_level=1"):
+        _colocated(generator=_generator(enable_sleep_mode=True, sleep_level=2))
+    with pytest.raises(ValidationError, match="generator_gpus >= trainer_gpus"):
+        _colocated(resources=_resources(colocate_generators=True))
+
+
+def test_colocated_pipeline_rejects_train_overlap():
     with pytest.raises(ValidationError, match="colocate_generators"):
-        _make_config(resources=_resources(generator_gpus=2, colocate_generators=True))
+        _colocated(
+            schedule=PipelinedConfig(max_policy_age=1, overlap="train"),
+            algorithm=_algorithm(off_policy_correction="ppo_clip"),
+        )
+
+
+def test_colocated_pipeline_rejects_critic():
+    algorithm = PPOConfig(
+        group_size=2, num_prompts_per_step=2, clip_epsilon=0.2, kl_coef=0.0,
+        normalize_advantage=True, advantage_epsilon=1e-6, loss_reduction="token_mean",
+        advantage_estimator="gae",
+        critic=CriticConfig(gae_gamma=1.0, gae_lambda=0.95, value_coef=0.5),
+    )
+    with pytest.raises(ValidationError, match="algorithm.critic"):
+        _colocated(algorithm=algorithm)
 
 
 def test_pipelined_schedule_rejects_r3_expert_replay():

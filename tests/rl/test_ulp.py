@@ -317,6 +317,27 @@ def _observe(monitor: UlpPublishMonitor, master: torch.Tensor, served: torch.Ten
     monitor.observe("k", tuple(master.shape), master, served)
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_component_matches_individual_lag_and_delta(device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    batch = UlpPublishMonitor(5)
+    reference = UlpPublishMonitor(5)
+    for offset in (0.0, 2**-9):
+        batch.begin_pass()
+        reference.begin_pass()
+        entries = []
+        for key, size in (("small", 3), ("sampled", 19)):
+            master = torch.arange(1, size + 1, dtype=torch.float32) + offset
+            served = master.bfloat16()
+            reference.observe(key, tuple(master.shape), master, served)
+            entries.append((key, tuple(master.shape), master.to(device), served.to(device)))
+        batch.observe_component(entries)
+        metrics = batch.finish_pass()
+        assert metrics == reference.finish_pass()
+        _require_finite_json(metrics)
+
+
 def test_monitor_first_pass_is_baseline_only_then_tracks_deltas():
     monitor = UlpPublishMonitor(4)
     master_v1 = torch.tensor([1.0, 1.0, 1.0, 1.0], dtype=torch.float32)

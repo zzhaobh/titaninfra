@@ -8,6 +8,7 @@ verified against per-token ``weight_versions`` spans in generate responses.
 
 from __future__ import annotations
 
+import json
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
@@ -18,8 +19,63 @@ DEFAULT_SERVER_MAX_MODEL_LEN = 2048
 """Context used by the built-in server launcher when the recipe leaves it unset."""
 
 
+class StructuredOutputConfig(BaseModel):
+    """One evaluation-only constraint on the behavior policy.
+
+    Decoding truncates support to S(h) and renormalizes: b_G = 1[a in S(h)] * q / Z.
+    An unmasked target need not be absolutely continuous with respect to b_G;
+    TIS, PPO clipping and R3 cannot recover missing support. RL training requires
+    trainer replay of the same grammar mask and masked logsumexp normalization.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    json_schema: dict[str, Any] | str | None = None
+    regex: str | None = None
+    choice: tuple[str, ...] | None = None
+    grammar: str | None = None
+    disable_any_whitespace: bool = Field(default=False, strict=True)
+    disable_additional_properties: bool = Field(default=False, strict=True)
+
+    @model_validator(mode="after")
+    def _validate_constraint(self) -> StructuredOutputConfig:
+        constraints = (self.json_schema, self.regex, self.choice, self.grammar)
+        if sum(value is not None for value in constraints) != 1:
+            raise ValueError("set exactly one of json_schema, regex, choice or grammar")
+        if any(isinstance(value, str) and not value for value in constraints):
+            raise ValueError("constraint strings must be non-empty")
+        if self.choice is not None and (not self.choice or not all(self.choice)):
+            raise ValueError("choice requires one or more non-empty strings")
+        if isinstance(self.json_schema, dict):
+            try:
+                json.dumps(self.json_schema, allow_nan=False)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("json_schema must be JSON serializable with finite numbers") from exc
+        return self
+
+    def to_sampling_param(self) -> dict[str, Any]:
+        """Build the minimal vLLM StructuredOutputsParams wire object."""
+        if self.json_schema is not None:
+            params: dict[str, Any] = {"json": self.json_schema}
+        elif self.regex is not None:
+            params = {"regex": self.regex}
+        elif self.choice is not None:
+            params = {"choice": list(self.choice)}
+        else:
+            params = {"grammar": self.grammar}
+        if self.disable_any_whitespace:
+            params["disable_any_whitespace"] = True
+        if self.disable_additional_properties:
+            params["disable_additional_properties"] = True
+        return params
+
+
 class VLLMConfig(BaseModel):
-    """Narrow client configuration for native vLLM 0.33.1 scale-out servers."""
+    """Narrow client configuration for native vLLM 0.33.1 scale-out servers.
+
+    ``structured_outputs`` is for controlled standalone evaluation and experiments
+    only. RLConfig rejects it for production training until grammar replay exists.
+    """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -89,6 +145,8 @@ class VLLMConfig(BaseModel):
     top_p: float = Field(default=1.0, gt=0, le=1, allow_inf_nan=False)
     top_k: int = Field(default=0, ge=0)
     """Sampling parameters; ``temperature=0`` is greedy, ``top_k=0`` disables."""
+
+    structured_outputs: StructuredOutputConfig | None = None
 
     seed: int | None = Field(default=None, strict=True, ge=0)
     """Per-request sampling seed, controlled by the recipe's rollout seed.

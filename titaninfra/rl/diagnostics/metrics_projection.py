@@ -28,6 +28,12 @@ through the explicit tables below):
   sampled trainer-minus-generator logprob difference keeps its original
   estimator semantics (``train/logprob_diff_*``); it is not a reference KL
   or a KL penalty.
+* Complete ``diagnostics/logprob_ulp`` rank lists use a separate bounded
+  ``train/*`` projection: summed counts, token-weighted means (including
+  rank-local Kish ESS), maxima of extrema and rank p99s, and a pooled
+  rejection fraction only with full sequence coverage. Undefined fields
+  are omitted individually. When ``loss/ratio_mean`` owns ``train/ratio_mean``,
+  the diagnostic mean uses ``train/ulp_ratio_mean``.
 * ``reward/*``, ``admission/*``, ``rollout/*`` (axis ``rl/step_serial``):
   reward mean/std/scored/missing/zero-variance, admission closure, rollout
   token/finish/truncation/policy-version evidence from the rollout summary,
@@ -57,6 +63,7 @@ __all__ = [
     "admission_scalars",
     "axis_for_metrics",
     "eval_scalars",
+    "logprob_ulp_scalars",
     "reward_scalars",
     "rollout_scalars",
     "status_counts",
@@ -115,6 +122,13 @@ TRAIN_SCALAR_MAP = {
     "value_loss/mean": "critic/value_loss_mean",
     "value_loss/clip_frac": "critic/value_loss_clip_frac",
     "critic/explained_variance": "critic/explained_variance",
+    "correction/tis_clip_fraction": "train/tis_clip_fraction",
+    "correction/tis_mean_weight": "train/tis_mean_weight",
+    "correction/ess_fraction": "train/ess_fraction",
+    "correction/seq_rejected_fraction": "train/tis_seq_rejected_fraction",
+    "correction/old_policy_logprob_abs_diff_mean": "train/old_policy_logprob_abs_diff_mean",
+    "async/dropped_stale_batches": "train/async_dropped_stale_batches",
+    "async/dropped_stale_rollouts": "train/async_dropped_stale_rollouts",
 }
 """Training-manifest key -> exported scalar key (the documented mapping)."""
 
@@ -137,10 +151,17 @@ MISSING_COUNT_KEY = "train/missing_count"
 #   deterministic under tiny per-rank numerical drift;
 # * mean — genuinely rank-local observations (the rank's loss contribution,
 #   the rank-local explained variance), summarized by the cross-rank mean.
-_TRAIN_RANK_LIST_MEAN_KEYS = frozenset({
-    "loss",
-    "critic/explained_variance",
-})
+_TRAIN_RANK_LIST_MEAN_KEYS = frozenset(
+    {
+        "loss",
+        "critic/explained_variance",
+        "correction/tis_clip_fraction",
+        "correction/tis_mean_weight",
+        "correction/ess_fraction",
+        "correction/seq_rejected_fraction",
+        "correction/old_policy_logprob_abs_diff_mean",
+    }
+)
 
 
 def _aggregate_rank_value(value, key):
@@ -201,10 +222,88 @@ def axis_for_metrics(metrics: Mapping[str, Any]) -> str:
     return next(iter(axes))
 
 
+def _observation_count(rank: Mapping[str, Any]) -> int:
+    count = rank.get("count")
+    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+        raise ValueError("logprob diagnostics count must be a nonnegative integer")
+    return count
+
+
+def logprob_ulp_scalars(ulp_manifests: list[Mapping[str, Any]]) -> dict[str, Any]:
+    """Project complete rank lists, ignoring empty ranks in means and tails.
+
+    ``ess_mean`` weights rank-local ESS by token count. Global Kish ESS
+    requires weight sums and squared-weight sums absent from the manifest.
+    ``p99_max`` is the largest rank p99, never a pooled quantile.
+
+    Absolute logprob differences around 1e-2 are normal across BF16 kernel graphs
+    (vLLM PagedAttention/fused sampler vs TorchTitan chunked logprob). Use fp32
+    ULPs primarily for bitwise determinism checks on identical kernel graphs.
+    For cross-engine comparisons prefer ``abs_diff``, ``importance_ratio`` tails,
+    ``kl_k3_mean``, ``ess_fraction`` and ``geometric_mask_shadow``.
+    """
+    if not ulp_manifests:
+        return {}
+    total = sum(_observation_count(rank) for rank in ulp_manifests)
+    out: dict[str, Any] = {"train/ulp_tokens": total}
+    active = [rank for rank in ulp_manifests if rank["count"]]
+
+    def project(rows, name, section, field, reduction):
+        sources = rows if section is None else (row.get(section) or {} for row in rows)
+        values = [_finite_or_none(source.get(field)) for source in sources]
+        if None in values:
+            return
+        if reduction == "sum":
+            if any(not isinstance(v, int) or v < 0 for v in values):
+                return
+            value = sum(values)
+        elif not values:
+            return
+        elif reduction == "mean":
+            try:
+                value = math.fsum(v * (row["count"] / total) for row, v in zip(rows, values, strict=True))
+            except OverflowError:
+                return
+        else:
+            value = max(values)
+        if _finite_or_none(value) is not None:
+            out[f"train/{name}"] = value
+
+    project(active, "ratio_nonfinite_count", "importance_ratio", "nonfinite_count", "sum")
+    project(active, "ulp_mean", "ulp", "mean", "mean")
+    project(active, "ulp_near_zero_fraction", None, "near_zero_reference_fraction", "mean")
+    project(active, "kl_k3_mean", "kl", "mean", "mean")
+    project(active, "kl_k3_max", "kl", "max", "max")
+    project(active, "logprob_abs_diff_mean", "abs_diff", "mean", "mean")
+    project(active, "ratio_mean", "importance_ratio", "mean", "mean")
+    project(active, "ess_mean", "ess", "ess", "mean")
+    project(active, "tis_mean_weight", "tis_shadow", "mean_weight", "mean")
+    project(active, "tis_clip_fraction", "tis_shadow", "clip_fraction", "mean")
+    project(active, "ulp_max", "ulp", "max", "max")
+    project(active, "ulp_p99_max", "ulp", "p99", "max")
+    project(active, "ratio_max", "importance_ratio", "max", "max")
+    project(active, "ratio_p99_max", "importance_ratio", "p99", "max")
+
+    if any("sequence_skip_reason" in rank or not isinstance(rank.get("sequence"), Mapping) for rank in ulp_manifests):
+        return out
+    sequences = [rank["sequence"] for rank in ulp_manifests]
+    n = sum(_observation_count(seq) for seq in sequences)
+    out["train/seq_count"] = n
+    project(sequences, "seq_geometric_rejected_count", "geometric_mask_shadow", "rejected_count", "sum")
+    rejected = out.get("train/seq_geometric_rejected_count")
+    if n and rejected is not None:
+        out["train/seq_geometric_reject_fraction"] = rejected / n
+    populated = [seq for seq in sequences if seq["count"]]
+    project(populated, "seq_geo_mean_abs_max", "geo_mean_log_ratio", "max_abs", "max")
+    project(populated, "seq_max_abs_log_ratio", "max_abs_log_ratio", "max", "max")
+    return out
+
+
 def train_scalars(training_metrics: Mapping[str, Any]) -> dict[str, Any]:
     """Project the rank-combined training manifest to ``train/*``/``critic/*``.
 
-    Only documented scalar keys (plus ``lr/`` scheduler keys) are projected.
+    Nested ULP diagnostics use :func:`logprob_ulp_scalars`; flat keys use
+    the documented scalar and scheduler mappings.
     Prenormalized loss keys arrive as scalars (the existing cross-rank
     reduction, kept as-is); every other mapped key arrives as a per-rank list
     and is aggregated by the documented max/mean rule — never blindly summed.
@@ -224,9 +323,18 @@ def train_scalars(training_metrics: Mapping[str, Any]) -> dict[str, Any]:
     missing = 0
     nonfinite = 0
     for key, value in training_metrics.items():
+        if key == "diagnostics/logprob_ulp":
+            if key in rank_local:
+                missing += 1
+                continue
+            diagnostics = logprob_ulp_scalars(value)
+            if "loss/ratio_mean" in training_metrics and "train/ratio_mean" in diagnostics:
+                diagnostics["train/ulp_ratio_mean"] = diagnostics.pop("train/ratio_mean")
+            scalars.update(diagnostics)
+            continue
         exported = TRAIN_SCALAR_MAP.get(key)
         if exported is None and key.startswith(_LR_PREFIX):
-            exported = _LR_EXPORT_PREFIX + key[len(_LR_PREFIX):]
+            exported = _LR_EXPORT_PREFIX + key[len(_LR_PREFIX) :]
         if exported is None:
             continue
         if key in rank_local:

@@ -13,6 +13,10 @@ from titaninfra.rl.environments.message import (
     ToolCallError,
     run_message_rollout,
 )
+from titaninfra.rl.environments.sandbox import (
+    SandboxExecutionError,
+    SubprocessToolSandbox,
+)
 
 __all__ = [
     "EnvInit",
@@ -23,6 +27,8 @@ __all__ = [
     "LocalToolEnv",
     "MessageEnv",
     "MessageRolloutConfig",
+    "SandboxExecutionError",
+    "SubprocessToolSandbox",
     "ToolCallError",
     "run_function_rollout",
     "run_message_rollout",

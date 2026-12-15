@@ -1,0 +1,181 @@
+"""Bounded FIFO rollout window over the synchronous disjoint transaction."""
+
+from __future__ import annotations
+
+import asyncio
+from collections import deque
+from collections.abc import Sequence
+from dataclasses import dataclass, fields, replace
+
+from titaninfra.rl.config import AsyncConfig, ScheduleMode
+from titaninfra.rl.scheduling.controller import (
+    ControllerStateError,
+    RunState,
+    StepResult,
+    SyncController,
+    _BatchSelection,
+)
+from titaninfra.rl.types import RolloutGroup, Sample
+
+
+@dataclass(frozen=True, slots=True)
+class AsyncStepResult(StepResult):
+    dropped_stale: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _Batch:
+    batch_serial: int
+    behavior_version: int
+    samples: list[Sample]
+    task: asyncio.Task[list[RolloutGroup]]
+    include_groups: bool
+
+    def snapshot(self):
+        return dict(
+            batch_serial=self.batch_serial,
+            behavior_version=self.behavior_version,
+            sample_ids=[s.sample_id for s in self.samples],
+        )
+
+
+class AsyncController(SyncController):
+    def __init__(self, *args, config: AsyncConfig, initial_state=None, rollout_timeout: float | None = None, **kwargs):
+        super().__init__(*args, initial_state=initial_state, **kwargs)
+        if self._schedule is not ScheduleMode.STATIC_DISJOINT:
+            raise ControllerStateError("AsyncConfig requires static_disjoint")
+        config.validate_algorithm(self._algorithm)
+        self.config = config
+        self._timeout = rollout_timeout
+        self._queue: deque[_Batch] = deque()
+        self._closed = False
+        self._owner = None
+        self._drop = False
+        self._drain_error = None
+        saved = (initial_state or {}).get("async_state", {})
+        if saved.get("committed_batch_serial", self._step_serial) != self._step_serial:
+            raise ControllerStateError("async checkpoint serial mismatch")
+        self.interrupted = list(saved.get("in_flight", []))
+
+    def run_step(self, *args, **kwargs):
+        raise ControllerStateError("use submit_step and commit_next")
+
+    commit_saved_groups = run_step
+
+    async def freeze_step(self, samples: Sequence[Sample], *, include_groups: bool = False) -> StepResult:
+        if self._owner is not None:
+            raise ControllerStateError("freeze_step cannot run during an async commit")
+        self._check_idle()
+        return await super().freeze_step(samples, include_groups=include_groups)
+
+    @property
+    def in_flight_count(self) -> int:
+        return len(self._queue)
+
+    def _check_idle(self):
+        self._ensure_usable()
+        if self._closed or self._owner is not None:
+            raise ControllerStateError("async controller closed or commit in progress")
+
+    async def _rollout_one_group(self, *args):
+        return await asyncio.wait_for(super()._rollout_one_group(*args), self._timeout)
+
+    async def submit_step(self, samples: Sequence[Sample], *, include_groups: bool = False) -> int:
+        self._check_idle()
+        if self.in_flight_count >= self.config.effective_window:
+            raise ControllerStateError("async window full")
+        batch = self._validate_samples(samples)
+        self._step_serial += 1
+        serial = self._step_serial
+        task = asyncio.create_task(self._rollout_groups(batch, serial=serial))
+        self._queue.append(_Batch(serial, self._version, batch, task, include_groups))
+        return serial
+
+    async def _persist_barrier(self, state, *, optimizer_updated):
+        snapshot = {
+            "committed_batch_serial": state["step_serial"],
+            "in_flight": [b.snapshot() for b in self._queue if b.batch_serial != state["step_serial"]],
+        }
+        await super()._persist_barrier({**state, "async_state": snapshot}, optimizer_updated=optimizer_updated)
+
+    def _classify(self, groups):
+        if self._drop:
+            return _BatchSelection((), 0, sum(len(g.rollouts) for g in groups))
+        return super()._classify(groups)
+
+    async def _train_admitted(self, admitted):
+        result = await super()._train_admitted(admitted)
+        # Completed tasks retain FIFO positions until their own durable commit.
+        try:
+            await asyncio.gather(*(b.task for b in self._queue))
+        except Exception as exc:
+            self._drain_error = exc
+            raise
+        return result
+
+    async def commit_next(self, *, timeout: float | None = None) -> StepResult | None:
+        self._check_idle()
+        if not self._queue:
+            return None
+        self._owner = asyncio.current_task()
+        batch = self._queue[0]
+        try:
+            done, _ = await asyncio.wait([batch.task], timeout=timeout)
+            if not done:
+                return None
+            groups = batch.task.result()
+            age = self._version - batch.behavior_version
+            if age < 0 or any(r.policy_version != batch.behavior_version for g in groups for r in g.rollouts):
+                raise ControllerStateError("rollout behavior version mismatch")
+            stale = age > self.config.max_policy_age
+            if stale and self.config.stale_policy == "wait":
+                raise ControllerStateError("policy age exceeded wait admission bound")
+            self._drop = stale and self.config.stale_policy == "drop"
+            self._committing_batch_serial = batch.batch_serial
+            result = await self._commit_groups(
+                groups, num_new_samples=len(batch.samples), include_groups=batch.include_groups
+            )
+            if self._drain_error is not None:
+                raise self._drain_error
+            if result.state is RunState.FAILED:
+                await self.aclose()
+                return replace(result, policy_age=age)
+            self._queue.popleft()
+            if self._drop:
+                result = replace(
+                    result,
+                    training_metrics={
+                        "async/dropped_stale_batches": 1,
+                        "async/dropped_stale_rollouts": result.excluded,
+                    },
+                )
+            return AsyncStepResult(
+                **{f.name: getattr(result, f.name) for f in fields(StepResult) if f.name != "policy_age"},
+                policy_age=age,
+                dropped_stale=self._drop,
+            )
+        except BaseException:
+            self._failed = True
+            await self.aclose()
+            raise
+        finally:
+            self._owner = None
+            self._drop = False
+            self._committing_batch_serial = None
+
+    async def aclose(self, timeout_seconds: float = 5.0) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        tasks = [b.task for b in self._queue]
+        self._queue.clear()
+        if self._owner is not None and self._owner is not asyncio.current_task():
+            tasks.append(self._owner)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            drain = asyncio.gather(*tasks, return_exceptions=True)
+            _, pending = await asyncio.wait([drain], timeout=timeout_seconds)
+            if pending:
+                drain.cancel()
+                raise TimeoutError("async controller drain exceeded shutdown budget")
