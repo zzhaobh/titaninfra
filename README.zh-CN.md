@@ -341,6 +341,8 @@ RL 是独立的公开 API（`from titaninfra.rl import RLConfig, RLTrainer, RLRe
 
 ## 安装
 
+请参阅[昇腾 NPU 平台部署指南（实验性）](docs/zh-CN/ascend.md)，了解所需的兼容补丁，以及如何使用合成数据完成双卡两步训练验证。
+
 已验证的训练环境是 **Python 3.12 + PyTorch 2.15**。我们采用滚动开发方式：`open-source` 是公开开发分支，因此要在 CPU/GPU 上复现结果，请同时固定该分支的 commit 和下面的 TorchTitan revision。同一 commit 中的 README、recipe 和 API 文档就是接口依据。
 
 ```bash
