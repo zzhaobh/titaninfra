@@ -54,6 +54,7 @@ class LogprobULPObserver:
         self._starts: list[torch.Tensor] | None = None
         self._skip_reason: str | None = None
         self._drain_count = 0
+        self.reset()
 
     @property
     def inner(self) -> Any:
@@ -118,6 +119,34 @@ class LogprobULPObserver:
                     f"LogprobULPObserver expects {name} with shape {expected}, got {shape}"
                 )
 
+        if self._batches is not None:
+            if self._mb_cursor >= len(self._batches):
+                raise ValueError("extra loss chunk after all microbatches")
+            mb, behavior = self._batches[self._mb_cursor]
+            end = self._mb_offset + num_tokens
+            if end > behavior.numel():
+                raise ValueError(
+                    f"microbatch {self._mb_cursor}: chunk of {num_tokens} exceeds "
+                    f"remaining {behavior.numel() - self._mb_offset} tokens"
+                )
+            # Validate against the live denominator, but measure against the saved behavior.
+            live = mb.generator_logprobs
+            if live.shape != behavior.shape:
+                raise ValueError("misaligned denominator shape after writeback")
+            chunk = live[self._mb_offset:end].to(generator_logprobs.device)
+            if not chunk.is_set_to(generator_logprobs) and not torch.allclose(
+                chunk, generator_logprobs, rtol=0, atol=0, equal_nan=True
+            ):
+                raise ValueError(
+                    f"misaligned generator_logprobs at microbatch {self._mb_cursor}, "
+                    f"offset {self._mb_offset}"
+                )
+            generator_logprobs = behavior[self._mb_offset:end].to(loss_mask.device)
+            self._mb_offset = end
+            if end == behavior.numel():
+                self._mb_cursor += 1
+                self._mb_offset = 0
+
         # Lazy: importing torchtitan here keeps this module (and the service
         # module importing it) free of heavy backends at import time.
         from torchtitan.components.loss import compute_logprobs
@@ -141,31 +170,43 @@ class LogprobULPObserver:
             )
         )
 
-    def reset(self, *, microbatch_groups: list[list[Any]] | None = None, chunked: bool = False) -> None:
-        """Discard unfinished observations and capture rank-local packed boundaries."""
+    def reset(self, *, microbatch_groups: list[list[Any]] | None = None) -> None:
+        """Capture behavior before TIS rebinds the loss denominator."""
         self._pending = []
         self._starts = None
-        self._skip_reason = "chunked_loss" if chunked else None
-        if chunked or microbatch_groups is None:
+        self._skip_reason = None
+        self._mb_cursor = self._mb_offset = 0
+        self._batches: list[tuple[Any, torch.Tensor]] | None = None
+        if microbatch_groups is None:
             return
-        starts = []
+        self._batches = []
         for group in microbatch_groups:
             for mb in group:
-                positions = getattr(mb, "positions", None)
-                if not isinstance(positions, torch.Tensor) or positions.ndim != 1:
-                    self._skip_reason = "missing_or_invalid_positions"
+                behavior = getattr(mb, "generator_logprobs", None)
+                if not isinstance(behavior, torch.Tensor) or behavior.ndim != 1:
+                    raise ValueError("expected 1D behavior generator_logprobs before writeback")
+                self._batches.append((mb, behavior))
+
+        starts = []
+        for mb, behavior in self._batches:
+            positions = getattr(mb, "positions", None)
+            if not isinstance(positions, torch.Tensor) or positions.ndim != 1:
+                self._skip_reason = "missing_or_invalid_positions"
+                return
+            if positions.shape != behavior.shape:
+                self._skip_reason = "microbatch_length_mismatch"
+                return
+            start = positions == 0
+            padding = getattr(mb, "padding_mask", None)
+            if padding is not None:
+                if not isinstance(padding, torch.Tensor) or padding.shape != start.shape:
+                    self._skip_reason = "invalid_padding_mask"
                     return
-                start = positions == 0
-                padding = getattr(mb, "padding_mask", None)
-                if padding is not None:
-                    if not isinstance(padding, torch.Tensor) or padding.shape != start.shape:
-                        self._skip_reason = "invalid_padding_mask"
-                        return
-                    start &= ~padding.to(device=start.device, dtype=torch.bool)
-                if not start.numel() or not start[0]:
-                    self._skip_reason = "missing_initial_boundary"
-                    return
-                starts.append(start)
+                start &= ~padding.to(device=start.device, dtype=torch.bool)
+            if not start.numel() or not start[0]:
+                self._skip_reason = "missing_initial_boundary"
+                return
+            starts.append(start)
         self._starts = starts
 
     def drain(self) -> dict[str, Any]:
@@ -176,20 +217,20 @@ class LogprobULPObserver:
                 "the wrapped loss was never invoked this step, so no logprob "
                 "ULP manifest can be produced"
             )
+        if self._batches is not None and self._mb_cursor != len(self._batches):
+            raise RuntimeError(
+                f"unconsumed behavior at microbatch {self._mb_cursor}/{len(self._batches)}, "
+                f"offset {self._mb_offset}"
+            )
         trainer_logprobs = torch.cat([stash[0] for stash in self._pending])
         generator_logprobs = torch.cat([stash[1] for stash in self._pending])
         effective_mask = torch.cat([stash[2] for stash in self._pending])
         ids = None
         reason = self._skip_reason
         if self._starts is not None:
-            if len(self._starts) != len(self._pending):
-                reason = "microbatch_count_mismatch"
-            elif any(s.shape != p[2].shape for s, p in zip(self._starts, self._pending, strict=True)):
-                reason = "microbatch_length_mismatch"
-            else:
-                # Count masked prompt starts too; a single scan keeps IDs distinct across packs.
-                starts = torch.cat([s.to(effective_mask.device) for s in self._starts])
-                ids = starts.cumsum(dim=0, dtype=torch.int64) - 1
+            # Packed boundaries span chunks, including masked prompt starts.
+            starts = torch.cat([s.to(effective_mask.device) for s in self._starts])
+            ids = starts.cumsum(dim=0, dtype=torch.int64) - 1
         self.reset()
         self._drain_count += 1
         result = logprob_ulp_metrics(

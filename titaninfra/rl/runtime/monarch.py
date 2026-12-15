@@ -914,7 +914,9 @@ class _TrainerServiceAdapter:
         receipt_mesh = await self._actor.publish_weights.call(version)
         return receipt_mesh.get(0)
 
-    async def save_checkpoint(self, state: Any, *, optimizer_updated: bool) -> None:
+    async def save_checkpoint(self, state: Any, *, optimizer_updated: bool, force: bool = False) -> None:
+        if force:
+            state = {**state, "_force_checkpoint": True}
         result_mesh = await self._actor.save_checkpoint.call(
             state, optimizer_updated=optimizer_updated
         )
@@ -1138,7 +1140,7 @@ class MonarchRuntime:
             raise RuntimeError("MonarchRuntime has not restored its initial state")
         return dict(self._initial_state)
 
-    def run_step(self, samples: Sequence[Sample]) -> Any:
+    def run_step(self, samples: Sequence[Sample], *, force_checkpoint: bool = False) -> Any:
         """Run one synchronous controller step on the runtime's event loop.
 
         When ``config.diagnostics.record_rollouts`` is set, the controller
@@ -1149,7 +1151,7 @@ class MonarchRuntime:
             raise RuntimeError("MonarchRuntime is closed; run_step is refused")
         if isinstance(self._config.schedule, PipelinedConfig):
             raise ControllerStateError(_PIPELINE_SYNC_API_REFUSAL)
-        return self._submit(self._run_step_async(samples)).result()
+        return self._submit(self._run_step_async(samples, force_checkpoint=force_checkpoint)).result()
 
     def _async_controller(self) -> AsyncController:
         if self._closed or not isinstance(self._config.schedule, AsyncConfig):
@@ -1162,8 +1164,9 @@ class MonarchRuntime:
             controller.submit_step(samples, include_groups=self._config.diagnostics.record_rollouts)
         ).result()
 
-    def commit_next(self, *, timeout: float | None = None) -> Any:
-        return self._submit(self._async_controller().commit_next(timeout=timeout)).result()
+    def commit_next(self, *, force_checkpoint: bool = False, timeout: float | None = None) -> Any:
+        options = {"force_checkpoint": True} if force_checkpoint else {}
+        return self._submit(self._async_controller().commit_next(timeout=timeout, **options)).result()
 
     @property
     def in_flight_count(self) -> int:
@@ -1199,7 +1202,7 @@ class MonarchRuntime:
         return self._submit(self._controller.prepare_step(samples))
 
     def commit_prepared(
-        self, batch: Any, *, lookahead_samples: Sequence[Sample] | None = None
+        self, batch: Any, *, force_checkpoint: bool = False, lookahead_samples: Sequence[Sample] | None = None
     ) -> Any:
         """Commit one prepared batch through the pipelined controller.
 
@@ -1214,12 +1217,13 @@ class MonarchRuntime:
         if self._closed:
             raise RuntimeError("MonarchRuntime is closed; commit_prepared is refused")
         self._require_pipelined_schedule("commit_prepared")
+        options = {"force_checkpoint": True} if force_checkpoint else {}
         if lookahead_samples is None:
             # Legacy shape: no keyword is forwarded so controller fakes
             # without the opt-in parameter keep working unchanged.
-            return self._submit(self._controller.commit_prepared(batch)).result()
+            return self._submit(self._controller.commit_prepared(batch, **options)).result()
         return self._submit(
-            self._controller.commit_prepared(batch, lookahead_samples=lookahead_samples)
+            self._controller.commit_prepared(batch, lookahead_samples=lookahead_samples, **options)
         ).result()
 
     def wait_checkpoint(self, commit: Any) -> Any:
@@ -1242,17 +1246,18 @@ class MonarchRuntime:
                 "the synchronous schedule drives run_step/run_rollout_test only"
             )
 
-    async def _run_step_async(self, samples: Sequence[Sample]) -> Any:
+    async def _run_step_async(self, samples: Sequence[Sample], *, force_checkpoint: bool = False) -> Any:
+        options = {"force_checkpoint": True} if force_checkpoint else {}
         async with self._step_lock:
             if self._config.diagnostics.record_rollouts:
-                return await self._controller.run_step(samples, include_groups=True)
+                return await self._controller.run_step(samples, include_groups=True, **options)
             # Legacy shape: no keyword is forwarded so existing controller
             # fakes (and any custom controller without the opt-in parameter)
             # keep working unchanged.
-            return await self._controller.run_step(samples)
+            return await self._controller.run_step(samples, **options)
 
     def run_rollout_test(
-        self, samples: Sequence[Sample], *, include_groups: bool = False
+        self, samples: Sequence[Sample], *, include_groups: bool = False, request_seed: int | None = None
     ) -> Any:
         """Run one synchronous frozen-policy rollout test on the runtime's loop.
 
@@ -1264,16 +1269,19 @@ class MonarchRuntime:
         """
         if self._closed:
             raise RuntimeError("MonarchRuntime is closed; run_rollout_test is refused")
-        return self._submit(self._run_rollout_test_async(samples, include_groups=include_groups)).result()
+        return self._submit(
+            self._run_rollout_test_async(samples, include_groups=include_groups, request_seed=request_seed)
+        ).result()
 
     async def _run_rollout_test_async(
-        self, samples: Sequence[Sample], *, include_groups: bool = False
+        self, samples: Sequence[Sample], *, include_groups: bool = False, request_seed: int | None = None
     ) -> Any:
         async with self._step_lock:
+            options = {} if request_seed is None else {"request_seed": request_seed}
             if include_groups:
-                return await self._controller.freeze_step(samples, include_groups=True)
+                return await self._controller.freeze_step(samples, include_groups=True, **options)
             # Legacy shape, mirroring ``_run_step_async``.
-            return await self._controller.freeze_step(samples)
+            return await self._controller.freeze_step(samples, **options)
 
     def close(self) -> None:
         """Synchronous idempotent teardown bounded by the shutdown budget.

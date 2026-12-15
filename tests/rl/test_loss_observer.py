@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import json
 import math
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -282,19 +283,20 @@ def test_wrapper_exposes_inner_and_counts_observations():
 
 
 def test_packed_sequences_across_microbatches():
-    from types import SimpleNamespace
-
     observer = LogprobULPObserver(_FakeInnerLoss())
     groups = []
-    for seed in (1, 2):
-        groups.append([SimpleNamespace(
-            positions=torch.tensor([0, 1, 2, 3, 0, 1, 0]),
-            padding_mask=torch.tensor([False] * 6 + [True]),
-        )])
-    observer.reset(microbatch_groups=groups)
+    batches = []
     for seed in (1, 2):
         logits, labels = _logits_labels(7, seed=seed)
         behavior = _expected_trainer_logprobs(logits, labels) - torch.tensor([0, 2, 99, -2, 0, 1, 99])
+        groups.append([SimpleNamespace(
+            generator_logprobs=behavior,
+            positions=torch.tensor([0, 1, 2, 3, 0, 1, 0]),
+            padding_mask=torch.tensor([False] * 6 + [True]),
+        )])
+        batches.append((logits, labels, behavior))
+    observer.reset(microbatch_groups=groups)
+    for logits, labels, behavior in batches:
         inputs = _loss_inputs(7, behavior=behavior)
         inputs["loss_mask"] = torch.tensor([False, True, False, True, False, True, False])
         observer(logits, labels, **inputs)
@@ -305,17 +307,47 @@ def test_packed_sequences_across_microbatches():
     assert result["sequence"]["max_abs_log_ratio"]["max"] == pytest.approx(2.0)
 
 
-@pytest.mark.parametrize("chunked", [True, False])
-def test_chunk_or_misaligned_positions_token_only(chunked):
-    from types import SimpleNamespace
-
+def test_tis_replacement_preserves_behavior_across_three_chunks():
+    logits, labels = _logits_labels(7, seed=10)
+    old = _expected_trainer_logprobs(logits, labels)
+    behavior = old - torch.tensor([0, 1, 2, 0, -1, 0, 1])
+    behavior[1] = torch.nan
     observer = LogprobULPObserver(_FakeInnerLoss())
-    mb = SimpleNamespace(positions=torch.arange(6))
-    observer.reset(microbatch_groups=[[mb]], chunked=chunked)
-    for seed in (1, 2):
-        logits, labels = _logits_labels(3, seed=seed)
-        observer(logits, labels, **_loss_inputs(3, behavior=_expected_trainer_logprobs(logits, labels)))
+    mb = SimpleNamespace(positions=torch.tensor([0, 1, 2, 3, 0, 1, 2]))
+
+    def observe(chunks):
+        mb.generator_logprobs = behavior
+        observer.reset(microbatch_groups=[[mb]])
+        mb.generator_logprobs = old
+        for part in chunks:
+            observer(logits[part], labels[part], **_loss_inputs(len(labels[part]), behavior=old[part]))
+        return observer.drain()
+
+    whole = observe([slice(None)])
+    assert whole["count"] == 6
+    assert whole["exact_fraction"] < 1.0
+    assert whole["abs_diff"]["mean"] > 0
+    assert whole["sequence"]["count"] == 2
+    assert observe([slice(0, 3), slice(3, 6), slice(6, 7)]) == whole
+
+
+def test_chunk_alignment_failures():
+    observer = LogprobULPObserver(_FakeInnerLoss())
+    logits, labels = _logits_labels(4, seed=11)
+    behavior = torch.arange(4, dtype=torch.float32)
+    mb = SimpleNamespace(generator_logprobs=behavior, positions=torch.arange(3))
+    observer.reset(microbatch_groups=[[mb]])
+    with pytest.raises(ValueError, match="misaligned"):
+        observer(logits[:2], labels[:2], **_loss_inputs(2, behavior=behavior[2:]))
+    observer(logits[:2], labels[:2], **_loss_inputs(2, behavior=behavior[:2]))
+    with pytest.raises(ValueError, match="remaining"):
+        observer(logits, labels, **_loss_inputs(4, behavior=behavior))
+    with pytest.raises(RuntimeError, match="unconsumed"):
+        observer.drain()
+    observer(logits[2:], labels[2:], **_loss_inputs(2, behavior=behavior[2:]))
+    with pytest.raises(ValueError, match="extra"):
+        observer(logits, labels, **_loss_inputs(4, behavior=behavior))
     result = observer.drain()
-    assert result["count"] == 6
+    assert result["count"] == 4
     assert "sequence" not in result
-    assert result["sequence_skip_reason"] == ("chunked_loss" if chunked else "microbatch_count_mismatch")
+    assert result["sequence_skip_reason"] == "microbatch_length_mismatch"

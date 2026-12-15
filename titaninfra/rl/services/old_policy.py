@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from contextlib import nullcontext
 from dataclasses import replace
 from typing import Any
 
@@ -11,6 +12,7 @@ from torch import Tensor
 from torchtitan.components.loss import compute_logprobs
 
 from titaninfra.rl.config import TISConfig
+from titaninfra.rl.expert_replay.engine import replay_microbatch
 from titaninfra.rl.services.correction import (
     apply_correction_to_advantages,
     compute_geometric_sequence_mask,
@@ -54,10 +56,12 @@ class OldPolicyMixin:
             wrapper.loss_fn = capture
             counts = torch.ones(1, dtype=torch.int64, device=self.device)
             result = []
+            layers = getattr(self, "_expert_replay_expected_layers", ())
             for group, (inputs, labels, model_kwargs, loss_kwargs) in zip(microbatch_groups, prepared, strict=True):
                 chunks.clear()
                 with self.parallelism_context.activate_spmd():
-                    hidden = self.model_parts[0](inputs, **model_kwargs)
+                    with replay_microbatch(inputs, model_kwargs, layers) if layers else nullcontext():
+                        hidden = self.model_parts[0](inputs, **model_kwargs)
                     wrapper(hidden.detach(), labels, global_loss_token_counts=counts, **loss_kwargs)
                     del hidden
                 old = torch.cat(chunks).to(group[0].loss_mask.device)

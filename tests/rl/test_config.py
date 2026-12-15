@@ -2,8 +2,23 @@ import pydantic
 import pytest
 
 from examples.rl.kimi_math import make_kimi_math_config
+from examples.rl.kimi_math16 import make_kimi_math16_config, make_kimi_math16_convergence_config
+from examples.rl.kimi_openmath16 import make_kimi_openmath16_config
+from examples.rl.kimi_tool_math import make_kimi_tool_math_config
 from titaninfra.rl.algorithms.grpo import GRPOConfig
-from titaninfra.rl.config import RLConfig
+from titaninfra.rl.config import EvaluationConfig, RLConfig
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [make_kimi_math16_config, make_kimi_math16_convergence_config, make_kimi_openmath16_config, make_kimi_tool_math_config],
+)
+def test_kimi_moe_replay_default_and_opt_out(factory, tmp_path):
+    kwargs = dict(dump_folder=str(tmp_path), ckpt_subdir="checkpoints")
+    config = factory(**kwargs)
+    assert config.algorithm.expert_replay.enabled is True
+    assert config.generator.enable_prefix_caching is True
+    assert factory(**kwargs, expert_replay=False).algorithm.expert_replay.enabled is False
 
 
 def test_rl_config_rejects_structured_outputs():
@@ -105,3 +120,23 @@ def test_grpo_config_rejects_unknown_loss_reduction():
 def test_grpo_config_allows_zero_loss_kl():
     config = _config(kl_coef=0.0)
     assert config.kl_coef == 0.0
+
+
+@pytest.mark.parametrize("seed", [True, False, -1, 1.0, "1"])
+def test_evaluation_seed_is_strict(seed):
+    with pytest.raises(pydantic.ValidationError, match="seed"):
+        EvaluationConfig(dataset="examples.rl.kimi_math:dataset", seed=seed)
+
+
+def test_evaluation_seed_is_optional_and_accepts_zero():
+    dataset = "examples.rl.kimi_math:dataset"
+    assert EvaluationConfig(dataset=dataset).seed is None
+    assert EvaluationConfig(dataset=dataset, seed=0).seed == 0
+
+
+def test_seeded_evaluation_requires_generator_seed():
+    fields = dict(make_kimi_math_config(dump_folder="out", ckpt_subdir="checkpoints"))
+    fields["generator"] = dict(fields["generator"], seed=None)
+    fields["evaluation"] = EvaluationConfig(dataset="examples.rl.kimi_math:dataset", seed=7)
+    with pytest.raises(ValueError, match="evaluation.seed requires generator.seed"):
+        RLConfig(**fields)

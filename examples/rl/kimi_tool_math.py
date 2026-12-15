@@ -16,7 +16,7 @@ message the model must answer with one final ``\\boxed{...}``. The reward is
 the canonical math rubric scored on the final completion. The budget is a
 512-token prompt, a 256-token response per turn and a 1024-token per-sibling
 context, which fits the 2048-token training sequence and the 2048-token served
-context. Evaluation and expert replay (R3) stay disabled; raw rollout records
+context. Expert replay (R3) defaults to enabled. Raw rollout records
 and the served-weight ULP diagnostics are on.
 
 This recipe re-exports :func:`titaninfra.rl.gym.tools.calculator`. Invalid
@@ -131,6 +131,7 @@ def make_kimi_tool_math_config(
     dump_folder: str,
     ckpt_subdir: str,
     base_url: str = "http://127.0.0.1:18091",
+    expert_replay: bool = True,
 ) -> RLConfig:
     """Build the minimal two-turn calculator-math recipe.
 
@@ -141,14 +142,15 @@ def make_kimi_tool_math_config(
     per update (global batch 16, two updates), the ``fixed_batch`` message
     environment over :func:`tool_math_dataset` with the 512/256/1024 two-turn
     budgets, the 2048-token served context, and diagnostics with raw rollout
-    records and the served-weight ULP sample on. Evaluation and expert replay
-    (R3) stay disabled; the controlled sampling point is untouched.
+    records and the served-weight ULP sample on. Expert replay (R3) defaults
+    to enabled for both turns.
 
     Args:
         dump_folder: run artifact directory (the facade creates a fresh
             ``rl_run_*`` directory below it).
         ckpt_subdir: checkpoint subdirectory under ``dump_folder``.
         base_url: root URL of the native vLLM generate server.
+        expert_replay: replay the rollout's expert IDs during training.
 
     Returns:
         The frozen, fully explicit :class:`RLConfig` recipe, revalidated at
@@ -158,6 +160,7 @@ def make_kimi_tool_math_config(
         dump_folder=dump_folder,
         ckpt_subdir=ckpt_subdir,
         base_url=base_url,
+        expert_replay=expert_replay,
     )
     return RLConfig(
         model=base.model,

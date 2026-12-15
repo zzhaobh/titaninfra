@@ -820,16 +820,8 @@ def _select_engine_base(config: RLConfig, model_spec: Any) -> tuple[Any, dict[st
     ``TitanInfraTrainingEngine`` base with no extra kwargs, so the disabled
     engine/Batcher/kwargs stay exactly as before.
     """
-    if config.algorithm.tis is not None:
-        if getattr(model_spec, "mtp_layers", None):
-            raise ValueError("algorithm.tis requires empty model_spec.mtp_layers")
-        from titaninfra.engine.train_step import TitanInfraTrainingEngine
-        from titaninfra.rl.services.old_policy import OldPolicyMixin
-
-        class TISEngine(OldPolicyMixin, TitanInfraTrainingEngine):
-            pass
-
-        return TISEngine, {}
+    if config.algorithm.tis is not None and getattr(model_spec, "mtp_layers", None):
+        raise ValueError("algorithm.tis requires empty model_spec.mtp_layers")
     critic = _gae_critic(config.algorithm)
     if critic is not None:
         if getattr(model_spec, "mtp_layers", None):
@@ -895,6 +887,22 @@ def _select_engine_base(config: RLConfig, model_spec: Any) -> tuple[Any, dict[st
             expected_layers[0],
             expected_layers[-1],
         )
+    if config.algorithm.tis is not None:
+        from titaninfra.rl.services.old_policy import OldPolicyMixin
+
+        if spec.enabled:
+            from titaninfra.rl.expert_replay.engine import ExpertReplayTrainingEngine
+
+            class TISExpertReplayEngine(OldPolicyMixin, ExpertReplayTrainingEngine):
+                pass
+
+            return TISExpertReplayEngine, {"expert_replay_expected_layers": expected_layers}
+        from titaninfra.engine.train_step import TitanInfraTrainingEngine
+
+        class TISEngine(OldPolicyMixin, TitanInfraTrainingEngine):
+            pass
+
+        return TISEngine, {}
     if critic is not None and spec.enabled:
         from titaninfra.rl.services.actor_critic.engine import (
             ActorCriticExpertReplayTrainingEngine,
@@ -1659,6 +1667,8 @@ class TrainerService:
                     batch,
                     record_evidence=self._config.diagnostics.record_gae_evidence,
                 )
+            if self._logprob_observer is not None:
+                self._logprob_observer.reset(microbatch_groups=microbatch_groups)
             if self._config.algorithm.tis is not None:
                 from titaninfra.rl.services.old_policy import run_tis_correction_writeback
 
@@ -1667,12 +1677,6 @@ class TrainerService:
                 )
                 metrics.update(correction)
                 nonfinite.extend(key for key, value in correction.items() if value is None)
-                # With denominator replacement the observer measures current vs frozen old policy.
-            if self._logprob_observer is not None:
-                self._logprob_observer.reset(
-                    microbatch_groups=microbatch_groups,
-                    chunked=self._is_chunked_engine_loss(self._engine),
-                )
             with phase("trainer.forward_backward", policy_version=expected_version,
                        microbatch_count=sum(map(len, microbatch_groups))):
                 fb_result = self._engine.forward_backward(
@@ -2154,24 +2158,14 @@ class TrainerService:
                 f"the actor-critic GAE evidence record failed: {exc}"
             ) from exc
 
-    async def save_checkpoint(self, state: Mapping[str, Any], *, optimizer_updated: bool = True) -> None:
-        """Persist the controller-owned committed-barrier state.
+    async def save_checkpoint(
+        self, state: Mapping[str, Any], *, optimizer_updated: bool = True, force: bool = False
+    ) -> bool:
+        """Mirror every commit and return whether this version has a durable barrier.
 
-        ``state`` is the joint run state (schema_version=1, state='committed',
-        policy_version, data_cursor, step_serial, totals) and must be
-        JSON-serializable with ``policy_version`` equal to the committed
-        version (``engine.num_completed_steps``). The state is mirrored into
-        the trainer checkpoint BEFORE the engine save so the persisted record
-        carries it.
-
-        ``optimizer_updated=True`` runs ``engine.save_checkpoint`` (every
-        trainer rank participates) and then rank 0 atomically writes
-        ``{ckpt_root}/step-N/rl_state.json`` next to the step checkpoint
-        (same-directory temp file + ``os.replace``; an engine-save failure
-        propagates with no sidecar written). ``optimizer_updated=False``
-        (a vacuous step) only updates the mirrored state and the sidecar when
-        N > 0 — the model checkpoint is not rewritten — and at N == 0 only the
-        in-memory state, never a fictitious step-0 checkpoint.
+        All ranks save full training state on due updates. Rank zero writes
+        the sidecar after DCP succeeds. Empty steps refresh only existing
+        checkpoints, so an unsaved version remains entirely in memory.
         """
         self._ensure_initialized()
         if not isinstance(state, Mapping):
@@ -2179,6 +2173,8 @@ class TrainerService:
                 f"save_checkpoint state must be a Mapping, got {type(state).__name__}"
             )
         payload = dict(state)
+        # Monarch's save endpoint accepts only state and optimizer_updated.
+        force = payload.pop("_force_checkpoint", False) or force
         logging = self._config.train.logging
         if logging.run_id is not None and logging.attempt is not None:
             payload["logging_lineage"] = {
@@ -2202,16 +2198,31 @@ class TrainerService:
             )
         self._resume_state.value = dict(payload)
         self._joint_state = dict(payload)
+        step_dir = _checkpoint_root(self._config) / f"step-{policy_version}"
+        sidecar = step_dir / _SIDECAR_NAME
         if optimizer_updated:
-            self._engine.save_checkpoint(last_step=False)
-        elif self._engine.num_completed_steps == 0:
-            return  # nothing on disk yet: in-memory state only
-        if _trainer_rank() != 0:
-            return  # non-zero ranks join the engine save but write no sidecar
-        step_dir = (
-            _checkpoint_root(self._config) / f"step-{self._engine.num_completed_steps}"
-        )
-        _write_sidecar_atomically(step_dir / _SIDECAR_NAME, payload)
+            manager = getattr(self._engine, "checkpointer", None)
+            due = policy_version % self._config.train.ckpt_interval == 0 or (
+                policy_version == 1 and getattr(manager, "enable_first_step_checkpoint", False)
+            )
+            if not (due or force):
+                return False
+            # TorchTitan checks its interval again. Its last-step path can
+            # export weights only, so force a regular synchronous DCP save.
+            interval = getattr(manager, "interval", None)
+            override = not due and interval is not None
+            if override:
+                manager.interval = 1
+            try:
+                self._engine.save_checkpoint(last_step=False)
+            finally:
+                if override:
+                    manager.interval = interval
+        elif policy_version == 0 or not (sidecar.is_file() or (step_dir / ".metadata").is_file()):
+            return False
+        if _trainer_rank() == 0:
+            _write_sidecar_atomically(sidecar, payload)
+        return True
 
     def _restore_joint_state(self, engine: Any) -> dict[str, Any]:
         """Joint state for a restored engine: sidecar-validated, never guessed.

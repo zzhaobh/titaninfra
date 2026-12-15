@@ -727,8 +727,19 @@ class RolloutWorkerActor(Actor):
 
     @concurrent_endpoint
     @_worker_call
-    async def run_group(self, sample: Any, group_id: str, group_size: int, policy_version: int) -> Any:
-        return await self._service.run_group(sample, group_id, group_size, policy_version)
+    async def run_group(
+        self,
+        sample: Any,
+        group_id: str,
+        group_size: int,
+        policy_version: int,
+        *,
+        request_seed: int | None = None,
+    ) -> Any:
+        kwargs = {} if request_seed is None else {"request_seed": request_seed}
+        return await self._service.run_group(
+            sample, group_id, group_size, policy_version, **kwargs
+        )
 
     @concurrent_endpoint
     @_worker_call

@@ -47,7 +47,7 @@ from titaninfra.rl import (
     VLLMConfig,
     VLLMWeightConfig,
 )
-from titaninfra.rl.config import PipelinedConfig
+from titaninfra.rl.config import EvaluationConfig, PipelinedConfig
 from titaninfra.rl.scheduling.controller import RunState, StepResult
 from titaninfra.rl.scheduling.pipelined import PipelinedController
 from titaninfra.rl.types import (
@@ -260,21 +260,28 @@ def test_age_one_keeps_the_p3a_pipeline_exclusions():
             overlap="train",
             resources=_resources(generator_gpus=2, colocate_generators=True),
         )
-    with pytest.raises(ValidationError, match="expert_replay"):
+    replay = make_pipeline_config(
+        max_policy_age=1,
+        overlap="train",
+        algorithm=_algorithm(
+            off_policy_correction="ppo_clip",
+            expert_replay=ExpertReplayConfig(enabled=True),
+        ),
+        generator=_generator(enable_prefix_caching=True),
+    )
+    assert replay.algorithm.expert_replay.enabled
+    config = make_pipeline_config(
+        max_policy_age=1,
+        overlap="train",
+        rollout_test=RolloutTestConfig(sample_count=2),
+    )
+    assert config.rollout_test is not None
+    with pytest.raises(ValidationError, match="age-1 pipelined"):
         make_pipeline_config(
             max_policy_age=1,
             overlap="train",
-            algorithm=_algorithm(
-                off_policy_correction="ppo_clip",
-                expert_replay=ExpertReplayConfig(enabled=True),
-            ),
-            generator=_generator(enable_prefix_caching=True),
-        )
-    with pytest.raises(ValidationError, match="rollout_test"):
-        make_pipeline_config(
-            max_policy_age=1,
-            overlap="train",
-            rollout_test=RolloutTestConfig(sample_count=2),
+            algorithm=_algorithm(off_policy_correction="ppo_clip"),
+            evaluation=EvaluationConfig(dataset=_DATASET_PATH, sample_count=2),
         )
 
 

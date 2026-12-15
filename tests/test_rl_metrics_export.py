@@ -735,6 +735,10 @@ def test_evaluation_exports_summary_delta_and_ci_on_policy_version_axis(tmp_path
         assert event["status"] == "ok"
         assert event["scored_rewards"] == event["expected_rewards"] == 8
         assert event["mean_reward"] == pytest.approx(0.5)
+        assert event["seed"] is None
+        assert event["num_prompts"] == 4
+        assert event["siblings_per_prompt"] == 2
+        assert event["total_rollouts"] == 8
     # The first evaluation is the pairing baseline: no comparison yet.
     assert "comparison" not in events[0]
     assert events[1]["comparison"]["baseline_policy_version"] == 0
@@ -1230,6 +1234,7 @@ def test_default_run_id_resume_uses_only_checkpoint_lineage(tmp_path, monkeypatc
     }
     checkpoint = tmp_path / "source" / "step-1"
     checkpoint.mkdir(parents=True)
+    (checkpoint / ".metadata").touch()
     # Exercise the production sidecar writer, not a fabricated lineage payload.
     import asyncio
     from types import SimpleNamespace

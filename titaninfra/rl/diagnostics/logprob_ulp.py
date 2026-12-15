@@ -63,6 +63,8 @@ from typing import Any
 
 import torch
 
+from titaninfra.rl.services.correction import geometric_sequence_stats, kish_ess
+
 __all__ = [
     "fp32_ulp",
     "logprob_ulp_metrics",
@@ -107,24 +109,15 @@ def _quantile(sorted_values: torch.Tensor, q: float) -> float:
     return float(sorted_values[lower] + (sorted_values[upper] - sorted_values[lower]) * fraction)
 
 
-def _ess(weights: torch.Tensor) -> float | None:
-    """Kish ESS on positive finite weights; rescale before squaring."""
-    positive = weights[weights > 0]
-    if not positive.numel():
-        return None
-    scaled = positive / positive.max()
-    return float(scaled.sum().square() / scaled.square().sum())
-
-
 def _sequence_metrics(ids: torch.Tensor, gaps: torch.Tensor) -> dict[str, Any]:
     # Shadow thresholds only: no sample is removed from the loss.
     low, high = 0.5, 2.0
     _, index, counts = torch.unique(ids, return_inverse=True, return_counts=True)
     n = counts.numel()
-    sums = gaps.new_zeros(n).scatter_add_(0, index, gaps)
+    means, keep = geometric_sequence_stats(gaps, index, counts, low, high)
     peaks = gaps.new_zeros(n).scatter_reduce_(0, index, gaps.abs(), reduce="amax")
-    means = (sums / counts).sort().values
-    rejected = int(((means < math.log(low)) | (means > math.log(high))).sum())
+    means = means.sort().values
+    rejected = int((~keep).sum())
     return {
         "count": n,
         "geo_mean_log_ratio": {
@@ -273,7 +266,7 @@ def logprob_ulp_metrics(
     finite = torch.isfinite(importance_ratio_T)
     nonfinite_count = int((~finite).sum().item())
     finite_ratio_T = importance_ratio_T[finite] if nonfinite_count else importance_ratio_T
-    ess = _ess(finite_ratio_T)
+    ess = kish_ess(finite_ratio_T) or None
     extra["ess"] = {
         "ess": ess,
         "fraction": ess / count if ess is not None else None,
@@ -282,7 +275,7 @@ def logprob_ulp_metrics(
     if ess is None:
         extra["ess"]["reason"] = "zero_weights" if finite_ratio_T.numel() else "no_finite_ratios"
     clipped = importance_ratio_T.clamp_max(tis_cap)
-    clipped_ess = _ess(clipped)
+    clipped_ess = kish_ess(clipped) or None
     mean_weight = float(clipped.mean())
     if not math.isfinite(mean_weight):
         mean_weight = float((clipped / tis_cap).mean()) * tis_cap

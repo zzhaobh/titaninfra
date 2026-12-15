@@ -114,6 +114,65 @@ def _routes(num_tokens: int, *, num_real: int | None = None) -> torch.Tensor:
     return routes
 
 
+@pytest.mark.parametrize("case", ["native", "replay", "missing", "invalid", "unconsumed", "exception"])
+def test_old_policy_replay_scope(case):
+    pytest.importorskip("torchtitan")
+    from contextlib import nullcontext
+
+    from torchtitan.components.loss import ChunkedLossWrapper
+
+    from titaninfra.rl.services.old_policy import OldPolicyMixin
+
+    inputs = torch.ones(4, 3)
+    routes = _routes(4)
+    kwargs = {}
+    if case not in ("missing", "native"):
+        kwargs["routed_experts"] = routes if case == "invalid" else RoutedExpertsReplayInput(routes)
+
+    def model(x):
+        state = current_replay_state()
+        if case == "native":
+            assert state is None
+        else:
+            assert state.expected_layer_indices == _EXPECTED_LAYERS
+            assert torch.equal(state.routes, routes)
+            if case == "exception":
+                raise RuntimeError("model failed")
+            if case != "unconsumed":
+                for index in _EXPECTED_LAYERS:
+                    state.mark_consumed(index)
+        return x
+
+    class Engine(OldPolicyMixin):
+        device = "cpu"
+        parallelism_context = SimpleNamespace(activate_spmd=nullcontext)
+        model_parts = [model]
+        ntokens_seen = 0
+        _forward_backward_num_flops = 0
+
+        def _preprocess_microbatch_groups(self, groups, *, global_routing_token_counts):
+            return [(inputs, torch.arange(4), kwargs, {})]
+
+    engine = Engine()
+    if case != "native":
+        engine._expert_replay_expected_layers = _EXPECTED_LAYERS
+    engine.loss_fn = ChunkedLossWrapper(ChunkedLossWrapper.Config(num_chunks=2))
+    engine.loss_fn.set_lm_head(torch.nn.Linear(3, 5))
+    original = engine.loss_fn.loss_fn
+    errors = {
+        "missing": (RuntimeError, "routed_experts"),
+        "invalid": (TypeError, "RoutedExpertsReplayInput"),
+        "unconsumed": (RuntimeError, "closure violated"),
+        "exception": (RuntimeError, "model failed"),
+    }
+    mb = SimpleNamespace(loss_mask=torch.ones(4, dtype=torch.bool))
+    with pytest.raises(errors[case][0], match=errors[case][1]) if case in errors else nullcontext():
+        scores = engine.forward_old_logprobs(microbatch_groups=[[mb]], global_routing_token_counts=torch.tensor([4]))
+        assert scores[0][0].shape == (4,)
+    assert current_replay_state() is None
+    assert engine.loss_fn.loss_fn is original
+
+
 class _RecordingReplayInput(RoutedExpertsReplayInput):
     """Container recording every ``to(device)`` request (module-level list —
     the frozen dataclass cannot carry instance recording state)."""
@@ -1214,6 +1273,20 @@ def test_real_selection_returns_replay_engine_and_pinned_moe_layers():
 
     assert enabled_cls is ExpertReplayTrainingEngine
     assert enabled_kwargs["expert_replay_expected_layers"] == _MOE_LAYER_INDICES
+
+
+def test_real_selection_composes_tis_with_replay():
+    pytest.importorskip("torchtitan")
+    from titaninfra.models.deepseek_v3 import model_registry
+    from titaninfra.rl.services.old_policy import OldPolicyMixin
+    from titaninfra.rl.services.trainer import _select_engine_base
+
+    data = _replay_config("/nonexistent-ckpt").model_dump(mode="python")
+    data["algorithm"]["tis"] = {}
+    engine, kwargs = _select_engine_base(RLConfig(**data), model_registry("kimi_vl_a3b"))
+    assert issubclass(engine, OldPolicyMixin)
+    assert issubclass(engine, ExpertReplayEngineMixin)
+    assert kwargs["expert_replay_expected_layers"] == _MOE_LAYER_INDICES
 
 
 def test_real_selection_rejects_an_mtp_model():

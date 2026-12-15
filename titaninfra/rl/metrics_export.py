@@ -228,6 +228,10 @@ class RLMetricsExporter:
         }
         for key in (
             "sample_ids",
+            "seed",
+            "num_prompts",
+            "siblings_per_prompt",
+            "total_rollouts",
             "mean_reward",
             "scored_rewards",
             "expected_rewards",

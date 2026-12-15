@@ -45,10 +45,17 @@ def test_parallelism(axis):
         _config(algorithm=_ppo_algorithm(tis={}), model=_model().model_copy(update={axis: 2}))
 
 
+def test_tis_with_expert_replay():
+    generator = _config().generator.model_copy(update={"enable_prefix_caching": True})
+    cfg = _config(algorithm=_ppo_algorithm(tis={}, expert_replay={"enabled": True}), generator=generator)
+    assert cfg.algorithm.tis == TISConfig()
+    assert cfg.algorithm.expert_replay.enabled
+
+
 def test_incompatible_arms():
     with pytest.raises(ValidationError, match="algorithm.advantage_estimator"):
         _config(algorithm=_gae_algorithm(tis={}))
-    with pytest.raises(ValidationError, match="algorithm.expert_replay.enabled"):
+    with pytest.raises(ValidationError, match="enable_prefix_caching"):
         _config(algorithm=_ppo_algorithm(tis={}, expert_replay={"enabled": True}))
     cfg = _config(algorithm=_ppo_algorithm(tis={}))
     with pytest.raises(ValueError, match="mtp_layers"):

@@ -486,6 +486,12 @@ class EvaluationConfig(BaseModel):
     the recipe dump — kwargs included — is hashed into the resolved config.
     The default empty mapping keeps legacy default-construction semantics.
     """
+    seed: int | None = Field(default=None, strict=True, ge=0)
+    """Pair common random numbers by (seed, sample_id, sibling_index).
+
+    Excludes policy_version and request order. Requires generator.seed for
+    deterministic per-request sampling. None keeps legacy sampling.
+    """
     sample_count: int = Field(default=16, strict=True, ge=1)
     """Number of prompts; divisible by ``algorithm.num_prompts_per_step``."""
     interval: int = Field(default=8, strict=True, ge=1)
@@ -613,11 +619,8 @@ class PipelinedConfig(BaseModel):
     budget and zero-variance warning threshold as :class:`SyncConfig`, so
     facade budget reads stay schedule-agnostic.
 
-    The root :class:`RLConfig` selects the pipeline by this config's type —
-    never by a truthy mode string — and rejects the combinations the pipeline
-    does not support: age-one colocated generators, R3 expert replay, periodic
-    evaluation, the rollout-test preflight, engine async checkpointing and a
-    non-unit checkpoint interval.
+    Both ages support expert replay. The root :class:`RLConfig` rejects
+    colocated generators and periodic evaluation at age one.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -846,9 +849,8 @@ class ActorEnvironmentConfig(MessageEnvironmentConfig):
     every context-budget invariant of :class:`MessageEnvironmentConfig`
     applies unchanged, and the sessions run on a dedicated CPU proc mesh
     instead of inside the rollout worker. R3 expert replay composes with
-    this arm on the synchronous schedule exactly like the inline message
-    arm (per-turn captures stitch into one continuous routing array); the
-    pipelined schedule stays a loud configuration error. ``workers`` is a
+    this arm exactly like the inline message arm (per-turn captures stitch
+    into one continuous routing array). ``workers`` is a
     required strict positive integer (``Field(strict=True, ge=1)``): the key
     keeps the arms disjoint under dict validation — an inline dump never
     carries it and cannot validate as actor, while an actor dump carries it
@@ -1030,8 +1032,6 @@ class RLConfig(BaseModel):
                 raise ValueError("AsyncConfig requires model.pp=1")
             self.schedule.validate_algorithm(self.algorithm)
         if self.algorithm.tis is not None:
-            if self.algorithm.expert_replay.enabled:
-                raise ValueError("algorithm.tis conflicts with algorithm.expert_replay.enabled=True")
             if isinstance(self.algorithm, PPOConfig) and self.algorithm.advantage_estimator == "gae":
                 raise ValueError("algorithm.tis conflicts with algorithm.advantage_estimator='gae'")
             if getattr(self.model, "num_mtp_layers", 0) or getattr(self.model, "mtp_layers", None):
@@ -1077,23 +1077,10 @@ class RLConfig(BaseModel):
                     "resources.colocate_generators=True requires max_policy_age=0 "
                     "and overlap='dcp_save': training requires sleeping generators"
                 )
-            if self.algorithm.expert_replay.enabled:
+            if self.schedule.max_policy_age == 1 and self.evaluation is not None:
                 raise ValueError(
-                    "schedule pipelined does not support R3: "
-                    "algorithm.expert_replay.enabled=True keeps the "
-                    "synchronous weight-swap transaction"
-                )
-            if self.evaluation is not None:
-                raise ValueError(
-                    "schedule pipelined does not support evaluation: the "
-                    "frozen-policy evaluation path is only wired for the "
-                    "synchronous schedule"
-                )
-            if self.rollout_test is not None:
-                raise ValueError(
-                    "schedule pipelined does not support rollout_test: the "
-                    "preflight rollout gate is only wired for the synchronous "
-                    "schedule"
+                    "evaluation is unsupported for age-1 pipelined schedules: "
+                    "lookahead cannot pause for frozen-policy evaluation"
                 )
         if isinstance(self.algorithm, PPOConfig) and self.algorithm.critic is not None:
             # Actor-critic PPO is synchronous-only at introduction: the
@@ -1102,11 +1089,7 @@ class RLConfig(BaseModel):
             # expert replay composes with the critic arm since Task 5 — the
             # combined engine's value pre-pass activates the same replay
             # state over the identical packed routes as the training forward,
-            # with the value/train observations reported separately; the
-            # pipelined x R3 gate above keeps that combination
-            # synchronous-only too. (TP != 1 is additionally rejected for
-            # every arm below; the critic gate above names the value-head
-            # gradient-amplification mechanism explicitly.)
+            # with the value/train observations reported separately.
             if isinstance(self.schedule, PipelinedConfig):
                 raise ValueError(
                     "actor-critic PPO (algorithm.critic) does not support the "
@@ -1278,11 +1261,8 @@ class RLConfig(BaseModel):
                     f"HTTP={http_port}..{last_http_port}, "
                     f"NCCL={self.weights.nccl_base_port}..{last_nccl_port}"
                 )
-        if self.train.ckpt_interval != 1:
-            raise ValueError(
-                "P2 committed-barrier resume requires train.ckpt_interval=1; "
-                f"got {self.train.ckpt_interval}"
-            )
+        if self.evaluation is not None and self.evaluation.seed is not None and self.generator.seed is None:
+            raise ValueError("evaluation.seed requires generator.seed for paired sampling")
         if self.train.async_checkpoint != "disabled":
             raise ValueError(
                 "P2 committed-barrier resume requires train.async_checkpoint='disabled'; "
@@ -1440,12 +1420,8 @@ class RLConfig(BaseModel):
                     f"({if_gym.size} != {self.algorithm.num_prompts_per_step})"
                 )
         if isinstance(self.environment, MessageEnvironmentConfig):
-            # R3 expert replay composes with the whole synchronous message
-            # family (Message/RLGym/IF/Actor) since Task 5: every turn's
-            # capture stitches into one continuous routing array over the
-            # EXTEND-bridged stream. The pipelined x R3 gate above keeps the
-            # combination synchronous-only; the function single-turn path is
-            # unchanged.
+            # R3 stitches per-turn captures into one continuous routing
+            # array over the EXTEND-bridged stream on every schedule.
             response_budget = self.rollout.max_response_tokens
             context_floor = self.rollout.max_prompt_tokens + response_budget
             if self.environment.max_context_tokens < context_floor:

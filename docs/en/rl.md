@@ -131,9 +131,12 @@ replaces the PPO ratio denominator; `sequence_mask="geometric"` or `"upper_only"
 additionally filters trajectories whose mean `o - b` leaves `[seq_low, seq_high]`,
 recomputing the global loss-token denominator with one DP `SUM` all-reduce (no
 extra collective when `sequence_mask="none"`). Tokens whose behavior logprob is
-non-finite stay excluded from both loss and denominator. R3, actor-critic GAE,
-MTP, TP/PP/CP > 1, and constrained training decoding are rejected; policy ages
-above 1 require `AsyncConfig(stale_policy="correct")`.
+non-finite stay excluded from both loss and denominator. R3 expert replay
+composes with TIS: the frozen old-policy pre-pass replays the exact captured
+routes through the shared `replay_microbatch` context, so `o` and the training
+forward see identical expert paths. Actor-critic GAE, MTP, TP/PP/CP > 1, and
+constrained training decoding are rejected with TIS; policy ages above 1
+require `AsyncConfig(stale_policy="correct")`.
 
 ## Environments: function, message, gyms, and the environment actor
 
@@ -301,13 +304,24 @@ The runtime has two sides on the same NCCL world:
   reuse it. With `resources.rollout_workers > 1`, deterministic group routing
   assigns each rollout group to one worker; worker errors never fail over. In
   the default static schedule, trainer and generator GPUs are disjoint sets.
-- **Checkpoints.** Every committed update also writes a DCP checkpoint. Resume
-  is designed as a committed barrier: `train.ckpt_interval` must be `1` and
-  `train.async_checkpoint` must be `"disabled"`. On resume the engine restores
-  model/optimizer/scheduler/RNG state, the run sidecar restores the data cursor
-  and counters, and the trainer re-publishes the committed version before new
-  rollouts. Resume compatibility remains a validation boundary; two-rank to
-  four-rank optimizer resharding is not supported.
+- **Checkpoints.** Every update publishes weights, verifies checksums and probes
+  the new version with fresh requests before commit. `train.ckpt_interval >= 1`
+  counts policy versions independently of evaluation. Keep `train.async_checkpoint`
+  set to `"disabled"`. At multiples of the interval, at step 1 if
+  `enable_first_step_checkpoint` is enabled, and on the final committed update,
+  the trainer saves a full DCP (model, optimizer, scheduler, RNG and mirrored
+  joint state), then writes `step-N/rl_state.json` atomically. Other updates
+  stay in memory without creating a directory. Empty steps advance the cursor
+  and step serial, rewriting only the sidecar if that version is already durable.
+  Resume loads the latest complete DCP and sidecar, restores counters and
+  republishes weights before new rollouts. It replays later updates from the
+  saved cursor. Two-rank to four-rank optimizer resharding is unsupported.
+- **Paired evaluation.** `EvaluationConfig.seed` defaults to `None` (unpaired).
+  Setting a nonnegative integer requires a non-null `generator.seed`. Fix both
+  seeds to share common random numbers (CRN) per prompt, sibling and turn across
+  versions for checkpoint reevaluation and paired comparisons. Evaluation manifest
+  records include `seed`, `num_prompts`, `siblings_per_prompt` and `total_rollouts`
+  (for example, 16 × 4 = 64).
 
 ## Instruction-following gym (IFEval/MultiIF compatible)
 
@@ -360,7 +374,7 @@ other combinations:
 | Loss | `kl_coef=0`, `loss_reduction="token_mean"` |
 | Sampling | `temperature=1`, `top_p=1`, `top_k=0`; `generator.structured_outputs` is evaluation/client-only and rejected for RL training |
 | Consistency | `stability.mode="strict_native"` only |
-| Checkpoints | `ckpt_interval=1`, `async_checkpoint="disabled"`, committed-barrier DCP resume |
+| Checkpoints | `ckpt_interval >= 1`, `async_checkpoint="disabled"`; forced final save, resume from the latest complete DCP and sidecar |
 
 Anything else — prefill/decode (PD) disaggregation, partial rollouts,
 overlapping weight transfer with training, worker or generator failover,
@@ -371,22 +385,27 @@ constructed config. We also do not promise any convergence speed or
 performance level; the public recipes are bounded configurations for
 exercising the contract.
 
-## Expert replay (experimental, off by default)
+## Expert replay (experimental)
 
-`GRPOConfig.expert_replay` (also on `PPOConfig`) captures and can replay the
+`GRPOConfig.expert_replay` (also on `PPOConfig`) captures and replays the
 MoE routed-expert decisions vLLM returns, pinned to the
-`kimi_k2_7/Kimi-VL-A3B` architecture. This is strictly experimental and
-defaults to disabled. Real-machine validation covers single-turn synchronous
-GRPO, and PPO + R3 in synchronous multi-turn message environments (every
-turn's capture is stitched into one continuous routing array over the
-EXTEND-bridged stream) including the combined actor-critic arm, where the
-value pre-pass replays the identical routed experts as the training forward
-and the two phases' replay observations are reported separately; single-turn
-PPO + R3 is not separately live-validated. Enabling it requires prefix
-caching on the generator. The config validators reject it in combination
-with the pipelined schedule, and the actor-critic arm additionally requires
-TP=1, PP=CP=1 and no MTP; other combinations are unvalidated rather than
-supported. Do not build production workflows on it.
+`kimi_k2_7/Kimi-VL-A3B` architecture. `ExpertReplayConfig.enabled` defaults to
+`False` on the core config, while the Kimi MoE recipe factories
+(`make_kimi_openmath16_config`, `make_kimi_math16_config`,
+`make_kimi_tool_math_config`) enable it by default via `expert_replay=True`
+(pass `expert_replay=False` to opt out). Real-machine validation covers
+single-turn synchronous GRPO, and PPO + R3 in synchronous multi-turn message
+environments (every turn's capture is stitched into one continuous routing
+array over the EXTEND-bridged stream) including the combined actor-critic arm,
+where the value pre-pass replays the identical routed experts as the training
+forward and the two phases' replay observations are reported separately;
+single-turn PPO + R3 and TIS + R3 route-replayed pre-pass are not separately
+live-validated yet. Enabling it requires prefix caching on the generator.
+Synchronous, age-0/age-1 pipelined, and async schedules (with
+`off_policy_correction="ppo_clip"` or TIS) admit R3; the actor-critic arm
+remains synchronous-only and additionally requires TP=1, PP=CP=1 and no MTP.
+Other combinations are unvalidated rather than supported. Do not build
+production workflows on it.
 
 ## Diagnostics boundaries
 
@@ -399,8 +418,17 @@ switched off. Everything heavier is opt-in through `DiagnosticsConfig`:
 - Weight ULP evidence against the served weights is sampled per tensor with a
   bounded sample size; it is evidence about the transfer, not a bitwise parity
   certificate.
-- `logprob_ulp` recomputes per-token logprobs from existing training logits for
-  ULP diagnostics; it does not change training math.
+- `logprob_ulp` saves vLLM behavior logprobs before TIS replaces the loss
+  denominator and aligns them with existing training logits chunk by chunk.
+  Chunked losses also report shadow geometric sequence masks without changing
+  training. `train/kl_k3_mean`, `train/logprob_abs_diff_mean` and `train/ratio_mean`
+  compare the current trainer policy with behavior. `train/ess_mean / train/ulp_tokens`
+  is the token-weighted effective sample size fraction; `train/seq_geometric_reject_fraction`
+  is the fraction of sequences the shadow mask would reject. At policy age 1,
+  the frozen old and behavior policies share weights, so the token TIS ESS
+  fraction is near 1 by construction. It cannot detect a one-step change from
+  old to current policy. Monitor response length and truncation and keep rollout
+  preflight checks enabled.
 - `record_gae_evidence` (actor-critic arm only) persists one compressed
   `step-{N}-rank-{R}.npz` per committed update under `{ckpt_root}/gae_evidence/`
   carrying the span identities, pre-update behavior values and written-back GAE

@@ -41,6 +41,7 @@ def make_kimi_ppo_critic_config(
     dump_folder: str,
     ckpt_subdir: str,
     base_url: str = "http://127.0.0.1:18091",
+    expert_replay: bool = True,
     gae_gamma: float = 0.99,
     gae_lambda: float = 0.95,
     value_coef: float = 0.5,
@@ -75,6 +76,7 @@ def make_kimi_ppo_critic_config(
         actor-critic ``gae`` PPO algorithm arm.
     """
     base = make_kimi_tool_math_config(
+        expert_replay=expert_replay,
         dump_folder=dump_folder,
         ckpt_subdir=ckpt_subdir,
         base_url=base_url,

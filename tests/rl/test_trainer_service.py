@@ -651,6 +651,9 @@ class _FakeMicrobatch:
         self.pred = pred
         self.labels = labels
         self.loss_kwargs = loss_kwargs
+        self.generator_logprobs = (
+            loss_kwargs.get("generator_logprobs") if loss_kwargs is not None else None
+        )
 
     def preprocess_images(self):
         self.preprocessed += 1
@@ -3151,7 +3154,10 @@ def test_logprob_ulp_missing_observation_fails_loud_without_advancing(monkeypatc
             monkeypatch,
             tmp_path,
             config=_ulp_config(tmp_path, logprob_ulp=True),
-            engine_loss_fn=_FakeULPInnerLoss(),  # engine never calls it: no leaves
+            engine_loss_fn=_FakeULPInnerLoss(),  # engine never calls it: pred is None
+            microbatch_payloads=[
+                {"loss_kwargs": payload["loss_kwargs"]} for payload in _ulp_payloads()
+            ],
         )
     )
     service, engine, batcher = fakes.service, fakes.engine, fakes.batcher
@@ -3381,3 +3387,37 @@ def test_committed_state_rejects_malformed_optional_logging_lineage(lineage):
     state['logging_lineage'] = lineage
     with pytest.raises(ValueError, match='logging_lineage'):
         _validate_joint_state_shape(state)
+
+
+def test_interval_barrier(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    config = _config(train=_train(steps=6, ckpt_interval=4, ckpt_subdir=str(tmp_path / "rl-ckpt")))
+    fakes = _initialize(_make_service(monkeypatch, tmp_path, config=config))
+    service, engine = fakes.service, fakes.engine
+    engine.checkpointer = SimpleNamespace(interval=4)
+    save = engine.save_checkpoint
+    root = Path(fakes.ckpt_root)
+
+    def gated_save(*, last_step):
+        assert not last_step
+        assert engine.num_completed_steps % engine.checkpointer.interval == 0
+        save(last_step=last_step)
+        (root / f"step-{engine.num_completed_steps}" / ".metadata").touch()
+
+    monkeypatch.setattr(engine, "save_checkpoint", gated_save)
+    for step in range(1, 7):
+        engine.num_completed_steps = service._version = step
+        state = _barrier_state(step, 2 * step, step)
+        saved = _run(service.save_checkpoint(state, force=step == 6))
+        assert saved is (step in (4, 6))
+        assert engine.checkpointer.interval == 4
+        if step in (4, 5):
+            empty = _barrier_state(step, 2 * step + 2, step + 1)
+            assert _run(service.save_checkpoint(empty, optimizer_updated=False)) is (step == 4)
+            assert service._joint_state["data_cursor"] == 2 * step + 2
+        if not saved:
+            assert not (root / f"step-{step}").exists()
+    assert _read_sidecar(root, 4)["data_cursor"] == 10
+    assert _read_sidecar(root, 6)["policy_version"] == 6
+    assert len(engine.saved_resume_values) == 2

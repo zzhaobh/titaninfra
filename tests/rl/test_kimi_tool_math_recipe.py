@@ -10,7 +10,7 @@ file must stay RED until it lands):
   ``steps=2``, ``fixed_batch`` dataset mode, per-turn budgets
   ``max_prompt_tokens=512`` / ``max_response_tokens=256``,
   ``max_context_tokens=1024`` with train seq_len and server context 2048;
-  evaluation and expert replay (R3) disabled, raw rollout records and weight
+  evaluation disabled, expert replay (R3), raw rollout records and weight
   ULP enabled, controlled sampling kept.
 * ``make_environment() -> MessageEnv`` — a fresh ``LocalToolEnv`` wired to the
   safe calculator; a ``ToolCallError`` out of the tool becomes
@@ -138,12 +138,13 @@ def test_tool_math_config_tolerates_empty_steps_like_math16_convergence():
     assert config.schedule.max_consecutive_empty_steps == 32
 
 
-def test_tool_math_config_disables_r3_and_evaluation_and_enables_diagnostics():
+def test_tool_math_config_enables_r3_and_diagnostics_without_evaluation():
     config = _make_config()
 
     assert config.evaluation is None
     assert config.rollout_test is None
-    assert not config.algorithm.expert_replay.enabled
+    assert config.algorithm.expert_replay.enabled
+    assert config.generator.enable_prefix_caching
     assert config.diagnostics.record_rollouts is True
     assert config.diagnostics.weight_ulp_sample_size == 1024
     assert config.rubric.fn == "examples.rl.math_env:reward"

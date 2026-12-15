@@ -44,6 +44,8 @@ applied to the model config BEFORE the GPU model is built.
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import torch
@@ -54,6 +56,7 @@ from titaninfra.rl.expert_replay.state import ReplayState, activate_replay
 __all__ = [
     "ExpertReplayEngineMixin",
     "ExpertReplayTrainingEngine",
+    "replay_microbatch",
 ]
 
 
@@ -142,6 +145,47 @@ class _ReplayStepAccumulator:
         }
 
 
+@contextmanager
+def replay_microbatch(
+    inputs: torch.Tensor | tuple[torch.Tensor, ...],
+    model_kwargs: dict[str, Any],
+    expected_layers: tuple[int, ...],
+    accumulator: _ReplayStepAccumulator | None = None,
+) -> Iterator[None]:
+    if isinstance(inputs, tuple):
+        raise ValueError(
+            "expert replay does not support tuple/MTP microbatch inputs: the recorded "
+            "routes align exactly one row per packed input position of a single input tensor."
+        )
+    try:
+        container = model_kwargs.pop("routed_experts")
+    except KeyError:
+        raise RuntimeError(
+            "expert replay is enabled but this microbatch carries no 'routed_experts' "
+            "model kwarg; the ExpertReplayBatcher must pack the recorded routes for "
+            "every microbatch."
+        ) from None
+    if not isinstance(container, RoutedExpertsReplayInput):
+        raise TypeError(
+            "model_kwargs['routed_experts'] must be a RoutedExpertsReplayInput, got "
+            f"{type(container).__name__}; native fallback is forbidden."
+        )
+    if accumulator is not None:
+        accumulator.note_routes(container.tensor)
+    state = ReplayState(routes=container.to(inputs.device), expected_layer_indices=expected_layers)
+    with activate_replay(state):
+        yield
+    if not state.all_layers_consumed():
+        raise RuntimeError(
+            "expert replay closure violated: MoE layer(s) "
+            f"{state.unconsumed_layer_indices} did not consume their recorded routes "
+            f"column; expected exactly one consumption per layer in {expected_layers}. Native fallback is forbidden."
+        )
+    if accumulator is not None:
+        accumulator.note_consumed_layers(len(state.consumed_layer_indices))
+        accumulator.note_native_route_rows(state.native_route_rows, state.native_mismatch_rows)
+
+
 class ExpertReplayEngineMixin:
     """Non-PP microbatch replay delegation and bounded observability (R3).
 
@@ -195,50 +239,15 @@ class ExpertReplayEngineMixin:
         model_kwargs: dict[str, Any],
         loss_kwargs: dict[str, Any],
     ) -> torch.Tensor:
-        if isinstance(inputs, tuple):
-            raise ValueError(
-                "expert replay does not support tuple/MTP microbatch inputs: the recorded "
-                "routes align exactly one row per packed input position of a single input tensor."
-            )
-        try:
-            container = model_kwargs.pop("routed_experts")
-        except KeyError:
-            raise RuntimeError(
-                "expert replay is enabled but this microbatch carries no 'routed_experts' "
-                "model kwarg; the ExpertReplayBatcher must pack the recorded routes for "
-                "every microbatch."
-            ) from None
-        if not isinstance(container, RoutedExpertsReplayInput):
-            raise TypeError(
-                "model_kwargs['routed_experts'] must be a RoutedExpertsReplayInput, got "
-                f"{type(container).__name__}; native fallback is forbidden."
-            )
-        accumulator = self._expert_replay_accumulator
-        accumulator.note_routes(container.tensor)  # CPU counters before the device move
-        routes = container.to(inputs.device)
-        state = ReplayState(
-            routes=routes,
-            expected_layer_indices=self._expert_replay_expected_layers,
-        )
-        with activate_replay(state):
-            loss = super()._non_pp_forward_backward_microbatch(
+        with replay_microbatch(
+            inputs, model_kwargs, self._expert_replay_expected_layers, self._expert_replay_accumulator
+        ):
+            return super()._non_pp_forward_backward_microbatch(
                 inputs=inputs,
                 labels=labels,
                 model_kwargs=model_kwargs,
                 loss_kwargs=loss_kwargs,
             )
-        if not state.all_layers_consumed():
-            raise RuntimeError(
-                "expert replay closure violated: MoE layer(s) "
-                f"{state.unconsumed_layer_indices} did not consume their recorded routes "
-                f"column; expected exactly one consumption per layer in "
-                f"{self._expert_replay_expected_layers}. Native fallback is forbidden."
-            )
-        accumulator.note_consumed_layers(len(state.consumed_layer_indices))
-        # Bounded route-mismatch observability: only the state's per-microbatch
-        # counts move into the accumulator — raw native/replay ID rows never do.
-        accumulator.note_native_route_rows(state.native_route_rows, state.native_mismatch_rows)
-        return loss
 
     def forward_backward(
         self,

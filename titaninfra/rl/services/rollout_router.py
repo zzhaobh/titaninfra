@@ -56,10 +56,17 @@ class _RankWorker:
         self._rank = actor.flatten("rank").slice(rank=rank)
 
     async def run_group(
-        self, sample: Any, group_id: str, group_size: int, policy_version: int
+        self,
+        sample: Any,
+        group_id: str,
+        group_size: int,
+        policy_version: int,
+        *,
+        request_seed: int | None = None,
     ) -> Any:
+        kwargs = {} if request_seed is None else {"request_seed": request_seed}
         return await self._rank.run_group.call_one(
-            sample, group_id, group_size, policy_version
+            sample, group_id, group_size, policy_version, **kwargs
         )
 
 
@@ -101,7 +108,13 @@ class RolloutGroupRouter:
         return tuple(sorted(self._inflight))
 
     async def run_group(
-        self, sample: Any, group_id: str, group_size: int, policy_version: int
+        self,
+        sample: Any,
+        group_id: str,
+        group_size: int,
+        policy_version: int,
+        *,
+        request_seed: int | None = None,
     ) -> Any:
         """Route one group to ``index % workers`` and await exactly that worker.
 
@@ -116,8 +129,9 @@ class RolloutGroupRouter:
         self._inflight.add(group_id)
         logger.info("rl_group assigned group=%s worker=%d", group_id, index)
         try:
+            kwargs = {} if request_seed is None else {"request_seed": request_seed}
             return await self._workers[index].run_group(
-                sample, group_id, group_size, policy_version
+                sample, group_id, group_size, policy_version, **kwargs
             )
         finally:
             self._inflight.discard(group_id)

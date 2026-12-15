@@ -30,6 +30,7 @@ def make_kimi_ppo_config(
     dump_folder: str,
     ckpt_subdir: str,
     base_url: str = "http://127.0.0.1:18091",
+    expert_replay: bool = True,
 ) -> RLConfig:
     """Build the critic-free PPO tool-math recipe.
 
@@ -51,6 +52,7 @@ def make_kimi_ppo_config(
         critic-free ``batch_mean`` PPO algorithm arm.
     """
     base = make_kimi_tool_math_config(
+        expert_replay=expert_replay,
         dump_folder=dump_folder,
         ckpt_subdir=ckpt_subdir,
         base_url=base_url,

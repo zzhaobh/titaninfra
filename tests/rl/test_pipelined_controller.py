@@ -9,7 +9,7 @@ Expected production interface (``titaninfra.rl.scheduling.pipelined``):
   ``commit_prepared(batch) -> PipelineCommit``,
   ``wait_checkpoint(commit) -> StepResult`` and
   ``aclose(timeout_seconds)``. The inherited synchronous entry points
-  (``run_step``, ``freeze_step``, ``commit_saved_groups``) refuse loudly with
+  (``run_step``, ``commit_saved_groups``) refuse loudly with
   :class:`~titaninfra.rl.scheduling.controller.ControllerStateError`.
 * ``PreparedBatch`` / ``PipelineCommit`` are frozen, slotted dataclasses.
   ``PreparedBatch`` carries ``samples``, ``groups``, ``policy_version``,
@@ -382,13 +382,25 @@ def test_constructor_requires_physical_schedule_and_disjoint_lookahead():
         _controller(services, schedule=ScheduleMode.PIPELINED)
 
 
+def test_freeze_step_rejects_prepared_or_pending_pipeline_state():
+    services = _services()
+    controller = _controller(services)
+    controller._prepared = object()
+    with pytest.raises(ControllerStateError, match="prepared"):
+        _run(controller.freeze_step(_SAMPLES))
+    controller._prepared = None
+    controller._prepare_task = object()
+    with pytest.raises(ControllerStateError, match="in-flight"):
+        _run(controller.freeze_step(_SAMPLES))
+
+
 def test_inherited_sync_entry_points_fail_loudly_and_leave_the_controller_usable():
     services = _services()
     controller = _controller(services)
     with pytest.raises(ControllerStateError, match="prepare_step"):
         controller.run_step(_SAMPLES)
-    with pytest.raises(ControllerStateError, match="prepare_step"):
-        controller.freeze_step(_SAMPLES)
+    frozen = _run(controller.freeze_step(_SAMPLES, include_groups=True))
+    assert frozen.rollout_groups and not frozen.optimizer_updated
     with pytest.raises(ControllerStateError, match="prepare_step"):
         controller.commit_saved_groups(())
     # The loud refusal touches no state: the pipeline path still works.

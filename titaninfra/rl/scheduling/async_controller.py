@@ -62,11 +62,13 @@ class AsyncController(SyncController):
 
     commit_saved_groups = run_step
 
-    async def freeze_step(self, samples: Sequence[Sample], *, include_groups: bool = False) -> StepResult:
+    async def freeze_step(
+        self, samples: Sequence[Sample], *, include_groups: bool = False, request_seed: int | None = None
+    ) -> StepResult:
         if self._owner is not None:
             raise ControllerStateError("freeze_step cannot run during an async commit")
         self._check_idle()
-        return await super().freeze_step(samples, include_groups=include_groups)
+        return await super().freeze_step(samples, include_groups=include_groups, request_seed=request_seed)
 
     @property
     def in_flight_count(self) -> int:
@@ -77,8 +79,8 @@ class AsyncController(SyncController):
         if self._closed or self._owner is not None:
             raise ControllerStateError("async controller closed or commit in progress")
 
-    async def _rollout_one_group(self, *args):
-        return await asyncio.wait_for(super()._rollout_one_group(*args), self._timeout)
+    async def _rollout_one_group(self, *args, **kwargs):
+        return await asyncio.wait_for(super()._rollout_one_group(*args, **kwargs), self._timeout)
 
     async def submit_step(self, samples: Sequence[Sample], *, include_groups: bool = False) -> int:
         self._check_idle()
@@ -91,12 +93,14 @@ class AsyncController(SyncController):
         self._queue.append(_Batch(serial, self._version, batch, task, include_groups))
         return serial
 
-    async def _persist_barrier(self, state, *, optimizer_updated):
+    async def _persist_barrier(self, state, *, optimizer_updated, force=False):
         snapshot = {
             "committed_batch_serial": state["step_serial"],
             "in_flight": [b.snapshot() for b in self._queue if b.batch_serial != state["step_serial"]],
         }
-        await super()._persist_barrier({**state, "async_state": snapshot}, optimizer_updated=optimizer_updated)
+        await super()._persist_barrier(
+            {**state, "async_state": snapshot}, optimizer_updated=optimizer_updated, force=force
+        )
 
     def _classify(self, groups):
         if self._drop:
@@ -113,7 +117,7 @@ class AsyncController(SyncController):
             raise
         return result
 
-    async def commit_next(self, *, timeout: float | None = None) -> StepResult | None:
+    async def commit_next(self, *, force_checkpoint: bool = False, timeout: float | None = None) -> StepResult | None:
         self._check_idle()
         if not self._queue:
             return None
@@ -133,7 +137,8 @@ class AsyncController(SyncController):
             self._drop = stale and self.config.stale_policy == "drop"
             self._committing_batch_serial = batch.batch_serial
             result = await self._commit_groups(
-                groups, num_new_samples=len(batch.samples), include_groups=batch.include_groups
+                groups, num_new_samples=len(batch.samples), include_groups=batch.include_groups,
+                force_checkpoint=force_checkpoint,
             )
             if self._drain_error is not None:
                 raise self._drain_error

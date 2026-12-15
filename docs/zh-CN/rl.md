@@ -115,8 +115,11 @@ MTP；流水线调度、PP/CP/TP > 1 与 MTP 模型配置都是响亮的配置�
 轨迹平均 `o - b` 是否落在 `[seq_low, seq_high]` 内过滤轨迹，并通过一次 DP
 `SUM` all-reduce 重算全局 loss-token 分母（`sequence_mask="none"` 时零额外
 collective）。行为 logprob 非有限的 token 始终同时排除在 loss 与分母之外。
-R3、actor-critic GAE、MTP、TP/PP/CP > 1 与约束训练解码均被拒绝；policy age
-超过 1 时必须搭配 `AsyncConfig(stale_policy="correct")`。
+TIS 可与 R3 expert replay 组合：冻结旧策略预前向通过共享的
+`replay_microbatch` 上下文重放完全相同的捕获路由，使 `o` 与训练前向经过
+相同的专家路径。actor-critic GAE、MTP、TP/PP/CP > 1 与约束训练解码在 TIS
+下仍被拒绝；policy age 超过 1 时必须搭配
+`AsyncConfig(stale_policy="correct")`。
 
 ## 环境：函数、消息、gym 与环境 actor
 
@@ -254,12 +257,17 @@ loss mask 逐 token 对齐。
   请求获取一个副本，后续轮次复用它。`resources.rollout_workers > 1` 时，
   确定性组路由把每个 rollout 组分配到一个 worker；worker 错误绝不故障转移。
   默认静态调度下 trainer 与 generator GPU 是不相交集合。
-- **Checkpoint。** 每个已提交 update 同时写 DCP checkpoint。恢复按
-  committed barrier 设计：`train.ckpt_interval` 必须为 `1`，
-  `train.async_checkpoint` 必须为 `"disabled"`。恢复时引擎还原
-  model/optimizer/scheduler/RNG 状态，运行 sidecar 还原数据游标与计数器，
-  trainer 在新 rollout 前重新发布已提交版本。恢复兼容性仍是校验边界；两
-  rank 到四 rank 的 optimizer resharding 不支持。
+- **Checkpoint。** 每次更新在提交前都要发布权重、核对校验和并用新请求探测新版本。
+  `train.ckpt_interval >= 1` 按策略版本计，与是否评估无关；`train.async_checkpoint` 必须为 `"disabled"`。
+  版本为间隔的整数倍、启用 `enable_first_step_checkpoint` 时的第 1 步以及末次提交更新，
+  均保存完整 DCP（模型、优化器、调度器、RNG 和联合状态镜像），再原子写入 `step-N/rl_state.json`。
+  其余更新仅改变内存状态，不创建目录。空步只推进数据游标与步序号，当前版本已有持久屏障时才改写 sidecar。
+  恢复时加载最近完整的 DCP 与 sidecar，恢复计数并在新 rollout 前重新发布权重，
+  从持久化游标重放后续更新。不支持优化器从两 rank 到四 rank 的重分片。
+- **配对评估。** `EvaluationConfig.seed` 默认为 `None`（非配对）。设为非负整数时，
+  `generator.seed` 也必须非空。固定两者可让各版本按提示、同组样本索引和轮次共享随机数（CRN），
+  便于复评同一检查点和配对比较。评估 manifest 记录 `seed`、`num_prompts`、
+  `siblings_per_prompt` 和 `total_rollouts`（例如 16 × 4 = 64）。
 
 ## 指令遵循 gym（兼容 IFEval/MultiIF）
 
@@ -306,7 +314,7 @@ loss mask 逐 token 对齐。
 | Loss | `kl_coef=0`，`loss_reduction="token_mean"` |
 | 采样 | `temperature=1`、`top_p=1`、`top_k=0`；`generator.structured_outputs` 仅限评估/客户端，RL 训练显式拒绝 |
 | 一致性 | 仅 `stability.mode="strict_native"` |
-| Checkpoint | `ckpt_interval=1`，`async_checkpoint="disabled"`，committed-barrier DCP 恢复 |
+| Checkpoint | `ckpt_interval >= 1`，`async_checkpoint="disabled"`，末次提交强制保存，从最近完整 DCP 与 sidecar 恢复 |
 
 其余一切——prefill/decode（PD）分离、部分 rollout（partial rollout）、
 换权与训练重叠、worker 或 generator 故障转移、跨节点路由、
@@ -314,16 +322,21 @@ loss mask 逐 token 对齐。
 本 release 的验证支持范围之外。不要从成功构造的配置推断支持。我们也不承诺
 任何收敛速度或性能水平；公开 recipe 是用于检验契约的有界配置。
 
-## Expert replay（实验性，默认关闭）
+## Expert replay（实验性）
 
 `GRPOConfig.expert_replay`（`PPOConfig` 同名字段）捕获并可重放 vLLM 返回的
-MoE 路由专家决策，固定于 `kimi_k2_7/Kimi-VL-A3B` 架构。它严格实验性、默认
-关闭。真机验证覆盖单轮同步 GRPO，以及 PPO + R3 在同步多轮消息环境（每一轮
-的捕获经拼接形成 EXTEND 桥接流上的一条连续路由数组）下的组合，含
-actor-critic 组合臂（value pre-pass 与训练前向重放完全相同的路由专家，两个
-阶段的 replay 观测分开上报）；单轮 PPO + R3 未单独真机验证。启用它要求
-generator 开启 prefix caching。配置校验器拒绝它与流水线调度组合；
-actor-critic 臂额外要求 TP=1、PP=CP=1 且无 MTP；其他组合属于未验证而非受
+MoE 路由专家决策，固定于 `kimi_k2_7/Kimi-VL-A3B` 架构。核心配置
+`ExpertReplayConfig.enabled` 默认为 `False`，而 Kimi MoE 配方工厂
+（`make_kimi_openmath16_config`、`make_kimi_math16_config`、
+`make_kimi_tool_math_config`）通过 `expert_replay=True` 默认开启（显式传
+`expert_replay=False` 可关闭）。真机验证覆盖单轮同步 GRPO，以及 PPO + R3
+在同步多轮消息环境（每一轮的捕获经拼接形成 EXTEND 桥接流上的一条连续路由
+数组）下的组合，含 actor-critic 组合臂（value pre-pass 与训练前向重放完全
+相同的路由专家，两个阶段的 replay 观测分开上报）；单轮 PPO + R3 与
+TIS + R3 路由重放预前向尚未单独真机验证。启用它要求 generator 开启
+prefix caching。同步、age-0/age-1 流水线以及异步调度（搭配
+`off_policy_correction="ppo_clip"` 或 TIS）均允许 R3；actor-critic 臂仍限
+同步调度，且额外要求 TP=1、PP=CP=1 且无 MTP。其他组合属于未验证而非受
 支持。不要在其上构建生产工作流。
 
 ## 诊断边界
@@ -335,8 +348,13 @@ actor-critic 臂额外要求 TP=1、PP=CP=1 且无 MTP；其他组合属于未�
   logprob）。默认关闭，不请求则绝不创建该文件。
 - 针对服务中权重的 weight ULP 证据按 tensor 有界采样；它是关于传输的证据，
   不是逐位一致证明。
-- `logprob_ulp` 用现有训练 logits 重算逐 token logprob 做 ULP 诊断；不改变
-  训练数学。
+- `logprob_ulp` 在 TIS 改写损失分母前保留 vLLM 行为策略的 logprob，按块对齐现有训练 logits，
+  不改变训练计算。分块损失也报告逐序列几何掩码的影子统计。
+  `train/kl_k3_mean`、`train/logprob_abs_diff_mean` 和 `train/ratio_mean` 比较当前训练策略与行为策略；
+  `train/ess_mean / train/ulp_tokens` 是按 token 加权的有效样本量占比，
+  `train/seq_geometric_reject_fraction` 是影子掩码会拒绝的序列占比。
+  策略年龄为 1 时，冻结旧策略与行为策略权重相同，token TIS 的 ESS 占比自然接近 1，
+  无法衡量当前策略相对旧策略的单步漂移。仍须监控响应长度和截断率，并保留 rollout 预检。
 - `record_gae_evidence`（仅 actor-critic 臂）为每个 committed 更新在
   `{ckpt_root}/gae_evidence/` 下持久化一个压缩 `step-{N}-rank-{R}.npz`，携带
   span 身份、更新前行为价值与写回的 GAE 目标——量级为每 admitted 样本每更新
