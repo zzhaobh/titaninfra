@@ -231,6 +231,12 @@ above 1 require `AsyncConfig(stale_policy="correct")`.
 
 - `AsyncConfig(window_size=..., max_policy_age=..., stale_policy=...)`:
   bounded FIFO asynchronous scheduling over disjoint trainer/generator GPUs.
+  Best suited to rollout-dominated workloads (long responses, slow external
+  environments, or larger batches); when small batches and frequent DCP saves
+  make checkpoint/verification dominate step time, synchronous or age-0
+  DCP-save overlap avoids prefetch/TIS overhead and small-batch staleness
+  drift. Always pair aged rollouts with truncation monitoring and rollout
+  preflight rather than relying on token-level ESS alone.
   Multiple rollout batches overlap the current optimizer step; all in-flight
   generation is drained before the inherited pause/publish weight transaction,
   so no request ever crosses a weight swap. `wait` applies predictive admission
