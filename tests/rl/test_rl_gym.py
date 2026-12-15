@@ -579,7 +579,8 @@ def test_recipe_preserves_rl_gym_type_on_round_trip_and_checks_batch_size():
     assert config.rubric.fn == "titaninfra.rl.gym:rl_gym_reward"
     assert config.train.global_batch_size == 16
     assert config.train.steps == 2
-    assert config.algorithm.expert_replay.enabled is False
+    assert config.algorithm.expert_replay.enabled is True
+    assert config.generator.enable_prefix_caching is True
     restored = RLConfig.model_validate(config.model_dump(mode="json"))
     assert type(restored.environment) is RLGymEnvironmentConfig
     assert restored.environment.dataset_kwargs == restored.environment.gym.model_dump(mode="json")

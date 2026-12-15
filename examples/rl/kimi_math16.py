@@ -3,8 +3,8 @@
 The group-16 sibling of :mod:`examples.rl.kimi_math`: the upstream
 ``kimi_k2_7/Kimi-VL-A3B`` model block, the AdamW numerics, the GRPO
 ``token_mean`` loss and the controlled sampling point are reused verbatim
-from :func:`examples.rl.kimi_math.make_kimi_math_config` — this recipe only
-widens the sibling dimension and the Monarch topology. GRPO now draws 16
+from :func:`examples.rl.kimi_math.make_kimi_math_config`. These recipes enable
+expert replay and prefix caching by default. GRPO now draws 16
 siblings from a single prompt per update (global batch 16, one prompt x a
 group of 16), and the generator pool grows to two single-GPU vLLM replicas on
 the explicit device ids ``("0", "1", "2", "3")``: 2 trainer GPUs, then 2
@@ -49,6 +49,7 @@ from examples.rl.kimi_math import (
     make_kimi_math_config,
 )
 from titaninfra.rl import (
+    ExpertReplayConfig,
     FunctionEnvConfig,
     MonarchConfig,
     RLConfig,
@@ -93,6 +94,7 @@ CONVERGENCE_DATASET_KWARGS = {
 def _assemble_group16_config(
     *,
     base: RLConfig,
+    expert_replay: bool,
     steps: int,
     keep_latest_k: int,
     environment: FunctionEnvConfig,
@@ -118,7 +120,9 @@ def _assemble_group16_config(
             }
         ),
         renderer=base.renderer,
-        algorithm=base.algorithm.model_copy(update={"group_size": _GROUP_SIZE}),
+        algorithm=base.algorithm.model_copy(
+            update={"group_size": _GROUP_SIZE, "expert_replay": ExpertReplayConfig(enabled=expert_replay)}
+        ),
         environment=environment,
         rubric=base.rubric,
         rollout=rollout,
@@ -131,7 +135,7 @@ def _assemble_group16_config(
             device_ids=_DEVICE_IDS,
         ),
         generator=generator.model_copy(
-            update={"request_timeout_seconds": _REQUEST_TIMEOUT_SECONDS}
+            update={"request_timeout_seconds": _REQUEST_TIMEOUT_SECONDS, "enable_prefix_caching": expert_replay}
         ),
         weights=VLLMWeightConfig(
             backend="nccl",
@@ -148,14 +152,15 @@ def make_kimi_math16_config(
     dump_folder: str,
     ckpt_subdir: str,
     base_url: str = "http://127.0.0.1:18091",
+    expert_replay: bool = True,
     smoke_sample_id: str | None = SMOKE_SAMPLE_ID,
     steps: int = 2,
 ) -> RLConfig:
     """Build the group-16 live smoke recipe.
 
-    Reuses :func:`examples.rl.kimi_math.make_kimi_math_config` for every
-    model/train-numeric/algorithm/sampling/rubric/stability field and swaps
-    only what group-16 needs: 16 siblings (global batch 16), two single-GPU
+    Reuses the model, optimizer and sampling settings from
+    :func:`examples.rl.kimi_math.make_kimi_math_config` with expert replay
+    enabled by default, 16 siblings (global batch 16), two single-GPU
     generator replicas on all four devices, 16 concurrent rollouts, the
     pinned nccl rendezvous port, and the requested update count.
 
@@ -164,6 +169,7 @@ def make_kimi_math16_config(
             ``rl_run_*`` directory below it).
         ckpt_subdir: checkpoint subdirectory under ``dump_folder``.
         base_url: root URL of the native vLLM generate server.
+        expert_replay: replay the rollout's expert IDs during training.
         smoke_sample_id: fixed GSM8K train sample id, forwarded to the base
             recipe. Defaults to the module-level ``SMOKE_SAMPLE_ID``; ``None``
             restores the pinned 4-sample GSM8K train environment.
@@ -185,6 +191,7 @@ def make_kimi_math16_config(
     )
     return _assemble_group16_config(
         base=base,
+        expert_replay=expert_replay,
         steps=steps,
         keep_latest_k=base.train.keep_latest_k,
         environment=base.environment,
@@ -199,6 +206,7 @@ def make_kimi_math16_convergence_config(
     dump_folder: str,
     ckpt_subdir: str,
     base_url: str = "http://127.0.0.1:18091",
+    expert_replay: bool = True,
 ) -> RLConfig:
     """Build the real 32-update group-16 convergence recipe over arithmetic.
 
@@ -222,6 +230,7 @@ def make_kimi_math16_convergence_config(
             ``rl_run_*`` directory below it).
         ckpt_subdir: checkpoint subdirectory under ``dump_folder``.
         base_url: root URL of the native vLLM generate server.
+        expert_replay: replay the rollout's expert IDs during training.
 
     Returns:
         The frozen, fully explicit :class:`RLConfig` recipe, revalidated at
@@ -241,6 +250,7 @@ def make_kimi_math16_convergence_config(
     )
     return _assemble_group16_config(
         base=base,
+        expert_replay=expert_replay,
         steps=_CONVERGENCE_STEPS,
         keep_latest_k=_CONVERGENCE_KEEP_LATEST_K,
         environment=environment,

@@ -743,13 +743,18 @@ class _FixedEvaluator:
         self.evaluated_versions: set[int] = set()
         self.failed = False
 
-    def _failed_record(self, version: int, exc: BaseException) -> dict[str, Any]:
+    def _manifest_fields(self, version: int) -> dict[str, Any]:
         return {
-            "status": "failed",
             "policy_version": version,
             "sample_ids": [sample.sample_id for sample in self._snapshot],
-            "error": str(exc),
+            "seed": self._evaluation.seed if self._evaluation is not None else None,
+            "num_prompts": len(self._snapshot),
+            "siblings_per_prompt": self._algorithm.group_size,
+            "total_rollouts": len(self._snapshot) * self._algorithm.group_size,
         }
+
+    def _failed_record(self, version: int, exc: BaseException) -> dict[str, Any]:
+        return {**self._manifest_fields(version), "status": "failed", "error": str(exc)}
 
     def run(self, version: int) -> None:
         """Evaluate the frozen ``version`` and append its manifest record.
@@ -778,7 +783,13 @@ class _FixedEvaluator:
         groups: list[RolloutGroup] = []
         for start in range(0, len(self._snapshot), prompts_per_batch):
             batch = self._snapshot[start : start + prompts_per_batch]
-            result = self._runtime.run_rollout_test(batch, include_groups=True)
+            seed = self._evaluation.seed
+            if seed is None:
+                result = self._runtime.run_rollout_test(batch, include_groups=True)
+            else:
+                from titaninfra.rl.services.rollout import evaluation_request_id
+
+                result = self._runtime.run_rollout_test(batch, include_groups=True, request_seed=seed)
             if not isinstance(result, StepResult):
                 raise TypeError(
                     "runtime.run_rollout_test must return StepResult, "
@@ -839,6 +850,18 @@ class _FixedEvaluator:
                         f"{len(group.rollouts)} rollouts, expected "
                         f"group_size={group_size}"
                     )
+                if seed is not None:
+                    for sibling, rollout in enumerate(group.rollouts):
+                        expected = evaluation_request_id(seed, sample.sample_id, sibling)
+                        for turn_index, turn in enumerate(rollout.turns):
+                            actual = turn.completion.request_id
+                            if not isinstance(actual, str) or not (
+                                actual == expected if turn_index == 0 else actual.startswith(f"{expected}-turn-")
+                            ):
+                                raise RuntimeError(
+                                    "runtime ignored evaluation.seed request plan for "
+                                    f"{sample.sample_id!r}, sibling {sibling}"
+                                )
             reward_values = [
                 value
                 for values in result.rewards.values()
@@ -866,8 +889,7 @@ class _FixedEvaluator:
         raw_records = rollout_json_records(groups, record_artifacts=self._record_artifacts)
         record: dict[str, Any] = {
             "status": "ok",
-            "policy_version": version,
-            "sample_ids": [sample.sample_id for sample in self._snapshot],
+            **self._manifest_fields(version),
             "mean_reward": summary["rewards"]["mean"],
             "rewards": {
                 group["sample_id"]: group["mean"]
@@ -1160,8 +1182,9 @@ class RLTrainer:
         num_prompts_per_step``); a malformed one is a loud contract error.
         Writes ``resolved_config.json`` and ``manifest.json`` under a
         fresh absolute attempt ``run_dir`` below the configured logging root. With
-        ``config.evaluation`` set (synchronous schedules only — the pipeline
-        rejects it at config validation), fixed-sample evaluations run
+        ``config.evaluation`` set. Fixed-sample evaluations run on synchronous,
+        age-0 pipelined (pausing prepare-ahead at evaluation boundaries), and
+        async schedules; age-1 pipelined schedules reject evaluation. They run
         before training (``before_training``), at ``interval`` boundaries
         after real optimizer updates, and once at the final version on
         normal completion if not already evaluated; each evaluation rolls
@@ -1418,6 +1441,11 @@ class RLTrainer:
                     failure_recorded = True
                     raise RuntimeError(f"RL step {index + 1}: {error_text}")
 
+            def checkpoint_options() -> dict[str, bool]:
+                if initial_version + updates + 1 == train.steps and train.steps % train.ckpt_interval:
+                    return {"force_checkpoint": True}
+                return {}
+
             def run_pipeline() -> None:
                 """Drive the on-policy pipeline loop (PipelinedConfig only).
 
@@ -1453,7 +1481,7 @@ class RLTrainer:
                 # identity-checks the resolved PreparedBatch at commit time.
                 prepared = runtime.prepare_step(samples).result()
                 while initial_version + updates < train.steps:
-                    commit = runtime.commit_prepared(prepared)
+                    commit = runtime.commit_prepared(prepared, **checkpoint_options())
                     if not isinstance(commit, PipelineCommit):
                         raise TypeError(
                             "runtime.commit_prepared must return PipelineCommit, "
@@ -1484,6 +1512,11 @@ class RLTrainer:
                     next_samples: tuple[Sample, ...] = ()
                     next_handle = None
                     next_error: Exception | None = None
+                    eval_due = (
+                        evaluator is not None
+                        and bool(hinted.optimizer_updated)
+                        and (initial_version + updates + 1) % config.evaluation.interval == 0
+                    )
                     if should_prepare:
                         try:
                             next_samples = (
@@ -1496,7 +1529,8 @@ class RLTrainer:
                                     config.environment.dataset,
                                 )
                             )
-                            next_handle = runtime.prepare_step(next_samples)
+                            if not eval_due:
+                                next_handle = runtime.prepare_step(next_samples)
                         except Exception as exc:
                             # Deferred, never swallowed: the current commit
                             # still becomes durable and is recorded first;
@@ -1529,6 +1563,13 @@ class RLTrainer:
                     if step_result.optimizer_updated:
                         updates += 1
                         consecutive_empty = 0
+                        if (
+                            eval_due
+                            and evaluator is not None
+                            and step_result.committed_version
+                            not in evaluator.evaluated_versions
+                        ):
+                            run_evaluation(step_result.committed_version)
                     else:
                         note_empty_step(step_index, step_result)
                     if initial_version + updates >= train.steps:
@@ -1537,6 +1578,8 @@ class RLTrainer:
                     samples = next_samples
                     if next_error is not None:
                         raise next_error
+                    if should_prepare and next_handle is None:
+                        next_handle = runtime.prepare_step(next_samples)
                     if next_handle is None:
                         raise RuntimeError(
                             "pipelined controller committed without preparing "
@@ -1618,7 +1661,7 @@ class RLTrainer:
                             # next step, exactly like a failed lookahead.
                             next_error = exc
                     if lookahead_samples is None:
-                        commit = runtime.commit_prepared(prepared)
+                        commit = runtime.commit_prepared(prepared, **checkpoint_options())
                     else:
                         commit = runtime.commit_prepared(
                             prepared, lookahead_samples=lookahead_samples
@@ -1714,7 +1757,7 @@ class RLTrainer:
                         runtime.submit_step(batch)
                         queue.append(batch)
                     samples = queue[0]
-                    result = record_step_result(step_index, samples, runtime.commit_next())
+                    result = record_step_result(step_index, samples, runtime.commit_next(**checkpoint_options()))
                     queue.popleft()
                     if result.state is not RunState.COMMITTED:
                         raise RuntimeError(result.error or "async commit failed")
@@ -1749,7 +1792,7 @@ class RLTrainer:
                         config.environment.dataset,
                     )
                 step_result = record_step_result(
-                    step_index, samples, runtime.run_step(samples)
+                    step_index, samples, runtime.run_step(samples, **checkpoint_options())
                 )
                 if step_result.state is not RunState.COMMITTED:
                     # Infra failures never become policy reward: the failed

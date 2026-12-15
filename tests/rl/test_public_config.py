@@ -644,9 +644,8 @@ def test_sync_config_empty_step_budget_defaults_and_validation():
         SyncConfig(max_consecutive_empty_steps=2.0)
 
 
-def test_recipe_requires_synchronous_checkpoint_on_every_update():
-    with pytest.raises(ValueError, match="ckpt_interval=1"):
-        _make_config(train=_train(ckpt_interval=500))
+def test_recipe_allows_positive_checkpoint_intervals():
+    assert _make_config(train=_train(ckpt_interval=500)).train.ckpt_interval == 500
     with pytest.raises(ValueError, match="async_checkpoint='disabled'"):
         _make_config(train=_train(async_checkpoint="async"))
 
@@ -714,8 +713,10 @@ def test_evaluation_config_defaults_and_serializable_dump():
     assert evaluation.interval == 8
     assert evaluation.before_training is True
     assert evaluation.bootstrap_samples == 10000
+    assert evaluation.seed is None
     dumped = evaluation.model_dump()
     assert dumped == {
+        "seed": None,
         "dataset": _EVAL_DATASET_PATH,
         "dataset_kwargs": {},
         "sample_count": 16,
@@ -831,9 +832,11 @@ def test_rl_config_resolved_dump_contains_evaluation_concrete_values():
             bootstrap_samples=2000,
         )
     )
+    assert config.evaluation.seed is None
 
     resolved = config.model_dump()
     assert resolved["evaluation"] == {
+        "seed": None,
         "dataset": _EVAL_DATASET_PATH,
         "dataset_kwargs": {"split": "test"},
         "sample_count": 32,
@@ -1314,18 +1317,16 @@ def test_rlgym_if_and_actor_environments_accept_r3_expert_replay():
     assert actor.algorithm.expert_replay.enabled is True
 
 
-def test_message_environment_r3_keeps_the_pipelined_rejection():
-    # Opening the sync message family must not weaken the pipeline gate:
-    # R3 x pipelined stays a loud configuration error on any environment.
+def test_message_environment_r3_accepts_pipelined_schedule():
     from titaninfra.rl import PipelinedConfig
 
-    with pytest.raises(ValueError, match="pipelined.*R3|R3|expert_replay"):
-        _make_config(
-            environment=_message_environment(),
-            algorithm=_algorithm(expert_replay=ExpertReplayConfig(enabled=True)),
-            generator=_generator(enable_prefix_caching=True),
-            schedule=PipelinedConfig(),
-        )
+    config = _make_config(
+        environment=_message_environment(),
+        algorithm=_algorithm(expert_replay=ExpertReplayConfig(enabled=True)),
+        generator=_generator(enable_prefix_caching=True),
+        schedule=PipelinedConfig(),
+    )
+    assert config.algorithm.expert_replay.enabled
 
 
 def test_pipelined_config_is_a_public_lazy_export():
@@ -1996,7 +1997,7 @@ def test_critic_r3_keeps_the_pipelined_and_parallelism_rejections():
     from titaninfra.rl import ExpertReplayConfig, PipelinedConfig
 
     replay = ExpertReplayConfig(enabled=True)
-    with pytest.raises(ValueError, match="pipelined.*R3|R3|expert_replay"):
+    with pytest.raises(ValueError, match="actor-critic PPO.*pipelined"):
         _make_config(
             algorithm=_gae_ppo_algorithm(expert_replay=replay, off_policy_correction="ppo_clip"),
             generator=_generator(enable_prefix_caching=True),

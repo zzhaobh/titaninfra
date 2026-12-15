@@ -155,4 +155,5 @@ def test_gsm8k_recipe_reuses_calculator_environment_and_wraps_downloaded_questio
     assert config.algorithm.num_prompts_per_step == 2
     assert config.train.global_batch_size == 16
     assert config.train.steps == 2
-    assert config.algorithm.expert_replay.enabled is False
+    assert config.algorithm.expert_replay.enabled is True
+    assert config.generator.enable_prefix_caching is True

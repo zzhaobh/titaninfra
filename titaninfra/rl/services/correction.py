@@ -47,6 +47,18 @@ def compute_token_tis_weights(
     return weights
 
 
+def geometric_sequence_stats(
+    delta: Tensor, actions: Tensor, counts: Tensor, low: float, high: float, mode: str = "geometric"
+) -> tuple[Tensor, Tensor]:
+    """Return mean log-ratios and inclusive keep flags for indexed action groups."""
+    sums = delta.new_zeros(counts.numel()).scatter_add_(0, actions, delta)
+    means = sums / counts.clamp_min(1)
+    keep = (counts > 0) & (means <= math.log(high))
+    if mode == "geometric":
+        keep = keep & (means >= math.log(low))
+    return means, keep
+
+
 def compute_geometric_sequence_mask(
     old_logprobs: Tensor,
     behavior_logprobs: Tensor,
@@ -70,12 +82,7 @@ def compute_geometric_sequence_mask(
     actions = inverse[loss_mask]
     total = ids.numel()
     counts = torch.bincount(actions, minlength=total)
-    sums = delta.new_zeros(total).scatter_add_(0, actions, delta)
-    means = sums / counts.clamp_min(1)
-    keep = (counts > 0) & (means <= math.log(high))
-    if mode == "geometric":
-        keep = keep & (means >= math.log(low))
-
+    _, keep = geometric_sequence_stats(delta, actions, counts, low, high, mode)
     kept = int(keep.sum().item())
     empty = int((counts == 0).sum().item())
     rejected = total - empty - kept

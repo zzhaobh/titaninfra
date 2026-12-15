@@ -28,6 +28,7 @@ import pytest
 import torch
 
 from titaninfra.rl.diagnostics.logprob_ulp import fp32_ulp, logprob_ulp_metrics
+from titaninfra.rl.services.correction import compute_geometric_sequence_mask, kish_ess
 
 # ---------------------------------------------------------------------------
 # fp32 ULP grid anchors
@@ -474,3 +475,22 @@ def test_invalid_sequence_ids(ids):
     x = torch.zeros(2)
     with pytest.raises(ValueError, match="sequence_ids"):
         logprob_ulp_metrics(x, x, x.bool(), sequence_ids=ids)
+
+
+@pytest.mark.parametrize("gap, length", [(0.0, 8), (-1000.0, 8), (1.0, 65537)])
+def test_shadow_matches_correction_primitives(gap, length):
+    trainer = torch.full((length,), gap, dtype=torch.float32)
+    behavior = torch.zeros_like(trainer)
+    ids = torch.zeros(length, dtype=torch.int64)
+    if length > 8:
+        ids[-1] = 1
+        trainer[-1] = 0
+    mask = torch.ones(length, dtype=torch.bool)
+    result = logprob_ulp_metrics(trainer, behavior, mask, sequence_ids=ids)
+    weights = trainer.double().exp()
+    assert result["ess"]["ess"] == (kish_ess(weights) or None)
+    assert result["tis_shadow"]["ess_after_clip"] == (kish_ess(weights.clamp_max(2)) or None)
+    _, stats = compute_geometric_sequence_mask(trainer, behavior, mask, ids)
+    shadow = result["sequence"]["geometric_mask_shadow"]
+    assert shadow["rejected_count"] == stats["rejected_sequences"]
+    assert shadow["rejected_fraction"] == stats["rejected_fraction"]

@@ -76,7 +76,7 @@ FAILED result is returned unchanged; the drained lookahead is discarded with
 it. A failed prepare latches the run but never touches the previous commit's
 pending durability.
 
-The inherited synchronous entry points (``run_step``, ``freeze_step``,
+The inherited synchronous entry points (``run_step``,
 ``commit_saved_groups``) refuse loudly with
 :class:`~titaninfra.rl.scheduling.controller.ControllerStateError`: the pipeline is
 driven only through prepare/commit/wait. The base transaction uses the
@@ -318,8 +318,23 @@ class PipelinedController(SyncController):
     def run_step(self, samples: Sequence[Sample], *, include_groups: bool = False) -> StepResult:
         raise ControllerStateError(_SYNC_API_REFUSAL)
 
-    def freeze_step(self, samples: Sequence[Sample], *, include_groups: bool = False) -> StepResult:
-        raise ControllerStateError(_SYNC_API_REFUSAL)
+    async def freeze_step(
+        self, samples: Sequence[Sample], *, include_groups: bool = False, request_seed: int | None = None
+    ) -> StepResult:
+        self._ensure_open()
+        if any(
+            value is not None
+            for value in (
+                self._prepared,
+                self._prepare_task,
+                self._committing_batch,
+                self._pending_save,
+            )
+        ):
+            raise ControllerStateError(
+                "freeze_step requires no prepared, in-flight, committing, or pending-save batch"
+            )
+        return await super().freeze_step(samples, include_groups=include_groups, request_seed=request_seed)
 
     def commit_saved_groups(self, groups: Sequence[RolloutGroup]) -> StepResult:
         raise ControllerStateError(_SYNC_API_REFUSAL)
@@ -403,7 +418,7 @@ class PipelinedController(SyncController):
         return batch
 
     async def commit_prepared(
-        self, batch: PreparedBatch, *, lookahead_samples: Sequence[Sample] | None = None
+        self, batch: PreparedBatch, *, force_checkpoint: bool = False, lookahead_samples: Sequence[Sample] | None = None
     ) -> PipelineCommit:
         """Commit the prepared batch through the inherited transaction.
 
@@ -487,6 +502,7 @@ class PipelinedController(SyncController):
                     batch.groups,
                     num_new_samples=len(batch.samples),
                     include_groups=self._committing_include_groups,
+                    force_checkpoint=force_checkpoint,
                 )
             except BaseException:
                 # A cancelled or raising transaction latches the run and can
@@ -711,7 +727,7 @@ class PipelinedController(SyncController):
     # Persistence seam and internal helpers
     # ------------------------------------------------------------------
 
-    async def _persist_barrier(self, state: Mapping[str, Any], *, optimizer_updated: bool) -> None:
+    async def _persist_barrier(self, state: Mapping[str, Any], *, optimizer_updated: bool, force: bool = False) -> None:
         """Defer only real optimizer-update persistence; vacuous stays inline.
 
         ``state`` is the complete commit-time snapshot synchronously built by
@@ -738,7 +754,7 @@ class PipelinedController(SyncController):
         batch_serial = state["step_serial"]
         version = state["policy_version"]
         task = asyncio.create_task(
-            self._persist_deferred(state, batch_serial=batch_serial, version=version)
+            self._persist_deferred(state, batch_serial=batch_serial, version=version, force=force)
         )
         self._pending_save = _DeferredSave(
             task=task, batch_serial=batch_serial, save_started_ns=save_started_ns
@@ -746,9 +762,9 @@ class PipelinedController(SyncController):
         _log_event("save_scheduled", batch=batch_serial, version=version, ts_ns=save_started_ns)
 
     async def _persist_deferred(
-        self, state: Mapping[str, Any], *, batch_serial: int, version: int
+        self, state: Mapping[str, Any], *, batch_serial: int, version: int, force: bool
     ) -> None:
-        await super()._persist_barrier(state, optimizer_updated=True)
+        await super()._persist_barrier(state, optimizer_updated=True, force=force)
         _log_event("save_done", batch=batch_serial, version=version)
 
     async def _train_admitted(self, admitted: Sequence[RolloutGroup]) -> tuple[int, dict[str, Any] | None]:

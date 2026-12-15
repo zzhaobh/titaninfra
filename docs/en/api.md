@@ -139,6 +139,16 @@ constructs side-effect free; `run()` executes the configured schedule and
 returns `RLResult` (`stage`, `ckpt_dir`, `steps`, `model_name`, `run_dir`,
 `manifest_path`, `final_policy_version`).
 
+`EvaluationConfig.seed` defaults to `None` (unpaired sampling) or accepts a
+strict nonnegative integer. Setting it requires a non-null `generator.seed` and
+pairs random draws by prompt, sibling and turn across policy versions.
+
+RL requires `train.ckpt_interval >= 1` and `train.async_checkpoint="disabled"`.
+The trainer saves a full DCP and atomic sidecar at policy versions divisible by
+the interval, at step 1 with `enable_first_step_checkpoint`, and on the final
+committed update. Resume replays later in-memory updates from the cursor in the
+latest complete pair, independently of evaluation frequency.
+
 The supported matrix is narrow (pinned `kimi_k2_7/Kimi-VL-A3B`, TP=PP=CP=1,
 EP=2/4 over FSDP, synchronous GRPO, critic-free PPO or actor-critic PPO with
 single-turn or bounded multi-turn environments, AdamW, fp32 master/state,

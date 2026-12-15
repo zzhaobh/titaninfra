@@ -410,6 +410,12 @@ class _FakeRuntime:
                     )
                     continue
                 reward = float(reward)
+                request_id = f"{prefix}-req-{serial}-{index}"
+                if hasattr(self, "ids"):
+                    from titaninfra.rl.services.rollout import evaluation_request_id
+
+                    request_id = evaluation_request_id(self.seed, sample.sample_id, index)
+                    self.ids[sample.sample_id, index] = request_id
                 rollouts.append(
                     Rollout(
                         sample_id=sample.sample_id,
@@ -424,7 +430,7 @@ class _FakeRuntime:
                                     behavior_logprobs=(-0.5, -1.5, -2.5),
                                     finish_reason="stop",
                                     policy_version=version,
-                                    request_id=f"{prefix}-req-{serial}-{index}",
+                                    request_id=request_id,
                                     rollout_id=f"{prefix}-ro-{serial}-{index}",
                                     message={
                                         "role": "assistant",
@@ -484,6 +490,12 @@ class _FakeRuntime:
 
     def run_rollout_test(self, samples, *, include_groups=False):
         batch = tuple(samples)
+        if hasattr(self, "pipeline_controller"):
+            controller = self.pipeline_controller
+            assert controller._prepared is None
+            assert controller._prepare_task is None
+            assert controller._committing_batch is None
+            assert controller._pending_save is None
         self.rollout_test_batches.append(batch)
         self.rollout_test_include_groups.append(include_groups)
         self.events.append(("run_rollout_test", tuple(sample.sample_id for sample in batch)))
@@ -2029,6 +2041,10 @@ def test_evaluation_before_v1_v2_fixed_samples_and_totals_unpolluted(tmp_path):
         assert record["rewards"] == {
             sample_id: pytest.approx(0.5) for sample_id in record["sample_ids"]
         }
+        assert record["seed"] is None
+        assert record["num_prompts"] == 4
+        assert record["siblings_per_prompt"] == 2
+        assert record["total_rollouts"] == 8
         assert record["summary"]["num_groups"] == 4
         assert record["summary"]["num_rollouts"] == 8
         assert record["summary"]["policy_versions"] == {
@@ -2159,6 +2175,10 @@ def test_evaluation_failure_mid_run_records_failed_eval_and_stops(tmp_path):
             "policy_version": 1,
             "sample_ids": ["arith-99-0", "arith-99-1"],
             "error": "eval backend down",
+            "num_prompts": 2,
+            "seed": None,
+            "siblings_per_prompt": 2,
+            "total_rollouts": 4,
         }
     ]
     assert manifest["totals"] == {"accepted": 4, "excluded": 0, "pending": 0}
@@ -2609,6 +2629,16 @@ class _FakePipelineRuntime:
         self.lookahead_calls: list[tuple[int, tuple]] = []
         self.received_prepared: list = []
         self._group_serial = 0
+        self.controller_state = dict(prepared=None, prepare_task=None, committing_batch=None, pending_save=None)
+        self.current_version = 0
+
+    def run_rollout_test(self, samples, *, include_groups=False):
+        assert include_groups
+        assert all(value is None for value in self.controller_state.values())
+        self.events.append(("run_rollout_test", tuple(sample.sample_id for sample in samples)))
+        result = _empty_step(self.current_version)
+        helper = _FakeRuntime([], rollout_test_results=[result])
+        return helper._attach_groups(result, tuple(samples), "eval")
 
     def _build_groups(self, samples, version):
         groups = []
@@ -2655,6 +2685,7 @@ class _FakePipelineRuntime:
     def prepare_step(self, samples):
         index = len(self.received_sample_batches)
         batch = tuple(samples)
+        assert len(batch) == _NUM_PROMPTS, f"expected {_NUM_PROMPTS} samples, got {len(batch)}"
         self.received_sample_batches.append(batch)
         self.events.append(("prepare", index, tuple(sample.sample_id for sample in batch)))
         future = _FakePipelineFuture(self, index, error=self._prepare_errors.get(index))
@@ -2710,6 +2741,7 @@ class _FakePipelineRuntime:
                 "runtime issued, never a rebuilt one"
             )
         self.waited_commits.append(commit)
+        self.current_version = commit.result.committed_version
         override = self._wait_results.get(index)
         if override is not None:
             if (
@@ -2782,6 +2814,32 @@ def test_pipeline_loop_overlaps_the_next_prepare_with_the_durable_wait(tmp_path)
     assert [record["committed_version"] for record in manifest["step_results"]] == [1, 2]
     assert manifest["totals"] == {"accepted": 8, "excluded": 0, "pending": 0}
     assert manifest["failure_rate"] == 0.0
+
+
+def test_pipeline_evaluation_waits_for_barrier_before_next_prepare(tmp_path):
+    config = _pipeline_config(
+        tmp_path,
+        evaluation=_evaluation(sample_count=4, interval=1, before_training=False),
+    )
+    runtime = _FakePipelineRuntime([_committed(1), _committed(2)])
+    runtime.current_version = 0
+    runtime.controller_state = {
+        "prepared": None,
+        "prepare_task": None,
+        "committing_batch": None,
+        "pending_save": None,
+    }
+
+    result, _ = _run_trainer(config, runtime)
+
+    manifest = json.loads(Path(result.manifest_path).read_text(encoding="utf-8"))
+    assert [record["policy_version"] for record in manifest["evaluations"]] == [1, 2]
+    assert _event_names(runtime) == [
+        "prepare", "prepare_awaited", "commit", "wait",
+        "run_rollout_test", "run_rollout_test",
+        "prepare", "prepare_awaited", "commit", "wait",
+        "run_rollout_test", "run_rollout_test", "close",
+    ]
 
 
 def test_pipeline_final_update_never_prepares_another_batch(tmp_path):
@@ -3453,3 +3511,41 @@ def test_sync_branch_never_touches_the_pipeline_bridges(tmp_path):
 
     assert result.steps == 2
     assert [event[0] for event in runtime.events] == ["run_step", "run_step", "close"]
+
+
+def test_fixed_evaluation_pairs_versions(tmp_path):
+    from titaninfra.rl.trainer import _evaluation_snapshot, _FixedEvaluator
+
+    config = _make_config(tmp_path, evaluation=_evaluation(seed=7, sample_count=2))
+    snapshot = _evaluation_snapshot(config)
+    original = {s.sample_id: dict(s.metadata) for s in snapshot}
+
+    class Runtime(_FakeRuntime):
+        def run_rollout_test(self, samples, *, include_groups=False, request_seed=None):
+            assert request_seed == 7 and include_groups
+            assert all(s.metadata == original[s.sample_id] for s in samples)
+            self.seed = request_seed
+            return super().run_rollout_test(samples, include_groups=True)
+
+    def evaluate(version, samples):
+        runtime = Runtime([], rollout_test_results=[_empty_step(version)])
+        runtime.ids = {}
+        _FixedEvaluator(config, runtime, samples).run(version)
+        return runtime.ids
+
+    ids = evaluate(1, snapshot)
+    assert len(set(ids.values())) == 4
+    assert ids == evaluate(2, snapshot[::-1]) == evaluate(1, snapshot[::-1])
+
+
+def test_force_final_barrier(tmp_path):
+    flags = []
+
+    class Runtime(_FakeRuntime):
+        def run_step(self, samples, *, force_checkpoint=False, **kwargs):
+            flags.append(force_checkpoint)
+            return super().run_step(samples, **kwargs)
+
+    config = _make_config(tmp_path, train=_train(tmp_path, steps=6, ckpt_interval=4))
+    _run_trainer(config, Runtime([_committed(i) for i in range(1, 7)]))
+    assert flags == [False] * 5 + [True]

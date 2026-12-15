@@ -134,7 +134,8 @@ def test_search_qa_recipe_uses_message_factory_and_qa_outcome_reward(monkeypatch
     assert config.environment.dataset_mode == "fixed_batch"
     assert config.train.global_batch_size == 16
     assert config.train.steps == 2
-    assert config.algorithm.expert_replay.enabled is False
+    assert config.algorithm.expert_replay.enabled is True
+    assert config.generator.enable_prefix_caching is True
 
 
 def test_search_qa_messages_explicit_eiffel_few_shot_matches_legacy_default():

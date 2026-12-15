@@ -152,6 +152,7 @@ def make_kimi_openmath16_config(
     dump_folder: str,
     ckpt_subdir: str,
     base_url: str = "http://127.0.0.1:18091",
+    expert_replay: bool = True,
     max_response_tokens: int = DEFAULT_MAX_RESPONSE_TOKENS,
     max_prompt_tokens: int = DEFAULT_MAX_PROMPT_TOKENS,
     max_model_len: int = DEFAULT_MAX_MODEL_LEN,
@@ -177,6 +178,7 @@ def make_kimi_openmath16_config(
             ``rl_run_*`` directory below it).
         ckpt_subdir: checkpoint subdirectory under ``dump_folder``.
         base_url: root URL of the native vLLM generate server.
+        expert_replay: replay the rollout's expert IDs during training.
         max_response_tokens: per-completion output budget, set on both
             ``rollout.max_response_tokens`` and ``generator.max_tokens``.
         max_prompt_tokens: prompt budget recorded on
@@ -274,6 +276,7 @@ def make_kimi_openmath16_config(
         dump_folder=dump_folder,
         ckpt_subdir=ckpt_subdir,
         base_url=base_url,
+        expert_replay=expert_replay,
     )
     train_samples = num_prompts_per_step if fixed_batch else 128
     train_dataset_kwargs = {

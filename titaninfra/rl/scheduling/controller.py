@@ -441,7 +441,7 @@ class SyncController:
         self._committing_batch_serial: int | None = None
 
     async def run_step(
-        self, samples: Sequence[Sample], *, include_groups: bool = False
+        self, samples: Sequence[Sample], *, include_groups: bool = False, force_checkpoint: bool = False
     ) -> StepResult:
         """Run one synchronous step and return its terminal record.
 
@@ -470,11 +470,12 @@ class SyncController:
         return await self._commit_groups(
             groups,
             num_new_samples=len(sample_list),
+            force_checkpoint=force_checkpoint,
             include_groups=include_groups,
         )
 
     async def freeze_step(
-        self, samples: Sequence[Sample], *, include_groups: bool = False
+        self, samples: Sequence[Sample], *, include_groups: bool = False, request_seed: int | None = None
     ) -> StepResult:
         """Diagnostic rollouts under the frozen policy with a born-fresh probe.
 
@@ -495,7 +496,7 @@ class SyncController:
             groups = await self._rollout_groups(
                 sample_list,
                 serial=self._diagnostic_serial,
-                group_prefix="diagnostic",
+                group_prefix="diagnostic", request_seed=request_seed,
             )
         except asyncio.CancelledError:
             raise
@@ -586,12 +587,14 @@ class SyncController:
         return sample_list
 
     async def _rollout_one_group(
-        self, sample: Sample, group_id: str, group_size: int, version: int
+        self, sample: Sample, group_id: str, group_size: int, version: int,
+        *, request_seed: int | None = None,
     ) -> RolloutGroup:
         # The group id is controller-generated and globally unique; the first
         # failure aborts the rollout phase immediately so no sample is
         # silently dropped or retried.
-        group = await self._rollout_service.run_group(sample, group_id, group_size, version)
+        options = {} if request_seed is None else {"request_seed": request_seed}
+        group = await self._rollout_service.run_group(sample, group_id, group_size, version, **options)
         if not isinstance(group, RolloutGroup):
             raise TypeError(
                 f"rollout service must return RolloutGroup, got {type(group).__name__}"
@@ -609,6 +612,7 @@ class SyncController:
         *,
         serial: int | None = None,
         group_prefix: str = "g",
+        request_seed: int | None = None,
     ) -> list[RolloutGroup]:
         if serial is None:
             self._step_serial += 1
@@ -622,7 +626,7 @@ class SyncController:
             for index, sample in enumerate(sample_list):
                 groups.append(
                     await self._rollout_one_group(
-                        sample, f"{group_prefix}{serial}-{index}", group_size, version
+                        sample, f"{group_prefix}{serial}-{index}", group_size, version, request_seed=request_seed
                     )
                 )
             return groups
@@ -638,7 +642,7 @@ class SyncController:
         async def bounded_group(index: int) -> RolloutGroup:
             async with semaphore:
                 return await self._rollout_one_group(
-                    sample_list[index], group_ids[index], group_size, version
+                    sample_list[index], group_ids[index], group_size, version, request_seed=request_seed
                 )
 
         tasks = [asyncio.create_task(bounded_group(index)) for index in range(len(sample_list))]
@@ -748,6 +752,7 @@ class SyncController:
         data_cursor: int,
         totals: Mapping[str, int],
         optimizer_updated: bool,
+        force_checkpoint: bool = False,
         receipt: Any = None,
         verification: WeightVerification | None = None,
     ) -> None:
@@ -765,9 +770,14 @@ class SyncController:
             "weight_receipt": _checkpoint_record(receipt),
             "weight_verification": _checkpoint_record(verification),
         }
-        await self._persist_barrier(state, optimizer_updated=optimizer_updated)
+        if force_checkpoint:
+            await self._persist_barrier(
+                state, optimizer_updated=optimizer_updated, force=True
+            )
+        else:
+            await self._persist_barrier(state, optimizer_updated=optimizer_updated)
 
-    async def _persist_barrier(self, state: Mapping[str, Any], *, optimizer_updated: bool) -> None:
+    async def _persist_barrier(self, state: Mapping[str, Any], *, optimizer_updated: bool, force: bool = False) -> None:
         """Persist one committed-barrier snapshot built by ``_save_barrier``.
 
         The sync path awaits this inline. A pipelined subclass may defer the
@@ -776,7 +786,7 @@ class SyncController:
         controller state.
         """
         await self._trainer_service.save_checkpoint(
-            state, optimizer_updated=optimizer_updated
+            state, optimizer_updated=optimizer_updated, **({"force": True} if force else {})
         )
 
     async def _train_admitted(
@@ -817,6 +827,7 @@ class SyncController:
         groups: Sequence[RolloutGroup],
         *,
         num_new_samples: int = 0,
+        force_checkpoint: bool = False,
         include_groups: bool = False,
     ) -> StepResult:
         selection = self._classify(groups)
@@ -929,6 +940,7 @@ class SyncController:
                 data_cursor=candidate_cursor,
                 totals=candidate_totals,
                 optimizer_updated=True,
+                force_checkpoint=force_checkpoint,
                 receipt=receipt,
                 verification=verification,
             )

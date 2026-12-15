@@ -2083,3 +2083,31 @@ def test_stale_lease_outside_live_siblings_still_fails_before_render_or_generate
         assert pool.active_session_leases == ()
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("cap", [1, 2])
+def test_seeded_evaluation_requests(cap):
+    from dataclasses import replace
+
+    class Generator(_FakeGenerator):
+        async def generate(self, request_id, token_ids, *, max_tokens=None):
+            completion = await super().generate("dummy-0-1", token_ids)
+            return replace(completion, request_id=request_id)
+
+    service = RolloutService(_renderer(), Generator(), _single_turn_rollout, _RecordingRubric(),
+                             max_concurrent_rollouts=cap)
+
+    def ids(group, seed):
+        result = asyncio.run(service.run_group(_sample(), group, 2, _POLICY_VERSION, request_seed=seed))
+        return [r.turns[0].completion.request_id for r in result.rollouts]
+
+    first = ids("a", 7)
+    assert first[0] != first[1]
+    assert ids("b", None) == ["b-0-1", "b-1-2"]
+    assert first == ids("c", 7)
+    service._inflight_request_ids.add(first[1])
+    with pytest.raises(RuntimeError, match="in-flight"):
+        ids("d", 7)
+    for bad in (True, -1, 1.0):
+        with pytest.raises(ValueError, match="request_seed"):
+            ids("e", bad)

@@ -80,6 +80,8 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import hashlib
+import json
 import logging
 from typing import Any
 
@@ -90,9 +92,14 @@ from titaninfra.rl.environments.message import MessageRolloutConfig, run_message
 from titaninfra.rl.rubrics.composed import GroupRewardCallable, is_scoreable
 from titaninfra.rl.types import Rollout, RolloutGroup, RolloutStatus
 
-__all__ = ["RolloutService"]
+__all__ = ["RolloutService", "evaluation_request_id"]
 
 logger = logging.getLogger(__name__)
+
+
+def evaluation_request_id(seed: int, sample_id: str, sibling_index: int) -> str:
+    key = json.dumps([seed, sample_id, sibling_index], separators=(",", ":"))
+    return f"eval-{hashlib.sha256(key.encode('utf-8')).hexdigest()[:24]}"
 
 
 class RolloutService:
@@ -176,6 +183,8 @@ class RolloutService:
         group_id: str,
         group_size: int,
         policy_version: int,
+        *,
+        request_seed: int | None = None,
     ) -> RolloutGroup:
         """Run ``group_size`` siblings for ``sample`` and return the group.
 
@@ -203,6 +212,8 @@ class RolloutService:
         """
         if self._closed:
             raise RuntimeError("rollout service is closed")
+        if request_seed is not None and (type(request_seed) is not int or request_seed < 0):
+            raise ValueError("request_seed must be a non-negative integer")
         siblings = self._validate_group_size(group_size)
         # Only leases no live sibling of this service owns are stale: a
         # concurrent group's in-flight leases are subtracted, so groups
@@ -244,19 +255,28 @@ class RolloutService:
                 for _ in range(siblings)
             )
             return RolloutGroup(group_id=group_id, sample_id=sample.sample_id, rollouts=rollouts)
+        seeded_ids = None
+        if request_seed is not None:
+            seeded_ids = [evaluation_request_id(request_seed, sample.sample_id, i) for i in range(siblings)]
+            if self._inflight_request_ids.intersection(seeded_ids):
+                raise RuntimeError("evaluation request id already in-flight")
+
+        def allocate(index: int) -> str:
+            return seeded_ids[index] if seeded_ids is not None else self._next_request_id(group_id, index)
+
         rollouts: list[Rollout] = []
         if self._max_concurrent_rollouts == 1:
             for index in range(siblings):
                 rollouts.append(
                     await self._rollout_sibling(
-                        sample, self._next_request_id(group_id, index), prompt_ids, policy_version
+                        sample, allocate(index), prompt_ids, policy_version
                     )
                 )
         else:
             # Allocate every request id up front, in sibling order, before
             # any task exists; the serial counter keeps them unique across
             # groups in allocation order.
-            request_ids = [self._next_request_id(group_id, index) for index in range(siblings)]
+            request_ids = [allocate(index) for index in range(siblings)]
             semaphore = asyncio.Semaphore(self._max_concurrent_rollouts)
 
             async def bounded_sibling(request_id: str) -> Rollout:
@@ -313,6 +333,8 @@ class RolloutService:
         # inflight marker brackets the whole sibling so the entry guard can
         # tell this service's live leases from genuinely stale ones; the
         # nested finally keeps the discard running even if release raises.
+        if request_id in self._inflight_request_ids:
+            raise RuntimeError(f"request id {request_id!r} already in-flight")
         self._inflight_request_ids.add(request_id)
         try:
             if self._environment_factory is not None:

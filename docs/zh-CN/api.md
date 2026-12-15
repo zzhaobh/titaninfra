@@ -136,6 +136,13 @@ rollout 预算、Monarch 资源、vLLM generator、权重传输
 `run()` 执行配置的调度并返回 `RLResult`（`stage`、`ckpt_dir`、`steps`、
 `model_name`、`run_dir`、`manifest_path`、`final_policy_version`）。
 
+`EvaluationConfig.seed` 默认为 `None`（非配对采样），也可显式传入非负整数（严格类型）。
+此时须设置 `generator.seed`，各策略版本对同一提示、同组样本索引和轮次共享随机数。
+
+RL 要求 `train.ckpt_interval >= 1` 且 `train.async_checkpoint="disabled"`。策略版本达到间隔整数倍、
+启用 `enable_first_step_checkpoint` 时的首步和末次提交更新均保存完整 DCP 与原子 sidecar。
+恢复从最近完整的一对文件集读取游标并重放后续内存更新，与评估频率无关。
+
 支持矩阵较窄（固定 `kimi_k2_7/Kimi-VL-A3B`，TP=PP=CP=1，FSDP 之上 EP=2/4，
 同步 GRPO、critic-free PPO 或 actor-critic PPO，单轮或有界多轮环境，AdamW，
 fp32 master/state，`kl_coef=0`，`token_mean`，受控采样，committed-barrier

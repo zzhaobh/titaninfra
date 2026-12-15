@@ -73,7 +73,8 @@ def test_critic_recipe_algorithm_shape_mirrors_the_base_and_carries_the_critic()
     assert algorithm.loss_reduction == base.algorithm.loss_reduction
     assert algorithm.num_loss_chunks == base.algorithm.num_loss_chunks
     assert algorithm.expert_replay == base.algorithm.expert_replay
-    assert algorithm.expert_replay.enabled is False
+    assert algorithm.expert_replay.enabled is True
+    assert config.generator.enable_prefix_caching is True
 
     critic = algorithm.critic
     assert isinstance(critic, CriticConfig)

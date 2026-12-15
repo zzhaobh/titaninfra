@@ -19,8 +19,7 @@ Expected production interface:
 * ``RLConfig.schedule`` is the ``SyncConfig | PipelinedConfig`` union. The
   root validator keeps every existing sampling/loss/checkpoint invariant and
   additionally rejects, for the pipelined schedule only: age-one colocated
-  generators, R3 expert replay, periodic evaluation, the rollout-test
-  preflight, engine async checkpointing and a non-unit checkpoint interval.
+  generators and age-one periodic evaluation.
 * ``SyncController._save_barrier`` keeps building the complete committed
   state synchronously; the awaited trainer RPC lives in
   ``SyncController._persist_barrier(state, *, optimizer_updated)`` and the
@@ -326,30 +325,47 @@ def test_colocated_pipeline_rejects_critic():
         _colocated(algorithm=algorithm)
 
 
-def test_pipelined_schedule_rejects_r3_expert_replay():
-    with pytest.raises(ValidationError, match="expert_replay"):
-        _make_config(
-            algorithm=_algorithm(expert_replay=ExpertReplayConfig(enabled=True)),
-            generator=_generator(enable_prefix_caching=True),
-        )
+def test_pipelined_schedule_accepts_r3_expert_replay():
+    config = _make_config(
+        algorithm=_algorithm(expert_replay=ExpertReplayConfig(enabled=True)),
+        generator=_generator(enable_prefix_caching=True),
+    )
+    assert config.schedule.max_policy_age == 0
+    assert config.algorithm.expert_replay.enabled
 
 
-def test_pipelined_schedule_rejects_evaluation():
-    with pytest.raises(ValidationError, match="evaluation"):
+def test_age_one_pipelined_schedule_rejects_evaluation():
+    with pytest.raises(ValidationError, match="age-1 pipelined"):
         _make_config(
+            schedule=PipelinedConfig(max_policy_age=1, overlap="train"),
+            algorithm=_algorithm(off_policy_correction="ppo_clip"),
             evaluation=EvaluationConfig(
                 dataset=_DATASET_PATH,
                 sample_count=2,
                 interval=1,
                 before_training=True,
                 bootstrap_samples=100,
-            )
+            ),
         )
 
 
-def test_pipelined_schedule_rejects_rollout_test_preflight():
-    with pytest.raises(ValidationError, match="rollout_test"):
-        _make_config(rollout_test=RolloutTestConfig(sample_count=2))
+def test_age_zero_pipelined_schedule_allows_evaluation():
+    config = _make_config(
+        schedule=PipelinedConfig(max_policy_age=0, overlap="dcp_save"),
+        evaluation=EvaluationConfig(
+            dataset=_DATASET_PATH,
+            sample_count=2,
+            interval=1,
+            before_training=True,
+            bootstrap_samples=100,
+        ),
+    )
+    assert config.evaluation is not None
+
+
+def test_pipelined_schedule_allows_rollout_test_preflight():
+    config = _make_config(rollout_test=RolloutTestConfig(sample_count=2))
+    assert config.rollout_test is not None
 
 
 def test_pipelined_schedule_rejects_engine_async_checkpoint():
@@ -357,9 +373,9 @@ def test_pipelined_schedule_rejects_engine_async_checkpoint():
         _make_config(train=_train(async_checkpoint="async"))
 
 
-def test_pipelined_schedule_rejects_non_unit_checkpoint_interval():
-    with pytest.raises(ValidationError, match="ckpt_interval"):
-        _make_config(train=_train(ckpt_interval=2))
+def test_pipelined_schedule_allows_non_unit_checkpoint_interval():
+    config = _make_config(train=_train(ckpt_interval=2))
+    assert config.train.ckpt_interval == 2
 
 
 def test_pipelined_schedule_keeps_controlled_sampling_and_loss_invariants():
@@ -470,7 +486,7 @@ class _DeferringPersistController(SyncController):
         super().__init__(*args, **kwargs)
         self.deferred = []
 
-    async def _persist_barrier(self, state, *, optimizer_updated):
+    async def _persist_barrier(self, state, *, optimizer_updated, force=False):
         self.deferred.append((state, optimizer_updated))
 
     async def flush_deferred(self):
@@ -573,9 +589,11 @@ class _RecordingPersistController(SyncController):
         super().__init__(*args, **kwargs)
         self.persist_calls = []
 
-    async def _persist_barrier(self, state, *, optimizer_updated):
+    async def _persist_barrier(self, state, *, optimizer_updated, force=False):
         self.persist_calls.append((state, optimizer_updated))
-        await super()._persist_barrier(state, optimizer_updated=optimizer_updated)
+        await super()._persist_barrier(
+            state, optimizer_updated=optimizer_updated, force=force
+        )
 
 
 def test_sync_barrier_snapshot_persists_inline_through_the_persist_hook():
