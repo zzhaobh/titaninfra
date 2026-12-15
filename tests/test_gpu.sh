@@ -1,22 +1,22 @@
 #!/usr/bin/env bash
 # ==================================================================
-# GPU 线上环境测试脚本
+# GPU integration tests
 #
-# 验证重构后的引擎辅助函数在真实分布式环境下的正确性：
-# 1. _pretrain_helpers: checkpoint 验证、dataloader 构建、epoch 调度
-# 2. _sft_helpers: SFT epoch 调度（packing / non-packing）
-# 3. 引擎端到端: run_pretrain / run_sft 拆分后训练正常
-# 4. checkpoint 状态管理: LR scheduler resume、RNG 序列化
+# Verify the refactored engine helpers in a real distributed environment:
+# 1. _pretrain_helpers: checkpoint validation, dataloader construction, and epoch scheduling
+# 2. _sft_helpers: SFT epoch scheduling with and without packing
+# 3. End-to-end training after splitting run_pretrain and run_sft
+# 4. Checkpoint state: LR scheduler recovery and RNG serialization
 #
-# 使用方式：
-#   bash tests/test_gpu.sh                    # 跑全部
-#   bash tests/test_gpu.sh --quick            # 只跑快速验证（不含端到端训练）
-#   bash tests/test_gpu.sh --model qwen3/0.6B # 指定模型
+# Usage:
+#   bash tests/test_gpu.sh                    # Run all checks
+#   bash tests/test_gpu.sh --quick            # Skip end-to-end training
+#   bash tests/test_gpu.sh --model qwen3/0.6B # Select a model
 #
-# 前置要求：
-#   - 至少 1 张 GPU
-#   - 已安装 torchtitan + titaninfra
-#   - 如需真实模型测试，需下载 HF 权重
+# Prerequisites:
+#   - At least one GPU
+#   - torchtitan and titaninfra installed
+#   - Downloaded HF weights for tests with real models
 # ==================================================================
 
 set -euo pipefail
@@ -25,32 +25,32 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$PROJECT_DIR"
 
-# 默认参数
+# Defaults
 MODEL="${MODEL:-qwen3/0.6B}"
 NPROC="${NPROC:-1}"
 QUICK=false
 WORK_DIR="${WORK_DIR:-/tmp/titaninfra_gpu_test}"
 
-# 解析命令行参数
+# Parse command-line arguments.
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --quick)      QUICK=true; shift ;;
         --model)      MODEL="$2"; shift 2 ;;
         --nproc)      NPROC="$2"; shift 2 ;;
         --work-dir)   WORK_DIR="$2"; shift 2 ;;
-        *)            echo "未知参数: $1"; exit 1 ;;
+        *)            echo "Unknown argument: $1"; exit 1 ;;
     esac
 done
 
 mkdir -p "$WORK_DIR"
 
 echo "========================================"
-echo "  TitanInfra GPU 测试"
+echo "  TitanInfra GPU tests"
 echo "========================================"
-echo "  模型:     $MODEL"
-echo "  GPU 数:   $NPROC"
-echo "  工作目录: $WORK_DIR"
-echo "  快速模式: $QUICK"
+echo "  Model:       $MODEL"
+echo "  GPUs:        $NPROC"
+echo "  Working dir: $WORK_DIR"
+echo "  Quick mode:  $QUICK"
 echo "========================================"
 echo ""
 
@@ -77,10 +77,10 @@ skip_test() {
 }
 
 # ==================================================================
-# 1. CPU 测试（在 GPU 节点上也能跑，验证基本导入和拆分正确性）
+# 1. CPU checks for imports and module separation (also run on GPU nodes)
 # ==================================================================
 
-echo "--- 1. 基础验证（CPU）---"
+echo "--- 1. Basic checks (CPU) ---"
 
 run_test "import_helpers" \
     "python -c 'from titaninfra.engine._pretrain_helpers import validate_initial_checkpoint, build_pretrain_dataloader, setup_training_hooks, apply_pretrain_epoch_scheduling, resolve_model_spec, build_torchtitan_trainer_config, log_multi_stream_epoch_estimates; print(\"OK\")'"
@@ -92,23 +92,23 @@ run_test "core_unit_tests" \
     "python -m pytest tests/test_config.py tests/test_resume.py tests/test_checkpoint_fixes.py tests/test_optimizer_utils.py tests/test_extractor_helpers.py -v -x"
 
 # ==================================================================
-# 2. validate_initial_checkpoint 验证zuiho
+# 2. Test validate_initial_checkpoint
 # ==================================================================
 
 echo ""
-echo "--- 2. Checkpoint 验证函数测试 ---"
+echo "--- 2. Checkpoint validation tests ---"
 
 run_test "ckpt_validate_missing_path" \
     "python -c \"
 from types import SimpleNamespace
 from titaninfra.engine._pretrain_helpers import validate_initial_checkpoint
-# 路径不存在应 raise
+# A missing path must raise an exception.
 try:
     validate_initial_checkpoint(SimpleNamespace(
         initial_load_path='/nonexistent/path',
         initial_load_in_hf=True,
     ))
-    exit(1)  # 应该抛异常
+    exit(1)  # Expected an exception.
 except FileNotFoundError:
     print('OK: FileNotFoundError raised')
 \""
@@ -117,7 +117,7 @@ run_test "ckpt_validate_none_path" \
     "python -c \"
 from types import SimpleNamespace
 from titaninfra.engine._pretrain_helpers import validate_initial_checkpoint
-# None 应直接返回
+# None should return immediately.
 validate_initial_checkpoint(SimpleNamespace(
     initial_load_path=None,
     initial_load_in_hf=False,
@@ -126,11 +126,11 @@ print('OK: None path handled')
 \""
 
 # ==================================================================
-# 3. resolve_model_spec 验证
+# 3. Test resolve_model_spec
 # ==================================================================
 
 echo ""
-echo "--- 3. Model Spec 解析测试 ---"
+echo "--- 3. Model spec resolution tests ---"
 
 run_test "resolve_model_spec" \
     "python -c \"
@@ -144,11 +144,11 @@ print(f'OK: model_spec resolved for {mc.name}')
 \""
 
 # ==================================================================
-# 4. build_pretrain_dataloader 验证（3-way 分支）
+# 4. Test all three branches of build_pretrain_dataloader
 # ==================================================================
 
 echo ""
-echo "--- 4. Dataloader 构建测试 ---"
+echo "--- 4. Dataloader construction tests ---"
 
 run_test "build_streaming_dataloader" \
     "python -c \"
@@ -160,20 +160,20 @@ dc = PretrainDataConfig(
     num_workers=0, persistent_workers=False, pin_memory=False, prefetch_factor=None,
     eval_freq=100, eval_steps=10,
 )
-# 验证 build 函数接受 PretrainDataConfig（不需要实际 MDS 数据）
+# Verify that the builder accepts PretrainDataConfig without actual MDS data.
 try:
     dl_cfg, val_cfg = build_pretrain_dataloader(dc)
 except Exception:
-    pass  # validate_streaming_config 可能报错，但函数路由正确即可
+    pass  # validate_streaming_config may fail; only dispatch matters here.
 print('OK: streaming dataloader config path verified')
 \""
 
 # ==================================================================
-# 5. Roundtrip 测试（需要 GPU）
+# 5. Round-trip tests (GPU required)
 # ==================================================================
 
 echo ""
-echo "--- 5. HF Roundtrip 测试（GPU）---"
+echo "--- 5. HF round-trip tests (GPU) ---"
 
 if python -c "import torch; assert torch.cuda.is_available()" 2>/dev/null; then
     run_test "roundtrip_random_init" \
@@ -183,18 +183,18 @@ else
 fi
 
 # ==================================================================
-# 6. 端到端训练验证（需要 GPU，非 --quick 模式）
+# 6. End-to-end training (GPU required; skipped with --quick)
 # ==================================================================
 
 echo ""
-echo "--- 6. 端到端训练验证（GPU）---"
+echo "--- 6. End-to-end training (GPU) ---"
 
 if [ "$QUICK" = true ]; then
     skip_test "e2e_pretrain (--quick mode)"
     skip_test "e2e_sft (--quick mode)"
 elif python -c "import torch; assert torch.cuda.is_available()" 2>/dev/null; then
 
-    # 6.1 Pretrain 端到端（10 步）
+    # 6.1 End-to-end pretraining (10 steps)
     run_test "e2e_pretrain" \
         "torchrun --nproc_per_node=$NPROC --local-ranks-filter 0 --role rank --tee 3 \
          -m titaninfra.trainer \
@@ -207,7 +207,7 @@ elif python -c "import torch; assert torch.cuda.is_available()" 2>/dev/null; the
          --dump-folder $WORK_DIR/dump_pretrain \
          --ckpt-interval 5"
 
-    # 6.2 Pretrain resume 验证（LR 连续性）
+    # 6.2 Verify learning rate continuity when resuming pretraining.
     run_test "e2e_pretrain_resume" \
         "torchrun --nproc_per_node=$NPROC --local-ranks-filter 0 --role rank --tee 3 \
          -m titaninfra.trainer \
@@ -220,7 +220,7 @@ elif python -c "import torch; assert torch.cuda.is_available()" 2>/dev/null; the
          --dump-folder $WORK_DIR/dump_pretrain \
          --ckpt-interval 5"
 
-    # 6.3 SFT 端到端（需要数据文件，跳过如果没有）
+    # 6.3 End-to-end SFT (skip if the data file is missing)
     if [ -f "$WORK_DIR/sft_data.parquet" ]; then
         run_test "e2e_sft" \
             "torchrun --nproc_per_node=$NPROC --local-ranks-filter 0 --role rank --tee 3 \
@@ -243,23 +243,23 @@ else
 fi
 
 # ==================================================================
-# 7. Config 新增字段验证
+# 7. Verify new configuration fields
 # ==================================================================
 
 echo ""
-echo "--- 7. Config 新增字段验证 ---"
+echo "--- 7. New configuration fields ---"
 
 run_test "config_async_checkpoint" \
     "python -c \"
 from titaninfra.config.train import PretrainConfig, SFTConfig
-# 默认值
+# Default values
 pc = PretrainConfig()
 assert pc.async_checkpoint == 'disabled'
 assert pc.export_hf_at_end is False
 assert pc.export_dtype == 'float32'
 assert 'lr_scheduler' not in pc.exclude_from_loading
 assert pc.exclude_from_loading == []
-# 自定义值
+# Custom values
 sc = SFTConfig(async_checkpoint='async', export_hf_at_end=True, export_dtype='bfloat16')
 assert sc.async_checkpoint == 'async'
 assert sc.export_hf_at_end is True
@@ -267,22 +267,22 @@ print('OK: all config fields verified')
 \""
 
 # ==================================================================
-# 结果汇总
+# Results summary
 # ==================================================================
 
 echo ""
 echo "========================================"
-echo "  测试结果"
+echo "  Test results"
 echo "========================================"
 echo "  PASS: $PASS"
 echo "  FAIL: $FAIL"
 echo "  SKIP: $SKIP"
-echo "  日志: $WORK_DIR/"
+echo "  Logs: $WORK_DIR/"
 echo "========================================"
 
 if [ "$FAIL" -gt 0 ]; then
     echo ""
-    echo "失败的测试日志："
+    echo "Failed test logs:"
     for log in "$WORK_DIR"/*.log; do
         if [ -f "$log" ]; then
             name=$(basename "$log" .log)

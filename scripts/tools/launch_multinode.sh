@@ -1,75 +1,75 @@
 #!/bin/bash
-# 多节点 torchrun 启动脚本（JoyBuilder 集群）
+# Multi-node torchrun launcher for JoyBuilder clusters
 #
-# 用法：
-#   bash scripts/tools/launch_multinode.sh <train_script.py> [其他参数]
+# Usage:
+#   bash scripts/tools/launch_multinode.sh <train_script.py> [additional arguments]
 #   bash scripts/tools/launch_multinode.sh scripts/train/pretrain_qwen3_30b_2node16gpu.py
 #
-# 容错开关：
-#   ELASTIC=1 (默认)  启用容错：c10d rendezvous + 自动重启
-#   ELASTIC=0          禁用容错：static rendezvous，快速启动，无自动重启
+# Fault tolerance:
+#   ELASTIC=1 (default)  Use c10d rendezvous and restart automatically.
+#   ELASTIC=0            Use static rendezvous for faster startup without restarts.
 #
-# 调试开关：
-#   DEBUG=0 (默认)  生产模式：CUDA 异步、无分布式日志、NCCL WARN、最高吞吐
-#   DEBUG=1          调试模式：CUDA 同步（栈精确但 TPS 大幅下降）、分布式 INFO、NCCL INFO
+# Debugging:
+#   DEBUG=0 (default)  Maximize throughput: async CUDA, no distributed logs, NCCL WARN.
+#   DEBUG=1            Sync CUDA for precise stacks at much lower TPS; distributed and NCCL logs at INFO.
 #
-# 容错参数（仅 ELASTIC=1 时生效）：
-#   MAX_RESTARTS=5    bash scripts/tools/launch_multinode.sh ...   # 覆盖默认 3 次
-#   RDZV_PORT=29400   bash scripts/tools/launch_multinode.sh ...   # 覆盖 rendezvous 端口
-#   JOB_ID=my_job_123 bash scripts/tools/launch_multinode.sh ...   # 自定义 job ID
+# Fault tolerance options (ELASTIC=1 only):
+#   MAX_RESTARTS=5    bash scripts/tools/launch_multinode.sh ...   # Override the default of 3 restarts
+#   RDZV_PORT=29400   bash scripts/tools/launch_multinode.sh ...   # Override the rendezvous port
+#   JOB_ID=my_job_123 bash scripts/tools/launch_multinode.sh ...   # Set a custom job ID
 #
-# JoyBuilder 会自动注入以下环境变量：
-#   PET_NNODES          - 总节点数
-#   PET_NODE_RANK       - 当前节点 rank（0 = master）
-#   PET_MASTER_ADDR     - master 节点 IP 地址
-#   PET_MASTER_PORT     - master 节点端口
-#   PET_NPROC_PER_NODE  - 每节点进程数（通常等于 GPU 数）
-#   CHOGORI_VGPU        - 当前节点 GPU 数（备用）
+# JoyBuilder sets these environment variables:
+#   PET_NNODES          - Total node count
+#   PET_NODE_RANK       - Rank of this node (0 = master)
+#   PET_MASTER_ADDR     - Master IP address
+#   PET_MASTER_PORT     - Master port
+#   PET_NPROC_PER_NODE  - Processes per node (usually one per GPU)
+#   CHOGORI_VGPU        - GPU count on this node (fallback)
 
 set -euo pipefail
 
 # ─────────────────────────────────────────────
-# 0. 解析训练脚本参数
+# 0. Parse training script arguments
 # ─────────────────────────────────────────────
 if [[ $# -lt 1 ]]; then
-    echo "用法: bash $0 <train_script.py> [其他参数]"
-    echo "例:   bash $0 scripts/train/pretrain_qwen3_30b_2node16gpu.py"
+    echo "Usage: bash $0 <train_script.py> [additional arguments]"
+    echo "Example:   bash $0 scripts/train/pretrain_qwen3_30b_2node16gpu.py"
     exit 1
 fi
 
 TRAIN_SCRIPT="$1"
-shift  # 剩余 "$@" 传给 Python 脚本
+shift  # Forward the remaining "$@" to the Python script.
 
 if [[ ! -f "$TRAIN_SCRIPT" ]]; then
-    echo "[error] 训练脚本不存在: ${TRAIN_SCRIPT}"
+    echo "[error] Training script not found: ${TRAIN_SCRIPT}"
     exit 1
 fi
 
 # ─────────────────────────────────────────────
-# 1. 读取 JoyBuilder 平台环境变量
+# 1. Read the JoyBuilder environment
 # ─────────────────────────────────────────────
 NNODES="${PET_NNODES:-1}"
 NODE_RANK="${PET_NODE_RANK:-0}"
 MASTER_ADDR="${PET_MASTER_ADDR:-127.0.0.1}"
-MASTER_PORT="${PET_MASTER_PORT:-${MASTER_PORT:-29500}}"           # 优先使用平台注入的端口
-NPROC_PER_NODE="${PET_NPROC_PER_NODE:-${CHOGORI_VGPU:-${NPROC_PER_NODE:-8}}}"  # 优先使用平台注入的 GPU 数
+MASTER_PORT="${PET_MASTER_PORT:-${MASTER_PORT:-29500}}"           # Prefer the platform-provided port.
+NPROC_PER_NODE="${PET_NPROC_PER_NODE:-${CHOGORI_VGPU:-${NPROC_PER_NODE:-8}}}"  # Prefer the platform-provided GPU count.
 
 echo "[launch] nnodes=${NNODES}  node_rank=${NODE_RANK}  master=${MASTER_ADDR}:${MASTER_PORT}"
 
 # ─────────────────────────────────────────────
-# 2. 容错配置
+# 2. Configure fault tolerance
 #
-#    ELASTIC=1（默认）：c10d rendezvous + 自动重启
-#      - Worker 失败检测（心跳 + monitor_interval 轮询）
-#      - 全员自动重启（max_restarts 次机会）
-#      - 环境变量 TORCHELASTIC_RESTART_COUNT 供训练脚本
-#        判断是否在重启中（> 0 → 从 checkpoint 恢复）
-#      - 与 torchft（per-step quorum）互补：torchrun 负责
-#        进程级 cold restart，torchft 负责 replica 级热替换。
+#    ELASTIC=1 (default): c10d rendezvous with automatic restarts
+#      - Detect worker failures via heartbeats and polling at monitor_interval.
+#      - Restart all workers together up to max_restarts times.
+#      - Training scripts can check TORCHELASTIC_RESTART_COUNT and resume
+#        from a checkpoint when the count is positive.
+#      - This complements the per-step quorum in torchft: torchrun cold-restarts
+#        processes while torchft replaces replicas on the fly.
 #
-#    ELASTIC=0：static rendezvous，无自动重启
-#      - 启动更快（无心跳/rendezvous 开销）
-#      - 适合调试、短任务、或外部容错（如 JoyBuilder 重调度）
+#    ELASTIC=0: static rendezvous without automatic restarts
+#      - Start faster without heartbeat or dynamic rendezvous overhead.
+#      - Useful for debugging, short runs, or external recovery such as JoyBuilder rescheduling.
 # ─────────────────────────────────────────────
 ELASTIC="${ELASTIC:-1}"
 DEBUG="${DEBUG:-0}"
@@ -77,17 +77,17 @@ DEBUG="${DEBUG:-0}"
 if [[ "$ELASTIC" == "1" ]]; then
     MAX_RESTARTS="${MAX_RESTARTS:-3}"
 
-    # Rendezvous 端口（独立于 MASTER_PORT，避免 c10d store 和 NCCL init 端口冲突）
+    # Use a separate port so the c10d store and NCCL initialization do not compete for MASTER_PORT.
     RDZV_PORT="${RDZV_PORT:-29400}"
 
-    # Job ID：唯一标识本次训练任务，防止多 job 混用同一 rendezvous
-    # 从 MASTER_ADDR 提取 job 名（所有节点一致），不能用 date（各节点启动时间不同 → ID 不同 → 组网失败）
+    # A unique job ID prevents unrelated jobs from joining the same rendezvous.
+    # Derive it from the shared MASTER_ADDR. Timestamps can differ across nodes and break rendezvous.
     if [[ -z "${JOB_ID:-}" ]]; then
         SCRIPT_BASENAME=$(basename "${TRAIN_SCRIPT}" .py)
         JOB_ID="${SCRIPT_BASENAME}_${MASTER_ADDR%%:*}"
     fi
 
-    # Rendezvous 超时配置（通过 --rdzv-conf 传递给 c10d 后端）
+    # Pass rendezvous timeouts to c10d via --rdzv-conf.
     RDZV_JOIN_TIMEOUT="${RDZV_JOIN_TIMEOUT:-900}"
     RDZV_LAST_CALL_TIMEOUT="${RDZV_LAST_CALL_TIMEOUT:-30}"
     RDZV_KEEP_ALIVE_INTERVAL="${RDZV_KEEP_ALIVE_INTERVAL:-5}"
@@ -95,15 +95,15 @@ if [[ "$ELASTIC" == "1" ]]; then
 
     MONITOR_INTERVAL="${MONITOR_INTERVAL:-5}"
 
-    echo "[launch] 容错: ELASTIC=1, max_restarts=${MAX_RESTARTS}, rdzv_backend=c10d, rdzv_port=${RDZV_PORT}, job_id=${JOB_ID}"
+    echo "[launch] Fault tolerance: ELASTIC=1, max_restarts=${MAX_RESTARTS}, rdzv_backend=c10d, rdzv_port=${RDZV_PORT}, job_id=${JOB_ID}"
 else
-    echo "[launch] 容错: ELASTIC=0 (禁用), rdzv_backend=static"
+    echo "[launch] Fault tolerance: ELASTIC=0 (disabled), rdzv_backend=static"
 fi
 
 # ─────────────────────────────────────────────
-# 3. InfiniBand GID 索引（RoCE v2）
-#    运维确认值：GID_INDEX=1
-#    show_gids 自动检测作为保险，回退值改为运维确认的 1
+# 3. InfiniBand GID index (RoCE v2)
+#    Operations confirmed GID_INDEX=1.
+#    Probe with show_gids and fall back to the confirmed index.
 # ─────────────────────────────────────────────
 detect_gid_index() {
     if command -v show_gids &>/dev/null; then
@@ -122,112 +122,112 @@ detect_gid_index() {
             fi
         done <<< "$output"
     fi
-    echo "1"  # 运维确认回退值（原为 3）
+    echo "1"  # Operations confirmed 1 as the fallback (previously 3).
 }
 
 NCCL_IB_GID_INDEX=$(detect_gid_index)
 echo "[launch] NCCL_IB_GID_INDEX=${NCCL_IB_GID_INDEX}"
 
 # ─────────────────────────────────────────────
-# 4. NCCL 环境变量（基于 JoyBuilder 运维文档 + Megatron 参考配置）
+# 4. NCCL settings based on JoyBuilder operations guidance and the Megatron reference config
 # ─────────────────────────────────────────────
 
-# ── IB 核心配置 ──────────────────────────────
-# 运维指定：8块 GDR 专用 HCA（每 GPU 对应一块，充分利用多 HCA 带宽）
+# Core IB settings
+# Operations specifies eight dedicated GDR HCAs, one per GPU, to use the full aggregate bandwidth.
 export NCCL_IB_HCA=mlx5_gdr_0,mlx5_gdr_1,mlx5_gdr_2,mlx5_gdr_3,mlx5_gdr_4,mlx5_gdr_5,mlx5_gdr_6,mlx5_gdr_7
-export NCCL_IB_GID_INDEX="${NCCL_IB_GID_INDEX}"   # 运维确认值：1
-export NCCL_IB_TC=136                              # QoS 流量分类（与交换机配置匹配）
-export NCCL_IB_SL=0                                # 服务级别
-export NCCL_IB_TIMEOUT=22                          # IB 超时（2^22 × 4.096μs ≈ 17s）
-export NCCL_IB_RETRY_CNT=7                         # 重试次数
-export NCCL_IB_QPS_PER_CONNECTION=8                # 每连接 8 个 QP，提升多 HCA 并发带宽
-export NCCL_IB_DISABLE="${NCCL_IB_DISABLE:-0}"     # 诊断开关：设为 1 强制走 TCP
+export NCCL_IB_GID_INDEX="${NCCL_IB_GID_INDEX}"   # Operations confirmed index 1.
+export NCCL_IB_TC=136                              # QoS traffic class matching the switch configuration
+export NCCL_IB_SL=0                                # Service level
+export NCCL_IB_TIMEOUT=22                          # IB timeout (2^22 x 4.096 microseconds, about 17 s)
+export NCCL_IB_RETRY_CNT=7                         # Retry count
+export NCCL_IB_QPS_PER_CONNECTION=8                # Eight QPs per connection improve concurrent throughput across HCAs.
+export NCCL_IB_DISABLE="${NCCL_IB_DISABLE:-0}"     # Set to 1 to force TCP for diagnostics.
 
-# ── 多 HCA 路由 ──────────────────────────────
-export NCCL_CROSS_NIC=1                            # 允许跨 NIC 路由（8 HCA 场景必须）
-export NCCL_PXN_DISABLE=0                          # 启用 PXN（GPUDirect RDMA via NVLink+IB）
-export NCCL_NET_GDR_LEVEL=2                        # GPU Direct RDMA 读+写
+# Multi-HCA routing
+export NCCL_CROSS_NIC=1                            # Allow cross-NIC routing (required with eight HCAs).
+export NCCL_PXN_DISABLE=0                          # Enable PXN (GPUDirect RDMA over NVLink and IB).
+export NCCL_NET_GDR_LEVEL=2                        # GPUDirect RDMA reads and writes
 
-# ── 超时配置 ─────────────────────────────────
-# NCCL_TIMEOUT：NCCL 层集合通信超时（30 min），上次训练 4 分钟超时的根因
+# Timeouts
+# NCCL_TIMEOUT: set the collective timeout to 30 min after a previous run timed out at 4 min.
 export NCCL_TIMEOUT=1800
-# TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC：PyTorch watchdog 心跳超时
-# 容错模式下从 1h 缩短到 30min，让 watchdog 更快触发 worker 退出 → torchrun 检测失败 → 全员重启
-# 非容错模式保持 1h 默认值，减少误杀
+# TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC controls the PyTorch watchdog heartbeat timeout.
+# In elastic mode, cut it from 1 h to 30 min so torchrun detects worker exits and restarts the group sooner.
+# Otherwise keep the 1 h default to avoid premature termination.
 if [[ "$ELASTIC" == "1" ]]; then
     export TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC="${TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC:-1800}"
 else
     export TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC="${TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC:-3600}"
 fi
 
-# ── Socket/TCP 回退配置 ───────────────────────
+# Socket/TCP fallback
 export NCCL_SOCKET_IFNAME=eth0
-export NCCL_SOCKET_NTHREADS=8                      # socket 线程数（提升 TCP 回退性能）
+export NCCL_SOCKET_NTHREADS=8                      # More socket threads improve TCP fallback throughput.
 
-# ── 其他 ─────────────────────────────────────
-export NCCL_NVLS_ENABLE=0                          # 禁用 NVLS（RoCE 环境不可用）
-# NCCL_DEBUG: DEBUG=1 → INFO（打印连接建立+路由），DEBUG=0 → WARN（只报错误）
+# Other settings
+export NCCL_NVLS_ENABLE=0                          # Disable NVLS, which is unavailable on RoCE.
+# NCCL_DEBUG: DEBUG=1 logs connections and routes at INFO; DEBUG=0 uses WARN.
 if [[ "$DEBUG" == "1" ]]; then
     export NCCL_DEBUG="${NCCL_DEBUG:-INFO}"
 else
     export NCCL_DEBUG="${NCCL_DEBUG:-WARN}"
 fi
 
-# 存储分两类（按数据特性，不可混）：
-#   LOCAL_CACHE_ROOT（/dev/shm 节点本地 tmpfs）：Triton/inductor 编译缓存 + TMPDIR
-#     （MosaicML filelock）+ HF。这些要「本地文件系统原子性 + 每节点独立」——放 NFS
-#     会因写读传播延迟触发 .so/.source 找不到的竞态崩溃（实测 rank3/rank7 崩在此）。
-#     可重建、几百 MB，tmpfs 装得下；submit 回收即销无所谓。
-#   训练输出（checkpoint/wandb/torchrun 日志）由各 recipe 自行配置 DUMP_FOLDER /
-#     TORCHRUN_LOG_DIR，指向 NFS 持久盘。launch 脚本不管输出路径。
+# Keep local caches separate from persistent training output:
+#   LOCAL_CACHE_ROOT (node-local tmpfs on /dev/shm) holds Triton and Inductor builds,
+#   TMPDIR (MosaicML locks), and HF caches. These need atomic local operations and node isolation.
+#   NFS propagation delays caused ranks 3 and 7 to crash on missing .so and .source files.
+#   The caches fit in a few hundred MB of tmpfs and can be rebuilt after job teardown.
+#   Each recipe sets DUMP_FOLDER and TORCHRUN_LOG_DIR on persistent NFS for checkpoints,
+#   wandb, and torchrun logs. The launcher leaves output paths to the recipe.
 LOCAL_CACHE_ROOT="${LOCAL_CACHE_ROOT:-/dev/shm/refmoe_pretrain_cache}"
 
-# ── 调试模式（CUDA/分布式日志）──────────────────
-# DEBUG 变量在上方与 ELASTIC 一起声明（NCCL_DEBUG 条件需要提前引用）。
-# ⚠ TORCH_DISTRIBUTED_DEBUG 绝不能用 DETAIL——ProcessGroupWrapper 包裹 torchtitan
-#   DataLoader 的 fake backend → 启动即崩（见 Known Issues）。
+# Debug mode (CUDA and distributed logging)
+# DEBUG is set alongside ELASTIC above because NCCL_DEBUG depends on it.
+# Never set TORCH_DISTRIBUTED_DEBUG to DETAIL: ProcessGroupWrapper wraps the fake
+# backend of the torchtitan DataLoader and crashes at startup (see Known Issues).
 
 if [[ "$DEBUG" == "1" ]]; then
     export CUDA_LAUNCH_BLOCKING="${CUDA_LAUNCH_BLOCKING:-1}"
     export TORCH_DISTRIBUTED_DEBUG="${TORCH_DISTRIBUTED_DEBUG:-INFO}"
     export TORCH_SHOW_CPP_STACKTRACES="${TORCH_SHOW_CPP_STACKTRACES:-1}"
-    echo "[launch] 调试模式: DEBUG=1 (CUDA_LAUNCH_BLOCKING=1, DISTRIBUTED_DEBUG=INFO, CPP_STACKTRACES=1)"
+    echo "[launch] Debug mode: DEBUG=1 (CUDA_LAUNCH_BLOCKING=1, DISTRIBUTED_DEBUG=INFO, CPP_STACKTRACES=1)"
 else
     export CUDA_LAUNCH_BLOCKING="${CUDA_LAUNCH_BLOCKING:-0}"
     export TORCH_DISTRIBUTED_DEBUG="${TORCH_DISTRIBUTED_DEBUG:-OFF}"
     export TORCH_SHOW_CPP_STACKTRACES="${TORCH_SHOW_CPP_STACKTRACES:-0}"
 fi
 
-# ── CUDA 配置 ─────────────────────────────────
-export CUDA_DEVICE_MAX_CONNECTIONS=32              # MoE 多 stream 并发（Megatron 推荐值）
+# CUDA settings
+export CUDA_DEVICE_MAX_CONNECTIONS=32              # Concurrent MoE streams (Megatron recommendation)
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
-# ── 缓存重定向（shell 层，torchrun/torchelastic/NCCL/MosaicML 全继承）──────
-# GPU 节点 /tmp 在 ~50G root overlay 上：Triton/inductor 编译产物、HF 下载、
-# MosaicML shard filelock（streaming 用 tempfile.gettempdir() 定位）、torchelastic
-# error_file 都默认写 /tmp → [Errno 28] No space left on device 撑爆。
-# 重定向到 LOCAL_CACHE_ROOT（/dev/shm 节点本地 tmpfs）——这些缓存要本地原子性 +
-# 每节点独立，绝不能放 NFS（NFS 写读传播延迟会让 .so/.source 找不到而崩）。
-# shell 层 export 比训练脚本 Python 顶层更早生效——torchrun 本身和 rendezvous
-# 在 import 训练脚本前就用 /tmp，必须在这里就改掉。
+# Export cache paths for torchrun, torchelastic, NCCL, and MosaicML.
+# On GPU nodes, /tmp shares the roughly 50 GB root overlay. Triton and Inductor builds,
+# HF downloads, MosaicML shard locks (streaming uses tempfile.gettempdir()), and the
+# torchelastic error_file can fill it and trigger [Errno 28] No space left on device.
+# Redirect them to LOCAL_CACHE_ROOT on node-local /dev/shm for atomic access and isolation.
+# NFS propagation delays can cause crashes when readers cannot see .so or .source files.
+# Export these paths in the shell because torchrun and rendezvous use /tmp before
+# Python imports the training script.
 export TMPDIR="${LOCAL_CACHE_ROOT}/tmp"
 export TORCHINDUCTOR_CACHE_DIR="${LOCAL_CACHE_ROOT}/inductor"
 export TRITON_CACHE_DIR="${LOCAL_CACHE_ROOT}/triton"
 export HF_HOME="${LOCAL_CACHE_ROOT}/hf"
 mkdir -p "$TMPDIR" "$TORCHINDUCTOR_CACHE_DIR" "$TRITON_CACHE_DIR" "$HF_HOME"
-echo "[launch] 本地缓存（编译/filelock/HF）→ ${LOCAL_CACHE_ROOT}（/dev/shm 节点本地，避 NFS 竞态）"
+echo "[launch] Local cache (builds/file locks/HF) → ${LOCAL_CACHE_ROOT} (node-local /dev/shm avoids NFS races)"
 
-# PyTorch 2.11 回归（pytorch#179597）：DeviceMesh 在 2.11 改为 opaque 类型后，flattened
-# mesh（HSDP dp_replicate×dp_shard + EP）的 root↔child 双向引用形成循环，FxGraphCache
-# 用 fast-mode pickle 序列化 cache key 时报 "can't pickle cyclic objects" → 每次编译刷屏
-# 8×warning + cache miss。反正 pickle 失败=本来就没缓存，直接关掉 FX graph 磁盘缓存：
-# 消除 log spam + 省去无用 pickle 尝试，缓存状态与现在等价（都没缓存）。
-# 注：只关 FX graph 缓存，不影响 Triton kernel 缓存（TRITON_CACHE_DIR 仍工作）。
-# 根治需 cherry-pick pytorch#180422 或升级到含该 fix 的版本。
+# PyTorch 2.11 regression (pytorch#179597): DeviceMesh became opaque. Flattened meshes
+# (HSDP dp_replicate x dp_shard plus EP) have cyclic root-child references. FxGraphCache
+# uses fast-mode pickle for cache keys and reports "can't pickle cyclic objects",
+# causing eight warnings and a cache miss per compilation. Disable the FX graph disk cache
+# to skip redundant serialization and warnings; the failed entries were never cached.
+# The Triton kernel cache (TRITON_CACHE_DIR) remains active.
+# For a permanent fix, cherry-pick pytorch#180422 or upgrade to a version containing it.
 export TORCHINDUCTOR_FX_GRAPH_CACHE="${TORCHINDUCTOR_FX_GRAPH_CACHE:-0}"
 
-# 清理上次任务残留（submit 模式无法手动 ssh 清理，必须自动化）：
-# /tmp 里历史 Triton/MosaicML filelock/torchelastic 垃圾 + 本次 TMPDIR 旧 filelock。
+# Submitted jobs lack interactive SSH access, so remove stale files automatically:
+# Triton, MosaicML locks, and torchelastic files in /tmp, plus old locks in TMPDIR.
 rm -rf /tmp/torchinductor_* /tmp/triton_* /tmp/*_cache_filelock \
        /tmp/torchelastic_* 2>/dev/null || true
 rm -rf "${TMPDIR:?}"/*_cache_filelock 2>/dev/null || true
@@ -235,96 +235,96 @@ rm -rf "${TMPDIR:?}"/*_cache_filelock 2>/dev/null || true
 echo "[launch] NCCL_IB_HCA=${NCCL_IB_HCA}"
 
 # ─────────────────────────────────────────────
-# 5. 预检查（各节点均执行）
+# 5. Run preflight checks on every node
 # ─────────────────────────────────────────────
 
-# 5a. 清理 MosaicML StreamingDataset 残留共享内存
-#     上次训练异常退出时 /dev/shm/ 中的 segment 不会自动清理，
-#     导致下次启动 FileExistsError 或 barrier 超时（跨节点尤甚）。
+# 5a. Remove stale MosaicML StreamingDataset shared memory.
+#     An abnormal exit can leave segments in /dev/shm, causing FileExistsError
+#     or barrier timeouts on the next run, especially across nodes.
 shm_stale=$(find /dev/shm -maxdepth 1 -name '*_locals' -o -name '*_cache_usage' 2>/dev/null | head -20)
 if [[ -n "$shm_stale" ]]; then
-    echo "[clean] 清理 MosaicML 残留共享内存:"
+    echo "[clean] Removing stale MosaicML shared memory:"
     echo "$shm_stale" | head -5
     find /dev/shm -maxdepth 1 \( -name '*_locals' -o -name '*_cache_usage' \) -delete 2>/dev/null || true
-    echo "[clean] 已清理"
+    echo "[clean] Cleanup complete"
 else
-    echo "[check] /dev/shm 无残留共享内存"
+    echo "[check] No stale shared memory in /dev/shm"
 fi
 
-# 5b. 清理残留 torchrun 进程（重启场景下尤其重要）
+# 5b. Remove stale torchrun processes, especially on restart.
 ZOMBIE_PROCS=$(ps aux | grep -E '[t]orchrun|[t]orch.distributed.run' | grep -v $$ || true)
 if [[ -n "$ZOMBIE_PROCS" ]]; then
-    echo "[clean] 发现残留 torchrun 进程:"
+    echo "[clean] Found stale torchrun processes:"
     echo "$ZOMBIE_PROCS" | head -5
     pkill -f 'torchrun|torch.distributed.run' 2>/dev/null || true
     sleep 2
-    echo "[clean] 已清理"
+    echo "[clean] Cleanup complete"
 else
-    echo "[check] 无残留 torchrun 进程"
+    echo "[check] No stale torchrun processes"
 fi
 
-# 5c. IB 端口状态检查
+# 5c. Check IB port status.
 if command -v ibstat &>/dev/null; then
     if ! ibstat 2>/dev/null | grep -q "State: Active"; then
-        echo "[warn]  未检测到 Active 状态的 IB 端口，跨节点通信可能降速或失败"
+        echo "[warn]  No active IB ports detected; inter-node communication may slow down or fail"
     else
-        echo "[check] IB 端口状态正常"
+        echo "[check] IB port status OK"
     fi
 fi
 
-# 5d. Worker 节点检查 master 可达性
+# 5d. Check master connectivity from worker nodes.
 if [[ "$NODE_RANK" != "0" ]]; then
     if command -v nc &>/dev/null; then
         if nc -z -w5 "${MASTER_ADDR}" "${MASTER_PORT}" 2>/dev/null; then
-            echo "[check] master ${MASTER_ADDR}:${MASTER_PORT} 可达"
+            echo "[check] Master ${MASTER_ADDR}:${MASTER_PORT} is reachable"
         else
-            echo "[warn]  master ${MASTER_ADDR}:${MASTER_PORT} 暂不可达（可能还未就绪，torchrun 会重试）"
+            echo "[warn]  Master ${MASTER_ADDR}:${MASTER_PORT} is unreachable (may still be starting; torchrun will retry)"
         fi
     fi
 fi
 
-# 5e. Master 节点检查端口是否被占用
+# 5e. Check port availability on the master.
 if [[ "$NODE_RANK" == "0" ]]; then
     CHECK_PORTS=("${MASTER_PORT}")
     [[ "$ELASTIC" == "1" ]] && CHECK_PORTS+=("${RDZV_PORT}")
     for check_port in "${CHECK_PORTS[@]}"; do
         if command -v ss &>/dev/null; then
             if ss -tlnp 2>/dev/null | grep -q ":${check_port} "; then
-                echo "[error] 端口 ${check_port} 已被占用，请修改后重试"
+                echo "[error] Port ${check_port} is already in use; choose another port and retry"
                 exit 1
             fi
         fi
     done
     if [[ "$ELASTIC" == "1" ]]; then
-        echo "[check] 端口 ${MASTER_PORT}（master）和 ${RDZV_PORT}（rendezvous）可用"
+        echo "[check] Ports ${MASTER_PORT} (master) and ${RDZV_PORT} (rendezvous) are available"
     else
-        echo "[check] 端口 ${MASTER_PORT}（master）可用"
+        echo "[check] Port ${MASTER_PORT} (master) is available"
     fi
 fi
 
 # ─────────────────────────────────────────────
-# 6. 启动 torchrun
+# 6. Launch torchrun
 # ─────────────────────────────────────────────
-# 日志策略：
-#   --local-ranks-filter=0 → 只让 rank0 刷屏幕，避免 16 rank 刷屏（始终启用）。
-#   --tee=3 + --log-dir    → 全 rank stdout+stderr 落盘 NFS（仅 DEBUG=1 启用）。
-#     生产模式不落盘：省 NFS I/O + 避免磁盘占用累积；出问题时 DEBUG=1 重跑即可。
-#     落盘目录必须在 NFS（持久共享盘），不能落 /dev/shm 或 $TMPDIR（节点本地 tmpfs，
-#     job 结束即清空，崩溃后捞不到真凶栈）。
+# Logging policy:
+#   --local-ranks-filter=0 always limits console output to local rank 0 to avoid interleaving 16 ranks.
+#   --tee=3 + --log-dir persist stdout and stderr from every rank on NFS only with DEBUG=1.
+#     Skip file logging in production to save NFS bandwidth and space. Rerun with DEBUG=1 to diagnose failures.
+#     Use persistent shared NFS for logs. Node-local tmpfs (/dev/shm or $TMPDIR) is cleared
+#     when the job ends, taking crash traces with it.
 if [[ "$DEBUG" == "1" ]]; then
     if [[ -z "${TORCHRUN_LOG_DIR:-}" ]]; then
-        echo "[error] DEBUG=1 需要设置 TORCHRUN_LOG_DIR（NFS 持久盘路径）用于日志落盘"
+        echo "[error] DEBUG=1 requires TORCHRUN_LOG_DIR on persistent NFS for log files"
         exit 1
     fi
     LOG_DIR="${TORCHRUN_LOG_DIR}"
     mkdir -p "${LOG_DIR}"
-    echo "[launch] torchrun 日志落盘（DEBUG=1，全 rank stdout+stderr）: ${LOG_DIR}"
+    echo "[launch] Saving torchrun logs (DEBUG=1, stdout+stderr from all ranks): ${LOG_DIR}"
     LOG_ARGS="--local-ranks-filter=0 --tee=3 --log-dir=${LOG_DIR}"
 else
     LOG_ARGS="--local-ranks-filter=0"
 fi
 
-echo "[launch] 启动训练: ${TRAIN_SCRIPT}"
+echo "[launch] Starting training: ${TRAIN_SCRIPT}"
 
 if [[ "$ELASTIC" == "1" ]]; then
     echo "[launch] torchrun --nnodes=${NNODES} --nproc_per_node=${NPROC_PER_NODE}"
