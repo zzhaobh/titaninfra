@@ -29,6 +29,7 @@ def prepare(root):
 def train(root):
     import torch  # noqa: F401
     import torch_npu  # noqa: F401
+
     from titaninfra import ModelConfig, StreamConfig, TrainConfig, Trainer
 
     model = ModelConfig(
