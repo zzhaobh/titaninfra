@@ -63,7 +63,7 @@ rl_result = RLTrainer(rl_config, hf_ckpt_path="/exports/sft-hf").run()
 pretrain → SFT → RL 之间流转——需要时还能回到上一阶段再来一轮——全程
 不离开框架。
 
-## 一套 API 定义 Pretrain、SFT、CPT 和 RL
+## 一套 API 定义 Pretrain、SFT 和 CPT，并扩展到 RL
 
 我们的核心易用性目标是：**设计训练流程就像设计数据流程一样自然。**
 运行时和模型资产准备好之后，你可以保留同一份 `ModelConfig`、分布式策略、
@@ -124,7 +124,7 @@ checkpoint 格式。Recipe 需要时，仍应提供初始 HF 权重或 resume ch
 | **可靠性** | DCP checkpoint 与 committed-barrier resume——新进程恢复模型/optimizer/scheduler/RNG/policy version/数据游标，向每个 replica 重放权重，通过 born-fresh 探针后继续训练，accepted/excluded/pending 计数闭包。固定 held-out 评估在不接触训练数据的情况下追踪 reward。 |
 | **可观测性** | pretrain/SFT/CPT/RL 统一 run 日志，指标导出 JSONL/TensorBoard/offline W&B，opt-in 资源健康（GPU/allocator/vLLM serving），checkpoint 进度心跳。 |
 
-已在 **Kimi-VL-A3B（16B MoE）、4×H20** 上完成端到端验证：数学 GRPO 在固定
+已在 **Kimi-VL-A3B（16B MoE）、4 GPUs** 上完成端到端验证：数学 GRPO 在固定
 held-out 集上两次 committed update 将 mean reward 从 0.227 提升到 0.391；
 从 step-2 checkpoint 全新进程 resume 通过权重重放、born-fresh 探针、再一次
 committed update 与 checkpoint/held-out 验收（`RESUME_AND_HELDOUT_PASS`）。

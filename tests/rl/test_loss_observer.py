@@ -279,3 +279,43 @@ def test_wrapper_exposes_inner_and_counts_observations():
     assert observer.num_observations == 1
     assert observer.drain()["count"] == 3
     assert observer.num_observations == 0
+
+
+def test_packed_sequences_across_microbatches():
+    from types import SimpleNamespace
+
+    observer = LogprobULPObserver(_FakeInnerLoss())
+    groups = []
+    for seed in (1, 2):
+        groups.append([SimpleNamespace(
+            positions=torch.tensor([0, 1, 2, 3, 0, 1, 0]),
+            padding_mask=torch.tensor([False] * 6 + [True]),
+        )])
+    observer.reset(microbatch_groups=groups)
+    for seed in (1, 2):
+        logits, labels = _logits_labels(7, seed=seed)
+        behavior = _expected_trainer_logprobs(logits, labels) - torch.tensor([0, 2, 99, -2, 0, 1, 99])
+        inputs = _loss_inputs(7, behavior=behavior)
+        inputs["loss_mask"] = torch.tensor([False, True, False, True, False, True, False])
+        observer(logits, labels, **inputs)
+    result = observer.drain()
+    assert result["count"] == 6
+    assert result["sequence"]["count"] == 4
+    assert result["sequence"]["geometric_mask_shadow"]["rejected_count"] == 2
+    assert result["sequence"]["max_abs_log_ratio"]["max"] == pytest.approx(2.0)
+
+
+@pytest.mark.parametrize("chunked", [True, False])
+def test_chunk_or_misaligned_positions_token_only(chunked):
+    from types import SimpleNamespace
+
+    observer = LogprobULPObserver(_FakeInnerLoss())
+    mb = SimpleNamespace(positions=torch.arange(6))
+    observer.reset(microbatch_groups=[[mb]], chunked=chunked)
+    for seed in (1, 2):
+        logits, labels = _logits_labels(3, seed=seed)
+        observer(logits, labels, **_loss_inputs(3, behavior=_expected_trainer_logprobs(logits, labels)))
+    result = observer.drain()
+    assert result["count"] == 6
+    assert "sequence" not in result
+    assert result["sequence_skip_reason"] == ("chunked_loss" if chunked else "microbatch_count_mismatch")

@@ -3,7 +3,7 @@
 Executable contract for the precision comparison the RL trainer needs before
 trusting recomputed logprobs: per *valid* token (``loss_mask``), how far is the
 trainer-side recomputed logprob from the behavior logprob the rollout actually
-sampled with, measured in fp32 ULPs at the behavior value.
+sampled with, measured in fp32 ULPs at the floored behavior magnitude.
 
 Pinned here:
 
@@ -73,7 +73,47 @@ def _one_ulp_above(value: torch.Tensor) -> torch.Tensor:
 
 
 def _require_finite_json(payload: object) -> None:
-    json.dumps(payload)
+    json.dumps(payload, allow_nan=False)
+
+
+def test_near_zero_reference_floor():
+    x = torch.tensor([-1e-8, 0.0, -1.0], dtype=torch.float32)
+    result = logprob_ulp_metrics(x + 0.01, x, x.isfinite())
+    assert result["ulp"]["max"] < 1e8
+    assert result["ulp"]["max"] == pytest.approx(0.01 / fp32_ulp(1e-3))
+    assert result["near_zero_reference_fraction"] == pytest.approx(2 / 3)
+    assert result["ulp_reference_floor"] == 1e-3
+
+
+def test_reference_floor_boundary():
+    x = torch.tensor([-0.0, -0.5, 0.0])
+    result = logprob_ulp_metrics(x + 0.125, x, torch.tensor([True, True, False]), ulp_reference_floor=0.5)
+    assert result["near_zero_reference_fraction"] == 0.5
+    assert result["ulp"]["max"] == 0.125 / fp32_ulp(0.5)
+
+
+@pytest.mark.parametrize("floor", [True, False, None, "0.1", 0, -1, float("nan"), float("inf"), float("-inf")])
+def test_invalid_ulp_reference_floor(floor):
+    x = torch.zeros(1)
+    with pytest.raises(ValueError, match="ulp_reference_floor"):
+        logprob_ulp_metrics(x, x, x.bool(), ulp_reference_floor=floor)
+
+
+@pytest.mark.parametrize("gap,expected", [(0.0, 0.0), (0.1, 0.005170918), (-0.1, 0.004837418)])
+def test_k3_kl_behavior_to_trainer(gap, expected):
+    trainer = torch.tensor([gap], dtype=torch.float32)
+    kl = logprob_ulp_metrics(trainer, torch.zeros_like(trainer), trainer.isfinite())["kl"]
+    assert kl["mean"] == pytest.approx(expected)
+    assert kl["max"] == pytest.approx(expected)
+    assert kl["nonfinite_count"] == 0
+    assert kl["finite_only"] is False
+
+
+def test_k3_overflow_is_json_safe():
+    trainer = torch.tensor([1000.0, 0.0])
+    result = logprob_ulp_metrics(trainer, torch.zeros_like(trainer), trainer.isfinite())
+    assert result["kl"] == {"mean": None, "max": None, "nonfinite_count": 1, "finite_only": True}
+    _require_finite_json(result)
 
 
 def test_exact_matches_report_full_capture():
@@ -156,6 +196,9 @@ def test_empty_mask_returns_none_fields_without_division():
     result = logprob_ulp_metrics(behavior.clone(), behavior, torch.zeros(2, dtype=torch.bool))
 
     assert result["count"] == 0
+    assert result["ulp_reference_floor"] is None
+    assert result["near_zero_reference_fraction"] is None
+    assert result["kl"] == {"mean": None, "max": None, "nonfinite_count": None, "finite_only": None}
     assert result["abs_diff"]["mean"] is None
     assert result["abs_diff"]["max"] is None
     assert result["ulp"]["mean"] is None
@@ -329,3 +372,105 @@ def test_importance_ratio_mean_overflow_is_reported_json_safely():
     assert ratios["nonfinite_count"] == 0
     assert ratios["quantiles_finite_only"] is False
     _require_finite_json(result)
+
+
+def test_uniform_kish_ess():
+    d = torch.zeros(4)
+    result = logprob_ulp_metrics(d, d, d.isfinite())
+    assert result["ess"] == {"ess": 4.0, "fraction": 1.0, "finite_only": False}
+    assert result["tis_shadow"]["ess_after_clip"] == 4.0
+    assert result["tis_shadow"]["ess_fraction_after_clip"] == 1.0
+
+
+def test_dominant_token_kish_ess():
+    d = torch.tensor([1e6, 1e-6]).log()
+    result = logprob_ulp_metrics(d, torch.zeros_like(d), d.isfinite())
+    assert result["ess"]["ess"] == pytest.approx(1.0)
+    assert result["ess"]["fraction"] == pytest.approx(0.5)
+
+
+def test_ess_tis_shadow_hand_calculation():
+    d = torch.tensor([4.0, 0.25]).log()
+    result = logprob_ulp_metrics(d, torch.zeros_like(d), d.isfinite(), sequence_ids=torch.tensor([7, 7]))
+    ess = 18.0625 / 16.0625
+    assert result["ess"]["ess"] == pytest.approx(ess)
+    assert result["ess"]["fraction"] == pytest.approx(ess / 2)
+    assert result["ess"]["finite_only"] is False
+    clipped = 2.25**2 / 4.0625
+    assert result["tis_shadow"] == pytest.approx(
+        {
+            "cap": 2.0,
+            "clip_fraction": 0.5,
+            "mean_weight": 1.125,
+            "ess_after_clip": clipped,
+            "ess_fraction_after_clip": clipped / 2,
+            "nonfinite_input_count": 0,
+        }
+    )
+    assert result["sequence"]["geo_mean_log_ratio"]["mean"] == pytest.approx(0.0)
+    assert result["sequence"]["geometric_mask_shadow"]["rejected_count"] == 0
+
+
+def test_geometric_shadow_cancellation_and_rejection():
+    d = torch.tensor([4.0, 3.0, 0.25, 3.0, float("nan")]).log()
+    result = logprob_ulp_metrics(d, torch.zeros_like(d), d.isfinite(), sequence_ids=torch.tensor([9, 2, 9, 2, -1]))
+    seq = result["sequence"]
+    assert seq["count"] == 2
+    assert seq["geo_mean_log_ratio"] == pytest.approx(
+        {
+            "mean": 0.54930614,
+            "p50": 0.54930614,
+            "p95": 1.04368167,
+            "max_abs": 1.09861229,
+            "min": 0.0,
+        }
+    )
+    assert seq["max_abs_log_ratio"]["max"] == pytest.approx(1.38629436)
+    assert seq["geometric_mask_shadow"] == {
+        "low": 0.5,
+        "high": 2.0,
+        "rejected_count": 1,
+        "rejected_fraction": 0.5,
+    }
+
+
+def test_shadow_overflow_and_underflow():
+    d = torch.tensor([1000.0, 701.0, 701.0])
+    result = logprob_ulp_metrics(d, torch.zeros_like(d), d.isfinite(), tis_cap=3)
+    assert "sequence" not in result
+    assert result["reason"] == "nonfinite_ratio"
+    assert result["ess"] == {"ess": 2.0, "fraction": 2 / 3, "finite_only": True}
+    assert result["tis_shadow"]["nonfinite_input_count"] == 1
+    assert result["tis_shadow"]["mean_weight"] == 3.0
+    assert result["tis_shadow"]["ess_after_clip"] == 3.0
+    assert result["tis_shadow"]["ess_fraction_after_clip"] == 1.0
+    json.dumps(result, allow_nan=False)
+    for gap in (1000.0, -1000.0):
+        result = logprob_ulp_metrics(torch.full_like(d, gap), torch.zeros_like(d), d.isfinite())
+        assert result["ess"]["ess"] is None
+        assert result["ess"]["reason"]
+        json.dumps(result, allow_nan=False)
+
+
+def test_empty_shadow_optional_sequence():
+    x = torch.zeros(2)
+    assert "sequence" not in logprob_ulp_metrics(x, x, x.bool(), sequence_ids=None)
+    result = logprob_ulp_metrics(x, x, x.bool(), sequence_ids=x.long())
+    assert result["ess"]["fraction"] is None
+    assert result["tis_shadow"]["clip_fraction"] is None
+    assert result["sequence"]["count"] == 0
+    assert result["sequence"]["geometric_mask_shadow"]["rejected_fraction"] is None
+
+
+@pytest.mark.parametrize("cap", [True, "2", 1.0, -2, float("nan"), float("inf")])
+def test_invalid_tis_cap(cap):
+    x = torch.zeros(2)
+    with pytest.raises(ValueError, match="tis_cap"):
+        logprob_ulp_metrics(x, x, x.bool(), tis_cap=cap)
+
+
+@pytest.mark.parametrize("ids", [[1, 2], torch.zeros(2), torch.tensor([1]), torch.tensor([[1, 2]])])
+def test_invalid_sequence_ids(ids):
+    x = torch.zeros(2)
+    with pytest.raises(ValueError, match="sequence_ids"):
+        logprob_ulp_metrics(x, x, x.bool(), sequence_ids=ids)

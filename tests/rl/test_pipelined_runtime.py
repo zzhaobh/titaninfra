@@ -15,8 +15,7 @@ Pinned surface:
   :class:`~titaninfra.rl.scheduling.controller.SyncController` (never a pipelined
   instance). The custom ``controller_factory`` test seam is preserved: it is
   called with the same positional services and ``initial_state`` keyword for
-  both schedule kinds, and a pipelined selection never receives a
-  ``schedule`` keyword (the pipeline controller owns no phase table).
+  both schedule kinds, and the physical schedule for pipelines.
 * Bridges: ``prepare_step(samples)`` starts one prepare on the runtime's
   private loop and returns the ``concurrent.futures.Future`` (the facade
   overlaps it with the previous commit's durable wait and awaits it with
@@ -51,6 +50,7 @@ acceptance runs on the GPU dev node outside this public snapshot.
 
 from __future__ import annotations
 
+import asyncio
 import concurrent.futures
 import threading
 
@@ -66,7 +66,7 @@ from tests.rl.test_runtime import (
     _make_seams,
     _with_budgets,
 )
-from titaninfra.rl import DiagnosticsConfig, PipelinedConfig
+from titaninfra.rl import DiagnosticsConfig, PipelinedConfig, ScheduleMode
 from titaninfra.rl.scheduling.controller import (
     ControllerStateError,
     RunState,
@@ -84,6 +84,7 @@ from titaninfra.rl.types import (
     RolloutStatus,
     RubricOutput,
     Sample,
+    WeightVerification,
 )
 
 _GROUP_SIZE = 2
@@ -199,7 +200,65 @@ def test_sync_config_keeps_the_sync_controller_and_never_a_pipelined_one():
     runtime.close()
 
 
-def test_pipelined_controller_factory_receives_no_schedule_kwarg():
+def test_parallel_generator_start_precedes_resume_replay():
+    config = _pipelined_config(generator_gpus=2, colocate_generators=True)
+    evidence = WeightVerification(
+        policy_version=3,
+        previous_policy_version=0,
+        weight_version="3",
+        checksum_count=4,
+        changed=2,
+        unchanged=2,
+        changed_keys=("weight.a", "weight.b"),
+        added=(),
+        removed=(),
+    )
+    seams = _make_seams(
+        config,
+        device_ids=("0", "1"),
+        resume_state=_RESUME_STATE_N3,
+        restore_result=evidence,
+    )
+    _drop_factory(seams)
+    start = seams.generator_actors[0].start.call
+
+    async def delayed_start():
+        result = await start()
+        await asyncio.sleep(0)
+        seams.events.append("first.ready")
+        return result
+
+    seams.generator_actors[0].start.call = delayed_start
+    runtime = _make_runtime(config, seams)
+    try:
+        assert runtime._controller._schedule is ScheduleMode.COLOCATED_SLEEP
+        events = seams.events
+        assert events.index("generator_0.start") < events.index("generator_1.start") < events.index("first.ready")
+        for index in range(2):
+            assert events.index("first.ready") < events.index(f"generator_{index}.pause")
+            assert events.index(f"generator_{index}.pause") < events.index("trainer.publish_weights")
+            assert events.index("trainer.publish_weights") < events.index(f"generator_{index}.restore")
+    finally:
+        runtime.close()
+
+
+def test_generator_start_failure_cancels_peer_and_tears_down_all_meshes():
+    config = _pipelined_config(generator_gpus=2, colocate_generators=True)
+    seams = _make_seams(config, device_ids=("0", "1"), resume_state=_RESUME_STATE_N3)
+    first, second = seams.generator_actors
+    first.start._error = RuntimeError("start failed")
+    second.start._hang = True
+    with pytest.raises(RuntimeError, match="start failed"):
+        _make_runtime(config, seams)
+    assert second.start.cancels == 1
+    assert not seams.trainer_actor.publish_weights.calls
+    for actor in (seams.rollout_actor, first, second, seams.trainer_actor):
+        assert len(actor.close.calls) == 1
+    for mesh in (seams.rollout_mesh, *seams.generator_meshes, seams.trainer_mesh):
+        assert mesh.stop_calls == 1
+
+
+def test_pipelined_controller_factory_receives_physical_schedule():
     config = _pipelined_config()
     captured: dict = {}
     controller = _FakeController([], result=_committed_result(1))
@@ -218,7 +277,7 @@ def test_pipelined_controller_factory_receives_no_schedule_kwarg():
     seams = _make_seams(config)
     seams.kwargs["controller_factory"] = controller_factory
     runtime = _make_runtime(config, seams)
-    assert "schedule" not in captured["kwargs"]
+    assert captured["kwargs"]["schedule"] is ScheduleMode.STATIC_DISJOINT
     assert captured["kwargs"]["initial_state"] == {
         "policy_version": 0,
         "data_cursor": 0,
@@ -507,9 +566,7 @@ def test_custom_controller_factory_receives_the_schedule_max_policy_age():
         seams = _make_seams(config)
         seams.kwargs["controller_factory"] = capture_factory(captured, controller)
         runtime = _make_runtime(config, seams)
-        # The pipelined selection still owns no phase table, and the schedule's
-        # policy-age bound reaches the factory verbatim.
-        assert "schedule" not in captured["kwargs"]
+        assert captured["kwargs"]["schedule"] is ScheduleMode.STATIC_DISJOINT
         assert captured["kwargs"]["max_policy_age"] == expected_age
         runtime.close()
 

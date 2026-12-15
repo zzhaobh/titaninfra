@@ -1034,18 +1034,57 @@ def test_non_finite_exported_tensor_fails_publish_loud_before_yield():
     assert source.consume_last_ulp_metrics() is None
 
 
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), torch.finfo(torch.float32).max])
+def test_nonfinite_tail_aborts_before_component_yield(bad):
+    adapter = FakeKimiAdapter()
+    source = _make_source(adapter=adapter)
+    names = [m.name for m in source.metadata if m.name.startswith("model.layers.0.")]
+    assert len(names) > 1
+    adapter.real_pass_hooks[names[-1]] = lambda t: torch.full_like(t, bad)
+    yielded = []
+    with pytest.raises(ValueError, match=names[-1]):
+        for name, _ in source.iter_full():
+            yielded.append(name)
+    assert set(names).isdisjoint(yielded)
+    assert source._ulp._current is None
+    assert source.consume_last_ulp_metrics() is None
+
+
+def test_replay_validates_wire_and_rolls_back_failed_publish():
+    state = _train_state_dict()
+    adapter = FakeKimiAdapter()
+    source = _make_source(state_dict=state, adapter=adapter)
+    _drain(source)
+    source.consume_last_ulp_metrics()
+    state["norm.weight"].add_(1.0)
+    with pytest.raises(ValueError, match="model.norm.weight"):
+        with source.publish_transaction():
+            _drain(source)
+            adapter.real_pass_hooks["model.norm.weight"] = lambda t: t[:-1]
+            _drain(source)
+    assert source.consume_last_ulp_metrics() is None
+    adapter.real_pass_hooks.clear()
+    with source.publish_transaction():
+        _drain(source)
+        _drain(source)
+    assert state["tok_embeddings.weight"].full_tensor_calls == 5
+    metrics = source.consume_last_ulp_metrics()
+    assert metrics["version"] == 2
+    assert metrics["delta"]["counts"]["master_changed"] == _HIDDEN
+
+
 def test_sampling_failure_fails_publish_loud(monkeypatch):
     """A monitoring/sampling failure is loud, not a silent skip: the pass
     aborts before the yield and no metrics are produced."""
 
-    def _broken(self: object, key: str, shape: tuple[int, ...], numel: int) -> None:
+    def _broken(self, *args, **kwargs):
         raise RuntimeError("injected sampler failure")
 
     monkeypatch.setattr(
         "titaninfra.rl.weights.ulp.UlpPublishMonitor._indices_for", _broken
     )
     source = _make_source()
-    with pytest.raises(RuntimeError, match="injected sampler failure"):
+    with pytest.raises(ValueError, match="injected sampler failure"):
         _drain(source)
     assert source.consume_last_ulp_metrics() is None
 

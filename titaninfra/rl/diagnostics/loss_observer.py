@@ -51,6 +51,8 @@ class LogprobULPObserver:
     def __init__(self, inner: Any) -> None:
         self._inner = inner
         self._pending: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+        self._starts: list[torch.Tensor] | None = None
+        self._skip_reason: str | None = None
         self._drain_count = 0
 
     @property
@@ -139,16 +141,35 @@ class LogprobULPObserver:
             )
         )
 
-    def reset(self) -> None:
-        """Discard observations from an unfinished training attempt."""
+    def reset(self, *, microbatch_groups: list[list[Any]] | None = None, chunked: bool = False) -> None:
+        """Discard unfinished observations and capture rank-local packed boundaries."""
         self._pending = []
+        self._starts = None
+        self._skip_reason = "chunked_loss" if chunked else None
+        if chunked or microbatch_groups is None:
+            return
+        starts = []
+        for group in microbatch_groups:
+            for mb in group:
+                positions = getattr(mb, "positions", None)
+                if not isinstance(positions, torch.Tensor) or positions.ndim != 1:
+                    self._skip_reason = "missing_or_invalid_positions"
+                    return
+                start = positions == 0
+                padding = getattr(mb, "padding_mask", None)
+                if padding is not None:
+                    if not isinstance(padding, torch.Tensor) or padding.shape != start.shape:
+                        self._skip_reason = "invalid_padding_mask"
+                        return
+                    start &= ~padding.to(device=start.device, dtype=torch.bool)
+                if not start.numel() or not start[0]:
+                    self._skip_reason = "missing_initial_boundary"
+                    return
+                starts.append(start)
+        self._starts = starts
 
     def drain(self) -> dict[str, Any]:
-        """Reduce all stashed microbatches into one full-step ULP manifest.
-
-        Raises loudly when there is nothing to drain — a step that produced no
-        observation must never fabricate a manifest.
-        """
+        """Reduce all stashed microbatches into one full-step ULP manifest."""
         if not self._pending:
             raise RuntimeError(
                 "LogprobULPObserver.drain called with no observation stashed; "
@@ -158,6 +179,22 @@ class LogprobULPObserver:
         trainer_logprobs = torch.cat([stash[0] for stash in self._pending])
         generator_logprobs = torch.cat([stash[1] for stash in self._pending])
         effective_mask = torch.cat([stash[2] for stash in self._pending])
-        self._pending = []
+        ids = None
+        reason = self._skip_reason
+        if self._starts is not None:
+            if len(self._starts) != len(self._pending):
+                reason = "microbatch_count_mismatch"
+            elif any(s.shape != p[2].shape for s, p in zip(self._starts, self._pending, strict=True)):
+                reason = "microbatch_length_mismatch"
+            else:
+                # Count masked prompt starts too; a single scan keeps IDs distinct across packs.
+                starts = torch.cat([s.to(effective_mask.device) for s in self._starts])
+                ids = starts.cumsum(dim=0, dtype=torch.int64) - 1
+        self.reset()
         self._drain_count += 1
-        return logprob_ulp_metrics(trainer_logprobs, generator_logprobs, effective_mask)
+        result = logprob_ulp_metrics(
+            trainer_logprobs, generator_logprobs, effective_mask, sequence_ids=ids
+        )
+        if reason:
+            result["sequence_skip_reason"] = reason
+        return result

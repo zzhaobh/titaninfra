@@ -124,7 +124,7 @@ from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
-from titaninfra.rl.config import PipelinedConfig, RLConfig
+from titaninfra.rl.config import AsyncConfig, PipelinedConfig, RLConfig
 from titaninfra.rl.diagnostics.rollouts import (
     paired_prompt_metrics,
     rollout_json_records,
@@ -979,6 +979,8 @@ def _step_record(
     }
     if result.policy_age is not None:
         record["policy_age"] = result.policy_age
+    if getattr(result, "dropped_stale", False):
+        record["dropped_stale"] = True
     return record
 
 
@@ -1188,6 +1190,7 @@ class RLTrainer:
         totals = {"accepted": 0, "excluded": 0, "pending": 0}
         initial_version = 0
         initial_data_cursor = 0
+        interrupted = None
         evaluator: _FixedEvaluator | None = None
         samples: tuple[Sample, ...] = ()
         try:
@@ -1198,9 +1201,10 @@ class RLTrainer:
             output.resource = runtime
             output.state["runtime"] = "initialized"
             output.persist()
-            initial_state = _validated_initial_state(
-                getattr(runtime, "initial_state", None), train.steps
-            )
+            raw_state = getattr(runtime, "initial_state", None)
+            initial_state = _validated_initial_state(raw_state, train.steps)
+            if isinstance(config.schedule, AsyncConfig):
+                interrupted = (raw_state or {}).get("async_state", {}).get("in_flight", [])
             initial_version = initial_state["policy_version"]
             initial_data_cursor = initial_state["data_cursor"]
             totals = dict(initial_state["totals"])
@@ -1392,7 +1396,7 @@ class RLTrainer:
                 )
                 if (
                     reward_mean is not None
-                    and consecutive_empty == config.schedule.zero_variance_warning_threshold
+                    and consecutive_empty == getattr(config.schedule, "zero_variance_warning_threshold", 4)
                 ):
                     logger.warning(
                         "RL dataset may be too easy or insufficiently varied: %d "
@@ -1688,7 +1692,44 @@ class RLTrainer:
                             samples = next_samples
                         prepared = runtime.prepare_step(next_samples).result()
 
-            if isinstance(config.schedule, PipelinedConfig):
+            def run_async() -> None:
+                from collections import deque
+
+                nonlocal step_index, updates, samples, consecutive_empty
+                queue = deque()
+                while initial_version + updates < train.steps:
+                    step_index += 1
+                    remaining = train.steps - initial_version - updates
+                    while runtime.in_flight_count < min(config.schedule.effective_window, remaining):
+                        batch = (
+                            fixed_samples
+                            if fixed_samples is not None
+                            else _take_samples(
+                                iterator,
+                                config.algorithm.num_prompts_per_step,
+                                step_index + len(queue),
+                                config.environment.dataset,
+                            )
+                        )
+                        runtime.submit_step(batch)
+                        queue.append(batch)
+                    samples = queue[0]
+                    result = record_step_result(step_index, samples, runtime.commit_next())
+                    queue.popleft()
+                    if result.state is not RunState.COMMITTED:
+                        raise RuntimeError(result.error or "async commit failed")
+                    if not result.optimizer_updated:
+                        note_empty_step(step_index, result)
+                        continue
+                    updates += 1
+                    consecutive_empty = 0
+                    version = result.committed_version
+                    if evaluator is not None and version % config.evaluation.interval == 0:
+                        run_evaluation(version)
+
+            if isinstance(config.schedule, AsyncConfig):
+                run_async()
+            elif isinstance(config.schedule, PipelinedConfig):
                 if config.schedule.max_policy_age == 1:
                     run_pipeline_age1()
                 else:
@@ -1759,6 +1800,7 @@ class RLTrainer:
                 initial_data_cursor,
                 rollout_test_record,
                 evaluator.records if evaluator is not None else None,
+                interrupted,
             )
             logger.info(
                 "RL run finished: run_dir=%s updates=%d/%d final_policy_version=%d totals=%s",
@@ -1836,6 +1878,7 @@ class RLTrainer:
                         initial_data_cursor,
                         rollout_test_record,
                         evaluator.records if evaluator is not None else None,
+                        interrupted,
                     )
                 except BaseException:
                     try:
@@ -1843,6 +1886,9 @@ class RLTrainer:
                     except BaseException:
                         pass
             raise
+        finally:
+            if runtime is not None and isinstance(config.schedule, AsyncConfig):
+                runtime.aclose()
 
 
 def _write_manifest(
@@ -1856,6 +1902,7 @@ def _write_manifest(
     initial_data_cursor: int,
     rollout_test_record: dict[str, Any] | None = None,
     evaluation_records: list[dict[str, Any]] | None = None,
+    interrupted: list[dict[str, Any]] | None = None,
 ) -> Path:
     """Write the run manifest and return its path.
 
@@ -1884,6 +1931,8 @@ def _write_manifest(
         "failures": list(failures),
         "step_results": list(step_records),
     }
+    if interrupted is not None:
+        manifest["interrupted"] = interrupted
     if evaluation_records is not None:
         manifest["evaluations"] = list(evaluation_records)
     if rollout_test_record is not None:

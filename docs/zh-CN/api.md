@@ -128,9 +128,11 @@ from titaninfra.rl import RLConfig, RLTrainer, RLResult, GRPOConfig, PPOConfig, 
 级 GAE 的 actor-critic `PPOConfig(advantage_estimator="gae",
 critic=CriticConfig(...))`）、环境（单轮函数环境、有界
 N 轮消息环境、RLGym、IF gym 或可选 CPU 环境 actor）、rubric（函数或组合）、
-调度（`SyncConfig` 或带 age-0 DCP-save / age-1 lookahead 重叠的
-`PipelinedConfig`）、rollout 预算、Monarch 资源、vLLM generator、权重传输
-与稳定性门等 section。`RLTrainer(config, hf_ckpt_path=...)` 构造时无副作用；
+GRPO 与 critic-free PPO 可选解耦 `tis=TISConfig(...)`、
+调度（`SyncConfig`、带 age-0 DCP-save / age-1 lookahead 重叠的
+`PipelinedConfig`，或带 `wait`/`drop`/`correct` 的 `AsyncConfig` 有界 FIFO 异步）、
+rollout 预算、Monarch 资源、vLLM generator、权重传输
+（`nccl` 全量 BF16 或 `sparse_nccl` 分片本地 BF16 delta）与稳定性门等 section。`RLTrainer(config, hf_ckpt_path=...)` 构造时无副作用；
 `run()` 执行配置的调度并返回 `RLResult`（`stage`、`ckpt_dir`、`steps`、
 `model_name`、`run_dir`、`manifest_path`、`final_policy_version`）。
 

@@ -3,8 +3,8 @@
 A :class:`PipelinedController` reuses the synchronous transaction of
 :class:`~titaninfra.rl.scheduling.controller.SyncController` but splits one step into
 explicit ``prepare_step`` (group rollouts under the committed in-memory
-version) and ``commit_prepared`` (the inherited train -> pause -> publish ->
-verify -> probe transaction), with ``wait_checkpoint`` as the durable barrier
+version) and ``commit_prepared`` (the inherited weight-swap, verification
+and probe transaction), with ``wait_checkpoint`` as the durable barrier
 between a commit and its manifest record.
 
 Age 0 (the default, the P3a schedule) overlaps only the previous commit's DCP
@@ -79,10 +79,9 @@ pending durability.
 The inherited synchronous entry points (``run_step``, ``freeze_step``,
 ``commit_saved_groups``) refuse loudly with
 :class:`~titaninfra.rl.scheduling.controller.ControllerStateError`: the pipeline is
-driven only through prepare/commit/wait. The constructor always runs the base
-transaction with ``schedule=ScheduleMode.STATIC_DISJOINT`` — ``PIPELINED``
-selects this controller by config type and never receives a second
-weight-swap phase table.
+driven only through prepare/commit/wait. The base transaction uses the
+physical schedule selected by the recipe. Colocated sleep permits only
+age zero because training and generation share devices.
 
 ``aclose(timeout_seconds)`` is the bounded teardown under one shared shutdown
 deadline: it cancels and drains any in-flight prepare (public or lookahead)
@@ -129,6 +128,7 @@ from titaninfra.rl.scheduling.controller import (
     RunState,
     StepResult,
     SyncController,
+    weight_swap_phases,
 )
 from titaninfra.rl.services.worker_logging import configure_worker_logging
 from titaninfra.rl.types import RolloutGroup, Sample
@@ -244,10 +244,8 @@ class _DeferredSave:
 class PipelinedController(SyncController):
     """On-policy pipeline over the synchronous transaction seams.
 
-    See the module docstring for the full contract. The constructor accepts
-    no ``schedule``: the base transaction always runs
-    ``ScheduleMode.STATIC_DISJOINT`` and the pipelined schedule never grows a
-    second weight-swap phase table. ``max_policy_age`` is the strict integer
+    ``schedule`` selects the synchronous weight-swap table.
+    ``max_policy_age`` is the strict integer
     0 (default, P3a) or 1 (bounded lookahead); booleans, floats, strings and
     ``None`` are configuration errors, exactly like the typed schedule
     config. The runtime wires it from ``PipelinedConfig.max_policy_age``.
@@ -263,6 +261,7 @@ class PipelinedController(SyncController):
         initial_state: Mapping[str, Any] | None = None,
         max_concurrent_rollout_groups: int = 1,
         max_policy_age: int = 0,
+        schedule: ScheduleMode = ScheduleMode.STATIC_DISJOINT,
     ) -> None:
         # bool first: True is an int subclass, never a policy age; floats,
         # strings and None are rejected instead of coerced, mirroring the
@@ -273,6 +272,9 @@ class PipelinedController(SyncController):
             )
         if max_policy_age not in (0, 1):
             raise ValueError(f"max_policy_age must be 0 or 1, got {max_policy_age}")
+        weight_swap_phases(schedule)
+        if max_policy_age and schedule is ScheduleMode.COLOCATED_SLEEP:
+            raise ValueError("colocated_sleep requires max_policy_age=0")
         super().__init__(
             rollout_service,
             trainer_service,
@@ -280,7 +282,7 @@ class PipelinedController(SyncController):
             algorithm,
             initial_state=initial_state,
             max_concurrent_rollout_groups=max_concurrent_rollout_groups,
-            schedule=ScheduleMode.STATIC_DISJOINT,
+            schedule=schedule,
         )
         # The rl_pipeline event lines are the overlap verifier's evidence:
         # route them to the driver console exactly once, with the same

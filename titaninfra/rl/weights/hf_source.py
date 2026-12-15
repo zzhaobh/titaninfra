@@ -30,7 +30,7 @@ contract):
   loaded by the inference side from the same model revision and are reported
   as frozen - never counted as exported. Runtime-recomputed RoPE buffers are
   reported separately; missing, duplicate, unknown or unclassified keys fail loudly.
-* Publishing doubles as a bounded precision monitor: each completed
+* Publishing doubles as a bounded precision monitor: the first completed
   ``iter_full`` pass deterministically samples ``ulp_sample_size`` elements
   per exported tensor (fixed indices per key/shape) and diffs the sample
   against the previous pass - master fp32 movement vs served bf16 movement
@@ -41,6 +41,8 @@ contract):
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from copy import copy
 from dataclasses import dataclass, field
 from functools import cached_property
 from typing import Any
@@ -247,6 +249,7 @@ class KimiHFWeightSource:
         # is capped at ulp_sample_size master fp32 + served bf16 elements per
         # exported tensor — never full previous weights.
         self._ulp = UlpPublishMonitor(ulp_sample_size)
+        self._replay: bool | None = None
 
     @property
     def ulp_sample_size(self) -> int:
@@ -462,6 +465,23 @@ class KimiHFWeightSource:
         rank-local shards (``iter_local`` is for sharded-RDT/M2N layouts)."""
         return False
 
+    @contextmanager
+    def publish_transaction(self) -> Iterator[None]:
+        """Observe only the first full pass; roll back evidence on send failure."""
+        if self._replay is not None:
+            raise RuntimeError("overlapping weight publishes")
+        # finish_pass replaces baseline and metrics; only the index cache is mutable.
+        previous = copy(self._ulp)
+        self._replay = False
+        try:
+            yield
+        except BaseException:
+            self._ulp.abort_pass()
+            self._ulp = previous
+            raise
+        finally:
+            self._replay = None
+
     def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
         """Yield each exported parameter as a full tensor, in metadata order.
 
@@ -472,7 +492,7 @@ class KimiHFWeightSource:
         metadata (name, shape, dtype) so a diverging adapter fails here -
         naming the key - instead of desyncing the NCCL stream.
 
-        Monitoring: each completed pass also samples ``ulp_sample_size``
+        Monitoring: each standalone pass or first transaction pass samples ``ulp_sample_size``
         elements per exported tensor (fixed indices per key/shape) into a
         bounded previous-pass baseline, and diffs it against the previous
         pass. This adds no gathers and never touches the yielded tensors;
@@ -486,7 +506,9 @@ class KimiHFWeightSource:
         metas = self.metadata
         meta_index = {meta.name: index for index, meta in enumerate(metas)}
         sent = 0
-        self._ulp.begin_pass()
+        observe = not self._replay
+        if observe:
+            self._ulp.begin_pass()
         try:
             for component in self._plan:
                 trainable = component.trainable_hf_keys
@@ -511,6 +533,7 @@ class KimiHFWeightSource:
                             "did not declare; refusing to desync the wire"
                         )
                 try:
+                    entries = []
                     for hf_key in trainable:
                         if hf_key not in converted:
                             raise ValueError(
@@ -540,29 +563,37 @@ class KimiHFWeightSource:
                         master = tensor
                         if tensor.dtype != meta.dtype:
                             tensor = tensor.to(meta.dtype)
-                        # Sample the already-materialized tensors on the
-                        # publish path; index_select copies, so the wire
-                        # tensors are never referenced or mutated.
-                        self._ulp.observe(hf_key, meta.shape, master, tensor)
-                        yield hf_key, tensor
+                        if observe:
+                            entries.append((hf_key, meta.shape, master, tensor))
+                        else:
+                            yield hf_key, tensor
                         sent += 1
+                    if observe:
+                        self._ulp.observe_component(entries)
+                        for hf_key, _, master, tensor in entries:
+                            yield hf_key, tensor
+                    del master, tensor
                 finally:
+                    entries.clear()
                     converted.clear()
             if sent != len(metas):
                 raise ValueError(
                     f"iter_full: yielded {sent} parameters but metadata declared "
                     f"{len(metas)}"
                 )
+            if observe:
+                self._ulp.finish_pass()
+                if self._replay is False:
+                    self._replay = True
         except BaseException:
-            self._ulp.abort_pass()
+            if observe:
+                self._ulp.abort_pass()
             raise
-        self._ulp.finish_pass()
 
     def consume_last_ulp_metrics(self) -> dict[str, Any] | None:
         """Take the first unconsumed ULP pass and clear its pending receipt.
 
-        Later same-weight replica replays still advance the previous-pass
-        baseline but do not overwrite evidence awaiting this consume.
+        Transaction replays leave the baseline and pending evidence intact.
 
         ``None`` until the first full ``iter_full`` pass completes; per-tensor
         and aggregate records are JSON-safe. On the first-ever publish only

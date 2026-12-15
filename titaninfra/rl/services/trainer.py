@@ -782,7 +782,7 @@ def _default_loss_config(algorithm: Any, *, global_vocab_size: int) -> Any:
                 value_clip_eps=critic.value_clip_eps,
             ),
         )
-    if algorithm.num_loss_chunks == 1:
+    if algorithm.num_loss_chunks == 1 and algorithm.tis is None:
         return loss
     return ChunkedLossWrapper.Config(
         num_chunks=algorithm.num_loss_chunks,
@@ -820,6 +820,16 @@ def _select_engine_base(config: RLConfig, model_spec: Any) -> tuple[Any, dict[st
     ``TitanInfraTrainingEngine`` base with no extra kwargs, so the disabled
     engine/Batcher/kwargs stay exactly as before.
     """
+    if config.algorithm.tis is not None:
+        if getattr(model_spec, "mtp_layers", None):
+            raise ValueError("algorithm.tis requires empty model_spec.mtp_layers")
+        from titaninfra.engine.train_step import TitanInfraTrainingEngine
+        from titaninfra.rl.services.old_policy import OldPolicyMixin
+
+        class TISEngine(OldPolicyMixin, TitanInfraTrainingEngine):
+            pass
+
+        return TISEngine, {}
     critic = _gae_critic(config.algorithm)
     if critic is not None:
         if getattr(model_spec, "mtp_layers", None):
@@ -1067,6 +1077,7 @@ def _default_engine_factory(config: RLConfig, hf_ckpt_path: str) -> Any:
                 _should_disable_accelerator_graphs(model_spec, model_config.ep)
                 or logprob_ulp
                 or config.algorithm.num_loss_chunks > 1
+                or config.algorithm.tis is not None
                 or config.algorithm.expert_replay.enabled
                 or critic is not None
             ),
@@ -1241,7 +1252,7 @@ def _default_transfer_factory(
     generator_config: Any,
     master_port: int | None = None,
 ) -> Any:
-    """Rendezvous the official vLLM trainer-side transfer engine (nccl only).
+    """Rendezvous the official vLLM trainer-side transfer engine.
 
     Each replica channel has one broadcaster (rank 0) plus one inference worker.
     The rendezvous host comes from that replica's URL. ``master_port`` is
@@ -1249,17 +1260,30 @@ def _default_transfer_factory(
     default through ``TITANINFRA_RL_NCCL_PORT``. The inference worker count
     remains env-overridable for the single-replica live GPU harness.
     """
-    if backend != "nccl":
-        raise ValueError(f"P2 only supports the vLLM 'nccl' weight backend, got {backend!r}")
+    if backend not in ("nccl", "sparse_nccl"):
+        raise ValueError(f"unsupported vLLM weight backend: {backend!r}")
     from urllib.parse import urlsplit
-
-    from vllm.distributed.weight_transfer import WeightTransferTrainerFactory
-    from vllm.distributed.weight_transfer.nccl_engine import NCCLTrainerInitInfo
 
     host = urlsplit(generator_config.base_url).hostname or "127.0.0.1"
     if master_port is None:
         master_port = int(os.environ.get("TITANINFRA_RL_NCCL_PORT", "29500"))
     num_inference_workers = int(os.environ.get("TITANINFRA_RL_NCCL_INFERENCE_WORKERS", "1"))
+    if backend == "sparse_nccl":
+        from vllm.distributed.weight_transfer.sparse_nccl_engine import (
+            SparseNCCLTrainerInitInfo,
+            SparseNCCLTrainerWeightTransferEngine,
+        )
+
+        info = SparseNCCLTrainerInitInfo(
+            master_address=host,
+            master_port=master_port,
+            world_size=1 + num_inference_workers,
+            rank=rank,
+        )
+        return SparseNCCLTrainerWeightTransferEngine.trainer_init(info, client=client)
+
+    from vllm.distributed.weight_transfer import WeightTransferTrainerFactory
+    from vllm.distributed.weight_transfer.nccl_engine import NCCLTrainerInitInfo
     init_info = NCCLTrainerInitInfo(
         master_address=host,
         master_port=master_port,
@@ -1635,8 +1659,20 @@ class TrainerService:
                     batch,
                     record_evidence=self._config.diagnostics.record_gae_evidence,
                 )
+            if self._config.algorithm.tis is not None:
+                from titaninfra.rl.services.old_policy import run_tis_correction_writeback
+
+                batch, correction = run_tis_correction_writeback(
+                    self._engine, microbatch_groups, batch, self._config.algorithm.tis
+                )
+                metrics.update(correction)
+                nonfinite.extend(key for key, value in correction.items() if value is None)
+                # With denominator replacement the observer measures current vs frozen old policy.
             if self._logprob_observer is not None:
-                self._logprob_observer.reset()
+                self._logprob_observer.reset(
+                    microbatch_groups=microbatch_groups,
+                    chunked=self._is_chunked_engine_loss(self._engine),
+                )
             with phase("trainer.forward_backward", policy_version=expected_version,
                        microbatch_count=sum(map(len, microbatch_groups))):
                 fb_result = self._engine.forward_backward(
@@ -2257,19 +2293,24 @@ class TrainerService:
     # -- weight publish ------------------------------------------------------
 
     async def publish_weights(self, version: int) -> WeightPublishReceipt:
-        """Publish to every replica through ordered official ``send_weights``
-        transactions (HTTP metadata + NCCL transfer on each channel).
+        """Gather once and fan out to compatible multi-replica vLLM NCCL engines.
 
-        Runs on every trainer rank; the vLLM engine resolves the sender from
-        ``init_info.rank`` (rank 0) and the service never gates on rank.
+        Single replicas and custom engines fall back to ordered per-channel
+        ``send_weights`` calls. All trainer ranks participate in either path.
         """
+        from titaninfra.rl.weights.nccl_fanout import can_fanout, send_weights_fanout
+
         self._ensure_initialized()
         if version != self._version:
             raise StaleVersionError(
                 f"publish version={version} but the committed policy version is "
                 f"{self._version}; refusing to publish weights that were never trained"
             )
+        from contextlib import nullcontext
+
+        timings = {"build_source_s": 0.0}
         if not self._transfer_engines:
+            build_start = time.perf_counter()
             self._transfer_source = self._build_weight_source()
             self._transfer_rank = _trainer_rank()
             for index, generator_config in enumerate(self._generator_configs):
@@ -2284,23 +2325,33 @@ class TrainerService:
                 )
                 self._transfer_clients.append(client)
                 self._transfer_engines.append(engine)
+            timings["build_source_s"] = time.perf_counter() - build_start
         # Stage the server-side label for this round (consumed by the adapter's
         # no-arg finish); the receipt below only exists after send_weights
         # returns without raising, so a failed round never reports a version.
         start = time.perf_counter()
-        for client, engine in zip(self._transfer_clients, self._transfer_engines, strict=True):
-            self._stage_pending_weight_version(str(version), client)
-            # Each replica has an independent NCCL rendezvous. Every trainer
-            # rank enters channels in the same order, preserving source gathers.
-            await asyncio.to_thread(engine.send_weights)
-        timings = {"send_weights_s": time.perf_counter() - start}
-        # Take the publish-monitoring evidence exactly once, after every
-        # replica's send_weights completed: each channel replayed one full
-        # pass over the same source. The source retains the first pass since
-        # the previous consume, preserving the real delta instead of replay
-        # #2's no_master_change. Legacy sources without the seam return None.
+        transaction = getattr(self._transfer_source, "publish_transaction", nullcontext)
+        with transaction():
+            if self._config.weights.backend == "sparse_nccl":
+                await asyncio.to_thread(self._publish_sparse, version, timings)
+            elif can_fanout(self._transfer_engines):
+                for client in self._transfer_clients:
+                    self._stage_pending_weight_version(str(version), client)
+                fanout_start = time.perf_counter()
+                await asyncio.to_thread(send_weights_fanout, self._transfer_engines, self._transfer_source)
+                timings["fanout_s"] = time.perf_counter() - fanout_start
+            else:
+                channels = zip(self._transfer_clients, self._transfer_engines, strict=True)
+                for index, (client, engine) in enumerate(channels):
+                    self._stage_pending_weight_version(str(version), client)
+                    channel_start = time.perf_counter()
+                    await asyncio.to_thread(engine.send_weights)
+                    timings[f"per_channel_s.{index}"] = time.perf_counter() - channel_start
+        timings["send_weights_s"] = time.perf_counter() - start
+        consume_start = time.perf_counter()
         consume_ulp_metrics = getattr(self._transfer_source, "consume_last_ulp_metrics", None)
         ulp_metrics = consume_ulp_metrics() if callable(consume_ulp_metrics) else None
+        timings["ulp_consume_s"] = time.perf_counter() - consume_start
         return WeightPublishReceipt(
             policy_version=version,
             weight_version=str(version),
@@ -2311,6 +2362,42 @@ class TrainerService:
             num_generators=len(self._generator_configs),
             ulp_metrics=ulp_metrics,
         )
+
+    def _publish_sparse(self, version, timings):
+        from contextlib import closing
+
+        from titaninfra.rl.weights.nccl_fanout import can_sparse_fanout, send_sparse_chunk_fanout
+
+        source = self._transfer_source
+        seed = not source.seeded
+        start = time.perf_counter()
+        sent = 0.0
+        with source.collective_step():
+            if source.rank == 0:
+                for client in self._transfer_clients:
+                    self._stage_pending_weight_version(str(version), client)
+                    client.start_weight_update()
+        sent += time.perf_counter() - start
+        with closing(source.prime() if seed else source.diff()) as chunks:
+            for patches in chunks:
+                before = time.perf_counter()
+                with source.collective_step():
+                    if source.rank == 0:
+                        if can_sparse_fanout(self._transfer_engines):
+                            send_sparse_chunk_fanout(self._transfer_engines, patches)
+                        else:
+                            for engine in self._transfer_engines:
+                                engine.send_weight_chunk(patches)
+                sent += time.perf_counter() - before
+        before = time.perf_counter()
+        with source.collective_step():
+            if source.rank == 0:
+                for client in self._transfer_clients:
+                    client.finish_weight_update()
+        sent += time.perf_counter() - before
+        timings.update(seed=int(seed), sparse_send_s=sent,
+                       diff_and_gather_s=time.perf_counter() - start - sent)
+        timings.update(source.consume_last_delta_metrics())
 
     def _build_weight_source(self) -> Any:
         import torch
@@ -2332,7 +2419,17 @@ class TrainerService:
             frozen_prefixes=_VISION_FROZEN_PREFIXES,
             revision=self._hf_ckpt_path,
         )
+        options = {}
+        if self._config.weights.backend == "sparse_nccl":
+            from vllm.distributed.weight_transfer.sparse_nccl_engine import SparseWeightPatch
+
+            from titaninfra.rl.weights.sparse_delta import SparseDeltaWeightSource
+
+            source_cls = SparseDeltaWeightSource
+            options["patch_type"] = SparseWeightPatch
+            options["sparse_cpu_offload"] = self._config.weights.sparse_cpu_offload
         source = source_cls(
+            **options,
             state_dict=state_dict,
             adapter=engine.state_dict_adapter,
             transfer_dtype=getattr(torch, self._config.weights.transfer_dtype),

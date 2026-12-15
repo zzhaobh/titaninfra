@@ -84,6 +84,7 @@ from titaninfra.monitoring.lifecycle import RunIdentity
 from titaninfra.rl.backends.vllm.config import DEFAULT_SERVER_MAX_MODEL_LEN
 from titaninfra.rl.config import (
     ActorEnvironmentConfig,
+    AsyncConfig,
     FunctionRubricConfig,
     MessageEnvironmentConfig,
     PipelinedConfig,
@@ -100,6 +101,7 @@ from titaninfra.rl.rubrics.composed import (
     ResolvedGroupTerm,
     ResolvedRewardTerm,
 )
+from titaninfra.rl.scheduling.async_controller import AsyncController
 from titaninfra.rl.scheduling.controller import ControllerStateError, SyncController
 from titaninfra.rl.scheduling.pipelined import PipelinedController
 from titaninfra.rl.types import Sample
@@ -1149,6 +1151,32 @@ class MonarchRuntime:
             raise ControllerStateError(_PIPELINE_SYNC_API_REFUSAL)
         return self._submit(self._run_step_async(samples)).result()
 
+    def _async_controller(self) -> AsyncController:
+        if self._closed or not isinstance(self._config.schedule, AsyncConfig):
+            raise ControllerStateError("requires an open AsyncConfig runtime")
+        return self._controller
+
+    def submit_step(self, samples: Sequence[Sample]) -> int:
+        controller = self._async_controller()
+        return self._submit(
+            controller.submit_step(samples, include_groups=self._config.diagnostics.record_rollouts)
+        ).result()
+
+    def commit_next(self, *, timeout: float | None = None) -> Any:
+        return self._submit(self._async_controller().commit_next(timeout=timeout)).result()
+
+    @property
+    def in_flight_count(self) -> int:
+        return self._async_controller().in_flight_count
+
+    def aclose(self) -> None:
+        if self._controller is None:
+            return
+        controller = self._async_controller()
+        self._controller = None
+        budget = self._config.resources.shutdown_timeout_seconds
+        self._submit(controller.aclose(budget)).result(timeout=budget)
+
     def prepare_step(self, samples: Sequence[Sample]) -> Any:
         """Start one pipelined prepare on the runtime's event loop.
 
@@ -1396,8 +1424,19 @@ class MonarchRuntime:
             raise ValueError(f"resume policy_version must be a nonnegative integer, got {version!r}")
 
         self._phase = "starting generators"
-        for generator_actor in self._generator_actors:
-            await generator_actor.start.call()
+
+        async def start_replica(actor: Any) -> None:
+            await actor.start.call()
+
+        starts = [asyncio.create_task(start_replica(actor)) for actor in self._generator_actors]
+        try:
+            await asyncio.gather(*starts)
+        except BaseException:
+            for task in starts:
+                task.cancel()
+            await asyncio.gather(*starts, return_exceptions=True)
+            raise
+
         if version > 0:
             self._phase = "replaying committed weights"
             generator_service = _GeneratorServiceAdapter(self._generator_actors)
@@ -1406,31 +1445,28 @@ class MonarchRuntime:
             await generator_service.restore(version, receipt)
 
         self._phase = "creating controller"
-        # The schedule config TYPE selects the controller, never a truthy
-        # mode string: a PipelinedConfig builds the on-policy pipeline
-        # controller (whose constructor takes no ``schedule`` — it always
-        # runs the base transaction as STATIC_DISJOINT — but does take the
-        # schedule's ``max_policy_age`` bound, forwarded verbatim), a
-        # SyncConfig keeps the synchronous controller with its phase-table
-        # selection. The custom ``controller_factory`` test seam is honored
-        # for both and receives the same ``max_policy_age`` keyword, so a
-        # custom pipelined controller can never silently drift from the
-        # recipe's age bound.
+        # Config type selects the controller independently of the physical
+        # weight-swap phases. Preserve the legacy sync factory's default.
         pipelined = isinstance(config.schedule, PipelinedConfig)
         controller_factory = self._controller_factory or (
-            PipelinedController if pipelined else SyncController
+            AsyncController
+            if isinstance(config.schedule, AsyncConfig)
+            else PipelinedController
+            if pipelined
+            else SyncController
         )
-        controller_kwargs: dict[str, Any] = {
-            "initial_state": dict(self._initial_state)
-        }
+        controller_kwargs: dict[str, Any] = {"initial_state": dict(self._initial_state)}
         if resources.max_concurrent_rollout_groups > 1:
             controller_kwargs["max_concurrent_rollout_groups"] = (
                 resources.max_concurrent_rollout_groups
             )
+        if isinstance(config.schedule, AsyncConfig):
+            controller_kwargs["config"] = config.schedule
+            controller_kwargs["rollout_timeout"] = config.environment.timeout_seconds
         if pipelined:
             controller_kwargs["max_policy_age"] = config.schedule.max_policy_age
-        elif config.schedule.mode is not ScheduleMode.STATIC_DISJOINT:
-            controller_kwargs["schedule"] = config.schedule.mode
+        if pipelined or config.physical_schedule is not ScheduleMode.STATIC_DISJOINT:
+            controller_kwargs["schedule"] = config.physical_schedule
         from titaninfra.rl.services.rollout_router import RolloutGroupRouter
 
         self._controller = controller_factory(

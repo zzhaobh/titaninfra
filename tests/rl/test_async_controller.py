@@ -1,0 +1,196 @@
+import asyncio
+
+import pytest
+
+from tests.rl.test_pipelined_controller import _SAMPLES, _ZERO_VARIANCE_REWARDS, _controller, _run, _services
+from titaninfra.rl import AsyncConfig
+from titaninfra.rl.scheduling.async_controller import AsyncController
+from titaninfra.rl.scheduling.controller import ControllerStateError, RunState
+
+
+def make(s, state=None, **kwargs):
+    algo = _controller(s)._algorithm.model_copy(update={"off_policy_correction": "ppo_clip"})
+    return AsyncController(s.rollout, s.trainer, s.generator, algo, initial_state=state, config=AsyncConfig(**kwargs))
+
+
+@pytest.mark.parametrize("window", [2, 3])
+def test_overlap_and_barrier(window):
+    async def scenario():
+        s = _services()
+        c = make(s, window_size=window)
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        original = s.rollout.run_group
+
+        async def delayed(sample, gid, *args):
+            if gid == "g2-0":
+                entered.set()
+                await release.wait()
+            result = await original(sample, gid, *args)
+            s.events.append(("done", gid))
+            return result
+
+        s.rollout.run_group = delayed
+        s.trainer.train_entered = asyncio.Event()
+        assert await c.submit_step(_SAMPLES) == 1
+        assert await c.submit_step(_SAMPLES) == 2
+        with pytest.raises(ControllerStateError):
+            await c.submit_step(_SAMPLES)
+        task = asyncio.create_task(c.commit_next())
+        await entered.wait()
+        await s.trainer.train_entered.wait()
+        assert not task.done() and not any(e[0] == "pause" for e in s.events)
+        release.set()
+        assert (await task).policy_age == 0
+        assert s.events.index(("done", "g2-1")) < s.events.index(("pause", "wait", True))
+        saved = s.trainer.saved_states[0]
+        assert saved["async_state"] == {
+            "committed_batch_serial": 1,
+            "in_flight": [{"batch_serial": 2, "behavior_version": 0, "sample_ids": ["s1", "s2"]}],
+        }
+        assert saved["step_serial"] == 1 and saved["data_cursor"] == 2
+        await c.submit_step(_SAMPLES)
+        assert (await c.commit_next()).policy_age == 1
+        assert (await c.commit_next()).policy_age == 1
+        await c.aclose()
+        fresh = _services()
+        restored = make(fresh, saved)
+        assert restored.interrupted == saved["async_state"]["in_flight"] and restored.in_flight_count == 0
+        assert await restored.submit_step(_SAMPLES) == 2
+        assert (await restored.commit_next()).policy_age == 0
+        assert fresh.trainer.saved_states[0]["data_cursor"] == 4
+        await restored.aclose()
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize("policy", ["drop", "correct"])
+def test_stale(policy):
+    async def scenario():
+        s = _services()
+        c = make(s, window_size=3, stale_policy=policy)
+        for _ in range(3):
+            await c.submit_step(_SAMPLES)
+        results = [await c.commit_next() for _ in range(3)]
+        assert [r.policy_age for r in results] == [0, 1, 2]
+        last = results[-1]
+        assert last.state is RunState.COMMITTED and last.accepted + last.excluded + last.pending == 4
+        assert last.optimizer_updated == (policy == "correct")
+        assert len(s.trainer.received_groups) == (2 if policy == "drop" else 3)
+        if policy == "drop":
+            assert last.dropped_stale and last.excluded == 4
+            assert last.training_metrics == {"async/dropped_stale_batches": 1, "async/dropped_stale_rollouts": 4}
+            assert s.trainer.saved_states[-1]["totals"] == dict(accepted=8, excluded=4, pending=0)
+            assert ("save_checkpoint_start", 3, 2, False) in s.events
+        await c.submit_step(_SAMPLES)
+        assert (await c.commit_next()).optimizer_updated
+        await c.aclose()
+
+    _run(scenario())
+
+
+def test_empty_timeout_close():
+    async def scenario():
+        s = _services(_ZERO_VARIANCE_REWARDS)
+        c = make(s, max_policy_age=0)
+        s.rollout.gate = asyncio.Event()
+        await c.submit_step(_SAMPLES)
+        with pytest.raises(ControllerStateError):
+            await c.submit_step(_SAMPLES)
+        assert await c.commit_next(timeout=0) is None
+        s.rollout.gate.set()
+        assert not (await c.commit_next()).optimizer_updated
+        s.rollout.gate.clear()
+        await c.submit_step(_SAMPLES)
+        await c.aclose()
+        await c.aclose()
+        assert not c.in_flight_count
+
+    _run(scenario())
+
+
+def test_drain_failure_cancels_remaining():
+    async def scenario():
+        s = _services()
+        c = make(s, window_size=3, max_policy_age=2)
+        s.trainer.train_entered = asyncio.Event()
+        cancelled = asyncio.Event()
+        original = s.rollout.run_group
+
+        async def failing(sample, gid, *args):
+            if gid == "g2-0":
+                await s.trainer.train_entered.wait()
+                raise RuntimeError("broken rollout")
+            if gid == "g3-0":
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelled.set()
+            return await original(sample, gid, *args)
+
+        s.rollout.run_group = failing
+        for _ in range(3):
+            await c.submit_step(_SAMPLES)
+        with pytest.raises(RuntimeError, match="broken rollout"):
+            await c.commit_next()
+        assert cancelled.is_set() and c.in_flight_count == 0
+        assert not any(e[0] == "pause" for e in s.events)
+        await c.aclose()
+
+    _run(scenario())
+
+
+def test_freeze_before_and_after_update():
+    async def scenario():
+        s = _services()
+        c = make(s)
+        before = await c.freeze_step(_SAMPLES)
+        assert before.committed_version == 0 and not before.optimizer_updated
+        assert before.rollout_metrics is not None
+        assert (c._step_serial, c._version, c._data_cursor) == (0, 0, 0)
+        assert not s.trainer.received_groups
+
+        await c.submit_step(_SAMPLES)
+        await c.submit_step(_SAMPLES)
+        assert (await c.commit_next()).optimizer_updated
+        after = await c.freeze_step(_SAMPLES, include_groups=True)
+        assert after.committed_version == 1 and not after.optimizer_updated
+        assert after.rollout_groups and all(r.policy_version == 1 for g in after.rollout_groups for r in g.rollouts)
+        assert (c._step_serial, c._version, c._data_cursor, c.in_flight_count) == (2, 1, len(_SAMPLES), 1)
+        assert len(s.trainer.received_groups) == 1
+        await c.aclose()
+
+    _run(scenario())
+
+
+def test_freeze_during_commit():
+    async def scenario():
+        s = _services()
+        c = make(s)
+        s.trainer.train_entered = asyncio.Event()
+        s.trainer.train_gate = asyncio.Event()
+        await c.submit_step(_SAMPLES)
+        commit = asyncio.create_task(c.commit_next())
+        await s.trainer.train_entered.wait()
+        try:
+            with pytest.raises(ControllerStateError, match="freeze_step cannot run during an async commit"):
+                await c.freeze_step(_SAMPLES)
+        finally:
+            s.trainer.train_gate.set()
+            await commit
+            await c.aclose()
+
+    _run(scenario())
+
+
+def test_wrong_version():
+    async def scenario():
+        s = _services()
+        s.rollout.version_override = 8
+        c = make(s)
+        await c.submit_step(_SAMPLES)
+        with pytest.raises(ControllerStateError, match="version"):
+            await c.commit_next()
+        assert not s.trainer.received_groups
+
+    _run(scenario())

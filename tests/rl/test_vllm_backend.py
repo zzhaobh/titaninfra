@@ -8,8 +8,10 @@ real socket; no vLLM code is imported. The response fixtures mirror the remote
 
 import asyncio
 import base64
+import hashlib
 import io
 import json
+import logging
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -143,6 +145,76 @@ def _run(coro):
 # ---------------------------------------------------------------------------
 # VLLMConfig validation
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {},
+        {"regex": "x", "choice": ["x"]},
+        {"json_schema": ""},
+        {"regex": ""},
+        {"grammar": ""},
+        {"choice": []},
+        {"choice": ["x", ""]},
+        {"choice": [1]},
+        {"json_schema": {"const": object()}},
+        {"json_schema": {"enum": [float("nan")]}},
+        {"json_schema": {"maximum": float("inf")}},
+        {"regex": "x", "disable_any_whitespace": 1},
+        {"regex": "x", "disable_additional_properties": "true"},
+        {"regex": "x", "whitespace_pattern": "x"},
+        {"regex": "x", "structural_tag": "x"},
+        {"regex": "x", "json_object": True},
+    ],
+)
+def test_config_rejects_invalid_structured_outputs(params):
+    with pytest.raises(ValidationError, match="structured_outputs"):
+        _config(structured_outputs=params)
+
+
+@pytest.mark.parametrize(
+    "params, expected, kind",
+    [
+        (
+            {"json_schema": {"type": "object"}, "disable_additional_properties": True},
+            {"json": {"type": "object"}, "disable_additional_properties": True},
+            "json",
+        ),
+        (
+            {"json_schema": "{}", "disable_any_whitespace": True},
+            {"json": "{}", "disable_any_whitespace": True},
+            "json",
+        ),
+        ({"regex": "[0-9]+"}, {"regex": "[0-9]+"}, "regex"),
+        ({"choice": ("a", "b")}, {"choice": ["a", "b"]}, "choice"),
+        ({"grammar": 'root ::= "x"'}, {"grammar": 'root ::= "x"'}, "grammar"),
+    ],
+)
+def test_generate_structured_outputs_wire_and_audit(server, caplog, params, expected, kind):
+    _, handler = server
+    handler.canned_body = _tokens_response()
+    client = _client(server, structured_outputs=params)
+    with caplog.at_level(logging.DEBUG, logger=VLLMGenerateClient.__module__):
+        _run(client.generate("req-1", [5]))
+    payload = json.loads(handler.last_request["body"])
+    assert payload["sampling_params"]["structured_outputs"] == expected
+    assert "structured_outputs" not in payload
+    (record,) = [r for r in caplog.records if hasattr(r, "constraint_type")]
+    assert record.request_id == "req-1"
+    assert record.constraint_type == kind
+    assert record.constraint_sha256 == hashlib.sha256(json.dumps(expected).encode()).hexdigest()[:12]
+
+
+def test_generate_default_payload_bytes_without_structured_outputs(server):
+    _, handler = server
+    handler.canned_body = _tokens_response()
+    _run(_client(server).generate("req-1", [5]))
+    assert handler.last_request["body"] == (
+        b'{"request_id": "req-1", "token_ids": [5], "sampling_params": {"temperature": 1.0, '
+        b'"top_p": 1.0, "top_k": 0, "max_tokens": 256, "logprobs": 1, "detokenize": false}, '
+        b'"output_mode": "tokens", "return_token_ids": true, "stream": false}'
+    )
 
 
 def test_config_normalizes_trailing_slash():

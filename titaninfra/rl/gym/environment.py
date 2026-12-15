@@ -20,6 +20,7 @@ from titaninfra.rl.environments.message import (
     Message,
     MessageEnv,
 )
+from titaninfra.rl.gym.tools import calculator, make_search_tool
 from titaninfra.rl.types import RolloutStatus, Sample
 
 
@@ -57,12 +58,8 @@ class RLGym:
     def _make_delegate(self, sample: Sample) -> MessageEnv:
         kind = sample.metadata.get("kind", sample.metadata.get("task_id"))
         if kind == "arithmetic":
-            from examples.rl.kimi_tool_math import calculator
-
             return LocalToolEnv("calculator", calculator)
         if kind == "search":
-            from examples.rl.kimi_search_qa import make_search_tool
-
             corpus = sample.metadata.get("search_corpus")
             if not isinstance(corpus, (list, tuple)) or not corpus:
                 raise ValueError(

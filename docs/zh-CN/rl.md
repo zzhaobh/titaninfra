@@ -63,14 +63,14 @@ RL 专用副本，也没有字段翻译。其余 section 是冻结的小型 Pyda
 
 | Section | 作用 |
 |---|---|
-| `algorithm`（`GRPOConfig` \| `PPOConfig`） | 类型化 union：组相对 GRPO 或 critic-free batch-mean PPO。组大小、每次更新 prompt 数、clip、`kl_coef`、优势归一化、loss reduction。 |
+| `algorithm`（`GRPOConfig` \| `PPOConfig`） | 类型化 union：组相对 GRPO 或 critic-free batch-mean PPO。组大小、每次更新 prompt 数、clip、`kl_coef`、优势归一化、loss reduction，以及可选解耦 `tis=TISConfig(...)`。 |
 | `environment`（类型化 union） | `FunctionEnvConfig`（可信数据集/rollout 导入路径，单轮）、`MessageEnvironmentConfig`（有界 N 轮消息环境）、`RLGymEnvironmentConfig`（项目任务 gym）、`IFEnvironmentConfig`（指令遵循 gym）或 `ActorEnvironmentConfig`（消息环境运行在独立 CPU 环境 actor 上）。 |
 | `rubric`（`FunctionRubricConfig` \| `CompositeRubricConfig`） | 可信奖励函数导入路径，或带加权逐 sibling 项与可选组评分器的组合 rubric。 |
 | `rollout`（`RolloutConfig`） | 采样点、prompt/response token 预算、logprob 模式、种子。 |
 | `resources`（`MonarchConfig`） | trainer/generator GPU 数、rollout worker 数、并发、设备 id、可选同卡部署。 |
 | `generator`（`VLLMConfig`） | 原生 vLLM generate server：URL、采样镜像、服务上下文、prefix caching。 |
-| `weights`（`VLLMWeightConfig`） | trainer 与 generator 之间的权重传输后端与 dtype。 |
-| `schedule`（`SyncConfig` \| `PipelinedConfig`） | 严格同步步、on-policy DCP-save 重叠（age 0）或有界 age-one lookahead。 |
+| `weights`（`VLLMWeightConfig`） | trainer 与 generator 之间的权重传输后端（`"nccl"` 全量 BF16 或 `"sparse_nccl"` 分片本地 BF16 delta）与 dtype。 |
+| `schedule`（`SyncConfig` \| `PipelinedConfig` \| `AsyncConfig`） | 严格同步步、on-policy DCP-save 重叠（age 0）、有界 age-one lookahead，或带 `wait`/`drop`/`correct` 陈旧策略处理的有界 FIFO 异步 rollout。 |
 | `stability`（`StabilityConfig`） | 一致性门模式与阈值（recipe 必须显式声明）。 |
 | `rollout_test` / `evaluation` | 可选冻结策略 preflight 与周期固定样本评估；默认为 `None`。 |
 | `diagnostics`（`DiagnosticsConfig`） | 可选重产物；标量指标与样本身份始终记录。 |
@@ -106,6 +106,18 @@ MTP；流水线调度、PP/CP/TP > 1 与 MTP 模型配置都是响亮的配置�
 方差不是准入门禁（token 级 GAE 自带信号），因此全局平坦奖励批也会提交
 真实更新。`CriticConfig` 模型无关——不含模型名、层数或架构开关。
 
+`GRPOConfig` 与 critic-free `PPOConfig` 均支持 `tis=TISConfig(...)`，用于在
+行为策略 `b`（rollout 采样）与冻结旧策略 `o`（本次更新前的 trainer 权重）
+之间做**解耦截断重要性采样（decoupled TIS）**。`@torch.no_grad()` 预前向复用
+完全相同的 `ChunkedLossWrapper` `lm_head` + `compute_logprobs` 路径计算 `o`，
+再用 `sg[min(exp(o - b), cap)]` 加权优势。默认 `replace_denominator=True` 会用
+`o` 替换 PPO ratio 分母；`sequence_mask="geometric"` 或 `"upper_only"` 额外按
+轨迹平均 `o - b` 是否落在 `[seq_low, seq_high]` 内过滤轨迹，并通过一次 DP
+`SUM` all-reduce 重算全局 loss-token 分母（`sequence_mask="none"` 时零额外
+collective）。行为 logprob 非有限的 token 始终同时排除在 loss 与分母之外。
+R3、actor-critic GAE、MTP、TP/PP/CP > 1 与约束训练解码均被拒绝；policy age
+超过 1 时必须搭配 `AsyncConfig(stale_policy="correct")`。
+
 ## 环境：函数、消息、gym 与环境 actor
 
 - **函数环境**（`FunctionEnvConfig`）：可信数据集与 rollout 导入路径产生
@@ -124,6 +136,18 @@ MTP；流水线调度、PP/CP/TP > 1 与 MTP 模型配置都是响亮的配置�
   `gym.size` 必须等于 `algorithm.num_prompts_per_step`。这些不变量跟随固定
   gym dataset/factory 路径作用于每个环境臂（类型化、plain message 或
   actor），手写 payload 无法通过 union 回落绕过。
+- **工具沙箱**（`titaninfra.rl.environments.SubprocessToolSandbox`）：把任意
+  可 pickle 的工具函数或 `"module:attr"` 路径包装进逐调用 POSIX 子进程，
+  提供墙钟超时、`RLIMIT_CPU`/`RLIMIT_AS`/`RLIMIT_NPROC`/`RLIMIT_FSIZE`
+  限制、超时/取消时进程组回收与幂等 `close()`。`ToolCallError` 仍映射为模型
+  `ERROR_PARSE`；超时、资源超限、协议错误或工具内部崩溃抛
+  `SandboxExecutionError`（基础设施失败，绝不变成模型负奖励）。它只隔离
+  CPU/内存与进程生命周期，不隔离文件系统或网络访问。
+- **LLM 裁判 rubric**（`titaninfra.rl.rubrics.llm_judge.LLMJudgeReward`）：
+  通过任意 OpenAI 兼容 `/v1/chat/completions` 端点（`LLMJudgeConfig`）为开放
+  QA 或 agent 回答评分，可作为加权项组合进 `ComposedRewardFn`。凭据仅从
+  `api_key_env` 指定的环境变量读取，禁用 HTTP 重定向。超时、HTTP 错误、
+  畸形裁决或越界分数抛 `LLMJudgeError`，绝不伪造零分奖励。
 - **IF gym**（`IFEnvironmentConfig`）：确定性指令遵循任务，见下方专节。
 - **环境 actor**（`ActorEnvironmentConfig`）：显式 opt-in
   （`workers >= 1`），把消息环境 session 调度到独立的 CPU actor mesh 而非
@@ -133,7 +157,6 @@ MTP；流水线调度、PP/CP/TP > 1 与 MTP 模型配置都是响亮的配置�
   `dataset_kwargs`、`gym.size == algorithm.num_prompts_per_step`），gym 的
   `MessageEnv` 因此在环境 actor 后运行、每个 sibling 一个全新环境。与模型
   无关的构造方式（不含任何模型名称）：
-
   ```python
   from titaninfra.rl import ActorEnvironmentConfig
   from titaninfra.rl.gym import (
@@ -176,10 +199,20 @@ MTP；流水线调度、PP/CP/TP > 1 与 MTP 模型配置都是响亮的配置�
   PPO ratio/clip 会校正老化批次，绝不是新的 loss 项。逐 rollout 的 age 在
   消费时校验；过期、未来或混合版本的批次会大声失败。
 
-这不是通用异步 RL：没有超过 1 的 policy age，没有 wait/drop 陈旧策略，
-没有部分 rollout，也没有异步权重传输。age-0 调度已对 GRPO 与 PPO 完成
-真机验证；age-1 调度仅对 PPO 完成真机验证（GRPO age-1 仍只是离线契约）。
-公开示例使用 `SyncConfig`；流水线通过类型化 schedule 配置选择。
+- `AsyncConfig(window_size=..., max_policy_age=..., stale_policy=...)`：在
+  trainer/generator 分离 GPU 上的有界 FIFO 异步调度。多批 rollout 与当前
+  optimizer step 重叠；进入继承的 pause/publish 换权事务前会排空所有在途
+  生成，确保任何请求都不跨越换权。`wait` 采用预测式准入背压
+  （`effective_window = min(window_size, max_policy_age + 1)`），`drop` 将超龄
+  批次整批排除且不阻塞窗口，`correct` 仅在算法显式声明校正
+  （`off_policy_correction` 或 `tis`）时接纳超龄批次。每次提交持久化
+  `async_state` 快照（已提交 serial 与在途批次身份）；恢复时，被中断批次
+  记入 manifest 并从持久化数据游标重新采样。拒绝同卡 sleep 与 PP > 1；
+  不支持部分 rollout 与异步权重传输。
+
+age-0 调度已对 GRPO 与 PPO 完成真机验证；age-1 调度仅对 PPO 完成真机验证
+（GRPO age-1 仍只是离线契约）。`AsyncConfig` 当前具备 CPU 契约测试覆盖。
+公开示例使用 `SyncConfig`；流水线与异步模式通过类型化 schedule 配置选择。
 
 ## Message、token 与 logprob 路径
 
@@ -194,7 +227,9 @@ max_response_tokens`）与服务路径（vLLM 服务上下文覆盖同一预算�
 唯一支持的采样点是 `temperature=1, top_p=1, top_k=0` 加处理后 logprob，
 在 rollout 配置与 vLLM server 配置上一致强制。token 来源显式保留；处理后
 行为 logprob 不被假设与 trainer 重算值逐位一致，可选的 ULP observer 度量
-该差异。loss 由训练侧 logits 在原始 token 上计算，行为 logprob、优势与
+该差异（以 `ulp_reference_floor=1e-3` 为参考幅值下限，避免 `log p = 0` 附近
+的 fp32 次正规数爆炸，并与 `abs_diff`、重要性比率尾部分位、k3 KL、Kish ESS
+及几何掩码 shadow 比例一同报告）。loss 由训练侧 logits 在原始 token 上计算，行为 logprob、优势与
 loss mask 逐 token 对齐。
 
 ## 运行时：Monarch、vLLM、NCCL 权重与 DCP 事务
@@ -206,7 +241,10 @@ loss mask 逐 token 对齐。
   同步事务：rollout 静止，trainer 经 NCCL 把更新后的权重发布到每个 vLLM
   副本（`weights.backend="nccl"`，bfloat16 传输），每个副本验证已发布版本，
   born-fresh probe 对服务中权重做探测后，新 policy version 下的行为 rollout
-  才被接纳。
+  才被接纳。使用 `weights.backend="sparse_nccl"` 时，首次发布（fresh 或
+  resume）发送全量稀疏 seed 并将本地 BF16 分片快照写入 pinned CPU；稳态每步
+  对本地分片做按位 diff（`int16` 视图），只把变化坐标与值 gather 到 rank 0，
+  再经 vLLM `sparse_nccl` 引擎应用稀疏分块。
 - **Generator 侧。** 每个 generator GPU 一个单卡 vLLM 副本，通过原生
   generate-server 接口提供 rollout。多轮 session 是粘性的：session 首个
   请求获取一个副本，后续轮次复用它。`resources.rollout_workers > 1` 时，
@@ -255,17 +293,19 @@ loss mask 逐 token 对齐。
 | 模型 | `kimi_k2_7/Kimi-VL-A3B`（固定上游配置；Kimi recipe 只是示例——核心 API 模型无关，但其他模型没有已验证的 renderer/weight adapter） |
 | 并行 | TP=PP=CP=1；FSDP 之上 EP=2 或 EP=4 |
 | 拓扑 | 默认 trainer/generator GPU 静态分离；4 trainer + 4 generator 同卡为 **opt-in**（`resources.colocate_generators=True`） |
-| 算法 | 同步 GRPO；critic-free PPO（`batch_mean`）；actor-critic PPO（`gae` + `CriticConfig`，共享 value head，token 级 GAE，仅同步） |
-| 环境 | 单轮函数环境；有界 N 轮消息环境（`max_turns` 1–8），含固定两轮工具 recipe 与 IF gym 对话；RLGym；IF gym；可选 CPU 环境 actor |
-| 调度 | `SyncConfig`；`PipelinedConfig` age 0 `dcp_save`；age 1 `train` 需 `off_policy_correction="ppo_clip"`（PPO 已真机验证；GRPO age-1 仅为离线契约） |
+| 算法 | GRPO；critic-free PPO（`batch_mean`）；actor-critic PPO（`gae` + `CriticConfig`，共享 value head，token 级 GAE，仅同步）；GRPO 与 critic-free PPO 可选解耦 `tis=TISConfig(...)`（GRPO 同步 fresh + DCP resume 已真机验证） |
+| 环境 | 单轮函数环境；有界 N 轮消息环境（`max_turns` 1–8），含固定两轮工具 recipe 与 IF gym 对话；RLGym；IF gym；可选 CPU 环境 actor；可选 `SubprocessToolSandbox`（仅进程/CPU/内存隔离） |
+| Rubric | 确定性函数/组合/组评分 rubric；可选 `LLMJudgeReward` 接入 OpenAI 兼容 `/v1/chat/completions` 端点（CPU 契约覆盖） |
+| 调度 | `SyncConfig`；`PipelinedConfig` age 0 `dcp_save`；age 1 `train` 需 `off_policy_correction="ppo_clip"`（PPO 已真机验证；GRPO age-1 仅为离线契约）；`AsyncConfig` 有界 FIFO 异步（`wait`/`drop`/`correct`；GRPO + `tis` 的 `correct` 在 `policy_age` 0–1、诚实空批次跳过与 DCP resume 上已真机验证，`wait`/`drop` 为 CPU 契约覆盖，拒绝同卡 sleep 与 PP>1） |
+| 权重传输 | `nccl` 全量 BF16 单 gather 扇出（默认，已真机验证）；`sparse_nccl` 分片本地 BF16 delta 与多副本分块扇出（`pp=cp=1`，已真机验证） |
 | 优化器 | AdamW，fp32 master 权重与 fp32 optimizer state |
 | Loss | `kl_coef=0`，`loss_reduction="token_mean"` |
-| 采样 | `temperature=1`、`top_p=1`、`top_k=0` |
+| 采样 | `temperature=1`、`top_p=1`、`top_k=0`；`generator.structured_outputs` 仅限评估/客户端，RL 训练显式拒绝 |
 | 一致性 | 仅 `stability.mode="strict_native"` |
 | Checkpoint | `ckpt_interval=1`，`async_checkpoint="disabled"`，committed-barrier DCP 恢复 |
 
-其余一切——prefill/decode（PD）分离、超过 1 的 policy age、worker 或
-generator 故障转移、跨节点路由、LLM 评判 rubric、
+其余一切——prefill/decode（PD）分离、部分 rollout（partial rollout）、
+换权与训练重叠、worker 或 generator 故障转移、跨节点路由、
 固定 recipe 之外的任意多轮/工具 agent 工作流、其他模型与其他优化器——都在
 本 release 的验证支持范围之外。不要从成功构造的配置推断支持。我们也不承诺
 任何收敛速度或性能水平；公开 recipe 是用于检验契约的有界配置。

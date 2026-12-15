@@ -19,24 +19,13 @@ context, which fits the 2048-token training sequence and the 2048-token served
 context. Evaluation and expert replay (R3) stay disabled; raw rollout records
 and the served-weight ULP diagnostics are on.
 
-The ``calculator`` tool itself is safe by construction: it never evaluates
-Python source. Expressions are parsed with :mod:`ast` and evaluated against a
-whitelist of numeric constants, parentheses, unary ``+``/``-`` and binary
-``+ - * /``; anything else — names, attribute access, calls, strings,
-booleans, powers, comparisons, every other node type — raises
-:class:`~titaninfra.rl.environments.message.ToolCallError`, which the
-environment converts into the model-negative ``ERROR_PARSE`` status.
-Expressions are capped at 128 characters and 64 AST nodes, and every constant
-and intermediate result must be finite with magnitude at most ``1e100``;
-division by zero is a ``ToolCallError`` as well.
+This recipe re-exports :func:`titaninfra.rl.gym.tools.calculator`. Invalid
+expressions produce the model-negative ``ERROR_PARSE`` status.
 """
 
 from __future__ import annotations
 
-import ast
-import math
-from collections.abc import Iterator, Mapping
-from typing import Any
+from collections.abc import Iterator
 
 from examples.rl.kimi_math16 import make_kimi_math16_config
 from titaninfra.rl import (
@@ -45,7 +34,8 @@ from titaninfra.rl import (
     MessageEnvironmentConfig,
     RLConfig,
 )
-from titaninfra.rl.environments import LocalToolEnv, MessageEnv, ToolCallError
+from titaninfra.rl.environments import LocalToolEnv, MessageEnv
+from titaninfra.rl.gym.tools import TOOL_MATH_SYSTEM_PROMPT, calculator, tool_math_messages
 from titaninfra.rl.types import Sample
 
 # Trusted import paths: this module's own environment factory and dataset, and
@@ -79,20 +69,7 @@ _TIMEOUT_SECONDS = 60.0
 # run before any optimizer update could land.
 _MAX_CONSECUTIVE_EMPTY_STEPS = 32
 
-# Calculator safety limits: expression text, parsed node count and the
-# magnitude bound applied to constants and every intermediate result.
-_MAX_EXPRESSION_CHARS = 128
-_MAX_AST_NODES = 64
-_MAX_ABS_VALUE = 1e100
-
-SYSTEM_PROMPT = """You are a careful arithmetic agent with access to one tool: the calculator.
-
-Each calculator task takes exactly two turns. First reply with one strict
-JSON object naming the tool call, then end your turn immediately; never
-write the Observation yourself and never answer in the first turn. After
-the user's Observation line, reply with the single final answer
-\\boxed{<number>} and end your turn. The conversation below shows the exact
-pattern."""
+SYSTEM_PROMPT = TOOL_MATH_SYSTEM_PROMPT
 
 # Fixed unique problems: (sample id, user question, reference expression,
 # reference answer). The reference answers are what the safe calculator
@@ -118,112 +95,6 @@ _PROBLEMS = (
     ),
 )
 
-# In-context few-shot dialog prepended to every sample (real chat roles, so
-# the model sees properly terminated assistant turns instead of echoing
-# transcript labels from the system text — the v2 in-prompt "User:"/
-# "Assistant:" example was literally echoed into first-turn completions in
-# real runs). The values are derived from the safe calculator below so
-# the pattern is tool-consistent by construction.
-_FEWSHOT_QUESTION = "What is 12 * 3 + 7?"
-_FEWSHOT_EXPRESSION = "12 * 3 + 7"
-
-_BIN_OPS = (ast.Add, ast.Sub, ast.Mult, ast.Div)
-_UNARY_OPS = (ast.UAdd, ast.USub)
-
-
-def calculator(arguments: Mapping[str, Any]) -> str:
-    """Evaluate one whitelisted arithmetic expression from tool ``arguments``.
-
-    ``arguments`` must be a mapping whose ``"expression"`` entry is a string
-    of at most 128 characters parsing to at most 64 AST nodes; surrounding
-    whitespace is tolerated. Only numeric constants, parentheses, unary
-    ``+``/``-`` and binary ``+ - * /`` are admitted; there is no ``eval`` and
-    no name resolution. Constants and every
-    intermediate result must be finite with magnitude at most ``1e100``, and
-    division by zero is rejected. Integer results are rendered as integers;
-    finite non-integral floats render in round-trip ``repr`` form. Every
-    violation raises :class:`ToolCallError`, which the environment surfaces as
-    the model-negative ``ERROR_PARSE`` status.
-    """
-    if not isinstance(arguments, Mapping):
-        raise ToolCallError(
-            f"calculator arguments must be a mapping, got {type(arguments).__name__}"
-        )
-    expression = arguments.get("expression")
-    if not isinstance(expression, str):
-        raise ToolCallError(
-            f"calculator requires a string 'expression' argument, got {expression!r}"
-        )
-    # Sampled tool arguments often carry surrounding whitespace; the parsed
-    # content, not the padding, is what the limits apply to.
-    expression = expression.strip()
-    if len(expression) > _MAX_EXPRESSION_CHARS:
-        raise ToolCallError(
-            f"expression is too long ({len(expression)} characters > {_MAX_EXPRESSION_CHARS})"
-        )
-    try:
-        tree = ast.parse(expression, mode="eval")
-    except (SyntaxError, ValueError) as exc:
-        raise ToolCallError(f"expression is not valid arithmetic: {exc}") from exc
-    if sum(1 for _ in ast.walk(tree)) > _MAX_AST_NODES:
-        raise ToolCallError(
-            f"expression has too many operations (more than {_MAX_AST_NODES} AST nodes)"
-        )
-    return _format_result(_eval_node(tree.body))
-
-
-def _eval_node(node: ast.AST) -> int | float:
-    if isinstance(node, ast.Constant):
-        # bool is an int subclass: True/False literals must not slip through.
-        if isinstance(node.value, bool) or not isinstance(node.value, (int, float)):
-            raise ToolCallError(
-                f"only numeric constants are allowed, got {node.value!r}"
-            )
-        return _check(node.value, "constant")
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, _UNARY_OPS):
-        operand = _eval_node(node.operand)
-        value = -operand if isinstance(node.op, ast.USub) else +operand
-        return _check(value, "intermediate result")
-    if isinstance(node, ast.BinOp) and isinstance(node.op, _BIN_OPS):
-        left = _eval_node(node.left)
-        right = _eval_node(node.right)
-        try:
-            if isinstance(node.op, ast.Add):
-                value = left + right
-            elif isinstance(node.op, ast.Sub):
-                value = left - right
-            elif isinstance(node.op, ast.Mult):
-                value = left * right
-            else:
-                value = left / right
-        except ZeroDivisionError as exc:
-            raise ToolCallError("division by zero") from exc
-        return _check(value, "intermediate result")
-    raise ToolCallError(
-        f"unsupported expression element: {type(node).__name__} "
-        "(only numbers, parentheses, unary +/- and binary + - * / are allowed)"
-    )
-
-
-def _check(value: int | float, what: str) -> int | float:
-    if isinstance(value, float) and not math.isfinite(value):
-        raise ToolCallError(f"{what} is not finite")
-    if abs(value) > _MAX_ABS_VALUE:
-        raise ToolCallError(
-            f"{what} magnitude exceeds {_MAX_ABS_VALUE:g} ({value!r})"
-        )
-    return value
-
-
-def _format_result(value: int | float) -> str:
-    if isinstance(value, int):
-        return str(value)
-    if not math.isfinite(value):
-        raise ToolCallError("result is not finite")
-    if value.is_integer():
-        return str(int(value))
-    return repr(value)
-
 
 def make_environment() -> MessageEnv:
     """Fresh two-turn ``LocalToolEnv`` wired to the safe calculator.
@@ -232,29 +103,6 @@ def make_environment() -> MessageEnv:
     sibling rollout.
     """
     return LocalToolEnv(TOOL_NAME, calculator)
-
-
-def tool_math_messages(question: str) -> tuple[Mapping[str, Any], ...]:
-    """Render the shared calculator system/few-shot context for one question."""
-    fewshot_answer = calculator({"expression": _FEWSHOT_EXPRESSION})
-    fewshot = (
-        {"role": "user", "content": _FEWSHOT_QUESTION},
-        {
-            "role": "assistant",
-            "content": (
-                '{"name": "calculator", "arguments": {"expression": "'
-                + _FEWSHOT_EXPRESSION
-                + '"}}'
-            ),
-        },
-        {"role": "user", "content": f"Observation: {fewshot_answer}"},
-        {"role": "assistant", "content": f"\\boxed{{{fewshot_answer}}}"},
-    )
-    return (
-        {"role": "system", "content": SYSTEM_PROMPT},
-        *fewshot,
-        {"role": "user", "content": question},
-    )
 
 
 def tool_math_dataset() -> Iterator[Sample]:
@@ -348,9 +196,7 @@ def make_kimi_tool_math_config(
             }
         ),
         weights=base.weights,
-        schedule=base.schedule.model_copy(
-            update={"max_consecutive_empty_steps": _MAX_CONSECUTIVE_EMPTY_STEPS}
-        ),
+        schedule=base.schedule.model_copy(update={"max_consecutive_empty_steps": _MAX_CONSECUTIVE_EMPTY_STEPS}),
         stability=base.stability,
         evaluation=None,
         diagnostics=DiagnosticsConfig(
