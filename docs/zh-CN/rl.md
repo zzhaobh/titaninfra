@@ -200,7 +200,11 @@ R3、actor-critic GAE、MTP、TP/PP/CP > 1 与约束训练解码均被拒绝；p
   消费时校验；过期、未来或混合版本的批次会大声失败。
 
 - `AsyncConfig(window_size=..., max_policy_age=..., stale_policy=...)`：在
-  trainer/generator 分离 GPU 上的有界 FIFO 异步调度。多批 rollout 与当前
+  trainer/generator 分离 GPU 上的有界 FIFO 异步调度，最适合 rollout 占主导的
+  负载（长回答、慢外部环境或较大 batch）；当小 batch 且频繁保存 DCP 使存盘/校验
+  占据单步主要耗时时，同步或 age-0 DCP-save 重叠可避免预取/TIS 开销与小批量老化
+  漂移。老化 rollout 必须配合截断率监控与 rollout preflight，不能仅凭 token 级
+  ESS 判断健康。多批 rollout 与当前
   optimizer step 重叠；进入继承的 pause/publish 换权事务前会排空所有在途
   生成，确保任何请求都不跨越换权。`wait` 采用预测式准入背压
   （`effective_window = min(window_size, max_policy_age + 1)`），`drop` 将超龄
