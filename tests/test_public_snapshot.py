@@ -561,12 +561,13 @@ def test_brand_assets() -> None:
         assert "docs/assets/titaninfra-logo.svg" in (REPO_ROOT / relative).read_text(encoding="utf-8")
 
 
-def test_python_comments_and_docstrings_are_english() -> None:
-    """Public Python comments and docstrings contain no Chinese characters."""
-    cjk = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+_CJK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+
+
+def _python_comment_findings(files: list[str]) -> list[str]:
     findings = []
-    for relative in _public_view_files():
-        if not relative.endswith(".py") or not relative.startswith(("titaninfra/", "tests/", "scripts/", "examples/")):
+    for relative in files:
+        if not relative.endswith(".py"):
             continue
         path = REPO_ROOT / relative
         if not path.is_file():
@@ -578,7 +579,7 @@ def test_python_comments_and_docstrings_are_english() -> None:
         except (tokenize.TokenError, SyntaxError):
             continue
         for token in tokens:
-            if token.type == tokenize.COMMENT and cjk.search(token.string):
+            if token.type == tokenize.COMMENT and _CJK.search(token.string):
                 findings.append(f"{relative}:{token.start[0]}: {token.string.strip()[:100]}")
         for node in ast.walk(tree):
             # Covers module/class/function docstrings and standalone attribute
@@ -587,7 +588,84 @@ def test_python_comments_and_docstrings_are_english() -> None:
                 isinstance(node, ast.Expr)
                 and isinstance(node.value, ast.Constant)
                 and isinstance(node.value.value, str)
-                and cjk.search(node.value.value)
+                and _CJK.search(node.value.value)
             ):
                 findings.append(f"{relative}:{node.lineno}: documentation string contains CJK")
+    return findings
+
+
+def test_python_comments_and_docstrings_are_english() -> None:
+    """Check Python comments and docstrings throughout the public tree."""
+    findings = _python_comment_findings(_public_view_files())
     assert not findings, "non-English Python comments/docstrings:\n" + "\n".join(findings[:30])
+
+
+def _hash_comment(line: str, suffix: str = ".sh") -> str:
+    """Return the first unquoted comment, preserving hashes embedded in words."""
+    shell = suffix not in (".toml", ".yaml", ".yml")
+    quote = ""
+    escaped = False
+    boundary = True
+    for char_index, char in enumerate(line):
+        if escaped:
+            escaped = False
+        elif char == "\\" and (quote == '"' or (shell and not quote)):
+            escaped = True
+        elif quote:
+            if char == quote:
+                quote = ""
+        elif char in "\"'" and (shell or boundary or line[char_index - 1] in "=:[{,"):
+            quote = char
+        elif char == "#" and (boundary or suffix == ".toml"):
+            return line[char_index:]
+        else:
+            boundary = char.isspace() or (shell and char in ";|&()<>")
+            continue
+        boundary = False
+    return ""
+
+
+def test_hash_comment_extraction() -> None:
+    assert _hash_comment("  # full line") == "# full line"
+    assert _hash_comment("RUN true  # trailing") == "# trailing"
+    assert _hash_comment("echo https://example.org/#anchor") == ""
+    assert _hash_comment('echo "value # text" \' # data\' # real') == "# real"
+    assert _hash_comment(r'echo "a \" # text" \#literal') == ""
+    assert _hash_comment("echo ${name#prefix} $#;#note") == "#note"
+    assert _hash_comment('key = "# data"#note', ".toml") == "#note"
+
+
+def test_cjk_in_hash_comments() -> None:
+    assert _CJK.search(_hash_comment("# 中文"))
+    assert _CJK.search(_hash_comment("echo ok # 中文"))
+    assert not _CJK.search(_hash_comment('echo " # 中文" https://example.org/#中文 # English'))
+
+
+def _script_comment_findings(files: list[str]) -> list[str]:
+    findings = []
+    for relative in files:
+        path = REPO_ROOT / relative
+        docker = path.name.startswith("Dockerfile") or path.name.endswith(".dockerfile")
+        if not docker and path.suffix not in (".sh", ".bash", ".toml", ".yaml", ".yml"):
+            continue
+        if not path.is_file():
+            continue
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            comment = _hash_comment(line, ".dockerfile" if docker else path.suffix)
+            if _CJK.search(comment):
+                findings.append(f"{relative}:{lineno}: {comment[:100]}")
+    return findings
+
+
+def test_script_and_config_comments_are_english() -> None:
+    findings = _script_comment_findings(_public_view_files())
+    assert not findings, "non-English script/config comments:\n" + "\n".join(findings[:30])
+
+
+def test_internal_comments_and_docstrings_are_english() -> None:
+    tracked = _tracked_files()
+    if not _is_internal_layout(tracked):
+        return
+    files = [path for path in tracked if path.startswith("internal/")]
+    findings = _python_comment_findings(files) + _script_comment_findings(files)
+    assert not findings, "non-English internal comments/docstrings:\n" + "\n".join(findings[:30])
