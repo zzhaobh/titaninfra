@@ -86,6 +86,23 @@ optimizer_state_dtype、min_lr_ratio、lr_decay_type、max_grad_norm
 `warmup_steps` 和 `warmup_ratio` 必须二选一。`proportion` 模式必须显式给出
 `steps`；`repeat` 和 `choose` 从流统计推导步数。
 
+### TorchTitan 运行时与组件替换
+
+环境准备、版本要求和可运行的双卡示例见[昇腾 NPU 平台部署指南](ascend.md)。
+
+`use_torchtitan_npu` 默认为 `False`，开启后在训练前加载兼容的 TorchTitan-NPU 插件。
+`torchtitan_overrides` 独立于该开关，默认是空列表，接受已注册的 TorchTitan
+组件替换函数路径，格式为 `module.function`。请只填写可信模块的路径。
+
+在昇腾 NPU 平台上运行 Kimi 时，可以在配方的 `TrainConfig` 中传入以下参数。
+
+```python
+use_torchtitan_npu=True,
+torchtitan_overrides=["torchtitan_npu.override.common.rope.workaround"],
+```
+
+TorchTitan 会导入列表中的模块，并对匹配的组件应用替换函数。仅开启插件不会自动选择 RoPE 实现。
+
 ### 优化器与 LR 调度
 
 | 字段 | 默认值 | 含义 |
