@@ -27,4 +27,4 @@ class PartialRolloutConfig(BaseModel):
 
     model_config = ConfigDict(strict=True, frozen=True, extra="forbid")
 
-    mixed_version_policy: Literal["reject", "audit"] = "reject"
+    mixed_version_policy: Literal["reject", "audit", "latest_only"] = "reject"

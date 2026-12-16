@@ -131,6 +131,96 @@ def test_audit_counts_only_no_mixed_training_documents():
             rollout_to_training_documents(Rollout("s", 2, RolloutStatus.COMPLETED, view), 1, group_index=0, rollout_index=0)
 
 
+@pytest.mark.parametrize("versions", [(0,), (1, 0), (2, 1)])
+def test_latest_only_rejects_stale_final_turn_and_future_context(versions):
+    from titaninfra.rl.training import rollout_to_training_sample
+
+    rollout = Rollout("s", 1, RolloutStatus.COMPLETED, tuple(map(turn, versions)))
+    config = PartialRolloutConfig(mixed_version_policy="latest_only")
+    with pytest.raises(ValueError, match="policy_version"):
+        rollout_to_training_sample(rollout, 1.0, partial_rollout=config)
+
+
+@pytest.mark.parametrize("spans", [((1, 2, 1),), ((0, 2, 0),), ((0, 1, 0), (1, 2, 1))])
+def test_latest_only_revalidates_span_coverage_and_identity(spans):
+    from titaninfra.rl.training import rollout_to_training_sample
+
+    rollout = Rollout("s", 1, RolloutStatus.COMPLETED, (turn(1),))
+    object.__setattr__(rollout.turns[0].completion, "weight_version_spans", spans)
+    config = PartialRolloutConfig(mixed_version_policy="latest_only")
+    with pytest.raises(ValueError, match="weight_version_spans"):
+        rollout_to_training_sample(rollout, 1.0, partial_rollout=config)
+
+
+def test_latest_only_requires_current_behavior_targets():
+    from titaninfra.rl.training import rollout_to_training_sample
+    from titaninfra.rl.types import TokenProvenance
+
+    item = turn(1)
+    rendered = replace(item, completion=replace(item.completion, provenance=TokenProvenance.RENDERED))
+    config = PartialRolloutConfig(mixed_version_policy="latest_only")
+    with pytest.raises(ValueError, match="BEHAVIOR"):
+        rollout_to_training_sample(Rollout("s", 1, RolloutStatus.COMPLETED, (rendered,)), 1.0, partial_rollout=config)
+
+
+def test_latest_only_verifies_final_turn_across_compacted_documents():
+    from titaninfra.rl.agent.compaction import CompactionEvent
+    from titaninfra.rl.training import rollout_to_training_documents
+    from titaninfra.rl.types import BridgeAction
+
+    event = CompactionEvent((3, 1, 2, 4, 5), 5, 3, (1, 4), (5,), (99,))
+    child = replace(turn(1), prompt_token_ids=event.after_tokens, prompt_prefix_len=0,
+                    bridge_action=BridgeAction.FULL_RENDER, compaction_event=event)
+    rollout = Rollout("s", 1, RolloutStatus.COMPLETED, (turn(0), child))
+    config = PartialRolloutConfig(mixed_version_policy="latest_only")
+    parent, current = rollout_to_training_documents(rollout, 1.0, group_index=0, rollout_index=0, partial_rollout=config)
+    assert parent.token_ids.tolist() == [3, 1, 2]
+    assert not parent.loss_mask.any() and not parent.advantage.any() and not parent.logprobs.any()
+    assert current.loss_mask.tolist() == [False, False, False, True, True]
+
+
+def test_latest_only_message_admission_reaches_training():
+    from tests.rl import test_message_env as env
+    from titaninfra.rl.environments.message import MessageRolloutConfig
+    from titaninfra.rl.training import rollout_to_training_sample
+
+    renderer, tokenizer = env._make_renderer()
+    script = env._ScriptedGenerateIds(tokenizer, [(env._TOOL_CALL, "stop"), (env._FINAL_ANSWER, "stop")])
+
+    async def generate(*args):
+        completion = await script(*args)
+        return replace(completion, policy_version=len(script.calls) - 1)
+
+    rollout = asyncio.run(_run(
+        _sample(), environment=LocalToolEnv(env._TOOL_NAME, env._calculator()),
+        renderer=renderer, generate_ids_fn=generate, policy_version=1,
+        config=MessageRolloutConfig(partial_rollout=PartialRolloutConfig(mixed_version_policy="latest_only")),
+        reward_fn=_RecordingRubric(),
+    ))
+    sample = rollout_to_training_sample(rollout, 1.0)
+    assert len(rollout.turns) == 2
+    assert sample.loss_mask.sum() == len(rollout.turns[-1].completion.token_ids)
+
+
+def test_latest_only_requires_explicit_correction(tmp_path):
+    from examples.rl.kimi_tool_math import make_kimi_tool_math_config
+    from titaninfra.rl.config import RLConfig
+
+    data = make_kimi_tool_math_config(dump_folder=str(tmp_path), ckpt_subdir="ckpt", expert_replay=False).model_dump()
+    data["environment"]["partial_rollout"] = {"mixed_version_policy": "latest_only"}
+    data["algorithm"]["off_policy_correction"] = None
+    with pytest.raises(ValueError, match="latest_only"):
+        RLConfig(**data)
+    data["algorithm"]["off_policy_correction"] = "ppo_clip"
+    assert RLConfig(**data).environment.partial_rollout.mixed_version_policy == "latest_only"
+    data["algorithm"].update(off_policy_correction=None, tis={"cap": 2.0})
+    assert RLConfig(**data).algorithm.tis.cap == 2.0
+    data["generator"]["enable_prefix_caching"] = True
+    data["algorithm"]["expert_replay"]["enabled"] = True
+    with pytest.raises(ValueError, match="latest_only.*R3"):
+        RLConfig(**data)
+
+
 def test_close_request_tolerates_unconnected_socket():
     import http.client
 

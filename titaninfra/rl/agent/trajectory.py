@@ -48,11 +48,15 @@ class Segment:
             raise ValueError("surplus policy span")
 
 
+def _version_spans(completion):
+    return completion.weight_version_spans or ((0, len(completion.token_ids), completion.policy_version),)
+
+
 def validate_completion_versions(completion, expected_version: int | None = None) -> dict[int, int]:
     tokens = completion.token_ids
-    spans = completion.weight_version_spans
-    if not spans:
-        spans = ((0, len(tokens), completion.policy_version),)
+    spans = _version_spans(completion)
+    if type(completion.policy_version) is not int or completion.policy_version < 0:
+        raise ValueError("invalid completion policy_version")
     if len(completion.behavior_logprobs) != len(tokens) or any(
         isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
         for value in completion.behavior_logprobs
@@ -62,7 +66,7 @@ def validate_completion_versions(completion, expected_version: int | None = None
     cursor = 0
     for start, end, version in spans:
         if (type(start) is not int or type(end) is not int or type(version) is not int
-                or start != cursor or end <= start or end > len(tokens) or version < 0):
+                or start != cursor or end <= start or end > len(tokens) or version != completion.policy_version):
             raise ValueError("invalid weight_version_spans coverage")
         counts[version] += end - start
         cursor = end
@@ -71,6 +75,13 @@ def validate_completion_versions(completion, expected_version: int | None = None
     if expected_version is not None and set(counts) != {expected_version}:
         raise ValueError("completion token versions differ from rollout policy_version")
     return dict(counts)
+
+
+def require_current_turn(completion, policy_version: int) -> None:
+    from titaninfra.rl.types import TokenProvenance
+
+    if completion.policy_version != policy_version or completion.provenance is not TokenProvenance.BEHAVIOR:
+        raise ValueError("latest turn requires BEHAVIOR tokens matching rollout policy_version")
 
 
 def version_counts(turns: tuple[Turn, ...], config: PartialRolloutConfig | None = None) -> dict[int, int]:
@@ -125,7 +136,7 @@ def segments(turns: tuple[Turn, ...]) -> tuple[Segment, ...]:
             prompts.append((len(previous), len(p)))
             previous = p + c.token_ids
             outputs.append((len(p), len(previous)))
-            versions.extend((len(p) + a, len(p) + b, v) for a, b, v in c.weight_version_spans)
+            versions.extend((len(p) + a, len(p) + b, v) for a, b, v in _version_spans(c))
         result.append(
             Segment(
                 f"{turns[0].completion.request_id}:seg-{len(result)}",

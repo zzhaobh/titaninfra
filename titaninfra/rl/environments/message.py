@@ -27,7 +27,7 @@ from titaninfra.data.sft.history import Summarizer, require_history
 from titaninfra.monitoring.resources import observe_event, observed, phase
 from titaninfra.rl.agent.compaction import compact
 from titaninfra.rl.agent.config import CompactionConfig, PartialRolloutConfig
-from titaninfra.rl.agent.trajectory import version_counts
+from titaninfra.rl.agent.trajectory import require_current_turn, validate_completion_versions, version_counts
 from titaninfra.rl.environments.function import (
     _coerce_reward,
     _infra_failure,
@@ -195,6 +195,13 @@ class LocalToolEnv:
         self._closed = True
 
 
+@dataclass(frozen=True, slots=True)
+class MessageRollout(Rollout):
+    """Carry explicit version admission across the rollout-to-trainer boundary."""
+
+    partial_rollout: PartialRolloutConfig = PartialRolloutConfig()
+
+
 def _terminal_rollout(
     sample: Sample,
     policy_version: int,
@@ -290,7 +297,11 @@ async def run_message_rollout(
                 )
                 if not isinstance(completion, Completion):
                     raise TypeError("generate_ids_fn must return Completion")
-                if completion.policy_version != policy_version:
+                if config.partial_rollout.mixed_version_policy == "latest_only":
+                    validate_completion_versions(completion)
+                    if completion.policy_version > policy_version:
+                        raise ValueError("completion exceeds rollout policy_version")
+                elif completion.policy_version != policy_version:
                     if config.partial_rollout.mixed_version_policy == "audit":
                         counts = version_counts((*turns, Turn(completion)), config.partial_rollout)
                         logger.error("agent/1 request=%s sampled_tokens_by_version=%s", request_id_prefix, counts)
@@ -447,6 +458,12 @@ async def run_message_rollout(
         )
         return _infra_failure(sample, policy_version)
 
+    if rollout.turns and config.partial_rollout.mixed_version_policy == "latest_only":
+        require_current_turn(rollout.turns[-1].completion, policy_version)
+        rollout = MessageRollout(
+            rollout.sample_id, policy_version, rollout.status, rollout.turns,
+            partial_rollout=config.partial_rollout,
+        )
     if rollout.turns and (config.compaction or config.partial_rollout.mixed_version_policy == "audit"):
         counts = version_counts(rollout.turns, config.partial_rollout)
         if config.partial_rollout.mixed_version_policy == "audit":

@@ -1464,6 +1464,13 @@ class RLConfig(BaseModel):
                     f"({if_gym.size} != {self.algorithm.num_prompts_per_step})"
                 )
         if isinstance(self.environment, MessageEnvironmentConfig):
+            if self.environment.partial_rollout.mixed_version_policy == "latest_only":
+                if self.algorithm.off_policy_correction is None and self.algorithm.tis is None:
+                    raise ValueError("latest_only requires algorithm.off_policy_correction or algorithm.tis")
+                if self.algorithm.expert_replay.enabled:
+                    raise ValueError("latest_only cannot stitch mixed-version R3 captures")
+                if isinstance(self.algorithm, PPOConfig) and self.algorithm.advantage_estimator == "gae":
+                    raise ValueError("latest_only does not support token-level GAE")
             # R3 stitches per-turn captures into one continuous routing
             # array over the EXTEND-bridged stream on every schedule.
             if self.environment.compaction is not None:
