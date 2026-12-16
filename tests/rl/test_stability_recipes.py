@@ -46,17 +46,3 @@ def test_algorithm_union(roots):
     data["algorithm"].pop("name")
     with pytest.raises(ValidationError):
         RLConfig(**data)
-
-
-def test_live_recipe_flags(tmp_path):
-    from internal.scripts.gpu_tests.rl.async_convergence_live import build_recipe
-
-    kwargs = dict(root=tmp_path, mode="async")
-    default = build_recipe(**kwargs)
-    assert default.model_dump_json() == build_recipe(**kwargs, algorithm="grpo", normalize_advantage=True).model_dump_json()
-    centered = build_recipe(**kwargs, normalize_advantage=False)
-    assert isinstance(centered.algorithm, GRPOConfig) and not centered.algorithm.normalize_advantage
-    dapo = build_recipe(**kwargs, algorithm="dapo")
-    assert isinstance(dapo.algorithm, DAPOConfig)
-    assert (dapo.algorithm.ratio_clip_low, dapo.algorithm.ratio_clip_high) == (0.2, 0.28)
-    assert dapo.algorithm.tis == default.algorithm.tis

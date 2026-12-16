@@ -70,6 +70,15 @@ def require_history(family: str, policy: HistoryPolicy | None, styles: set[str])
             raise ValueError(f"{family} lacks history capabilities: {sorted(missing)}")
 
 
+def summary_style(family: str) -> str:
+    from titaninfra.data.sft.dispatch import _get_supported_features
+
+    features = _get_supported_features(family) or ()
+    style = next((name for name, feature in _STYLES.items() if feature in features), 'system_prefix')
+    require_history(family, HistoryPolicy(insert_summary=True), {style})
+    return style
+
+
 @dataclass(frozen=True, slots=True)
 class HistoryWindow:
     """Freeze the replaced range so later extensions preserve the sampled prefix."""
@@ -94,10 +103,10 @@ class HistoryWindow:
             require_history(family, policy, set())
             return cls(start, end, policy)
         insertion = HistoryPolicy(insert_summary=True)
-        require_history(family, insertion, {"system_prefix"})
+        style = summary_style(family)
         text = summarize(tuple(messages[start:end]))
         if not isinstance(text, str) or not text.strip():
             raise ValueError("history summary must be nonempty text")
         return cls(start, end, insertion, HistorySummaryBlock(
-            text=text, compressed_turn_count=len(starts) - keep, style="system_prefix", weight=0.0,
+            text=text, compressed_turn_count=len(starts) - keep, style=style, weight=0.0,
         ))

@@ -138,6 +138,9 @@ class VLLMConfig(BaseModel):
     False silently mean something different.
     """
 
+    image_inputs: bool = Field(default=False, strict=True)
+    """Enable Kimi-VL images through vLLM 0.33.1 native content_parts."""
+
     enable_prefix_caching: bool = Field(default=False, strict=True)
     """Reuse same-version prompt KV; every current commit still clears the cache."""
 

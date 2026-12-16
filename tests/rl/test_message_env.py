@@ -1038,3 +1038,88 @@ def test_message_rollout_tool_call_error_is_parse_not_infra():
     assert rollout.reward is not None and rollout.reward.reward == 0.0
     assert rubric.calls == [(sample, generate.completions[0])]
     assert env.close_calls == 1
+
+
+
+def test_parallel_tool_results_bounded_ordered_and_isolated():
+    from titaninfra.data.schema import ToolUseBlock
+    from titaninfra.rl.environments import ToolCallError
+
+    async def run():
+        active = peak = 0
+        started = asyncio.Event()
+
+        async def tool(args):
+            nonlocal active, peak
+            active += 1
+            peak = max(active, peak)
+            try:
+                if args['n'] == 0:
+                    await started.wait()
+                    return 'first'
+                if args['n'] == 1:
+                    started.set()
+                    raise ToolCallError('bad args')
+                if args['n'] == 2:
+                    await asyncio.Event().wait()
+                return 'last'
+            finally:
+                active -= 1
+
+        env = LocalToolEnv('tool', tool, max_parallel_tools=2, tool_timeout_seconds=0.2)
+        await env.init(_sample())
+        calls = [ToolUseBlock(str(i), 'tool', {'n': i}) for i in range(4)]
+        step = await env.step({'role': 'assistant', 'blocks': calls})
+        results = [b for m in step.messages for b in m.get('blocks', [])]
+        assert [r.tool_use_id for r in results] == ['0', '1', '2', '3']
+        assert [r.is_error for r in results] == [False, True, True, False]
+        assert results[0].text == 'first' and results[-1].text == 'last'
+        assert peak == 2 and active == 0
+        await env.close()
+
+    asyncio.run(run())
+
+
+def test_parallel_tools_real_chatml_extend(monkeypatch):
+    from titaninfra.rl.environments.renderer import FamilyMessageRenderer
+
+    for i, token in enumerate(('<|im_start|>', '<|endoftext|>', '<tool_call>', '</tool_call>', '<think>', '</think>')):
+        monkeypatch.setitem(_SPECIAL_IDS, token, 164000 + i)
+    monkeypatch.setitem(globals(), '_SPECIAL_PATTERN', re.compile('(' + '|'.join(map(re.escape, _SPECIAL_IDS)) + ')'))
+    tokenizer = _KimiTokenizerDouble()
+    tokenizer.all_special_ids = list(_SPECIAL_IDS.values())
+    renderer = FamilyMessageRenderer(tokenizer, 'qwen3')
+    calls = '\n'.join(f'<tool_call>\n{_TOOL_CALL}\n</tool_call>' for _ in range(2))
+    generate = _ScriptedGenerateIds(tokenizer, [(calls, 'stop'), ('answer', 'stop')])
+    rollout = asyncio.run(run_message_rollout(
+        _sample(), environment=LocalToolEnv(_TOOL_NAME, lambda args: 'success'), renderer=renderer,
+        generate_ids_fn=generate, request_id_prefix='parallel', policy_version=_POLICY_VERSION,
+        config=MessageRolloutConfig(),
+    ))
+    assert rollout.status is RolloutStatus.COMPLETED
+    first, second = rollout.turns
+    assert second.bridge_action is BridgeAction.EXTEND
+    assert second.prompt_token_ids[:second.prompt_prefix_len] == first.prompt_token_ids + first.completion.token_ids
+    assert tokenizer.decode(second.prompt_token_ids).count('success') == 2
+
+
+
+def test_parallel_infra_preserves_siblings_and_rejects_rollout():
+    from titaninfra.data.schema import ToolUseBlock
+
+    def tool(args):
+        if args['fail']:
+            raise RuntimeError('unavailable')
+        return 'ok'
+
+    async def run():
+        env = LocalToolEnv('tool', tool)
+        await env.init(_sample())
+        calls = [ToolUseBlock(str(i), 'tool', {'fail': i == 0}) for i in range(2)]
+        step = await env.step({'role': 'assistant', 'blocks': calls})
+        assert step.done and step.status is RolloutStatus.ERROR_INFRA
+        assert step.messages[0]['blocks'][0].is_error
+        assert step.messages[1]['blocks'][0].text == 'ok'
+        await env.close()
+
+    asyncio.run(run())

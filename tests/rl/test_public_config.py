@@ -685,6 +685,8 @@ def test_diagnostics_config_defaults_and_contract():
         "weight_ulp_sample_size": 1024,
         "logprob_ulp": False,
         "record_gae_evidence": False,
+        "parity": {"mode": "off", "max_ulp": 2**30, "max_mean_abs_diff": 0.05,
+                   "abs_tolerance": 0.1, "max_exceed_fraction": 0.1},
     }
     # lax coercion would silently turn 1 into True; the switch is strict.
     with pytest.raises(ValidationError):
@@ -816,6 +818,8 @@ def test_rl_config_diagnostics_default_preserves_legacy_behavior():
         "weight_ulp_sample_size": 1024,
         "logprob_ulp": False,
         "record_gae_evidence": False,
+        "parity": {"mode": "off", "max_ulp": 2**30, "max_mean_abs_diff": 0.05,
+                   "abs_tolerance": 0.1, "max_exceed_fraction": 0.1},
     }
 
 

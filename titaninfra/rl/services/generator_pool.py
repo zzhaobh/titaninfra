@@ -79,25 +79,27 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-_REQUEST_ID_TURN_SUFFIX = re.compile(r"-turn-\d+\Z")
+_REQUEST_ID_SESSION_SUFFIX = re.compile(r"-(?:turn|summary)-\d+\Z")
 
 
 def session_key_for_request_id(request_id: str) -> str:
-    """Return the session key: the request ID minus one trailing turn suffix.
+    """Return the session key: the request ID minus one trailing turn or summary suffix.
 
-    Exactly one trailing ``-turn-<digits>`` is stripped, anchored at the
-    strict end of the string (``\\Z``), so an ID ending in a newline keeps
-    its suffix unstripped; every other character is preserved, so IDs
-    without that suffix (including probe IDs) key to themselves. An ID that
-    is nothing but the turn suffix (``-turn-3``) would key to the empty
+    Exactly one trailing ``-turn-<digits>`` or ``-summary-<digits>`` is
+    stripped, anchored at the strict end of the string (``\\Z``), so an ID
+    ending in a newline keeps its suffix unstripped; every other character
+    is preserved, so IDs without that suffix (including probe IDs) key to
+    themselves. Policy-summary sub-requests therefore share their parent
+    episode's replica lease and are released with it. An ID that is nothing
+    but the suffix (``-turn-3`` or ``-summary-0``) would key to the empty
     string and raises ``ValueError``, as do empty and non-string IDs.
     """
     if not isinstance(request_id, str) or not request_id:
         raise ValueError(f"request_id must be a nonempty string, got {request_id!r}")
-    session = _REQUEST_ID_TURN_SUFFIX.sub("", request_id)
+    session = _REQUEST_ID_SESSION_SUFFIX.sub("", request_id)
     if not session:
         raise ValueError(
-            f"session key must be nonempty after stripping the turn suffix, got {request_id!r}"
+            f"session key must be nonempty after stripping the turn or summary suffix, got {request_id!r}"
         )
     return session
 
@@ -136,12 +138,14 @@ class _RankZeroGenerator:
         *,
         max_tokens: int | None = None,
         cache_salt: str | None = None,
+        images: tuple = (),
     ) -> Completion:
         return await self._rank0.generate.call_one(
             request_id,
             token_ids,
             max_tokens=max_tokens,
             **({"cache_salt": cache_salt} if cache_salt is not None else {}),
+            **({"images": images} if images else {}),
         )
 
     async def pause(self, mode: str = "abort", *, clear_cache: bool = True) -> None:
@@ -216,6 +220,7 @@ class GeneratorPool:
         *,
         max_tokens: int | None = None,
         cache_salt: str | None = None,
+        images: tuple = (),
     ) -> Completion:
         """Sample one completion from the replica holding this session's lease.
 
@@ -243,6 +248,7 @@ class GeneratorPool:
             token_ids,
             max_tokens=max_tokens,
             **({"cache_salt": cache_salt} if cache_salt is not None else {}),
+            **({"images": images} if images else {}),
         )
 
     @property

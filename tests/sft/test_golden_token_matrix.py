@@ -70,7 +70,7 @@ def cases():
     for source in MATRIX:
         family = 'deepseek_v4' if source == 'stub' else source
         scenarios = ['plain', 'system', 'multi', 'current', 'historical', 'tools', 'boundary']
-        if family == 'deepseek_v4':
+        if family in ('deepseek_v4', 'kimi_vl'):
             scenarios.append('summary')
         if MATRIX[family].parallel:
             scenarios.append('parallel')
@@ -200,9 +200,16 @@ def test_golden(tokenizer, family, scenario, caplog):
             tokenize_sample(full, tokenizer, family)
         return
     if scenario == 'summary':
-        if family != 'deepseek_v4':
-            with pytest.raises(ValueError, match='history_summary_latest_reminder'):
-                tokenize_sample(full, tokenizer, family)
+        if family == 'kimi_vl':
+            full['messages'][0] = {'role': 'system', 'blocks': [
+                {'type': 'history_summary', 'text': 'Earlier context', 'style': 'system_prefix'}]}
+            encoded = tokenize_sample(full, tokenizer, family, train_on_inputs=True)
+            expected = tokenizer.encode(
+                '<|im_system|>system<|im_middle|>You are a helpful assistant<|im_end|>'
+                '<|im_system|>system<|im_middle|>Earlier context<|im_end|>', add_special_tokens=False,
+            )
+            assert encoded.input_ids[:len(expected)] == tuple(expected)
+            assert set(encoded.labels[:len(expected)]) == {-100}
             return
         full['messages'][0] = {'role': 'system', 'blocks': [
             {'type': 'history_summary', 'text': 'Earlier context', 'style': 'latest_reminder'}]}

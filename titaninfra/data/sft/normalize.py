@@ -97,20 +97,8 @@ def _compute_history_boundary(raw_messages: list, keep_last_n: int | None) -> in
 
 def resolve_history_window(messages, starts, policy: HistoryPolicy, *, family: str,
                            summarize: Summarizer | None = None) -> HistoryWindow:
-    """Resolve a fixed selection and attach a supplied reminder when supported."""
-    from titaninfra.data.sft.capabilities import FEATURE_HISTORY_SUMMARY_LATEST_REMINDER
-    from titaninfra.data.sft.dispatch import _get_supported_features
-
-    if summarize is None:
-        return HistoryWindow.resolve(messages, starts, policy, family=family)
-    if FEATURE_HISTORY_SUMMARY_LATEST_REMINDER not in (_get_supported_features(family) or ()):
-        return HistoryWindow.resolve(messages, starts, policy, family=family, summarize=summarize)
-    window = HistoryWindow.resolve(messages, starts, policy, family=family)
-    text = summarize(tuple(messages[window.start:window.end]))
-    if not isinstance(text, str) or not text.strip():
-        raise ValueError("history summary must be nonempty text")
-    summary = HistorySummaryBlock(text, len(starts) - policy.keep_last_n, "latest_reminder", 0.0)
-    return dataclasses.replace(window, summary=summary)
+    """Resolve the window using the routed encoder's declared summary style."""
+    return HistoryWindow.resolve(messages, starts, policy, family=family, summarize=summarize)
 
 
 def summary_role(style: str) -> Role:
@@ -204,6 +192,10 @@ def from_sft_sample(sample_json: dict, *, history: HistoryWindow | None = None) 
         else:
             summary_blocks = [history.summary] if history.summary is not None else []
         head: list[NormalizedMessage] = []
+        if (history is None and summary_blocks and summary_blocks[0].style == "system_prefix"
+                and normalized[0].role == "system" and normalized[0].turn_role == "history"
+                and not any(isinstance(b, HistorySummaryBlock) for b in normalized[0].blocks)):
+            head.append(dataclasses.replace(normalized[0], weight=0.0, turn_role="current"))
         if summary_blocks:
             head.append(
                 NormalizedMessage(

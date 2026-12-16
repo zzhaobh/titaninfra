@@ -16,7 +16,9 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from titaninfra.config.model import ModelConfig
 from titaninfra.config.train import TrainConfig
-from titaninfra.rl.agent.config import CompactionConfig, PartialRolloutConfig
+from titaninfra.rl.agent.config import CompactionConfig as BaseCompactionConfig
+from titaninfra.rl.agent.config import PartialRolloutConfig
+from titaninfra.rl.agent.policy_compactor import CompactionConfig
 from titaninfra.rl.backends.vllm.config import (
     DEFAULT_SERVER_MAX_MODEL_LEN,
     VLLMConfig,
@@ -38,7 +40,10 @@ __all__ = [
     "CompositeRubricConfig",
     "CriticConfig",
     "DAPOConfig",
+    "DrGRPOConfig",
+    "GSPOConfig",
     "DiagnosticsConfig",
+    "RolloutParityConfig",
     "EvaluationConfig",
     "ExpertReplayConfig",
     "GRPOConfig",
@@ -137,6 +142,52 @@ class GRPOConfig(BaseModel):
         # fields must be actual numbers.
         if isinstance(value, bool):
             raise ValueError(f"value must be a number, not a boolean: {value!r}")
+        return value
+
+
+class _OnPolicyGroupConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, allow_inf_nan=False)
+
+    group_size: int = Field(ge=2)
+    num_prompts_per_step: int = Field(ge=1)
+    kl_coef: float = Field(default=0.0, ge=0, le=0)
+    tis: None = None
+    off_policy_correction: None = None
+    expert_replay: ExpertReplayConfig = Field(default_factory=ExpertReplayConfig)
+
+    @model_validator(mode="after")
+    def _reject_replay(self):
+        if self.expert_replay.enabled:
+            raise ValueError("expert_replay (R3) is unverified for this objective")
+        return self
+
+
+class DrGRPOConfig(_OnPolicyGroupConfig):
+    """Centered rewards and a fixed token budget per scheduled response."""
+
+    name: Literal["dr_grpo"] = "dr_grpo"
+    token_normalizer: int = Field(ge=1)
+    clip_epsilon: float = Field(default=0.2, gt=0, lt=1)
+    normalize_advantage: Literal[False] = False
+    loss_reduction: Literal["constant"] = "constant"
+    num_loss_chunks: int = Field(default=1, ge=1)
+
+
+class GSPOConfig(_OnPolicyGroupConfig):
+    """Clip one geometric-mean ratio per complete packed response."""
+
+    name: Literal["gspo"] = "gspo"
+    clip_epsilon: float = Field(default=3e-4, gt=0, lt=1)
+    normalize_advantage: Literal[True] = True
+    advantage_epsilon: float = Field(default=1e-6, gt=0)
+    loss_reduction: Literal["sequence_mean", "token_mean"] = "sequence_mean"
+    num_loss_chunks: int = 1
+
+    @field_validator("num_loss_chunks")
+    @classmethod
+    def _require_complete_responses(cls, value: int) -> int:
+        if value != 1:
+            raise ValueError("GSPO requires num_loss_chunks=1: clipping needs complete responses before backward")
         return value
 
 
@@ -459,6 +510,18 @@ class RolloutTestConfig(BaseModel):
         return value
 
 
+class RolloutParityConfig(BaseModel):
+    """Per-rank limits over a full packed step; bitwise ignores native limits."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, allow_inf_nan=False)
+
+    mode: Literal["off", "native", "bitwise"] = "off"
+    max_ulp: float = Field(default=1073741824.0, ge=0)
+    max_mean_abs_diff: float = Field(default=0.05, ge=0)
+    abs_tolerance: float = Field(default=0.1, ge=0)
+    max_exceed_fraction: float = Field(default=0.1, ge=0, le=1)
+
+
 class DiagnosticsConfig(BaseModel):
     """Switches for optional heavy diagnostics artifacts.
 
@@ -475,6 +538,7 @@ class DiagnosticsConfig(BaseModel):
     always-on regardless of this switch."""
     weight_ulp_sample_size: int = Field(default=1024, strict=True, ge=1)
     """Deterministic per-tensor sample budget for served-weight ULP metrics."""
+    parity: RolloutParityConfig = Field(default_factory=RolloutParityConfig)
     logprob_ulp: bool = Field(default=False, strict=True)
     """Recompute per-token logprobs from existing logits for ULP diagnostics."""
     record_gae_evidence: bool = Field(default=False, strict=True)
@@ -623,7 +687,7 @@ class AsyncConfig(BaseModel):
             return min(self.window_size, self.max_policy_age + 1)
         return self.window_size
 
-    def validate_algorithm(self, algorithm: GRPOConfig | PPOConfig | DAPOConfig) -> None:
+    def validate_algorithm(self, algorithm: GRPOConfig | PPOConfig | DAPOConfig | DrGRPOConfig | GSPOConfig) -> None:
         if (
             self.stale_policy == "correct"
             and algorithm.off_policy_correction is None
@@ -846,6 +910,14 @@ class MessageEnvironmentConfig(FunctionEnvConfig):
     max_context_tokens: int = Field(..., ge=1, strict=True)
     compaction: CompactionConfig | None = None
     partial_rollout: PartialRolloutConfig = PartialRolloutConfig()
+    turn_ledger: str | None = Field(default=None, min_length=1, description='Run-scoped shared SQLite path')
+
+    @field_validator("compaction", mode="before")
+    @classmethod
+    def _upcast_base_compaction(cls, value: Any) -> Any:
+        if isinstance(value, BaseCompactionConfig) and not isinstance(value, CompactionConfig):
+            return CompactionConfig(**value.model_dump())
+        return value
 
     @model_validator(mode="after")
     def _check_compaction(self) -> MessageEnvironmentConfig:
@@ -1031,7 +1103,7 @@ class RLConfig(BaseModel):
     model: ModelConfig
     train: TrainConfig
     renderer: RendererConfig = Field(default_factory=RendererConfig)
-    algorithm: GRPOConfig | PPOConfig | DAPOConfig
+    algorithm: GRPOConfig | PPOConfig | DAPOConfig | DrGRPOConfig | GSPOConfig
     environment: (
         FunctionEnvConfig
         | RLGymEnvironmentConfig
@@ -1067,6 +1139,15 @@ class RLConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_recipe(self) -> RLConfig:
+        if self.generator.image_inputs and (
+            self.model.name != 'kimi_k2_7/Kimi-VL-A3B'
+            or not isinstance(self.environment, MessageEnvironmentConfig)
+            or self.environment.max_turns != 1
+            or not isinstance(self.algorithm, GRPOConfig)
+            or self.algorithm.expert_replay.enabled
+            or self.model.cp > 1
+        ):
+            raise ValueError('image_inputs requires single-turn Kimi-VL message GRPO with cp=1 and no expert replay')
         if isinstance(self.schedule, AsyncConfig):
             if self.resources.colocate_generators or self.physical_schedule is ScheduleMode.COLOCATED_SLEEP:
                 raise ValueError(
@@ -1323,7 +1404,15 @@ class RLConfig(BaseModel):
                 "P2 production GRPOLoss has no KL term and requires algorithm.kl_coef=0; "
                 f"got {self.algorithm.kl_coef}"
             )
-        if self.algorithm.loss_reduction != "token_mean":
+        if isinstance(self.algorithm, (DrGRPOConfig, GSPOConfig)):
+            if not isinstance(self.schedule, SyncConfig):
+                raise ValueError(f"{self.algorithm.name} requires a synchronous schedule")
+            if isinstance(self.algorithm, GSPOConfig):
+                if self.model.pp != 1 or self.model.tp != 1 or self.model.cp != 1:
+                    raise ValueError("GSPO requires pp=tp=cp=1 for complete packed responses")
+                if getattr(self.model, "num_mtp_layers", 0) or getattr(self.model, "mtp_layers", None):
+                    raise ValueError("GSPO does not support MTP")
+        elif self.algorithm.loss_reduction != "token_mean":
             raise ValueError(
                 "P2 only supports loss_reduction='token_mean'; "
                 f"got {self.algorithm.loss_reduction!r}"

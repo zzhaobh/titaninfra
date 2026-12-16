@@ -1,11 +1,13 @@
-"""Four-turn GRPO: three calculator calls followed by an unaided invoice total."""
+"""Invoice GRPO with a fixed hard benchmark or a seeded three-level curriculum."""
 
 from collections.abc import Iterator
 
 from examples.rl.kimi_tool_math import make_kimi_tool_math_config
 from titaninfra.rl import EvaluationConfig, MessageEnvironmentConfig, RLConfig
-from titaninfra.rl.agent.config import CompactionConfig
+from titaninfra.rl.agent import CompactionConfig
 from titaninfra.rl.environments.message import EnvInit, EnvStep, ToolCallError
+from titaninfra.rl.gym import CurriculumConfig, RLGymConfig, rl_gym_dataset
+from titaninfra.rl.gym.curriculum import invoice_reward
 from titaninfra.rl.gym.tools import calculator
 from titaninfra.rl.rubrics.composed import is_scoreable
 from titaninfra.rl.types import Rollout, RubricOutput, Sample
@@ -14,7 +16,10 @@ MODULE = "examples.rl.kimi_long_horizon_agent"
 TRIGGER = 320
 
 
-def dataset(offset: int = 0) -> Iterator[Sample]:
+def dataset(offset: int = 0, **gym) -> Iterator[Sample]:
+    if gym:
+        yield from rl_gym_dataset(**gym)
+        return
     for i in range(offset, offset + 4):
         expressions = []
         value = str(123 + i)
@@ -93,6 +98,9 @@ def score(sample: Sample, rollouts: tuple[Rollout, ...]) -> tuple[RubricOutput |
         if not is_scoreable(rollout):
             outputs.append(None)
             continue
+        if sample.metadata.get("kind") == "curriculum":
+            outputs.append(invoice_reward(sample, rollout))
+            continue
         expected = sample.metadata["expressions"]
         correct = sum(
             turn.completion.finish_reason == "stop" and turn.completion.message["content"].strip() == expression
@@ -110,7 +118,12 @@ def score(sample: Sample, rollouts: tuple[Rollout, ...]) -> tuple[RubricOutput |
 
 
 def make_kimi_long_horizon_agent_config(
-    *, dump_folder: str, ckpt_subdir: str, steps: int = 2, base_url: str = "http://127.0.0.1:18091"
+    *,
+    dump_folder: str,
+    ckpt_subdir: str,
+    steps: int = 2,
+    base_url: str = "http://127.0.0.1:18091",
+    curriculum: CurriculumConfig | None = None,
 ) -> RLConfig:
     base = make_kimi_tool_math_config(
         dump_folder=dump_folder, ckpt_subdir=ckpt_subdir, base_url=base_url, expert_replay=False
@@ -119,10 +132,18 @@ def make_kimi_long_horizon_agent_config(
     data["train"].update(steps=steps, seq_len=4096, lr=2e-6, ckpt_interval=1, keep_latest_k=3)
     data["algorithm"].update(group_size=4, num_prompts_per_step=4, num_loss_chunks=8)
     data["resources"].update(max_concurrent_rollouts=16, max_concurrent_rollout_groups=4)
+    train, held = {}, {"offset": 10}
+    factory = f"{MODULE}:CalculatorChain"
+    if curriculum:
+        gym = RLGymConfig(seed=17, size=4, arithmetic=None, search=None, curriculum=curriculum)
+        train = gym.model_dump(mode="json")
+        held = dict(train, seed=0)
+        factory = "titaninfra.rl.gym:make_rl_gym_environment"
     data["environment"] = MessageEnvironmentConfig(
         dataset=f"{MODULE}:dataset",
+        dataset_kwargs=train,
         dataset_mode="fixed_batch",
-        factory=f"{MODULE}:CalculatorChain",
+        factory=factory,
         timeout_seconds=90,
         max_turns=4,
         max_context_tokens=512,
@@ -132,7 +153,7 @@ def make_kimi_long_horizon_agent_config(
     data["generator"].update(max_model_len=4096, max_tokens=64, seed=17, enable_prefix_caching=True)
     data["rollout"].update(max_prompt_tokens=256, max_response_tokens=64, seed=17)
     data["evaluation"] = EvaluationConfig(
-        dataset=f"{MODULE}:dataset", dataset_kwargs={"offset": 10}, seed=0, interval=1, sample_count=4
+        dataset=f"{MODULE}:dataset", dataset_kwargs=held, seed=0, interval=1, sample_count=4
     )
     data["diagnostics"].update(record_rollouts=True, logprob_ulp=True)
     return RLConfig.model_validate(data)

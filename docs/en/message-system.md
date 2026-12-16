@@ -276,7 +276,7 @@ Block `summarize` formats text with `summary_template`. Separately,
 `insert_summary=True` excludes `keep_last_n`, ignores `per_type`, and replaces
 history with a zero-weight system turn tagged `summary` if supplied blocks
 reach normalization. Without those blocks the history disappears. **Use only
-keep/drop for these encoders.** Schema acceptance alone does not guarantee rendering. DeepSeek V4 supports only the `latest_reminder` style; no style has a fallback.
+keep/drop for these encoders.** Schema acceptance alone does not guarantee rendering. DeepSeek V4 supports `latest_reminder` and Kimi-VL supports `system_prefix`; no style has a fallback.
 
 ## 7. Tool declarations and conversion
 
@@ -343,9 +343,9 @@ All ten SFT encoders declare text, system, multi-turn, message weights and `FEAT
 
 [Inkling 2 Mini](training.md#inkling-2-mini) uses native message encoding for text and image SFT. `mode="off"` renders effort 0; the default is 0.9. Each assistant turn has one supervised EOS. Image positions and padding are masked. The fixed three-pass network runs independently of effort.
 
-Only DeepSeek V4 declares `FEATURE_HISTORY_SUMMARY_BLOCK` and
-`FEATURE_HISTORY_SUMMARY_LATEST_REMINDER`; the other nine reject summary blocks
-and styles. No family supports per-type summarize or `system_prefix` / `ephemeral_block`.
+DeepSeek V4 and Kimi-VL declare `FEATURE_HISTORY_SUMMARY_BLOCK` with
+`FEATURE_HISTORY_SUMMARY_LATEST_REMINDER` and `FEATURE_HISTORY_SUMMARY_SYSTEM_PREFIX`,
+respectively. Other families reject summaries. All reject per-type `summarize` and `ephemeral_block`.
 `require_normalized_history` validates policy capabilities after normalization in
 both SFT dispatch and RL prompt construction. Unsupported blocks produce
 structured `capability_mismatch` warnings and are pruned; losing all assistant
@@ -434,6 +434,14 @@ document and `cache_salt` for KV isolation. Documents share the sibling's
 advantage. Compaction requires synchronous GRPO without R3, TIS or MTP.
 `weight_version_spans` trace sampled tokens; mixed versions default to rejection.
 Audit counts do not authorize training on interrupted async rollouts.
+
+### Summaries, recovery and image trajectories
+
+- Kimi-VL renders a nonempty `HistorySummaryBlock(style="system_prefix")` as a separate zero-loss system turn before the first user. SFT and RL share `require_normalized_history` after normalization and require both the summary block and its family-specific style.
+- Set `policy=PolicyCompactionConfig(enabled=True)` inside `MessageEnvironmentConfig.compaction` to summarize replaced interactions and prior memory with the current policy (128 tokens by default, enforced as a hard per-request `max_tokens` cap). Generation is opt-in. A nonempty plain-text summary stopped at the cap (`finish_reason="length"`) trains all capped content tokens; `stop` excludes the EOS token. Only `train_summary_tokens=True` projects the sampled summary and its behavior logprobs into a separate auxiliary document with the episode’s GRPO advantage. The summary in subsequent prompts always has zero loss. Version or weight-span mismatches always fail loudly; empty or over-cap policy summaries follow `on_invalid_summary` (`"drop_oldest"` by default prunes oldest interactions or carries forward prior memory without training a new summary, while `"fail"` raises).
+- Set `turn_ledger` to a run-scoped shared SQLite path. On resume, `TurnLedger` checks checkpoint identity and reuses completed results. Continuing from a committed boundary requires the environment’s `resume_turn`; unsupported continuations are excluded. Interrupted `in_flight` turns are excluded as infrastructure errors to avoid repeating tool side effects.
+- `TrajectoryTree` appends within a branch (`CLEAN`), branches from a parent segment (`FORK`), or replaces a suffix of the parent’s last response within an explicit `max_realign_tokens` budget (`REALIGN`). Training documents supervise shared prefixes once by default and preserve independent draws with identical IDs.
+- Single-turn Kimi-VL message GRPO requires `generator.image_inputs=True` (default `False`), `max_turns=1`, `cp=1` and expert replay off. Before text encoding, RL converts user `ImageBlock` inputs to RGB PNGs with SHA-256 digests and grid placeholders. vLLM expands one placeholder per image using `content_parts`. `KimiImageBatcher` checks the processor grid against expanded positions for training with frozen vision encoder and projector. This adapter is separate from native SFT encoder image support.
 
 ## 10. MDS conversion
 

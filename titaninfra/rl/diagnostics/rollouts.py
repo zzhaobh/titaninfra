@@ -260,6 +260,8 @@ def rollout_json_records(groups: Any, *, record_artifacts: bool = False) -> list
                     "stop_reason": completion.stop_reason,
                     "message": _json_safe(completion.message),
                 }
+                if turn.images:
+                    record['image_sha256'] = [image.digest for image in turn.images]
                 if record_artifacts:
                     artifact = completion.routed_experts
                     record["routed_experts"] = (

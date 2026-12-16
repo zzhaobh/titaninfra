@@ -500,6 +500,7 @@ class PipelinedController(SyncController):
             try:
                 result = await self._commit_groups(
                     batch.groups,
+                    rollout_window=(batch.started_ns / 1e9, batch.finished_ns / 1e9),
                     num_new_samples=len(batch.samples),
                     include_groups=self._committing_include_groups,
                     force_checkpoint=force_checkpoint,
@@ -625,6 +626,11 @@ class PipelinedController(SyncController):
                 probe=None,
             )
         self._clear_pending_save()
+        seconds = (pending.task.result() - pending.save_started_ns) / 1e9
+        phases = commit.result.phase_seconds
+        if phases is not None:
+            phases["total_step"] += seconds - phases["checkpoint"]
+            phases["checkpoint"] = seconds
         return commit.result
 
     async def aclose(self, timeout_seconds: float) -> None:
@@ -763,9 +769,11 @@ class PipelinedController(SyncController):
 
     async def _persist_deferred(
         self, state: Mapping[str, Any], *, batch_serial: int, version: int, force: bool
-    ) -> None:
+    ) -> int:
         await super()._persist_barrier(state, optimizer_updated=True, force=force)
-        _log_event("save_done", batch=batch_serial, version=version)
+        finished_ns = time.monotonic_ns()
+        _log_event("save_done", batch=batch_serial, version=version, ts_ns=finished_ns)
+        return finished_ns
 
     async def _train_admitted(self, admitted: Sequence[RolloutGroup]) -> tuple[int, dict[str, Any] | None]:
         """Inherited trainer seam: train timing plus the age-1 lookahead window.

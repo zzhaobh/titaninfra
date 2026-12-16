@@ -122,16 +122,9 @@ def test_expansion():
         assert s.logprobs[s.loss_mask].tolist() == [[-1.0, -2.0], [-3.0], [-4.0]][i % 3]
 
 
-def test_summary_window(monkeypatch):
+def test_summary_window():
     from titaninfra.data.schema import HistorySummaryBlock
-    from titaninfra.data.sft import capabilities as caps
-    from titaninfra.data.sft.encoders import kimi_vl
     from titaninfra.rl.agent.compaction import compact
-
-    monkeypatch.setattr(kimi_vl, "SUPPORTED_FEATURES", frozenset({
-        caps.FEATURE_HISTORY_POLICY_SUMMARIZE, caps.FEATURE_HISTORY_SUMMARY_BLOCK,
-        caps.FEATURE_HISTORY_SUMMARY_SYSTEM_PREFIX,
-    }))
     messages = tuple({"role": role, "content": str(i)} for i, role in enumerate(
         ("user", "assistant", "user", "assistant", "user"), 1
     ))

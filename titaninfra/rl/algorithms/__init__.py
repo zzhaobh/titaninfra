@@ -1,8 +1,8 @@
-"""GRPO, DAPO and critic-free PPO algorithm primitives.
+"""Group-relative and critic-free PPO algorithm primitives.
 
 ``advantages_for_groups`` is the single dispatch point for computing
-advantages once per controller batch: GRPO and DAPO keep their existing per-group
-estimator unchanged, PPO computes one batch-level baseline over the whole
+advantages once per controller batch: GRPO, Dr. GRPO, GSPO and DAPO share a
+per-group estimator, PPO computes one batch-level baseline over the whole
 batch. The controller routes the actor-critic (``gae``) arm around this
 entry entirely — token-level GAE targets are computed in the trainer
 transaction — and the hard ``NotImplementedError`` guard here (and in
@@ -18,18 +18,18 @@ from collections.abc import Sequence
 
 from titaninfra.rl.algorithms.grpo import group_advantages
 from titaninfra.rl.algorithms.ppo import batch_advantages
-from titaninfra.rl.config import DAPOConfig, GRPOConfig, PPOConfig
+from titaninfra.rl.config import DAPOConfig, DrGRPOConfig, GRPOConfig, GSPOConfig, PPOConfig
 from titaninfra.rl.types import RolloutGroup
 
 __all__ = ["advantages_for_groups"]
 
 
 def advantages_for_groups(
-    groups: Sequence[RolloutGroup], algorithm: GRPOConfig | PPOConfig | DAPOConfig
+    groups: Sequence[RolloutGroup], algorithm: GRPOConfig | PPOConfig | DAPOConfig | DrGRPOConfig | GSPOConfig
 ) -> tuple[tuple[float, ...] | None, ...]:
     """One advantage entry per group, in input order.
 
-    GRPO and DAPO keep the existing per-group semantics exactly: each group's rewards
+    For GRPO, Dr. GRPO, GSPO and DAPO, each group's rewards
     go through :func:`group_advantages` independently, and a group with a
     missing reward or zero group variance maps to ``None`` (fail-closed
     exclusion); an empty input yields an empty result, matching the
@@ -51,7 +51,7 @@ def advantages_for_groups(
                 "batch_mean baseline for an unwired estimator"
             )
         return batch_advantages(groups, algorithm)
-    if isinstance(algorithm, (GRPOConfig, DAPOConfig)):
+    if isinstance(algorithm, (GRPOConfig, DAPOConfig, DrGRPOConfig, GSPOConfig)):
         advantages: list[tuple[float, ...] | None] = []
         for group in groups:
             rewards = _group_rewards(group)
@@ -60,7 +60,7 @@ def advantages_for_groups(
             )
         return tuple(advantages)
     raise ValueError(
-        "advantages_for_groups requires a GRPOConfig, DAPOConfig or PPOConfig algorithm, "
+        "advantages_for_groups requires a registered group or PPO algorithm, "
         f"got {type(algorithm).__name__}"
     )
 

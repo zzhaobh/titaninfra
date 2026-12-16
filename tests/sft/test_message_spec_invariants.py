@@ -166,3 +166,13 @@ def test_sft_stop_markers_match_family_stop_policy(family_tokenizer):
             span_ids = encoded.input_ids[span.start:span.end]
             assert span_ids and span_ids[0] in policy.stop_token_ids
             assert encoded.labels[span.start] != -100
+
+
+@pytest.mark.parametrize('other,reason', [('system_prefix', 'at most one'), ('latest_reminder', 'conflicting')])
+def test_kimi_duplicate_summary_rejected(other, reason):
+    row = {'messages': [
+        {'role': 'system', 'blocks': [{'type': 'history_summary', 'text': 'old', 'style': style}]}
+        for style in ('system_prefix', other)
+    ]}
+    with pytest.raises(ValueError, match=reason):
+        require_normalized_history('kimi_vl', normalize.from_sft_sample(row))

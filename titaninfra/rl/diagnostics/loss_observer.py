@@ -14,7 +14,8 @@ globals, or running a second model forward. On every call it:
    ``temperature``);
 3. stashes a detached ``(trainer_logprobs, generator_logprobs, mask)`` triple,
    where the effective mask is ``loss_mask & isfinite(generator_logprobs)``
-   (the same token selection the upstream DAPO loss uses).
+   in observation-only mode. Parity checks the original loss mask so
+   nonfinite behavior values fail the gate.
 
 ``drain()`` concatenates every microbatch stashed since the last drain and
 runs :func:`titaninfra.rl.diagnostics.logprob_ulp.logprob_ulp_metrics` once, yielding
@@ -48,8 +49,9 @@ class LogprobULPObserver:
             ``compute_logprobs`` call, mirroring the upstream DAPO loss.
     """
 
-    def __init__(self, inner: Any) -> None:
+    def __init__(self, inner: Any, *, parity: Any = None) -> None:
         self._inner = inner
+        self.parity = parity if parity is not None and parity.mode != "off" else None
         self._pending: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
         self._starts: list[torch.Tensor] | None = None
         self._skip_reason: str | None = None
@@ -161,7 +163,7 @@ class LogprobULPObserver:
                 global_vocab_size=self._inner.global_vocab_size,
                 temperature=temperature,
             )
-        effective_mask = loss_mask & torch.isfinite(generator_logprobs)
+        effective_mask = loss_mask if self.parity else loss_mask & torch.isfinite(generator_logprobs)
         self._pending.append(
             (
                 trainer_logprobs.detach(),
@@ -233,9 +235,14 @@ class LogprobULPObserver:
             ids = starts.cumsum(dim=0, dtype=torch.int64) - 1
         self.reset()
         self._drain_count += 1
-        result = logprob_ulp_metrics(
-            trainer_logprobs, generator_logprobs, effective_mask, sequence_ids=ids
-        )
+        if self.parity:
+            from titaninfra.rl.diagnostics.parity import check_parity
+
+            result = check_parity(self.parity, trainer_logprobs, generator_logprobs, effective_mask, sequence_ids=ids)
+        else:
+            result = logprob_ulp_metrics(
+                trainer_logprobs, generator_logprobs, effective_mask, sequence_ids=ids
+            )
         if reason:
             result["sequence_skip_reason"] = reason
         return result

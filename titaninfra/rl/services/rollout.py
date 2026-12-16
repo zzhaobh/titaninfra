@@ -83,6 +83,7 @@ import dataclasses
 import hashlib
 import json
 import logging
+import time
 from typing import Any
 
 from titaninfra.monitoring.resources import observed
@@ -230,6 +231,9 @@ class RolloutService:
         # Render once per group: all siblings share the same audited prompt.
         rendered = self._renderer.render(sample.messages)
         prompt_ids = rendered.token_ids
+        images = getattr(rendered, 'multimodal', None) or ()
+        if images and (self._environment_factory is None or self._config.max_turns != 1):
+            raise ValueError('image inputs require a single-turn message environment')
         if self._max_prompt_tokens is not None and len(prompt_ids) > self._max_prompt_tokens:
             # Preflight rejection: the prompt can never fit the budget, so no
             # sibling is generated, scored or assigned a request id. Every
@@ -262,14 +266,17 @@ class RolloutService:
                 raise RuntimeError("evaluation request id already in-flight")
 
         def allocate(index: int) -> str:
+            if getattr(self._config, 'turn_ledger', None) and group_id.startswith('g'):
+                return f'{group_id}-s{index}'
             return seeded_ids[index] if seeded_ids is not None else self._next_request_id(group_id, index)
 
+        intervals: list[tuple[float, float]] = []
         rollouts: list[Rollout] = []
         if self._max_concurrent_rollouts == 1:
             for index in range(siblings):
                 rollouts.append(
                     await self._rollout_sibling(
-                        sample, allocate(index), prompt_ids, policy_version
+                        sample, allocate(index), prompt_ids, policy_version, intervals, images
                     )
                 )
         else:
@@ -281,7 +288,9 @@ class RolloutService:
 
             async def bounded_sibling(request_id: str) -> Rollout:
                 async with semaphore:
-                    return await self._rollout_sibling(sample, request_id, prompt_ids, policy_version)
+                    return await self._rollout_sibling(
+                        sample, request_id, prompt_ids, policy_version, intervals, images
+                    )
 
             tasks = [asyncio.create_task(bounded_sibling(request_id)) for request_id in request_ids]
             try:
@@ -301,7 +310,9 @@ class RolloutService:
             # Post-group scoring: exactly one call over the ordered siblings,
             # only when at least one sibling is scoreable; the ordered outputs
             # replace the per-sibling rewards in place (None for the rest).
+            score_start = time.monotonic()
             outputs = self._group_reward_fn(sample, tuple(rollouts))
+            intervals.append((score_start, time.monotonic()))
             rollouts = [
                 dataclasses.replace(rollout, reward=output)
                 for rollout, output in zip(rollouts, outputs, strict=True)
@@ -335,7 +346,8 @@ class RolloutService:
             siblings,
             policy_version,
         )
-        return RolloutGroup(group_id=group_id, sample_id=sample.sample_id, rollouts=tuple(rollouts))
+        return RolloutGroup(group_id=group_id, sample_id=sample.sample_id, rollouts=tuple(rollouts),
+                            environment_intervals=tuple(intervals))
 
     def _next_request_id(self, group_id: str, index: int) -> str:
         self._request_serial += 1
@@ -347,6 +359,8 @@ class RolloutService:
         request_id: str,
         prompt_ids: tuple[int, ...],
         policy_version: int,
+        intervals: list[tuple[float, float]],
+        images: tuple = (),
     ) -> Rollout:
         # Both environment branches share one release path: every sibling
         # that actually started releases its session lease exactly once, on
@@ -359,11 +373,24 @@ class RolloutService:
         if request_id in self._inflight_request_ids:
             raise RuntimeError(f"request id {request_id!r} already in-flight")
         self._inflight_request_ids.add(request_id)
+        env_start = time.monotonic()
+
+        async def generate(*args, **kwargs):
+            nonlocal env_start
+            intervals.append((env_start, time.monotonic()))
+            try:
+                return await self._generator.generate(*args, **kwargs)
+            finally:
+                env_start = time.monotonic()
+
         try:
             if self._environment_factory is not None:
-                return await self._run_message_sibling(sample, request_id, prompt_ids, policy_version)
-            return await self._run_function_sibling(sample, request_id, prompt_ids, policy_version)
+                return await self._run_message_sibling(sample, request_id, prompt_ids, policy_version, generate, images)
+            if images:
+                raise ValueError("image inputs require a message environment")
+            return await self._run_function_sibling(sample, request_id, prompt_ids, policy_version, generate)
         finally:
+            intervals.append((env_start, time.monotonic()))
             try:
                 release = getattr(self._generator, "release_session", None)
                 if release is not None:
@@ -377,12 +404,13 @@ class RolloutService:
         request_id: str,
         prompt_ids: tuple[int, ...],
         policy_version: int,
+        generate: Any,
     ) -> Rollout:
         async def generate_fn(messages: Any) -> Any:
             # The renderer's ids are the only prompt representation on this
             # path; ``messages`` is accepted for the env contract but never
             # re-tokenized.
-            return await self._generator.generate(request_id, prompt_ids)
+            return await generate(request_id, prompt_ids)
 
         return await run_function_rollout(
             sample,
@@ -400,6 +428,8 @@ class RolloutService:
         request_id: str,
         prompt_ids: tuple[int, ...],
         policy_version: int,
+        generate: Any,
+        images: tuple = (),
     ) -> Rollout:
         # The message branch is selected only for a validated
         # MessageEnvironmentConfig (see __init__), so the turn bound, context
@@ -415,10 +445,13 @@ class RolloutService:
             bind(request_id)
 
         async def generate_ids_fn(
-            request_id_: str, token_ids: tuple[int, ...], *, cache_salt: str | None = None
+            request_id_: str, token_ids: tuple[int, ...], *, max_tokens: int | None = None,
+            cache_salt: str | None = None, images: tuple = (),
         ) -> Any:
-            return await self._generator.generate(
-                request_id_, tuple(token_ids), **({"cache_salt": cache_salt} if cache_salt else {})
+            return await generate(
+                request_id_, tuple(token_ids), **({"max_tokens": max_tokens} if max_tokens is not None else {}),
+                **({"cache_salt": cache_salt} if cache_salt else {}),
+                **({"images": images} if images else {}),
             )
 
         return await run_message_rollout(
@@ -435,8 +468,10 @@ class RolloutService:
                 max_context_tokens=config.max_context_tokens,
                 compaction=config.compaction,
                 partial_rollout=config.partial_rollout,
+                turn_ledger=config.turn_ledger if request_id.startswith('g') else None,
             ),
             prompt_token_ids=prompt_ids,
+            images=images,
         )
 
     async def close(self) -> None:

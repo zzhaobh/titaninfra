@@ -261,6 +261,11 @@ class WordSortingConfig(RLGymModel):
         return self
 
 
+class CurriculumConfig(RLGymModel):
+    levels: tuple[Literal[1, 2, 3], ...] = Field(default=(1, 2, 3), min_length=1)
+    process_weight: float = Field(default=0.5, gt=0, lt=1)
+
+
 class RLGymConfig(RLGymModel):
     """One seed/size recipe; a non-None subconfig enables that task."""
 
@@ -271,6 +276,7 @@ class RLGymConfig(RLGymModel):
     decimal_arithmetic: DecimalArithmeticConfig | None = None
     leg_counting: LegCountingConfig | None = None
     word_sorting: WordSortingConfig | None = None
+    curriculum: CurriculumConfig | None = None
 
     @model_validator(mode="after")
     def _validate_task_selection(self) -> RLGymConfig:
@@ -287,6 +293,7 @@ class RLGymConfig(RLGymModel):
                 "decimal_arithmetic",
                 "leg_counting",
                 "word_sorting",
+                "curriculum",
             )
             if (config := getattr(self, name)) is not None
         )
@@ -365,6 +372,7 @@ __all__ = [
     "RL_GYM_VERSION",
     "SOURCE_MAX_TURNS",
     "ArithmeticConfig",
+    "CurriculumConfig",
     "DecimalArithmeticConfig",
     "IFGymConfig",
     "LegCountingConfig",

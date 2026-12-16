@@ -48,6 +48,10 @@ class _DirectAnswerEnv:
         self._closed = True
 
 
+def make_image_qa_environment() -> MessageEnv:
+    return _DirectAnswerEnv()
+
+
 class RLGym:
     """One fresh message environment per sibling; task state is never shared."""
 
@@ -57,6 +61,10 @@ class RLGym:
 
     def _make_delegate(self, sample: Sample) -> MessageEnv:
         kind = sample.metadata.get("kind", sample.metadata.get("task_id"))
+        if kind == "curriculum":
+            from titaninfra.rl.gym.curriculum import InvoiceChain
+
+            return InvoiceChain()
         if kind == "arithmetic":
             return LocalToolEnv("calculator", calculator)
         if kind == "search":

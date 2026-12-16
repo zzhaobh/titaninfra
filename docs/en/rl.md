@@ -152,6 +152,10 @@ loudly if zero global tokens survive), and reports
 Actor-critic GAE, MTP, TP/PP/CP > 1, and constrained training decoding are
 rejected with TIS; policy ages above 1 require `AsyncConfig(stale_policy="correct")`.
 
+### Dr.GRPO and GSPO
+
+The [Dr.GRPO recipe](../../examples/rl/kimi_dr_grpo.py) uses `DrGRPOConfig` to center rewards without dividing by group standard deviation and fixes `token_normalizer` to the response budget. `GSPOConfig` clips one geometric-mean likelihood ratio per complete response (`clip_epsilon=3e-4`, `loss_reduction="sequence_mean"` by default). It requires `pp=tp=cp=1`, `num_loss_chunks=1` and no MTP. Both require `SyncConfig`, zero KL, and no expert replay, TIS or off-policy correction.
+
 ## Environments: function, message, gyms, and the environment actor
 
 - **Function environment** (`FunctionEnvConfig`): trusted dataset and rollout
@@ -210,11 +214,6 @@ rejected with TIS; policy ages above 1 require `AsyncConfig(stale_policy="correc
   the same root invariants as the typed arm, so the gym's `MessageEnv` runs
   behind the environment actor with one fresh environment per sibling. The
   model-agnostic construction (no model-specific names):
-  The shared pure-Python message layer applies `HistoryPolicy` and represents
-  summaries as `HistorySummaryBlock`. RL owns token budgets, receipts and KV
-  invalidation. `run_message_rollout(..., summarize=...)` requires an encoder
-  supporting system-prefix summaries. Kimi-VL supports pruning only. All
-  rendered prompt tokens, including summaries, are excluded from loss.
 
   ```python
   from titaninfra.rl import ActorEnvironmentConfig
@@ -243,6 +242,17 @@ rejected with TIS; policy ages above 1 require `AsyncConfig(stale_policy="correc
   generator leases joined across both replicas, and each sample carried its
   own family evidence (tool loop / direct completion) at both committed
   versions. Engineering closure only; no convergence claim.
+
+### Long-horizon messages and recovery
+
+The [invoice chain](../../examples/rl/kimi_long_horizon_agent.py) accepts an optional three-level curriculum. The shared [message layer](message-system.md) gates history styles. Kimi-VL supports pruning and zero-loss `system_prefix` summaries. Set `compaction.policy.enabled=True` to generate summaries with the current policy. `train_summary_tokens=True` adds separate auxiliary documents. For partial rollouts, `mixed_version_policy="latest_only"` requires current behavior tokens in the last response and explicit PPO clipping or TIS; stale tokens contribute context only.
+
+- Set `MessageEnvironmentConfig.factory="titaninfra.rl.environments.openenv_adapter:make_openenv"` and supply `TITANINFRA_OPENENV_URL` on rollout workers. `OpenEnvMessageEnv` maps remote reset/step/state to message sessions. Separately, `LocalToolEnv(max_parallel_tools=4)` bounds native parallel calls and returns results in call order.
+- `MessageEnvironmentConfig.turn_ledger` defaults to `None`. A shared SQLite path enables `TurnLedger` checkpoint identity checks and completed-result reuse. Continuing a saved boundary requires `resume_turn`; interrupted in-flight calls are excluded to prevent side-effect replay.
+
+### Single-turn VLM GRPO
+
+The [image QA recipe](../../examples/rl/kimi_vlm_grpo.py) sets `generator.image_inputs=True` (default `False`) for Kimi-VL message GRPO with `max_turns=1`, `cp=1` and expert replay off. User `ImageBlock` inputs follow the same image grids through vLLM and training. Two GPU updates passed with frozen vision encoder and projector; strict native VLM parity remains open.
 
 ## Schedules: sync, age-0 DCP-save overlap, age-1 lookahead
 
@@ -394,7 +404,7 @@ other combinations:
 | Model | `kimi_k2_7/Kimi-VL-A3B` (pinned upstream configuration; the Kimi recipes are examples — the core APIs are model-agnostic, but no other model has a validated renderer/weight adapter) |
 | Parallelism | TP=PP=CP=1; EP=2 or EP=4 over FSDP |
 | Topology | Static disjoint trainer/generator GPUs by default; 4-trainer + 4-generator co-location is **opt-in** (`resources.colocate_generators=True`) |
-| Algorithms | GRPO; critic-free PPO (`batch_mean`); actor-critic PPO (`gae` + `CriticConfig`, shared value head, token-level GAE, synchronous-only); optional decoupled `tis=TISConfig(...)` on GRPO and critic-free PPO (real-machine validated on GRPO with synchronous fresh + DCP resume) |
+| Algorithms | Dr.GRPO; GSPO; GRPO; critic-free PPO (`batch_mean`); actor-critic PPO (`gae` + `CriticConfig`, shared value head, token-level GAE, synchronous-only); optional decoupled `tis=TISConfig(...)` on GRPO and critic-free PPO (real-machine validated on GRPO with synchronous fresh + DCP resume) |
 | Environments | Single-turn function env; bounded N-turn message env (`max_turns` 1–8) with the pinned two-turn tool recipes and IF-gym conversations; RLGym; IF gym; opt-in CPU environment actor; opt-in `SubprocessToolSandbox` (process/CPU/memory isolation only) |
 | Rubrics | Deterministic function/composed/group rubrics; opt-in `LLMJudgeReward` against an OpenAI-compatible `/v1/chat/completions` endpoint (CPU contract coverage) |
 | Schedules | `SyncConfig`; `PipelinedConfig` age 0 `dcp_save`; age 1 `train` with `off_policy_correction="ppo_clip"` (real-machine validated for PPO; GRPO age-1 is an offline contract only); `AsyncConfig` bounded FIFO async with `wait`/`drop`/`correct` (`correct` with `tis` on GRPO real-machine validated for `policy_age` 0–1, honest empty-step skip and DCP resume; `wait`/`drop` CPU contract coverage; no co-located sleep or PP>1) |
@@ -477,6 +487,14 @@ switched off. Everything heavier is opt-in through `DiagnosticsConfig`:
   on a fixed sample snapshot. It is train-fit evidence under the current
   policy, not held-out generalization, and it never advances the training data
   cursor.
+
+### Pre-optimizer parity
+
+`diagnostics.parity.mode` defaults to `off`. `native` checks finite selected FP32 logprobs per rank across the packed step: default maximum floored ULP 2³⁰, mean absolute gap ≤ 0.05 and at most 10% of gaps above 0.1. `bitwise` requires identical FP32 bits, including signed zero. A failing rank stops the update before the optimizer.
+
+### 2026-12 vLLM 0.34 & PD evaluation
+
+An isolated generator matched 128/128 greedy tokens against 0.33.1 and passed two single-tensor NCCL publishes. Full-model publish and training still gate the upgrade. On two GPUs with 16 requests (concurrency 4, 2048 prefill / 64 decode), regular replicas delivered 105.76 output tok/s versus 91.75 with 1P+1D. PD was 13.25% slower; regular non-PD replicas remain the default.
 
 ## Runtime environment
 

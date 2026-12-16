@@ -127,13 +127,11 @@ Required if the family wants to honor ``HistoryPolicy.insert_summary``."""
 
 FEATURE_HISTORY_SUMMARY_LATEST_REMINDER = "history_summary_latest_reminder"
 """Renders a ``HistorySummaryBlock(style='latest_reminder')`` using a
-DSv4-style ``<｜latest_reminder｜>...<｜/latest_reminder｜>`` wrapping.
-DSv4-only at time of writing."""
+DSv4-style ``<｜latest_reminder｜>{text}`` prefix."""
 
 FEATURE_HISTORY_SUMMARY_SYSTEM_PREFIX = "history_summary_system_prefix"
-"""Renders a ``HistorySummaryBlock(style='system_prefix')`` by prepending
-the summary text to the system prompt. No production family currently
-declares this capability."""
+"""Renders a ``HistorySummaryBlock(style='system_prefix')`` in the system
+prefix. Kimi-VL emits a separate zero-loss system segment after the first."""
 
 FEATURE_HISTORY_SUMMARY_EPHEMERAL_BLOCK = "history_summary_ephemeral_block"
 """Renders a ``HistorySummaryBlock(style='ephemeral_block')`` as a
