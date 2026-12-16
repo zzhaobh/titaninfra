@@ -24,8 +24,10 @@ def history_features(policy: HistoryPolicy | None, styles: set[str]) -> set[str]
         actions = {item.action for item in policy.per_type.values()}
         if policy.keep_last_n is not None or "drop" in actions:
             required.add(caps.FEATURE_HISTORY_POLICY_DROP)
-        if policy.insert_summary or "summarize" in actions:
+        if "summarize" in actions:
             required.add(caps.FEATURE_HISTORY_POLICY_SUMMARIZE)
+        if policy.insert_summary:
+            required.add(caps.FEATURE_HISTORY_SUMMARY_BLOCK)
     for style in styles:
         if style not in _STYLES:
             raise ValueError(f"invalid history summary style: {style!r}")
@@ -36,10 +38,12 @@ def history_features(policy: HistoryPolicy | None, styles: set[str]) -> set[str]
 def require_normalized_history(family: str, sample: NormalizedSample) -> None:
     """Validate supplied summaries and the routed encoder's history support."""
     styles = set()
+    summary_count = 0
     for message in sample.messages:
         for block in message.blocks:
             if not isinstance(block, HistorySummaryBlock):
                 continue
+            summary_count += 1
             if not isinstance(block.text, str) or not block.text.strip():
                 raise ValueError("history summary must be nonempty text")
             if type(block.compressed_turn_count) is not int or block.compressed_turn_count < 0:
@@ -47,6 +51,10 @@ def require_normalized_history(family: str, sample: NormalizedSample) -> None:
             if not isinstance(block.style, str):
                 raise ValueError(f"invalid history summary style: {block.style!r}")
             styles.add(block.style)
+    if len(styles) > 1:
+        raise ValueError(f"conflicting history summary styles: {sorted(styles)}")
+    if summary_count > 1:
+        raise ValueError("at most one HistorySummaryBlock is supported per sample")
     if sample.history_policy is not None and sample.history_policy.insert_summary and not styles:
         raise ValueError("insert_summary requires a supplied HistorySummaryBlock")
     require_history(family, sample.history_policy, styles)

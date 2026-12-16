@@ -52,7 +52,7 @@ def validate_completion_versions(completion, expected_version: int | None = None
     tokens = completion.token_ids
     spans = completion.weight_version_spans
     if not spans:
-        raise ValueError("missing verified weight_version_spans")
+        spans = ((0, len(tokens), completion.policy_version),)
     if len(completion.behavior_logprobs) != len(tokens) or any(
         isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
         for value in completion.behavior_logprobs

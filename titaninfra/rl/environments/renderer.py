@@ -29,7 +29,7 @@ from titaninfra.data.sft.renderer import parse_completion, render_prompt, stop_p
 from titaninfra.data.sft.types import RenderedPrompt, StopPolicy
 from titaninfra.rl.types import BridgeAction
 
-__all__ = ["BridgeResult", "FamilyMessageRenderer", "KimiVLRenderer", "ParsedCompletion"]
+__all__ = ["BridgeResult", "FamilyMessageRenderer", "KimiVLRenderer", "ParsedCompletion", "renderer_for_family"]
 
 
 @dataclass(frozen=True)
@@ -147,6 +147,13 @@ class FamilyMessageRenderer:
     def parse_completion(self, token_ids, finish_reason, context=None):
         return parse_completion(token_ids, tokenizer=self._tokenizer, family=self.family,
                                 finish_reason=finish_reason, context=context)
+
+
+def renderer_for_family(tokenizer: Any, family: str) -> FamilyMessageRenderer:
+    """Build the RL renderer for a family with a declared stop policy."""
+    if family == "kimi_vl":
+        return KimiVLRenderer(tokenizer)
+    return FamilyMessageRenderer(tokenizer, family)
 
 
 class KimiVLRenderer(FamilyMessageRenderer):

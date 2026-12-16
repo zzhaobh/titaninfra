@@ -19,7 +19,9 @@ Decisions locked in docs/superpowers/specs/2026-05-29-gpt-oss-encoder-design.md 
     drops pre-tool-call analysis when a later final message exists, titaninfra trains
     on the full reasoning trace.
   * ``<|return|>`` only on the last assistant turn's final-channel closer;
-    all other assistant closers use ``<|end|>`` (decision #3).
+    historical final closers use ``<|end|>`` (official chat_template rule:
+    ``<|return|>`` is never fed back as model input history), analysis
+    messages use ``<|end|>`` and tool calls use ``<|call|>``.
   * Golden-file test strategy (no Jinja oracle) because we diverge on the three
     axes above.
 """
@@ -377,12 +379,13 @@ class GptOssEncoder:
         if sample.system or sample.tools:
             segs.append(_developer_segment(sample))
 
-        # Message loop
+        # Message loop — official Harmony template uses <|return|> only when
+        # the assistant message is the final message of the whole conversation
+        # (loop.last), never merely the last assistant turn before a new user.
         messages = sample.messages
-        last_asst_idx = _last_assistant_index(messages)
 
         for i, nm in enumerate(messages):
-            is_last_asst = (i == last_asst_idx)
+            is_last_asst = (i == len(messages) - 1)
             if nm.role == "user":
                 segs.append(_user_segment(nm, i))
             elif nm.role == "assistant":
@@ -779,11 +782,6 @@ def _tool_result_segment(nm, msg_index: int, *, tool_name: str) -> Segment:
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-def _last_assistant_index(messages) -> int:
-    """Index of the last assistant turn in messages. -1 if none."""
-    return _blocks.last_assistant_index(messages)
-
 
 def _tool_result_use_id(nm) -> str | None:
     """Return the tool_use_id of the first ToolResultBlock in a tool message."""

@@ -2,7 +2,7 @@ import pytest
 
 from tests.fixtures.tokenizers.deepseek_v4.encoding.encoding_dsv4 import encode_messages
 from tests.sft.test_family_completion_parser import DS, ROOT, Stub
-from titaninfra.data.schema import HistorySummaryBlock
+from titaninfra.data.schema import HistoryPolicy, HistorySummaryBlock
 from titaninfra.data.sft import dispatch, normalize
 from titaninfra.data.sft.encoders import get_encoder
 from titaninfra.data.sft.renderer import render_prompt
@@ -42,10 +42,11 @@ def test_summary_wire(request, tokenizer):
     assert tok.decode(encoded.input_ids).find('<｜latest_reminder｜>prior') > 0
 
 
-def test_compaction_fails_closed_on_unsupported_wire_placement():
+@pytest.mark.parametrize('keep_last_n', [1, 2])
+def test_dsv4_summary_compaction_preserves_prefix_suffix_and_zero_loss(keep_last_n):
     tok = ReminderTokenizer()
     messages = tuple({'role': role, 'content': str(i)} for i, role in enumerate(
-        ('user', 'assistant', 'user', 'assistant', 'user')
+        ('system', 'user', 'assistant', 'user', 'assistant', 'user', 'assistant', 'user')
     ))
 
     class Renderer:
@@ -56,9 +57,34 @@ def test_compaction_fails_closed_on_unsupported_wire_placement():
 
     renderer = Renderer()
     before = renderer.render(messages, history=None).token_ids
-    with pytest.raises(ValueError, match='cannot replace history before the latest user turn'):
-        compact(renderer, messages, (1, 3), before, len(before) + 1,
-                summarize=lambda old: 'summary')
+    starts = (1, 3, 5, 7)
+    candidate = normalize.resolve_history_window(
+        messages, starts, HistoryPolicy(keep_last_n=keep_last_n), family=DS, summarize=lambda old: 'summary',
+    )
+    trigger = len(renderer.render(messages, history=candidate).token_ids)
+    result = compact(renderer, messages, starts, before, trigger, summarize=lambda old: 'summary')
+    assert result is not None
+    window, event = result
+    after = renderer.render(messages, history=window)
+    text = tok.decode(after.token_ids)
+    assert '<｜latest_reminder｜>summary' in text
+    assert after.token_ids[:event.replaced_span[0]] == before[:event.replaced_span[0]]
+    assert before[:event.replaced_span[0]] == after.token_ids[:event.replaced_span[0]]
+    assert event.after_tokens == after.token_ids
+    assert event.after_tokens == before[:event.replaced_span[0]] + event.summary_tokens + event.suffix_tokens
+    reminder_spans = [s for s in after.token_spans if s.role == 'latest_reminder']
+    assert len(reminder_spans) == 1
+    summary_span = reminder_spans[0]
+    assert summary_span.loss_scale == 0
+    assert after.token_ids[summary_span.start:summary_span.end] == event.summary_tokens
+    retained = messages[starts[-keep_last_n]:]
+    suffix = renderer.render(retained, history=None).token_ids
+    assert after.token_ids[-(len(suffix) - 1):] == suffix[1:]
+    assert window.end == starts[-keep_last_n]
+    assert len(event.after_tokens) < len(before)
+    with pytest.raises(ValueError, match='repeated summary compaction'):
+        compact(renderer, messages + messages[-1:], starts + (len(messages),), after.token_ids,
+                trigger, previous=window, summarize=lambda old: 'next summary')
 
 
 @pytest.mark.parametrize('style', ['ephemeral_block', 'system_prefix'])

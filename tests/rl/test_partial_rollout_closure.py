@@ -74,6 +74,51 @@ def test_untrusted_turn_revalidated_before_counting_or_training(field, value):
         rollout_to_training_sample(rollout, 1.0)
 
 
+def test_cancelled_request_logs_abort_failure_and_preserves_cancellation(caplog):
+    async def scenario():
+        client = VLLMGenerateClient(
+            VLLMConfig(base_url="http://127.0.0.1:1", request_timeout_seconds=5),
+            detokenize=_detokenize,
+        )
+        generation_started = asyncio.Event()
+        abort_started = asyncio.Event()
+        abort_release = asyncio.Event()
+
+        async def request(method, path, **kwargs):
+            if path == "/inference/v1/abort_requests":
+                abort_started.set()
+                await abort_release.wait()
+                raise RuntimeError("abort failed")
+            generation_started.set()
+            await asyncio.Event().wait()
+
+        client._transport.request = request
+        task = asyncio.create_task(client.generate("cancel-test", (1,), max_tokens=1))
+        await asyncio.wait_for(generation_started.wait(), 2)
+        task.cancel()
+        await asyncio.wait_for(abort_started.wait(), 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        abort_release.set()
+        await asyncio.sleep(0)
+
+    asyncio.run(scenario())
+    assert "failed to abort cancelled vLLM request" in caplog.text
+
+
+def test_empty_version_spans_use_completion_policy_version():
+    from titaninfra.rl.agent.trajectory import validate_completion_versions
+
+    item = turn(1).completion
+    object.__setattr__(item, "weight_version_spans", ())
+    assert validate_completion_versions(item, 1) == {1: 2}
+    rollout = Rollout("s", 1, RolloutStatus.COMPLETED, (turn(1),))
+    object.__setattr__(rollout.turns[0].completion, "weight_version_spans", ())
+    from titaninfra.rl.training import _validate_training_versions
+    _validate_training_versions(rollout)
+
+
 def test_audit_counts_only_no_mixed_training_documents():
     from titaninfra.rl.training import rollout_to_training_documents
 
@@ -122,6 +167,29 @@ def test_partial_checkpoint_replay_once():
         await resumed.aclose()
         with pytest.raises(ControllerStateError, match="serial"):
             make(_services(), {**saved, "step_serial": 2, "data_cursor": 4})
+
+    asyncio.run(scenario())
+
+
+def test_interrupted_replay_validation_preserves_ledger_and_serial():
+    async def scenario():
+        saved = {
+            "policy_version": 0,
+            "data_cursor": 2,
+            "step_serial": 1,
+            "totals": {"accepted": 0, "excluded": 0, "pending": 0},
+            "async_state": {
+                "committed_batch_serial": 1,
+                "in_flight": [{"batch_serial": 2, "behavior_version": 0, "sample_ids": ["s1", "s2"]}],
+            },
+        }
+        controller = make(_services(), saved)
+        with pytest.raises(ControllerStateError, match="sample ids"):
+            await controller.submit_step((_SAMPLES[1], _SAMPLES[0]))
+        assert controller._step_serial == 1
+        assert controller.interrupted == saved["async_state"]["in_flight"]
+        assert list(controller._interrupted_by_serial) == [2]
+        await controller.aclose()
 
     asyncio.run(scenario())
 

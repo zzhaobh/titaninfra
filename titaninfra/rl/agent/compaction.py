@@ -61,6 +61,8 @@ def compact(
     for keep in range(len(starts) - 1, 0, -1):
         if previous and starts[-keep] <= previous.end:
             continue
+        if previous and previous.summary is not None:
+            raise ValueError("repeated summary compaction requires composing the prior summary window")
         window = normalize.resolve_history_window(
             messages, starts, HistoryPolicy(keep_last_n=keep), family=renderer.family, summarize=summarize,
         )
