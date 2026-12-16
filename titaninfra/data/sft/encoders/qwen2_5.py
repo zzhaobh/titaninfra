@@ -28,6 +28,7 @@ from titaninfra.data.sft.capabilities import (
     FEATURE_SYSTEM,
 )
 from titaninfra.data.sft.encoders import _blocks, register
+from titaninfra.data.sft.encoders.qwen3 import ChatMLCompletion
 from titaninfra.data.sft.segment import SegKind, Segment, TokenClass
 from titaninfra.data.sft.types import EncodedSample, NormalizedMessage, NormalizedSample
 
@@ -54,8 +55,8 @@ _DEFAULT_SYSTEM = (
 
 
 @register("qwen2_5")
-class Qwen2_5Encoder:
-    """Token-first encoder for the Qwen2.5 family."""
+class Qwen2_5Encoder(ChatMLCompletion):
+    """Text-only SFT; rollout accepts Hermes calls and treats ordinary thinking tags as text."""
 
     name = "qwen2_5"
 

@@ -25,11 +25,11 @@ from typing import Any
 
 from titaninfra.data.sft.encoders.kimi_vl import kimi_stop_policy
 from titaninfra.data.sft.history import HistoryWindow
-from titaninfra.data.sft.renderer import render_prompt
+from titaninfra.data.sft.renderer import parse_completion, render_prompt, stop_policy_for
 from titaninfra.data.sft.types import RenderedPrompt, StopPolicy
 from titaninfra.rl.types import BridgeAction
 
-__all__ = ["BridgeResult", "KimiVLRenderer", "ParsedCompletion"]
+__all__ = ["BridgeResult", "FamilyMessageRenderer", "KimiVLRenderer", "ParsedCompletion"]
 
 
 @dataclass(frozen=True)
@@ -92,7 +92,64 @@ class BridgeResult:
         object.__setattr__(self, "diagnostics", tuple(self.diagnostics))
 
 
-class KimiVLRenderer:
+class FamilyMessageRenderer:
+    """Adapter from family message encoders to the RL renderer interface."""
+
+    def __init__(self, tokenizer: Any, family: str) -> None:
+        self._tokenizer = tokenizer
+        self.family = family
+        self._stop_policy = stop_policy_for(tokenizer, family)
+
+    @property
+    def stop_token_ids(self) -> tuple[int, ...]:
+        return self._stop_policy.stop_token_ids
+
+    @property
+    def stop_policy(self) -> StopPolicy:
+        return self._stop_policy
+
+    def render(self, messages: Sequence[Mapping[str, Any]], *, history: HistoryWindow | None = None) -> RenderedPrompt:
+        return render_prompt({"messages": [dict(m) for m in messages]}, self._tokenizer,
+                             family=self.family, history=history)
+
+    def render_prompt(self, messages: Sequence[Mapping[str, Any]]) -> tuple[int, ...]:
+        return tuple(self.render(messages).token_ids)
+
+    def bridge(self, previous_prompt_ids, previous_completion_ids, messages, *,
+               allow_full_render: bool = False, history: HistoryWindow | None = None) -> BridgeResult:
+        previous_prompt, previous_completion = tuple(previous_prompt_ids), tuple(previous_completion_ids)
+        if not previous_prompt or not previous_completion:
+            raise ValueError("previous prompt and completion ids must be nonempty")
+        rendered = self.render(messages, history=history)
+        previous = (*previous_prompt, *previous_completion)
+        prefix = 0
+        for a, b in zip(previous, rendered.token_ids, strict=False):
+            if a != b:
+                break
+            prefix += 1
+        if previous_completion[-1] not in self.stop_token_ids:
+            return BridgeResult(
+                BridgeAction.REJECT, None, prefix,
+                "previous completion has no sampled family stop token",
+            )
+        if prefix == len(previous):
+            return BridgeResult(BridgeAction.EXTEND, rendered, prefix)
+        if allow_full_render:
+            return BridgeResult(
+                BridgeAction.FULL_RENDER, rendered, 0,
+                f"token prefix diverged at offset {prefix}; starting a new branch",
+            )
+        return BridgeResult(BridgeAction.REJECT, None, prefix, f"token prefix diverged at offset {prefix}")
+
+    def detokenize(self, token_ids: Sequence[int]) -> str:
+        return self._tokenizer.decode(list(token_ids))
+
+    def parse_completion(self, token_ids, finish_reason, context=None):
+        return parse_completion(token_ids, tokenizer=self._tokenizer, family=self.family,
+                                finish_reason=finish_reason, context=context)
+
+
+class KimiVLRenderer(FamilyMessageRenderer):
     """Render Kimi-VL RL prompts as token ids and parse sampled completions.
 
     ``render_prompt`` accepts the rollout message list; the last message
@@ -108,8 +165,8 @@ class KimiVLRenderer:
     """
 
     def __init__(self, tokenizer: Any) -> None:
-        self._tokenizer = tokenizer
-        self._stop_policy: StopPolicy = kimi_stop_policy(tokenizer)
+        super().__init__(tokenizer, "kimi_vl")
+        self._stop_policy = kimi_stop_policy(tokenizer)
 
     @property
     def stop_token_ids(self) -> tuple[int, ...]:
@@ -205,61 +262,6 @@ class KimiVLRenderer:
         finish_reason: str,
         context: Any = None,
     ) -> ParsedCompletion:
-        """Parse one plain-text Kimi completion from its original token ids.
-
-        Protocol handling is purely token-ID based. For ``finish_reason=
-        "stop"``: trailing ids equal to the family stop id or the recorded
-        server EOS are stripped from a copy, the innermost stripped id is
-        reported as ``stop_token_id``, and the survivors are detokenized
-        into ``content``. Interior marker ids are content and are never cut
-        — decoded-text marker searches (which misjudge literal
-        ``<|im_end|>`` text) are structurally impossible here. For
-        ``"length"``: nothing is stripped or fabricated — the partial ids
-        are the training fact (design §6.2).
-
-        ``finish_reason`` accepts ``"stop"`` and ``"length"``; anything else
-        raises (fail loud rather than guessing). ``context`` is reserved
-        for the future ``ParseContext`` (trajectory/turn identity) and is
-        not interpreted in Phase 1.
-        """
-        del context  # ParseContext lands with the multi-turn tool phase.
-        if finish_reason not in ("stop", "length"):
-            raise ValueError(
-                f"KimiVLRenderer.parse_completion: unsupported finish_reason "
-                f"{finish_reason!r} (Phase 1 supports 'stop' and 'length')."
-            )
-
-        ids = list(token_ids)  # copy — caller-owned Completion ids never mutate
-        protocol_ids = set(self._stop_policy.stop_token_ids)
-        if self._stop_policy.server_eos_token_id is not None:
-            protocol_ids.add(self._stop_policy.server_eos_token_id)
-
-        diagnostics: list[str] = []
-        stop_token_id: int | None = None
-        if finish_reason == "length":
-            # Truncation is not a normal stop (design §6.2): retain every
-            # sampled id verbatim — including any coincidental protocol id
-            # at the tail, which is a genuine partial sample under a real
-            # engine — and fabricate nothing.
-            diagnostics.append(
-                "finish_reason='length': partial completion retained verbatim; "
-                "no thinking/tool/EOS closure fabricated."
-            )
-        else:  # "stop"
-            stripped: list[int] = []
-            while ids and ids[-1] in protocol_ids:
-                stripped.append(ids.pop())
-            stop_token_id = stripped[-1] if stripped else None  # innermost = terminator
-            if stop_token_id is None:
-                diagnostics.append(
-                    "finish_reason='stop' but no protocol stop/EOS id at the "
-                    "completion tail — engine contract suspicion; stop_token_id "
-                    "left None rather than fabricated."
-                )
-
-        return ParsedCompletion(
-            content=self.detokenize(ids),
-            stop_token_id=stop_token_id,
-            finish_reason=finish_reason,
-            diagnostics=tuple(diagnostics),
-        )
+        parsed = parse_completion(token_ids, finish_reason=finish_reason, context=context,
+                                  tokenizer=self._tokenizer, family=self.family)
+        return ParsedCompletion(parsed.content, parsed.stop_token_id, parsed.finish_reason, parsed.diagnostics)

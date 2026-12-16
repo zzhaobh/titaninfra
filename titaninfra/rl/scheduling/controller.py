@@ -599,6 +599,9 @@ class SyncController:
             raise TypeError(
                 f"rollout service must return RolloutGroup, got {type(group).__name__}"
             )
+        request_ids = [turn.completion.request_id for rollout in group.rollouts for turn in rollout.turns]
+        if len(request_ids) != len(set(request_ids)):
+            raise ControllerStateError(f"rollout group {group_id!r} contains duplicate request ids")
         if len(group.rollouts) != group_size:
             raise ValueError(
                 f"rollout group {group.group_id!r} carries "

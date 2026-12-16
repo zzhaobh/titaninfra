@@ -38,9 +38,8 @@ The response ``request_id`` echo is accepted verbatim or with the serving
 layer's ``generate-tokens-`` prefix (observed on the real server);
 ``Completion.request_id`` always keeps the caller-supplied id.
 
-Cancelling the asyncio task awaiting ``generate`` does NOT abort the request
-server-side; the rollout owner is responsible for calling the server's abort
-endpoint (e.g. ``POST /inference/v1/abort_requests``) on its own timeouts.
+Cancelling the asyncio task awaiting ``generate`` closes the active HTTP
+connection and sends the vLLM 0.33 scale-out request-abort call by request id.
 
 Logprob caveat: the server clamps NaN/-inf logprobs to a ``-9999.0``
 sentinel, which the client rejects as "logprob unavailable" instead of
@@ -49,6 +48,7 @@ silently feeding training with it.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -170,9 +170,28 @@ class VLLMGenerateClient:
         prompt_ids = self._validate_prompt_token_ids(token_ids)
         payload = self._build_payload(request_id, prompt_ids, max_tokens, cache_salt=cache_salt)
 
-        response = await self._transport.request(
-            "POST", _GENERATE_PATH, json_body=payload
+        aborted = False
+
+        async def abort_request():
+            nonlocal aborted
+            aborted = True
+            await self._transport.request(
+                "POST", "/inference/v1/abort_requests", json_body={"request_ids": [request_id]}
+            )
+
+        request = asyncio.create_task(
+            self._transport.request("POST", _GENERATE_PATH, json_body=payload)
         )
+        try:
+            response = await request
+        except asyncio.CancelledError:
+            try:
+                await asyncio.shield(abort_request())
+            except Exception:
+                _LOGGER.exception("failed to abort cancelled vLLM request %s", request_id)
+            raise
+        if aborted:
+            raise asyncio.CancelledError
         raise_for_status(response)
         body = decode_json(response)
         raise_for_api_error(body)

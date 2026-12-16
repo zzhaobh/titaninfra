@@ -35,9 +35,10 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import Mapping, Sequence
 
-from titaninfra.data.schema import TextBlock, ThinkingBlock, ToolResultBlock, ToolUseBlock
+from titaninfra.data.schema import Message, TextBlock, ThinkingBlock, ToolResultBlock, ToolUseBlock
 from titaninfra.data.sft.capabilities import (
     FEATURE_HISTORY_POLICY_DROP,
     FEATURE_LOSS_WEIGHT_PER_MESSAGE,
@@ -54,9 +55,116 @@ from titaninfra.data.sft.capabilities import (
 )
 from titaninfra.data.sft.encoders import register
 from titaninfra.data.sft.segment import SegKind, Segment, TokenClass
-from titaninfra.data.sft.types import EncodedSample, NormalizedSample
+from titaninfra.data.sft.types import (
+    EncodedSample,
+    NormalizedSample,
+    ParseContext,
+    ParsedCompletion,
+    StopPolicy,
+    completion_span,
+)
 
 logger = logging.getLogger(__name__)
+
+
+def _parse_gemma_arguments(body: str, quote_id: int) -> dict:
+    tokenizer = _GemmaArgumentTokenizer
+    parser = tokenizer('{' + body + '}', quote_id)
+    if parser.tokens and parser.tokens[0][0] == '{' and parser.tokens[-1][0] == '}':
+        result = parser.value()
+    else:
+        result = parser.mapping()[0]
+    if parser.pos != len(parser.tokens) or not isinstance(result, dict):
+        raise ValueError('Invalid Gemma 4 argument mapping')
+    return result
+
+
+class _GemmaArgumentTokenizer:
+    def __init__(self, body: str, quote_id: int) -> None:
+        self.body = body
+        self.quote_id = quote_id
+        self.tokens = []
+        i = 0
+        while i < len(body):
+            if body.startswith('<|"|>', i):
+                end = body.find('<|"|>', i + 5)
+                if end < 0:
+                    raise ValueError('Unclosed Gemma 4 quoted argument')
+                self.tokens.append(('string', body[i + 5:end]))
+                i = end + 5
+            elif body[i].isspace() or body[i] == ',':
+                i += 1
+            elif body[i] in '{}[]:':
+                self.tokens.append((body[i], body[i]))
+                i += 1
+            else:
+                end = i + 1
+                while end < len(body) and body[end] not in '{}[]:, \t\n':
+                    end += 1
+                self.tokens.append(('atom', body[i:end]))
+                i = end
+        self.pos = 0
+
+    def take(self, kind):
+        if self.pos >= len(self.tokens) or self.tokens[self.pos][0] != kind:
+            raise ValueError(f'Expected Gemma 4 argument token {kind}')
+        value = self.tokens[self.pos][1]
+        self.pos += 1
+        return value
+
+    def value(self):
+        if self.pos >= len(self.tokens):
+            raise ValueError('Incomplete Gemma 4 argument')
+        kind, value = self.tokens[self.pos]
+        if kind == 'string':
+            self.pos += 1
+            return value
+        if kind == '{':
+            if self.pos + 1 < len(self.tokens) and self.tokens[self.pos + 1][0] == 'atom':
+                self.pos += 1
+                out = {}
+                while self.pos < len(self.tokens) and self.tokens[self.pos][0] != '}':
+                    key = self.value()
+                    self.take(':')
+                    out[key] = self.value()
+                self.take('}')
+                return out
+            self.pos += 1
+            out = {}
+            while self.pos < len(self.tokens) and self.tokens[self.pos][0] != '}':
+                key = self.value()
+                self.take(':')
+                out[key] = self.value()
+            self.take('}')
+            return out
+        if kind == '[':
+            self.pos += 1
+            out = []
+            while self.pos < len(self.tokens) and self.tokens[self.pos][0] != ']':
+                out.append(self.value())
+            self.take(']')
+            return out
+        if kind == 'atom':
+            self.pos += 1
+            if value in ('true', 'false'):
+                return value == 'true'
+            if value == 'null':
+                return None
+            try:
+                return json.loads(value)
+            except (ValueError, TypeError):
+                return value
+        raise ValueError('Malformed Gemma 4 argument value')
+
+    def mapping(self, pos=0, closing=None):
+        self.take('{')
+        out = {}
+        while self.pos < len(self.tokens) and self.tokens[self.pos][0] != '}':
+            key = self.value()
+            self.take(':')
+            out[key] = self.value()
+        self.take('}')
+        return out, self.pos
 
 # Capability declaration — see titaninfra/data/sft/capabilities.py.
 # Gemma4 wire: <|turn>role tokens, continue_same_model_turn quirk for
@@ -343,6 +451,96 @@ class Gemma4Encoder:
 
     def __init__(self, tokenizer) -> None:
         self.tokenizer = tokenizer
+
+    def _special_id(self, marker: str) -> int:
+        token = self.tokenizer.convert_tokens_to_ids(marker)
+        if (type(token) is not int or token < 0 or token == getattr(self.tokenizer, 'unk_token_id', None)
+                or list(self.tokenizer.encode(marker, add_special_tokens=False)) != [token]):
+            raise ValueError(f'Expected a single Gemma 4 special token for {marker!r}')
+        return token
+
+    def stop_policy(self) -> StopPolicy:
+        stops = (self._special_id('<turn|>'), self._special_id('<|tool_response>'))
+        eos = self._special_id('<eos>')
+        stops = (*stops, eos) if eos not in stops else stops
+        return StopPolicy('gemma4', stops, getattr(self.tokenizer, 'eos_token_id', None))
+
+    def parse_completion(self, token_ids, *, finish_reason: str,
+                         context: ParseContext | None = None) -> ParsedCompletion:
+        ids = tuple(token_ids)
+        ctx = context or ParseContext()
+        truncated = finish_reason == 'length'
+        turn, response, opener, closer = map(
+            self._special_id, ('<turn|>', '<|tool_response>', '<|tool_call>', '<tool_call|>')
+        )
+        thought, thought_end, quote = map(self._special_id, ('<|channel>', '<channel|>', '<|"|>'))
+        eos = self._special_id('<eos>')
+        special = {turn, response, opener, closer, thought, thought_end, quote, eos,
+                   *getattr(self.tokenizer, 'all_special_ids', ())}
+        if not truncated and (finish_reason != 'stop' or not ids or ids[-1] not in (turn, response, eos)):
+            raise ValueError('Expected Gemma 4 turn, tool response or EOS stop')
+        spans, blocks = [], []
+        content = ''
+        i = 0
+        call_index = 0
+
+        def text(a, b):
+            return self.tokenizer.decode(ids[a:b], skip_special_tokens=False)
+
+        while i < len(ids):
+            if ids[i] == thought:
+                end = next((j for j in range(i + 1, len(ids)) if ids[j] == thought_end), None)
+                if end is None:
+                    if truncated:
+                        spans.append(completion_span(i, len(ids), SegKind.THINKING))
+                        break
+                    raise ValueError('Unclosed Gemma 4 thought channel')
+                thinking_text = text(i + 1, end)
+                if thinking_text.startswith('thought' + chr(10)):
+                    blocks.append(ThinkingBlock(thinking_text[len('thought' + chr(10)):].removesuffix(chr(10))))
+                    spans.append(completion_span(i, end + 1, SegKind.THINKING))
+                    i = end + 1
+                else:
+                    if not truncated:
+                        raise ValueError('Malformed Gemma 4 thought channel')
+                    spans.append(completion_span(i, end + 1, SegKind.MARKER))
+                    i = end + 1
+            elif ids[i] == opener:
+                end = next((j for j in range(i + 1, len(ids)) if ids[j] == closer), None)
+                if end is None:
+                    if truncated:
+                        spans.append(completion_span(i, len(ids), SegKind.TOOL_CALL))
+                        break
+                    raise ValueError('Unclosed Gemma 4 tool call')
+                wire = text(i + 1, end)
+                parsed = re.fullmatch(
+                    r'call:([A-Za-z_][A-Za-z0-9_.-]*)\{(.*)\}', wire, flags=re.DOTALL
+                )
+                if parsed is None:
+                    raise ValueError('Malformed Gemma 4 tool call')
+                name, body = parsed.groups()
+                args = _parse_gemma_arguments(body, quote)
+                blocks.append(ToolUseBlock(f'{ctx.trajectory_id}:turn-{ctx.turn_index}:call-{call_index}', name, args))
+                call_index += 1
+                spans.append(completion_span(i, end + 1, SegKind.TOOL_CALL))
+                i = end + 1
+            elif ids[i] in (turn, response, eos):
+                if i != len(ids) - 1 or truncated:
+                    raise ValueError('Trailing or intermediate Gemma 4 stop token')
+                spans.append(completion_span(i, i + 1, SegKind.STOP_MARKER))
+                i += 1
+            elif ids[i] in special:
+                raise ValueError('Unexpected Gemma 4 protocol marker')
+            else:
+                end = next((j for j in range(i + 1, len(ids)) if ids[j] in special), len(ids))
+                content += text(i, end)
+                blocks.append(TextBlock(text(i, end)))
+                spans.append(completion_span(i, end, SegKind.CONTENT))
+                i = end
+        diagnostics = ("finish_reason='length': partial completion retained verbatim",) if truncated else ()
+        stop_id = None if truncated else ids[-1]
+        return ParsedCompletion(Message('assistant', blocks), content, stop_id, finish_reason,
+                                diagnostics, tuple(spans))
 
     def encode(
         self,

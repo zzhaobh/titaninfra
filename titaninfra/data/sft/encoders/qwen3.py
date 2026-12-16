@@ -33,7 +33,7 @@ from __future__ import annotations
 
 import json
 
-from titaninfra.data.schema import TextBlock, ThinkingBlock, ToolResultBlock, ToolUseBlock
+from titaninfra.data.schema import Message, TextBlock, ThinkingBlock, ToolResultBlock, ToolUseBlock
 from titaninfra.data.sft.capabilities import (
     FEATURE_HISTORY_POLICY_DROP,
     FEATURE_LOSS_WEIGHT_PER_MESSAGE,
@@ -50,7 +50,168 @@ from titaninfra.data.sft.capabilities import (
 )
 from titaninfra.data.sft.encoders import _blocks, register
 from titaninfra.data.sft.segment import SegKind, Segment, TokenClass
-from titaninfra.data.sft.types import EncodedSample, NormalizedMessage, NormalizedSample
+from titaninfra.data.sft.types import (
+    EncodedSample,
+    NormalizedMessage,
+    NormalizedSample,
+    ParseContext,
+    ParsedCompletion,
+    StopPolicy,
+    completion_span,
+)
+
+
+def special_id(tokenizer, marker: str) -> int:
+    token = tokenizer.convert_tokens_to_ids(marker)
+    if (type(token) is not int or token < 0 or token == getattr(tokenizer, 'unk_token_id', None)
+            or list(tokenizer.encode(marker, add_special_tokens=False)) != [token]):
+        raise ValueError(f'Expected a single special token for {marker!r}')
+    return token
+
+
+def family_stops(tokenizer, family, *markers) -> StopPolicy:
+    ids = tuple(special_id(tokenizer, marker) for marker in markers)
+    if len(set(ids)) != len(ids):
+        raise ValueError('Ambiguous stop markers')
+    return StopPolicy(family, ids, getattr(tokenizer, 'eos_token_id', None), None)
+
+
+def _invalid_constant(value):
+    raise ValueError(f'Invalid JSON constant: {value}')
+
+
+class CompletionCursor:
+    """Consume atomic markers and decode only the ordinary runs between them."""
+
+    def __init__(self, encoder, token_ids, reason, context, markers=()):
+        if reason not in ('stop', 'length'):
+            raise ValueError(f'Unsupported finish_reason {reason!r}')
+        self.ctx = context or ParseContext()
+        self.ids = list(token_ids)
+        self.reason = reason
+        self.partial = reason == 'length'
+        stops = encoder.stop_policy().stop_token_ids
+        if not self.partial and (not self.ids or self.ids[-1] not in stops):
+            raise ValueError('Missing terminal stop marker')
+        self.end = len(self.ids) if self.partial else len(self.ids) - 1
+        tok = encoder.tokenizer
+        self.decode = tok.decode
+        self.markers = {}
+        for marker in markers:
+            try:
+                self.markers[marker] = special_id(tok, marker)
+            except ValueError:
+                if marker.startswith('<｜'):
+                    continue
+                raise
+        self.special = set(stops).union(self.markers.values(), getattr(tok, 'all_special_ids', ()))
+        self.special.update(i for i, t in getattr(tok, 'added_tokens_decoder', {}).items() if t.special)
+        self.pos = 0
+        self.blocks = []
+        self.spans = []
+        self.content = ''
+        self.calls = 0
+
+    def at(self, marker):
+        return self.pos < self.end and self.ids[self.pos] == self.markers[marker]
+
+    def take(self, marker):
+        if not self.at(marker):
+            raise ValueError(f'Expected {marker} at token {self.pos}')
+        self.pos += 1
+
+    def ordinary(self):
+        start = self.pos
+        while self.pos < self.end and self.ids[self.pos] not in self.special:
+            self.pos += 1
+        return self.decode(self.ids[start:self.pos]) if start < self.pos else ''
+
+    def mark(self, kind):
+        start = self.spans[-1].end if self.spans else 0
+        if self.pos > start:
+            self.spans.append(completion_span(start, self.pos, kind))
+
+    def text(self, content):
+        self.content = content
+        if content:
+            self.blocks.append(TextBlock(content))
+        self.mark(SegKind.CONTENT)
+
+    def call(self, name, args):
+        if isinstance(args, str):
+            args = json.loads(args, parse_constant=_invalid_constant)
+        if not isinstance(name, str) or not name.strip() or not isinstance(args, dict):
+            raise ValueError('Expected a tool name and JSON object arguments')
+        call_id = f'{self.ctx.trajectory_id}:turn-{self.ctx.turn_index}:call-{self.calls}'
+        self.blocks.append(ToolUseBlock(call_id, name, args))
+        self.calls += 1
+
+    def finish(self, remainder=SegKind.CONTENT):
+        diagnostics = ()
+        stop = None
+        if self.partial:
+            diagnostics = ("finish_reason='length': partial completion retained verbatim",)
+            self.pos = self.end
+            self.mark(remainder)
+        else:
+            if self.pos != self.end:
+                raise ValueError(f'Unexpected token at offset {self.pos}')
+            stop = self.ids[self.end]
+            self.pos += 1
+            self.mark(SegKind.STOP_MARKER)
+        return ParsedCompletion(Message('assistant', self.blocks), self.content, stop, self.reason,
+                                diagnostics, tuple(self.spans))
+
+
+class ChatMLCompletion:
+    supports_thinking = False
+
+    def stop_policy(self) -> StopPolicy:
+        return family_stops(self.tokenizer, self.name, _IM_END, '<|endoftext|>')
+
+    def parse_completion(self, token_ids, *, finish_reason: str,
+                         context: ParseContext | None = None) -> ParsedCompletion:
+        markers = [_IM_START, '<tool_call>', '</tool_call>']
+        if self.supports_thinking:
+            markers.extend((_THINK_OPEN, _THINK_CLOSE))
+        cur = CompletionCursor(self, token_ids, finish_reason, context, markers)
+        thinking = self.supports_thinking and (cur.ctx.thinking_open or cur.at(_THINK_OPEN))
+        if thinking:
+            if not cur.ctx.thinking_open:
+                cur.take(_THINK_OPEN)
+            thought = cur.ordinary().removeprefix('\n')
+            if cur.partial and not cur.at(_THINK_CLOSE):
+                if thought:
+                    cur.blocks.append(ThinkingBlock(thought))
+                return cur.finish(SegKind.THINKING)
+            cur.take(_THINK_CLOSE)
+            cur.blocks.append(ThinkingBlock(thought.removesuffix('\n')))
+            cur.mark(SegKind.THINKING)
+        body = cur.ordinary()
+        if thinking:
+            body = body.removeprefix('\n\n')
+        cur.text(body.removesuffix('\n') if cur.at('<tool_call>') else body)
+        if cur.partial:
+            return cur.finish(SegKind.TOOL_CALL if cur.at('<tool_call>') else SegKind.CONTENT)
+        while cur.at('<tool_call>'):
+            cur.take('<tool_call>')
+            json_ids = []
+            while cur.pos < cur.end and not cur.at('</tool_call>'):
+                if cur.ids[cur.pos] in cur.special:
+                    raise ValueError('Unexpected special token in tool-call JSON')
+                json_ids.append(cur.ids[cur.pos])
+                cur.pos += 1
+            if cur.partial and not cur.at('</tool_call>'):
+                return cur.finish(SegKind.TOOL_CALL)
+            obj = json.loads(cur.decode(json_ids), parse_constant=_invalid_constant)
+            cur.take('</tool_call>')
+            if not isinstance(obj, dict):
+                raise ValueError('Expected JSON tool object')
+            cur.call(obj.get('name'), obj.get('arguments'))
+            if cur.ordinary().strip():
+                raise ValueError('Unexpected text after tool call')
+            cur.mark(SegKind.TOOL_CALL)
+        return cur.finish()
 
 SUPPORTED_BLOCKS = frozenset({TextBlock, ThinkingBlock, ToolUseBlock, ToolResultBlock})
 SUPPORTED_FEATURES = frozenset({
@@ -85,8 +246,10 @@ _TOOLS_HEADER_SUFFIX = (
 
 
 @register("qwen3")
-class Qwen3Encoder:
+class Qwen3Encoder(ChatMLCompletion):
     """Token-first encoder for the Qwen3 / Qwen3.5 family."""
+
+    supports_thinking = True
 
     name = "qwen3"
 

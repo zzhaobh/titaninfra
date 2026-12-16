@@ -32,8 +32,16 @@ from titaninfra.data.sft.capabilities import (
     FEATURE_SYSTEM,
 )
 from titaninfra.data.sft.encoders import _blocks, register
+from titaninfra.data.sft.encoders.qwen3 import CompletionCursor, family_stops
 from titaninfra.data.sft.segment import SegKind, Segment, TokenClass
-from titaninfra.data.sft.types import EncodedSample, NormalizedMessage, NormalizedSample
+from titaninfra.data.sft.types import (
+    EncodedSample,
+    NormalizedMessage,
+    NormalizedSample,
+    ParseContext,
+    ParsedCompletion,
+    StopPolicy,
+)
 
 # Capability declaration — see titaninfra/data/sft/capabilities.py.
 # Current encoder targets the Llama3.0 base subset: text-only multi-turn
@@ -65,6 +73,22 @@ class Llama3Encoder:
 
     def __init__(self, tokenizer) -> None:
         self.tokenizer = tokenizer
+
+    def stop_policy(self) -> StopPolicy:
+        return family_stops(self.tokenizer, self.name, _EOT, '<|end_of_text|>')
+
+    def parse_completion(
+        self, token_ids, *, finish_reason: str, context: ParseContext | None = None,
+    ) -> ParsedCompletion:
+        cur = CompletionCursor(self, token_ids, finish_reason, context)
+        text = cur.ordinary()
+        if cur.partial:
+            cur.text(text)
+            return cur.finish()
+        if cur.pos != cur.end:
+            raise ValueError('Unsupported special token in Llama completion')
+        cur.text(text)
+        return cur.finish()
 
     def encode(
         self,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from collections import Counter
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -47,15 +48,40 @@ class Segment:
             raise ValueError("surplus policy span")
 
 
+def validate_completion_versions(completion, expected_version: int | None = None) -> dict[int, int]:
+    tokens = completion.token_ids
+    spans = completion.weight_version_spans
+    if not spans:
+        raise ValueError("missing verified weight_version_spans")
+    if len(completion.behavior_logprobs) != len(tokens) or any(
+        isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
+        for value in completion.behavior_logprobs
+    ):
+        raise ValueError("behavior_logprobs must contain one finite value per token")
+    counts = Counter()
+    cursor = 0
+    for start, end, version in spans:
+        if (type(start) is not int or type(end) is not int or type(version) is not int
+                or start != cursor or end <= start or end > len(tokens) or version < 0):
+            raise ValueError("invalid weight_version_spans coverage")
+        counts[version] += end - start
+        cursor = end
+    if cursor != len(tokens):
+        raise ValueError("weight_version_spans do not cover all completion tokens")
+    if expected_version is not None and set(counts) != {expected_version}:
+        raise ValueError("completion token versions differ from rollout policy_version")
+    return dict(counts)
+
+
 def version_counts(turns: tuple[Turn, ...], config: PartialRolloutConfig | None = None) -> dict[int, int]:
     config = config or PartialRolloutConfig()
     counts = Counter()
+    versions = set()
     for turn in turns:
-        if not turn.completion.weight_version_spans:
-            raise ValueError("missing verified weight_version_spans")
-        for start, end, version in turn.completion.weight_version_spans:
-            counts[version] += end - start
-    if len(counts) > 1 and config.mixed_version_policy == "reject":
+        turn_counts = validate_completion_versions(turn.completion)
+        counts.update(turn_counts)
+        versions.update(turn_counts)
+    if len(versions) > 1 and config.mixed_version_policy == "reject":
         raise ValueError("mixed policy versions in one trajectory")
     return dict(counts)
 
@@ -81,8 +107,9 @@ def segments(turns: tuple[Turn, ...]) -> tuple[Segment, ...]:
             t = turns[i]
             p = t.prompt_token_ids
             c = t.completion
-            if not p or not c.weight_version_spans:
-                raise ValueError("missing prompt or verified weight_version_spans")
+            if not p:
+                raise ValueError("missing prompt")
+            validate_completion_versions(c)
             if i > start and (
                 t.bridge_action is not BridgeAction.EXTEND
                 or t.prompt_prefix_len != len(previous)

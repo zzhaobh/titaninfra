@@ -45,13 +45,14 @@ import copy
 import importlib
 
 from titaninfra.data.schema import (
+    HistorySummaryBlock,
     ImageBlock,
     TextBlock,
     ThinkingBlock,
     ToolResultBlock,
     ToolUseBlock,
 )
-from titaninfra.data.sft import normalize, router
+from titaninfra.data.sft import history, normalize, router
 from titaninfra.data.sft.capabilities import (
     FEATURE_IMAGE,
     FEATURE_LOSS_WEIGHT_PER_BLOCK,
@@ -82,6 +83,7 @@ _BLOCK_TAG_TO_CLASS: dict[str, type] = {
     "tool_use": ToolUseBlock,
     "tool_result": ToolResultBlock,
     "image": ImageBlock,
+    "history_summary": HistorySummaryBlock,
 }
 
 
@@ -160,6 +162,7 @@ def _detect_features(sample_json: dict) -> frozenset[str]:
         if getattr(thinking_intent, "effort", None) is not None:
             features.add(FEATURE_THINKING_INTENT_EFFORT)
 
+    styles: set[str] = set()
     user_count = 0
     assistant_count = 0
     last_assistant_idx = -1
@@ -181,6 +184,13 @@ def _detect_features(sample_json: dict) -> frozenset[str]:
         if not isinstance(blocks, list):
             continue
         for block in blocks:
+            if isinstance(block, HistorySummaryBlock) or (
+                isinstance(block, dict) and block.get("type") == "history_summary"
+            ):
+                style = block.style if isinstance(block, HistorySummaryBlock) else block.get("style", "system_prefix")
+                if not isinstance(style, str):
+                    raise ValueError(f"invalid history summary style: {style!r}")
+                styles.add(style)
             if not isinstance(block, dict):
                 continue
             btag = block.get("type")
@@ -230,6 +240,8 @@ def _detect_features(sample_json: dict) -> frozenset[str]:
         if tool_use_count >= 2:
             features.add(FEATURE_PARALLEL_TOOL_CALLS)
 
+    policy = normalize._coerce_history_policy(sample_json.get("history_policy"))
+    features.update(history.history_features(policy, styles))
     return frozenset(features)
 
 
@@ -305,7 +317,8 @@ def _prune_unsupported_blocks(
                 # mismatch.
                 kept.append(block)
                 continue
-            if cls in supported:
+            # A summary may be the only remaining record of earlier turns.
+            if cls is HistorySummaryBlock or cls in supported:
                 kept.append(block)
             else:
                 warn_unsupported_block(
@@ -456,17 +469,18 @@ def tokenize_sample(
                 sample_repr=f"messages={len(sample_json.get('messages') or [])}",
             )
 
-    # Feature warn-loud (advisory, never raises). Runs AFTER block
-    # prune so we don't warn about features the prune already removed.
+    _eff_hp = _resolve_history_policy(family, history_policy)
+    if _eff_hp is not None:
+        sample_json = {**sample_json, "history_policy": _eff_hp}
+
     supported_features = _get_supported_features(family)
     if supported_features is not None:
         used_features = _detect_features(sample_json)
         _warn_unsupported_features(used_features, supported_features, family)
 
-    _eff_hp = _resolve_history_policy(family, history_policy)
-    if _eff_hp is not None:
-        sample_json = {**sample_json, "history_policy": _eff_hp}
     normalized = normalize.from_sft_sample(sample_json)
+    encoder_name = router.route(normalized, family)
+    history.require_normalized_history(encoder_name, normalized)
 
     # Boundary builder: collapse (sft_mask_mode × train_on_inputs ×
     # per-message weight) into NormalizedMessage.weight so the encoder
@@ -482,7 +496,6 @@ def tokenize_sample(
         ),
     )
 
-    encoder_name = router.route(normalized, family)
     enc = get_encoder(encoder_name, tokenizer)
     _extra = {}
     if spatial_merge_size is not None:

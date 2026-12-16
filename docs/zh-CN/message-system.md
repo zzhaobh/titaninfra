@@ -1,13 +1,13 @@
 # TitanInfra Message 系统规范
 
-[English](../en/message-system.md) · [README](../../README.zh-CN.md) · [API 参考](api.md) · [数据管道](data.md)
+[English guide](docs/en/message-system.md)
 
 **我们的 Message 系统是为训练而生的。** 它是 SFT 和 Pretrain+SFT 混合训练的
 规范表示，不仅承载文本，还承载推理、工具、图像、loss policy 和 history
 语义。
 
 本文完整描述当前公开的 Message IR、原生编码路径和 MDS 集成。函数签名也可
-在 [API 参考](api.md#message-格式转换-api)中查阅。
+在 API 参考文档中查阅。
 
 ## 1. 范围与设计原则
 
@@ -22,8 +22,8 @@ Message 系统覆盖：
 
 生产训练路径使用原生 Python encoder。Jinja 不作为训练渲染器，只在适用的
 测试路径中作为 oracle。原生 RL（GRPO/PPO）的 prompt 渲染——包括有界多轮
-对话——同样走原生 encoder；RL `renderer` 只选择 family 模板
-（`kimi_vl`），不存在独立的 RL message schema；见 [RL 指南](rl.md)。
+对话——同样走原生 encoder；RL `renderer` 使用 family-aware parser 与 stop policy，
+不存在独立的 RL message schema；RL 语义沿用本规范定义的消息结构。
 
 核心不变量是：
 
@@ -311,25 +311,26 @@ blocks。反向转换保留普通 `thinking + text` 的顺序和内容，不会�
 
 ## 8. 原生 encoder family 与能力边界
 
-九个 encoder 均声明文本、system、多轮、消息权重与 `FEATURE_HISTORY_POLICY_DROP`。Y 表示声明，— 表示未声明。工具包括声明、调用和结果。思考包括当前轮、历史轮与 mode；只有 `gpt_oss` 声明 effort。RL spans 要求完整提示与停止协议。
+九个 encoder 均声明文本、system、多轮、消息权重与 `FEATURE_HISTORY_POLICY_DROP`。Y 表示声明，— 表示未声明。工具包括声明、调用和结果。思考包括当前轮、历史轮与 mode；只有 `gpt_oss` 声明 effort。所有家族均实现 `stop_policy` 与 ID-level `parse_completion`。
 
-| 家族 | 工具 | 并行调用 | 思考 | 图像 | 摘要 | RL spans |
-|---|---|---|---|---|---|---|
-| `qwen3` | Y | Y | Y | — | — | — |
-| `qwen3_5` | Y | Y | Y | Y | — | — |
-| `qwen2_5` | — | — | — | — | — | — |
-| `llama3` | — | — | — | — | — | — |
-| `deepseek_v3` | Y | Y | — | — | — | — |
-| `deepseek_v4` | Y | — | Y | — | — | — |
-| `gpt_oss` | Y | Y | Y | — | — | — |
-| `gemma4` | Y | Y | Y | — | — | — |
-| `kimi_vl` | — | — | — | — | — | Y |
+| 家族 | 工具 | 并行调用 | 思考 | 图像 | History | 摘要 block/style | Stop/parser |
+|---|---|---|---|---|---|---|---|
+| `qwen3` | Y | Y | Y | — | drop | — | Y |
+| `qwen3_5` | Y | Y | Y | Y | drop | — | Y；Qwen3 bare header trailer |
+| `qwen2_5` | — | — | — | — | drop | — | Y |
+| `llama3` | — | — | — | — | drop | — | Y |
+| `deepseek_v3` | Y | Y | — | — | drop | — | Y |
+| `deepseek_v4` | Y | — | Y | — | drop | `latest_reminder` | Y |
+| `gpt_oss` | Y | Y | Y | — | drop | — | Y |
+| `gemma4` | Y | Y | Y | — | drop | — | Y |
+| `kimi_vl` | — | — | — | — | drop | — | Y |
 
-选配方前核对 `SUPPORTED_BLOCKS` 和 `SUPPORTED_FEATURES`。目前均未声明
-`FEATURE_HISTORY_POLICY_SUMMARIZE`、`FEATURE_HISTORY_SUMMARY_BLOCK` 或样式位。
-SFT 对不支持的块告警并裁剪；若 assistant 内容全部丢失，可抛 `EmptyAssistantError`。
-特性告警只覆盖检测到的用法，无法验证每种策略。接入新家族应提供原生编码和对齐用例。
-生产渲染不调用 `tokenizer.apply_chat_template`。
+仅 DeepSeek V4 声明 `FEATURE_HISTORY_SUMMARY_BLOCK` 与
+`FEATURE_HISTORY_SUMMARY_LATEST_REMINDER`；其他八家拒绝摘要块与样式。所有家族均不支持
+逐类型 summarize 或 `system_prefix` / `ephemeral_block`。`require_normalized_history`
+在 SFT dispatch 与 RL prompt 构造中归一化后校验策略能力。不支持的 block 产生结构化
+`capability_mismatch` 告警并裁剪；assistant 内容全部丢失时可抛 `EmptyAssistantError`。
+不支持的摘要操作会抛 `ValueError`。
 
 ## 9. 运行时编码管线
 
@@ -375,9 +376,18 @@ segment 对齐截断，否则截断会明确失败。
 为以 user 结尾的提示设置生成边界。`titaninfra.data.sft.renderer.render_prompt` 返回
 `RenderedPrompt`，包含 `token_ids`、`stop_policy`、`token_spans` 中的半开 `TokenSpan`
 区间，以及记录家族、encoder、renderer、可用 tokenizer 元数据、生成尾缀与选项的
-`RenderReceipt`。`KimiVLRenderer.render` 返回完整视图，其 `render_prompt` 仅返回 IDs。
-Kimi 解析器只处理纯文本。环境工具使用文本约定，原生工具调用、思考与图像超出解析范围。
-DeepSeek V4 需要专门的生成转场。
+`RenderReceipt`。`FamilyMessageRenderer(tokenizer, family)` 提供 family-aware 渲染与 parser bridge；
+`KimiVLRenderer` 是 Kimi 专用子类。九个家族均提供 CPU `stop_policy` 和原生 ID-level
+`parse_completion`。ChatML/DSv3、Harmony/Gemma4、Kimi 与 DSv4 parser 均按对应 wire grammar
+校验结束标记。Qwen3.5 的 RL trailer 使用 Qwen3 bare assistant header，其 SFT empty-thinking
+envelope 属 class-C recipe difference。Gemma4 的 RL trailer 同样为 bare `<|turn>model\n`，模板
+channel framing 属 class-C formatting。仅 DeepSeek V4 接受
+`HistorySummaryBlock(style="latest_reminder")`；其 RL compaction 因无法保持替换区间外 IDs 而
+fail closed。`tests/sft/test_golden_token_matrix.py` 检查 SFT mask/stop、RL prefix、spans、receipt
+与摘要 admission。矩阵记录一项尚待对齐的 GPT-OSS 多轮 SFT/RL 前缀差异：SFT 用 `<|return|>` 结束中间
+assistant 消息，RL 历史中则为 `<|end|>`。CPU protocol、tokenizer fixture 和 engine evidence
+分层；仅 Kimi 有真实 vLLM 0.33 stop-retention 证据，DeepSeek V4 的
+`retains_stop_token` 未知。
 
 `EXTEND` 要求采到停止标记，且新提示精确以前一提示和采样结果开头。保留原始采样 IDs 和
 行为 logprobs，屏蔽环境增量。可选的消息压缩按 token 预算从最旧的完整交互开始删除。
@@ -527,5 +537,4 @@ tokenize_sample(
 - 保证转换时统计与运行时原生编码一致。
 - 跨环境比较行为时，固定同一 TitanInfra 和 TorchTitan revision。
 
-使用说明继续阅读[数据格式](data.md)、[API 参考](api.md)和
-[训练 recipe](training.md)。设计动机见[研究说明](../en/research.md)。
+更多使用说明见数据格式、API 参考和训练 recipe 文档。

@@ -35,6 +35,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
+from titaninfra.data.schema import Message
 from titaninfra.data.sft.segment import SegKind, TokenClass
 
 if TYPE_CHECKING:
@@ -343,3 +344,28 @@ class RenderedPrompt:
                 f"RenderedPrompt.token_spans cover [0, {cursor}) but token_ids "
                 f"has length {len(self.token_ids)}"
             )
+
+
+@dataclass(frozen=True)
+class ParseContext:
+    """Optional parse hints; ``thinking_open=None`` uses the family default."""
+
+    thinking_open: bool | None = None
+    trajectory_id: str = "local"
+    turn_index: int = 0
+
+
+@dataclass(frozen=True)
+class ParsedCompletion:
+    """Assistant view of sampled IDs. Only TextBlocks contribute to content."""
+
+    message: Message
+    content: str
+    stop_token_id: int | None
+    finish_reason: str
+    diagnostics: tuple[str, ...] = ()
+    token_spans: tuple[TokenSpan, ...] = ()
+
+
+def completion_span(start: int, end: int, kind: SegKind) -> TokenSpan:
+    return TokenSpan(start, end, kind, "assistant", None, True, TokenClass.DECODED, 1.0)

@@ -33,10 +33,7 @@ Per-family trailer policy (matches ``gen_prompt.py``):
   fallback is REMOVED (Phase 1). Gemma4 RL now walks the same segment
   pipeline; the only remaining jinja consumer in this file is the
   ``assert_rl_prompt_parity`` test oracle below.
-* deepseek_v4: raises ``NotImplementedError`` (Phase 2). DSv4's assistant
-  marker is consumed by task-transition logic inside the user segment, so the
-  synthetic-trailer approach does not apply cleanly — it needs a dedicated
-  ``_generation_prompt_segments`` contract.
+* deepseek_v4: the encoder chooses the next turn transition from thinking intent.
 """
 
 from __future__ import annotations
@@ -44,20 +41,14 @@ from __future__ import annotations
 import dataclasses
 from dataclasses import dataclass
 
-from titaninfra.data.schema import HistorySummaryBlock
 from titaninfra.data.sft import normalize, router
 from titaninfra.data.sft.assembler import assemble
 from titaninfra.data.sft.encoders import get_encoder
 from titaninfra.data.sft.gen_prompt import generation_prompt_for
-from titaninfra.data.sft.history import HistoryWindow, require_history
+from titaninfra.data.sft.history import HistoryWindow, require_normalized_history
 from titaninfra.data.sft.segment import SegKind, Segment, TokenClass
 
 _GEMMA4_CHANNEL_THOUGHT = "<|channel>thought\n<channel|>"
-
-# Families that have no Phase-0/1 implementation. The set is small and
-# explicit (rather than "everything not in a whitelist") so the error
-# message can point at the specific blocker.
-_PHASE_B_FAMILIES: frozenset[str] = frozenset({"deepseek_v4"})
 
 # ---------------------------------------------------------------------------
 # Public API
@@ -76,8 +67,7 @@ def build_rl_prompt_ids(
     supported: ``messages[-1]['role']`` must be ``"user"``.
 
     Raises ``ValueError`` for empty messages, last-message-not-user, or
-    unknown families. Raises ``NotImplementedError`` for deepseek_v4
-    (see module docstring).
+    unknown families.
     """
     segments, _encoder_name, _encoder = _rl_prompt_segments(sample_json, tokenizer, family)
     encoded = assemble(
@@ -108,7 +98,7 @@ def _validate_sample(sample_json: dict) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Segment pipeline (all registered families; deepseek_v4 excluded above)
+# Segment pipeline
 # ---------------------------------------------------------------------------
 def _rl_prompt_segments(
     sample_json: dict,
@@ -126,25 +116,14 @@ def _rl_prompt_segments(
     """
     _validate_sample(sample_json)
 
-    if family in _PHASE_B_FAMILIES:
-        raise NotImplementedError(
-            f"build_rl_prompt_ids: family={family!r} is deferred to Phase 2. "
-            "DSv4's assistant marker is consumed by task-transition logic "
-            "inside the user segment, so the synthetic-trailer approach "
-            "does not apply cleanly — it needs a dedicated "
-            "_generation_prompt_segments contract."
-        )
-
     normalized = normalize.from_sft_sample(sample_json, history=history)
     encoder_name = router.route(normalized, family)
-    styles = {block.style for m in normalized.messages for block in m.blocks if isinstance(block, HistorySummaryBlock)}
-    require_history(encoder_name, normalized.history_policy, styles)
-    if normalized.history_policy and normalized.history_policy.insert_summary and not styles:
-        raise ValueError("insert_summary requires a supplied HistorySummaryBlock")
+    require_normalized_history(encoder_name, normalized)
     enc = get_encoder(encoder_name, tokenizer)
     segments = enc.encode_segments(normalized)
 
-    trailer = generation_prompt_for(family)
+    transition = getattr(enc, "generation_transition", None)
+    trailer = transition(normalized) if transition else generation_prompt_for(family)
     if trailer:
         # qwen3 / qwen2_5 / deepseek_v3 / kimi_vl / gemma4: the encoder does
         # not emit a trailing assistant marker for last-user samples;
@@ -256,6 +235,31 @@ _CLASS_C_ADJUSTMENTS: dict[str, tuple[tuple[str, str, str], ...]] = {
 }
 
 
+def _deepseek_oracle(sample_json: dict) -> str:
+    """Test-only adapter for the vendored Python template."""
+    from pathlib import Path
+    from runpy import run_path
+
+    path = Path(__file__).resolve().parents[3] / "tests/fixtures/tokenizers/deepseek_v4/encoding/encoding_dsv4.py"
+    encode = run_path(str(path))["encode_messages"]
+    sample = normalize.from_sft_sample(sample_json)
+    messages = _messages_for_jinja(sample_json)
+    for m in messages:
+        if "blocks" in m:
+            blocks = m.pop("blocks")
+            m["content"] = "".join(b["text"] for b in blocks if b["type"] == "text")
+            m["reasoning_content"] = "".join(b["text"] for b in blocks if b["type"] == "thinking")
+    if sample.tools:
+        if messages[0]["role"] != "system":
+            messages.insert(0, {"role": "system", "content": ""})
+        messages[0]["tools"] = [{"type": "function", "function": {
+            "name": t["name"], "description": t.get("description", ""),
+            "parameters": t.get("parameters", t.get("input_schema", {})),
+        }} for t in sample.tools]
+    off = sample.thinking_intent and sample.thinking_intent.mode == "off"
+    return encode(messages, thinking_mode="chat" if off else "thinking", drop_thinking=True)
+
+
 def assert_rl_prompt_parity(
     sample_json: dict,
     tokenizer,
@@ -264,7 +268,7 @@ def assert_rl_prompt_parity(
     add_generation_prompt: bool = True,
     tools: list[dict] | None = None,
 ) -> ParityReport:
-    """Assert exact token-id parity between ``build_rl_prompt_ids`` and jinja.
+    """Assert exact token-id parity between ``build_rl_prompt_ids`` and the family oracle.
 
     A real, executable oracle (design Phase 1): renders the sample through
     the native segment pipeline AND through
@@ -293,15 +297,12 @@ def assert_rl_prompt_parity(
         AssertionError: If token sequences diverge, with a diff summary
             showing the first divergent position, expected and actual
             token ids, and decoded context.
-        NotImplementedError: For ``deepseek_v4`` (Phase 2) or ``tools``.
+        NotImplementedError: For explicit tools outside DeepSeek V4.
         ValueError: For ``add_generation_prompt`` other than ``True``.
     """
-    if family in _PHASE_B_FAMILIES:
-        raise NotImplementedError(
-            f"assert_rl_prompt_parity: family={family!r} has no native "
-            "rl_prompt implementation yet (Phase 2); there is nothing to "
-            "compare against jinja."
-        )
+    if family == "deepseek_v4" and tools is not None:
+        sample_json = {**sample_json, "tools": tools}
+        tools = None
     if tools is not None:
         raise NotImplementedError(
             "assert_rl_prompt_parity: tools=... is not supported — "
@@ -317,10 +318,12 @@ def assert_rl_prompt_parity(
 
     actual = build_rl_prompt_ids(sample_json, tokenizer, family)
 
-    messages = _messages_for_jinja(sample_json)
-    text = tokenizer.apply_chat_template(
-        messages, add_generation_prompt=True, tokenize=False,
-    )
+    if family == "deepseek_v4":
+        text = _deepseek_oracle(sample_json)
+    else:
+        text = tokenizer.apply_chat_template(
+            _messages_for_jinja(sample_json), add_generation_prompt=True, tokenize=False,
+        )
     divergences: list[str] = []
     for needle, replacement, description in _CLASS_C_ADJUSTMENTS.get(family, ()):
         if needle in text:

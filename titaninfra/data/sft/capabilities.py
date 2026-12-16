@@ -132,8 +132,8 @@ DSv4-only at time of writing."""
 
 FEATURE_HISTORY_SUMMARY_SYSTEM_PREFIX = "history_summary_system_prefix"
 """Renders a ``HistorySummaryBlock(style='system_prefix')`` by prepending
-the summary text to the system prompt. Universal fallback; every family
-declares support."""
+the summary text to the system prompt. No production family currently
+declares this capability."""
 
 FEATURE_HISTORY_SUMMARY_EPHEMERAL_BLOCK = "history_summary_ephemeral_block"
 """Renders a ``HistorySummaryBlock(style='ephemeral_block')`` as a

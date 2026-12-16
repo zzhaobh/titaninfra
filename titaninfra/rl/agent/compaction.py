@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from titaninfra.data.schema import HistoryPolicy
+from titaninfra.data.sft import normalize
 from titaninfra.data.sft.history import HistoryWindow, Summarizer
 
 
@@ -60,7 +61,7 @@ def compact(
     for keep in range(len(starts) - 1, 0, -1):
         if previous and starts[-keep] <= previous.end:
             continue
-        window = HistoryWindow.resolve(
+        window = normalize.resolve_history_window(
             messages, starts, HistoryPolicy(keep_last_n=keep), family=renderer.family, summarize=summarize,
         )
         rendered = renderer.render(messages, history=window)
@@ -71,7 +72,9 @@ def compact(
             prefix = stop = _common_prefix_len(before, after)
         else:
             spans = [span for span in rendered.token_spans if span.msg_index == window.start]
-            if not spans or any(span.role != "system" or span.loss_scale != 0 for span in spans):
+            if not spans or any(
+                span.role not in ("system", "latest_reminder") or span.loss_scale != 0 for span in spans
+            ):
                 raise ValueError("missing or trainable summary token spans")
             prefix, stop = spans[0].start, spans[-1].end
             if stop <= prefix or sum(s.end - s.start for s in spans) != stop - prefix:

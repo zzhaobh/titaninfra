@@ -124,9 +124,10 @@ class TestRenderedPromptContract:
         assert receipt.renderer
         assert "kimi_vl" in (receipt.tokenizer_name or "")
 
-    def test_render_prompt_requires_family_stop_policy(self, qwen3_tokenizer):
-        """Families without a declared stop policy fail loud (no guessing)."""
-        with pytest.raises(NotImplementedError, match="stop policy"):
+    def test_render_prompt_requires_family_stop_policy(self, qwen3_tokenizer, monkeypatch):
+        """The family encoder must validate its protocol stop token."""
+        monkeypatch.setattr(qwen3_tokenizer, 'convert_tokens_to_ids', lambda _: None)
+        with pytest.raises(ValueError, match="single special token"):
             data_renderer.render_prompt(_SAMPLE, qwen3_tokenizer, "qwen3")
 
     def test_non_tiling_spans_rejected(self):
@@ -400,10 +401,6 @@ class TestParityOracle:
             assert report.divergences and "class-C" in report.divergences[0]
         else:
             assert report.divergences == ()
-
-    def test_deepseek_v4_remains_not_implemented(self, deepseek_v4_tokenizer):
-        with pytest.raises(NotImplementedError, match="Phase 2"):
-            assert_rl_prompt_parity(_SAMPLE, deepseek_v4_tokenizer, family="deepseek_v4")
 
     def test_tools_argument_fails_loud(self, kimi_vl_tokenizer):
         with pytest.raises(NotImplementedError, match="tools"):

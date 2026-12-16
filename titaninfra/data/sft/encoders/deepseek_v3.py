@@ -48,8 +48,16 @@ from titaninfra.data.sft.capabilities import (
     FEATURE_TOOLS_DECLARATION,
 )
 from titaninfra.data.sft.encoders import _blocks, register
+from titaninfra.data.sft.encoders.qwen3 import CompletionCursor, family_stops, special_id
 from titaninfra.data.sft.segment import SegKind, Segment, TokenClass
-from titaninfra.data.sft.types import EncodedSample, NormalizedMessage, NormalizedSample
+from titaninfra.data.sft.types import (
+    EncodedSample,
+    NormalizedMessage,
+    NormalizedSample,
+    ParseContext,
+    ParsedCompletion,
+    StopPolicy,
+)
 
 # Capability declaration — see titaninfra/data/sft/capabilities.py.
 SUPPORTED_BLOCKS = frozenset({TextBlock, ToolUseBlock, ToolResultBlock})
@@ -87,6 +95,95 @@ class DeepSeekV3Encoder:
 
     def __init__(self, tokenizer) -> None:
         self.tokenizer = tokenizer
+
+    def stop_policy(self) -> StopPolicy:
+        return family_stops(self.tokenizer, self.name, _EOS)
+
+    def parse_completion(
+        self, token_ids, *, finish_reason: str, context: ParseContext | None = None,
+    ) -> ParsedCompletion:
+        markers = (_TOOL_CALLS_BEGIN, _TOOL_CALLS_END, _TOOL_CALL_BEGIN, _TOOL_CALL_END, _TOOL_SEP)
+        cur = CompletionCursor(self, token_ids, finish_reason, context)
+        cur.markers = {marker: special_id(self.tokenizer, marker) for marker in markers}
+        cur.special.update(cur.markers.values())
+        calls_begin = cur.markers[_TOOL_CALLS_BEGIN]
+        calls_end = cur.markers[_TOOL_CALLS_END]
+        call_begin = cur.markers[_TOOL_CALL_BEGIN]
+        call_end = cur.markers[_TOOL_CALL_END]
+        tool_sep = cur.markers[_TOOL_SEP]
+        if cur.pos < cur.end and cur.ids[cur.pos] == calls_begin:
+            cur.pos += 1
+            while cur.pos < cur.end and cur.ids[cur.pos] == call_begin:
+                cur.pos += 1
+                header_ids = []
+                while cur.pos < cur.end and cur.ids[cur.pos] != tool_sep:
+                    if cur.ids[cur.pos] in cur.special:
+                        raise ValueError('Unexpected special token in tool-call header')
+                    header_ids.append(cur.ids[cur.pos])
+                    cur.pos += 1
+                header = cur.decode(header_ids).replace('\\n', '\n').strip()
+                if not header.startswith('function'):
+                    raise ValueError('Expected function tool call')
+                if cur.pos >= cur.end:
+                    raise ValueError('Missing DeepSeek tool separator')
+                cur.pos += 1
+                wire_ids = []
+                while cur.pos < cur.end and cur.ids[cur.pos] != call_end:
+                    if cur.ids[cur.pos] in cur.special:
+                        raise ValueError('Unexpected special token in tool-call body')
+                    wire_ids.append(cur.ids[cur.pos])
+                    cur.pos += 1
+                wire = cur.decode(wire_ids)
+                fence_start = wire.find('```json')
+                if fence_start < 0:
+                    raise ValueError('Malformed DeepSeek tool-call JSON shell')
+                prefix = wire[:fence_start]
+                if prefix.endswith('\\n'):
+                    prefix = prefix[:-2]
+                elif prefix.endswith('\n'):
+                    prefix = prefix[:-1]
+                name = prefix
+                raw = wire[fence_start + len('```json'):]
+                if raw.startswith('\\n'):
+                    raw = raw[2:]
+                elif raw.startswith('\n'):
+                    raw = raw[1:]
+                if not name or not raw:
+                    raise ValueError('Missing DeepSeek tool name or JSON arguments')
+                raw = raw.replace('\\\\n', '\n').replace('\\n', '\n')
+                if raw.endswith('\n```'):
+                    raw = raw[:-len('\n```')]
+                elif raw.endswith('```'):
+                    raw = raw[:-3]
+                if cur.pos >= cur.end:
+                    if cur.partial:
+                        cur.mark(SegKind.TOOL_CALL)
+                        cur.pos = cur.end
+                        return cur.finish(SegKind.TOOL_CALL)
+                    raise ValueError('Unclosed DeepSeek tool call')
+                cur.pos += 1
+
+                def reject_constant(value):
+                    raise ValueError(f'Invalid JSON constant: {value}')
+
+                args = json.loads(raw, parse_constant=reject_constant)
+                cur.call(name, args)
+                while cur.pos < cur.end and cur.ids[cur.pos] not in cur.special:
+                    if cur.decode([cur.ids[cur.pos]]).strip():
+                        raise ValueError('Trailing data in DeepSeek tool calls')
+                    cur.pos += 1
+                if cur.pos < cur.end and cur.ids[cur.pos] not in (call_begin, calls_end):
+                    if cur.partial:
+                        break
+                    raise ValueError('Trailing data in DeepSeek tool calls')
+            if cur.pos < cur.end and cur.ids[cur.pos] == calls_end:
+                cur.pos += 1
+            elif not cur.partial:
+                raise ValueError('Unclosed DeepSeek tool-call list')
+            cur.mark(SegKind.TOOL_CALL)
+        else:
+            cur.text(cur.ordinary())
+        return cur.finish(SegKind.TOOL_CALL)
 
     def encode(
         self,

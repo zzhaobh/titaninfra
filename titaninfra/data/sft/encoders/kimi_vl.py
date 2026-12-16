@@ -28,7 +28,7 @@ terminator, the documented Segment exception).
 
 from __future__ import annotations
 
-from titaninfra.data.schema import Block, TextBlock
+from titaninfra.data.schema import Block, Message, TextBlock
 from titaninfra.data.sft.capabilities import (
     FEATURE_HISTORY_POLICY_DROP,
     FEATURE_LOSS_WEIGHT_PER_MESSAGE,
@@ -41,7 +41,10 @@ from titaninfra.data.sft.types import (
     EncodedSample,
     NormalizedMessage,
     NormalizedSample,
+    ParseContext,
+    ParsedCompletion,
     StopPolicy,
+    completion_span,
 )
 
 # Capability declaration — see titaninfra/data/sft/capabilities.py.
@@ -116,6 +119,50 @@ class KimiVLEncoder:
     def stop_policy(self) -> StopPolicy:
         """Project the family stop policy (single source: ``kimi_stop_policy``)."""
         return kimi_stop_policy(self.tokenizer)
+
+    def parse_completion(self, token_ids, *, finish_reason: str,
+                         context: ParseContext | None = None) -> ParsedCompletion:
+        policy = self.stop_policy()
+        if finish_reason not in ("stop", "length"):
+            raise ValueError(
+                f"kimi_vl.parse_completion: unsupported finish_reason "
+                f"{finish_reason!r} (Phase 1 supports 'stop' and 'length')."
+            )
+
+        ids = list(token_ids)  # copy — caller-owned Completion ids never mutate
+        protocol_ids = set(policy.stop_token_ids)
+        if policy.server_eos_token_id is not None:
+            protocol_ids.add(policy.server_eos_token_id)
+
+        diagnostics: list[str] = []
+        stop_token_id: int | None = None
+        if finish_reason == "length":
+            # Truncation is not a normal stop (design §6.2): retain every
+            # sampled id verbatim — including any coincidental protocol id
+            # at the tail, which is a genuine partial sample under a real
+            # engine — and fabricate nothing.
+            diagnostics.append(
+                "finish_reason='length': partial completion retained verbatim; "
+                "no thinking/tool/EOS closure fabricated."
+            )
+        else:  # "stop"
+            stripped: list[int] = []
+            while ids and ids[-1] in protocol_ids:
+                stripped.append(ids.pop())
+            stop_token_id = stripped[-1] if stripped else None  # innermost = terminator
+            if stop_token_id is None:
+                diagnostics.append(
+                    "finish_reason='stop' but no protocol stop/EOS id at the "
+                    "completion tail — engine contract suspicion; stop_token_id "
+                    "left None rather than fabricated."
+                )
+
+        content = self.tokenizer.decode(ids)
+        spans = [completion_span(0, len(ids), SegKind.CONTENT)] if ids else []
+        if stop_token_id is not None:
+            spans.append(completion_span(len(ids), len(ids) + len(stripped), SegKind.STOP_MARKER))
+        return ParsedCompletion(Message("assistant", [TextBlock(content)]), content, stop_token_id,
+                                finish_reason, tuple(diagnostics), tuple(spans))
 
     def encode(
         self,

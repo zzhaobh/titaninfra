@@ -8,6 +8,7 @@ from typing import Any
 
 from titaninfra.data.schema import HistoryPolicy, HistorySummaryBlock
 from titaninfra.data.sft import capabilities as caps
+from titaninfra.data.sft.types import NormalizedSample
 
 Summarizer = Callable[[tuple[Mapping[str, Any], ...]], str]
 _STYLES = {
@@ -17,9 +18,7 @@ _STYLES = {
 }
 
 
-def require_history(family: str, policy: HistoryPolicy | None, styles: set[str]) -> None:
-    from titaninfra.data.sft.dispatch import _get_supported_features
-
+def history_features(policy: HistoryPolicy | None, styles: set[str]) -> set[str]:
     required = set()
     if policy is not None:
         actions = {item.action for item in policy.per_type.values()}
@@ -31,6 +30,32 @@ def require_history(family: str, policy: HistoryPolicy | None, styles: set[str])
         if style not in _STYLES:
             raise ValueError(f"invalid history summary style: {style!r}")
         required.update((caps.FEATURE_HISTORY_SUMMARY_BLOCK, _STYLES[style]))
+    return required
+
+
+def require_normalized_history(family: str, sample: NormalizedSample) -> None:
+    """Validate supplied summaries and the routed encoder's history support."""
+    styles = set()
+    for message in sample.messages:
+        for block in message.blocks:
+            if not isinstance(block, HistorySummaryBlock):
+                continue
+            if not isinstance(block.text, str) or not block.text.strip():
+                raise ValueError("history summary must be nonempty text")
+            if type(block.compressed_turn_count) is not int or block.compressed_turn_count < 0:
+                raise ValueError("compressed_turn_count must be a nonnegative integer")
+            if not isinstance(block.style, str):
+                raise ValueError(f"invalid history summary style: {block.style!r}")
+            styles.add(block.style)
+    if sample.history_policy is not None and sample.history_policy.insert_summary and not styles:
+        raise ValueError("insert_summary requires a supplied HistorySummaryBlock")
+    require_history(family, sample.history_policy, styles)
+
+
+def require_history(family: str, policy: HistoryPolicy | None, styles: set[str]) -> None:
+    from titaninfra.data.sft.dispatch import _get_supported_features
+
+    required = history_features(policy, styles)
     if required:
         missing = required.difference(_get_supported_features(family) or ())
         if missing:
