@@ -59,6 +59,30 @@ torchrun --nproc_per_node=8 examples/sft.py
 
 `FULL_SAMPLE` 保护 chat template 和 assistant loss 边界。不要把 SFT 流改为 `HARD_TRUNCATE`，配置校验会拒绝该设置。
 
+### Inkling 2 Mini
+
+[四卡示例](../../examples/inkling2_loop.py)使用独立家族 `inkling2_loop/Mini`。[官方快照](https://huggingface.co/thinkingmachines/Inkling-2-Mini)有 24 个物理层，第 6–17 层共享权重并固定运行三轮。每轮从同一前缀开始，后两轮通过 Q、K、V 和 MLP 四路门读取上一轮的消息。每个 token 共访问 48 层；最后计算一次交叉熵，梯度贯通三轮。`thinking_intent.effort` 控制提示中的推理强度，循环次数由权重配置确定。
+
+先用单独的 `transformers==5.25.0` 环境运行[转换脚本](../../scripts/tools/convert_inkling2_loop.py)。它保留原始 FP32 尺度，解码前 20 层 NVFP4 和后 4 层 MXFP8 专家，输出带视觉塔、词表、模板和处理器的浮点 HF 目录。`mtp.safetensors` 是独立的辅助预测权重。转换和导出都使用与源目录分开的新目录或空目录。
+
+```bash
+hf download thinkingmachines/Inkling-2-Mini --revision 5703cc202c340ac1bfcaa761345d5fd4cfc1d21c --local-dir /models/mini-raw
+python scripts/tools/convert_inkling2_loop.py /models/mini-raw /models/mini-hf
+```
+
+在训练环境中准备 MDS。原文用 `convert_to_mds(..., tokenizer_path="/models/mini-hf", tokenizer_name="inkling2_loop", add_bos=False, add_eos=True, store_token_count=True)`，每篇追加 EOS `200006`。对话用下列命令；图文 JSONL 的 `image` block 使用 `source={"type":"base64","data":"..."}`。模型按原始分辨率补齐 40×40 网格，每个位置展开一个图片 token `200054`。该 ID 只用于图片。
+
+```bash
+python scripts/data/convert_sft_to_mds.py --family inkling2_loop --tokenizer /models/mini-hf --source /data/chat.jsonl --output /data/mds/chat
+torchrun --standalone --nproc-per-node=4 examples/inkling2_loop.py pretrain --hf-path /models/mini-hf --data /data/mds/text --output /outputs/mini-pretrain
+torchrun --standalone --nproc-per-node=4 examples/inkling2_loop.py sft --hf-path /models/mini-hf --data /data/mds/chat --output /outputs/mini-sft
+```
+
+- `scratch` 和 `pretrain` 分别随机初始化、加载官方权重，训练 20 步。`sft` 和 `vision-sft` 分别使用文本、图文消息，训练 15 步。只有 `scratch` 更新专家路由修正偏置。各模式使用不同输出目录。
+- 配方使用 FSDP2、标准 all-to-all EP（`pretrain` 为 2，其余为 4）、Flex 文档掩码、全量激活重计算、BF16 计算和 FP32 主权重，`tp=cp=pp=dp_replicate=1`。默认 `--seq-len 2048`；`full_sample` 需要按长度分桶，移位前最多容纳 `seq_len+1` 个 token。
+- 也支持 HSDP：`ep` 必须同时整除 `dp_shard` 和专家数。四卡 `debugmodel` 已验证 `dp_replicate=2, dp_shard=2, ep=1/2` 的副本同步和更新；全尺寸示例使用单副本。Mini 目前要求 `tp=cp=pp=1` 和 `ep_backend="standard"`。
+- 精确续训：保持数据、打包、随机种子、worker 数和拓扑一致，使用新输出目录，加 `--resume-step /outputs/mini-pretrain/checkpoints/step-10`。对于缺少文档游标的打包流，新建的加载器校验序长、批大小、打乱设置、流顺序、MDS 索引摘要和实际 epoch 大小，再在 CPU 重放已交付的批次。旧检查点缺少这组信息时会提示。恢复耗时随已消费批次数增加。用 `to_hf` 导出时传 `model_name="inkling2_loop/Mini"`、`hf_assets_path="/models/mini-hf"`、`export_dtype="bfloat16"`。
+
 ## 4. CPT：混合文本和消息
 
 CPT 使用同一引擎混合不同 stream 类型。所有流使用同一种调度模式，例如都使用 `repeat`：

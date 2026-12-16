@@ -18,6 +18,7 @@ import re
 from typing import TYPE_CHECKING, Any
 
 from titaninfra.data.multimodal.image_processor import estimate_image_tokens
+from titaninfra.data.schema import InvalidSampleError
 
 if TYPE_CHECKING:
     from PIL import Image
@@ -63,6 +64,7 @@ def estimate_est_tokens(
     image_sizes: list[tuple[int, int]],
     tokenizer: Any,
     *,
+    family: str | None = None,
     add_bos: bool = True,
     add_eos: bool = True,
     patch_size: int = _DEFAULT_PATCH_SIZE,
@@ -78,14 +80,18 @@ def estimate_est_tokens(
     encoding mirrors runtime image boundaries exactly.
     """
     total = 0
-    if add_bos:
+    if add_bos and family != "inkling2_loop":
         total += 1
     for seg in text_segments:
-        total += len(tokenizer.encode(seg, add_special_tokens=False))
+        tokens = tokenizer.encode(seg, add_special_tokens=False)
+        if family == "inkling2_loop" and 200054 in tokens:
+            raise InvalidSampleError("reserved image ID 200054 in text segment")
+        total += len(tokens)
     for w, h in image_sizes:
         n = estimate_image_tokens(
             w,
             h,
+            family=family,
             patch_size=patch_size,
             spatial_merge_size=spatial_merge_size,
             temporal_patch_size=temporal_patch_size,
@@ -113,7 +119,9 @@ def decode_and_size(raw: bytes) -> tuple[Image.Image, int, int] | None:
         if im.mode != "RGB":
             im = im.convert("RGB")
         return im, int(im.width), int(im.height)
-    except Exception:
+    except (OSError, Image.DecompressionBombError) as exc:
+        if getattr(exc, "errno", None) is not None:
+            raise
         return None
 
 
@@ -132,6 +140,8 @@ def validate_and_prepare_doc(
 
     # Marker, media, and source-size counts must match exactly.
     if not (m == len(media) == len(image_sizes_col)):
+        return None
+    if any(int(match[1]) != i for i, match in enumerate(_IMG_MARKER_RE.finditer(mml_text))):
         return None
 
     images_bytes: list[bytes] = []
@@ -167,6 +177,7 @@ def convert_lance_to_mds(
     stream_id: str = "",
     tokenizer_name: str | None = None,
     num_shards: int = 16,
+    family: str | None = None,
     add_bos: bool = True,
     add_eos: bool = True,
     patch_size: int = _DEFAULT_PATCH_SIZE,
@@ -239,18 +250,24 @@ def convert_lance_to_mds(
             continue
         text_segments, images_bytes, image_positions, image_sizes = prepared
 
-        est = estimate_est_tokens(
-            text_segments,
-            image_sizes,
-            tokenizer,
-            add_bos=add_bos,
-            add_eos=add_eos,
-            patch_size=patch_size,
-            spatial_merge_size=spatial_merge_size,
-            temporal_patch_size=temporal_patch_size,
-            min_pixels=min_pixels,
-            max_pixels=max_pixels,
-        )
+        try:
+            est = estimate_est_tokens(
+                text_segments,
+                image_sizes,
+                tokenizer,
+                family=family or tokenizer_name,
+                add_bos=add_bos,
+                add_eos=add_eos,
+                patch_size=patch_size,
+                spatial_merge_size=spatial_merge_size,
+                temporal_patch_size=temporal_patch_size,
+                min_pixels=min_pixels,
+                max_pixels=max_pixels,
+            )
+        except InvalidSampleError as exc:
+            logger.warning("drop %s: %s", rid, exc)
+            dropped += 1
+            continue
 
         payload: dict[str, Any] = {
             "text_segments": text_segments,

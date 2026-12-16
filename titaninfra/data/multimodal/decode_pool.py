@@ -16,6 +16,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any
 
 from titaninfra.data.multimodal.image_processor import preprocess_image
+from titaninfra.data.schema import InvalidSampleError, sample_identity
 
 if TYPE_CHECKING:
     import torch
@@ -82,11 +83,17 @@ class ImageDecodePool:
         def _drain_one() -> tuple[Any, list[tuple[torch.Tensor, torch.Tensor]]]:
             sample, futures = inflight.popleft()
             # result() re-raises preprocessing failures in the main thread.
-            decoded = [f.result() for f in futures]
+            try:
+                decoded = [f.result() for f in futures]
+            except InvalidSampleError as exc:
+                raise InvalidSampleError(f"id={sample_identity(sample)}: {exc}") from exc
             return sample, decoded
 
         for sample in doc_source:
-            raw_list = images_of(sample)
+            try:
+                raw_list = images_of(sample)
+            except InvalidSampleError as exc:
+                raise InvalidSampleError(f"id={sample_identity(sample)}: {exc}") from exc
             futures = [self._submit_one(raw) for raw in raw_list]
             inflight.append((sample, futures))
             # Apply backpressure once the prefetch queue is full.

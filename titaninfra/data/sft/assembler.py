@@ -39,6 +39,7 @@ import warnings
 from dataclasses import replace
 from typing import Literal
 
+from titaninfra.data.schema import InvalidSampleError
 from titaninfra.data.sft.segment import SegKind, Segment
 from titaninfra.data.sft.types import IGNORE_INDEX, EncodedSample, TokenSpan
 
@@ -64,7 +65,7 @@ def _segment_tokens(seg: Segment, tokenizer) -> list[int]:
     return list(tokenizer.encode(seg.text, add_special_tokens=False))
 
 
-def _expand_image_segment(pixel_values, grid_thw, tokenizer, spatial_merge_size):
+def _expand_image_segment(pixel_values, grid_thw, tokenizer, spatial_merge_size, image_parts=None):
     """Expand predecoded image tensors into vision marker and pad IDs.
 
     Decode is already complete upstream. N = grid.prod() // merge^2 uses the
@@ -77,6 +78,19 @@ def _expand_image_segment(pixel_values, grid_thw, tokenizer, spatial_merge_size)
 
     merge = spatial_merge_size if spatial_merge_size is not None else 2
     grid_tuple = tuple(int(x) for x in grid_thw.tolist())
+    if image_parts is not None:
+        prefix, image_token, suffix = image_parts
+        n = _grid_to_n_tokens(grid_tuple, 1)
+        if grid_tuple[0] != 1 or min(grid_tuple) < 1 or pixel_values.shape != (n, 40, 40, 3):
+            raise ValueError(f"image grid {grid_tuple} disagrees with patches {pixel_values.shape}")
+        pad = tokenizer.encode(image_token, add_special_tokens=False)
+        if pad != [200054]:
+            raise ValueError(f"unexpected image token IDs: {pad}")
+        start = tokenizer.encode(prefix, add_special_tokens=False)
+        end = tokenizer.encode(suffix, add_special_tokens=False)
+        if pad[0] in start or pad[0] in end:
+            raise InvalidSampleError(f"reserved image ID {pad[0]} in image wrapper")
+        return start + pad * n + end, pixel_values, grid_tuple
     vision_start_id, image_pad_id, vision_end_id = _resolve_vision_token_ids(tokenizer)
     n = _grid_to_n_tokens(grid_tuple, merge)
     token_ids = [vision_start_id] + [image_pad_id] * n + [vision_end_id]
@@ -110,6 +124,7 @@ def _merge_adjacent_segments(segments: list[Segment]) -> list[Segment]:
         can_merge = (
             seg.text is not None
             and prev.text is not None
+            and seg.has_target == prev.has_target
             and seg.kind == prev.kind
             and seg.role == prev.role
             and seg.loss_scale == prev.loss_scale
@@ -135,6 +150,7 @@ def assemble(
     spatial_merge_size: int | None = None,
     decoded_images: list | None = None,
     include_token_spans: bool = False,
+    reserved_image_id: int | None = None,
 ) -> EncodedSample:
     """Walk segments -> tokenize -> produce one EncodedSample.
 
@@ -264,11 +280,13 @@ def assemble(
                 )
             pv, gthw = decoded_images[_img_cursor]
             _img_cursor += 1
-            ids, pv, gthw_tuple = _expand_image_segment(pv, gthw, tokenizer, spatial_merge_size)
+            ids, pv, gthw_tuple = _expand_image_segment(pv, gthw, tokenizer, spatial_merge_size, seg.image_parts)
             _pixel_parts.append(pv)
             _grid_all.append(gthw_tuple)
         else:
             ids = _segment_tokens(seg, tokenizer)
+            if reserved_image_id is not None and reserved_image_id in ids:
+                raise InvalidSampleError(f"reserved image ID {reserved_image_id} outside an image segment")
         if not ids:
             # Empty segments would create role/marker drift; reject so the
             # encoder author notices instead of silently dropping a turn.
@@ -343,6 +361,9 @@ def assemble(
                 # fall through to "effective = effective[:kept]" below
             effective = effective[:kept]
             seg_tokens = seg_tokens[:kept]
+            kept_images = sum(s.kind is SegKind.IMAGE for s in effective)
+            _pixel_parts = _pixel_parts[:kept_images]
+            _grid_all = _grid_all[:kept_images]
             # If truncation dropped non-binary segments, recompute the flag.
             non_binary = any(
                 seg.loss_scale not in (0.0, 1.0) for seg in effective
@@ -354,10 +375,10 @@ def assemble(
             # through, silently emitting a dead sample (streaming_dataset's
             # guard only checks for empty input_ids, not zero loss). Raise the
             # same sentinel the kept==0 path uses so callers skip it.
-            if mode == "sft" and not any(s.loss_scale > 0.0 for s in effective):
+            if mode == "sft" and not any(s.has_target and s.loss_scale > 0.0 for s in effective):
                 raise TruncatedToEmptyError(
                     f"assemble: truncation to max_length={max_length} retained "
-                    f"{kept} segment(s) but none carry loss (all loss_scale==0.0) "
+                    f"{kept} segment(s) but none carry loss on a valid target "
                     "-> the sample would train on nothing. Dropped."
                 )
             if mode == "rl_prompt" and add_generation_prompt and not any(

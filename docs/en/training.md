@@ -59,6 +59,30 @@ torchrun --nproc_per_node=8 examples/sft.py
 
 `FULL_SAMPLE` protects chat-template and assistant-loss boundaries. Do not change an SFT stream to `HARD_TRUNCATE`; configuration validation rejects it.
 
+### Inkling 2 Mini
+
+The [four-GPU recipe](../../examples/inkling2_loop.py) uses the dedicated `inkling2_loop/Mini` family. The [released checkpoint](https://huggingface.co/thinkingmachines/Inkling-2-Mini) has 24 physical layers. Layers 6–17 share weights across three fixed passes. Each pass starts from the same prefix; passes two and three read the previous pass through separate Q, K, V, and MLP gates. This gives 48 layer visits per token, one final cross-entropy loss, and gradients through all three passes. `thinking_intent.effort` sets a reasoning prompt; the checkpoint configuration sets the pass count.
+
+Run the [converter](../../scripts/tools/convert_inkling2_loop.py) in a separate `transformers==5.25.0` environment. It keeps the original FP32 scales while decoding NVFP4 experts in the first 20 layers and MXFP8 experts in the last four. The floating-point HF directory includes the vision tower, tokenizer, chat template, and processor. `mtp.safetensors` contains a separate drafter. Use new or empty directories outside the input trees for conversion and export.
+
+```bash
+hf download thinkingmachines/Inkling-2-Mini --revision 5703cc202c340ac1bfcaa761345d5fd4cfc1d21c --local-dir /models/mini-raw
+python scripts/tools/convert_inkling2_loop.py /models/mini-raw /models/mini-hf
+```
+
+Prepare MDS in the training environment. Use `convert_to_mds(..., tokenizer_path="/models/mini-hf", tokenizer_name="inkling2_loop", add_bos=False, add_eos=True, store_token_count=True)` for raw text, appending EOS `200006` to each document. For conversations, run the command below. Image blocks in JSONL use `source={"type":"base64","data":"..."}`. Images retain their resolution and are padded to a 40×40 grid, with one reserved image token `200054` per grid cell.
+
+```bash
+python scripts/data/convert_sft_to_mds.py --family inkling2_loop --tokenizer /models/mini-hf --source /data/chat.jsonl --output /data/mds/chat
+torchrun --standalone --nproc-per-node=4 examples/inkling2_loop.py pretrain --hf-path /models/mini-hf --data /data/mds/text --output /outputs/mini-pretrain
+torchrun --standalone --nproc-per-node=4 examples/inkling2_loop.py sft --hf-path /models/mini-hf --data /data/mds/chat --output /outputs/mini-sft
+```
+
+- `scratch` and `pretrain` run 20 steps from random initialization and released weights respectively. `sft` and `vision-sft` run 15 steps on text and image messages respectively. Only `scratch` updates the expert routing correction bias. Use a separate output directory for each run.
+- The recipe uses FSDP2, standard all-to-all EP (2 for `pretrain`, 4 otherwise), Flex document masking, full activation recomputation, BF16 compute, FP32 master weights and `tp=cp=pp=dp_replicate=1`. The default is `--seq-len 2048`. Bucket `full_sample` inputs by length: each document must fit in `seq_len+1` tokens before shifting.
+- HSDP also works when `ep` divides both `dp_shard` and the expert count. Four-GPU `debugmodel` tests cover replica synchronization and updates with `dp_replicate=2, dp_shard=2, ep=1/2`. The full-size example uses a single replica. Mini currently requires `tp=cp=pp=1` and `ep_backend="standard"`.
+- To resume an exact step, keep the same data, packing, seeds, worker count and topology. Select a new output directory and add `--resume-step /outputs/mini-pretrain/checkpoints/step-10`. For packed streams without a document cursor, a fresh loader checks sequence length, batch size, shuffle settings, stream order, MDS index digests and epoch sizes, then replays delivered batches on CPU. Older checkpoints without this metadata trigger a warning. Resume time grows with the number of consumed batches. To export with `to_hf`, set `model_name="inkling2_loop/Mini"`, `hf_assets_path="/models/mini-hf"` and `export_dtype="bfloat16"`.
+
 ## 4. CPT: mix text and messages
 
 CPT uses the same engine with mixed stream types. Use a common scheduling mode—for example, `repeat` on both streams:

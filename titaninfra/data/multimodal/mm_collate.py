@@ -24,6 +24,8 @@ def _resolve_special_token_ids(tokenizer: Any) -> dict[str, int]:
     should be resolved from the same vocab used by the data pipeline.
     """
     vocab = tokenizer.get_vocab()
+    if vocab.get("<|unused_200054|>") == 200054:
+        return {"image_id": 200054}
     return {
         "image_id": vocab["<|image_pad|>"],
         "video_id": vocab["<|video_pad|>"],
@@ -74,8 +76,8 @@ class MMCollator:
         self._max_context_length = max_context_length
         self._pad_id = pad_id
         self.spatial_merge_size = spatial_merge_size
-        self.build_mrope_positions = build_mrope_positions
         self._special_token_ids = _resolve_special_token_ids(tokenizer)
+        self.build_mrope_positions = build_mrope_positions and "vision_start_id" in self._special_token_ids
 
     def __call__(
         self, batch: list[tuple[dict[str, Any], torch.Tensor]]
@@ -83,7 +85,7 @@ class MMCollator:
         outputs = [b[0] for b in batch]
         labels_list = [b[1] for b in batch]
         has_positions = "positions" in outputs[0]
-        has_weights = "loss_weights" in outputs[0]
+        has_weights = any("loss_weights" in o for o in outputs)
 
         num_tokens = sum(len(o["input"]) for o in outputs)
         if num_tokens > self._size:
@@ -113,7 +115,10 @@ class MMCollator:
                 positions[offset : offset + n] = torch.arange(n)
                 offset += n
         if has_weights:
-            torch.cat([o["loss_weights"] for o in outputs], out=loss_weights[:num_tokens])
+            torch.cat([
+                o["loss_weights"] if "loss_weights" in o else (target != -100).float()
+                for o, target in batch
+            ], out=loss_weights[:num_tokens])
 
         pad_len = size - num_tokens
         if pad_len:
@@ -136,6 +141,15 @@ class MMCollator:
         if has_weights:
             model_kwargs["loss_kwargs"] = {"loss_weights": loss_weights}
 
+        if "vision_start_id" not in self._special_token_ids:
+            for o in outputs:
+                grid = o.get("grid_thw") or []
+                patches = o.get("pixel_values")
+                runs = torch.unique_consecutive(o["input"] == self._special_token_ids["image_id"], return_counts=True)
+                if runs[1][runs[0]].tolist() != [t * h * w for t, h, w in grid]:
+                    raise ValueError("image token order or count disagrees with grid")
+                if (0 if patches is None else len(patches)) != sum(t * h * w for t, h, w in grid):
+                    raise ValueError("image patches disagree with grid")
         has_image = any("pixel_values" in o for o in outputs)
         if has_image:
             per_image_patches: list[torch.Tensor] = []

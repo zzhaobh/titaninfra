@@ -35,6 +35,7 @@ import msgspec
 
 from titaninfra.data.schema import (
     ImageBlock,
+    InvalidSampleError,
     SFTSample,
     TextBlock,
     ThinkingBlock,
@@ -134,7 +135,7 @@ class ValidationResult:
     issues: list[ValidationIssue] = field(default_factory=list)
 
 
-class InvalidTitanInfraMessageError(ValueError):
+class InvalidTitanInfraMessageError(InvalidSampleError):
     """Raised by ``validate_or_raise`` on the first invalid sample.
 
     Attributes are designed for converter log forensics: ``issues``
@@ -201,7 +202,7 @@ def _check_structural(raw: dict, issues: list[ValidationIssue]) -> None:
             ))
 
 
-def _check_roles_and_matrix(sample: SFTSample, issues: list[ValidationIssue]) -> None:
+def _check_roles_and_matrix(sample: SFTSample, issues: list[ValidationIssue], *, tool_images: bool) -> None:
     """Validate role names + §2.2 Block × Role legality matrix."""
     for m_idx, msg in enumerate(sample.messages):
         if msg.role not in _VALID_ROLES:
@@ -221,6 +222,8 @@ def _check_roles_and_matrix(sample: SFTSample, issues: list[ValidationIssue]) ->
                 # Should not happen — msgspec discriminator would have
                 # rejected unknown tags. Defensive only.
                 continue
+            if tool_images and msg.role == "tool" and btag == "image":
+                continue
             if msg.role not in allowed:
                 issues.append(ValidationIssue(
                     code=CODE_BLOCK_ROLE_MISMATCH,
@@ -232,7 +235,7 @@ def _check_roles_and_matrix(sample: SFTSample, issues: list[ValidationIssue]) ->
                 ))
 
 
-def _check_tool_references(sample: SFTSample, issues: list[ValidationIssue]) -> None:
+def _check_tool_references(sample: SFTSample, issues: list[ValidationIssue], *, separate_results: bool) -> None:
     """§2.3 — tool_use ↔ tool_result pairing.
 
     Builds two indices:
@@ -245,8 +248,8 @@ def _check_tool_references(sample: SFTSample, issues: list[ValidationIssue]) -> 
     is matched OR is in the sample's terminal assistant message
     (call-only training case, doc §2.3); (c) every tool_result
     references a known tool_use; (d) parallel tool calls in one
-    assistant turn must be resolved in exactly one immediately-following
-    tool message.
+    assistant turn share one following tool message unless the family
+    supports separate tool responses.
 
     The "terminal call-only" carve-out matches industry datasets
     (ToolBench / Gorilla / Hermes-Tool-Use) where the model is
@@ -267,6 +270,12 @@ def _check_tool_references(sample: SFTSample, issues: list[ValidationIssue]) -> 
             if _block_tag(block) != "tool_use":
                 continue
             use_id = block.id  # type: ignore[attr-defined]
+            if separate_results and not use_id.strip() and m_idx != len(sample.messages) - 1:
+                issues.append(ValidationIssue(
+                    code=CODE_TOOL_USE_UNMATCHED,
+                    message="nonterminal tool call requires a nonempty id",
+                    path=f"messages[{m_idx}].blocks[{b_idx}].id",
+                ))
             if use_id in seen_ids:
                 prev = seen_ids[use_id]
                 issues.append(ValidationIssue(
@@ -285,11 +294,27 @@ def _check_tool_references(sample: SFTSample, issues: list[ValidationIssue]) -> 
     for m_idx, msg in enumerate(sample.messages):
         if msg.role != "tool":
             continue
+        if separate_results and msg.tool_call_id:
+            if msg.tool_call_id not in seen_ids or seen_ids[msg.tool_call_id][0] >= m_idx:
+                issues.append(ValidationIssue(
+                    code=CODE_TOOL_RESULT_UNMATCHED,
+                    message=f"unknown tool_call_id={msg.tool_call_id!r}",
+                    path=f"messages[{m_idx}].tool_call_id",
+                ))
+            else:
+                matched_ids.add(msg.tool_call_id)
         for b_idx, block in enumerate(msg.blocks):
             if _block_tag(block) != "tool_result":
                 continue
             ref_id = block.tool_use_id  # type: ignore[attr-defined]
-            if ref_id not in seen_ids:
+            if separate_results and (not ref_id.strip() or msg.tool_call_id not in (None, ref_id)):
+                issues.append(ValidationIssue(
+                    code=CODE_TOOL_RESULT_UNMATCHED,
+                    message="missing or conflicting tool result id",
+                    path=f"messages[{m_idx}].blocks[{b_idx}].tool_use_id",
+                ))
+                continue
+            if ref_id not in seen_ids or (separate_results and seen_ids[ref_id][0] >= m_idx):
                 issues.append(ValidationIssue(
                     code=CODE_TOOL_RESULT_UNMATCHED,
                     message=(
@@ -319,7 +344,8 @@ def _check_tool_references(sample: SFTSample, issues: list[ValidationIssue]) -> 
             path=f"messages[{m_idx}].blocks[{b_idx}].id",
         ))
 
-    _check_parallel_tool_split(sample, issues, last_assistant_idx)
+    if not separate_results:
+        _check_parallel_tool_split(sample, issues, last_assistant_idx)
 
 
 def _check_parallel_tool_split(
@@ -433,12 +459,12 @@ def _check_types(sample: SFTSample, issues: list[ValidationIssue]) -> None:
             _check_weight(getattr(block, "weight", None), issues, f"{base}.weight")
             if tag == "image":
                 src = block.source  # type: ignore[attr-defined]
-                if not isinstance(src, dict) or "type" not in src or "data" not in src:
+                if not isinstance(src, dict) or "type" not in src or not isinstance(src.get("data"), (str, bytes)):
                     issues.append(ValidationIssue(
                         code=CODE_TYPE_IMAGE_SOURCE,
                         message=(
                             "image.source must be a dict with 'type' and "
-                            "'data' keys (see doc §2.4)"
+                            "string or bytes 'data' (see doc §2.4)"
                         ),
                         path=f"{base}.source",
                     ))
@@ -495,7 +521,7 @@ _BLOCK_CLASS_TO_TAG: dict[type, str] = {
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
-def validate(raw: dict | bytes | str) -> ValidationResult:
+def validate(raw: dict | bytes | str, *, family: str | None = None) -> ValidationResult:
     """Validate one sample and return all issues found, no raise.
 
     Use this from inspection tooling (lint reports, ``inspect_mds.py``,
@@ -535,15 +561,24 @@ def validate(raw: dict | bytes | str) -> ValidationResult:
     # Higher-level checks operate on the decoded SFTSample for type
     # safety. They still run even if §2.1 surfaced issues — surfacing
     # more issues in one pass is cheaper for the human fixer.
-    _check_roles_and_matrix(sample, issues)
-    _check_tool_references(sample, issues)
+    _check_roles_and_matrix(sample, issues, tool_images=family == "inkling2_loop")
+    _check_tool_references(sample, issues, separate_results=family == "inkling2_loop")
     _check_types(sample, issues)
     _check_thinking_intent(sample, issues)
+    if sample.thinking_intent is not None:
+        effort = sample.thinking_intent.effort
+        if family == "inkling2_loop":
+            valid = not isinstance(effort, float) or 0 <= effort <= 0.99
+        else:
+            valid = effort in (None, "low", "medium", "high")
+        if not valid:
+            issues.append(ValidationIssue(code=CODE_SCHEMA_DECODE, message=f"invalid effort: {effort!r}",
+                                          path="thinking_intent.effort"))
 
     return ValidationResult(ok=not issues, sample=sample, issues=issues)
 
 
-def validate_or_raise(raw: dict | bytes | str, *, source: str = "") -> SFTSample:
+def validate_or_raise(raw: dict | bytes | str, *, source: str = "", family: str | None = None) -> SFTSample:
     """Validate; return the decoded ``SFTSample`` or raise on the first failure.
 
     This is the **production entry point** for converters. Per
@@ -556,7 +591,7 @@ def validate_or_raise(raw: dict | bytes | str, *, source: str = "") -> SFTSample
     immediately locate the offending sample. Pass it when you have it;
     leave default ``""`` for ad-hoc validation.
     """
-    result = validate(raw)
+    result = validate(raw, family=family)
     if not result.ok or result.sample is None:
         raise InvalidTitanInfraMessageError(result.issues, source=source)
     return result.sample

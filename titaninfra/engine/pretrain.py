@@ -133,8 +133,12 @@ def _run_train(
         parallelism=_parallelism_for_build,
         seq_len=train_config.seq_len,
         attn_backend=model_config.attn_backend,
+        enable_compile=model_config.compile,
     )
-    logger.info(f"加载模型 spec：{family}/{flavor}")
+    logger.info(
+        "加载模型 spec：%s/%s，parallelism=%s，dtype=%s，param_dtype=%s，compile=%s",
+        family, flavor, _parallelism_for_build, model_config.dtype, model_config.param_dtype, model_config.compile,
+    )
 
     # local_batch_size = num_tokens_per_microbatch_per_dp_rank //
     model_spec.max_context_length = train_config.seq_len
@@ -163,11 +167,13 @@ def _run_train(
     from titaninfra.models.moe_balance import resolve_balance
 
     balance_spec = resolve_balance(family, model_config)
-    if balance_spec.bias_gamma is not None or model_config.moe_top_k is not None:
+    if balance_spec.bias_gamma is not None or model_config.moe_top_k is not None or model_config.freeze_expert_bias:
+        logger.info("MoE bias_gamma=%s freeze_expert_bias=%s", balance_spec.bias_gamma, model_config.freeze_expert_bias)
         model_spec = _apply_moe_config(
             model_spec,
             balance_spec.bias_gamma,
             model_config.moe_top_k,
+            freeze_expert_bias=model_config.freeze_expert_bias,
         )
 
     if model_config.ep > 1:
@@ -246,6 +252,7 @@ def _run_train(
         train_config,
         hf_ckpt_path=hf_ckpt_path,
         needs_packing=model_config.needs_packing,
+        model_spec=model_spec,
         model_config=model_config,
     )
 
@@ -421,6 +428,7 @@ def _load_model_spec(
     parallelism=None,
     seq_len: int | None = None,
     attn_backend: str = "flex",
+    enable_compile: bool = True,
 ):
     """Load and return the requested data."""
     try:
@@ -442,7 +450,11 @@ def _load_model_spec(
 
         if is_supported(family):
             logger.info(f"从 titaninfra.models.{family} 加载模型：{flavor}")
-            return load_model_spec(family, flavor, parallelism=parallelism)
+            model_spec = load_model_spec(family, flavor, parallelism=parallelism)
+            validate = getattr(model_spec, "validate_training_config", None)
+            if validate is not None:
+                validate(seq_len=seq_len, attn_backend=attn_backend, enable_compile=enable_compile)
+            return model_spec
     except ImportError:
         pass
 
@@ -610,16 +622,18 @@ def _apply_context_parallel_transform(model_spec):
     return transform.transform(model_spec)
 
 
-def _apply_moe_config(model_spec, load_balance_coeff: float | None, top_k: int | None):
+def _apply_moe_config(
+    model_spec, load_balance_coeff: float | None, top_k: int | None, *, freeze_expert_bias: bool = False
+):
     """Apply the requested transformation."""
 
     from torchtitan.models.common.moe import MoE
 
-    first_layer = model_spec.layers[0]
-    if not isinstance(first_layer.feed_forward, MoE.Config):
+    if load_balance_coeff is None and top_k is None and not freeze_expert_bias:
         return model_spec
-
-    if load_balance_coeff is None and top_k is None:
+    if not any(isinstance(layer.feed_forward, MoE.Config) for layer in model_spec.layers):
+        if freeze_expert_bias:
+            raise ValueError("freeze_expert_bias requires a model with MoE layers")
         return model_spec
 
     new_layers = []
@@ -629,15 +643,18 @@ def _apply_moe_config(model_spec, load_balance_coeff: float | None, top_k: int |
             continue
 
         original_moe = layer.feed_forward
-        new_router = original_moe.router
-        if top_k is not None:
-            new_router = dataclasses.replace(original_moe.router, top_k=top_k)
-
         moe_kwargs = {}
+        if freeze_expert_bias:
+            moe_kwargs["freeze_expert_bias"] = True
         if load_balance_coeff is not None:
             moe_kwargs["load_balance_coeff"] = load_balance_coeff
         if top_k is not None:
-            moe_kwargs["router"] = new_router
+            if top_k > original_moe.num_experts:
+                raise ValueError(f"top_k={top_k} exceeds num_experts={original_moe.num_experts}")
+            experts = original_moe.routed_experts
+            dispatcher = dataclasses.replace(experts.token_dispatcher, top_k=top_k)
+            moe_kwargs["router"] = dataclasses.replace(original_moe.router, top_k=top_k)
+            moe_kwargs["routed_experts"] = dataclasses.replace(experts, token_dispatcher=dispatcher)
 
         new_moe = dataclasses.replace(original_moe, **moe_kwargs)
         new_layers.append(dataclasses.replace(layer, feed_forward=new_moe))
@@ -696,6 +713,11 @@ def _apply_moe_comm_backend(
             continue
 
         old_dispatcher = layer.feed_forward.routed_experts.token_dispatcher
+        if getattr(old_dispatcher, "requires_standard_ep", False):
+            if comm_backend != "standard":
+                raise ValueError("Model dispatcher requires standard EP")
+            new_layers.append(layer)
+            continue
         new_dispatcher = make_token_dispatcher_config(
             num_experts=old_dispatcher.num_experts,
             top_k=old_dispatcher.top_k,

@@ -74,9 +74,8 @@ streams in one run must use the same mode. SFT rejects hard truncation."""
     resolution_policy: ResolutionPolicy | None = Field(
         default=None,
         description=(
-            "多模态 pretrain 专用：本流图像分辨率预算（min/max pixels）。\n"
-            "None → 用 image_processor 默认（qwen3_5：65536 / 16777216）。\n"
-            "支持分辨率递进（不同 stream 不同预算）。纯文本流忽略。"
+            "启用图文 pretrain / messages 解码和混批，须配 full_sample。None 为纯文本。\n"
+            "Qwen 按 min/max pixels 缩放；inkling2_loop 保持原尺寸并补齐 40×40 网格。"
         ),
     )
 
@@ -86,7 +85,7 @@ streams in one run must use the same mode. SFT rejects hard truncation."""
             "数据类型。\n"
             "- 'text': 纯文本，MDS 中读取 text_key 字段，encode 后 label=input\n"
             "- 'messages': 对话格式，MDS 中读取 messages_key 字段（JSON 字符串），"
-            "apply_chat_template 后按角色 mask"
+            "原生 segment encoder 按角色设置 mask"
         ),
     )
     text_key: str = Field(default="text", description="text 模式下的 MDS 字段名")
@@ -122,7 +121,7 @@ streams in one run must use the same mode. SFT rejects hard truncation."""
             "覆盖 per-sample thinking_intent.mode（StreamConfig 级优先）。\n"
             "None=用 per-sample 或 family 默认；on/off=强制整个 stream 的 thinking 分支。\n"
             "仅 data_type='messages' 有效。effort 维度不在 StreamConfig 暴露（per-sample only，\n"
-            "因为只 gpt_oss 有 wire 级 effort dial）。\n"
+            "gpt_oss 和 inkling2_loop 在模板中渲染 effort）。\n"
             "优先级与 thinking_scale 一致：StreamConfig > per-sample。"
         ),
     )

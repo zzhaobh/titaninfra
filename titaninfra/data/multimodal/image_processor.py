@@ -14,6 +14,8 @@ from __future__ import annotations
 import math
 from typing import TYPE_CHECKING
 
+from titaninfra.data.schema import InvalidSampleError
+
 if TYPE_CHECKING:
     import torch
 
@@ -82,6 +84,7 @@ def estimate_image_tokens(
     width: int,
     height: int,
     *,
+    family: str | None = None,
     patch_size: int = 16,
     spatial_merge_size: int = 2,
     temporal_patch_size: int = 2,
@@ -93,6 +96,8 @@ def estimate_image_tokens(
     Compose smart_resize and calculate_vision_tokens so offline estimates and
     runtime insertion always use identical dimensions and merge semantics.
     """
+    if family == "inkling2_loop":
+        return math.ceil(height / 40) * math.ceil(width / 40)
     factor = patch_size * spatial_merge_size
     h_bar, w_bar = smart_resize(height, width, factor, min_pixels, max_pixels)
 
@@ -167,7 +172,7 @@ def vision_to_patches(
     return patches, grid_thw
 
 
-def sft_images_of(sample: dict, messages_key: str = "messages") -> list[bytes]:
+def sft_images_of(sample: dict, messages_key: str = "messages", *, strict: bool = False) -> list[bytes]:
     """Extract raw image bytes from ImageBlock values in document order.
 
     Supports bytes and base64 sources. Unknown source types fail loudly;
@@ -201,25 +206,59 @@ def sft_images_of(sample: dict, messages_key: str = "messages") -> list[bytes]:
             if not isinstance(blk, dict) or blk.get("type") != "image":
                 continue
             src = blk.get("source") or {}
+            if not isinstance(src, dict):
+                raise InvalidSampleError("invalid image source")
             src_type = src.get("type")
             data = src.get("data")
-            if data is None:
-                raise ValueError(f"sft_images_of: image block missing source.data (source={src!r})")
-            if src_type == "bytes":
-                out.append(data if isinstance(data, bytes) else data.encode("latin1"))
-            elif src_type == "base64":
-                out.append(base64.b64decode(data))
-            else:
-                raise ValueError(
-                    "sft_images_of: image source.type must be 'bytes' or 'base64', "
-                    f"got {src_type!r}"
-                )
+            if not isinstance(data, (bytes, str)):
+                raise InvalidSampleError("sft_images_of: missing source.data or invalid payload type")
+            try:
+                if src_type == "bytes":
+                    out.append(data if isinstance(data, bytes) else data.encode("latin1"))
+                elif src_type == "base64":
+                    out.append(base64.b64decode(data, validate=strict))
+                else:
+                    raise InvalidSampleError(
+                        f"sft_images_of: image source.type must be 'bytes' or 'base64', got {src_type!r}"
+                    )
+            except InvalidSampleError:
+                raise
+            except ValueError as exc:
+                raise InvalidSampleError(f"invalid image payload: {exc}") from exc
     return out
+
+
+def _inkling2_patches(raw: bytes | str) -> tuple[torch.Tensor, torch.Tensor]:
+    import io
+
+    import torch
+    from PIL import Image
+    from torchvision.transforms.v2.functional import pil_to_tensor
+
+    try:
+        with Image.open(io.BytesIO(raw) if isinstance(raw, bytes) else raw) as image:
+            rgba = pil_to_tensor(image.convert("RGBA")).to(torch.int32)
+    except (OSError, Image.DecompressionBombError) as exc:
+        if isinstance(raw, str) or getattr(exc, "errno", None) is not None:
+            raise
+        raise InvalidSampleError(f"invalid image bytes: {exc}") from exc
+    _, height, width = rgba.shape
+    y = torch.arange(height)[:, None] // 8
+    x = torch.arange(width)[None, :] // 8
+    background = torch.where((y + x) % 2 == 0, 204, 153)
+    alpha = rgba[3:]
+    rgb = (rgba[:3] * alpha + background * (255 - alpha) + 127) // 255
+    rows, cols = math.ceil(height / 40), math.ceil(width / 40)
+    padded = torch.nn.functional.pad(rgb.float(), (0, cols * 40 - width, 0, rows * 40 - height), value=-1)
+    padded.sub_(127.5).div_(127.5)
+    patches = padded.reshape(3, rows, 40, cols, 40).permute(1, 3, 2, 4, 0)
+    return patches.reshape(-1, 40, 40, 3).contiguous(), torch.tensor([1, rows, cols])
 
 
 def preprocess_image(
     raw: bytes | str,
     *,
+    family: str | None = None,
     patch_size: int = 16,
     spatial_merge_size: int = 2,
     temporal_patch_size: int = 2,
@@ -234,6 +273,8 @@ def preprocess_image(
     """
     import torchvision.transforms.v2.functional as tvf
 
+    if family == "inkling2_loop":
+        return _inkling2_patches(raw)
     img_chw = decode_image(raw)  # (C, H0, W0) uint8
     _, h0, w0 = img_chw.shape
 
