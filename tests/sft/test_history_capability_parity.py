@@ -64,9 +64,14 @@ def _assert_rejected(family, policy, summary, match):
     ({'insert_summary': True}, {'type': 'history_summary', 'text': 'prior', 'style': 'system_prefix'},
      'history_summary_block.*history_summary_system_prefix'),
     (None, HistorySummaryBlock(text='prior', style='latest_reminder'), 'history_summary_latest_reminder'),
+    (None, HistorySummaryBlock(text='prior', style='ephemeral_block'), 'history_summary_ephemeral_block'),
     (None, {'type': 'history_summary', 'text': 'prior'}, 'history_summary_block'),
 ])
 def test_unsupported_history(family, policy, summary, match):
+    if family == 'kimi_vl' and isinstance(summary, dict):
+        sample = _sample(summary)
+        assert dispatch.tokenize_sample(sample, _StubTok(), family, history_policy=policy) is not None
+        return
     if family == 'deepseek_v4' and isinstance(summary, dict) and summary.get('type') == 'history_summary':
         style = summary.get('style', 'system_prefix')
         match = f'history_summary_{style}'

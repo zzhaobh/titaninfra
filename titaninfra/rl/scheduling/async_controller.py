@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass, fields, replace
@@ -28,7 +29,7 @@ class _Batch:
     batch_serial: int
     behavior_version: int
     samples: list[Sample]
-    task: asyncio.Task[list[RolloutGroup]]
+    task: asyncio.Task[tuple[list[RolloutGroup], tuple[float, float]]]
     include_groups: bool
 
     def snapshot(self):
@@ -94,7 +95,13 @@ class AsyncController(SyncController):
         interrupted = self._interrupted_by_serial.get(serial)
         if interrupted is not None and interrupted["sample_ids"] != sample_ids:
             raise ControllerStateError("interrupted batch sample ids do not match replay")
-        task = asyncio.create_task(self._rollout_groups(batch, serial=serial))
+
+        async def timed_rollout():
+            started = time.monotonic()
+            groups = await self._rollout_groups(batch, serial=serial)
+            return groups, (started, time.monotonic())
+
+        task = asyncio.create_task(timed_rollout())
         self._step_serial = serial
         self._queue.append(_Batch(serial, self._version, batch, task, include_groups))
         return serial
@@ -133,7 +140,7 @@ class AsyncController(SyncController):
             done, _ = await asyncio.wait([batch.task], timeout=timeout)
             if not done:
                 return None
-            groups = batch.task.result()
+            groups, rollout_window = batch.task.result()
             age = self._version - batch.behavior_version
             if age < 0 or any(r.policy_version != batch.behavior_version for g in groups for r in g.rollouts):
                 raise ControllerStateError("rollout behavior version mismatch")
@@ -144,6 +151,7 @@ class AsyncController(SyncController):
             self._committing_batch_serial = batch.batch_serial
             result = await self._commit_groups(
                 groups, num_new_samples=len(batch.samples), include_groups=batch.include_groups,
+                rollout_window=rollout_window,
                 force_checkpoint=force_checkpoint,
             )
             if self._drain_error is not None:

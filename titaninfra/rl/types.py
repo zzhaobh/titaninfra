@@ -15,14 +15,18 @@ from enum import Enum
 from typing import Any
 
 from titaninfra.rl.agent.compaction import CompactionEvent
+from titaninfra.rl.agent.config import PartialRolloutConfig
 from titaninfra.rl.agent.trajectory import Segment, segments
+from titaninfra.rl.agent.tree import TrajectoryTree
 from titaninfra.rl.expert_replay import RoutedExpertsArtifact
+from titaninfra.rl.vision import RenderedImage
 
 __all__ = [
     "Sample",
     "Completion",
     "Turn",
     "Rollout",
+    "TreeRollout",
     "RolloutGroup",
     "RubricOutput",
     "WeightVerification",
@@ -271,6 +275,7 @@ class Turn:
     prompt_prefix_len: int | None = None
     bridge_action: BridgeAction | str | None = None
     compaction_event: CompactionEvent | None = None
+    images: tuple[RenderedImage, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.completion, Completion):
@@ -301,6 +306,7 @@ class Turn:
                 f"bridge_action must be a BridgeAction, string or None, got {type(action).__name__}"
             )
         object.__setattr__(self, "bridge_action", action)
+        object.__setattr__(self, "images", tuple(self.images))
 
 
 @dataclass(frozen=True, slots=True)
@@ -394,6 +400,29 @@ class Rollout:
             raise ValueError(f"reward must be a RubricOutput or None, got {type(self.reward).__name__}")
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class TreeRollout(Rollout):
+    """One scored episode; flattened turns enumerate ownership, never a causal stream."""
+
+    tree: TrajectoryTree
+    partial_rollout: PartialRolloutConfig = PartialRolloutConfig()
+
+    @classmethod
+    def from_tree(cls, sample_id, policy_version, status, tree, reward=None, *, partial_rollout=None):
+        turns = tuple(t for b in tree.branches for t in b.turns)
+        return cls(sample_id, policy_version, status, turns, reward, tree=tree,
+                   partial_rollout=partial_rollout or PartialRolloutConfig())
+
+    def __post_init__(self):
+        Rollout.__post_init__(self)
+        if self.turns != tuple(t for b in self.tree.branches for t in b.turns):
+            raise ValueError('turn ownership differs from tree')
+
+    @property
+    def segments(self):
+        return tuple(s for b in self.tree.branches for s in b.segments)
+
+
 @dataclass(frozen=True, slots=True)
 class RolloutGroup:
     """The group of rollouts sharing one prompt, used for GRPO advantages.
@@ -408,6 +437,7 @@ class RolloutGroup:
     sample_id: str
     rollouts: tuple[Rollout, ...]
     advantages: tuple[float, ...] | None = None
+    environment_intervals: tuple[tuple[float, float], ...] = field(default=(), compare=False, repr=False)
 
     def __post_init__(self) -> None:
         _require_nonempty_id(self.group_id, "group_id")

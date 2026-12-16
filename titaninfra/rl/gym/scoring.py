@@ -184,7 +184,13 @@ def word_sorting_rank_reward(sample: object, rollouts: Sequence[Rollout]) -> tup
 def rl_gym_reward(sample: object, completion: object) -> RubricOutput:
     metadata: Mapping = getattr(sample, "metadata", {}) or {}
     kind = metadata.get("kind", metadata.get("task_id"))
-    if kind in {"arithmetic", "leg_counting"}:
+    if kind == "curriculum":
+        from titaninfra.rl.gym.curriculum import invoice_reward
+
+        if not hasattr(completion, "turns"):
+            raise ValueError("curriculum requires a group rubric with full rollout turns")
+        result = invoice_reward(sample, completion)
+    elif kind in {"arithmetic", "leg_counting"}:
         result = math_reward(sample, completion)
     elif kind == "decimal_arithmetic":
         result = decimal_arithmetic_reward(sample, completion)

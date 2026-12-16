@@ -328,9 +328,10 @@ blocks。反向转换保留普通 `thinking + text` 的顺序和内容，不会�
 
 [Inkling 2 Mini](training.md#inkling-2-mini) 在文本和图文 SFT 中使用原生消息编码。`mode="off"` 渲染 effort 0，默认值为 0.9。每个 assistant 轮次有一个受监督的 EOS，图片位置与填充不参与损失。网络固定循环三轮，与 effort 独立。
 
-仅 DeepSeek V4 声明 `FEATURE_HISTORY_SUMMARY_BLOCK` 与
-`FEATURE_HISTORY_SUMMARY_LATEST_REMINDER`；其他九家拒绝摘要块与样式。所有家族均不支持
-逐类型 summarize 或 `system_prefix` / `ephemeral_block`。`require_normalized_history`
+DeepSeek V4 和 Kimi-VL 均声明 `FEATURE_HISTORY_SUMMARY_BLOCK`，分别支持
+`FEATURE_HISTORY_SUMMARY_LATEST_REMINDER` 和 `FEATURE_HISTORY_SUMMARY_SYSTEM_PREFIX`。
+其他家族拒绝摘要。所有家族均拒绝逐类型 `summarize` 和 `ephemeral_block`。
+`require_normalized_history`
 在 SFT dispatch 与 RL prompt 构造中归一化后校验策略能力。不支持的 block 产生结构化
 `capability_mismatch` 告警并裁剪；assistant 内容全部丢失时可抛 `EmptyAssistantError`。
 不支持的摘要操作会抛 `ValueError`。
@@ -402,6 +403,14 @@ channel framing 属 class-C formatting。仅 DeepSeek V4 接受
 使用独立训练文档和 `cache_salt` 隔离 KV，各文档共享同一 sibling 的优势。压缩仅支持
 同步 GRPO，排除 R3、TIS 和 MTP。`weight_version_spans` 追踪采样 token，默认拒绝混合版本。
 审计计数不开放异步中断轨迹的训练准入。
+
+### 摘要、恢复与图文轨迹
+
+- Kimi-VL 将非空 `HistorySummaryBlock(style="system_prefix")` 放在首条 user 之前，作为独立的零损失 system 轮。SFT 与 RL 在归一化后共用 `require_normalized_history`，同时检查摘要块和样式能力，拒绝不匹配的组合。
+- `MessageEnvironmentConfig.compaction` 的 `policy=PolicyCompactionConfig(enabled=True)` 让当前策略把旧记忆与被替换交互合并为摘要（默认上限 128 token，并在请求层硬限制 `max_tokens`）。默认关闭；仅 `train_summary_tokens=True` 时，将采样摘要及其行为概率投影为独立辅助文档，沿用该 episode 的 GRPO 优势。`stop` 摘要屏蔽 EOS，`length` 截断摘要训练全部上限内内容 token；后续提示中的摘要始终零损失。版本或权重区间不符始终响亮失败；空摘要或超限摘要由 `on_invalid_summary` 控制（默认 `"drop_oldest"` 降级为裁剪最旧交互或沿用已有记忆且不训练新摘要，`"fail"` 直接报错）。
+- `turn_ledger` 指向本次运行共享的 SQLite 文件。恢复时 `TurnLedger` 核对检查点身份，复用已完成结果；续轮从已提交边界调用环境的 `resume_turn`，无法恢复则排除。中断的 `in_flight` 轮按基础设施错误排除，避免重复执行工具。
+- `TrajectoryTree` 在同一分支追加（`CLEAN`）、从父段分叉（`FORK`），或在显式 `max_realign_tokens` 预算内替换父段末次响应的后缀（`REALIGN`）。导出训练文档默认只监督一次共享前缀，独立采样得到的相同 token 仍分别计入。
+- 单轮 Kimi-VL 消息 GRPO 显式开启 `generator.image_inputs=True`（默认关闭；`max_turns=1`、`cp=1`、关闭专家回放）。RL 在文本编码前把 user 的 `ImageBlock` 转成带 SHA-256 的 RGB PNG 和网格占位符。vLLM 收到每图一个占位 token 和 `content_parts` 后展开；训练端 `KimiImageBatcher` 校验处理器网格与展开位置，视觉编码器和投影层冻结。该适配独立于 SFT encoder 的原生图像能力声明。
 
 ## 10. MDS 转换
 

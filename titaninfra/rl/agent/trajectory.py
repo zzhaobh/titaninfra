@@ -97,6 +97,17 @@ def version_counts(turns: tuple[Turn, ...], config: PartialRolloutConfig | None 
     return dict(counts)
 
 
+def sampled_prefix_length(previous: Turn, prompt: tuple[int, ...]) -> int:
+    """Number of original prompt + completion tokens retained by a new prompt."""
+    from itertools import chain
+
+    held = chain(previous.prompt_token_ids, previous.completion.token_ids)
+    for i, (a, b) in enumerate(zip(held, prompt, strict=False)):
+        if a != b:
+            return i
+    return min(len(previous.prompt_token_ids) + len(previous.completion.token_ids), len(prompt))
+
+
 def segments(turns: tuple[Turn, ...]) -> tuple[Segment, ...]:
     from titaninfra.rl.types import BridgeAction
 
@@ -131,6 +142,11 @@ def segments(turns: tuple[Turn, ...]) -> tuple[Segment, ...]:
                 parent = turns[i - 1]
                 held = parent.prompt_token_ids + parent.completion.token_ids
                 event = t.compaction_event
+                if event.policy_receipt is not None:
+                    receipt = event.policy_receipt
+                    receipt.validate(c.policy_version)
+                    if receipt.replaced_turn_span != (0, i - 1):
+                        raise ValueError("policy compaction turn span must retain the most recent turn")
                 if event.before_tokens[: len(held)] != held or event.after_tokens != p:
                     raise ValueError("compaction receipt disagrees with sampled history")
             prompts.append((len(previous), len(p)))
@@ -149,3 +165,30 @@ def segments(turns: tuple[Turn, ...]) -> tuple[Segment, ...]:
             )
         )
     return tuple(result)
+
+
+def summary_training_samples(rollout, *, episode_advantage: float, group_index: int, rollout_index: int):
+    """Project opted-in summaries into separate documents using their episode's GRPO advantage."""
+    from dataclasses import replace
+
+    from titaninfra.rl.training import rollout_to_training_sample
+    from titaninfra.rl.types import Turn
+
+    samples = []
+    for segment in rollout.segments:
+        event = rollout.turns[segment.turn_start].compaction_event
+        receipt = event.policy_receipt if event else None
+        if receipt is None or not receipt.train_summary_tokens:
+            continue
+        receipt.validate(rollout.policy_version)
+        turn = Turn(completion=receipt.completion, prompt_token_ids=receipt.prompt_token_ids)
+        sample = rollout_to_training_sample(
+            replace(rollout, turns=(turn,)), episode_advantage, group_index=group_index, rollout_index=rollout_index,
+        )
+        if receipt.completion.finish_reason == "stop":
+            sample.loss_mask[-1] = False
+            sample.logprobs[-1] = 0.0
+            sample.advantage[-1] = 0.0
+        turn_id = len(rollout.turns) + len(samples)
+        samples.append(replace(sample, rollout_id=replace(sample.rollout_id, turn_id=turn_id)))
+    return samples

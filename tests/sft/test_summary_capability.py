@@ -94,3 +94,54 @@ def test_unsupported_style(style):
             {'role': 'system', 'blocks': [HistorySummaryBlock('prior', style=style)]},
             {'role': 'user', 'content': 'question'}, {'role': 'assistant', 'content': 'answer'},
         ]}, ReminderTokenizer(), DS)
+
+
+@pytest.mark.parametrize('system', [None, 'rules'])
+@pytest.mark.parametrize('insert', [False, True])
+def test_kimi_summary_wire(kimi_vl_tokenizer, system, insert):
+    from titaninfra.data.sft.segment import SegKind
+
+    tok = kimi_vl_tokenizer
+    prefix = [{'role': 'system', 'content': system}] if system else []
+    summary = {'role': 'system', 'blocks': [HistorySummaryBlock('prior', 1, 'system_prefix')]}
+    user = {'role': 'user', 'content': 'question'}
+    row = {'messages': [*prefix, summary, user, {'role': 'assistant', 'content': 'answer'}]}
+    if insert:
+        row['history_policy'] = {'insert_summary': True}
+    segments = get_encoder('kimi_vl', tok).encode_segments(normalize.from_sft_sample(row))
+    seg = segments[1]
+    assert seg.text == '<|im_system|>system<|im_middle|>prior<|im_end|>'
+    assert (seg.kind, seg.token_class, seg.loss_scale, seg.is_generation) == (
+        SegKind.SYSTEM, TokenClass.PROTOCOL, 0, False,
+    )
+    expected = f'<|im_system|>system<|im_middle|>{system or "You are a helpful assistant"}<|im_end|>'
+    assert segments[0].text == expected
+    encoded = dispatch.tokenize_sample(row, tok, 'kimi_vl', train_on_inputs=True)
+    prompt = render_prompt({**row, 'messages': row['messages'][:-1]}, tok, 'kimi_vl')
+    span, = [s for s in prompt.token_spans if s.msg_index == len(prefix)]
+    assert span.loss_scale == 0 and span.role == 'system'
+    assert prompt.token_ids[:span.end] == tuple(tok.encode(expected + seg.text, add_special_tokens=False))
+    assert encoded.input_ids[:len(prompt.token_ids)] == prompt.token_ids
+    assert set(encoded.labels[span.start:span.end]) == {IGNORE_INDEX}
+    assert encoded.labels[-1] != IGNORE_INDEX
+
+
+@pytest.mark.parametrize('explicit', [False, True])
+def test_kimi_native_compaction(kimi_vl_tokenizer, explicit):
+    from titaninfra.rl.environments.renderer import KimiVLRenderer
+
+    renderer = KimiVLRenderer(kimi_vl_tokenizer)
+    prefix = ({'role': 'system', 'content': 'rules'},) if explicit else ()
+    pinned = (*prefix, {'role': 'user', 'content': 'task'})
+    old = ({'role': 'assistant', 'content': 'old' * 50}, {'role': 'user', 'content': 'next'})
+    retained = ({'role': 'assistant', 'content': 'recent'}, {'role': 'user', 'content': 'question'})
+    messages = pinned + old + retained
+    before = renderer.render_prompt(messages)
+    window, event = compact(renderer, messages, (len(pinned), len(pinned) + 2), before, len(before) - 1,
+                            summarize=lambda _: 'brief')
+    assert window.summary.style == 'system_prefix'
+    assert event.after_tokens == renderer.render(messages, history=window).token_ids
+    assert event.suffix_tokens == before[event.replaced_span[1]:]
+    assert renderer.detokenize(event.pinned_tokens) == '<|im_user|>user<|im_middle|>task<|im_end|>'
+    assert renderer.detokenize(event.suffix_tokens).startswith('<|im_assistant|>assistant<|im_middle|>recent')
+    assert renderer.detokenize(event.summary_tokens) == '<|im_system|>system<|im_middle|>brief<|im_end|>'

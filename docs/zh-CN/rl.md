@@ -132,6 +132,10 @@ DP `SUM` 重算分母，全局零存活 token 时响亮失败），并上报
 actor-critic GAE、MTP、TP/PP/CP > 1 与约束训练解码在 TIS 下仍被拒绝；
 policy age 超过 1 时必须搭配 `AsyncConfig(stale_policy="correct")`。
 
+### Dr.GRPO 与 GSPO
+
+[Dr.GRPO 配方](../../examples/rl/kimi_dr_grpo.py) 使用 `DrGRPOConfig`，组内奖励只做中心化，不除以标准差，并将 `token_normalizer` 固定为响应预算。`GSPOConfig` 按完整响应裁剪似然比的几何平均值（默认 `clip_epsilon=3e-4`、`loss_reduction="sequence_mean"`），要求 `pp=tp=cp=1`、`num_loss_chunks=1` 且关闭 MTP。两者均要求 `SyncConfig`、零 KL、关闭专家回放、TIS 和离策略修正。
+
 ## 环境：函数、消息、gym 与环境 actor
 
 - **函数环境**（`FunctionEnvConfig`）：可信数据集与 rollout 导入路径产生
@@ -186,9 +190,6 @@ policy age 超过 1 时必须搭配 `AsyncConfig(stale_policy="correct")`。
       RL_GYM_FACTORY_PATH,
       RLGymConfig,
   )
-  共享纯 Python 消息层用 `HistoryPolicy` 裁剪历史、用 `HistorySummaryBlock` 表达摘要。
-  RL 负责 token 预算、凭证及 KV 缓存失效。`run_message_rollout(..., summarize=...)`
-  要求编码器支持系统前缀摘要。Kimi-VL 仅支持裁剪。所有提示词（含摘要）均不计入损失。
 
   gym = RLGymConfig(size=8)  # size 必须等于 algorithm.num_prompts_per_step
   environment = ActorEnvironmentConfig(
@@ -208,6 +209,17 @@ policy age 超过 1 时必须搭配 `AsyncConfig(stale_policy="correct")`。
   worker 的 teardown 均 remaining=0，generator lease 跨两个副本闭合，
   每个样本在两个 committed version 都带本族证据（tool 循环 / direct
   完成）。仅工程闭环，不声明收敛。
+
+### 长程消息与恢复
+
+[发票计算链](../../examples/rl/kimi_long_horizon_agent.py) 可选三级课程。共享[消息层](message-system.md)校验历史样式。Kimi-VL 支持裁剪与零损失 `system_prefix` 摘要。`compaction.policy.enabled=True` 启用当前策略生成摘要，`train_summary_tokens=True` 额外生成独立辅助文档。部分轨迹的 `mixed_version_policy="latest_only"` 要求末次响应含当前版本行为 token，并显式启用 PPO 裁剪或 TIS；旧 token 仅作上下文。
+
+- 设置 `MessageEnvironmentConfig.factory="titaninfra.rl.environments.openenv_adapter:make_openenv"`，在 rollout worker 提供 `TITANINFRA_OPENENV_URL`。`OpenEnvMessageEnv` 将远程 reset/step/state 映射到消息会话。本地工具另由 `LocalToolEnv(max_parallel_tools=4)` 限制原生并行调用数，结果按调用顺序返回。
+- `MessageEnvironmentConfig.turn_ledger` 默认 `None`。指定共享 SQLite 路径后，`TurnLedger` 恢复时核对检查点身份，复用已完成结果。续接已保存边界要求环境支持 `resume_turn`；中断的在途调用被排除，避免重复执行副作用。
+
+### 单轮图文 VLM GRPO
+
+[图像问答配方](../../examples/rl/kimi_vlm_grpo.py) 设置 `generator.image_inputs=True`（默认 `False`），仅用于 Kimi-VL 消息 GRPO，要求 `max_turns=1`、`cp=1`、关闭专家回放。用户 `ImageBlock` 在 vLLM 和训练侧按相同图像网格对齐。冻结视觉编码器和投影层后 GPU 两次更新通过，严格 native 一致性待验。
 
 ## 调度：同步、age-0 DCP-save 重叠、age-1 lookahead
 
@@ -327,7 +339,7 @@ loss mask 逐 token 对齐。
 | 模型 | `kimi_k2_7/Kimi-VL-A3B`（固定上游配置；Kimi recipe 只是示例——核心 API 模型无关，但其他模型没有已验证的 renderer/weight adapter） |
 | 并行 | TP=PP=CP=1；FSDP 之上 EP=2 或 EP=4 |
 | 拓扑 | 默认 trainer/generator GPU 静态分离；4 trainer + 4 generator 同卡为 **opt-in**（`resources.colocate_generators=True`） |
-| 算法 | GRPO；critic-free PPO（`batch_mean`）；actor-critic PPO（`gae` + `CriticConfig`，共享 value head，token 级 GAE，仅同步）；GRPO 与 critic-free PPO 可选解耦 `tis=TISConfig(...)`（GRPO 同步 fresh + DCP resume 已真机验证） |
+| 算法 | Dr.GRPO；GSPO；GRPO；critic-free PPO（`batch_mean`）；actor-critic PPO（`gae` + `CriticConfig`，共享 value head，token 级 GAE，仅同步）；GRPO 与 critic-free PPO 可选解耦 `tis=TISConfig(...)`（GRPO 同步 fresh + DCP resume 已真机验证） |
 | 环境 | 单轮函数环境；有界 N 轮消息环境（`max_turns` 1–8），含固定两轮工具 recipe 与 IF gym 对话；RLGym；IF gym；可选 CPU 环境 actor；可选 `SubprocessToolSandbox`（仅进程/CPU/内存隔离） |
 | Rubric | 确定性函数/组合/组评分 rubric；可选 `LLMJudgeReward` 接入 OpenAI 兼容 `/v1/chat/completions` 端点（CPU 契约覆盖） |
 | 调度 | `SyncConfig`；`PipelinedConfig` age 0 `dcp_save`；age 1 `train` 需 `off_policy_correction="ppo_clip"`（PPO 已真机验证；GRPO age-1 仅为离线契约）；`AsyncConfig` 有界 FIFO 异步（`wait`/`drop`/`correct`；GRPO + `tis` 的 `correct` 在 `policy_age` 0–1、诚实空批次跳过与 DCP resume 上已真机验证，`wait`/`drop` 为 CPU 契约覆盖，拒绝同卡 sleep 与 PP>1） |
@@ -390,6 +402,14 @@ prefix caching。同步、age-0/age-1 流水线以及异步调度（搭配
   的同时约束激活显存；chunking 不是逐位一致声明。
 - 周期冻结策略评估在固定样本快照上报告带 bootstrap 区间的奖励。它是当前
   策略下的 train-fit 证据，不是 held-out 泛化，也绝不推进训练数据游标。
+
+### 优化器更新前的一致性检查
+
+`diagnostics.parity.mode` 默认 `off`。`native` 按秩检查整个打包步选中的 FP32 logprob 有限，默认要求带下限的 ULP 最大值 ≤ 2³⁰、平均绝对差 ≤ 0.05、绝对差超过 0.1 的比例 ≤ 10%。`bitwise` 要求 FP32 逐位一致，含有符号零。任一秩失败即在优化器更新前中止。
+
+### 2026-12 vLLM 0.34 与 PD 评估
+
+隔离生成端对照 0.33.1，贪心 token 128/128 一致，两次 NCCL 单张量发布通过。升级仍需全模型发布与训练验收。两张 GPU、16 个请求（并发 4，预填充 2048 / 解码 64）下，普通副本与 1P+1D 分别输出 105.76 和 91.75 tok/s。PD 慢 13.25%，默认保留非 PD 普通副本。
 
 ## 运行时环境
 

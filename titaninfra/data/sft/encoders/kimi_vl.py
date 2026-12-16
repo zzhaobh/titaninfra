@@ -12,6 +12,7 @@ produces:
 * default system injected when the conversation carries no system at all:
   ``<|im_system|>system<|im_middle|>You are a helpful assistant<|im_end|>``
 * system turn: ``<|im_system|>system<|im_middle|>{content}<|im_end|>``
+* optional history summary: a second zero-loss system turn before the first user
 * user turn:    ``<|im_user|>user<|im_middle|>{content}<|im_end|>``
 * assistant turn: ``<|im_assistant|>assistant<|im_middle|>{body}<|im_end|>``
 * generation trailer (RL rollout):
@@ -28,9 +29,11 @@ terminator, the documented Segment exception).
 
 from __future__ import annotations
 
-from titaninfra.data.schema import Block, Message, TextBlock
+from titaninfra.data.schema import Block, HistorySummaryBlock, Message, TextBlock
 from titaninfra.data.sft.capabilities import (
     FEATURE_HISTORY_POLICY_DROP,
+    FEATURE_HISTORY_SUMMARY_BLOCK,
+    FEATURE_HISTORY_SUMMARY_SYSTEM_PREFIX,
     FEATURE_LOSS_WEIGHT_PER_MESSAGE,
     FEATURE_MULTI_TURN,
     FEATURE_SYSTEM,
@@ -48,14 +51,14 @@ from titaninfra.data.sft.types import (
 )
 
 # Capability declaration — see titaninfra/data/sft/capabilities.py.
-# P0: plain TextBlock only. Tool / image / thinking blocks are rejected
-# at the encoder boundary (fail loud) and pruned with a warning by dispatch.
-SUPPORTED_BLOCKS = frozenset({TextBlock})
+SUPPORTED_BLOCKS = frozenset({TextBlock, HistorySummaryBlock})
 SUPPORTED_FEATURES = frozenset({
     FEATURE_SYSTEM,
     FEATURE_MULTI_TURN,
     FEATURE_LOSS_WEIGHT_PER_MESSAGE,
     FEATURE_HISTORY_POLICY_DROP,
+    FEATURE_HISTORY_SUMMARY_BLOCK,
+    FEATURE_HISTORY_SUMMARY_SYSTEM_PREFIX,
 })
 
 _IM_SYSTEM = "<|im_system|>"
@@ -216,7 +219,13 @@ class KimiVLEncoder:
         # the jinja ``loop.first and messages[0]['role'] != 'system'``
         # default-system injection.
         messages: list[tuple[int | None, NormalizedMessage]] = []
-        first = sample.messages[0] if sample.messages else None
+        indexed = list(enumerate(sample.messages))
+        summaries = [(i, m) for i, m in indexed if m.turn_role == "summary"]
+        if summaries:
+            if len(summaries) != 1:
+                raise ValueError("at most one HistorySummaryBlock is supported per sample")
+            indexed = [(i, m) for i, m in indexed if m.turn_role != "summary"]
+        first = indexed[0][1] if indexed else None
         if first is None or first.role != "system":
             system_text = sample.system if sample.system else _DEFAULT_SYSTEM
             messages.append((None, NormalizedMessage(
@@ -225,8 +234,16 @@ class KimiVLEncoder:
                 weight=0.0,
                 turn_role="current",
             )))
-        for i, m in enumerate(sample.messages):
-            messages.append((i, m))
+        messages.extend(indexed)
+        if summaries:
+            index, summary = summaries[0]
+            block, = summary.blocks
+            if (summary.role != "system" or not isinstance(block, HistorySummaryBlock)
+                    or block.style != "system_prefix" or not block.text.strip()):
+                raise ValueError("Kimi-VL requires a nonempty system_prefix summary")
+            messages.insert(1, (index, NormalizedMessage(
+                role="system", blocks=(TextBlock(block.text),), weight=0.0, turn_role="summary",
+            )))
 
         last_query_index = -1
         for i, (_, m) in enumerate(messages):

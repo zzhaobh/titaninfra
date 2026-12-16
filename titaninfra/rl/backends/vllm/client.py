@@ -5,7 +5,7 @@ scale-out generate server. Verified against vLLM 0.33.1
 ``vllm/entrypoints/scale_out/token_in_token_out/protocol.py``:
 
 * request: ``request_id``, ``token_ids``, ``sampling_params``,
-  ``output_mode``, ``cache_salt``;
+  ``output_mode``, ``cache_salt``, and optional image ``content_parts``;
 * response (``GenerateTokensResponse``): ``request_id``, ``output_mode``,
   ``choices[0]`` with ``token_ids``, ``logprobs.content`` (one entry per
   token carrying the sampled ``token_id`` and its ``logprob``) and
@@ -168,6 +168,7 @@ class VLLMGenerateClient:
         *,
         max_tokens: int | None = None,
         cache_salt: str | None = None,
+        images: tuple = (),
         detokenize: DetokenizeFn | None = None,
         parse_completion: ParseCompletionFn | None = None,
     ) -> Completion:
@@ -183,7 +184,7 @@ class VLLMGenerateClient:
                 f"max_tokens must be an integer >= 1 or None, got {max_tokens!r}"
             )
         prompt_ids = self._validate_prompt_token_ids(token_ids)
-        payload = self._build_payload(request_id, prompt_ids, max_tokens, cache_salt=cache_salt)
+        payload = self._build_payload(request_id, prompt_ids, max_tokens, cache_salt=cache_salt, images=images)
 
         aborted = False
 
@@ -218,6 +219,12 @@ class VLLMGenerateClient:
         body = decode_json(response)
         raise_for_api_error(body)
         parsed = self._parse_choice(request_id, body, len(prompt_ids))
+        if images:
+            from titaninfra.rl.vision import placeholder_ranges
+
+            ranges = [{'offset': offset, 'length': length} for offset, length in placeholder_ranges(prompt_ids, images)]
+            if body.get('prompt_token_ids') != prompt_ids or body.get('mm_placeholders') != {'image': ranges}:
+                raise ValueError('vLLM expanded image prompt mismatch; check content_parts support and tokenizer')
         constraint = payload["sampling_params"].get("structured_outputs")
         if constraint is not None and _LOGGER.isEnabledFor(logging.DEBUG):
             kind = next(k for k in ("json", "regex", "choice", "grammar") if k in constraint)
@@ -361,7 +368,8 @@ class VLLMGenerateClient:
         return ids
 
     def _build_payload(
-        self, request_id: str, token_ids: list[int], max_tokens: int | None, *, cache_salt: str | None = None
+        self, request_id: str, token_ids: list[int], max_tokens: int | None, *,
+        cache_salt: str | None = None, images: tuple = (),
     ) -> dict[str, Any]:
         config = self._config
         sampling_params: dict[str, Any] = {
@@ -402,6 +410,12 @@ class VLLMGenerateClient:
             payload["cache_salt"] = cache_salt
         elif config.cache_salt is not None:
             payload["cache_salt"] = config.cache_salt
+        if images:
+            from titaninfra.rl.vision import image_payload
+
+            if not config.image_inputs:
+                raise ValueError('Kimi-VL images require image_inputs=True and vLLM 0.33.1 content_parts')
+            payload.update(image_payload(token_ids, images))
         return payload
 
     def _parse_choice(

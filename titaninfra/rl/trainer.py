@@ -1000,6 +1000,8 @@ def _step_record(
         "training_metrics": getattr(result, "training_metrics", None),
         "weight_ulp_metrics": getattr(result, "weight_ulp_metrics", None),
     }
+    if result.phase_seconds is not None:
+        record["phase_seconds"] = result.phase_seconds
     if result.policy_age is not None:
         record["policy_age"] = result.policy_age
     if getattr(result, "dropped_stale", False):

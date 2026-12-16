@@ -424,6 +424,32 @@ def test_session_key_removes_only_a_trailing_numeric_turn_suffix():
     assert session_key_for_request_id("g-turn-01-turn-2") == "g-turn-01"
     assert session_key_for_request_id("g-turn-x") == "g-turn-x"
     assert session_key_for_request_id("rl-probe-v1-3") == "rl-probe-v1-3"
+    assert session_key_for_request_id("g-0-1-summary-0") == "g-0-1"
+    assert session_key_for_request_id("g-0-1-turn-1-summary-2") == "g-0-1-turn-1"
+    assert session_key_for_request_id("g-summary-x") == "g-summary-x"
+    assert session_key_for_request_id("g-0-1-summary-0\n") == "g-0-1-summary-0\n"
+    with pytest.raises(ValueError, match="session key"):
+        session_key_for_request_id("-summary-0")
+
+
+def test_policy_summary_requests_reuse_parent_lease_and_release_with_it():
+    async def exercise():
+        generators = [_FakeGenerator("g0"), _FakeGenerator("g1")]
+        pool = _pool(generators)
+        await pool.generate("g-0-1-turn-0", (1,))
+        await pool.generate("g-0-1-summary-0", (2,))
+        await pool.generate("g-0-1-turn-1", (3,))
+        await pool.generate("g-1-2-turn-0", (4,))
+        assert [call[1] for call in generators[0].calls] == [
+            "g-0-1-turn-0", "g-0-1-summary-0", "g-0-1-turn-1",
+        ]
+        assert [call[1] for call in generators[1].calls] == ["g-1-2-turn-0"]
+        assert pool.active_session_leases == ("g-0-1", "g-1-2")
+        pool.release_session("g-0-1")
+        pool.release_session("g-1-2")
+        assert pool.active_session_leases == ()
+
+    asyncio.run(exercise())
 
 
 def test_session_key_rejects_empty_and_non_string_request_ids():

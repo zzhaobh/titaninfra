@@ -256,6 +256,7 @@ class GeneratorService:
         *,
         max_tokens: int | None = None,
         cache_salt: str | None = None,
+        images: tuple = (),
     ) -> Completion:
         """Sample one completion under the committed version, fail-closed."""
         self._ensure_running()
@@ -265,6 +266,7 @@ class GeneratorService:
                 token_ids,
                 max_tokens=max_tokens,
                 **({"cache_salt": cache_salt} if cache_salt is not None else {}),
+                **({"images": images} if images else {}),
                 detokenize=self._detokenize,
                 parse_completion=self._parse_completion,
             )

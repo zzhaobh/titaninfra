@@ -1691,6 +1691,9 @@ def test_train_with_metrics_records_batch_statistics_and_batch_metrics(monkeypat
     assert result.metrics["batch/num_groups"] == 2  # one packed group per admitted group
     assert result.metrics["batch/num_loss_tokens"] == 8
     assert result.metrics["batch/num_routing_tokens"] == 22
+    seconds = result.metrics["compute/forward_backward_s"] + result.metrics["compute/optimizer_s"]
+    assert seconds > 0
+    assert result.metrics["compute/tokens_per_second"] == pytest.approx(22 / seconds)
     assert result.metrics["train_batch/padding_frac"] == 0.25
     assert result.metrics["rollout/num_samples"] == 4.0  # Mean partial: 8.0 / 2
 

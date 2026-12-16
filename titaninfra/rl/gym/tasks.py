@@ -293,6 +293,10 @@ def _word_sorting_task(config: WordSortingConfig, seed: int, index: int) -> Samp
 
 
 def build_task(kind: str, config: RLGymModel, *, seed: int, index: int) -> Sample:
+    if kind == "curriculum":
+        from titaninfra.rl.gym.curriculum import invoice
+
+        return invoice(config, seed, index)
     if kind == "arithmetic":
         return _arithmetic_task(config, index)
     if kind == "search":

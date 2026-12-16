@@ -51,9 +51,12 @@ def test_native_drop_preserves_pinned_prompt_and_receipt(monkeypatch):
     from titaninfra.rl.agent.compaction import compact
     from titaninfra.rl.environments.renderer import KimiVLRenderer
 
-    renderer = KimiVLRenderer(SimpleNamespace(encode=lambda text, **kw: list(text.encode())))
+    renderer = KimiVLRenderer(SimpleNamespace(
+        encode=lambda text, **kw: [163586 if c == '\0' else ord(c) for c in text.replace('<|im_end|>', '\0')],
+        decode=lambda ids: ''.join('<|im_end|>' if i == 163586 else chr(i) for i in ids),
+    ))
     pinned = ({"role": "system", "content": "rules"}, {"role": "user", "content": "task"})
-    old = ({"role": "assistant", "content": "old"}, {"role": "user", "content": "obs"})
+    old = ({"role": "assistant", "content": "old" * 20}, {"role": "user", "content": "obs"})
     latest = ({"role": "assistant", "content": "recent"}, {"role": "user", "content": "next"})
     messages = pinned + old + latest
     before = renderer.render_prompt(messages)
@@ -67,7 +70,10 @@ def test_native_drop_preserves_pinned_prompt_and_receipt(monkeypatch):
     a, b = event.replaced_span
     assert before[:a] + before[b:] == event.after_tokens == expected
     assert event.summary_tokens == ()
-    hook = Mock(return_value="brief")
-    with pytest.raises(ValueError, match="history_summary_block.*history_summary_system_prefix"):
-        compact(renderer, messages, (2, 4), before, len(expected), summarize=hook)
-    hook.assert_not_called()
+    hook = Mock(return_value="99")
+    summary_result = compact(renderer, messages, (2, 4), before, len(before) - 1, summarize=hook)
+    assert summary_result is not None
+    summary_window, summary_event = summary_result
+    assert summary_window.summary is not None and summary_window.summary.style == "system_prefix"
+    assert renderer.detokenize(summary_event.summary_tokens) == '<|im_system|>system<|im_middle|>99<|im_end|>'
+    hook.assert_called_once()

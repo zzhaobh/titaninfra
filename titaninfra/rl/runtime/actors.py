@@ -149,12 +149,14 @@ class _GeneratorClient:
         *,
         max_tokens: int | None = None,
         cache_salt: str | None = None,
+        images: tuple = (),
     ) -> Completion:
         return await self._pool.generate(
             request_id,
             token_ids,
             max_tokens=max_tokens,
             **({"cache_salt": cache_salt} if cache_salt is not None else {}),
+            **({"images": images} if images else {}),
         )
 
     @property
@@ -604,13 +606,21 @@ class TrainerActor(Actor):
             service = service.build()
         self._service = service
         self._closed = False
+        self._owns_process_group = False
 
     @concurrent_endpoint
     @_worker_call
     async def initialize(self) -> None:
+        import torch.distributed as dist
+
         if self._worker_output is not None:
             self._service.monitoring_output = self._worker_output
-        await self._service.initialize()
+        existing = dist.is_initialized()
+        try:
+            await self._service.initialize()
+        finally:
+            if not existing and dist.is_initialized():
+                self._owns_process_group = True
 
     @concurrent_endpoint
     @_worker_call
@@ -660,6 +670,12 @@ class TrainerActor(Actor):
         if self._closed:
             return
         await self._service.close()
+        if self._owns_process_group:
+            import torch.distributed as dist
+
+            # Release NCCL communicators on all ranks before independent proc shutdown.
+            if dist.is_initialized():
+                dist.destroy_process_group()
         self._closed = True
 
 
@@ -816,12 +832,14 @@ class GeneratorActor(Actor):
         *,
         max_tokens: int | None = None,
         cache_salt: str | None = None,
+        images: tuple = (),
     ) -> Completion:
         return await self._service.generate(
             request_id,
             token_ids,
             max_tokens=max_tokens,
             **({"cache_salt": cache_salt} if cache_salt is not None else {}),
+            **({"images": images} if images else {}),
         )
 
     @concurrent_endpoint

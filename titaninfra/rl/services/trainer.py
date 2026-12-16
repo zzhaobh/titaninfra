@@ -4,9 +4,8 @@
 it constructs a ``TitanInfraTrainingEngine`` on the pretrain model-spec path
 (model spec / FSDP/EP/QK-Clip preserved, no root ``Trainer.train`` loop, no RL
 dataloader, no external RL framework, no TorchStore), drives upstream ``Batcher``
-(``rdma_min_tensor_bytes=None``: in-process microbatches) and the upstream
-``GRPOLoss`` (token-mean denominator is inherent to the upstream loss; the
-recipe already forces ``loss_reduction="token_mean"``), and publishes weights
+(``rdma_min_tensor_bytes=None``: in-process microbatches) and the configured
+policy loss (including fixed-budget Dr. GRPO and document-level GSPO), and publishes weights
 through the official vLLM 0.33.1 trainer-side weight transfer
 (``WeightTransferTrainerFactory.trainer_init`` + ``send_weights``) over a
 :class:`KimiHFWeightSource`.
@@ -765,9 +764,25 @@ def _default_loss_config(algorithm: Any, *, global_vocab_size: int) -> Any:
     from torchtitan.components.loss import ChunkedLossWrapper
     from torchtitan.rl.trainer.losses.grpo import GRPOLoss
 
-    from titaninfra.rl.config import DAPOConfig
+    from titaninfra.rl.config import DAPOConfig, DrGRPOConfig, GSPOConfig
 
-    if isinstance(algorithm, DAPOConfig):
+    if isinstance(algorithm, GSPOConfig):
+        from titaninfra.rl.backends.gspo import GSPOLoss
+
+        return GSPOLoss.Config(
+            clip_eps=algorithm.clip_epsilon,
+            global_vocab_size=global_vocab_size,
+            reduction=algorithm.loss_reduction,
+        )
+    if isinstance(algorithm, DrGRPOConfig):
+        from titaninfra.rl.algorithms.dr_grpo import DrGRPOLoss
+
+        loss = DrGRPOLoss.Config(
+            clip_eps=algorithm.clip_epsilon,
+            global_vocab_size=global_vocab_size,
+            global_token_budget=algorithm.group_size * algorithm.num_prompts_per_step * algorithm.token_normalizer,
+        )
+    elif isinstance(algorithm, DAPOConfig):
         from torchtitan.rl.trainer.losses.dapo import DAPOLoss
 
         loss = DAPOLoss.Config(
@@ -837,6 +852,18 @@ def _select_engine_base(config: RLConfig, model_spec: Any) -> tuple[Any, dict[st
     ``TitanInfraTrainingEngine`` base with no extra kwargs, so the disabled
     engine/Batcher/kwargs stay exactly as before.
     """
+    from titaninfra.rl.config import GSPOConfig
+
+    if isinstance(config.algorithm, GSPOConfig):
+        if getattr(model_spec, "mtp_layers", None):
+            raise ValueError("GSPO requires empty model_spec.mtp_layers")
+        from titaninfra.engine.train_step import TitanInfraTrainingEngine
+        from titaninfra.rl.backends.gspo import GSPOPositionMixin
+
+        class GSPOEngine(GSPOPositionMixin, TitanInfraTrainingEngine):
+            pass
+
+        return GSPOEngine, {}
     if config.algorithm.tis is not None and getattr(model_spec, "mtp_layers", None):
         raise ValueError("algorithm.tis requires empty model_spec.mtp_layers")
     critic = _gae_critic(config.algorithm)
@@ -1027,7 +1054,7 @@ def _default_engine_factory(config: RLConfig, hf_ckpt_path: str) -> Any:
 
     model_config = config.model
     train_config = config.train
-    logprob_ulp = config.diagnostics.logprob_ulp
+    logprob_ulp = config.diagnostics.logprob_ulp or config.diagnostics.parity.mode != "off"
 
     family, flavor = model_config.parse_name()
     model_spec = _load_model_spec(
@@ -1248,6 +1275,10 @@ def _default_batcher_factory(**kwargs: Any) -> Any:
         from titaninfra.rl.services.actor_critic.batcher import ActorCriticBatcher
 
         config = ActorCriticBatcher.Config(rdma_min_tensor_bytes=None)
+    elif kwargs.pop('image_inputs', False):
+        from titaninfra.rl.vision_batcher import KimiImageBatcher
+
+        config = KimiImageBatcher.Config(rdma_min_tensor_bytes=None, hf_assets_path=hf_assets_path)
     elif expert_replay is None:
         config = Batcher.Config(rdma_min_tensor_bytes=None)
     else:
@@ -1459,6 +1490,8 @@ class TrainerService:
             "rdma_min_tensor_bytes": None,
             "hf_assets_path": self._hf_ckpt_path,
         }
+        if self._config.generator.image_inputs:
+            self._batcher_kwargs['image_inputs'] = True
         if self._config.algorithm.expert_replay.enabled:
             # Routes the default factory to ExpertReplayBatcher; a partial
             # batch rebuilds from these same kwargs, so the subclass
@@ -1491,7 +1524,8 @@ class TrainerService:
         a stale observation, so P2 enables the diagnostics on non-PP engines
         only — a pp>1 engine fails loudly instead of silently degrading.
         """
-        if not self._config.diagnostics.logprob_ulp:
+        parity = self._config.diagnostics.parity
+        if not self._config.diagnostics.logprob_ulp and parity.mode == "off":
             return None
         from titaninfra.rl.diagnostics.loss_observer import LogprobULPObserver
 
@@ -1515,7 +1549,7 @@ class TrainerService:
                 f"for num_loss_chunks={self._config.algorithm.num_loss_chunks}; "
                 f"engine loss is {type(getattr(engine, 'loss_fn', None)).__name__}"
             )
-        observer = LogprobULPObserver(inner)
+        observer = LogprobULPObserver(inner, parity=parity)
         loss_owner.loss_fn = observer
         logger.info(
             "RL trainer logprob ULP observer installed over %s (chunks=%d)",
@@ -1542,7 +1576,7 @@ class TrainerService:
         return isinstance(getattr(engine, "loss_fn", None), ChunkedLossWrapper)
 
     async def close(self) -> None:
-        """Close actor-local resources idempotently; never destroy the PG."""
+        """Close service-local resources idempotently; ``TrainerActor`` tears down the PG."""
         if self._closed:
             return
         self._closed = True
@@ -1554,7 +1588,7 @@ class TrainerService:
                 shutdown()
         if self._engine is not None:
             self._engine.close()
-        logger.debug("RL trainer service closed; ProcMesh.stop owns PG teardown")
+        logger.debug("RL trainer service closed; TrainerActor.close releases the actor PG")
 
     # -- training ------------------------------------------------------------
 
@@ -1699,6 +1733,7 @@ class TrainerService:
                 )
                 metrics.update(correction)
                 nonfinite.extend(key for key, value in correction.items() if value is None)
+            compute_start = time.monotonic()
             with phase("trainer.forward_backward", policy_version=expected_version,
                        microbatch_count=sum(map(len, microbatch_groups))):
                 fb_result = self._engine.forward_backward(
@@ -1706,12 +1741,18 @@ class TrainerService:
                     global_loss_token_counts=batch.global_loss_token_counts,
                     global_routing_token_counts=batch.global_routing_token_counts,
                 )
+            metrics["compute/forward_backward_s"] = time.monotonic() - compute_start
             # Logprob ULP drain is part of the pre-commit extraction
             # transaction: it runs after forward_backward and before
             # optim_step, so a drain failure (including a step that stashed
             # no observation) propagates with the version un-advanced.
             if self._logprob_observer is not None:
-                metrics["diagnostics/logprob_ulp"] = self._logprob_observer.drain()
+                if self._config.diagnostics.parity.mode == "off":
+                    metrics["diagnostics/logprob_ulp"] = self._logprob_observer.drain()
+                else:
+                    from titaninfra.rl.diagnostics.parity import drain_checked
+
+                    metrics["diagnostics/logprob_ulp"] = drain_checked(self._logprob_observer)
             # Expert replay drain joins the same pre-commit extraction
             # transaction: the engine accumulated its counters during
             # forward_backward, the bounded drain resets them, and a drain
@@ -1751,8 +1792,13 @@ class TrainerService:
                 metrics[key] = coerced
                 if coerced is None:
                     nonfinite.append(key)
+            optimizer_start = time.monotonic()
             with phase("trainer.optimizer", policy_version=expected_version):
                 grad_norm_raw = self._engine.optim_step()
+            metrics["compute/optimizer_s"] = time.monotonic() - optimizer_start
+            compute_seconds = metrics["compute/forward_backward_s"] + metrics["compute/optimizer_s"]
+            if compute_seconds and metrics.get("batch/num_routing_tokens"):
+                metrics["compute/tokens_per_second"] = metrics["batch/num_routing_tokens"] / compute_seconds
             if self._engine.num_completed_steps != expected_version + 1:
                 raise TrainerStateError(
                     f"engine completed {self._engine.num_completed_steps} steps, expected "

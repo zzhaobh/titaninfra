@@ -11,6 +11,10 @@ full stack.
 from importlib import import_module
 
 _LAZY_EXPORTS = {
+    "make_image_qa_environment": ("titaninfra.rl.gym.environment", "make_image_qa_environment"),
+    "image_qa_dataset": ("titaninfra.rl.gym.image_qa", "image_qa_dataset"),
+    "image_qa_reward": ("titaninfra.rl.gym.image_qa", "image_qa_reward"),
+    "CurriculumConfig": ("titaninfra.rl.gym.config", "CurriculumConfig"),
     "ArithmeticConfig": ("titaninfra.rl.gym.config", "ArithmeticConfig"),
     "DecimalArithmeticConfig": ("titaninfra.rl.gym.config", "DecimalArithmeticConfig"),
     "LegCountingConfig": ("titaninfra.rl.gym.config", "LegCountingConfig"),

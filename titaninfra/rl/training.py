@@ -1,7 +1,6 @@
 """Continuous bridge from canonical domain rollouts to upstream training samples.
 
-This module is the only RL module that may import NumPy and torchtitan: it
-constructs the real upstream
+This bridge constructs the upstream
 :class:`torchtitan.rl.trainer.training_sample_builder.TrainingSample`
 directly — no external-framework padding, no ``RLEncodedSample``, no
 titaninfra copy. The
@@ -50,6 +49,7 @@ from torchtitan.rl.trainer.training_sample_builder import TrainingSample
 
 from titaninfra.rl.agent.config import PartialRolloutConfig
 from titaninfra.rl.agent.trajectory import require_current_turn, validate_completion_versions
+from titaninfra.rl.agent.tree import iter_training_documents
 from titaninfra.rl.environments.message import MessageRollout
 from titaninfra.rl.expert_replay.sample import ExpertReplayTrainingSample
 from titaninfra.rl.expert_replay.stitch import stitch_turn_artifacts
@@ -59,6 +59,7 @@ from titaninfra.rl.types import (
     Rollout,
     RolloutStatus,
     TokenProvenance,
+    TreeRollout,
 )
 
 __all__ = [
@@ -75,6 +76,10 @@ def rollout_to_training_documents(
     partial_rollout: PartialRolloutConfig | None = None,
 ) -> list[Any]:
     """Project one rollout into independent Batcher documents, one per verified segment."""
+    if isinstance(rollout, TreeRollout):
+        return _tree_documents(
+            rollout, advantage, group_index, rollout_index, partial_rollout or rollout.partial_rollout
+        )
     if not any(
         turn.compaction_event is not None or turn.bridge_action is BridgeAction.FULL_RENDER
         for turn in rollout.turns
@@ -102,7 +107,65 @@ def rollout_to_training_documents(
                 ),
             )
         )
+    from titaninfra.rl.agent.trajectory import summary_training_samples
+
+    documents.extend(
+        summary_training_samples(
+            rollout,
+            episode_advantage=advantage,
+            group_index=group_index,
+            rollout_index=rollout_index,
+        )
+    )
     return documents
+
+
+def _tree_documents(rollout, advantage, group_index, rollout_index, partial_rollout):
+    from titaninfra.rl.agent.trajectory import summary_training_samples
+
+    if not rollout.status.is_trainable:
+        raise ValueError('expected trainable tree rollout')
+    tree = rollout.tree
+    latest = partial_rollout and partial_rollout.mixed_version_policy == 'latest_only'
+    parents = {b.parent_segment_id for b in tree.branches}
+    summaries = []
+    owned = {t.completion.request_id for t in rollout.turns}
+    salts = {t.completion.cache_salt for t in rollout.turns if not t.compaction_event and t.bridge_action is None}
+    for branch in tree.branches:
+        view = Rollout(rollout.sample_id, rollout.policy_version, rollout.status, branch.turns)
+        for t in branch.turns:
+            c = t.completion
+            validate_completion_versions(c)
+            if c.routed_experts is not None:
+                raise ValueError('R3 with tree training is unsupported')
+            if c.policy_version != rollout.policy_version and (not latest or c.policy_version > rollout.policy_version):
+                raise ValueError('mixed policy versions cannot enter training')
+            if t.compaction_event:
+                if c.cached_tokens or not c.cache_salt or c.cache_salt in salts:
+                    raise ValueError('invalid compaction cache boundary')
+                salts.add(c.cache_salt)
+                receipt = t.compaction_event.policy_receipt
+                if receipt and receipt.train_summary_tokens:
+                    if receipt.completion.request_id in owned:
+                        raise ValueError('duplicate summary ownership')
+                    owned.add(receipt.completion.request_id)
+        if latest and branch.segments[-1].segment_id not in parents:
+            require_current_turn(branch.turns[-1].completion, rollout.policy_version)
+        summaries.extend(summary_training_samples(
+            view, episode_advantage=_validate_advantage(advantage) * branch.weight,
+            group_index=group_index, rollout_index=rollout_index,
+        ))
+    samples = []
+    for doc in iter_training_documents(tree):
+        view = Rollout(rollout.sample_id, rollout.policy_version, rollout.status, doc.turns)
+        sample = _pack_training_sample(view, advantage * doc.weight, group_index, rollout_index)
+        sample.loss_mask[:] &= doc.loss_mask
+        sample.logprobs[~sample.loss_mask] = 0
+        sample.advantage[~sample.loss_mask] = 0
+        if sample.loss_mask.any():
+            samples.append(sample)
+    return [replace(s, rollout_id=replace(s.rollout_id, turn_id=i))
+            for i, s in enumerate(samples + summaries)]
 
 
 def rollout_to_training_sample(
@@ -156,6 +219,8 @@ def rollout_to_training_sample(
     per-turn artifact presence (naming the missing turns), or per-turn
     artifacts whose shapes/dtypes disagree with each other.
     """
+    if isinstance(rollout, TreeRollout):
+        raise ValueError('tree training requires rollout_to_training_documents')
     _validate_training_versions(rollout, partial_rollout)
     return _pack_training_sample(rollout, advantage, group_index, rollout_index)
 
@@ -176,6 +241,8 @@ def _pack_training_sample(
             raise ValueError(f"{name} must be a nonnegative integer, got {index!r}")
 
     if len(rollout.turns) > 1:
+        if any(turn.images for turn in rollout.turns):
+            raise ValueError('image inputs require a single-turn rollout')
         return _continuous_multi_turn_sample(
             rollout, advantage, group_index=group_index, rollout_index=rollout_index
         )
@@ -222,6 +289,24 @@ def _pack_training_sample(
         images=(),
         image_placeholders=(),
     )
+    if turn.images:
+        import base64
+
+        from renderers import PlaceholderRange
+        from torchtitan.rl.rollout.types import PromptImage
+
+        from titaninfra.rl.vision import MEDIA_PAD, placeholder_ranges
+
+        if MEDIA_PAD in completion.token_ids:
+            raise ValueError('sampled image placeholder cannot be trained')
+        sample_kwargs['images'] = tuple(
+            PromptImage(hash_value=image.digest, source_path='inline', grid_thw=image.grid_thw,
+                        data=base64.b64decode(image.png, validate=True)) for image in turn.images
+        )
+        sample_kwargs['image_placeholders'] = tuple(
+            PlaceholderRange(offset=offset, length=length)
+            for offset, length in placeholder_ranges(turn.prompt_token_ids, turn.images)
+        )
     if completion.routed_experts is not None:
         sample_kwargs["routed_experts"] = completion.routed_experts.to_numpy()
         return ExpertReplayTrainingSample(**sample_kwargs)

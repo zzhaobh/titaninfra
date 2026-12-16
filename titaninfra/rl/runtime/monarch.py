@@ -251,6 +251,10 @@ bounded by the real remaining budget.
 """
 
 
+_MESH_STOP_TIMEOUT_SECONDS = 20.0
+"""Bound driver waits below Monarch's 30-second proc shutdown watchdog."""
+
+
 async def _await_with_deadline(awaitable: Awaitable[Any], deadline: float | None) -> Any:
     """Await ``awaitable`` bounded by an absolute loop-time ``deadline``.
 
@@ -266,17 +270,18 @@ async def _await_with_deadline(awaitable: Awaitable[Any], deadline: float | None
         return await awaitable
     task = asyncio.ensure_future(awaitable)
     remaining = deadline - asyncio.get_running_loop().time()
-    if remaining <= 0:
-        await asyncio.sleep(0)
+    try:
+        if remaining <= 0:
+            await asyncio.sleep(0)
+        else:
+            await asyncio.wait((task,), timeout=remaining)
         if task.done():
             return task.result()
-        task.cancel()
-        raise asyncio.TimeoutError("deadline already exhausted")
-    try:
-        return await asyncio.wait_for(task, timeout=remaining)
-    except asyncio.TimeoutError:
-        task.cancel()
-        raise
+        raise asyncio.TimeoutError("teardown deadline exhausted")
+    finally:
+        if not task.done():
+            task.cancel()
+            task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
 
 
 async def stop_meshes(
@@ -290,23 +295,24 @@ async def stop_meshes(
     ``(mesh, exception)`` pairs are returned for the caller to log — never
     raised — because teardown must not mask an earlier error.
 
-    With ``deadline`` (absolute loop time), each mesh's ``stop()`` is bounded
-    by the *remaining* budget: a stop that cannot finish in time is recorded
-    as a failure (retryable by a later call) and the remaining meshes are
-    still attempted — mesh ``stop()`` is Monarch's owner-cleanup mechanism,
-    so it must be invoked even when an earlier phase wedged.
+    Independent stops share the remaining budget, capped below Monarch's
+    proc watchdog. Even an exhausted deadline permits one loop turn to
+    dispatch each cleanup request.
     """
-    failures: list[tuple[Any, BaseException]] = []
-    for mesh in meshes:
-        if id(mesh) in _STOPPED_MESH_IDS:
-            continue
+    if deadline is not None:
+        deadline = min(deadline, asyncio.get_running_loop().time() + _MESH_STOP_TIMEOUT_SECONDS)
+
+    async def stop_one(mesh):
         try:
             await _await_with_deadline(mesh.stop(), deadline)
         except Exception as exc:
-            failures.append((mesh, exc))
-        else:
-            _STOPPED_MESH_IDS[id(mesh)] = mesh
-    return failures
+            return mesh, exc
+        _STOPPED_MESH_IDS[id(mesh)] = mesh
+        return None
+
+    pending = {id(mesh): mesh for mesh in meshes if id(mesh) not in _STOPPED_MESH_IDS}
+    results = await asyncio.gather(*(stop_one(mesh) for mesh in pending.values()))
+    return [failure for failure in results if failure is not None]
 
 
 # ---------------------------------------------------------------------------
@@ -1425,6 +1431,11 @@ class MonarchRuntime:
         if not isinstance(resumed, Mapping):
             raise TypeError(f"trainer resume_state must be a mapping, got {type(resumed).__name__}")
         self._initial_state = dict(resumed)
+        ledger_path = getattr(config.environment, 'turn_ledger', None)
+        if ledger_path or 'turn_ledger' in resumed:
+            from titaninfra.rl.agent.ledger import TurnLedger
+
+            self._initial_state['turn_ledger'] = TurnLedger.resume(ledger_path, resumed).identity
         version = self._initial_state.get("policy_version")
         if isinstance(version, bool) or not isinstance(version, int) or version < 0:
             raise ValueError(f"resume policy_version must be a nonnegative integer, got {version!r}")

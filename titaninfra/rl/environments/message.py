@@ -13,20 +13,26 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import inspect
 import json
 import logging
+import math
+import sqlite3
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from titaninfra.data.schema import HistoryPolicy
-from titaninfra.data.sft.history import Summarizer, require_history
+from titaninfra.data.schema import HistoryPolicy, ToolResultBlock, ToolUseBlock
+from titaninfra.data.sft.history import Summarizer, require_history, summary_style
 from titaninfra.monitoring.resources import observe_event, observed, phase
 from titaninfra.rl.agent.compaction import compact
-from titaninfra.rl.agent.config import CompactionConfig, PartialRolloutConfig
+from titaninfra.rl.agent.config import CompactionConfig as BaseCompactionConfig
+from titaninfra.rl.agent.config import PartialRolloutConfig
+from titaninfra.rl.agent.policy_compactor import CompactionConfig, compact_with_policy
 from titaninfra.rl.agent.trajectory import require_current_turn, validate_completion_versions, version_counts
 from titaninfra.rl.environments.function import (
     _coerce_reward,
@@ -120,8 +126,9 @@ class MessageRolloutConfig(BaseModel):
     max_turns: int = Field(default=2, strict=True, ge=1, le=8)
     timeout_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     max_context_tokens: int | None = Field(default=None, ge=1, strict=True)
-    compaction: CompactionConfig | None = None
+    compaction: CompactionConfig | BaseCompactionConfig | None = None
     partial_rollout: PartialRolloutConfig = PartialRolloutConfig()
+    turn_ledger: str | None = Field(default=None, min_length=1)
 
     @model_validator(mode="after")
     def _validate_budget(self) -> MessageRolloutConfig:
@@ -131,14 +138,29 @@ class MessageRolloutConfig(BaseModel):
 
 
 class LocalToolEnv:
-    """One strict JSON tool call followed by one final assistant answer."""
+    """One JSON call or native parallel batch, followed by a final answer.
+
+    Synchronous tools run in bounded threads for batches. Use SubprocessToolSandbox
+    for hard execution limits: cancelling a thread only stops waiting for it.
+    """
 
     def __init__(
         self,
         tool_name: str,
-        tool_fn: Callable[[Mapping[str, Any]], str],
+        tool_fn: Callable[[Mapping[str, Any]], str | Awaitable[str]],
         observation_prefix: str = "Observation:",
+        *,
+        max_parallel_tools: int = 4,
+        tool_timeout_seconds: float = 30.0,
     ) -> None:
+        if type(max_parallel_tools) is not int or max_parallel_tools < 1:
+            raise ValueError('max_parallel_tools must be a positive integer')
+        if (type(tool_timeout_seconds) not in (int, float) or not math.isfinite(tool_timeout_seconds)
+                or tool_timeout_seconds <= 0):
+            raise ValueError('tool_timeout_seconds must be finite and positive')
+        self._slots = asyncio.Semaphore(max_parallel_tools)
+        self._timeout = tool_timeout_seconds
+        self._pool = ThreadPoolExecutor(max_workers=max_parallel_tools)
         if not isinstance(tool_name, str) or not tool_name:
             raise ValueError("tool_name must be a nonempty string")
         if not callable(tool_fn):
@@ -159,6 +181,10 @@ class LocalToolEnv:
         self._step_count = 0
         return EnvInit(messages=self._messages)
 
+    async def resume_turn(self, sample: Sample, messages: tuple[Message, ...], index: int) -> None:
+        self._messages = messages
+        self._step_count = index
+
     async def step(self, assistant_message: Message) -> EnvStep:
         if self._closed:
             raise ValueError("environment is closed")
@@ -167,6 +193,25 @@ class LocalToolEnv:
         self._step_count += 1
         if self._step_count > 1:
             return EnvStep(done=True)
+
+        calls = [b for b in assistant_message.get('blocks', ()) if isinstance(b, ToolUseBlock)]
+        if calls:
+            if len({c.id for c in calls}) != len(calls) or any(not c.id for c in calls):
+                return EnvStep(done=True, status=RolloutStatus.ERROR_PARSE)
+            results = await asyncio.gather(*(self._call(c) for c in calls), return_exceptions=True)
+            messages = []
+            failed = False
+            for call, result in zip(calls, results, strict=True):
+                if isinstance(result, asyncio.CancelledError):
+                    raise result
+                if isinstance(result, BaseException):
+                    logger.error('tool infrastructure error: %s', call.id, exc_info=result)
+                    result = ToolResultBlock(call.id, 'tool infrastructure error', is_error=True)
+                    failed = True
+                messages.append({'role': 'tool', 'tool_call_id': call.id, 'blocks': [result]})
+            # RL prompt rendering requires a final user turn.
+            messages.append({'role': 'user', 'content': self._observation_prefix})
+            return EnvStep(tuple(messages), done=failed, status=RolloutStatus.ERROR_INFRA if failed else None)
 
         try:
             call = json.loads(assistant_message.get("content", ""))
@@ -181,6 +226,8 @@ class LocalToolEnv:
         try:
             with phase("tool.call", tool=self._tool_name, tool_calls=1):
                 result = self._tool_fn(arguments)
+                if inspect.isawaitable(result):
+                    result = await asyncio.wait_for(result, self._timeout)
         except ToolCallError:
             # The model's arguments were rejected by the tool: a model-negative
             # parse signal, not an infrastructure failure.
@@ -191,8 +238,30 @@ class LocalToolEnv:
         }
         return EnvStep(messages=(observation,))
 
+    async def _call(self, call: ToolUseBlock) -> ToolResultBlock:
+        async def invoke():
+            if call.name != self._tool_name or not isinstance(call.input, Mapping):
+                raise ToolCallError('invalid tool or arguments')
+            if inspect.iscoroutinefunction(self._tool_fn):
+                return await self._tool_fn(call.input)
+            value = await asyncio.get_running_loop().run_in_executor(self._pool, self._tool_fn, call.input)
+            return await value if inspect.isawaitable(value) else value
+
+        async with self._slots:
+            with phase('tool.call', tool=self._tool_name, tool_calls=1):
+                try:
+                    text = await asyncio.wait_for(invoke(), self._timeout)
+                except ToolCallError as exc:
+                    return ToolResultBlock(call.id, str(exc), is_error=True)
+                except asyncio.TimeoutError:
+                    return ToolResultBlock(call.id, 'tool timed out', is_error=True)
+                if not isinstance(text, str):
+                    raise TypeError('tool must return text')
+                return ToolResultBlock(call.id, text)
+
     async def close(self) -> None:
         self._closed = True
+        self._pool.shutdown(wait=False, cancel_futures=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,6 +269,16 @@ class MessageRollout(Rollout):
     """Carry explicit version admission across the rollout-to-trainer boundary."""
 
     partial_rollout: PartialRolloutConfig = PartialRolloutConfig()
+
+
+def _has_image_blocks(messages: Sequence[Mapping[str, Any]]) -> bool:
+    for message in messages:
+        blocks = message.get('blocks') or message.get('content')
+        if isinstance(blocks, (list, tuple)) and any(
+            isinstance(block, Mapping) and block.get('type') == 'image' for block in blocks
+        ):
+            return True
+    return False
 
 
 def _terminal_rollout(
@@ -228,6 +307,7 @@ async def run_message_rollout(
     policy_version: int,
     config: MessageRolloutConfig,
     prompt_token_ids: tuple[int, ...] | None = None,
+    images: tuple = (),
     summarize: Summarizer | None = None,
 ) -> Rollout:
     """Run at most ``config.max_turns`` assistant turns while preserving sampled token history.
@@ -240,20 +320,62 @@ async def run_message_rollout(
     failures carry no reward.
     """
 
+    ledger = None
+    boundary = None
+    previous = ()
+    if config.turn_ledger:
+        from titaninfra.rl.agent.ledger import TurnLedger
+
+        ledger = TurnLedger(config.turn_ledger)
+        ledger.plan(request_id_prefix, sample.sample_id, policy_version,
+                    latest_only=config.partial_rollout.mixed_version_policy == 'latest_only')
+        cached, previous, boundary, version = ledger.read(request_id_prefix)
+        if cached or version != policy_version:
+            await environment.close()
+            if version != policy_version:
+                ledger.exclude(request_id_prefix, 'policy version changed')
+                return _infra_failure(sample, policy_version)
+            if config.partial_rollout.mixed_version_policy == 'latest_only' and cached.status.is_trainable:
+                return MessageRollout(cached.sample_id, version, cached.status, cached.turns, cached.reward,
+                                      partial_rollout=config.partial_rollout)
+            return cached
+
     async def execute() -> Rollout:
         try:
             if not isinstance(request_id_prefix, str) or not request_id_prefix:
                 raise ValueError("request_id_prefix must be a nonempty string")
-            with phase("env.init"):
-                initialized = await environment.init(sample)
-            if not isinstance(initialized, EnvInit):
-                raise TypeError("environment.init must return EnvInit")
-            messages = initialized.messages
-            prompt_ids = (
-                tuple(prompt_token_ids)
-                if prompt_token_ids is not None
-                else renderer.render_prompt(messages)
-            )
+            if ledger and not boundary:
+                ledger.claim(request_id_prefix, 0, f'{request_id_prefix}-turn-0')
+            if boundary:
+                resume = getattr(environment, 'resume_turn', None)
+                if resume is None:
+                    ledger.exclude(request_id_prefix, 'environment cannot restore without replay')
+                    return _infra_failure(sample, policy_version)
+                messages = tuple(boundary['messages'])
+                await resume(sample, messages, len(previous))
+                prompt_ids = tuple(boundary['prompt_ids'])
+                prompt_images = ()
+            else:
+                with phase("env.init"):
+                    initialized = await environment.init(sample)
+                if not isinstance(initialized, EnvInit):
+                    raise TypeError("environment.init must return EnvInit")
+                messages = initialized.messages
+                prompt_images = images
+                if prompt_token_ids is not None:
+                    prompt_ids = tuple(prompt_token_ids)
+                elif (
+                    (images or _has_image_blocks(messages))
+                    and getattr(renderer, 'family', None) == 'kimi_vl'
+                    and hasattr(renderer, 'render')
+                ):
+                    rendered = renderer.render(messages, history=None)
+                    prompt_ids = rendered.token_ids
+                    prompt_images = getattr(rendered, 'multimodal', None) or ()
+                else:
+                    prompt_ids = renderer.render_prompt(messages)
+                if prompt_images and config.max_turns != 1:
+                    raise ValueError('image inputs require a single-turn message environment')
             for token_id in prompt_ids:
                 if isinstance(token_id, bool) or not isinstance(token_id, int):
                     raise ValueError(
@@ -268,17 +390,26 @@ async def run_message_rollout(
             epoch = 0
             salt = None
             budget = config.compaction
+            policy = budget.policy if isinstance(budget, CompactionConfig) and budget.policy.enabled else None
+            if policy and summarize is not None:
+                raise ValueError("policy compaction conflicts with a supplied summarizer")
             if summarize is not None and budget is None:
                 raise ValueError("summarize requires compaction")
             if budget is not None:
                 if not getattr(renderer, "family", None):
                     raise ValueError("compaction requires a family renderer")
-                if summarize is None:
+                if summarize is None and policy is None:
                     require_history(renderer.family, HistoryPolicy(keep_last_n=1), set())
                 else:
-                    require_history(renderer.family, HistoryPolicy(insert_summary=True), {"system_prefix"})
+                    summary_style(renderer.family)
 
-            for turn_index in range(config.max_turns):
+            if boundary:
+                turns.extend(previous)
+                starts = boundary['starts']
+                prefix_len, bridge_action = boundary['prefix_len'], BridgeAction(boundary['bridge_action'])
+                history, event = boundary['history'], boundary['event']
+                epoch, salt = boundary['epoch'], boundary['salt']
+            for turn_index in range(len(previous), config.max_turns):
                 if (
                     config.max_context_tokens is not None
                     and len(prompt_ids) > config.max_context_tokens
@@ -290,13 +421,21 @@ async def run_message_rollout(
                     )
                     return _terminal_rollout(sample, policy_version, status, turns)
 
+                key = f'{request_id_prefix}-turn-{turn_index}'
+                if ledger and turn_index:
+                    ledger.claim(request_id_prefix, turn_index, key)
                 completion = await generate_ids_fn(
-                    f"{request_id_prefix}-turn-{turn_index}",
+                    key,
                     prompt_ids,
                     **({"cache_salt": salt} if salt else {}),
+                    **({"images": prompt_images} if prompt_images else {}),
                 )
                 if not isinstance(completion, Completion):
                     raise TypeError("generate_ids_fn must return Completion")
+                if ledger and completion.request_id != key:
+                    raise ValueError('completion does not match turn idempotency key')
+                if event and (completion.cached_tokens or completion.cache_salt not in (None, salt)):
+                    raise ValueError('compaction cache boundary violated')
                 if config.partial_rollout.mixed_version_policy == "latest_only":
                     validate_completion_versions(completion)
                     if completion.policy_version > policy_version:
@@ -316,6 +455,7 @@ async def run_message_rollout(
                         prompt_prefix_len=prefix_len,
                         bridge_action=bridge_action,
                         compaction_event=event,
+                        images=prompt_images,
                     )
                 )
                 if completion.finish_reason != "stop":
@@ -334,6 +474,9 @@ async def run_message_rollout(
                     "role": "assistant",
                     "content": parsed.content,
                 }
+                blocks = getattr(getattr(parsed, 'message', None), 'blocks', ())
+                if any(isinstance(b, ToolUseBlock) for b in blocks):
+                    assistant_message['blocks'] = list(blocks)
                 try:
                     with phase("env.step", turn_index=turn_index):
                         step = await environment.step(assistant_message)
@@ -396,13 +539,21 @@ async def run_message_rollout(
                     )
                 if bridged.prompt is None:
                     raise RuntimeError("EXTEND bridge returned no prompt")
+                if getattr(bridged.prompt, 'multimodal', None):
+                    raise ValueError('image inputs require a single-turn message environment')
                 prompt_ids = bridged.prompt.token_ids
                 prefix_len = bridged.prefix_len
                 bridge_action = bridged.action
                 event = None
                 if budget is not None and len(prompt_ids) > budget.trigger_tokens:
                     result = None
-                    if epoch < budget.max_compactions:
+                    if epoch < budget.max_compactions and policy:
+                        result = await compact_with_policy(
+                            renderer, messages, tuple(starts), prompt_ids, budget, previous=history,
+                            generate=generate_ids_fn, request_id=f"{request_id_prefix}-summary-{epoch}",
+                            policy_version=policy_version, context_limit=config.max_context_tokens,
+                        )
+                    elif epoch < budget.max_compactions:
                         result = compact(
                             renderer, messages, tuple(starts), prompt_ids, budget.trigger_tokens,
                             previous=history, summarize=summarize,
@@ -417,6 +568,11 @@ async def run_message_rollout(
                     bridge_action = BridgeAction.FULL_RENDER
                     epoch += 1
                     salt = f"rl:{request_id_prefix}:v{policy_version}:seg-{epoch}"
+                if ledger:
+                    ledger.commit(request_id_prefix, turns[-1], boundary=dict(
+                        messages=messages, starts=starts, prompt_ids=prompt_ids, prefix_len=prefix_len,
+                        bridge_action=bridge_action, history=history, event=event, epoch=epoch, salt=salt,
+                    ))
 
             raise AssertionError("message rollout exhausted without a terminal state")
         finally:
@@ -446,8 +602,10 @@ async def run_message_rollout(
         observe_event(event="environment", timeout_count=1,
                       timeout_scope="inner_operation" if inner_timeout else "message_rollout_budget",
                       elapsed_seconds=time.monotonic() - started, status="timeout", unsynchronized=True)
+        if ledger:
+            ledger.exclude(request_id_prefix, 'timeout')
         return _infra_failure(sample, policy_version)
-    except ValueError:
+    except (ValueError, sqlite3.Error):
         raise
     except asyncio.CancelledError:
         raise
@@ -456,8 +614,13 @@ async def run_message_rollout(
             "message rollout hit an infra error (sample_id=%s)",
             sample.sample_id,
         )
+        if ledger:
+            ledger.exclude(request_id_prefix, 'infrastructure error')
         return _infra_failure(sample, policy_version)
 
+    if ledger and not rollout.status.is_trainable:
+        ledger.exclude(request_id_prefix, rollout.status.value, rollout.status)
+        return rollout
     if rollout.turns and config.partial_rollout.mixed_version_policy == "latest_only":
         require_current_turn(rollout.turns[-1].completion, policy_version)
         rollout = MessageRollout(
@@ -479,4 +642,6 @@ async def run_message_rollout(
         with phase("reward"):
             reward = _coerce_reward(reward_fn(sample, rollout.turns[-1].completion))
         rollout = dataclasses.replace(rollout, reward=reward)
+    if ledger:
+        ledger.commit(request_id_prefix, rollout.turns[-1], status=rollout.status, reward=rollout.reward)
     return rollout

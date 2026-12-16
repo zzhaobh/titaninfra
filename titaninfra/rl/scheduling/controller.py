@@ -56,6 +56,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field, is_dataclass, replace
 from enum import Enum
@@ -163,6 +164,7 @@ class StepResult:
     rewards: Mapping[str, tuple[float, ...]] = field(default_factory=dict)
     weight_verification: WeightVerification | None = None
     probe: Completion | tuple[Completion, ...] | None = None
+    phase_seconds: dict[str, float] | None = field(default=None, compare=False, kw_only=True)
     rollout_metrics: dict | None = None
     rollout_groups: tuple[RolloutGroup, ...] | None = None
     training_metrics: dict | None = None
@@ -188,6 +190,15 @@ class _BatchSelection:
     admitted: tuple[RolloutGroup, ...]
     accepted: int
     excluded: int
+
+
+def _environment_seconds(intervals: Sequence[tuple[float, float]]) -> float:
+    """Union of sibling waits on the single host's shared monotonic clock."""
+    total = previous_end = 0.0
+    for start, end in sorted(intervals):
+        total += max(0.0, end - max(start, previous_end))
+        previous_end = max(previous_end, end)
+    return total
 
 
 def _describe(exc: BaseException) -> str:
@@ -430,6 +441,7 @@ class SyncController:
         self._step_serial = _initial_int(state, "step_serial")
         self._diagnostic_serial = 0
         self._totals = _initial_totals(state)
+        self._turn_ledger = state.get('turn_ledger')
         self._max_concurrent_rollout_groups = max_concurrent_rollout_groups
         self._schedule = schedule
         self._failed = False
@@ -452,6 +464,7 @@ class SyncController:
         self._ensure_usable()
         sample_list = self._validate_samples(samples)
         total = self._algorithm.group_size * self._algorithm.num_prompts_per_step
+        started = time.monotonic()
         try:
             groups = await self._rollout_groups(sample_list)
         except asyncio.CancelledError:
@@ -470,6 +483,7 @@ class SyncController:
         return await self._commit_groups(
             groups,
             num_new_samples=len(sample_list),
+            rollout_window=(started, time.monotonic()),
             force_checkpoint=force_checkpoint,
             include_groups=include_groups,
         )
@@ -773,6 +787,8 @@ class SyncController:
             "weight_receipt": _checkpoint_record(receipt),
             "weight_verification": _checkpoint_record(verification),
         }
+        if self._turn_ledger is not None:
+            state['turn_ledger'] = self._turn_ledger
         if force_checkpoint:
             await self._persist_barrier(
                 state, optimizer_updated=optimizer_updated, force=True
@@ -832,7 +848,21 @@ class SyncController:
         num_new_samples: int = 0,
         force_checkpoint: bool = False,
         include_groups: bool = False,
+        rollout_window: tuple[float, float] | None = None,
     ) -> StepResult:
+        now = time.monotonic()
+        started, rollout_end = rollout_window or (now, now)
+        phases = {
+            "rollout": rollout_end - started,
+            "environment": _environment_seconds([i for group in groups for i in group.environment_intervals]),
+            "train": 0.0,
+            "weight_sync": 0.0,
+        }
+
+        def finish() -> dict[str, float]:
+            end = time.monotonic()
+            return dict(phases, checkpoint=end - save_start, total_step=end - started)
+
         selection = self._classify(groups)
         rewards = _record_rewards(groups)
         candidate_cursor = self._data_cursor + num_new_samples
@@ -845,6 +875,7 @@ class SyncController:
             # A vacuous step has no optimizer/weight work, but its consumed
             # samples still advance the durable cursor. Existing checkpoints
             # update only the small sidecar instead of rewriting the model.
+            save_start = time.monotonic()
             try:
                 await self._save_barrier(
                     version=self._version,
@@ -884,6 +915,7 @@ class SyncController:
                     False,
                     None,
                     rewards,
+                    phase_seconds=finish(),
                 ),
                 groups,
                 include_groups=include_groups,
@@ -910,6 +942,7 @@ class SyncController:
             new_version: int | None = None
             receipt: Any = None
             for phase in weight_swap_phases(self._schedule):
+                phase_start = time.monotonic()
                 if phase == "train":
                     new_version, training_metrics = await self._train_admitted(selection.admitted)
                 elif phase == "pause":
@@ -936,8 +969,18 @@ class SyncController:
                     await self._generator_service.complete_wakeup()
                 else:
                     raise RuntimeError(f"unknown weight-swap phase: {phase!r}")
+                phases[phase] = time.monotonic() - phase_start
+                if phase != "train":
+                    phases["weight_sync"] += phases[phase]
+            for key, seconds in (getattr(receipt, "timings", None) or {}).items():
+                if key.endswith("_s"):
+                    phases[f"publish/{key[:-2]}"] = seconds
+            verify_start = time.monotonic()
             verification = await self._generator_service.verify_and_resume(new_version, receipt)
+            phases["verify_and_resume"] = time.monotonic() - verify_start
+            phases["weight_sync"] += phases["verify_and_resume"]
             probe = await self._generator_service.probe(new_version)
+            save_start = time.monotonic()
             await self._save_barrier(
                 version=new_version,
                 data_cursor=candidate_cursor,
@@ -992,6 +1035,7 @@ class SyncController:
                 rewards,
                 verification,
                 probe,
+                phase_seconds=finish(),
                 training_metrics=training_metrics,
                 weight_ulp_metrics=weight_ulp_metrics,
             ),

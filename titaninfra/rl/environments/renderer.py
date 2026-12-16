@@ -7,7 +7,9 @@ the returned prompt ids are the segment encoder's vLLM-aligned wire tokens
 trailer), byte-identical to what the inference framework appends at
 generation time. Downstream rollout code must treat them as opaque — they
 are handed to the generator and stored on ``Turn.prompt_token_ids``
-verbatim, never re-tokenized from message text.
+verbatim, never re-tokenized from message text. For images these are
+expanded model inputs: the native client contracts each placeholder run
+for vLLM and verifies the server's expansion against the original ids.
 
 ``stop_token_ids`` projects the family stop policy whose single source of
 truth is ``titaninfra.data.sft.encoders.kimi_vl.kimi_stop_policy``
@@ -20,7 +22,7 @@ on the policy; the vLLM client merges the policy into
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from titaninfra.data.sft.encoders.kimi_vl import kimi_stop_policy
@@ -109,6 +111,12 @@ class FamilyMessageRenderer:
         return self._stop_policy
 
     def render(self, messages: Sequence[Mapping[str, Any]], *, history: HistoryWindow | None = None) -> RenderedPrompt:
+        for message in messages:
+            blocks = message.get('blocks') or message.get('content')
+            if isinstance(blocks, (list, tuple)) and any(
+                isinstance(block, Mapping) and block.get('type') == 'image' for block in blocks
+            ):
+                raise ValueError('RL image inputs require the Kimi-VL renderer')
         return render_prompt({"messages": [dict(m) for m in messages]}, self._tokenizer,
                              family=self.family, history=history)
 
@@ -191,8 +199,15 @@ class KimiVLRenderer(FamilyMessageRenderer):
         self, messages: Sequence[Mapping[str, Any]], *, history: HistoryWindow | None = None,
     ) -> RenderedPrompt:
         """Full prompt view: ids, stop policy, spans and receipt."""
+        from titaninfra.rl.vision import placeholder_ranges, prepare_images
+
         sample_json = {"messages": [dict(message) for message in messages]}
-        return render_prompt(sample_json, self._tokenizer, family=self.family, history=history)
+        images = prepare_images(sample_json["messages"])
+        prompt = render_prompt(sample_json, self._tokenizer, family=self.family, history=history)
+        if not images:
+            return prompt
+        placeholder_ranges(prompt.token_ids, images)
+        return replace(prompt, multimodal=images)
 
     def render_prompt(self, messages: Sequence[Mapping[str, Any]]) -> tuple[int, ...]:
         """Return the prompt token ids for ``messages`` as a tuple."""

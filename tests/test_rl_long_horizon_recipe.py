@@ -102,3 +102,29 @@ def test_stale_cache_rejected():
     request = dict(salt="rl:r:v0:seg-1", event={"tokens_after": 2}, spans=[[0, 1, 0]], cached_tokens=1)
     with pytest.raises(ValueError, match="cache hit"):
         check_request(request, request.copy())
+
+
+@pytest.mark.parametrize("corruption", ["stale_mask", "stale_adv", "current_mask", "denominator", "all_stale", None])
+def test_latest_only_evidence(corruption):
+    from internal.scripts.gpu_tests.rl.partial_latest_only_live import verify_masks
+
+    mask = [False, corruption == "stale_mask", False, corruption != "current_mask"]
+    advantages = [0, int(corruption == "stale_adv"), 0, 1]
+    spans = [(1, 2, 0), (3, 4, int(corruption != "all_stale"))]
+    if corruption:
+        with pytest.raises(ValueError):
+            verify_masks(spans, 1, mask, advantages, 1, 1 + int(corruption == "denominator"))
+    else:
+        assert verify_masks(spans, 1, mask, advantages, 1, 1) == (1, 1)
+
+
+def test_curriculum_recipe(tmp_path):
+    from internal.scripts.gpu_tests.rl.long_horizon_agent_live import recipe, task
+
+    config = recipe(tmp_path, 16)
+    training = list(task.dataset(**config.environment.dataset_kwargs))
+    held = list(task.dataset(**config.evaluation.dataset_kwargs))
+    assert [s.metadata["level"] for s in training] == [1, 2, 2, 3]
+    assert all(a.messages != b.messages for a in training for b in held)
+    assert config.environment.compaction and config.evaluation.seed == 0
+    assert config.algorithm.num_loss_chunks == 8
