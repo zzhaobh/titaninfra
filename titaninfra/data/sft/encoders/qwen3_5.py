@@ -1,6 +1,6 @@
 """Qwen3.5 (Qwen3-VL) SFT encoder — qwen3 text logic + vision (ImageBlock).
 
-qwen3_5 is the ONLY titaninfra SFT family with vision support. It reuses every text
+qwen3_5 reuses every text
 behavior of Qwen3Encoder and only overrides user-turn emission to interleave IMAGE
 segments before the user text. Image tokens (vision_start + N×image_pad + vision_end)
 are expanded by the Assembler and carry label=-100 (SegKind.IMAGE base_mask=0).

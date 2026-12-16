@@ -1,0 +1,219 @@
+import json
+
+from titaninfra.data.schema import (
+    ImageBlock,
+    InvalidSampleError,
+    TextBlock,
+    ThinkingBlock,
+    ToolResultBlock,
+    ToolUseBlock,
+)
+from titaninfra.data.sft.assembler import assemble
+from titaninfra.data.sft.encoders import register
+from titaninfra.data.sft.message_converter import to_ir_messages
+from titaninfra.data.sft.normalize import from_sft_sample
+from titaninfra.data.sft.segment import SegKind, Segment, TokenClass
+from titaninfra.data.sft.types import NormalizedSample
+from titaninfra.data.templates.definition import _INKLING2
+
+SUPPORTED_BLOCKS = frozenset({ImageBlock, TextBlock, ThinkingBlock, ToolResultBlock, ToolUseBlock})
+SUPPORTED_FEATURES = frozenset(
+    {
+        "system",
+        "multi_turn",
+        "tools_declaration",
+        "tool_call",
+        "tool_result",
+        "parallel_tool_calls",
+        "thinking_current_turn",
+        "thinking_history",
+        "thinking_intent_mode",
+        "thinking_intent_effort",
+        "history_policy_drop",
+        "image",
+        "loss_weight_per_block",
+        "loss_weight_per_message",
+        "type_overrides",
+    }
+)
+_EFFORT = {"none": 0, "minimal": 0.1, "low": 0.2, "medium": 0.7, "high": 0.9, "xhigh": 0.99, "max": 0.99}
+_ROLE = {
+    "user": "<|message_user|>",
+    "assistant": "<|message_model|>",
+    "system": "<|message_system|>",
+    "tool": "<|message_tool|>",
+}
+_END = "<|end_message|>"
+
+
+def _effort(intent):
+    value = intent.effort if intent else None
+    if value is None:
+        value = 0.9
+    if isinstance(value, str):
+        value = _EFFORT.get(value.strip())
+    if type(value) not in (int, float) or not 0 <= value <= 0.99:
+        raise InvalidSampleError("reasoning_effort must be a known name or in [0, 0.99]")
+    return 0 if intent and intent.mode == "off" else value or 0
+
+
+def tool_spec(tool: dict) -> dict:
+    if not isinstance(tool, dict) or not isinstance(tool.get("function", tool), dict):
+        raise InvalidSampleError("invalid tool definition")
+    fn = tool.get("function", tool)
+    if not isinstance(fn.get("name"), str) or not fn["name"]:
+        raise InvalidSampleError("missing tool name")
+    return {
+        "name": fn["name"],
+        "description": fn.get("description") or "",
+        "parameters": fn.get("parameters", fn.get("input_schema")) or {},
+        "type": tool.get("type") or "function",
+    }
+
+
+def _json(obj, *, sort=False):
+    try:
+        return json.dumps(obj, sort_keys=sort, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    except (ValueError, TypeError) as exc:
+        raise InvalidSampleError(f"invalid tool JSON: {exc}") from exc
+
+
+def _system(content, kind=SegKind.SYSTEM):
+    return Segment(_ROLE["system"] + content + _END, None, kind, "system", False, TokenClass.METADATA)
+
+
+@register("inkling2_loop")
+class Inkling2Encoder:
+    name = "inkling2_loop"
+
+    def __init__(self, tokenizer):
+        self.tokenizer = tokenizer
+
+    def encode_segments(self, sample: NormalizedSample, *, type_overrides=None) -> list[Segment]:
+        overrides = type_overrides or {}
+        segments = []
+        if sample.tools:
+            specs = [tool_spec(tool) for tool in sample.tools]
+            segments.append(_system("tool_declare<|content_xml|>" + _json(specs, sort=True), SegKind.TOOLS_HEADER))
+        if sample.system:
+            segments.append(_system("<|content_text|>" + sample.system))
+        effort = _system(f"<|content_text|>Thinking effort level: {_effort(sample.thinking_intent)}")
+        calls = {}
+        for i, msg in enumerate(sample.messages):
+            role = msg.role
+            if role not in _ROLE:
+                raise InvalidSampleError(f"unsupported role: {role}")
+            if role != "system" and effort is not None:
+                segments.append(effort)
+                effort = None
+            assistant = role == "assistant"
+            header = _ROLE[role] + (msg.name or "" if assistant else "")
+            blocks = sorted(
+                msg.blocks, key=lambda b: -1 if isinstance(b, ThinkingBlock) else int(isinstance(b, ToolUseBlock))
+            )
+            for block in blocks:
+                if role == "tool":
+                    ref = block.tool_use_id if isinstance(block, ToolResultBlock) else msg.tool_call_id
+                    header = _ROLE[role] + (msg.name or calls.get(ref, ""))
+                if isinstance(block, ImageBlock):
+                    if role not in ("tool", "user"):
+                        raise InvalidSampleError("images require user or tool role")
+                    segments.append(
+                        Segment(
+                            None,
+                            None,
+                            SegKind.IMAGE,
+                            role,
+                            False,
+                            TokenClass.METADATA,
+                            i,
+                            image_source=block.source,
+                            image_parts=(header + "<|content_image|>", _INKLING2.image_token, _END),
+                        )
+                    )
+                    continue
+                if isinstance(block, ToolUseBlock):
+                    if (
+                        not assistant
+                        or not isinstance(block.name, str)
+                        or not block.name
+                        or (msg.name and msg.name != block.name)
+                    ):
+                        raise InvalidSampleError("invalid tool call name or assistant name mismatch")
+                    if not isinstance(block.input, dict):
+                        raise InvalidSampleError("tool call arguments must be an object")
+                    if block.id:
+                        calls[block.id] = block.name
+                    args = dict(sorted(block.input.items()))
+                    text = (
+                        _ROLE[role]
+                        + block.name
+                        + "<|content_invoke_tool_json|>"
+                        + _json({"name": block.name, "args": args})
+                    )
+                    kind, tag = SegKind.TOOL_CALL, "tool_use"
+                elif isinstance(block, ThinkingBlock):
+                    text = header + "<|content_thinking|>" + block.text
+                    kind, tag = SegKind.THINKING, "thinking"
+                else:
+                    text = header + "<|content_text|>" + block.text
+                    kind, tag = SegKind.CONTENT, "text"
+                scale = msg.weight * (block.weight if block.weight is not None else overrides.get(tag, 1.0))
+                target = isinstance(block, ToolUseBlock) or bool(block.text)
+                segments.append(
+                    Segment(text + _END, None, kind, role, assistant, TokenClass.DECODED, i, scale, has_target=target)
+                )
+            if assistant:
+                segments.append(
+                    Segment(
+                        _INKLING2.eos_token,
+                        None,
+                        SegKind.STOP_MARKER,
+                        role,
+                        True,
+                        TokenClass.PROTOCOL,
+                        i,
+                        msg.weight,
+                        has_target=False,
+                    )
+                )
+        if effort is not None:
+            segments.append(effort)
+        return segments
+
+    def encode(
+        self,
+        sample,
+        *,
+        max_length=None,
+        loss_config=None,
+        truncate_at_last_segment=False,
+        decoded_images=None,
+        spatial_merge_size=None,
+    ):
+        segments = self.encode_segments(sample, type_overrides=(loss_config or {}).get("type_overrides"))
+        if not any(s.has_target and s.loss_scale > 0 for s in segments):
+            raise InvalidSampleError("inkling2_loop: no supervised target")
+        return assemble(
+            segments,
+            self.tokenizer,
+            max_length=max_length,
+            decoded_images=decoded_images,
+            reserved_image_id=200054,
+            truncate_at_last_segment=truncate_at_last_segment,
+        )
+
+
+def render_turns(messages, tools, effort, default_system):
+    sample = from_sft_sample(
+        {
+            "messages": to_ir_messages(messages, family=Inkling2Encoder.name),
+            "tools": tools,
+            "system": None if any(m["role"] == "system" for m in messages) else default_system,
+            "thinking_intent": {"effort": effort},
+        }
+    )
+    return [
+        ("".join(s.image_parts) if s.image_parts else s.text, bool(s.loss_scale))
+        for s in Inkling2Encoder(None).encode_segments(sample)
+    ]

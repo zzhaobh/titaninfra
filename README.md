@@ -321,6 +321,7 @@ claim that every parallel/kernel combination is validated for every family.
 | **Gemma4** | Sliding/full hybrid attention, parallel MLP+MoE, GELU experts, and weight tying. |
 | **Qwen3.5** | GatedDeltaNet/full-attention hybrid decoder, vision encoder, MRoPE, and multimodal training. |
 | **Kimi-VL** | MoonViT vision tower + projector + DeepSeek-V3 language tower. |
+| **[Inkling 2 Mini](docs/en/training.md#inkling-2-mini)** | `inkling2_loop/Mini`: three shared-core passes, 128 experts with top-8 routing, text pretraining and text/image SFT. |
 | **TorchTitan fallback** | Additional families such as Llama4 and Kimi K2.7/Kimi-VL through upstream registries. |
 
 ## Custom GPU kernels
@@ -523,7 +524,7 @@ from titaninfra import (
 ## Current scope and future direction
 
 - **Available:** Pretrain, SFT, CPT, native RL (synchronous GRPO and critic-free PPO with single-turn or bounded multi-turn environments, on-policy DCP-save and age-one pipeline schedules, instruction-following and task gyms — pinned `kimi_k2_7/Kimi-VL-A3B` matrix, see the [RL guide](docs/en/rl.md)), text/message streams, MDS conversion, DCP/HF conversion, FSDP2/TP/CP/EP configurations, monitoring, and checkpoint resume.
-- **Model registry:** Qwen3, Qwen2.5, Llama3, DeepSeek V3/V4, GPT-OSS, Gemma4, Qwen3.5, and Kimi-VL configurations, with TorchTitan fallback for additional families.
+- **Model registry:** Qwen3, Qwen2.5, Llama3, DeepSeek V3/V4, GPT-OSS, Gemma4, Qwen3.5, Kimi-VL, and Inkling 2 Mini configurations, with TorchTitan fallback for additional families.
 - **Not in this release:** Pipeline Parallelism is outside the current supported scope. For RL: actor-critic PPO (GAE/value models), multi-turn expert replay, prefill/decode disaggregation, policy age beyond the bounded age-one schedule, and models or optimizers outside the RL support matrix are not included.
 
 ## Documentation

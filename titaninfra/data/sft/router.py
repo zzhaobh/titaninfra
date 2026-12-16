@@ -15,7 +15,9 @@ from titaninfra.data.sft.types import NormalizedSample
 
 
 def route(sample: NormalizedSample, family: str) -> str:
-    del sample
+    intent = sample.thinking_intent
+    if family != "inkling2_loop" and intent is not None and intent.effort not in (None, "low", "medium", "high"):
+        raise ValueError(f"invalid effort for {family}: {intent.effort!r}")
     return family
 
 

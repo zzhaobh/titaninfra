@@ -114,6 +114,11 @@ def get_encoder(encoder_name: str, tokenizer) -> SFTEncoder:
 
         return _REGISTRY["qwen3"](tokenizer)
 
+    if encoder_name == "inkling2_loop":
+        from titaninfra.data.sft.encoders.inkling2_loop import Inkling2Encoder
+
+        return Inkling2Encoder(tokenizer)
+
     if encoder_name == "qwen3_5":
         from titaninfra.data.sft.encoders import qwen3_5 as _qwen3_5  # noqa: F401
 
@@ -155,7 +160,7 @@ def get_encoder(encoder_name: str, tokenizer) -> SFTEncoder:
         return _REGISTRY["kimi_vl"](tokenizer)
 
     available = sorted({
-        *_REGISTRY, "qwen3", "qwen3_5", "qwen2_5", "llama3", "gemma4",
+        *_REGISTRY, "inkling2_loop", "qwen3", "qwen3_5", "qwen2_5", "llama3", "gemma4",
         "deepseek_v3", "deepseek_v4", "gpt_oss", "kimi_vl",
     })
     raise ValueError(

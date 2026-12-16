@@ -80,6 +80,10 @@ def test_stop_parser_rejects_empty_and_missing_stop_without_mutation(family_toke
     else:
         with pytest.raises(ValueError):
             parse_completion(nonterminal, finish_reason="stop", tokenizer=tokenizer, family=family)
+    if family == "deepseek_v4":
+        with pytest.raises(ValueError, match="Missing </think>"):
+            parse_completion([*nonterminal, stop_ids[0]], finish_reason="stop", tokenizer=tokenizer, family=family)
+        nonterminal = tokenizer.encode("</think>x", add_special_tokens=False)
     valid_ids = [*nonterminal, stop_ids[0]]
     original = list(valid_ids)
     parse_completion(valid_ids, finish_reason="stop", tokenizer=tokenizer, family=family)

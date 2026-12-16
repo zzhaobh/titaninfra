@@ -52,7 +52,7 @@ class UrllibTransport:
     def __init__(self, base_url: str, timeout_seconds: float):
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout_seconds
-        self._active_sockets: dict[tuple[str, str, str], set[http.client.HTTPConnection]] = {}
+        self._active_sockets: dict[object, http.client.HTTPConnection] = {}
         self._socket_lock = threading.Lock()
 
     async def request(
@@ -63,23 +63,29 @@ class UrllibTransport:
         json_body: Mapping[str, Any] | None = None,
         query: Mapping[str, str] | None = None,
     ) -> HttpResponse:
-        task = asyncio.create_task(asyncio.to_thread(self._request, method, path, json_body, query))
+        token = object()
+        task = asyncio.create_task(asyncio.to_thread(self._request, method, path, json_body, query, token))
         try:
             return await task
         except asyncio.CancelledError:
-            if path == "/inference/v1/generate":
-                self.close_request("POST", path)
+            self.close_request(token)
             raise
 
-    def close_request(self, method: str, path: str) -> None:
-        key = (method, path, self._base_url)
+    def close_request(self, token: object) -> None:
         with self._socket_lock:
-            sockets = tuple(self._active_sockets.get(key, ()))
-        for active_socket in sockets:
+            active = self._active_sockets.get(token)
+        if active is None:
+            return
+        try:
+            sock = active.sock
+            if sock is not None:
+                sock.shutdown(socket.SHUT_RDWR)
+        except (OSError, http.client.HTTPException):
+            pass
+        finally:
             try:
-                active_socket.sock.shutdown(socket.SHUT_RDWR)
-                active_socket.close()
-            except OSError:
+                active.close()
+            except (OSError, http.client.HTTPException):
                 pass
 
     def _request(
@@ -88,6 +94,7 @@ class UrllibTransport:
         path: str,
         json_body: Mapping[str, Any] | None,
         query: Mapping[str, str] | None,
+        token: object,
     ) -> HttpResponse:
         url = f"{self._base_url}{path}"
         if query:
@@ -97,12 +104,11 @@ class UrllibTransport:
         if json_body is not None:
             data = json.dumps(json_body).encode("utf-8")
             headers["Content-Type"] = "application/json"
-        key = (method, path, self._base_url)
         connection = http.client.HTTPConnection if url.startswith("http://") else http.client.HTTPSConnection
         request_host = urllib.parse.urlsplit(url)
         active = connection(request_host.hostname, request_host.port, timeout=self._timeout)
         with self._socket_lock:
-            self._active_sockets.setdefault(key, set()).add(active)
+            self._active_sockets[token] = active
         try:
             target = urllib.parse.urlunsplit(("", "", request_host.path or "/", request_host.query, ""))
             active.request(method, target, body=data, headers=headers)
@@ -120,11 +126,7 @@ class UrllibTransport:
             raise VLLMTransportError(f"{method} {url} failed: {exc}") from exc
         finally:
             with self._socket_lock:
-                active_socket = self._active_sockets.get(key)
-                if active_socket is not None:
-                    active_socket.discard(active)
-                    if not active_socket:
-                        self._active_sockets.pop(key, None)
+                self._active_sockets.pop(token, None)
             active.close()
 
 

@@ -90,6 +90,8 @@ class NormalizedMessage:
     task: str | None = None
     blocks: tuple = ()  # type: ignore[type-arg]
     turn_role: Literal["current", "history", "summary"] = "current"
+    name: str | None = None
+    tool_call_id: str | None = None
 
     def __post_init__(self) -> None:
         if not 0.0 <= self.weight <= 1.0:
@@ -109,12 +111,12 @@ class NormalizedThinkingIntent:
 
     Both sub-fields are independently optional. ``mode`` is the on/off
     switch (all thinking-capable families honor it); ``effort`` is the
-    depth dial (only gpt_oss has a wire-level field for it — other
+    depth dial (gpt_oss and inkling2_loop support it — other
     families warn-loud and ignore via the dispatch capability check).
     """
 
     mode: str | None = None
-    effort: str | None = None
+    effort: str | float | None = None
 
 
 @dataclass(frozen=True)

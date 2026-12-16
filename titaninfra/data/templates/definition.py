@@ -247,10 +247,20 @@ _DEEPSEEK_V4 = ChatTemplate(
 )
 
 
-# Built-in template instances exported to the registry.
+_INKLING2 = ChatTemplate(
+    name="inkling2_loop",
+    system_role=Role("<|message_system|><|content_text|>", "<|end_message|>"),
+    user_role=Role("<|message_user|><|content_text|>", "<|end_message|>"),
+    assistant_role=Role("<|message_model|><|content_text|>", "<|end_message|><|content_model_end_sampling|>"),
+    tool_role=Role("<|message_tool|><|content_text|>", "<|end_message|>"),
+    eos_token="<|content_model_end_sampling|>",
+    stop_words=("<|content_model_end_sampling|>",),
+    image_token="<|unused_200054|>",
+    thought_words=("<|content_thinking|>", "<|end_message|>"),
+)
 
-# All builtin template instances
 BUILTIN_TEMPLATES = [
+    _INKLING2,
     _CHATML,
     _QWEN3,
     _QWEN2_5,

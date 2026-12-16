@@ -139,15 +139,14 @@ must match a prior `ToolUseBlock.id`.
 ```json
 {
   "type": "image",
-  "source": {"type": "path", "data": "/data/example.jpg"},
+  "source": {"type": "base64", "data": "<base64-encoded image>"},
   "weight": null
 }
 ```
 
-An image reference. Sources can be path, bytes, base64, or a supported PIL-like
-object in internal processing paths. Image tokens are masked and are not treated
-as text to be generated. Current public native image support is family-specific,
-with Qwen3.5 as the VLM path.
+SFT accepts `base64` or `bytes` sources. Use base64 in JSONL. Qwen3.5 and
+Inkling 2 Mini support masked user images. Mini also supports tool images
+with a single unambiguous call ID and separate responses to parallel calls.
 
 ### `HistorySummaryBlock`
 
@@ -235,7 +234,7 @@ does not pad samples. FlexAttention document masks are derived downstream from
 | Field | Values | Semantics |
 |---|---|---|
 | `mode` | `on`, `off`, or omitted | Enable/disable the sample's reasoning branch, where the family supports it. |
-| `effort` | `low`, `medium`, `high`, or omitted | Reasoning-depth dial. **Only GPT-OSS currently consumes it.** Other families warn and ignore it. |
+| `effort` | `low`, `medium`, `high`, or omitted; Mini also accepts `none`, `minimal`, `xhigh`, `max` and numbers in `[0, 0.99]` | GPT-OSS and Inkling 2 Mini render a reasoning-depth prompt. Other families warn and ignore the standard values. |
 
 The intent is sample-wide, not per-message. This matches the inference model of
 choosing the next response's reasoning behavior rather than editing historical
@@ -327,7 +326,7 @@ MDS.
 
 ## 8. Native encoder families and capability boundaries
 
-All nine encoders declare text, system, multi-turn, message weights and `FEATURE_HISTORY_POLICY_DROP`. Y = declared, — = undeclared. Tools includes declaration, call and result. Thinking covers current/history and mode; only `gpt_oss` declares effort. All families implement `stop_policy` and ID-level `parse_completion`.
+All ten SFT encoders declare text, system, multi-turn, message weights and `FEATURE_HISTORY_POLICY_DROP`. Y = declared, — = undeclared. Tools includes declaration, call and result. Thinking covers current/history and mode. `gpt_oss` and `inkling2_loop` declare effort. The stop/parser column covers the nine families with RL message support.
 
 | Family | Tools | Parallel | Thinking | Image | History | Summary block/style | Stop/parser |
 |---|---|---|---|---|---|---|---|
@@ -340,9 +339,12 @@ All nine encoders declare text, system, multi-turn, message weights and `FEATURE
 | `gpt_oss` | Y | Y | Y | — | drop | — | Y |
 | `gemma4` | Y | Y | Y | — | drop | — | Y |
 | `kimi_vl` | — | — | — | — | drop | — | Y |
+| `inkling2_loop` | Y | Y | Y | Y | drop | — | — |
+
+[Inkling 2 Mini](training.md#inkling-2-mini) uses native message encoding for text and image SFT. `mode="off"` renders effort 0; the default is 0.9. Each assistant turn has one supervised EOS. Image positions and padding are masked. The fixed three-pass network runs independently of effort.
 
 Only DeepSeek V4 declares `FEATURE_HISTORY_SUMMARY_BLOCK` and
-`FEATURE_HISTORY_SUMMARY_LATEST_REMINDER`; the other eight reject summary blocks
+`FEATURE_HISTORY_SUMMARY_LATEST_REMINDER`; the other nine reject summary blocks
 and styles. No family supports per-type summarize or `system_prefix` / `ephemeral_block`.
 `require_normalized_history` validates policy capabilities after normalization in
 both SFT dispatch and RL prompt construction. Unsupported blocks produce
@@ -528,7 +530,7 @@ Do not bypass these checks by rendering a string outside the native pipeline.
 }
 ```
 
-`effort` has an effect only for GPT-OSS in the current release.
+`effort` controls the GPT-OSS and Inkling 2 Mini reasoning prompts. All nine RL-capable families reject Mini-only effort values in both SFT and RL prompts.
 
 ### Tool loop
 

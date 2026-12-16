@@ -5,6 +5,7 @@ from titaninfra.data.templates.registry import get_template
 
 # Family name to registered template name.
 _FAMILY_TO_TEMPLATE = {
+    "inkling2_loop": "inkling2_loop",
     "qwen3": "qwen3",
     "qwen2": "qwen3",
     "llama3": "llama3",

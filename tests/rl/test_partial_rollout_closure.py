@@ -131,6 +131,147 @@ def test_audit_counts_only_no_mixed_training_documents():
             rollout_to_training_documents(Rollout("s", 2, RolloutStatus.COMPLETED, view), 1, group_index=0, rollout_index=0)
 
 
+def test_close_request_tolerates_unconnected_socket():
+    import http.client
+
+    from titaninfra.rl.backends.vllm.http import UrllibTransport
+
+    transport = UrllibTransport("http://127.0.0.1:9", timeout_seconds=1.0)
+    conn = http.client.HTTPConnection("127.0.0.1", 9, timeout=1.0)
+    assert conn.sock is None
+    token = object()
+    transport._active_sockets[token] = conn
+    transport.close_request(token)
+    assert conn.sock is None
+
+
+def test_cancelling_one_generate_does_not_close_concurrent_sibling():
+    import json as _json
+
+    from titaninfra.rl.types import TokenProvenance
+
+    async def scenario():
+        both_started = asyncio.Event()
+        release_sibling = asyncio.Event()
+        started_count = 0
+
+        async def serve(reader, writer):
+            nonlocal started_count
+            try:
+                headers = await reader.readuntil(b"\r\n\r\n")
+                path = headers.split(b"\r\n", 1)[0].split()[1].decode()
+                length = headers.lower().split(b"content-length: ")[1].splitlines()[0]
+                body = _json.loads(await reader.readexactly(int(length)))
+                if path == "/inference/v1/abort_requests":
+                    payload = b"{}"
+                else:
+                    started_count += 1
+                    if started_count == 2:
+                        both_started.set()
+                    if body["request_id"] == "sibling":
+                        await release_sibling.wait()
+                        payload = _json.dumps({
+                            "request_id": "sibling",
+                            "choices": [{
+                                "token_ids": [7, 163586],
+                                "finish_reason": "stop",
+                                "stop_reason": 163586,
+                                "logprobs": {"content": [
+                                    {"token_id": 7, "logprob": -0.1},
+                                    {"token_id": 163586, "logprob": -0.2},
+                                ]},
+                            }],
+                        }).encode()
+                    else:
+                        if not await reader.read():
+                            return
+                        payload = b"{}"
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    + f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n".encode()
+                    + payload
+                )
+                await writer.drain()
+            except (asyncio.IncompleteReadError, ConnectionResetError):
+                pass
+            finally:
+                writer.close()
+
+        async with await asyncio.start_server(serve, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            client = VLLMGenerateClient(
+                VLLMConfig(base_url=f"http://127.0.0.1:{port}", request_timeout_seconds=5),
+                detokenize=_detokenize,
+            )
+            cancelled = asyncio.create_task(client.generate("cancelled", (1, 2)))
+            sibling = asyncio.create_task(client.generate("sibling", (1, 2)))
+            await asyncio.wait_for(both_started.wait(), 1)
+            cancelled.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await cancelled
+            release_sibling.set()
+            result = await asyncio.wait_for(sibling, 2)
+            assert result.finish_reason == "stop" and result.token_ids == (7, 163586)
+            assert result.provenance is TokenProvenance.BEHAVIOR
+            assert client._transport._active_sockets == {}
+
+    asyncio.run(scenario())
+
+
+def test_cancelled_generate_consumes_inner_transport_error():
+    import gc
+
+    async def scenario():
+        started = asyncio.Event()
+        disconnected = asyncio.Event()
+        aborted = []
+        loop = asyncio.get_running_loop()
+        unretrieved = []
+        loop.set_exception_handler(lambda _loop, ctx: unretrieved.append(ctx))
+
+        async def serve(reader, writer):
+            try:
+                headers = await reader.readuntil(b"\r\n\r\n")
+                path = headers.split(b"\r\n", 1)[0].split()[1].decode()
+                length = headers.lower().split(b"content-length: ")[1].splitlines()[0]
+                await reader.readexactly(int(length))
+                if path == "/inference/v1/abort_requests":
+                    aborted.append(path)
+                    body = b"{}"
+                    writer.write(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                        + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
+                        + body
+                    )
+                    await writer.drain()
+                    return
+                started.set()
+                if not await reader.read():
+                    disconnected.set()
+            finally:
+                writer.close()
+
+        async with await asyncio.start_server(serve, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            client = VLLMGenerateClient(
+                VLLMConfig(base_url=f"http://127.0.0.1:{port}", request_timeout_seconds=5),
+                detokenize=_detokenize,
+            )
+            task = asyncio.create_task(client.generate("req-cancel", (1, 2)))
+            await asyncio.wait_for(started.wait(), 1)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await asyncio.wait_for(disconnected.wait(), 1)
+            await asyncio.sleep(0.05)
+            gc.collect()
+            await asyncio.sleep(0)
+            assert aborted == ["/inference/v1/abort_requests"]
+            assert unretrieved == []
+
+    asyncio.run(scenario())
+
+
 def test_partial_checkpoint_replay_once():
     async def scenario():
         s = _services(_ZERO_VARIANCE_REWARDS)

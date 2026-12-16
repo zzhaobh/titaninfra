@@ -125,6 +125,14 @@ ParseCompletionFn = Callable[
 ]
 
 
+def _consume_task_exception(task: asyncio.Task) -> None:
+    if not task.cancelled():
+        try:
+            task.exception()
+        except asyncio.CancelledError:
+            pass
+
+
 class VLLMGenerateClient:
     """Thin, strict HTTP client producing domain ``Completion`` records."""
 
@@ -192,6 +200,9 @@ class VLLMGenerateClient:
         try:
             response = await request
         except asyncio.CancelledError:
+            request.cancel()
+            request.add_done_callback(_consume_task_exception)
+            await asyncio.gather(request, return_exceptions=True)
             abort_task = asyncio.create_task(abort_request())
             try:
                 await asyncio.shield(abort_task)

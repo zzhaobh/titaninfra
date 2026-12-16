@@ -261,7 +261,7 @@ def _normalize_thinking_intent(raw: object) -> NormalizedThinkingIntent | None:
         return None
     return NormalizedThinkingIntent(
         mode=mode if isinstance(mode, str) else None,
-        effort=effort if isinstance(effort, str) else None,
+        effort=effort,
     )
 
 
@@ -301,6 +301,8 @@ def _normalize_one_message(raw: dict, *, turn_role: str = "current") -> Normaliz
         role=role,
         weight=weight,
         task=task if isinstance(task, str) else None,
+        name=raw.get("name"),
+        tool_call_id=tool_call_id,
         blocks=structured_blocks,
         turn_role=turn_role,  # type: ignore[arg-type]
     )
@@ -424,6 +426,8 @@ def _apply_history_policy_to_message(
         role=nm.role,
         weight=nm.weight,
         task=nm.task,
+        name=nm.name,
+        tool_call_id=nm.tool_call_id,
         blocks=tuple(new_blocks),
         turn_role=nm.turn_role,
     )
@@ -458,6 +462,8 @@ def _block_tag(blk: Block) -> str:
         return "tool_use"
     if isinstance(blk, ToolResultBlock):
         return "tool_result"
+    if isinstance(blk, ImageBlock):
+        return "image"
     if isinstance(blk, HistorySummaryBlock):
         return "history_summary"
     return "unknown"

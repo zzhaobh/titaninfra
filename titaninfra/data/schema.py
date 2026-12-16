@@ -17,6 +17,20 @@ from typing import Literal
 import msgspec
 from pydantic import BaseModel, Field
 
+
+class InvalidSampleError(ValueError):
+    """Data error limited to a single input row."""
+
+
+def sample_identity(record: dict) -> str:
+    import hashlib
+
+    for key in ("id", "sample_id"):
+        if record.get(key) is not None:
+            return str(record[key])
+    return hashlib.sha256(json.dumps(record, default=str, sort_keys=True).encode()).hexdigest()[:16]
+
+
 # Block types.
 
 class TextBlock(msgspec.Struct, tag="text", tag_field="type"):
@@ -143,6 +157,7 @@ class Message(msgspec.Struct):
     weight: float | None = None
     name: str | None = None
     task: str | None = None  # DSv4 action tag inserts task-transition tokens
+    tool_call_id: str | None = None
 
 
 # Family-agnostic ThinkingIntent.
@@ -150,12 +165,10 @@ class Message(msgspec.Struct):
 class ThinkingIntent(msgspec.Struct):
     """Sample-level thinking intent shared by all messages in a sample.
 
-    mode enables or disables the thinking branch. effort controls depth only
-    for GPT-OSS; other families warn and ignore it. Literal
-    fields reject invalid values during decoding.
+    mode controls thinking; effort is projected by the target encoder.
     """
     mode: Literal["on", "off"] | None = None
-    effort: Literal["low", "medium", "high"] | None = None
+    effort: Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"] | float | None = None
 
 
 # Top-level SFTSample.
@@ -231,6 +244,7 @@ class StreamStats(BaseModel):
     stream_id: str = ""
     stream_type: str = "pretrain"
     num_samples: int = 0
+    excluded: int = 0
     created_at: str = ""
 
     default_tokenizer: str = ""
