@@ -277,7 +277,7 @@ Block `summarize` formats text with `summary_template`. Separately,
 `insert_summary=True` excludes `keep_last_n`, ignores `per_type`, and replaces
 history with a zero-weight system turn tagged `summary` if supplied blocks
 reach normalization. Without those blocks the history disappears. **Use only
-keep/drop for these encoders.** Schema acceptance alone does not guarantee rendering. No summary style has a guaranteed fallback.
+keep/drop for these encoders.** Schema acceptance alone does not guarantee rendering. DeepSeek V4 supports only the `latest_reminder` style; no style has a fallback.
 
 ## 7. Tool declarations and conversion
 
@@ -327,26 +327,27 @@ MDS.
 
 ## 8. Native encoder families and capability boundaries
 
-All nine encoders declare text, system, multi-turn, message weights and `FEATURE_HISTORY_POLICY_DROP`. Y = declared, — = undeclared. Tools includes declaration, call and result. Thinking covers current/history and mode; only `gpt_oss` declares effort. RL spans require the full prompt and stop contract.
+All nine encoders declare text, system, multi-turn, message weights and `FEATURE_HISTORY_POLICY_DROP`. Y = declared, — = undeclared. Tools includes declaration, call and result. Thinking covers current/history and mode; only `gpt_oss` declares effort. All families implement `stop_policy` and ID-level `parse_completion`.
 
-| Family | Tools | Parallel | Thinking | Image | Summary | RL spans |
-|---|---|---|---|---|---|---|
-| `qwen3` | Y | Y | Y | — | — | — |
-| `qwen3_5` | Y | Y | Y | Y | — | — |
-| `qwen2_5` | — | — | — | — | — | — |
-| `llama3` | — | — | — | — | — | — |
-| `deepseek_v3` | Y | Y | — | — | — | — |
-| `deepseek_v4` | Y | — | Y | — | — | — |
-| `gpt_oss` | Y | Y | Y | — | — | — |
-| `gemma4` | Y | Y | Y | — | — | — |
-| `kimi_vl` | — | — | — | — | — | Y |
+| Family | Tools | Parallel | Thinking | Image | History | Summary block/style | Stop/parser |
+|---|---|---|---|---|---|---|---|
+| `qwen3` | Y | Y | Y | — | drop | — | Y |
+| `qwen3_5` | Y | Y | Y | Y | drop | — | Y; Qwen3 bare-header trailer |
+| `qwen2_5` | — | — | — | — | drop | — | Y |
+| `llama3` | — | — | — | — | drop | — | Y |
+| `deepseek_v3` | Y | Y | — | — | drop | — | Y |
+| `deepseek_v4` | Y | — | Y | — | drop | `latest_reminder` | Y |
+| `gpt_oss` | Y | Y | Y | — | drop | — | Y |
+| `gemma4` | Y | Y | Y | — | drop | — | Y |
+| `kimi_vl` | — | — | — | — | drop | — | Y |
 
-Check `SUPPORTED_BLOCKS` and `SUPPORTED_FEATURES` before selecting a recipe.
-None declares `FEATURE_HISTORY_POLICY_SUMMARIZE`, `FEATURE_HISTORY_SUMMARY_BLOCK`
-or a style. SFT warns and prunes unsupported blocks; losing all assistant
-content can raise `EmptyAssistantError`. Feature warnings cover detected uses;
-they do not validate every policy. Add native encoding and parity cases for
-new families. Production rendering does not call `tokenizer.apply_chat_template`.
+Only DeepSeek V4 declares `FEATURE_HISTORY_SUMMARY_BLOCK` and
+`FEATURE_HISTORY_SUMMARY_LATEST_REMINDER`; the other eight reject summary blocks
+and styles. No family supports per-type summarize or `system_prefix` / `ephemeral_block`.
+`require_normalized_history` validates policy capabilities after normalization in
+both SFT dispatch and RL prompt construction. Unsupported blocks produce
+structured `capability_mismatch` warnings and are pruned; losing all assistant
+content can raise `EmptyAssistantError`. Unsupported summary operations raise `ValueError`.
 
 ## 9. Runtime encoding pipeline
 
@@ -398,9 +399,23 @@ adds a generation boundary for a prompt ending in a user message.
 `token_ids`, `stop_policy`, half-open `TokenSpan` ranges in `token_spans`, and a
 `RenderReceipt` identifying family, encoder, renderer, available tokenizer
 metadata, trailer and options. `KimiVLRenderer.render` exposes this view;
-its `render_prompt` returns IDs only. Kimi parses plain text. Environment tools
-use text conventions; native tool calls, thinking and images are outside this
-parser. DeepSeek V4 needs a dedicated generation transition.
+its `render_prompt` returns IDs only. `FamilyMessageRenderer(tokenizer, family)`
+provides the family-aware rendering and parser bridge; `KimiVLRenderer` is its
+Kimi specialization. All nine families expose CPU `stop_policy` and native
+ID-level `parse_completion`. ChatML/DSv3, Harmony/Gemma4, Kimi and DSv4 parsers
+validate their family grammar and stops. Qwen3.5 uses Qwen3's bare assistant
+header for RL, while its SFT empty-thinking envelope remains a class-C recipe
+difference. Gemma4 similarly uses the bare model header as RL trailer; template
+channel framing is class-C formatting. Only DeepSeek V4 admits
+`HistorySummaryBlock(style="latest_reminder")`; RL compaction for this summary
+currently fails closed because the replacement cannot preserve IDs outside the
+selected span. The golden matrix in `tests/sft/test_golden_token_matrix.py`
+checks SFT masks/stops, RL prefix closure, spans, receipts and summary admission.
+The matrix records one outstanding GPT-OSS multi-turn SFT/RL prefix difference:
+SFT closes the intermediate assistant message with `<|return|>`, while the RL
+history contains `<|end|>`. CPU protocol, tokenizer fixture and engine evidence
+remain distinct: only Kimi has real vLLM 0.33 stop-retention evidence; DeepSeek V4
+`retains_stop_token` is unknown.
 
 `EXTEND` requires a sampled stop and an exact prompt-plus-completion prefix.
 Keep original sampled IDs and behavior logprobs; mask environment additions.

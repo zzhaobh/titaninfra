@@ -32,6 +32,11 @@ class Qwen3_5Encoder(Qwen3Encoder):
 
     name = "qwen3_5"
 
+    def generation_transition(self, normalized) -> str:
+        from titaninfra.data.sft.gen_prompt import generation_prompt_for
+
+        return generation_prompt_for('qwen3')
+
     def _user_segments(self, msg: NormalizedMessage, msg_index: int | None) -> list[Segment]:
         images = [b for b in msg.blocks if isinstance(b, ImageBlock)]
         if not images:

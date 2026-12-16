@@ -8,7 +8,10 @@ clients. Blocking socket work runs in ``asyncio.to_thread``.
 from __future__ import annotations
 
 import asyncio
+import http.client
 import json
+import socket
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -49,6 +52,8 @@ class UrllibTransport:
     def __init__(self, base_url: str, timeout_seconds: float):
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout_seconds
+        self._active_sockets: dict[tuple[str, str, str], set[http.client.HTTPConnection]] = {}
+        self._socket_lock = threading.Lock()
 
     async def request(
         self,
@@ -58,7 +63,24 @@ class UrllibTransport:
         json_body: Mapping[str, Any] | None = None,
         query: Mapping[str, str] | None = None,
     ) -> HttpResponse:
-        return await asyncio.to_thread(self._request, method, path, json_body, query)
+        task = asyncio.create_task(asyncio.to_thread(self._request, method, path, json_body, query))
+        try:
+            return await task
+        except asyncio.CancelledError:
+            if path == "/inference/v1/generate":
+                self.close_request("POST", path)
+            raise
+
+    def close_request(self, method: str, path: str) -> None:
+        key = (method, path, self._base_url)
+        with self._socket_lock:
+            sockets = tuple(self._active_sockets.get(key, ()))
+        for active_socket in sockets:
+            try:
+                active_socket.sock.shutdown(socket.SHUT_RDWR)
+                active_socket.close()
+            except OSError:
+                pass
 
     def _request(
         self,
@@ -75,14 +97,17 @@ class UrllibTransport:
         if json_body is not None:
             data = json.dumps(json_body).encode("utf-8")
             headers["Content-Type"] = "application/json"
-        request = urllib.request.Request(url, data=data, headers=headers, method=method)
+        key = (method, path, self._base_url)
+        connection = http.client.HTTPConnection if url.startswith("http://") else http.client.HTTPSConnection
+        request_host = urllib.parse.urlsplit(url)
+        active = connection(request_host.hostname, request_host.port, timeout=self._timeout)
+        with self._socket_lock:
+            self._active_sockets.setdefault(key, set()).add(active)
         try:
-            with urllib.request.urlopen(request, timeout=self._timeout) as response:
-                return HttpResponse(
-                    status=response.status,
-                    headers=dict(response.headers),
-                    body=response.read(),
-                )
+            target = urllib.parse.urlunsplit(("", "", request_host.path or "/", request_host.query, ""))
+            active.request(method, target, body=data, headers=headers)
+            response = active.getresponse()
+            return HttpResponse(status=response.status, headers=dict(response.headers), body=response.read())
         except urllib.error.HTTPError as exc:
             # A completed HTTP error response is not a transport failure; the
             # clients turn it into a VLLMHTTPError with the parsed payload.
@@ -91,8 +116,16 @@ class UrllibTransport:
                 headers=dict(exc.headers or {}),
                 body=exc.read() or b"",
             )
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
             raise VLLMTransportError(f"{method} {url} failed: {exc}") from exc
+        finally:
+            with self._socket_lock:
+                active_socket = self._active_sockets.get(key)
+                if active_socket is not None:
+                    active_socket.discard(active)
+                    if not active_socket:
+                        self._active_sockets.pop(key, None)
+            active.close()
 
 
 def decode_json(response: HttpResponse) -> Any:

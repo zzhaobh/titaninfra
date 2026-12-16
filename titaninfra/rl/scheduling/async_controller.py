@@ -56,6 +56,8 @@ class AsyncController(SyncController):
         if saved.get("committed_batch_serial", self._step_serial) != self._step_serial:
             raise ControllerStateError("async checkpoint serial mismatch")
         self.interrupted = list(saved.get("in_flight", []))
+        self._interrupted_by_serial = {entry["batch_serial"]: entry for entry in self.interrupted}
+        self.interrupted = list(self._interrupted_by_serial.values())
 
     def run_step(self, *args, **kwargs):
         raise ControllerStateError("use submit_step and commit_next")
@@ -87,8 +89,13 @@ class AsyncController(SyncController):
         if self.in_flight_count >= self.config.effective_window:
             raise ControllerStateError("async window full")
         batch = self._validate_samples(samples)
-        self._step_serial += 1
-        serial = self._step_serial
+        sample_ids = [sample.sample_id for sample in batch]
+        serial = self._step_serial + 1
+        interrupted = self._interrupted_by_serial.pop(serial, None)
+        if interrupted is not None and interrupted["sample_ids"] != sample_ids:
+            self._interrupted_by_serial[serial] = interrupted
+            raise ControllerStateError("interrupted batch sample ids do not match replay")
+        self._step_serial = serial
         task = asyncio.create_task(self._rollout_groups(batch, serial=serial))
         self._queue.append(_Batch(serial, self._version, batch, task, include_groups))
         return serial

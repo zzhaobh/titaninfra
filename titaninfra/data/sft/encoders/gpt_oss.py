@@ -29,7 +29,7 @@ from __future__ import annotations
 import json
 import logging
 
-from titaninfra.data.schema import TextBlock, ThinkingBlock, ToolResultBlock, ToolUseBlock
+from titaninfra.data.schema import Message, TextBlock, ThinkingBlock, ToolResultBlock, ToolUseBlock
 from titaninfra.data.sft.capabilities import (
     FEATURE_HISTORY_POLICY_DROP,
     FEATURE_LOSS_WEIGHT_PER_MESSAGE,
@@ -47,7 +47,15 @@ from titaninfra.data.sft.capabilities import (
 )
 from titaninfra.data.sft.encoders import _blocks, register
 from titaninfra.data.sft.segment import SegKind, Segment, TokenClass
-from titaninfra.data.sft.types import EncodedSample, NormalizedMessage, NormalizedSample
+from titaninfra.data.sft.types import (
+    EncodedSample,
+    NormalizedMessage,
+    NormalizedSample,
+    ParseContext,
+    ParsedCompletion,
+    StopPolicy,
+    completion_span,
+)
 
 _logger = logging.getLogger("titaninfra.sft.encoders.gpt_oss")
 
@@ -235,6 +243,94 @@ class GptOssEncoder:
 
     def __init__(self, tokenizer) -> None:
         self.tokenizer = tokenizer
+
+    def _special_id(self, marker: str) -> int:
+        token = self.tokenizer.convert_tokens_to_ids(marker)
+        if (type(token) is not int or token < 0 or token == getattr(self.tokenizer, 'unk_token_id', None)
+                or list(self.tokenizer.encode(marker, add_special_tokens=False)) != [token]):
+            raise ValueError(f'Expected a single Harmony special token for {marker!r}')
+        return token
+
+    def stop_policy(self) -> StopPolicy:
+        stops = (self._special_id(_RETURN), self._special_id(_CALL))
+        return StopPolicy('gpt_oss', stops, getattr(self.tokenizer, 'eos_token_id', None))
+
+    def parse_completion(self, token_ids, *, finish_reason: str,
+                         context: ParseContext | None = None) -> ParsedCompletion:
+        ids = tuple(token_ids)
+        ctx = context or ParseContext()
+        truncated = finish_reason == 'length'
+        ret, call = self.stop_policy().stop_token_ids
+        start, channel, message, end = map(self._special_id, (_START, _CHANNEL, _MESSAGE, _END))
+        special = {start, channel, message, end, ret, call, *getattr(self.tokenizer, 'all_special_ids', ())}
+        if not truncated and (finish_reason != 'stop' or not ids or ids[-1] not in (ret, call)):
+            raise ValueError('Expected Harmony return or call stop token')
+        blocks, spans = [], []
+        content = ''
+        pos = 0
+
+        def decode(a, b):
+            return self.tokenizer.decode(ids[a:b], skip_special_tokens=False)
+
+        while pos < len(ids):
+            has_start = ids[pos] == start
+            if not has_start and not (pos == 0 and ids[pos] == channel):
+                if truncated:
+                    spans.append(completion_span(pos, len(ids), SegKind.CONTENT))
+                    break
+                raise ValueError('Expected Harmony message start or continuation channel')
+            header = pos + 1 if has_start else pos
+            ch = pos if not has_start else next((j for j in range(header, len(ids)) if ids[j] in special), len(ids))
+            if ch == len(ids):
+                spans.append(completion_span(pos, ch, SegKind.MARKER))
+                break
+            if ids[ch] != channel:
+                if truncated:
+                    spans.append(completion_span(pos, len(ids), SegKind.MARKER))
+                    break
+                raise ValueError('Expected Harmony channel')
+            msg = next((j for j in range(ch + 1, len(ids)) if ids[j] in special), len(ids))
+            if msg == len(ids):
+                spans.append(completion_span(pos, msg, SegKind.MARKER))
+                break
+            if ids[msg] != message:
+                raise ValueError('Expected Harmony message delimiter')
+            author = 'assistant' if not has_start else decode(header, ch)
+            label = decode(ch + 1, msg)
+            boundary = next((j for j in range(msg + 1, len(ids)) if ids[j] in special), len(ids))
+            closer = ids[boundary] if boundary < len(ids) else None
+            if closer in (ret, call) and boundary != len(ids) - 1:
+                raise ValueError('Trailing tokens after Harmony stop')
+            if (
+                author == 'assistant'
+                and label in ('analysis', 'analysis  ', 'analysis low', 'analysis medium', 'analysis high')
+                and closer in (end, ret, None)
+            ):
+                kind = SegKind.THINKING
+                blocks.append(ThinkingBlock(decode(msg + 1, boundary)))
+            elif author == 'assistant' and label == 'final' and closer in (ret, None):
+                kind = SegKind.CONTENT
+                content = decode(msg + 1, boundary)
+                blocks.append(TextBlock(content))
+            elif author.startswith('assistant to=functions.') and label == 'commentary json' and closer in (call, None):
+                kind = SegKind.TOOL_CALL
+                name = author.removeprefix('assistant to=functions.')
+                if not name or any(c.isspace() for c in name):
+                    raise ValueError('Invalid Harmony recipient')
+                if closer == call:
+                    args = json.loads(decode(msg + 1, boundary))
+                    if not isinstance(args, dict):
+                        raise ValueError('Expected Harmony tool argument object')
+                    blocks.append(ToolUseBlock(f'{ctx.trajectory_id}:turn-{ctx.turn_index}:call-0', name, args))
+            else:
+                raise ValueError('Invalid Harmony author, channel or message terminator')
+            spans.append(completion_span(pos, boundary + (closer == end), kind))
+            if closer in (ret, call):
+                spans.append(completion_span(boundary, boundary + 1, SegKind.STOP_MARKER))
+            pos = boundary + 1
+        diagnostics = ("finish_reason='length': partial completion retained verbatim",) if truncated else ()
+        return ParsedCompletion(Message('assistant', blocks), content, None if truncated else ids[-1],
+                                finish_reason, diagnostics, tuple(spans))
 
     def encode(
         self,

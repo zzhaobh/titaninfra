@@ -40,7 +40,7 @@ from titaninfra.data.schema import (
     ToolResultBlock,
     ToolUseBlock,
 )
-from titaninfra.data.sft.history import HistoryWindow
+from titaninfra.data.sft.history import HistoryWindow, Summarizer
 from titaninfra.data.sft.message_converter import _render_block, normalize_content
 from titaninfra.data.sft.types import (
     NormalizedMessage,
@@ -93,6 +93,28 @@ def _compute_history_boundary(raw_messages: list, keep_last_n: int | None) -> in
         start = j   # Include user/system in the current turn boundary.
         j -= 1
     return start
+
+
+def resolve_history_window(messages, starts, policy: HistoryPolicy, *, family: str,
+                           summarize: Summarizer | None = None) -> HistoryWindow:
+    """Resolve a fixed selection and attach a supplied reminder when supported."""
+    from titaninfra.data.sft.capabilities import FEATURE_HISTORY_SUMMARY_LATEST_REMINDER
+    from titaninfra.data.sft.dispatch import _get_supported_features
+
+    if summarize is None or FEATURE_HISTORY_SUMMARY_LATEST_REMINDER not in (_get_supported_features(family) or ()):
+        return HistoryWindow.resolve(messages, starts, policy, family=family, summarize=summarize)
+    window = HistoryWindow.resolve(messages, starts, policy, family=family)
+    if window.start < starts[-1] - 1:
+        raise ValueError("DeepSeek V4 latest_reminder summaries cannot replace history before the latest user turn")
+    text = summarize(tuple(messages[window.start:window.end]))
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("history summary must be nonempty text")
+    summary = HistorySummaryBlock(text, len(starts) - policy.keep_last_n, "latest_reminder", 0.0)
+    return dataclasses.replace(window, summary=summary)
+
+
+def summary_role(style: str) -> Role:
+    return "latest_reminder" if style == "latest_reminder" else "system"
 
 
 def from_sft_sample(sample_json: dict, *, history: HistoryWindow | None = None) -> NormalizedSample:
@@ -163,6 +185,12 @@ def from_sft_sample(sample_json: dict, *, history: HistoryWindow | None = None) 
             if after is not None:
                 nm = after
             nm = dataclasses.replace(nm, weight=0.0)
+        if not (history_policy and history_policy.insert_summary):
+            summaries = [b for b in nm.blocks if isinstance(b, HistorySummaryBlock)]
+            if summaries:
+                if len(nm.blocks) != 1 or nm.role not in ("system", "latest_reminder"):
+                    raise ValueError("history summary requires a standalone system or reminder message")
+                nm = dataclasses.replace(nm, role=summary_role(summaries[0].style), weight=0.0, turn_role="summary")
         normalized.append(nm)
 
     if history is not None or (history_policy is not None and history_policy.insert_summary and last_user_idx > 0):
@@ -179,7 +207,7 @@ def from_sft_sample(sample_json: dict, *, history: HistoryWindow | None = None) 
         if summary_blocks:
             head.append(
                 NormalizedMessage(
-                    role="system",
+                    role=summary_role(summary_blocks[0].style),
                     weight=0.0,
                     blocks=tuple(summary_blocks),
                     turn_role="summary",
@@ -356,7 +384,7 @@ def _decode_block_dict(blk: dict) -> Block | None:
         if btype == "history_summary":
             return HistorySummaryBlock(
                 text=blk.get("text", ""),
-                compressed_turn_count=int(blk.get("compressed_turn_count", 0)),
+                compressed_turn_count=blk.get("compressed_turn_count", 0),
                 style=blk.get("style", "system_prefix"),
                 weight=blk.get("weight"),
             )

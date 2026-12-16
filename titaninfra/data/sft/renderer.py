@@ -18,10 +18,12 @@ an empty or guessed stop contract is worse than an explicit
 from __future__ import annotations
 
 from titaninfra.data.sft.assembler import assemble
-from titaninfra.data.sft.gen_prompt import generation_prompt_for
+from titaninfra.data.sft.encoders import get_encoder
 from titaninfra.data.sft.history import HistoryWindow
 from titaninfra.data.sft.rl_prompt import _rl_prompt_segments
 from titaninfra.data.sft.types import (
+    ParseContext,
+    ParsedCompletion,
     RenderedPrompt,
     RenderReceipt,
     StopPolicy,
@@ -39,7 +41,7 @@ def _resolve_stop_policy(encoder, family: str) -> StopPolicy:
     if policy_fn is None:
         raise NotImplementedError(
             f"render_prompt: family={family!r} encoder does not declare a "
-            "stop policy yet (Phase 0/1 implements kimi_vl). Refusing to "
+            "stop policy yet. Refusing to "
             "render a full prompt with a guessed stop contract."
         )
     policy = policy_fn()
@@ -70,7 +72,7 @@ def render_prompt(
     segments, encoder_name, encoder = _rl_prompt_segments(sample_json, tokenizer, family, history=history)
     stop_policy = _resolve_stop_policy(encoder, family)
 
-    trailer = generation_prompt_for(family) or None
+    trailer = segments[-1].text if segments[-1].is_generation else None
     encoded = assemble(
         segments, tokenizer,
         mode="rl_prompt",
@@ -96,4 +98,17 @@ def render_prompt(
     )
 
 
-__all__ = ["RENDERER_VERSION", "render_prompt", "TokenSpan"]
+def stop_policy_for(tokenizer, family: str) -> StopPolicy:
+    return _resolve_stop_policy(get_encoder(family, tokenizer), family)
+
+
+def parse_completion(token_ids, *, finish_reason: str, tokenizer, family: str,
+                     context: ParseContext | None = None) -> ParsedCompletion:
+    parser = getattr(get_encoder(family, tokenizer), "parse_completion", None)
+    if parser is None:
+        raise NotImplementedError(f"No completion parser for family={family!r}")
+    return parser(token_ids, finish_reason=finish_reason, context=context)
+
+
+__all__ = ["RENDERER_VERSION", "ParseContext", "ParsedCompletion", "parse_completion",
+           "render_prompt", "stop_policy_for", "TokenSpan"]

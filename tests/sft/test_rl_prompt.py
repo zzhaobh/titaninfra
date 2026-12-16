@@ -15,11 +15,7 @@ to keep training and inference aligned with vLLM/SGLang's expected
 decode (the LLM does not autonomously emit those channel tokens). The
 oracle is therefore ``jinja_text.replace("<|channel>thought\\n<channel|>", "")``.
 
-DSv4 is out of scope for Phase 0/1 — its assistant marker is consumed by
-task-transition logic inside the user segment, so the synthetic-trailer
-approach does not apply cleanly. ``build_rl_prompt_ids(family='deepseek_v4')``
-raises ``NotImplementedError`` until Phase 2 introduces a
-``_generation_prompt_segments`` contract specifically for DSv4.
+DSv4 uses its Python oracle in the family parser tests.
 """
 
 from __future__ import annotations
@@ -250,11 +246,9 @@ class TestMultiTurnParity:
 # Deferred families + input validation
 # ---------------------------------------------------------------------------
 class TestScopeGuards:
-    def test_deepseek_v4_raises_not_implemented(self, qwen3_tokenizer):
-        """DSv4 has no Phase-0/1 implementation; must fail loudly with a
-        message pointing at Phase 2."""
-        sample = {"messages": [{"role": "user", "content": "hi"}]}
-        with pytest.raises(NotImplementedError, match="Phase 2"):
+    def test_deepseek_v4_rejects_tasks(self, qwen3_tokenizer):
+        sample = {"messages": [{"role": "user", "content": "hi", "task": "action"}]}
+        with pytest.raises(ValueError, match="task"):
             _build(sample, qwen3_tokenizer, "deepseek_v4")
 
     def test_rejects_unknown_family(self, qwen3_tokenizer):

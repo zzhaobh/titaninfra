@@ -48,6 +48,7 @@ import numpy as np
 from torchtitan.rl.rollout.types import RolloutTurnID
 from torchtitan.rl.trainer.training_sample_builder import TrainingSample
 
+from titaninfra.rl.agent.trajectory import validate_completion_versions
 from titaninfra.rl.expert_replay.sample import ExpertReplayTrainingSample
 from titaninfra.rl.expert_replay.stitch import stitch_turn_artifacts
 from titaninfra.rl.types import (
@@ -71,6 +72,7 @@ def rollout_to_training_documents(
     rollout: Rollout, advantage: float, *, group_index: int, rollout_index: int
 ) -> list[Any]:
     """Project one rollout into independent Batcher documents, one per verified segment."""
+    _validate_training_versions(rollout)
     if not any(
         turn.compaction_event is not None or turn.bridge_action is BridgeAction.FULL_RENDER
         for turn in rollout.turns
@@ -154,6 +156,7 @@ def rollout_to_training_sample(
     per-turn artifact presence (naming the missing turns), or per-turn
     artifacts whose shapes/dtypes disagree with each other.
     """
+    _validate_training_versions(rollout)
     if not rollout.status.is_trainable:
         raise ValueError(
             "rollout_to_training_sample requires a trainable "
@@ -363,6 +366,22 @@ def _continuous_multi_turn_sample(
         )
         return ExpertReplayTrainingSample(**sample_kwargs)
     return TrainingSample(**sample_kwargs)
+
+
+def _validate_training_versions(rollout: Rollout) -> None:
+    for turn in rollout.turns:
+        completion = turn.completion
+        if not isinstance(completion, Completion):
+            raise ValueError(
+                f"turn completion must be a Completion, got {type(completion).__name__}"
+            )
+        if completion.policy_version != rollout.policy_version:
+            raise ValueError(
+                f"turn completion policy_version {completion.policy_version} differs from "
+                f"rollout policy_version {rollout.policy_version}: mixed policy versions cannot enter training"
+            )
+        if completion.weight_version_spans:
+            validate_completion_versions(completion, rollout.policy_version)
 
 
 def _validate_completion(completion: Completion) -> None:

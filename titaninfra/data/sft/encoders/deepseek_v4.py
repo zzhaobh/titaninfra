@@ -46,8 +46,10 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
 
 from titaninfra.data.schema import (
+    HistorySummaryBlock,
     Message,
     TextBlock,
     ThinkingBlock,
@@ -58,6 +60,8 @@ from titaninfra.data.schema import (
 from titaninfra.data.sft import normalize
 from titaninfra.data.sft.capabilities import (
     FEATURE_HISTORY_POLICY_DROP,
+    FEATURE_HISTORY_SUMMARY_BLOCK,
+    FEATURE_HISTORY_SUMMARY_LATEST_REMINDER,
     FEATURE_LOSS_WEIGHT_PER_MESSAGE,
     FEATURE_MULTI_TURN,
     FEATURE_SYSTEM,
@@ -73,7 +77,13 @@ from titaninfra.data.sft.capabilities import (
 )
 from titaninfra.data.sft.encoders import IGNORE_INDEX, _blocks, register
 from titaninfra.data.sft.segment import SegKind, Segment, TokenClass
-from titaninfra.data.sft.types import NormalizedSample
+from titaninfra.data.sft.types import (
+    NormalizedSample,
+    ParseContext,
+    ParsedCompletion,
+    StopPolicy,
+    completion_span,
+)
 
 # Capability declaration — see titaninfra/data/sft/capabilities.py.
 # DSv4 is titaninfra-native (no jinja). It supervises ThinkingBlocks on
@@ -89,10 +99,12 @@ from titaninfra.data.sft.types import NormalizedSample
 # with ``effort`` set produces one warn-loud line and the field is
 # ignored. See 2026-05-31 wire survey in
 # ``docs/superpowers/research/2026-06-thinking-intent-next-session.md``.
-SUPPORTED_BLOCKS = frozenset({TextBlock, ThinkingBlock, ToolUseBlock, ToolResultBlock})
+SUPPORTED_BLOCKS = frozenset({TextBlock, ThinkingBlock, ToolUseBlock, ToolResultBlock, HistorySummaryBlock})
 SUPPORTED_FEATURES = frozenset({
     FEATURE_SYSTEM,
     FEATURE_HISTORY_POLICY_DROP,
+    FEATURE_HISTORY_SUMMARY_BLOCK,
+    FEATURE_HISTORY_SUMMARY_LATEST_REMINDER,
     FEATURE_LOSS_WEIGHT_PER_MESSAGE,
     FEATURE_MULTI_TURN,
     FEATURE_TOOLS_DECLARATION,
@@ -282,6 +294,78 @@ class DeepSeekV4Encoder:
         self._think_s = tokenizer.convert_tokens_to_ids(_THINK_S)
         self._think_e = tokenizer.convert_tokens_to_ids(_THINK_E)
 
+    def generation_transition(self, sample: NormalizedSample) -> str:
+        if sample.messages[-1].task is not None:
+            raise ValueError("DeepSeek V4 task transitions cannot start free generation")
+        return _ASSISTANT + (_THINK_S if _thinking_enabled(sample) else _THINK_E)
+
+    def _special_id(self, marker: str) -> int:
+        token = self.tokenizer.convert_tokens_to_ids(marker)
+        if (not isinstance(token, int) or token < 0 or token == getattr(self.tokenizer, "unk_token_id", None)
+                or list(self.tokenizer.encode(marker, add_special_tokens=False)) != [token]):
+            raise ValueError(f"Expected a single DeepSeek special token for {marker!r}")
+        return token
+
+    def stop_policy(self) -> StopPolicy:
+        return StopPolicy(self.name, (self._special_id(_EOS),), getattr(self.tokenizer, "eos_token_id", None), None)
+
+    def parse_completion(self, token_ids, *, finish_reason: str,
+                         context: ParseContext | None = None) -> ParsedCompletion:
+        if finish_reason not in ("stop", "length"):
+            raise ValueError(f"Unsupported finish_reason {finish_reason!r}")
+        ctx = context or ParseContext()
+        ids = list(token_ids)
+        eos, = self.stop_policy().stop_token_ids
+        truncated = finish_reason == "length"
+        if not truncated and (not ids or ids[-1] != eos):
+            raise ValueError("Missing terminal EOS")
+        end = len(ids) if truncated else len(ids) - 1
+        close = self._special_id(_THINK_E)
+        dsml = self._special_id(_DSML)
+        special = set(getattr(self.tokenizer, "all_special_ids", ()))
+        special.update((eos, close, dsml, self._think_s, self._asst, self._special_id(_USER), self._special_id(_BOS)))
+        special.update(i for i, token in getattr(self.tokenizer, "added_tokens_decoder", {}).items() if token.special)
+        cuts = [i for i in range(end) if ids[i] in special]
+        decode = self.tokenizer.decode
+        blocks, spans = [], []
+        diagnostics = ("finish_reason='length': partial completion retained verbatim",) if truncated else ()
+        start = 0
+        thinking_open = True if ctx.thinking_open is None else ctx.thinking_open
+        if thinking_open:
+            closed = cuts and ids[cuts[0]] == close
+            if not closed and not truncated:
+                raise ValueError("Missing </think> or unexpected special token in thinking")
+            boundary = cuts[0] if cuts else end
+            blocks.append(ThinkingBlock(decode(ids[:boundary])))
+            start = cuts.pop(0) + 1 if closed else end
+            if start:
+                spans.append(completion_span(0, start, SegKind.THINKING))
+            if not closed:
+                cuts.clear()
+        boundary = cuts[0] if cuts else end
+        content = decode(ids[start:boundary])
+        if cuts:
+            if not truncated:
+                if any(ids[i] != dsml for i in cuts) or not content.endswith("\n\n<"):
+                    raise ValueError("Unexpected special token in content")
+                content = content[:-3]
+            elif ids[boundary] == dsml:
+                content = content.removesuffix("\n\n<")
+        if content:
+            blocks.append(TextBlock(content))
+        if boundary > start:
+            spans.append(completion_span(start, boundary, SegKind.CONTENT))
+        if cuts:
+            if not truncated:
+                chunks = [decode(ids[a+1:b]) for a, b in zip(cuts, cuts[1:] + [end], strict=True)]
+                blocks.extend(_parse_dsml(chunks, ctx))
+            kind = SegKind.TOOL_CALL if ids[boundary] == dsml else SegKind.CONTENT
+            spans.append(completion_span(boundary, end, kind))
+        if not truncated:
+            spans.append(completion_span(end, end + 1, SegKind.STOP_MARKER))
+        return ParsedCompletion(Message("assistant", blocks), content, None if truncated else eos,
+                                finish_reason, diagnostics, tuple(spans))
+
     def encode_segments(
         self,
         sample: NormalizedSample,
@@ -434,6 +518,44 @@ def _messages_and_tools_to_sample_json(
     return out
 
 
+def _parse_dsml(chunks: list[str], ctx: ParseContext) -> list[ToolUseBlock]:
+    """Each chunk starts after one DSML ID and ends before the next ID."""
+    if chunks[0] != "tool_calls>\n<" or chunks[-1] != "tool_calls>":
+        raise ValueError("Malformed DSML envelope or unexpected text after tool calls")
+    calls = []
+    i = 1
+    while i < len(chunks) - 1:
+        invoke = re.fullmatch(r'invoke name="([^"\n]+)">\n(<|\n?</)', chunks[i])
+        if not invoke:
+            raise ValueError("Malformed DSML invoke")
+        i += 1
+        args = {}
+        opening = invoke[2]
+        while opening == "<":
+            param = re.fullmatch(r'parameter name="([^"\n]+)" string="(true|false)">(.*)</', chunks[i], re.S)
+            if not param or param[1] in args or i + 1 >= len(chunks):
+                raise ValueError("Malformed or duplicate DSML parameter")
+            args[param[1]] = param[3] if param[2] == "true" else json.loads(param[3])
+            closing = re.fullmatch(r'parameter>\n(</?)', chunks[i+1])
+            if not closing or i + 2 >= len(chunks):
+                raise ValueError("Unclosed DSML parameter")
+            opening = closing[1]
+            i += 2
+        expected = "invoke>\n" + ("</" if i == len(chunks) - 2 else "<")
+        if chunks[i] != expected:
+            raise ValueError("Unclosed DSML invoke")
+        call_id = f"{ctx.trajectory_id}:turn-{ctx.turn_index}:call-{len(calls)}"
+        calls.append(ToolUseBlock(call_id, invoke[1], args))
+        i += 1
+    if not calls:
+        raise ValueError("Empty DSML tool calls")
+    return calls
+
+
+def _thinking_enabled(sample: NormalizedSample) -> bool:
+    return sample.thinking_intent is None or sample.thinking_intent.mode != "off"
+
+
 def _build_segments(sample: NormalizedSample) -> list[Segment]:
     """Walk normalized messages -> list[Segment] for DSv4."""
     msgs = list(sample.messages)
@@ -489,6 +611,13 @@ def _build_segments(sample: NormalizedSample) -> list[Segment]:
         msg_index=None,
     ))
 
+    if not any(m.role == "system" for m in msgs) and (sample.system or (tools and not has_developer)):
+        prelude = sample.system or ""
+        if tools and not has_developer:
+            prelude += "\n\n" + _render_tools_str(tools)
+        segs.append(Segment(text=prelude, token_ids=None, kind=SegKind.SYSTEM, role="system",
+                            is_generation=False, token_class=TokenClass.PROTOCOL, msg_index=None))
+    last_user = max((i for i, m in enumerate(msgs) if m.role == "user"), default=-1)
     prev_task: str | None = None
     for i, nm in enumerate(msgs):
         role = nm.role
@@ -510,11 +639,19 @@ def _build_segments(sample: NormalizedSample) -> list[Segment]:
             continue
 
         if role == "latest_reminder":
+            block = nm.blocks[0] if len(nm.blocks) == 1 else None
+            if isinstance(block, HistorySummaryBlock):
+                text = block.text
+                scale = 0.0
+            else:
+                text = _block_text(nm.blocks)
+                scale = None
             segs.append(Segment(
-                text=f"{_LATEST_REMINDER}{_block_text(nm.blocks)}",
+                text=f"{_LATEST_REMINDER}{text}",
                 token_ids=None,
                 kind=SegKind.MARKER,
                 role="latest_reminder",
+                scale_factor=scale,
                 is_generation=False,
                 token_class=TokenClass.PROTOCOL,
                 msg_index=i,
@@ -590,7 +727,8 @@ def _build_segments(sample: NormalizedSample) -> list[Segment]:
             continue
 
         if role == "assistant":
-            segs.extend(_assistant_segments(nm, i, prev_task=prev_task))
+            active = _thinking_enabled(sample) and (bool(tools) or i > last_user >= 0)
+            segs.extend(_assistant_segments(nm, i, prev_task=prev_task, active=active))
             prev_task = None
             continue
 
@@ -606,6 +744,7 @@ def _assistant_segments(
     i: int,
     *,
     prev_task: str | None,
+    active: bool,
 ) -> list[Segment]:
     """One assistant turn -> [marker?, think?, body].
 
@@ -631,8 +770,8 @@ def _assistant_segments(
             token_class=TokenClass.PROTOCOL,
             msg_index=i,
         ))
-        if thinking is not None:
-            think_text = f"{_THINK_S}{thinking}{_THINK_E}"
+        if active or thinking is not None:
+            think_text = f"{_THINK_S}{thinking or ''}{_THINK_E}"
         else:
             # "skip thinking" -- bare </think> single-token marker. DSv4
             # always emits a thinking section; absence is rendered as the
