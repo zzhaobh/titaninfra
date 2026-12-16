@@ -14,6 +14,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
+from titaninfra.rl.agent.compaction import CompactionEvent
+from titaninfra.rl.agent.trajectory import Segment, segments
 from titaninfra.rl.expert_replay import RoutedExpertsArtifact
 
 __all__ = [
@@ -158,8 +160,28 @@ class Completion:
     replay is enabled and the server returned a valid artifact. Trailing and
     default-``None`` so existing construction sites stay source-compatible."""
 
+    weight_version_spans: tuple[tuple[int, int, int], ...] = ()
+    cache_salt: str | None = None
+    cached_tokens: int | None = None
+
     def __post_init__(self) -> None:
         token_ids = tuple(self.token_ids)
+        spans = tuple(tuple(span) for span in self.weight_version_spans)
+        cursor = 0
+        for start, end, version in spans:
+            if (
+                any(type(x) is not int for x in (start, end, version))
+                or start != cursor
+                or end <= start
+                or version != self.policy_version
+            ):
+                raise ValueError("invalid weight_version_spans coverage or version")
+            cursor = end
+        if spans and cursor != len(token_ids):
+            raise ValueError("weight_version_spans must cover all sampled tokens")
+        object.__setattr__(self, "weight_version_spans", spans)
+        if self.cached_tokens is not None:
+            _require_nonnegative_int(self.cached_tokens, "cached_tokens")
         behavior_logprobs = tuple(self.behavior_logprobs)
         object.__setattr__(self, "token_ids", token_ids)
         object.__setattr__(self, "behavior_logprobs", behavior_logprobs)
@@ -248,6 +270,7 @@ class Turn:
     prompt_token_ids: tuple[int, ...] = ()
     prompt_prefix_len: int | None = None
     bridge_action: BridgeAction | str | None = None
+    compaction_event: CompactionEvent | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.completion, Completion):
@@ -348,6 +371,10 @@ class Rollout:
     status: RolloutStatus
     turns: tuple[Turn, ...]
     reward: RubricOutput | None = None
+
+    @property
+    def segments(self) -> tuple[Segment, ...]:
+        return segments(self.turns)
 
     def __post_init__(self) -> None:
         _require_nonempty_id(self.sample_id, "sample_id")

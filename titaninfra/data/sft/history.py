@@ -1,0 +1,70 @@
+"""Fixed interaction windows for append-only message histories."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from titaninfra.data.schema import HistoryPolicy, HistorySummaryBlock
+from titaninfra.data.sft import capabilities as caps
+
+Summarizer = Callable[[tuple[Mapping[str, Any], ...]], str]
+_STYLES = {
+    "system_prefix": caps.FEATURE_HISTORY_SUMMARY_SYSTEM_PREFIX,
+    "latest_reminder": caps.FEATURE_HISTORY_SUMMARY_LATEST_REMINDER,
+    "ephemeral_block": caps.FEATURE_HISTORY_SUMMARY_EPHEMERAL_BLOCK,
+}
+
+
+def require_history(family: str, policy: HistoryPolicy | None, styles: set[str]) -> None:
+    from titaninfra.data.sft.dispatch import _get_supported_features
+
+    required = set()
+    if policy is not None:
+        actions = {item.action for item in policy.per_type.values()}
+        if policy.keep_last_n is not None or "drop" in actions:
+            required.add(caps.FEATURE_HISTORY_POLICY_DROP)
+        if policy.insert_summary or "summarize" in actions:
+            required.add(caps.FEATURE_HISTORY_POLICY_SUMMARIZE)
+    for style in styles:
+        if style not in _STYLES:
+            raise ValueError(f"invalid history summary style: {style!r}")
+        required.update((caps.FEATURE_HISTORY_SUMMARY_BLOCK, _STYLES[style]))
+    if required:
+        missing = required.difference(_get_supported_features(family) or ())
+        if missing:
+            raise ValueError(f"{family} lacks history capabilities: {sorted(missing)}")
+
+
+@dataclass(frozen=True, slots=True)
+class HistoryWindow:
+    """Freeze the replaced range so later extensions preserve the sampled prefix."""
+
+    start: int
+    end: int
+    policy: HistoryPolicy
+    summary: HistorySummaryBlock | None = None
+
+    @classmethod
+    def resolve(
+        cls, messages: Sequence[Mapping[str, Any]], starts: Sequence[int], policy: HistoryPolicy,
+        *, family: str, summarize: Summarizer | None = None,
+    ) -> HistoryWindow:
+        keep = policy.keep_last_n
+        if type(keep) is not int or not 0 < keep < len(starts) or policy.per_type or policy.insert_summary:
+            raise ValueError("interaction selection requires a keep_last_n policy with removable history")
+        start, end = starts[0], starts[-keep]
+        if not 0 <= start < end < len(messages):
+            raise ValueError("invalid history boundaries")
+        if summarize is None:
+            require_history(family, policy, set())
+            return cls(start, end, policy)
+        insertion = HistoryPolicy(insert_summary=True)
+        require_history(family, insertion, {"system_prefix"})
+        text = summarize(tuple(messages[start:end]))
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("history summary must be nonempty text")
+        return cls(start, end, insertion, HistorySummaryBlock(
+            text=text, compressed_turn_count=len(starts) - keep, style="system_prefix", weight=0.0,
+        ))

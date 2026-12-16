@@ -88,10 +88,19 @@ misspelled or unsupported field fails at construction time:
 recipe. `train.steps` is the total optimizer-update target across runs;
 `RLResult.steps` counts updates committed by this invocation.
 
-## Algorithms: GRPO, critic-free PPO, and actor-critic PPO
+## Algorithms: GRPO, DAPO, critic-free PPO, and actor-critic PPO
 
 `GRPOConfig` keeps the 1.2.0 semantics: group-relative advantages with
-`group_size >= 2`, `kl_coef=0`, and `loss_reduction="token_mean"`.
+`group_size >= 2`, `kl_coef=0`, and `loss_reduction="token_mean"`. Setting
+`normalize_advantage=False` centers rewards within each group without dividing
+by the group standard deviation (the Dr. GRPO de-normalization ablation).
+
+`DAPOConfig(name="dapo", ratio_clip_low=0.20, ratio_clip_high=0.28)` is the
+Clip-Higher arm: it shares GRPO's per-group advantages and token-mean reduction
+while delegating to upstream TorchTitan `DAPOLoss` with an asymmetric PPO clip
+band (`0 < ratio_clip_low <= ratio_clip_high < 1`), giving positive-advantage
+low-probability tokens more room to increase. It composes with TIS (including
+R3) and TIS expert replay on the same schedules as GRPO.
 
 `PPOConfig(name="ppo", advantage_estimator="batch_mean")` is the second typed
 algorithm arm. It is explicitly **critic-free**: one population mean/std
@@ -134,9 +143,14 @@ extra collective when `sequence_mask="none"`). Tokens whose behavior logprob is
 non-finite stay excluded from both loss and denominator. R3 expert replay
 composes with TIS: the frozen old-policy pre-pass replays the exact captured
 routes through the shared `replay_microbatch` context, so `o` and the training
-forward see identical expert paths. Actor-critic GAE, MTP, TP/PP/CP > 1, and
-constrained training decoding are rejected with TIS; policy ages above 1
-require `AsyncConfig(stale_policy="correct")`.
+forward see identical expert paths. Setting paired `mask_low` / `mask_high`
+(e.g. `mask_low=0.5, mask_high=2.0`, IcePop-style double-sided masking) zeros
+out tokens whose uncapped ratio `exp(o - b)` leaves `[mask_low, mask_high]`,
+removes them from the loss denominator with one DP `SUM` recount (failing
+loudly if zero global tokens survive), and reports
+`correction/tis_masked_fraction`; leaving both `None` keeps cap-only behavior.
+Actor-critic GAE, MTP, TP/PP/CP > 1, and constrained training decoding are
+rejected with TIS; policy ages above 1 require `AsyncConfig(stale_policy="correct")`.
 
 ## Environments: function, message, gyms, and the environment actor
 
@@ -152,6 +166,16 @@ require `AsyncConfig(stale_policy="correct")`.
   recipes are the pinned two-turn calculator/GSM8K/local-search tools and the
   IF gym's fixed one/three-turn conversations; arbitrary multi-turn or
   tool-agent workflows are outside this release's validated support.
+  Optional `compaction=CompactionConfig(trigger_tokens=..., max_compactions=...)`
+  prunes the oldest complete interactions once the rendered prompt exceeds
+  `trigger_tokens`, records an exact `CompactionEvent` token receipt, and starts
+  a `FULL_RENDER` segment with an independent training document and a distinct
+  per-segment `cache_salt` so stale prefix KV is never reused. Compaction
+  currently requires synchronous GRPO without R3, TIS, or MTP.
+  `partial_rollout=PartialRolloutConfig(mixed_version_policy="reject")` (default)
+  rejects any trajectory whose verified per-token weight-version spans cross a
+  policy version before scoring or training; `"audit"` logs per-version sampled
+  token counts while still rejecting mixed-version batches from the optimizer.
 - **RLGym** (`RLGymEnvironmentConfig`): a project-owned deterministic task gym
   with five typed per-task configs (`arithmetic`, `search`,
   `decimal_arithmetic`, `leg_counting`, `word_sorting`). Tasks are generated
@@ -186,6 +210,11 @@ require `AsyncConfig(stale_policy="correct")`.
   the same root invariants as the typed arm, so the gym's `MessageEnv` runs
   behind the environment actor with one fresh environment per sibling. The
   model-agnostic construction (no model-specific names):
+  The shared pure-Python message layer applies `HistoryPolicy` and represents
+  summaries as `HistorySummaryBlock`. RL owns token budgets, receipts and KV
+  invalidation. `run_message_rollout(..., summarize=...)` requires an encoder
+  supporting system-prefix summaries. Kimi-VL supports pruning only. All
+  rendered prompt tokens, including summaries, are excluded from loss.
 
   ```python
   from titaninfra.rl import ActorEnvironmentConfig
@@ -425,10 +454,13 @@ switched off. Everything heavier is opt-in through `DiagnosticsConfig`:
   compare the current trainer policy with behavior. `train/ess_mean / train/ulp_tokens`
   is the token-weighted effective sample size fraction; `train/seq_geometric_reject_fraction`
   is the fraction of sequences the shadow mask would reject. At policy age 1,
-  the frozen old and behavior policies share weights, so the token TIS ESS
-  fraction is near 1 by construction. It cannot detect a one-step change from
-  old to current policy. Monitor response length and truncation and keep rollout
-  preflight checks enabled.
+  the behavior policy generated the batch at version `v-1`, while the frozen
+  old policy is the trainer's pre-update weights `theta_pre = v`: `o - b`
+  measures that `v` vs `v-1` gap (capped per token), and neither TIS nor the
+  pre-update observer sees the upcoming `theta_post = v+1` update. Interpret
+  ULP/KL metrics per `policy_age` because they mix cross-engine and cross-version
+  gaps. Monitor response length and truncation and keep rollout preflight
+  checks enabled.
 - `record_gae_evidence` (actor-critic arm only) persists one compressed
   `step-{N}-rank-{R}.npz` per committed update under `{ckpt_root}/gae_evidence/`
   carrying the span identities, pre-update behavior values and written-back GAE

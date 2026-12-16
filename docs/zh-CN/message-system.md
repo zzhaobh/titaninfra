@@ -248,20 +248,21 @@ history_policy = {
 
 | 字段 | 含义 |
 |---|---|
-| `per_type` | 将 block 类型映射到 `HistoryAction(action="keep" | "drop" | "summarize")`；未声明类型默认 keep。 |
+| `per_type` | 将 block 类型映射到 `HistoryAction` (`keep`, `drop`, `summarize`)；未声明类型默认 keep。 |
 | `keep_last_n` | 将最近 N 个 assistant 回合保留为 current，更早轮次为 history。 |
 | `insert_summary` | 用上游提供的 `HistorySummaryBlock` 内容替换整个 history 区域。 |
 
-`summarize` 需要 `summary_template` 和 family 支持。Current-turn block 不受
-修改，history turn 的权重为 0。
+`NormalizedMessage.turn_role` 描述上下文位置，与说话者角色独立。未指定窗口时，
+最后一条 user 之前为 `history`，其余为 `current`。指定 `keep_last_n` 后，从后数 N 条
+assistant，并纳入前导 user/system，遇到 tool 或 assistant 停止；若全部能放下则全为
+current。普通显式策略要求在 `StreamConfig` 同时提供 N ≥ 1 和非空 `per_type`。
+归一化将历史消息权重置零，删除块后可能保留空消息壳。无策略时，history 标签本身
+不会屏蔽消息。Dispatch 不自动套用 `DEFAULT_HISTORY_POLICY`。
 
-`insert_summary=True` 与 `keep_last_n` 互斥，且不消费 `per_type`。如果源数据
-没有 summary block，history 区域会被丢弃。其他 history policy 需要同时给出
-`keep_last_n` 和 `per_type`，避免隐藏继承。
-
-未显式配置时，Qwen3、GPT-OSS 和 Gemma4 默认丢弃历史 thinking；Qwen2.5、
-Llama3、DeepSeek V3 和 DeepSeek V4 默认保留。这些家族默认值属于训推兼容
-契约，不应静默修改。
+逐块 `summarize` 用 `summary_template` 格式化文本。另一条路径 `insert_summary=True`
+与 `keep_last_n` 互斥，忽略 `per_type`；若上游摘要块到达归一化层，用标为 `summary`
+的零权重 system 轮替换历史。没有摘要块时历史会消失。**这些 encoder 仅建议使用
+keep/drop**。符合 schema 不保证摘要会被渲染，各摘要样式均无保底回退。
 
 ## 7. Tool 声明与转换
 
@@ -310,27 +311,25 @@ blocks。反向转换保留普通 `thinking + text` 的顺序和内容，不会�
 
 ## 8. 原生 encoder family 与能力边界
 
-每个原生 encoder 声明其支持的 blocks。下表用于导航，feature 级声明还会
-控制 tools、并行调用、history 和 reasoning 行为。
+九个 encoder 均声明文本、system、多轮、消息权重与 `FEATURE_HISTORY_POLICY_DROP`。Y 表示声明，— 表示未声明。工具包括声明、调用和结果。思考包括当前轮、历史轮与 mode；只有 `gpt_oss` 声明 effort。RL spans 要求完整提示与停止协议。
 
-| Family | Text | Thinking | Tool use/result | Image |
-|---|---|---|---|---|
-| Qwen3 | 是 | 是 | 是 | 否 |
-| Qwen2.5 | 是 | 否 | 否 | 否 |
-| Llama3 | 是 | 否 | 否 | 否 |
-| DeepSeek V3 | 是 | 否 | 是 | 否 |
-| DeepSeek V4 | 是 | 是 | 是 | 否 |
-| GPT-OSS | 是 | 是 | 是 | 否 |
-| Gemma4 | 是 | 是 | 是 | 否 |
-| Qwen3.5 | 是 | 是 | 是 | 是 |
+| 家族 | 工具 | 并行调用 | 思考 | 图像 | 摘要 | RL spans |
+|---|---|---|---|---|---|---|
+| `qwen3` | Y | Y | Y | — | — | — |
+| `qwen3_5` | Y | Y | Y | Y | — | — |
+| `qwen2_5` | — | — | — | — | — | — |
+| `llama3` | — | — | — | — | — | — |
+| `deepseek_v3` | Y | Y | — | — | — | — |
+| `deepseek_v4` | Y | — | Y | — | — | — |
+| `gpt_oss` | Y | Y | Y | — | — | — |
+| `gemma4` | Y | Y | Y | — | — | — |
+| `kimi_vl` | — | — | — | — | — | Y |
 
-其他 feature 声明覆盖 system prompt、multi-turn、parallel tool calls、
-thinking history、intent mode/effort、history summary 风格和权重覆盖。
-Sample 使用不支持的 feature 时，dispatch 会按约定警告或报错，而不是静默
-假装支持。
-
-新增 family 需要实现原生 encoder、声明 blocks/features，并添加 oracle/parity
-覆盖。不要通过通用 Jinja fallback 绕过这些工作。
+选配方前核对 `SUPPORTED_BLOCKS` 和 `SUPPORTED_FEATURES`。目前均未声明
+`FEATURE_HISTORY_POLICY_SUMMARIZE`、`FEATURE_HISTORY_SUMMARY_BLOCK` 或样式位。
+SFT 对不支持的块告警并裁剪；若 assistant 内容全部丢失，可抛 `EmptyAssistantError`。
+特性告警只覆盖检测到的用法，无法验证每种策略。接入新家族应提供原生编码和对齐用例。
+生产渲染不调用 `tokenizer.apply_chat_template`。
 
 ## 9. 运行时编码管线
 
@@ -369,6 +368,23 @@ call 和 stop marker。Protocol framing、tool result、system 文本和图像�
 Assembler 在 tokenize 前合并兼容的相邻 text segments，以保留 BPE 边界，
 然后输出对齐的 IDs、labels、positions 和可选权重。除非调用方显式允许
 segment 对齐截断，否则截断会明确失败。
+
+### RL 提示与文档边界
+
+预训练文本绕过对话编码。CPT 的消息流沿用 SFT 规则。RL 复用归一化、路由、家族分段与组装，
+为以 user 结尾的提示设置生成边界。`titaninfra.data.sft.renderer.render_prompt` 返回
+`RenderedPrompt`，包含 `token_ids`、`stop_policy`、`token_spans` 中的半开 `TokenSpan`
+区间，以及记录家族、encoder、renderer、可用 tokenizer 元数据、生成尾缀与选项的
+`RenderReceipt`。`KimiVLRenderer.render` 返回完整视图，其 `render_prompt` 仅返回 IDs。
+Kimi 解析器只处理纯文本。环境工具使用文本约定，原生工具调用、思考与图像超出解析范围。
+DeepSeek V4 需要专门的生成转场。
+
+`EXTEND` 要求采到停止标记，且新提示精确以前一提示和采样结果开头。保留原始采样 IDs 和
+行为 logprobs，屏蔽环境增量。可选的消息压缩按 token 预算从最旧的完整交互开始删除。
+`HistoryWindow` 固定 `HistoryPolicy` 选中的交互区间，RL 检查摘要能力。`CompactionEvent` 记录替换区间与保留后缀。`FULL_RENDER` 开启新的轨迹 `Segment`，
+使用独立训练文档和 `cache_salt` 隔离 KV，各文档共享同一 sibling 的优势。压缩仅支持
+同步 GRPO，排除 R3、TIS 和 MTP。`weight_version_spans` 追踪采样 token，默认拒绝混合版本。
+审计计数不开放异步中断轨迹的训练准入。
 
 ## 10. MDS 转换
 

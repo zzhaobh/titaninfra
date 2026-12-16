@@ -127,6 +127,17 @@ def test_non_sender_only_gathers_and_syncs():
         assert engine._post_send_sync.call_count == int(i == 0)
 
 
+def test_failed_sync_preserves_previous_metadata(producer):
+    source = _Source()
+    engines = [_engine(source), _engine(source)]
+    previous = engines[0]._sent_meta = source.metadata[:1]
+    engines[0]._post_send_sync.side_effect = RuntimeError("sync failed")
+    with pytest.raises(RuntimeError, match="sync failed"):
+        send_weights_fanout(engines, source)
+    assert engines[0]._sent_meta is previous
+    assert engines[1]._sent_meta is None
+
+
 def test_metadata_cache_is_per_receiver(producer):
     source = _Source()
     engines = [_engine(source), _engine(source)]

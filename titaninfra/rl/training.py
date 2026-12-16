@@ -41,7 +41,7 @@ aligned zero arrays for the Task 3 value pre-pass + GAE write-back.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -65,6 +65,42 @@ __all__ = [
     "rollout_to_actor_critic_training_sample",
     "rollout_to_training_sample",
 ]
+
+
+def rollout_to_training_documents(
+    rollout: Rollout, advantage: float, *, group_index: int, rollout_index: int
+) -> list[Any]:
+    """Project one rollout into independent Batcher documents, one per verified segment."""
+    if not any(
+        turn.compaction_event is not None or turn.bridge_action is BridgeAction.FULL_RENDER
+        for turn in rollout.turns
+    ):
+        return [
+            rollout_to_training_sample(
+                rollout, advantage, group_index=group_index, rollout_index=rollout_index
+            )
+        ]
+    if any(turn.completion.routed_experts is not None for turn in rollout.turns):
+        raise ValueError("R3 with compaction is unsupported")
+    if any(turn.completion.policy_version != rollout.policy_version for turn in rollout.turns):
+        raise ValueError("mixed policy versions cannot enter training")
+    documents: list[Any] = []
+    for segment in rollout.segments:
+        turns = rollout.turns[segment.turn_start : segment.turn_end]
+        first = replace(turns[0], bridge_action=None, prompt_prefix_len=None, compaction_event=None)
+        view = replace(rollout, turns=(first, *turns[1:]))
+        sample = rollout_to_training_sample(
+            view, advantage, group_index=group_index, rollout_index=rollout_index
+        )
+        documents.append(
+            replace(
+                sample,
+                rollout_id=RolloutTurnID(
+                    group_id=group_index, rollout_id=rollout_index, turn_id=segment.turn_start
+                ),
+            )
+        )
+    return documents
 
 
 def rollout_to_training_sample(

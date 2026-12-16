@@ -855,8 +855,9 @@ class _FixedEvaluator:
                         expected = evaluation_request_id(seed, sample.sample_id, sibling)
                         for turn_index, turn in enumerate(rollout.turns):
                             actual = turn.completion.request_id
-                            if not isinstance(actual, str) or not (
-                                actual == expected if turn_index == 0 else actual.startswith(f"{expected}-turn-")
+                            if not isinstance(actual, str) or actual not in (
+                                expected,
+                                f"{expected}-turn-{turn_index}",
                             ):
                                 raise RuntimeError(
                                     "runtime ignored evaluation.seed request plan for "

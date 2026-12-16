@@ -259,22 +259,25 @@ history_policy = {
 
 | Field | Meaning |
 |---|---|
-| `per_type` | Maps block type to `HistoryAction(action="keep" | "drop" | "summarize")`. Missing types default to keep. |
+| `per_type` | Maps block type to `HistoryAction` (`keep`, `drop`, `summarize`). Missing types default to keep. |
 | `keep_last_n` | Keep the latest N assistant turns as current; earlier turns are history. |
 | `insert_summary` | Replace the whole history region with supplied `HistorySummaryBlock` content. |
 
-`summarize` requires a `summary_template` and family support. Current-turn blocks
-are never modified. History turns receive weight zero.
+`NormalizedMessage.turn_role` describes context, independently of the speaker.
+Without a window, messages before the last user are `history`; the rest are
+`current`. With `keep_last_n`, count back N assistant messages, including their
+leading user/system messages up to a tool or assistant boundary. If all fit,
+all are current. For ordinary explicit policies, `StreamConfig` requires N ≥ 1
+and nonempty `per_type`. Normalization zeroes historical message weights and
+can leave empty message shells after dropping blocks. Without a policy, the
+history tag alone does not silence a message. Dispatch does not automatically
+apply `DEFAULT_HISTORY_POLICY`.
 
-`insert_summary=True` is mutually exclusive with `keep_last_n`, and does not
-consume `per_type`. If the source has no summary block, the history region is
-dropped. Other history policies require `keep_last_n` and `per_type` together to
-avoid hidden inheritance.
-
-With no explicit policy, Qwen3, GPT-OSS, and Gemma4 drop historical thinking by
-default; Qwen2.5, Llama3, DeepSeek V3, and DeepSeek V4 keep it by default.
-Family-specific defaults are part of the training/inference compatibility
-contract, so do not change them silently.
+Block `summarize` formats text with `summary_template`. Separately,
+`insert_summary=True` excludes `keep_last_n`, ignores `per_type`, and replaces
+history with a zero-weight system turn tagged `summary` if supplied blocks
+reach normalization. Without those blocks the history disappears. **Use only
+keep/drop for these encoders.** Schema acceptance alone does not guarantee rendering. No summary style has a guaranteed fallback.
 
 ## 7. Tool declarations and conversion
 
@@ -324,29 +327,26 @@ MDS.
 
 ## 8. Native encoder families and capability boundaries
 
-Block support is declared by each native encoder. This table is a navigation
-summary; feature-level declarations also control tools, parallel calls, history,
-and reasoning behavior.
+All nine encoders declare text, system, multi-turn, message weights and `FEATURE_HISTORY_POLICY_DROP`. Y = declared, — = undeclared. Tools includes declaration, call and result. Thinking covers current/history and mode; only `gpt_oss` declares effort. RL spans require the full prompt and stop contract.
 
-| Family | Text | Thinking | Tool use/result | Image |
-|---|---|---|---|---|
-| Qwen3 | Yes | Yes | Yes | No |
-| Qwen2.5 | Yes | No | No | No |
-| Llama3 | Yes | No | No | No |
-| DeepSeek V3 | Yes | No | Yes | No |
-| DeepSeek V4 | Yes | Yes | Yes | No |
-| GPT-OSS | Yes | Yes | Yes | No |
-| Gemma4 | Yes | Yes | Yes | No |
-| Qwen3.5 | Yes | Yes | Yes | Yes |
+| Family | Tools | Parallel | Thinking | Image | Summary | RL spans |
+|---|---|---|---|---|---|---|
+| `qwen3` | Y | Y | Y | — | — | — |
+| `qwen3_5` | Y | Y | Y | Y | — | — |
+| `qwen2_5` | — | — | — | — | — | — |
+| `llama3` | — | — | — | — | — | — |
+| `deepseek_v3` | Y | Y | — | — | — | — |
+| `deepseek_v4` | Y | — | Y | — | — | — |
+| `gpt_oss` | Y | Y | Y | — | — | — |
+| `gemma4` | Y | Y | Y | — | — | — |
+| `kimi_vl` | — | — | — | — | — | Y |
 
-Additional feature declarations cover system prompts, multi-turn, parallel tool
-calls, thinking history, intent mode/effort, history summary styles, and weight
-overrides. If a sample uses an unsupported feature, dispatch emits a warning or
-raises the specified error rather than silently treating it as supported.
-
-Adding a family means implementing its native encoder, declaring its supported
-blocks/features, and adding oracle/parity coverage. Do not add a generic Jinja
-fallback to bypass this work.
+Check `SUPPORTED_BLOCKS` and `SUPPORTED_FEATURES` before selecting a recipe.
+None declares `FEATURE_HISTORY_POLICY_SUMMARIZE`, `FEATURE_HISTORY_SUMMARY_BLOCK`
+or a style. SFT warns and prunes unsupported blocks; losing all assistant
+content can raise `EmptyAssistantError`. Feature warnings cover detected uses;
+they do not validate every policy. Add native encoding and parity cases for
+new families. Production rendering does not call `tokenizer.apply_chat_template`.
 
 ## 9. Runtime encoding pipeline
 
@@ -388,6 +388,29 @@ The Assembler merges compatible adjacent text segments before tokenization to
 preserve BPE boundaries, then emits aligned IDs, labels, positions, and optional
 weights. Segment truncation fails loudly unless the caller explicitly enables
 segment-aligned truncation.
+
+### RL prompt and document boundaries
+
+Pretraining text bypasses chat encoding. CPT applies SFT rules to its message
+streams. RL shares normalization, routing, family segments and assembly, then
+adds a generation boundary for a prompt ending in a user message.
+`titaninfra.data.sft.renderer.render_prompt` returns `RenderedPrompt` with
+`token_ids`, `stop_policy`, half-open `TokenSpan` ranges in `token_spans`, and a
+`RenderReceipt` identifying family, encoder, renderer, available tokenizer
+metadata, trailer and options. `KimiVLRenderer.render` exposes this view;
+its `render_prompt` returns IDs only. Kimi parses plain text. Environment tools
+use text conventions; native tool calls, thinking and images are outside this
+parser. DeepSeek V4 needs a dedicated generation transition.
+
+`EXTEND` requires a sampled stop and an exact prompt-plus-completion prefix.
+Keep original sampled IDs and behavior logprobs; mask environment additions.
+Opt-in message compaction removes oldest complete interactions within a token
+budget. `HistoryWindow` freezes the interaction range selected by `HistoryPolicy`. RL checks summary capabilities. A `CompactionEvent` records the replacement range and retained suffix.
+`FULL_RENDER` starts a new trajectory `Segment` with a separate training
+document and `cache_salt` for KV isolation. Documents share the sibling's
+advantage. Compaction requires synchronous GRPO without R3, TIS or MTP.
+`weight_version_spans` trace sampled tokens; mixed versions default to rejection.
+Audit counts do not authorize training on interrupted async rollouts.
 
 ## 10. MDS conversion
 

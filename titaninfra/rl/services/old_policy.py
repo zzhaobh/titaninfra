@@ -18,6 +18,7 @@ from titaninfra.rl.services.correction import (
     compute_geometric_sequence_mask,
     compute_token_tis_weights,
     ess_fraction,
+    token_tis_keep,
 )
 from titaninfra.rl.services.trainer import TrainerStateError
 
@@ -101,6 +102,8 @@ def run_tis_correction_writeback(
     scores = forward(microbatch_groups=microbatch_groups, global_routing_token_counts=batch.global_routing_token_counts)
     if not scores or list(map(len, scores)) != list(map(len, microbatch_groups)):
         raise TrainerStateError("forward_old_logprobs group shape mismatch")
+    recount = config.sequence_mask != "none" or config.mask_low is not None
+    token_keeps = []
     rejected = sequences = 0
     deltas, weights, effective = [], [], []
     for group, values in zip(microbatch_groups, scores, strict=True):
@@ -126,21 +129,33 @@ def run_tis_correction_writeback(
                 rejected += stats["rejected_sequences"]
                 sequences += stats["kept_sequences"] + stats["rejected_sequences"]
                 mb.loss_mask = effective_mask & keep
+            delta = old[effective_mask].double() - behavior[effective_mask].double()
+            if config.mask_low is not None and config.mask_high is not None:
+                token_keep = token_tis_keep(delta, config.mask_low, config.mask_high)
+                token_keeps.append(token_keep)
+                keep = torch.zeros_like(effective_mask)
+                keep[effective_mask] = token_keep
+                mb.loss_mask = mb.loss_mask & keep
+                w.masked_fill_(~keep, 0.0)
+            if recount:
                 mb.loss_token_counts = mb.loss_mask.sum().reshape_as(mb.loss_token_counts).to(mb.loss_token_counts)
             mb.advantages = apply_correction_to_advantages(mb.advantages, w, mb.loss_mask)
             if config.replace_denominator:
                 mb.generator_logprobs = old
-            deltas.append(old[effective_mask].double() - behavior[effective_mask].double())
+            deltas.append(delta)
             weights.append(w[effective_mask])
             effective.append(w[mb.loss_mask])
-    if config.sequence_mask != "none":
+    if recount:
         batch = _recount(engine, microbatch_groups, batch)
     delta = torch.cat(deltas)
     n = delta.numel()
-    return batch, {
+    metrics = {
         "correction/tis_clip_fraction": (delta > math.log(config.cap)).double().mean().item() if n else None,
         "correction/tis_mean_weight": torch.cat(weights).double().mean().item() if n else None,
         "correction/ess_fraction": ess_fraction(torch.cat(effective), n) if n else None,
         "correction/seq_rejected_fraction": rejected / sequences if sequences else 0.0,
         "correction/old_policy_logprob_abs_diff_mean": delta.abs().mean().item() if n else None,
     }
+    if config.mask_low is not None:
+        metrics["correction/tis_masked_fraction"] = (~torch.cat(token_keeps)).double().mean().item() if n else None
+    return batch, metrics

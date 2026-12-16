@@ -124,12 +124,16 @@ from titaninfra.rl import RLConfig, RLTrainer, RLResult, GRPOConfig, PPOConfig, 
 ```
 
 `RLConfig` nests the same `ModelConfig` and `TrainConfig` described above, plus
-frozen sections for the algorithm (`GRPOConfig`, critic-free `PPOConfig`, or
-actor-critic `PPOConfig(advantage_estimator="gae", critic=CriticConfig(...))`
+frozen sections for the algorithm (`GRPOConfig` with optional
+`normalize_advantage=False`, `DAPOConfig(name="dapo")` Clip-Higher, critic-free
+`PPOConfig`, or actor-critic
+`PPOConfig(advantage_estimator="gae", critic=CriticConfig(...))`
 with a shared value head and token-level GAE),
-the environment (single-turn function, bounded N-turn message, RLGym, IF gym,
+the environment (single-turn function, bounded N-turn message with optional
+`CompactionConfig` / `PartialRolloutConfig` on synchronous GRPO, RLGym, IF gym,
 or the opt-in CPU environment actor), the rubric (function or composed), the
-optional decoupled `tis=TISConfig(...)` on GRPO and critic-free PPO,
+optional decoupled `tis=TISConfig(...)` on GRPO/DAPO and critic-free PPO
+(with optional paired IcePop `mask_low` / `mask_high` bounds),
 schedule (`SyncConfig`, `PipelinedConfig` with age-0 DCP-save / age-1
 lookahead overlap, or `AsyncConfig` bounded FIFO async with `wait`/`drop`/`correct`),
 rollout budgets, Monarch resources, the vLLM generator,

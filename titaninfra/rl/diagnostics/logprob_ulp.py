@@ -63,7 +63,7 @@ from typing import Any
 
 import torch
 
-from titaninfra.rl.services.correction import geometric_sequence_stats, kish_ess
+from titaninfra.rl.services.correction import geometric_sequence_stats, kish_ess, token_tis_keep
 
 __all__ = [
     "fp32_ulp",
@@ -180,6 +180,8 @@ def logprob_ulp_metrics(
     loss_mask: torch.Tensor,
     *,
     tis_cap: float = 2.0,
+    mask_low: float | None = None,
+    mask_high: float | None = None,
     sequence_ids: torch.Tensor | None = None,
     ulp_reference_floor: float = 1e-3,
 ) -> dict[str, Any]:
@@ -243,8 +245,20 @@ def logprob_ulp_metrics(
     if sequence_ids is not None:
         ids = sequence_ids[loss_mask.to(sequence_ids.device)].to(gaps.device)
         extra["sequence"] = _sequence_metrics(ids, gaps)
+    shadow = {}
+    if mask_low is not None or mask_high is not None:
+        if not isinstance(mask_low, Real) or not isinstance(mask_high, Real):
+            raise ValueError("mask_low and mask_high must be set together as real numbers")
+        keep = token_tis_keep(gaps, mask_low, mask_high)
+        shadow = {
+            "mask_low": float(mask_low),
+            "mask_high": float(mask_high),
+            "masked_fraction": float((~keep).double().mean()) if count else None,
+        }
     if count == 0:
-        return {**_empty_result("empty_mask"), **extra}
+        empty = _empty_result("empty_mask")
+        empty["tis_shadow"].update(shadow)
+        return {**empty, **extra}
     abs_diff = gaps.abs()
     magnitude = selected_behavior.double().abs()
     ulp_distance = abs_diff / _fp32_ulp_tensor(magnitude.clamp_min(ulp_reference_floor))
@@ -280,6 +294,7 @@ def logprob_ulp_metrics(
     if not math.isfinite(mean_weight):
         mean_weight = float((clipped / tis_cap).mean()) * tis_cap
     extra["tis_shadow"] = {
+        **shadow,
         "cap": tis_cap,
         "clip_fraction": float((importance_ratio_T > tis_cap).double().mean()),
         "mean_weight": mean_weight,

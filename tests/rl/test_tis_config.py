@@ -30,6 +30,16 @@ def test_optional_tis():
         {"seq_low": 1},
         {"seq_high": 1},
         {"seq_high": float("nan")},
+        {"mask_low": 0.5},
+        {"mask_high": 2.0},
+        {"mask_low": 0, "mask_high": 2.0},
+        {"mask_low": 1, "mask_high": 2.0},
+        {"mask_low": 0.5, "mask_high": 1},
+        {"mask_low": "0.5", "mask_high": 2.0},
+        {"mask_low": 0.5, "mask_high": "2"},
+        {"mask_low": False, "mask_high": 2.0},
+        {"mask_low": float("nan"), "mask_high": 2.0},
+        {"mask_low": 0.5, "mask_high": float("inf")},
         {"sequence_mask": "other"},
         {"extra": True},
     ],
@@ -45,10 +55,11 @@ def test_parallelism(axis):
         _config(algorithm=_ppo_algorithm(tis={}), model=_model().model_copy(update={axis: 2}))
 
 
-def test_tis_with_expert_replay():
+@pytest.mark.parametrize("tis", [{}, {"mask_low": 0.5, "mask_high": 2.0}])
+def test_tis_with_expert_replay(tis):
     generator = _config().generator.model_copy(update={"enable_prefix_caching": True})
-    cfg = _config(algorithm=_ppo_algorithm(tis={}, expert_replay={"enabled": True}), generator=generator)
-    assert cfg.algorithm.tis == TISConfig()
+    cfg = _config(algorithm=_ppo_algorithm(tis=tis, expert_replay={"enabled": True}), generator=generator)
+    assert cfg.algorithm.tis == TISConfig(**tis)
     assert cfg.algorithm.expert_replay.enabled
 
 

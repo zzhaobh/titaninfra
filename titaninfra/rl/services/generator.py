@@ -255,6 +255,7 @@ class GeneratorService:
         token_ids: Sequence[int],
         *,
         max_tokens: int | None = None,
+        cache_salt: str | None = None,
     ) -> Completion:
         """Sample one completion under the committed version, fail-closed."""
         self._ensure_running()
@@ -263,6 +264,7 @@ class GeneratorService:
                 request_id,
                 token_ids,
                 max_tokens=max_tokens,
+                **({"cache_salt": cache_salt} if cache_salt is not None else {}),
                 detokenize=self._detokenize,
                 parse_completion=self._parse_completion,
             )

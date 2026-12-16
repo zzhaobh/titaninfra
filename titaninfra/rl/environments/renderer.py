@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from titaninfra.data.sft.encoders.kimi_vl import kimi_stop_policy
+from titaninfra.data.sft.history import HistoryWindow
 from titaninfra.data.sft.renderer import render_prompt
 from titaninfra.data.sft.types import RenderedPrompt, StopPolicy
 from titaninfra.rl.types import BridgeAction
@@ -120,10 +121,14 @@ class KimiVLRenderer:
         """The full family stop contract (server EOS relation, retention evidence)."""
         return self._stop_policy
 
-    def render(self, messages: Sequence[Mapping[str, Any]]) -> RenderedPrompt:
+    family = "kimi_vl"
+
+    def render(
+        self, messages: Sequence[Mapping[str, Any]], *, history: HistoryWindow | None = None,
+    ) -> RenderedPrompt:
         """Full prompt view: ids, stop policy, spans and receipt."""
         sample_json = {"messages": [dict(message) for message in messages]}
-        return render_prompt(sample_json, self._tokenizer, family="kimi_vl")
+        return render_prompt(sample_json, self._tokenizer, family=self.family, history=history)
 
     def render_prompt(self, messages: Sequence[Mapping[str, Any]]) -> tuple[int, ...]:
         """Return the prompt token ids for ``messages`` as a tuple."""
@@ -136,6 +141,7 @@ class KimiVLRenderer:
         messages: Sequence[Mapping[str, Any]],
         *,
         allow_full_render: bool = False,
+        history: HistoryWindow | None = None,
     ) -> BridgeResult:
         """Prove that a new prompt extends the original sampled token history.
 
@@ -153,7 +159,7 @@ class KimiVLRenderer:
             raise ValueError("previous_prompt_ids must be nonempty")
         if not previous_completion:
             raise ValueError("previous_completion_ids must be nonempty")
-        rendered = self.render(messages)
+        rendered = self.render(messages, history=history)
         previous = (*previous_prompt, *previous_completion)
         candidate = rendered.token_ids
         prefix_len = 0

@@ -20,9 +20,14 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from titaninfra.data.schema import HistoryPolicy
+from titaninfra.data.sft.history import Summarizer, require_history
 from titaninfra.monitoring.resources import observe_event, observed, phase
+from titaninfra.rl.agent.compaction import compact
+from titaninfra.rl.agent.config import CompactionConfig, PartialRolloutConfig
+from titaninfra.rl.agent.trajectory import version_counts
 from titaninfra.rl.environments.function import (
     _coerce_reward,
     _infra_failure,
@@ -51,7 +56,7 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 Message = Mapping[str, Any]
-GenerateIdsFn = Callable[[str, tuple[int, ...]], Awaitable[Completion]]
+GenerateIdsFn = Callable[..., Awaitable[Completion]]
 RewardFn = Callable[[Sample, Completion], float | RubricOutput]
 
 
@@ -115,6 +120,14 @@ class MessageRolloutConfig(BaseModel):
     max_turns: int = Field(default=2, strict=True, ge=1, le=8)
     timeout_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     max_context_tokens: int | None = Field(default=None, ge=1, strict=True)
+    compaction: CompactionConfig | None = None
+    partial_rollout: PartialRolloutConfig = PartialRolloutConfig()
+
+    @model_validator(mode="after")
+    def _validate_budget(self) -> MessageRolloutConfig:
+        if self.compaction is not None:
+            self.compaction.check_budget(self.max_turns, self.max_context_tokens)
+        return self
 
 
 class LocalToolEnv:
@@ -208,6 +221,7 @@ async def run_message_rollout(
     policy_version: int,
     config: MessageRolloutConfig,
     prompt_token_ids: tuple[int, ...] | None = None,
+    summarize: Summarizer | None = None,
 ) -> Rollout:
     """Run at most ``config.max_turns`` assistant turns while preserving sampled token history.
 
@@ -241,6 +255,21 @@ async def run_message_rollout(
             prefix_len: int | None = None
             bridge_action: BridgeAction | None = None
             turns: list[Turn] = []
+            starts: list[int] = []
+            history = None
+            event = None
+            epoch = 0
+            salt = None
+            budget = config.compaction
+            if summarize is not None and budget is None:
+                raise ValueError("summarize requires compaction")
+            if budget is not None:
+                if not getattr(renderer, "family", None):
+                    raise ValueError("compaction requires a family renderer")
+                if summarize is None:
+                    require_history(renderer.family, HistoryPolicy(keep_last_n=1), set())
+                else:
+                    require_history(renderer.family, HistoryPolicy(insert_summary=True), {"system_prefix"})
 
             for turn_index in range(config.max_turns):
                 if (
@@ -257,10 +286,14 @@ async def run_message_rollout(
                 completion = await generate_ids_fn(
                     f"{request_id_prefix}-turn-{turn_index}",
                     prompt_ids,
+                    **({"cache_salt": salt} if salt else {}),
                 )
                 if not isinstance(completion, Completion):
                     raise TypeError("generate_ids_fn must return Completion")
                 if completion.policy_version != policy_version:
+                    if config.partial_rollout.mixed_version_policy == "audit":
+                        counts = version_counts((*turns, Turn(completion)), config.partial_rollout)
+                        logger.error("agent/1 request=%s sampled_tokens_by_version=%s", request_id_prefix, counts)
                     raise ValueError(
                         "policy_version mismatch: requested "
                         f"{policy_version}, completion has {completion.policy_version}"
@@ -271,6 +304,7 @@ async def run_message_rollout(
                         prompt_token_ids=prompt_ids,
                         prompt_prefix_len=prefix_len,
                         bridge_action=bridge_action,
+                        compaction_event=event,
                     )
                 )
                 if completion.finish_reason != "stop":
@@ -305,6 +339,8 @@ async def run_message_rollout(
                     )
                 if not isinstance(step, EnvStep):
                     raise TypeError("environment.step must return EnvStep")
+                if budget is not None:
+                    starts.append(len(messages))
                 messages = (*messages, assistant_message, *step.messages)
                 if step.done:
                     return _terminal_rollout(
@@ -327,6 +363,7 @@ async def run_message_rollout(
                         completion.token_ids,
                         messages,
                         allow_full_render=False,
+                        **({"history": history} if history else {}),
                     )
                 except ValueError:
                     logger.exception(
@@ -351,6 +388,24 @@ async def run_message_rollout(
                 prompt_ids = bridged.prompt.token_ids
                 prefix_len = bridged.prefix_len
                 bridge_action = bridged.action
+                event = None
+                if budget is not None and len(prompt_ids) > budget.trigger_tokens:
+                    result = None
+                    if epoch < budget.max_compactions:
+                        result = compact(
+                            renderer, messages, tuple(starts), prompt_ids, budget.trigger_tokens,
+                            previous=history, summarize=summarize,
+                        )
+                    if result is None:
+                        return _terminal_rollout(
+                            sample, policy_version, RolloutStatus.TRUNCATED_PROMPT_TOO_LONG, turns
+                        )
+                    history, event = result
+                    prompt_ids = event.after_tokens
+                    prefix_len = 0
+                    bridge_action = BridgeAction.FULL_RENDER
+                    epoch += 1
+                    salt = f"rl:{request_id_prefix}:v{policy_version}:seg-{epoch}"
 
             raise AssertionError("message rollout exhausted without a terminal state")
         finally:
@@ -392,6 +447,13 @@ async def run_message_rollout(
         )
         return _infra_failure(sample, policy_version)
 
+    if rollout.turns and (config.compaction or config.partial_rollout.mixed_version_policy == "audit"):
+        counts = version_counts(rollout.turns, config.partial_rollout)
+        if config.partial_rollout.mixed_version_policy == "audit":
+            logger.info("agent/1 request=%s sampled_tokens_by_version=%s", request_id_prefix, counts)
+        if config.compaction:
+            if not rollout.segments:
+                raise ValueError("missing trajectory segments")
     if (
         reward_fn is not None
         and rollout.turns

@@ -148,8 +148,14 @@ class _GeneratorClient:
         token_ids: Sequence[int],
         *,
         max_tokens: int | None = None,
+        cache_salt: str | None = None,
     ) -> Completion:
-        return await self._pool.generate(request_id, token_ids, max_tokens=max_tokens)
+        return await self._pool.generate(
+            request_id,
+            token_ids,
+            max_tokens=max_tokens,
+            **({"cache_salt": cache_salt} if cache_salt is not None else {}),
+        )
 
     @property
     def active_session_leases(self) -> tuple[str, ...]:
@@ -809,8 +815,14 @@ class GeneratorActor(Actor):
         token_ids: Sequence[int],
         *,
         max_tokens: int | None = None,
+        cache_salt: str | None = None,
     ) -> Completion:
-        return await self._service.generate(request_id, token_ids, max_tokens=max_tokens)
+        return await self._service.generate(
+            request_id,
+            token_ids,
+            max_tokens=max_tokens,
+            **({"cache_salt": cache_salt} if cache_salt is not None else {}),
+        )
 
     @concurrent_endpoint
     @_worker_call

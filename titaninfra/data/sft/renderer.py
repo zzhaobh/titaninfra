@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from titaninfra.data.sft.assembler import assemble
 from titaninfra.data.sft.gen_prompt import generation_prompt_for
+from titaninfra.data.sft.history import HistoryWindow
 from titaninfra.data.sft.rl_prompt import _rl_prompt_segments
 from titaninfra.data.sft.types import (
     RenderedPrompt,
@@ -56,6 +57,7 @@ def render_prompt(
     family: str,
     *,
     max_length: int | None = None,
+    history: HistoryWindow | None = None,
 ) -> RenderedPrompt:
     """Render one RL rollout prompt as a ``RenderedPrompt``.
 
@@ -65,7 +67,7 @@ def render_prompt(
     builder. The returned ``token_ids`` are byte-identical to
     ``build_rl_prompt_ids(...)`` for the same inputs.
     """
-    segments, encoder_name, encoder = _rl_prompt_segments(sample_json, tokenizer, family)
+    segments, encoder_name, encoder = _rl_prompt_segments(sample_json, tokenizer, family, history=history)
     stop_policy = _resolve_stop_policy(encoder, family)
 
     trailer = generation_prompt_for(family) or None
