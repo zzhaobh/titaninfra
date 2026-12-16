@@ -139,15 +139,14 @@ must match a prior `ToolUseBlock.id`.
 ```json
 {
   "type": "image",
-  "source": {"type": "path", "data": "/data/example.jpg"},
+  "source": {"type": "base64", "data": "<base64-encoded image>"},
   "weight": null
 }
 ```
 
-An image reference. Sources can be path, bytes, base64, or a supported PIL-like
-object in internal processing paths. Image tokens are masked and are not treated
-as text to be generated. Current public native image support is family-specific,
-with Qwen3.5 as the VLM path.
+SFT accepts `base64` or `bytes` sources. Use base64 in JSONL. Qwen3.5 and
+Inkling 2 Mini support masked user images. Mini also supports tool images
+with a single unambiguous call ID and separate responses to parallel calls.
 
 ### `HistorySummaryBlock`
 
@@ -531,7 +530,7 @@ Do not bypass these checks by rendering a string outside the native pipeline.
 }
 ```
 
-`effort` controls the GPT-OSS and Inkling 2 Mini reasoning prompts.
+`effort` controls the GPT-OSS and Inkling 2 Mini reasoning prompts. All nine RL-capable families reject Mini-only effort values in both SFT and RL prompts.
 
 ### Tool loop
 

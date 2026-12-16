@@ -51,6 +51,45 @@ def test_public_dcp_hf_roundtrip(tmp_path):
         torch.testing.assert_close(actual[name], expected, rtol=0, atol=0, msg=name)
 
 
+@pytest.mark.parametrize("defect", ["extra", "integer", "missing", "shape", "duplicate", "index", "duplicate_index"])
+def test_rejects_invalid_hf_source_before_dcp_load(tmp_path, defect):
+    from safetensors.torch import save_file
+
+    from titaninfra import from_hf
+    from titaninfra.models import load_model_spec
+
+    cfg = load_model_spec("inkling2_loop", "debugmodel")
+    model = cfg.build()
+    model.init_states()
+    weights = model.state_dict_adapter_cls(cfg, None).to_hf(model.state_dict())
+    src, dest = tmp_path / "source", tmp_path / "dest"
+    src.mkdir()
+    key = "lm_head.weight"
+    if defect == "extra":
+        weights["extra.weight"] = torch.ones(1)
+    elif defect == "integer":
+        weights[key] = weights[key].int()
+    elif defect == "missing":
+        del weights[key]
+    elif defect == "shape":
+        weights[key] = weights[key][:-1]
+    elif defect == "duplicate":
+        save_file({key: weights[key]}, src / "other.safetensors")
+    filename = "model.safetensors"
+    if defect in ("index", "duplicate_index"):
+        filename = "model-00001-of-00002.safetensors"
+        index = dict.fromkeys(weights, filename)
+        index[key] = "model-00002-of-00002.safetensors"
+        mapping = json.dumps(index)
+        if defect == "duplicate_index":
+            mapping = mapping[:-1] + f', "{key}": "{filename}"}}'
+        (src / "model.safetensors.index.json").write_text('{"weight_map":' + mapping + "}")
+    save_file(weights, src / filename)
+    with pytest.raises(ValueError, match="extra.weight|lm_head.weight"):
+        from_hf(str(src), str(dest), "inkling2_loop/debugmodel")
+    assert not dest.exists()
+
+
 def test_mini_checks_actual_checkpoint_separately_from_tokenizer(tmp_path):
     pytest.importorskip("torchtitan")
     from titaninfra.models import load_model_spec

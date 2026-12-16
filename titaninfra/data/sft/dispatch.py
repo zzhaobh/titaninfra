@@ -485,9 +485,6 @@ def tokenize_sample(
     normalized = normalize.from_sft_sample(sample_json)
     encoder_name = router.route(normalized, family)
     history.require_normalized_history(encoder_name, normalized)
-    if family != "inkling2_loop" and normalized.thinking_intent is not None:
-        if normalized.thinking_intent.effort not in (None, "low", "medium", "high"):
-            raise ValueError(f"invalid effort for {family}: {normalized.thinking_intent.effort!r}")
 
     # Boundary builder: collapse (sft_mask_mode × train_on_inputs ×
     # per-message weight) into NormalizedMessage.weight so the encoder

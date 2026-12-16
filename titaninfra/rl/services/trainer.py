@@ -1046,8 +1046,13 @@ def _default_engine_factory(config: RLConfig, hf_ckpt_path: str) -> Any:
     if model_config.cp > 1:
         model_spec = _apply_context_parallel_transform(model_spec)
     balance_spec = resolve_balance(family, model_config)
-    if balance_spec.bias_gamma is not None or model_config.moe_top_k is not None:
-        model_spec = _apply_moe_config(model_spec, balance_spec.bias_gamma, model_config.moe_top_k)
+    if balance_spec.bias_gamma is not None or model_config.moe_top_k is not None or model_config.freeze_expert_bias:
+        model_spec = _apply_moe_config(
+            model_spec,
+            balance_spec.bias_gamma,
+            model_config.moe_top_k,
+            freeze_expert_bias=model_config.freeze_expert_bias,
+        )
     if model_config.ep > 1:
         model_spec = _apply_moe_comm_backend(
             model_spec,

@@ -65,7 +65,7 @@ def test_bad_jsonl_row_preserves_neighbors(hf, tmp_path, caplog, preload, messag
         data = {"messages": [QA[0], {"role": "assistant", "content": str(i)}]} if messages else {"text": str(i)}
         return json.dumps(data) + "\n"
 
-    (source / "a.jsonl").write_text(row(1))
+    (source / "a.jsonl").write_text('{"id":"missing-column"}\n' + row(1))
     (source / "b.jsonl").write_text(row(2) + "{broken\nnull\n" + row(3))
     kwargs = dict(tokenizer_path=str(ROOT), tokenizer_name=FAMILY, num_workers=2, num_shards=2, preload=preload)
     if messages:
@@ -79,8 +79,9 @@ def test_bad_jsonl_row_preserves_neighbors(hf, tmp_path, caplog, preload, messag
         "2",
         "3",
     ]
-    assert stats["excluded"] == 2
-    assert "b.jsonl:2" in caplog.text and "b.jsonl:3" in caplog.text and "excluded=2" in caplog.text
+    assert stats["excluded"] == 3
+    assert "missing-column" in caplog.text
+    assert "b.jsonl:2" in caplog.text and "b.jsonl:3" in caplog.text and "excluded=3" in caplog.text
 
 
 @pytest.mark.parametrize("preload", [False, True])
@@ -259,6 +260,15 @@ def test_effort_family(hf):
     assert not validate(sample, family=FAMILY).ok
     with pytest.raises(ValueError, match="effort"):
         tokenize_sample(sample, hf, FAMILY)
+
+
+@pytest.mark.parametrize("effort", [0.7, "xhigh"])
+def test_rl_rejects_mini_effort(effort):
+    from titaninfra.data.sft.rl_prompt import _rl_prompt_segments
+
+    sample = {"messages": QA[:1], "thinking_intent": {"effort": effort}}
+    with pytest.raises(ValueError, match="invalid effort for gpt_oss"):
+        _rl_prompt_segments(sample, None, "gpt_oss")
 
 
 def test_legacy_tool():

@@ -834,8 +834,7 @@ def _validate_columns(
     if not sample_records:
         return
 
-    available_cols = set(sample_records[0].keys())
-
+    available_cols = {key for row in sample_records for key in row} if isolate_rows else set(sample_records[0])
     required_key = text_key if mode == "pretrain" else messages_key
     if required_key not in available_cols:
         key_param = "text_key" if mode == "pretrain" else "messages_key"

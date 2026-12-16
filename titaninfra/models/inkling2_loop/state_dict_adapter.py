@@ -62,6 +62,15 @@ _PACKED_CHECKPOINT_ERROR = (
 )
 
 
+def _unique_index_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate HF index key: {key}")
+        result[key] = value
+    return result
+
+
 def _vision_keys(num_layers: int):
     roots = {
         "class_embedding": "embeddings.class_embedding",
@@ -180,5 +189,28 @@ class Inkling2StateDictAdapter(StateDictAdapter):
     ) -> HuggingFaceStorageReader:
         if from_quantized:
             raise ValueError(_PACKED_CHECKPOINT_ERROR)
-        self.validate_hf_assets(self.model_config, Path(path))
-        return super().get_hf_storage_reader(path, thread_count=thread_count)
+        source = Path(path)
+        self.validate_hf_assets(self.model_config, source)
+        reader = super().get_hf_storage_reader(path, thread_count=thread_count)
+        # DCP loads only requested keys and casts into the destination buffers.
+        with torch.device("meta"):
+            expected = self.to_hf(self.model_config.build().state_dict())
+        metadata = reader.read_metadata()
+        actual = metadata.state_dict_metadata
+        if different := actual.keys() ^ expected.keys():
+            raise ValueError(f"Missing or unexpected HF tensor: {min(different)}")
+        for key, tensor in expected.items():
+            entry = actual[key]
+            if len(entry.chunks) != 1 or entry.size != tensor.shape or entry.chunks[0].sizes != tensor.shape:
+                raise ValueError(f"Duplicate or wrong shape for HF tensor: {key}")
+            if entry.properties.dtype not in (torch.float32, torch.bfloat16, torch.float16):
+                raise ValueError(f"Expected floating-point HF tensor: {key}")
+        index = source / "model.safetensors.index.json"
+        if index.is_file():
+            files = json.loads(index.read_bytes(), object_pairs_hook=_unique_index_keys)["weight_map"]
+            if different := files.keys() ^ expected.keys():
+                raise ValueError(f"Missing or unexpected HF index key: {min(different)}")
+            for item, info in metadata.storage_data.items():
+                if files[item.fqn] != Path(info.relative_path).name:
+                    raise ValueError(f"Wrong HF shard for {item.fqn}")
+        return reader

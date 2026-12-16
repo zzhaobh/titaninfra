@@ -133,14 +133,14 @@ Assistant 发起的工具调用。`id` 与后续 tool result 配对；`input` �
 ```json
 {
   "type": "image",
-  "source": {"type": "path", "data": "/data/example.jpg"},
+  "source": {"type": "base64", "data": "<base64-encoded image>"},
   "weight": null
 }
 ```
 
-图像引用。内部处理路径支持 path、bytes、base64 或受支持的 PIL-like 对象。
-图像 token 不参与 loss，也不会被当成待生成文本。当前公开原生图像支持
-取决于 family，Qwen3.5 是 VLM 路径。
+SFT 接受 `base64` 或 `bytes` 来源，JSONL 推荐使用 base64。Qwen3.5 和
+Inkling 2 Mini 均支持 user 图像，图像 token 不参与 loss。Mini 还支持关联唯一调用 ID 的
+tool 图像，以及将并行调用的结果分成多条 tool 消息。
 
 ### `HistorySummaryBlock`
 
@@ -496,7 +496,7 @@ tokenize_sample(
 }
 ```
 
-`effort` 调节 GPT-OSS 与 Inkling 2 Mini 的推理强度提示。
+`effort` 调节 GPT-OSS 与 Inkling 2 Mini 的推理强度提示。除 Mini 外，九个家族的 SFT 与 RL prompt 入口都拒绝 Mini 专用的 effort 取值。
 
 ### Tool loop
 
