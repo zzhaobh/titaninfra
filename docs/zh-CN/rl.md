@@ -79,10 +79,17 @@ RL 专用副本，也没有字段翻译。其余 section 是冻结的小型 Pyda
 train.global_batch_size`。`train.steps` 是跨运行的总 optimizer update
 目标；`RLResult.steps` 统计本次调用提交的 update 数。
 
-## 算法：GRPO、critic-free PPO 与 actor-critic PPO
+## 算法：GRPO、DAPO、critic-free PPO 与 actor-critic PPO
 
 `GRPOConfig` 保持 1.2.0 语义：组相对优势、`group_size >= 2`、
-`kl_coef=0`、`loss_reduction="token_mean"`。
+`kl_coef=0`、`loss_reduction="token_mean"`。设置 `normalize_advantage=False`
+时仅在组内做奖励中心化、不除以组标准差（Dr. GRPO 去标准化消融）。
+
+`DAPOConfig(name="dapo", ratio_clip_low=0.20, ratio_clip_high=0.28)` 是
+Clip-Higher 算法臂：复用 GRPO 的逐组优势与 token-mean 归约，底层调用上游
+TorchTitan `DAPOLoss` 的非对称 PPO 裁剪区间
+（`0 < ratio_clip_low <= ratio_clip_high < 1`），为正优势的低概率 token
+留出更大的上行探索空间。它与 GRPO 一样支持 TIS（含双侧掩码）与 R3 组合。
 
 `PPOConfig(name="ppo", advantage_estimator="batch_mean")` 是第二个类型化
 算法臂，显式 **critic-free**：在整个 pre-DP 训练批上计算一个总体均值/标准差
@@ -117,9 +124,13 @@ MTP；流水线调度、PP/CP/TP > 1 与 MTP 模型配置都是响亮的配置�
 collective）。行为 logprob 非有限的 token 始终同时排除在 loss 与分母之外。
 TIS 可与 R3 expert replay 组合：冻结旧策略预前向通过共享的
 `replay_microbatch` 上下文重放完全相同的捕获路由，使 `o` 与训练前向经过
-相同的专家路径。actor-critic GAE、MTP、TP/PP/CP > 1 与约束训练解码在 TIS
-下仍被拒绝；policy age 超过 1 时必须搭配
-`AsyncConfig(stale_policy="correct")`。
+相同的专家路径。成对设置 `mask_low` / `mask_high`（如 `mask_low=0.5`、
+`mask_high=2.0`，IcePop 双侧掩码）会把未截断比值 `exp(o - b)` 落在
+`[mask_low, mask_high]` 之外的 token 权重置零并移出 loss 分母（通过一次
+DP `SUM` 重算分母，全局零存活 token 时响亮失败），并上报
+`correction/tis_masked_fraction`；两者均为 `None`（默认）时保持仅截断行为。
+actor-critic GAE、MTP、TP/PP/CP > 1 与约束训练解码在 TIS 下仍被拒绝；
+policy age 超过 1 时必须搭配 `AsyncConfig(stale_policy="correct")`。
 
 ## 环境：函数、消息、gym 与环境 actor
 
@@ -132,7 +143,15 @@ TIS 可与 R3 expert replay 组合：冻结旧策略预前向通过共享的
   assistant span 保留原始 token、行为 logprob 与 loss mask，环境/用户增量
   被 mask。已验证的公开 recipe 是固定的两轮 calculator/GSM8K/本地检索
   工具与 IF gym 的一/三轮固定对话；超出这些的任意多轮或工具 agent 工作流
-  不在本 release 的验证支持范围内。
+  不在本 release 的验证支持范围内。可选
+  `compaction=CompactionConfig(trigger_tokens=..., max_compactions=...)`
+  会在渲染提示词超过 `trigger_tokens` 时按完整交互从最老开始裁剪，记录精确的
+  `CompactionEvent` token 凭证，并以 `FULL_RENDER` 开启独立训练文档和新 segment，
+  同时使用逐 segment 独立的 `cache_salt`，避免复用压缩前的旧前缀 KV。
+  压缩目前要求同步 GRPO，且不支持 R3、TIS 或 MTP。
+  `partial_rollout=PartialRolloutConfig(mixed_version_policy="reject")`（默认）
+  会在打分或训练前拒绝任何已验证逐 token 权重版本区间跨越多个版本的轨迹；
+  `"audit"` 仅记录各版本采样 token 计数，混版本批次仍不会进入优化器。
 - **RLGym**（`RLGymEnvironmentConfig`）：项目自有确定性任务 gym，五个类型化
   任务配置（`arithmetic`、`search`、`decimal_arithmetic`、`leg_counting`、
   `word_sorting`）。任务由种子程序化生成——无外部注册表、下载或 LLM 评判。
@@ -167,6 +186,9 @@ TIS 可与 R3 expert replay 组合：冻结旧策略预前向通过共享的
       RL_GYM_FACTORY_PATH,
       RLGymConfig,
   )
+  共享纯 Python 消息层用 `HistoryPolicy` 裁剪历史、用 `HistorySummaryBlock` 表达摘要。
+  RL 负责 token 预算、凭证及 KV 缓存失效。`run_message_rollout(..., summarize=...)`
+  要求编码器支持系统前缀摘要。Kimi-VL 仅支持裁剪。所有提示词（含摘要）均不计入损失。
 
   gym = RLGymConfig(size=8)  # size 必须等于 algorithm.num_prompts_per_step
   environment = ActorEnvironmentConfig(
@@ -353,8 +375,10 @@ prefix caching。同步、age-0/age-1 流水线以及异步调度（搭配
   `train/kl_k3_mean`、`train/logprob_abs_diff_mean` 和 `train/ratio_mean` 比较当前训练策略与行为策略；
   `train/ess_mean / train/ulp_tokens` 是按 token 加权的有效样本量占比，
   `train/seq_geometric_reject_fraction` 是影子掩码会拒绝的序列占比。
-  策略年龄为 1 时，冻结旧策略与行为策略权重相同，token TIS 的 ESS 占比自然接近 1，
-  无法衡量当前策略相对旧策略的单步漂移。仍须监控响应长度和截断率，并保留 rollout 预检。
+  策略年龄为 1 时，行为策略在版本 `v-1` 下生成数据，而冻结旧策略是训练端更新前权重
+  `theta_pre = v`：`o - b` 衡量的是 `v` 与 `v-1` 的差距（逐 token 受上限截断），
+  TIS 与更新前观测器都看不到本次更新即将产生的 `theta_post = v+1`。ULP/KL 指标同时包含
+  跨引擎与跨版本差异，应按 `policy_age` 分层解读。仍须监控响应长度和截断率，并保留 rollout 预检。
 - `record_gae_evidence`（仅 actor-critic 臂）为每个 committed 更新在
   `{ckpt_root}/gae_evidence/` 下持久化一个压缩 `step-{N}-rank-{R}.npz`，携带
   span 身份、更新前行为价值与写回的 GAE 目标——量级为每 admitted 样本每更新

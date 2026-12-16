@@ -120,15 +120,18 @@ result = Trainer(
 `titaninfra` 不会 re-export RL 名称：
 
 ```python
-from titaninfra.rl import RLConfig, RLTrainer, RLResult, GRPOConfig, PPOConfig, CriticConfig
+from titaninfra.rl import RLConfig, RLTrainer, RLResult, GRPOConfig, DAPOConfig, PPOConfig, CriticConfig
 ```
 
 `RLConfig` 内嵌上文所述的同一份 `ModelConfig` 与 `TrainConfig`，外加冻结的
-算法（`GRPOConfig`、critic-free `PPOConfig`，或带共享 value head 与 token
+算法（`GRPOConfig`（可选 `normalize_advantage=False`）、`DAPOConfig(name="dapo")`
+Clip-Higher、critic-free `PPOConfig`，或带共享 value head 与 token
 级 GAE 的 actor-critic `PPOConfig(advantage_estimator="gae",
-critic=CriticConfig(...))`）、环境（单轮函数环境、有界
-N 轮消息环境、RLGym、IF gym 或可选 CPU 环境 actor）、rubric（函数或组合）、
-GRPO 与 critic-free PPO 可选解耦 `tis=TISConfig(...)`、
+critic=CriticConfig(...))`）、环境（单轮函数环境、同步 GRPO 下可选
+`CompactionConfig` / `PartialRolloutConfig` 的有界 N 轮消息环境、RLGym、IF gym
+或可选 CPU 环境 actor）、rubric（函数或组合）、
+GRPO/DAPO 与 critic-free PPO 可选解耦 `tis=TISConfig(...)`（支持成对 IcePop
+`mask_low` / `mask_high` 双侧掩码）、
 调度（`SyncConfig`、带 age-0 DCP-save / age-1 lookahead 重叠的
 `PipelinedConfig`，或带 `wait`/`drop`/`correct` 的 `AsyncConfig` 有界 FIFO 异步）、
 rollout 预算、Monarch 资源、vLLM generator、权重传输

@@ -81,6 +81,58 @@ def test_nonfinite_behavior_stays_masked_after_replacement(mode):
     assert updated.global_loss_token_counts.tolist() == mb.loss_token_counts.tolist() == [mb.loss_mask.sum().item()]
 
 
+def test_token_mask_before_cap():
+    cfg = TISConfig(mask_low=0.5, mask_high=2.0, cap=1.25, replace_denominator=False)
+    mb, batch, updated, metrics = correct(cfg, old((0.25, 1.5, 4.0)))
+    assert mb.loss_mask.tolist() == [False, False, True, False, False, False]
+    assert mb.advantages.tolist() == [0, 0, 2.5, 0, 0, 0]
+    assert mb.generator_logprobs.tolist() == [-3.0] * 6
+    assert batch.global_loss_token_counts.item() == 3
+    assert updated.global_loss_token_counts.item() == mb.loss_token_counts.item() == 1
+    assert metrics["correction/tis_masked_fraction"] == pytest.approx(2 / 3)
+    assert metrics["correction/tis_clip_fraction"] == pytest.approx(2 / 3)
+    assert metrics["correction/tis_mean_weight"] == pytest.approx(1.25 / 3)
+    assert metrics["correction/ess_fraction"] == pytest.approx(1 / 3)
+
+
+def test_token_mask_all_rejected():
+    with pytest.raises(TrainerStateError, match="zero global loss tokens"):
+        correct(TISConfig(mask_low=0.5, mask_high=2.0), old())
+
+
+def test_token_mask_default_off():
+    a, _, _, metrics = correct(TISConfig(), old())
+    b, batch, updated, explicit = correct(TISConfig(mask_low=None, mask_high=None), old())
+    assert batch is updated and metrics == explicit
+    assert "correction/tis_masked_fraction" not in explicit
+    for name in ("advantages", "loss_mask", "generator_logprobs", "loss_token_counts"):
+        assert torch.equal(getattr(a, name).view(torch.uint8), getattr(b, name).view(torch.uint8))
+
+
+def test_joint_mask_local_empty_single_reduce(monkeypatch):
+    mb = packed()
+    mb.generator_logprobs[4] = float("nan")
+    routes = mb.routed_experts = torch.arange(6)
+    group = object()
+    mesh = SimpleNamespace(size=lambda: 2, get_group=lambda: group)
+    engine = SimpleNamespace(
+        device="cpu",
+        parallelism_context=SimpleNamespace(get_optional_mesh=lambda name: mesh),
+        forward_old_logprobs=Mock(return_value=[[old((9.0, 1.0, 1.0))]]),
+    )
+    batch = Batch([[[mb]]], torch.tensor([5]), torch.tensor([10]))
+    reduce = Mock(side_effect=lambda counts, **kw: counts.add_(2))
+    monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
+    cfg = TISConfig(mask_low=0.5, mask_high=2.0, sequence_mask="geometric")
+    updated, metrics = run_tis_correction_writeback(engine, [[mb]], batch, cfg)
+    assert reduce.call_count == 1
+    assert reduce.call_args.kwargs == {"op": torch.distributed.ReduceOp.SUM, "group": group}
+    assert updated.global_loss_token_counts.item() == 2 and mb.loss_token_counts.item() == 0
+    assert mb.routed_experts is routes and updated.global_routing_token_counts is batch.global_routing_token_counts
+    assert metrics["correction/tis_masked_fraction"] == 0.5
+    assert metrics["correction/seq_rejected_fraction"] == 1.0
+
+
 def test_geometric():
     mb, batch, updated, metrics = correct(TISConfig(sequence_mask="geometric"), old())
     assert updated.global_loss_token_counts.tolist() == [2]

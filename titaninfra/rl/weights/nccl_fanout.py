@@ -157,6 +157,6 @@ def send_weights_fanout(engines: Sequence[Any], source: Any) -> None:
 
     for engine in engines:
         engine.client.finish_weight_update()
+    first._post_send_sync()
     for engine in engines:
         engine._sent_meta = meta
-    first._post_send_sync()

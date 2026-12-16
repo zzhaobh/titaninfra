@@ -306,6 +306,29 @@ class RolloutService:
                 dataclasses.replace(rollout, reward=output)
                 for rollout, output in zip(rollouts, outputs, strict=True)
             ]
+        if isinstance(self._config, MessageEnvironmentConfig) and self._config.compaction:
+            for i, rollout in enumerate(rollouts):
+                if rollout.reward is None:
+                    continue
+                breakdown = dict(rollout.reward.breakdown or {})
+                if "agent/1" in breakdown:
+                    raise ValueError("reserved reward breakdown key agent/1")
+                breakdown["agent/1"] = {
+                    "segments": [dataclasses.asdict(segment) for segment in rollout.segments],
+                    "requests": [
+                        {
+                            "id": turn.completion.request_id,
+                            "salt": turn.completion.cache_salt,
+                            "cached_tokens": turn.completion.cached_tokens,
+                            "spans": turn.completion.weight_version_spans,
+                            "event": dataclasses.asdict(turn.compaction_event) if turn.compaction_event else None,
+                        }
+                        for turn in rollout.turns
+                    ],
+                }
+                rollouts[i] = dataclasses.replace(
+                    rollout, reward=dataclasses.replace(rollout.reward, breakdown=breakdown)
+                )
         logger.info(
             "rollout group %s finished (%d siblings, policy_version=%d)",
             group_id,
@@ -391,8 +414,12 @@ class RolloutService:
             # are used exactly as before.
             bind(request_id)
 
-        async def generate_ids_fn(request_id_: str, token_ids: tuple[int, ...]) -> Any:
-            return await self._generator.generate(request_id_, tuple(token_ids))
+        async def generate_ids_fn(
+            request_id_: str, token_ids: tuple[int, ...], *, cache_salt: str | None = None
+        ) -> Any:
+            return await self._generator.generate(
+                request_id_, tuple(token_ids), **({"cache_salt": cache_salt} if cache_salt else {})
+            )
 
         return await run_message_rollout(
             sample,
@@ -406,6 +433,8 @@ class RolloutService:
                 max_turns=config.max_turns,
                 timeout_seconds=config.timeout_seconds,
                 max_context_tokens=config.max_context_tokens,
+                compaction=config.compaction,
+                partial_rollout=config.partial_rollout,
             ),
             prompt_token_ids=prompt_ids,
         )

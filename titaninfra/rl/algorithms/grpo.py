@@ -15,13 +15,13 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 
-from titaninfra.rl.config import GRPOConfig
+from titaninfra.rl.config import DAPOConfig, GRPOConfig
 
 __all__ = ["GRPOConfig", "group_advantages", "grpo_objective"]
 
 
 def group_advantages(
-    rewards: Sequence[float], config: GRPOConfig
+    rewards: Sequence[float], config: GRPOConfig | DAPOConfig
 ) -> tuple[float, ...] | None:
     """Normalize rewards within one rollout group.
 

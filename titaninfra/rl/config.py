@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from titaninfra.config.model import ModelConfig
 from titaninfra.config.train import TrainConfig
+from titaninfra.rl.agent.config import CompactionConfig, PartialRolloutConfig
 from titaninfra.rl.backends.vllm.config import (
     DEFAULT_SERVER_MAX_MODEL_LEN,
     VLLMConfig,
@@ -36,6 +37,7 @@ __all__ = [
     "ActorEnvironmentConfig",
     "CompositeRubricConfig",
     "CriticConfig",
+    "DAPOConfig",
     "DiagnosticsConfig",
     "EvaluationConfig",
     "ExpertReplayConfig",
@@ -78,6 +80,14 @@ class TISConfig(BaseModel):
     sequence_mask: Literal["none", "geometric", "upper_only"] = "none"
     seq_low: float = Field(default=0.5, gt=0, lt=1, allow_inf_nan=False)
     seq_high: float = Field(default=2.0, gt=1, allow_inf_nan=False)
+    mask_low: float | None = Field(default=None, strict=True, gt=0, lt=1, allow_inf_nan=False)
+    mask_high: float | None = Field(default=None, strict=True, gt=1, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def _paired_mask_bounds(self) -> TISConfig:
+        if (self.mask_low is None) != (self.mask_high is None):
+            raise ValueError("mask_low and mask_high must be set together")
+        return self
 
 
 class GRPOConfig(BaseModel):
@@ -128,6 +138,32 @@ class GRPOConfig(BaseModel):
         if isinstance(value, bool):
             raise ValueError(f"value must be a number, not a boolean: {value!r}")
         return value
+
+
+class DAPOConfig(BaseModel):
+    """Token-mean Clip-Higher with GRPO group advantages."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, allow_inf_nan=False)
+
+    name: Literal["dapo"]
+    group_size: int = Field(ge=2)
+    num_prompts_per_step: int = Field(ge=1)
+    num_loss_chunks: int = Field(default=1, ge=1)
+    ratio_clip_low: float = Field(default=0.20, gt=0, lt=1)
+    ratio_clip_high: float = Field(default=0.28, gt=0, lt=1)
+    normalize_advantage: bool = True
+    advantage_epsilon: float = Field(default=1e-6, gt=0)
+    loss_reduction: Literal["token_mean"] = "token_mean"
+    kl_coef: float = Field(default=0.0, ge=0, le=0)
+    tis: TISConfig | None = None
+    expert_replay: ExpertReplayConfig = Field(default_factory=ExpertReplayConfig)
+    off_policy_correction: Literal["ppo_clip"] | None = None
+
+    @model_validator(mode="after")
+    def _validate_clip_bounds(self) -> DAPOConfig:
+        if self.ratio_clip_low > self.ratio_clip_high:
+            raise ValueError("ratio_clip_low must not exceed ratio_clip_high")
+        return self
 
 
 class CriticConfig(BaseModel):
@@ -587,7 +623,7 @@ class AsyncConfig(BaseModel):
             return min(self.window_size, self.max_policy_age + 1)
         return self.window_size
 
-    def validate_algorithm(self, algorithm: GRPOConfig | PPOConfig) -> None:
+    def validate_algorithm(self, algorithm: GRPOConfig | PPOConfig | DAPOConfig) -> None:
         if (
             self.stale_policy == "correct"
             and algorithm.off_policy_correction is None
@@ -808,6 +844,14 @@ class MessageEnvironmentConfig(FunctionEnvConfig):
     factory: str
     max_turns: int = Field(default=2, strict=True, ge=1, le=8)
     max_context_tokens: int = Field(..., ge=1, strict=True)
+    compaction: CompactionConfig | None = None
+    partial_rollout: PartialRolloutConfig = PartialRolloutConfig()
+
+    @model_validator(mode="after")
+    def _check_compaction(self) -> MessageEnvironmentConfig:
+        if self.compaction is not None:
+            self.compaction.check_budget(self.max_turns, self.max_context_tokens)
+        return self
 
     @field_validator("factory", mode="before")
     @classmethod
@@ -987,7 +1031,7 @@ class RLConfig(BaseModel):
     model: ModelConfig
     train: TrainConfig
     renderer: RendererConfig = Field(default_factory=RendererConfig)
-    algorithm: GRPOConfig | PPOConfig
+    algorithm: GRPOConfig | PPOConfig | DAPOConfig
     environment: (
         FunctionEnvConfig
         | RLGymEnvironmentConfig
@@ -1422,6 +1466,17 @@ class RLConfig(BaseModel):
         if isinstance(self.environment, MessageEnvironmentConfig):
             # R3 stitches per-turn captures into one continuous routing
             # array over the EXTEND-bridged stream on every schedule.
+            if self.environment.compaction is not None:
+                if self.algorithm.expert_replay.enabled:
+                    raise ValueError("R3 with compaction requires verified independent segment route replay")
+                if not isinstance(self.algorithm, GRPOConfig) or not isinstance(self.schedule, SyncConfig):
+                    raise ValueError("compaction requires synchronous GRPO")
+                if (
+                    self.algorithm.tis
+                    or getattr(self.model, "num_mtp_layers", 0)
+                    or getattr(self.model, "mtp_layers", None)
+                ):
+                    raise ValueError("compaction does not support TIS or MTP")
             response_budget = self.rollout.max_response_tokens
             context_floor = self.rollout.max_prompt_tokens + response_budget
             if self.environment.max_context_tokens < context_floor:

@@ -152,6 +152,7 @@ class VLLMGenerateClient:
         token_ids: Sequence[int],
         *,
         max_tokens: int | None = None,
+        cache_salt: str | None = None,
         detokenize: DetokenizeFn | None = None,
         parse_completion: ParseCompletionFn | None = None,
     ) -> Completion:
@@ -167,7 +168,7 @@ class VLLMGenerateClient:
                 f"max_tokens must be an integer >= 1 or None, got {max_tokens!r}"
             )
         prompt_ids = self._validate_prompt_token_ids(token_ids)
-        payload = self._build_payload(request_id, prompt_ids, max_tokens)
+        payload = self._build_payload(request_id, prompt_ids, max_tokens, cache_salt=cache_salt)
 
         response = await self._transport.request(
             "POST", _GENERATE_PATH, json_body=payload
@@ -200,6 +201,9 @@ class VLLMGenerateClient:
             request_id=request_id,
             stop_reason=parsed["stop_reason"],
             routed_experts=parsed["routed_experts"],
+            weight_version_spans=parsed["weight_version_spans"],
+            cache_salt=payload.get("cache_salt") if cache_salt is not None else None,
+            cached_tokens=_cached_tokens(body) if cache_salt is not None else None,
         )
 
     def _build_message(
@@ -316,7 +320,7 @@ class VLLMGenerateClient:
         return ids
 
     def _build_payload(
-        self, request_id: str, token_ids: list[int], max_tokens: int | None
+        self, request_id: str, token_ids: list[int], max_tokens: int | None, *, cache_salt: str | None = None
     ) -> dict[str, Any]:
         config = self._config
         sampling_params: dict[str, Any] = {
@@ -351,7 +355,11 @@ class VLLMGenerateClient:
             "return_token_ids": True,
             "stream": False,
         }
-        if config.cache_salt is not None:
+        if cache_salt is not None:
+            if not isinstance(cache_salt, str) or not cache_salt.strip() or cache_salt == config.cache_salt:
+                raise ValueError("cache_salt override must be nonempty and distinct from the base salt")
+            payload["cache_salt"] = cache_salt
+        elif config.cache_salt is not None:
             payload["cache_salt"] = config.cache_salt
         return payload
 
@@ -385,7 +393,7 @@ class VLLMGenerateClient:
 
         token_ids = self._parse_token_ids(choice.get("token_ids"))
         behavior_logprobs = self._parse_logprobs(choice, token_ids)
-        self._check_weight_version_spans(choice, len(token_ids))
+        spans = self._check_weight_version_spans(choice, len(token_ids))
 
         finish_reason = choice.get("finish_reason")
         if not isinstance(finish_reason, str) or not finish_reason:
@@ -401,6 +409,7 @@ class VLLMGenerateClient:
             "finish_reason": finish_reason,
             "stop_reason": stop_reason,
             "routed_experts": routed_experts,
+            "weight_version_spans": spans,
         }
 
     def _parse_routed_experts(
@@ -533,12 +542,10 @@ class VLLMGenerateClient:
             behavior_logprobs.append(logprob)
         return behavior_logprobs
 
-    def _check_weight_version_spans(
-        self, choice: dict[str, Any], num_tokens: int
-    ) -> None:
+    def _check_weight_version_spans(self, choice: dict[str, Any], num_tokens: int) -> tuple[tuple[int, int, int], ...]:
         expected = self._config.expected_weight_version
         if expected is None:
-            return
+            return ()
         spans = choice.get("weight_versions")
         if not isinstance(spans, list) or not spans:
             raise VLLMVersionMismatchError(
@@ -565,7 +572,7 @@ class VLLMGenerateClient:
                 or isinstance(end, bool)
                 or not isinstance(end, int)
                 or start < 0
-                or end < start
+                or end <= start
             ):
                 raise VLLMResponseError(
                     f"malformed weight_versions span: {span!r}"
@@ -596,3 +603,10 @@ class VLLMGenerateClient:
                 expected=expected,
                 actual=normalized[-1][2],
             )
+        return tuple((a, b, self._config.policy_version) for a, b, _ in normalized)
+
+
+def _cached_tokens(body):
+    usage = body.get("usage") or {}
+    details = usage.get("prompt_tokens_details") or {}
+    return details.get("cached_tokens", body.get("num_cached_tokens", body["choices"][0].get("num_cached_tokens")))

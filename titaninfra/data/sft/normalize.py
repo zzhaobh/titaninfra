@@ -40,6 +40,7 @@ from titaninfra.data.schema import (
     ToolResultBlock,
     ToolUseBlock,
 )
+from titaninfra.data.sft.history import HistoryWindow
 from titaninfra.data.sft.message_converter import _render_block, normalize_content
 from titaninfra.data.sft.types import (
     NormalizedMessage,
@@ -94,7 +95,7 @@ def _compute_history_boundary(raw_messages: list, keep_last_n: int | None) -> in
     return start
 
 
-def from_sft_sample(sample_json: dict) -> NormalizedSample:
+def from_sft_sample(sample_json: dict, *, history: HistoryWindow | None = None) -> NormalizedSample:
     """Normalize a raw titaninfra SFTSample dict into a NormalizedSample.
 
     Input shape (titaninfra on-disk MDS row, ``messages`` column already
@@ -137,7 +138,14 @@ def from_sft_sample(sample_json: dict) -> NormalizedSample:
     history_policy = _coerce_history_policy(sample_json.get("history_policy"))
 
     keep_last_n = history_policy.keep_last_n if history_policy is not None else None
-    current_start = _compute_history_boundary(raw_messages, keep_last_n)
+    if history is None:
+        current_start = _compute_history_boundary(raw_messages, keep_last_n)
+        history_start = 0
+    else:
+        if history_policy is not None or not 0 <= history.start < history.end < len(raw_messages):
+            raise ValueError("invalid or conflicting history window")
+        history_policy = history.policy
+        history_start, current_start = history.start, history.end
 
     last_user_idx = -1
     for i, raw in enumerate(raw_messages):
@@ -146,7 +154,9 @@ def from_sft_sample(sample_json: dict) -> NormalizedSample:
 
     normalized: list[NormalizedMessage] = []
     for i, raw in enumerate(raw_messages):
-        turn_role = "history" if (current_start > 0 and i < current_start) else "current"
+        turn_role = "history" if history_start <= i < current_start else "current"
+        if history is not None and turn_role == "history":
+            continue
         nm = _normalize_one_message(raw, turn_role=turn_role)
         if turn_role == "history" and history_policy is not None and not history_policy.insert_summary:
             after = _apply_history_policy_to_message(nm, history_policy)
@@ -155,13 +165,16 @@ def from_sft_sample(sample_json: dict) -> NormalizedSample:
             nm = dataclasses.replace(nm, weight=0.0)
         normalized.append(nm)
 
-    if history_policy is not None and history_policy.insert_summary and last_user_idx > 0:
+    if history is not None or (history_policy is not None and history_policy.insert_summary and last_user_idx > 0):
         # Replace the entire historical region with a single synthesized
         # summary turn carrying any HistorySummaryBlock authored in the
         # source. If the source carries no HistorySummaryBlock, fall
         # back to dropping history entirely (the upstream pipeline owns
         # generating the summary text, not normalize — spec §3.3).
-        summary_blocks = _collect_history_summary_blocks(raw_messages, last_user_idx)
+        if history is None:
+            summary_blocks = _collect_history_summary_blocks(raw_messages, last_user_idx)
+        else:
+            summary_blocks = [history.summary] if history.summary is not None else []
         head: list[NormalizedMessage] = []
         if summary_blocks:
             head.append(
@@ -173,7 +186,7 @@ def from_sft_sample(sample_json: dict) -> NormalizedSample:
                 )
             )
         tail = [nm for nm in normalized if nm.turn_role != "history"]
-        normalized = head + tail
+        normalized = tail[:history_start] + head + tail[history_start:]
 
     return NormalizedSample(
         messages=tuple(normalized),
@@ -399,7 +412,9 @@ def _collect_history_summary_blocks(
             continue
         blocks = raw.get("blocks") or []
         for blk in blocks:
-            if isinstance(blk, dict) and blk.get("type") == "history_summary":
+            if isinstance(blk, HistorySummaryBlock):
+                out.append(blk)
+            elif isinstance(blk, dict) and blk.get("type") == "history_summary":
                 decoded = _decode_block_dict(blk)
                 if isinstance(decoded, HistorySummaryBlock):
                     out.append(decoded)

@@ -31,6 +31,13 @@ def _action_deltas(old: Tensor, behavior: Tensor, mask: Tensor) -> Tensor:
     return o.double() - b.double()
 
 
+def token_tis_keep(delta: Tensor, low: float, high: float) -> Tensor:
+    """Compare uncapped action ratios in log space, including both endpoints."""
+    if not 0 < low < 1 < high < math.inf:
+        raise ValueError("expected finite bounds with 0 < mask_low < 1 < mask_high")
+    return (delta >= math.log(low)) & (delta <= math.log(high))
+
+
 def compute_token_tis_weights(
     old_logprobs: Tensor,
     behavior_logprobs: Tensor,

@@ -15,6 +15,23 @@ from titaninfra.rl.services.correction import (
 )
 
 
+def test_icepop_inclusive_boundaries():
+    from titaninfra.rl.services.correction import token_tis_keep
+
+    gaps = torch.tensor([-1000, math.log(0.5), 0, math.log(2), 1000], dtype=torch.float64)
+    assert token_tis_keep(gaps, 0.5, 2.0).tolist() == [False, True, True, True, False]
+
+
+def test_icepop_shadow():
+    from titaninfra.rl.diagnostics.logprob_ulp import logprob_ulp_metrics
+
+    gaps = torch.tensor([-1000.0, 0.0, 1000.0, float("nan")])
+    mask = torch.tensor([True, True, True, False])
+    result = logprob_ulp_metrics(gaps, torch.zeros_like(gaps), mask, mask_low=0.5, mask_high=2.0)
+    assert result["tis_shadow"]["masked_fraction"] == pytest.approx(2 / 3)
+    assert result["tis_shadow"]["clip_fraction"] == pytest.approx(1 / 3)
+
+
 def _surrogate(ratio, advantages):
     return torch.minimum(ratio * advantages, ratio.clamp(0.8, 1.2) * advantages)
 

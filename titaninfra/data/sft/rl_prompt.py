@@ -44,10 +44,12 @@ from __future__ import annotations
 import dataclasses
 from dataclasses import dataclass
 
+from titaninfra.data.schema import HistorySummaryBlock
 from titaninfra.data.sft import normalize, router
 from titaninfra.data.sft.assembler import assemble
 from titaninfra.data.sft.encoders import get_encoder
 from titaninfra.data.sft.gen_prompt import generation_prompt_for
+from titaninfra.data.sft.history import HistoryWindow, require_history
 from titaninfra.data.sft.segment import SegKind, Segment, TokenClass
 
 _GEMMA4_CHANNEL_THOUGHT = "<|channel>thought\n<channel|>"
@@ -112,6 +114,7 @@ def _rl_prompt_segments(
     sample_json: dict,
     tokenizer,
     family: str,
+    *, history: HistoryWindow | None = None,
 ) -> tuple[list[Segment], str, object]:
     """Normalize → route → encode_segments → attach generation trailer.
 
@@ -132,8 +135,12 @@ def _rl_prompt_segments(
             "_generation_prompt_segments contract."
         )
 
-    normalized = normalize.from_sft_sample(sample_json)
+    normalized = normalize.from_sft_sample(sample_json, history=history)
     encoder_name = router.route(normalized, family)
+    styles = {block.style for m in normalized.messages for block in m.blocks if isinstance(block, HistorySummaryBlock)}
+    require_history(encoder_name, normalized.history_policy, styles)
+    if normalized.history_policy and normalized.history_policy.insert_summary and not styles:
+        raise ValueError("insert_summary requires a supplied HistorySummaryBlock")
     enc = get_encoder(encoder_name, tokenizer)
     segments = enc.encode_segments(normalized)
 

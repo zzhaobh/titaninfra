@@ -688,7 +688,7 @@ def _build_training_sample_group(group: RolloutGroup, algorithm: Any, group_inde
 
     Advantages are the ones the controller attached to the admitted group
     (one algorithm-dispatched computation per step — batch-level for PPO,
-    per-group for GRPO); when ``group.advantages`` is present those exact
+    per-group for GRPO and DAPO); when ``group.advantages`` is present those exact
     values are consumed and never recomputed. A PPO group without attached
     advantages is missing the batch-level evidence and fails loudly — a
     group-local recomputation would silently change the estimator — while a
@@ -711,10 +711,10 @@ def _build_training_sample_group(group: RolloutGroup, algorithm: Any, group_inde
     from torchtitan.rl.trainer.training_sample_builder import TrainingSampleGroup
 
     from titaninfra.rl.algorithms.grpo import group_advantages
-    from titaninfra.rl.config import PPOConfig
+    from titaninfra.rl.config import DAPOConfig, PPOConfig
     from titaninfra.rl.training import (
         rollout_to_actor_critic_training_sample,
-        rollout_to_training_sample,
+        rollout_to_training_documents,
     )
 
     if _gae_critic(algorithm) is not None:
@@ -735,6 +735,11 @@ def _build_training_sample_group(group: RolloutGroup, algorithm: Any, group_inde
 
     advantages = group.advantages
     if advantages is None:
+        if isinstance(algorithm, DAPOConfig):
+            raise ValueError(
+                "DAPO training groups must carry advantages attached by the controller; "
+                f"group {group.group_id!r} has none"
+            )
         if isinstance(algorithm, PPOConfig):
             raise ValueError(
                 "PPO training groups must carry the batch-level advantages "
@@ -747,10 +752,11 @@ def _build_training_sample_group(group: RolloutGroup, algorithm: Any, group_inde
         if advantages is None:
             return TrainingSampleGroup(group_id=group_index, training_samples=[], metrics=[])
     samples = [
-        rollout_to_training_sample(
+        document
+        for index, rollout in enumerate(group.rollouts)
+        for document in rollout_to_training_documents(
             rollout, advantages[index], group_index=group_index, rollout_index=index
         )
-        for index, rollout in enumerate(group.rollouts)
     ]
     return TrainingSampleGroup(group_id=group_index, training_samples=samples, metrics=[])
 
@@ -759,10 +765,21 @@ def _default_loss_config(algorithm: Any, *, global_vocab_size: int) -> Any:
     from torchtitan.components.loss import ChunkedLossWrapper
     from torchtitan.rl.trainer.losses.grpo import GRPOLoss
 
-    loss = GRPOLoss.Config(
-        clip_eps=algorithm.clip_epsilon,
-        global_vocab_size=global_vocab_size,
-    )
+    from titaninfra.rl.config import DAPOConfig
+
+    if isinstance(algorithm, DAPOConfig):
+        from torchtitan.rl.trainer.losses.dapo import DAPOLoss
+
+        loss = DAPOLoss.Config(
+            ratio_clip_low=algorithm.ratio_clip_low,
+            ratio_clip_high=algorithm.ratio_clip_high,
+            global_vocab_size=global_vocab_size,
+        )
+    else:
+        loss = GRPOLoss.Config(
+            clip_eps=algorithm.clip_epsilon,
+            global_vocab_size=global_vocab_size,
+        )
     critic = _gae_critic(algorithm)
     if critic is not None:
         # The critic arm always runs the _skip_lm_head hidden-state protocol:

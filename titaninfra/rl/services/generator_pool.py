@@ -135,9 +135,13 @@ class _RankZeroGenerator:
         token_ids: Sequence[int],
         *,
         max_tokens: int | None = None,
+        cache_salt: str | None = None,
     ) -> Completion:
         return await self._rank0.generate.call_one(
-            request_id, token_ids, max_tokens=max_tokens
+            request_id,
+            token_ids,
+            max_tokens=max_tokens,
+            **({"cache_salt": cache_salt} if cache_salt is not None else {}),
         )
 
     async def pause(self, mode: str = "abort", *, clear_cache: bool = True) -> None:
@@ -208,6 +212,7 @@ class GeneratorPool:
         token_ids: Sequence[int],
         *,
         max_tokens: int | None = None,
+        cache_salt: str | None = None,
     ) -> Completion:
         """Sample one completion from the replica holding this session's lease.
 
@@ -231,7 +236,10 @@ class GeneratorPool:
             event = "acquired"
         logger.info("rl_session %s session=%s request=%s replica=%d", event, session, request_id, index)
         return await self._generators[index].generate(
-            request_id, token_ids, max_tokens=max_tokens
+            request_id,
+            token_ids,
+            max_tokens=max_tokens,
+            **({"cache_salt": cache_salt} if cache_salt is not None else {}),
         )
 
     @property
