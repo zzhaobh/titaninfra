@@ -9,9 +9,9 @@ token layout of one rollout is one continuous ``prompt + completion`` stream:
 turn 0 contributes the full prompt + original completion; every later
 ``BridgeAction.EXTEND`` turn contributes only ``prompt_token_ids[prefix_len:]``
 + its original completion. Prompt and environment-delta entries carry zero
-mask/logprob/advantage; every appended assistant completion keeps its original
-behavior logprobs, trains when its provenance is ``BEHAVIOR`` (``RENDERED``
-tokens are preserved but masked out) and carries the scalar episode advantage.
+mask/logprob/advantage. Only ``BEHAVIOR`` tokens at the rollout version carry
+loss, original logprobs and the scalar episode advantage. Explicit ``latest_only``
+admission preserves older completions as masked causal context.
 
 The prompt ids come from the renderer's actual input via
 ``Turn.prompt_token_ids``; they are never re-tokenized from message text.
@@ -48,7 +48,9 @@ import numpy as np
 from torchtitan.rl.rollout.types import RolloutTurnID
 from torchtitan.rl.trainer.training_sample_builder import TrainingSample
 
-from titaninfra.rl.agent.trajectory import validate_completion_versions
+from titaninfra.rl.agent.config import PartialRolloutConfig
+from titaninfra.rl.agent.trajectory import require_current_turn, validate_completion_versions
+from titaninfra.rl.environments.message import MessageRollout
 from titaninfra.rl.expert_replay.sample import ExpertReplayTrainingSample
 from titaninfra.rl.expert_replay.stitch import stitch_turn_artifacts
 from titaninfra.rl.types import (
@@ -69,31 +71,29 @@ __all__ = [
 
 
 def rollout_to_training_documents(
-    rollout: Rollout, advantage: float, *, group_index: int, rollout_index: int
+    rollout: Rollout, advantage: float, *, group_index: int, rollout_index: int,
+    partial_rollout: PartialRolloutConfig | None = None,
 ) -> list[Any]:
     """Project one rollout into independent Batcher documents, one per verified segment."""
-    _validate_training_versions(rollout)
     if not any(
         turn.compaction_event is not None or turn.bridge_action is BridgeAction.FULL_RENDER
         for turn in rollout.turns
     ):
         return [
             rollout_to_training_sample(
-                rollout, advantage, group_index=group_index, rollout_index=rollout_index
+                rollout, advantage, group_index=group_index, rollout_index=rollout_index,
+                partial_rollout=partial_rollout,
             )
         ]
+    _validate_training_versions(rollout, partial_rollout)
     if any(turn.completion.routed_experts is not None for turn in rollout.turns):
         raise ValueError("R3 with compaction is unsupported")
-    if any(turn.completion.policy_version != rollout.policy_version for turn in rollout.turns):
-        raise ValueError("mixed policy versions cannot enter training")
     documents: list[Any] = []
     for segment in rollout.segments:
         turns = rollout.turns[segment.turn_start : segment.turn_end]
         first = replace(turns[0], bridge_action=None, prompt_prefix_len=None, compaction_event=None)
         view = replace(rollout, turns=(first, *turns[1:]))
-        sample = rollout_to_training_sample(
-            view, advantage, group_index=group_index, rollout_index=rollout_index
-        )
+        sample = _pack_training_sample(view, advantage, group_index, rollout_index)
         documents.append(
             replace(
                 sample,
@@ -111,6 +111,7 @@ def rollout_to_training_sample(
     *,
     group_index: int = 0,
     rollout_index: int = 0,
+    partial_rollout: PartialRolloutConfig | None = None,
 ) -> TrainingSample:
     """Pack one trainable ``rollout`` into an upstream ``TrainingSample``.
 
@@ -141,9 +142,9 @@ def rollout_to_training_sample(
     turn must bridge with ``BridgeAction.EXTEND`` whose
     ``prompt_token_ids[:prompt_prefix_len]`` exactly equals the accumulated
     sequence — only ``prompt_token_ids[prefix_len:] + completion`` is
-    appended. Every assistant completion carries its original behavior
-    logprobs, the episode advantage and (for ``BEHAVIOR`` provenance) the loss
-    mask; appended prompt/delta spans are all-zero. Routed-experts artifacts
+    appended. Only current-version ``BEHAVIOR`` completions receive logprobs,
+    advantage and loss. ``latest_only`` requires the final turn to be current
+    and masks older completions as context. Routed-experts artifacts
     are all-or-none per turn: a chain with no captures keeps the plain
     upstream ``TrainingSample`` class-for-class; a chain with a capture on
     EVERY turn yields the :class:`ExpertReplayTrainingSample` subclass whose
@@ -151,12 +152,18 @@ def rollout_to_training_sample(
     artifacts (``L - 1`` rows over the same continuous stream). This slice
     rejects loudly: a later turn that is not EXTEND (or lacks
     ``prompt_prefix_len``), a prefix length/token mismatch against the
-    accumulated sequence, assistant turns whose ``policy_version`` differs
-    from ``rollout.policy_version`` (or from each other), a mixed
+    accumulated sequence, a version outside the admission policy, a mixed
     per-turn artifact presence (naming the missing turns), or per-turn
     artifacts whose shapes/dtypes disagree with each other.
     """
-    _validate_training_versions(rollout)
+    _validate_training_versions(rollout, partial_rollout)
+    return _pack_training_sample(rollout, advantage, group_index, rollout_index)
+
+
+def _pack_training_sample(
+    rollout: Rollout, advantage: float, group_index: int, rollout_index: int
+) -> TrainingSample:
+    """Pack a verified trajectory or one of its independent segments."""
     if not rollout.status.is_trainable:
         raise ValueError(
             "rollout_to_training_sample requires a trainable "
@@ -191,7 +198,7 @@ def rollout_to_training_sample(
     num_prompt = len(turn.prompt_token_ids)
     num_completion = len(completion.token_ids)
     length = num_prompt + num_completion
-    trains = completion.provenance is TokenProvenance.BEHAVIOR
+    trains = _trains(completion, rollout.policy_version)
 
     token_ids = np.array([*turn.prompt_token_ids, *completion.token_ids], dtype=np.int64)
     loss_mask = np.zeros(length, dtype=bool)
@@ -206,8 +213,8 @@ def rollout_to_training_sample(
         rollout_id=RolloutTurnID(
             group_id=group_index, rollout_id=rollout_index, turn_id=0
         ),
-        min_policy_version=completion.policy_version,
-        max_policy_version=completion.policy_version,
+        min_policy_version=rollout.policy_version,
+        max_policy_version=rollout.policy_version,
         token_ids=token_ids,
         loss_mask=loss_mask,
         logprobs=logprobs,
@@ -234,11 +241,8 @@ def _continuous_multi_turn_sample(
     bridge with ``BridgeAction.EXTEND`` and its
     ``prompt_token_ids[:prompt_prefix_len]`` must equal the accumulated
     sequence exactly, so only ``prompt_token_ids[prefix_len:] + completion``
-    is appended. Every appended assistant completion keeps its original
-    behavior logprobs and the scalar episode advantage, training under
-    ``BEHAVIOR`` provenance; appended prompt/delta spans stay all-zero. All
-    assistant turns must share ``rollout.policy_version`` (it covers the whole
-    ``min_policy_version``/``max_policy_version`` span).
+    is appended. Only verified current-version behavior tokens train;
+    the sample version range describes those targets.
 
     Routed-experts artifacts are resolved all-or-none up front — after the
     structural Completion-record check (a corrupt non-Completion turn is a
@@ -285,12 +289,6 @@ def _continuous_multi_turn_sample(
                 "re-tokenization is not allowed)"
             )
         _validate_completion(completion)
-        if completion.policy_version != rollout.policy_version:
-            raise ValueError(
-                "multi-turn rollouts require every assistant turn to share "
-                f"the rollout policy_version {rollout.policy_version}; turn "
-                f"{index} has policy_version {completion.policy_version}"
-            )
         if index == 0:
             prompt_part = tuple(turn.prompt_token_ids)
         else:
@@ -334,7 +332,7 @@ def _continuous_multi_turn_sample(
     for prompt_part, completion in spans:
         position += len(prompt_part)
         num_completion = len(completion.token_ids)
-        if completion.provenance is TokenProvenance.BEHAVIOR:
+        if _trains(completion, rollout.policy_version):
             loss_mask[position : position + num_completion] = True
             logprobs[position : position + num_completion] = np.asarray(
                 completion.behavior_logprobs, dtype=np.float32
@@ -368,19 +366,33 @@ def _continuous_multi_turn_sample(
     return TrainingSample(**sample_kwargs)
 
 
-def _validate_training_versions(rollout: Rollout) -> None:
+def _trains(completion: Completion, policy_version: int) -> bool:
+    """Verified spans all agree with the completion's declared version."""
+    return completion.provenance is TokenProvenance.BEHAVIOR and completion.policy_version == policy_version
+
+
+def _validate_training_versions(
+    rollout: Rollout, partial_rollout: PartialRolloutConfig | None = None,
+) -> None:
+    if partial_rollout is None and isinstance(rollout, MessageRollout):
+        partial_rollout = rollout.partial_rollout
+    latest_only = partial_rollout is not None and partial_rollout.mixed_version_policy == "latest_only"
     for turn in rollout.turns:
         completion = turn.completion
         if not isinstance(completion, Completion):
             raise ValueError(
                 f"turn completion must be a Completion, got {type(completion).__name__}"
             )
+        validate_completion_versions(completion)
+        if latest_only and completion.policy_version < rollout.policy_version:
+            continue
         if completion.policy_version != rollout.policy_version:
             raise ValueError(
                 f"turn completion policy_version {completion.policy_version} differs from "
                 f"rollout policy_version {rollout.policy_version}: mixed policy versions cannot enter training"
             )
-        validate_completion_versions(completion, rollout.policy_version)
+    if latest_only and rollout.turns:
+        require_current_turn(rollout.turns[-1].completion, rollout.policy_version)
 
 
 def _validate_completion(completion: Completion) -> None:

@@ -153,6 +153,9 @@ class _RankZeroGenerator:
     async def restore(self, version: int, receipt: Any) -> WeightVerification:
         return await self._rank0.restore.call_one(version, receipt)
 
+    async def checksum(self) -> dict[str, str]:
+        return await self._rank0.checksum.call_one()
+
     async def probe(self, version: int) -> Completion:
         return await self._rank0.probe.call_one(version)
 
@@ -280,6 +283,16 @@ class GeneratorPool:
         """Restore a checkpoint version on every replica (recovery twin of
         ``verify_and_resume``); same aggregation contract."""
         return self._aggregate(await self._fan_out("restore", version, receipt))
+
+    async def verified_checksums(self) -> dict[str, str]:
+        """Read back every replica and require exact key and value parity."""
+        checksums = await self._fan_out("checksum")
+        if not checksums[0]:
+            raise RuntimeError("generator-0 returned an empty checksum map")
+        for index, current in enumerate(checksums[1:], start=1):
+            if current != checksums[0]:
+                raise RuntimeError(f"generator-{index} checksums differ from generator-0")
+        return checksums[0]
 
     async def probe(self, version: int) -> Completion | tuple[Completion, ...]:
         """Born-fresh canary on every replica: one replica returns its bare

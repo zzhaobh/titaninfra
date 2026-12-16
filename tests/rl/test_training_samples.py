@@ -34,14 +34,14 @@ turns all bridge with ``BridgeAction.EXTEND`` and an exact
 ``prompt_token_ids[:prompt_prefix_len]`` prefix of the accumulated sequence
 packs into ONE continuous sample — turn 0 contributes the full prompt +
 completion, every later turn contributes only ``prompt_token_ids[prefix_len:]``
-+ completion. Every appended assistant span carries the original behavior
-logprobs, loss_mask=True (BEHAVIOR provenance) and the scalar episode
-advantage; prompt/environment deltas carry zeros in all three fields.
++ completion. Only current-version BEHAVIOR spans carry original logprobs,
+loss_mask=True and the episode advantage. Older spans admitted by latest_only
+and prompt/environment deltas carry zeros in all three fields.
 Invalid chains still raise ``ValueError``: a later turn whose
 ``bridge_action`` is not EXTEND (or missing), a wrong ``prompt_prefix_len``
 (length or token mismatch against the accumulated sequence), or assistant
-turns whose ``policy_version`` differs from the rollout's (or from each
-other). Routed-experts artifacts are all-or-none per turn: all-absent keeps
+turns whose ``policy_version`` violates the admission policy.
+Routed-experts artifacts are all-or-none per turn: all-absent keeps
 the plain upstream sample class-for-class, all-present stitches into ONE
 ``ExpertReplayTrainingSample`` through the Task 5 continuous stitch, and a
 mixed chain fails loudly naming the missing turns.
@@ -283,6 +283,43 @@ def _extend_rollout(**turn_overrides) -> Rollout:
     env prompt (10,11,12,13,14,15) whose prefix_len=4 prefix is exactly the
     accumulated sequence, plus C1=(16,17)."""
     return _rollout(turns=(_rollout().turns[0], _extend_turn(**turn_overrides)))
+
+
+@pytest.mark.parametrize("explicit_spans", [False, True])
+def test_latest_only_retains_stale_context_and_trains_current_tokens(explicit_spans):
+    from dataclasses import replace
+
+    from torchtitan.rl.trainer.batcher import Batcher
+    from torchtitan.rl.trainer.training_sample_builder import TrainingSampleGroup
+
+    from titaninfra.rl.agent.config import PartialRolloutConfig
+    from titaninfra.rl.training import rollout_to_training_documents
+
+    first = _rollout(_completion(policy_version=0)).turns[0]
+    last = _extend_turn(policy_version=1)
+    if explicit_spans:
+        first = replace(first, completion=replace(first.completion, weight_version_spans=((0, 2, 0),)))
+        last = replace(last, completion=replace(last.completion, weight_version_spans=((0, 1, 1), (1, 2, 1))))
+    rollout = _rollout(turns=(first, last), policy_version=1)
+    config = PartialRolloutConfig(mixed_version_policy="latest_only")
+    sample, = rollout_to_training_documents(rollout, 2.0, group_index=0, rollout_index=0, partial_rollout=config)
+    assert sample.token_ids.tolist() == list(range(10, 18))
+    assert sample.loss_mask.tolist() == [False] * 6 + [True, True]
+    batcher = Batcher.Config(rdma_min_tensor_bytes=None).build(
+        num_tokens_per_microbatch_per_dp_rank=16, max_context_length=16,
+        num_prompts_per_train_step=1, dp_degree=1, pad_id=0, temperature=1.0,
+        register_rdma_microbatch=None,
+    )
+    batch, accepted = batcher.add_training_samples(
+        training_sample_group=TrainingSampleGroup(group_id=0, training_samples=[sample], metrics=[])
+    )
+    assert accepted and batch.global_loss_token_counts.item() == 2
+    np.testing.assert_allclose(sample.logprobs, [0] * 6 + [-0.4, -0.5])
+    np.testing.assert_allclose(sample.advantage, [0] * 6 + [2, 2])
+    assert sample.min_policy_version == sample.max_policy_version == 1
+    for mode in ("reject", "audit"):
+        with pytest.raises(ValueError, match="policy_version"):
+            rollout_to_training_sample(rollout, 2.0, partial_rollout=PartialRolloutConfig(mixed_version_policy=mode))
 
 
 def test_multi_turn_extend_rollout_builds_one_continuous_sample():
