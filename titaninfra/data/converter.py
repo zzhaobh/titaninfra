@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from titaninfra.data.schema import InvalidSampleError, sample_identity
 from titaninfra.data.validator import validate_or_raise
 
 logger = logging.getLogger(__name__)
@@ -185,6 +186,7 @@ def _write_stream_stats(
     min_token_length: int | None = None,
     token_length_dist: dict[str, int] | None = None,
     fine_token_length_dist: dict[str, int] | None = None,
+    excluded: int = 0,
 ) -> None:
     """Write stream stats."""
     from datetime import UTC, datetime
@@ -219,6 +221,7 @@ def _write_stream_stats(
         stream_id=stream_id,
         stream_type=stream_type,
         num_samples=num_samples,
+        excluded=excluded,
         default_tokenizer=resolved_name,
         tokenizer_stats=tok_stats,
         created_at=now_iso,
@@ -789,19 +792,27 @@ def _list_data_files(source: str) -> list[str]:
     raise ValueError(f"路径不存在: {source}")
 
 
-def _read_records_from_file(file_path: str) -> list[dict]:
-    """Read records from file."""
+def _read_records_from_file(file_path: str, *, reject: Callable[[str, str], None] | None = None) -> list[dict]:
+    """Read records, optionally reporting individual malformed JSONL rows."""
     p = Path(file_path)
     if p.suffix == ".parquet":
         import pyarrow.parquet as pq
         return pq.read_table(str(p)).to_pylist()
-    # JSONL / JSON
     records: list[dict] = []
-    with open(file_path) as f:
-        for line in f:
-            line = line.strip()
-            if line:
-                records.append(json.loads(line))
+    with open(file_path, "rb") as f:
+        for number, line in enumerate(f, 1):
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+                if not isinstance(record, dict):
+                    raise InvalidSampleError("expected a JSON object")
+            except (json.JSONDecodeError, UnicodeDecodeError, InvalidSampleError) as exc:
+                if reject is None:
+                    raise
+                reject(f"{file_path}:{number}", str(exc))
+                continue
+            records.append(record)
     return records
 
 
@@ -811,12 +822,15 @@ def _validate_columns(
     text_key: str = "text",
     messages_key: str = "messages",
     row_filter: dict | None = None,
+    *,
+    isolate_rows: bool = False,
 ) -> None:
     """Validate the supplied configuration."""
     if not files:
         return
 
-    sample_records = _read_records_from_file(files[0])
+    # Count malformed rows only during the actual read, not the schema probe.
+    sample_records = _read_records_from_file(files[0], reject=(lambda *_: None) if isolate_rows else None)
     if not sample_records:
         return
 
@@ -923,13 +937,21 @@ def _generic_reader_worker(
     batch_size: int = 1000,
     row_filter_spec: FilterSpec | None = None,
     message_converter_fn: Callable[[dict], dict] | None = None,
+    isolate_rows: bool = False,
 ) -> None:
     """Generic reader worker."""
     filter_fn = _compile_row_filter(row_filter_spec) if row_filter_spec else None
+
+    def reject(identity: str, reason: str) -> None:
+        read_q.put((identity, reason))
+
     for file_path in file_paths:
         try:
-            records = _read_records_from_file(file_path)
+            records = _read_records_from_file(file_path, reject=reject if isolate_rows else None)
         except Exception as e:
+            if isolate_rows:
+                read_q.put((_WORKER_ERROR_TAG, f"{file_path}: {e}"))
+                return
             logger.error(f"跳过文件 {file_path}: {e}")
             continue
         batch: list[dict] = []
@@ -967,26 +989,42 @@ def _generic_tokenizer_worker(
     """Generic tokenizer worker."""
     from transformers import AutoTokenizer
 
-    tokenizer = AutoTokenizer.from_pretrained(tokenizer_path, trust_remote_code=True)
-
     try:
+        tokenizer = AutoTokenizer.from_pretrained(tokenizer_path, trust_remote_code=True)
+        lookup = getattr(tokenizer, "convert_tokens_to_ids", None)
+        mini = lookup is not None and lookup("<|unused_200054|>") == 200054
+        if family == "inkling2_loop" and not mini:
+            raise ValueError("inkling2_loop requires its image token at ID 200054")
         while True:
             batch = read_q.get()
             if batch is _SENTINEL:
                 pack_q.put(_SENTINEL)
                 return
+            if isinstance(batch, tuple):
+                identity, reason = batch
+                if identity == _WORKER_ERROR_TAG:
+                    pack_q.put((_WORKER_ERROR_TAG, RuntimeError(f"reader failed: {reason}")))
+                else:
+                    pack_q.put((None, (stream_id, identity, reason)))
+                continue
 
             for record in batch:
-                if mode == "messages":
-                    payload, tc = _prepare_messages_item(
-                        record, tokenizer, messages_key, stream_id, family,
-                        resolution_policy, spatial_merge_size,
-                    )
-                else:
-                    payload, tc = _prepare_pretrain_item(
-                        record, tokenizer, text_key, stream_id,
-                        add_bos, add_eos, store_token_count,
-                    )
+                try:
+                    if mode == "messages":
+                        payload, tc = _prepare_messages_item(
+                            record, tokenizer, messages_key, stream_id, family,
+                            resolution_policy, spatial_merge_size,
+                        )
+                    else:
+                        payload, tc = _prepare_pretrain_item(
+                            record, tokenizer, text_key, stream_id,
+                            add_bos, add_eos, store_token_count, strict_text=mini,
+                        )
+                except InvalidSampleError as exc:
+                    if family != "inkling2_loop" and mode == "messages":
+                        raise
+                    pack_q.put((None, (stream_id, sample_identity(record), str(exc))))
+                    continue
                 if tc > 0:
                     pack_q.put((payload, tc))
     except BaseException as exc:
@@ -1006,12 +1044,18 @@ def _prepare_pretrain_item(
     add_bos: bool,
     add_eos: bool,
     store_token_count: bool,
+    *,
+    strict_text: bool = False,
 ) -> tuple[dict, int]:
     """Prepare pretrain item."""
+    if strict_text and (not isinstance(record.get(text_key), str) or not record[text_key]):
+        raise InvalidSampleError(f"{text_key} must be a nonempty string")
     text = str(record.get(text_key, ""))
     if not text:
         return {}, 0
     tokens = tokenizer.encode(text, add_special_tokens=False)
+    if 200054 in tokens and tokenizer.convert_tokens_to_ids("<|unused_200054|>") == 200054:
+        raise InvalidSampleError("reserved image ID 200054 in pretrain text")
     tc = len(tokens)
     if add_bos:
         tc += 1
@@ -1044,13 +1088,18 @@ def _prepare_messages_item(
     from titaninfra.data.sft.message_converter import to_ir_messages
 
     msgs = record.get(messages_key)
+    if family == "inkling2_loop" and not isinstance(msgs, (str, list)):
+        raise InvalidSampleError("missing or invalid messages")
     if msgs is None:
         return {}, 0
 
     if isinstance(msgs, list):
         msgs_parsed = msgs
     elif isinstance(msgs, str):
-        msgs_parsed = json.loads(msgs)
+        try:
+            msgs_parsed = json.loads(msgs)
+        except json.JSONDecodeError as exc:
+            raise InvalidSampleError(f"invalid messages JSON: {exc}") from exc
     else:
         return {}, 0
 
@@ -1060,20 +1109,31 @@ def _prepare_messages_item(
     # already IR. Single chokepoint between historical / public JSONL
     # fixtures and the strict msgspec validator below; on-disk MDS rows
     # are therefore always normalized IR.
-    msgs_parsed = to_ir_messages(msgs_parsed)
+    msgs_parsed = to_ir_messages(msgs_parsed, family=family)
     msgs_str = json.dumps(msgs_parsed, ensure_ascii=False)
 
     sample_for_dispatch: dict[str, Any] = {"messages": msgs_parsed}
     if record.get("system"):
         sample_for_dispatch["system"] = record["system"]
+    if family == "inkling2_loop" and record.get("tools") is not None and not isinstance(record["tools"], list):
+        raise InvalidSampleError("tools must be a list")
     if record.get("tools"):
-        sample_for_dispatch["tools"] = record["tools"]
+        tools = record["tools"]
+        if family == "inkling2_loop":
+            from titaninfra.data.sft.encoders.inkling2_loop import tool_spec
+
+            tools = [tool_spec(tool) for tool in tools]
+        sample_for_dispatch["tools"] = tools
     if record.get("loss_config"):
         sample_for_dispatch["loss_config"] = record["loss_config"]
     if record.get("thinking_intent"):
         sample_for_dispatch["thinking_intent"] = record["thinking_intent"]
 
-    validate_or_raise(sample_for_dispatch, source=f"stream_id={stream_id}")
+    validate_or_raise(sample_for_dispatch, source=f"stream_id={stream_id}", family=family)
+    if family == "inkling2_loop" and resolution_policy is None and any(
+        b["type"] == "image" for m in msgs_parsed for b in m["blocks"]
+    ):
+        raise RuntimeError("image messages require resolution_policy and full_sample packing")
 
     # VLM SFT: assembler no longer decodes inline (2026-07-29 unified decode
     # layer) — offline converter must pre-decode its own images so token_count
@@ -1083,12 +1143,13 @@ def _prepare_messages_item(
     _decoded_images = None
     if resolution_policy is not None:
         from titaninfra.data.multimodal.image_processor import preprocess_image, sft_images_of
-        _raw_imgs = sft_images_of(sample_for_dispatch, messages_key="messages")
+        _raw_imgs = sft_images_of(sample_for_dispatch, messages_key="messages", strict=family == "inkling2_loop")
         if _raw_imgs:
             _merge = spatial_merge_size if spatial_merge_size is not None else 2
             _decoded_images = [
                 preprocess_image(
                     _b,
+                    family=family,
                     min_pixels=resolution_policy.min_pixels,
                     max_pixels=resolution_policy.max_pixels,
                     spatial_merge_size=_merge,
@@ -1099,6 +1160,7 @@ def _prepare_messages_item(
     try:
         encoded = tokenize_sample(
             sample_for_dispatch, tokenizer, family,
+            loss_config=sample_for_dispatch.get("loss_config"),
             resolution_policy=resolution_policy,
             spatial_merge_size=spatial_merge_size,
             decoded_images=_decoded_images,
@@ -1117,6 +1179,7 @@ def _prepare_messages_item(
         "stream_id": stream_id,
         "token_count": tc,
     }
+    payload["thinking_intent"] = json.dumps(sample_for_dispatch.get("thinking_intent") or {})
     lc = record.get("loss_config")
     payload["loss_config"] = (
         json.dumps(lc, ensure_ascii=False) if lc and not isinstance(lc, str) else (lc or "{}")
@@ -1133,36 +1196,6 @@ def _prepare_messages_item(
 
 
 
-def _preload_and_feed(
-    files: list[str],
-    read_q: mp.Queue,
-    num_tokenizers: int,
-    batch_size: int,
-    filter_fn: Callable | None,
-    message_converter_fn: Callable[[dict], dict] | None,
-) -> None:
-    """Preload and feed."""
-    failed = 0
-    for file_path in files:
-        try:
-            records = _read_records_from_file(file_path)
-        except Exception as e:
-            logger.error(f"Preload 跳过文件 {file_path}: {e}")
-            failed += 1
-            continue
-        if filter_fn:
-            records = [r for r in records if filter_fn(r)]
-        if message_converter_fn is not None:
-            records = [message_converter_fn(r) for r in records]
-            records = [r for r in records if r]
-        for i in range(0, len(records), batch_size):
-            read_q.put(records[i:i + batch_size])
-    if failed:
-        logger.warning(f"Preload: {failed} 个文件读取失败，已跳过")
-    for _ in range(num_tokenizers):
-        read_q.put(_SENTINEL)
-
-
 def _start_data_feeding(
     files: list[str],
     read_q: mp.Queue,
@@ -1172,38 +1205,33 @@ def _start_data_feeding(
     preload: bool,
     row_filter: FilterSpec | None,
     message_converter_fn: Callable[[dict], dict] | None,
+    isolate_rows: bool = False,
 ) -> threading.Thread:
     """Start data feeding."""
-    if preload:
-        filter_fn = _compile_row_filter(row_filter) if row_filter else None
-        return threading.Thread(
-            target=_preload_and_feed,
-            args=(files, read_q, num_tokenizers, batch_size, filter_fn, message_converter_fn),
-            daemon=True,
-        )
-
-    num_readers = min(num_workers, len(files))
-    reader_file_groups: list[list[str]] = [[] for _ in range(num_readers)]
-    for i, f in enumerate(files):
-        reader_file_groups[i % num_readers].append(f)
-
+    args = (read_q, batch_size, row_filter, message_converter_fn, isolate_rows)
     reader_procs: list[mp.Process] = []
-    for file_group in reader_file_groups:
-        p = mp.Process(
-            target=_generic_reader_worker,
-            args=(file_group, read_q, batch_size, row_filter, message_converter_fn),
-            daemon=True,
-        )
-        p.start()
-        reader_procs.append(p)
+    if not preload:
+        num_readers = min(num_workers, len(files))
+        for i in range(num_readers):
+            p = mp.Process(target=_generic_reader_worker, args=(files[i::num_readers], *args), daemon=True)
+            p.start()
+            reader_procs.append(p)
 
-    def _send_sentinels():
-        for rp in reader_procs:
-            rp.join()
-        for _ in range(num_tokenizers):
-            read_q.put(_SENTINEL)
+    def feed():
+        try:
+            if preload:
+                _generic_reader_worker(files, *args)
+            for reader in reader_procs:
+                reader.join()
+                if reader.exitcode:
+                    read_q.put((_WORKER_ERROR_TAG, f"reader pid={reader.pid} exited with {reader.exitcode}"))
+        except Exception as exc:
+            read_q.put((_WORKER_ERROR_TAG, str(exc)))
+        finally:
+            for _ in range(num_tokenizers):
+                read_q.put(_SENTINEL)
 
-    return threading.Thread(target=_send_sentinels, daemon=True)
+    return threading.Thread(target=feed, daemon=True)
 
 
 def _run_heap_packing_loop(
@@ -1216,7 +1244,7 @@ def _run_heap_packing_loop(
     initial_min_tc: int = 0,
     initial_hist: dict[str, int] | None = None,
     initial_fine_hist: dict[str, int] | None = None,
-) -> tuple[int, list[int], int, int, dict[str, int], dict[str, int]]:
+) -> tuple[int, list[int], int, int, dict[str, int], dict[str, int], int]:
     """Run heap packing loop."""
     if initial_shard_tokens and len(initial_shard_tokens) == num_shards:
         heap: list[tuple[int, int]] = [(t, i) for i, t in enumerate(initial_shard_tokens)]
@@ -1232,6 +1260,7 @@ def _run_heap_packing_loop(
     fine_hist: dict[str, int] = dict(initial_fine_hist) if initial_fine_hist is not None else {}
 
     total_samples = 0
+    excluded = 0
     done_count = 0
 
     while True:
@@ -1244,11 +1273,14 @@ def _run_heap_packing_loop(
 
         # Fail-fast: worker thread reported an exception.
         if isinstance(item, tuple) and len(item) == 2 and item[0] == _WORKER_ERROR_TAG:
-            raise RuntimeError(
-                "tokenizer worker failed; aborting balanced pipeline"
-            ) from item[1]
+            raise RuntimeError(f"reader or tokenizer worker failed; aborting balanced pipeline: {item[1]}") from item[1]
 
         payload, tc = item
+        if payload is None:
+            stream_id, identity, reason = tc
+            excluded += 1
+            logger.warning("[%s] id=%s excluded=%d: %s", stream_id, identity, excluded, reason)
+            continue
         if tc > max_tc:
             max_tc = tc
         if min_tc == 0 or tc < min_tc:
@@ -1263,7 +1295,7 @@ def _run_heap_packing_loop(
         writers[idx].write(payload)
         total_samples += 1
 
-    return total_samples, shard_tokens, max_tc, min_tc, hist, fine_hist
+    return total_samples, shard_tokens, max_tc, min_tc, hist, fine_hist, excluded
 
 
 def _balanced_fast_pipeline(
@@ -1304,7 +1336,8 @@ def _balanced_fast_pipeline(
 
     start_time = time.time()
 
-    _validate_columns(files, mode, text_key, messages_key, row_filter)
+    isolate_rows = family == "inkling2_loop"
+    _validate_columns(files, mode, text_key, messages_key, row_filter, isolate_rows=isolate_rows)
 
     num_tokenizers = num_tokenizer_workers if num_tokenizer_workers is not None else num_workers
     preload_hint = "preload" if preload else f"{min(num_workers, len(files))} readers"
@@ -1339,7 +1372,7 @@ def _balanced_fast_pipeline(
 
     sentinel_thread = _start_data_feeding(
         files, read_q, num_tokenizers, num_workers, batch_size,
-        preload, row_filter, message_converter_fn,
+        preload, row_filter, message_converter_fn, isolate_rows,
     )
     sentinel_thread.start()
 
@@ -1355,7 +1388,7 @@ def _balanced_fast_pipeline(
         for sd in shard_dirs
     ]
 
-    total_samples, shard_tokens, max_tc, min_tc, hist, fine_hist = _run_heap_packing_loop(
+    total_samples, shard_tokens, max_tc, min_tc, hist, fine_hist, excluded = _run_heap_packing_loop(
         pack_q, num_tokenizers, writers, initial_shard_tokens, num_shards,
         initial_max_tc=initial_max_tc,
         initial_min_tc=initial_min_tc,
@@ -1395,6 +1428,7 @@ def _balanced_fast_pipeline(
     return {
         "files": len(files),
         "samples": total_samples,
+        "excluded": excluded,
         "shards": num_shards,
         "total_tokens": batch_total_tokens,
         "tokens_per_shard": batch_shard_tokens,
@@ -1499,7 +1533,9 @@ def _load_or_init_checkpoint_state(
     resume: bool,
     files: list[str],
     format_result_fn: Callable,
-) -> tuple[list[str], list[int] | None, int, int, int, list[str], int, int, dict[str, int] | None] | dict:
+) -> tuple[
+    list[str], list[int] | None, int, int, int, list[str], int, int, dict[str, int] | None, dict[str, int] | None, int
+] | dict:
     """Load and return the requested data."""
     ckpt = _load_checkpoint(ckpt_path) if resume else None
     if ckpt:
@@ -1528,7 +1564,7 @@ def _load_or_init_checkpoint_state(
                 ckpt.get("max_token_length", 0),
                 ckpt.get("min_token_length", 0),
                 ckpt.get("token_length_hist", None),
-                ckpt.get("fine_token_length_hist", None))
+                ckpt.get("fine_token_length_hist", None), ckpt.get("excluded", 0))
 
     existing_batches = list(Path(output).glob("_batch_*"))
     if existing_batches and resume:
@@ -1541,10 +1577,10 @@ def _load_or_init_checkpoint_state(
                     f"上次转换已完成（{prev_stats.get('num_samples', '?')} samples），"
                     f"跳过重复运行。如需重跑请使用 overwrite=True"
                 )
-                return format_result_fn(
-                    len(files), prev_stats.get("num_samples", 0),
-                    prev_stats.get("total_tokens", 0), 0, 0,
-                )
+                tokenizer = prev_stats.get("default_tokenizer")
+                stats = prev_stats.get("tokenizer_stats", {}).get(tokenizer, prev_stats)
+                result = format_result_fn(len(files), prev_stats["num_samples"], stats["total_tokens"], 0, 0)
+                return {**result, "excluded": prev_stats.get("excluded", 0)}
             except (json.JSONDecodeError, KeyError):
                 pass
         raise FileExistsError(
@@ -1555,7 +1591,7 @@ def _load_or_init_checkpoint_state(
         )
 
     _clean_batch_dirs(output)
-    return (files, None, 0, 0, 0, [], 0, 0, None, None)
+    return (files, None, 0, 0, 0, [], 0, 0, None, None, 0)
 
 
 def _run_checkpoint_pipeline(
@@ -1582,13 +1618,7 @@ def _run_checkpoint_pipeline(
     if isinstance(state, dict):
         return state
     (files, shard_tokens, total_samples, total_tokens, batch_count, completed_files,
-     cum_max_tc, cum_min_tc, cum_hist, cum_fine_hist) = state
-
-    if not files:
-        logger.info("所有文件已转换完成，无需继续")
-        if num_shards > 1:
-            _safe_merge_index(output)
-        return format_result_fn(len(completed_files), total_samples, total_tokens, batch_count, 0)
+     cum_max_tc, cum_min_tc, cum_hist, cum_fine_hist, excluded) = state
 
     batches = [files[i:i + checkpoint_interval] for i in range(0, len(files), checkpoint_interval)]
     start_time = time.time()
@@ -1611,6 +1641,7 @@ def _run_checkpoint_pipeline(
 
         shard_tokens = result["cumulative_shard_tokens"]
         total_samples += result["samples"]
+        excluded += result["excluded"]
         total_tokens += result["total_tokens"]
         cum_max_tc = result["max_token_length"]
         cum_min_tc = result["min_token_length"]
@@ -1624,6 +1655,7 @@ def _run_checkpoint_pipeline(
             "num_shards": num_shards,
             "checkpoint_interval": checkpoint_interval,
             "completed_files": completed_files,
+            "excluded": excluded,
             "shard_tokens": shard_tokens,
             "total_samples": total_samples,
             "total_tokens": total_tokens,
@@ -1638,18 +1670,17 @@ def _run_checkpoint_pipeline(
             f"checkpoint 已保存 ({len(completed_files)} 文件已完成)"
         )
 
-    if num_shards > 1:
+    if batch_count:
         _safe_merge_index(output)
-
-    if total_samples > 0:
-        write_stats_fn(output, total_samples, total_tokens, cum_max_tc, cum_min_tc, cum_hist, cum_fine_hist)
+        write_stats_fn(output, total_samples, total_tokens, cum_max_tc, cum_min_tc, cum_hist, cum_fine_hist, excluded)
 
     if os.path.exists(ckpt_path):
         os.remove(ckpt_path)
         logger.info("转换完成，checkpoint 已删除")
 
     elapsed = time.time() - start_time
-    return format_result_fn(len(completed_files), total_samples, total_tokens, batch_count, elapsed)
+    result = format_result_fn(len(completed_files), total_samples, total_tokens, batch_count, elapsed)
+    return {**result, "excluded": excluded}
 
 
 # ============================================================================
@@ -1929,6 +1960,7 @@ runtime native encoding contract."""
             columns=columns,
             tokenizer_path=config.tokenizer_path,
             mode="pretrain",
+            family=config.family or config.tokenizer_name,
             num_shards=config.num_shards,
             num_workers=config.num_workers,
             num_tokenizer_workers=config.num_tokenizer_workers,
@@ -1961,11 +1993,11 @@ runtime native encoding contract."""
                     max_token_length=result["max_token_length"],
                     min_token_length=result["min_token_length"],
                     token_length_dist=result["token_length_hist"],
-                    fine_token_length_dist=result["fine_token_length_hist"],
+                    fine_token_length_dist=result["fine_token_length_hist"], excluded=result["excluded"],
                 )
             return result
 
-        def _write_stats(out, samples, tokens, max_tc, min_tc, hist, fine_hist):
+        def _write_stats(out, samples, tokens, max_tc, min_tc, hist, fine_hist, excluded):
             _write_stream_stats(
                 out, samples, tokens,
                 stream_id=stream_id, stream_type=config.stream_type,
@@ -1974,7 +2006,7 @@ runtime native encoding contract."""
                 max_token_length=max_tc,
                 min_token_length=min_tc,
                 token_length_dist=hist,
-                fine_token_length_dist=fine_hist,
+                fine_token_length_dist=fine_hist, excluded=excluded,
             )
 
         def _format_result(num_files, samples, tokens, batches, elapsed):
@@ -2114,6 +2146,7 @@ def convert_messages_to_mds(
         "loss_config": "str",
         "system": "str",
         "tools": "str",
+        "thinking_intent": "str",
     }
 
     pipeline_kwargs = dict(
@@ -2158,7 +2191,7 @@ def convert_messages_to_mds(
             max_token_length=result["max_token_length"],
             min_token_length=result["min_token_length"],
             token_length_dist=result["token_length_hist"],
-            fine_token_length_dist=result["fine_token_length_hist"],
+            fine_token_length_dist=result["fine_token_length_hist"], excluded=result["excluded"],
         )
 
         avg_tokens = total_tokens / max(1, total_samples)
@@ -2169,12 +2202,13 @@ def convert_messages_to_mds(
         )
         return {
             "num_samples": total_samples,
+            "excluded": result["excluded"],
             "total_tokens": total_tokens,
             "avg_tokens_per_sample": round(avg_tokens, 1),
             "max_deviation_pct": result.get("max_deviation_pct", 0),
         }
 
-    def _write_stats(out, samples, tokens, max_tc, min_tc, hist, fine_hist):
+    def _write_stats(out, samples, tokens, max_tc, min_tc, hist, fine_hist, excluded):
         _write_stream_stats(
             out, samples, tokens,
             stream_id=resolved_sid, stream_type="messages",
@@ -2183,7 +2217,7 @@ def convert_messages_to_mds(
             max_token_length=max_tc,
             min_token_length=min_tc,
             token_length_dist=hist,
-            fine_token_length_dist=fine_hist,
+            fine_token_length_dist=fine_hist, excluded=excluded,
         )
 
     def _format_result(num_files, samples, tokens, _batches, elapsed):  # noqa: ARG001

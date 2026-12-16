@@ -142,8 +142,8 @@ def _detect_features(sample_json: dict) -> frozenset[str]:
     if isinstance(loss_config, dict) and loss_config.get("type_overrides"):
         features.add(FEATURE_TYPE_OVERRIDES)
     # thinking_intent is a top-level optional field on SFTSample. We split
-    # detection across two sub-flags so the wire reality is honored: only
-    # gpt_oss carries a wire-level `Reasoning: <effort>` field; qwen3 /
+    # detection across two sub-flags: gpt_oss and inkling2_loop support
+    # an explicit effort field; qwen3 /
     # dsv4 / gemma4 templates have a mode-equivalent but no effort dial.
     # Per-sub-field detection lets each family declare exactly what it
     # implements, and the warn-loud surfaces e.g. `effort` set against
@@ -452,6 +452,10 @@ def tokenize_sample(
     THINKING / TOOL_CALL segments; ``resolve_weights`` does not apply it
     to message-level weights.
     """
+    if family == "inkling2_loop":
+        from titaninfra.data.sft.message_converter import to_ir_messages
+
+        sample_json = {**sample_json, "messages": to_ir_messages(sample_json["messages"], family=family)}
     supported = _get_supported_blocks(family)
     if supported is not None:
         sample_json, skipped, _emptied_assistants = _prune_unsupported_blocks(
@@ -481,6 +485,9 @@ def tokenize_sample(
     normalized = normalize.from_sft_sample(sample_json)
     encoder_name = router.route(normalized, family)
     history.require_normalized_history(encoder_name, normalized)
+    if family != "inkling2_loop" and normalized.thinking_intent is not None:
+        if normalized.thinking_intent.effort not in (None, "low", "medium", "high"):
+            raise ValueError(f"invalid effort for {family}: {normalized.thinking_intent.effort!r}")
 
     # Boundary builder: collapse (sft_mask_mode × train_on_inputs ×
     # per-message weight) into NormalizedMessage.weight so the encoder

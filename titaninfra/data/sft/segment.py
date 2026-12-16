@@ -147,6 +147,8 @@ class Segment:
     # image_source is valid only for IMAGE segments and stores the source
     # reference. Training consumes predecoded tensors from ImageDecodePool.
     image_source: dict | None = None
+    image_parts: tuple[str, str, str] | None = None  # prefix, one token per patch, suffix
+    has_target: bool = True  # False for protocol-only shells that still participate in the mask.
     # loss_scale is derived in __post_init__, never accepted as input.
     loss_scale: float = field(init=False, default=0.0)
 

@@ -79,6 +79,7 @@ def build_dataloader(
     *,
     hf_ckpt_path: str | None = None,
     needs_packing: bool = False,
+    model_spec=None,
     model_config=None,
 ):
     """Build and return the configured objects."""
@@ -102,8 +103,13 @@ def build_dataloader(
     if has_messages:
         hf_tokenizer_path = train_config.tokenizer_path or hf_ckpt_path or "./assets"
 
+    label_vocab_size = None
+    if model_spec is not None and (size := _loss_vocab_size(model_spec)) < model_spec.vocab_size:
+        label_vocab_size = size
+
     dataloader_cfg = StreamingTextDataLoader.Config(
         streams=streams,
+        label_vocab_size=label_vocab_size,
         hf_tokenizer_path=hf_tokenizer_path,
         shuffle=train_config.shuffle,
         shuffle_seed=train_config.shuffle_seed,
@@ -143,6 +149,7 @@ def build_dataloader(
         eval_freq = train_config.eval_freq
         val_dataloader_cfg = StreamingTextDataLoader.Config(
             streams=val_streams,
+            label_vocab_size=label_vocab_size,
             hf_tokenizer_path=hf_tokenizer_path,
             shuffle=False,
             training_steps=train_config.steps,
@@ -633,6 +640,10 @@ def patch_dataloader_resilient_resume(trainer) -> None:
     dataloader.load_state_dict = _resilient_load_state_dict
 
 
+def _loss_vocab_size(model_spec) -> int:
+    return getattr(getattr(model_spec, "lm_head", None), "out_features", model_spec.vocab_size)
+
+
 def _build_loss_config(train_config, chunked_loss_cls, cross_entropy_cls, *, global_vocab_size=None):
     """Build and return the configured objects."""
     if train_config.chunked_loss:
@@ -819,7 +830,11 @@ def build_torchtitan_trainer_config(
         )
 
     tokenizer_cfg = HuggingFaceTokenizer.Config()
-    if model_config.family in {"kimi_vl", "kimi_k2_7"}:
+    if model_config.family == "inkling2_loop":
+        from titaninfra.data.inkling2_tokenizer import Inkling2Tokenizer
+
+        tokenizer_cfg = Inkling2Tokenizer.Config()
+    elif model_config.family in {"kimi_vl", "kimi_k2_7"}:
         from titaninfra.data.auto_fallback_tokenizer import AutoFallbackTokenizer
 
         tokenizer_cfg = AutoFallbackTokenizer.Config()
@@ -857,7 +872,7 @@ def build_torchtitan_trainer_config(
 
         loss=_build_loss_config(
             train_config, ChunkedLossWrapper, CrossEntropyLoss,
-            global_vocab_size=model_spec.vocab_size,
+            global_vocab_size=_loss_vocab_size(model_spec),
         ),
 
         # （optim.optimizer / optim.lr_scheduler / optim.max_norm / optim.ema /

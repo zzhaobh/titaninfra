@@ -5,13 +5,14 @@ then StreamMixer combines them using proportion, repeat, or choose scheduling.
 Token statistics drive epoch sizing and total-step estimation. All ranks use
 the same statistics to avoid divergent iteration lengths."""
 
+import hashlib
 import json
 import logging
 import math
 import os
 import random
 import traceback
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -25,6 +26,7 @@ from torchtitan.components.tokenizer import BaseTokenizer
 
 from titaninfra.config.data import StreamConfig
 from titaninfra.data.packer import MMDoc, PackedSample, PackMode, StreamingPacker, strategy_to_pack_mode
+from titaninfra.data.schema import InvalidSampleError, sample_identity
 
 logger = logging.getLogger(__name__)
 
@@ -844,6 +846,8 @@ def _encode_text_to_pairs(
 ) -> list[tuple[int, int]]:
     """Encode text to pairs."""
     tokens = tokenizer.encode(text, add_bos=add_bos_eos, add_eos=add_bos_eos)
+    if 200054 in tokens and tokenizer.token_to_id("<|unused_200054|>") == 200054:
+        raise InvalidSampleError("reserved image ID 200054 in pretrain text")
     return [(t, t) for t in tokens]
 
 
@@ -895,54 +899,84 @@ def _make_messages_doc_iter(
     _resolution_policy = getattr(stream_cfg, "resolution_policy", None)
     _spatial_merge_size = 2 if _resolution_policy is not None else None
     _truncate_at_last_segment = getattr(stream_cfg, "truncate_at_last_segment", False)
-    # full_sample semantics: skip samples that exceed seq_len entirely (don't truncate).
-    # Other strategies (hard_truncate, sentence_boundary) intentionally truncate.
+    mini = _family == "inkling2_loop"
+    # Mini keeps the extra next-token target; legacy encoders use seq_len + 1 as an overflow sentinel.
+    full_sample_limit = seq_len + 1 if mini else seq_len
     _is_full_sample = strategy_to_pack_mode(stream_cfg.pack_strategy.value) == PackMode.SFT
     if _is_full_sample:
         _max_len = seq_len + 1 if _truncate_at_last_segment else None
     else:
         _max_len = seq_len
 
+    history_policy = getattr(stream_cfg, "history_policy", None)
+
+    def prepared_rows():
+        for sample in streaming_ds:
+            raw = sample.get(messages_key)
+            try:
+                messages = json.loads(raw) if isinstance(raw, str) else raw
+                if not isinstance(messages, list) or not messages:
+                    raise InvalidSampleError("messages must be a nonempty list")
+                if mini:
+                    from titaninfra.data.sft.message_converter import resolve_tool_names, to_ir_messages
+
+                    messages = to_ir_messages(messages, family=_family)
+                    sample = dict(sample)
+                    for key, expected in (("tools", list), ("thinking_intent", dict), ("loss_config", dict)):
+                        value = sample.get(key)
+                        if value is None or value == "":
+                            continue
+                        value = json.loads(value) if isinstance(value, str) else value
+                        if not isinstance(value, expected):
+                            raise InvalidSampleError(f"invalid {key}: expected {expected.__name__}")
+                        sample[key] = value
+                    if max_turns is not None:
+                        messages = resolve_tool_names(_truncate_turns(messages, max_turns), messages)
+                elif max_turns is not None:
+                    messages = _truncate_turns(messages, max_turns)
+            except (json.JSONDecodeError, InvalidSampleError) as exc:
+                if mini:
+                    raise InvalidSampleError(f"[{sid}] id={sample_identity(sample)}: {exc}") from exc
+                logger.warning("[%s] id=%s skipping malformed messages: %s", sid, sample_identity(sample), exc)
+                continue
+            yield {**sample, messages_key: messages}
+
     if _resolution_policy is not None:
         from titaninfra.data.multimodal.decode_pool import ImageDecodePool
+        from titaninfra.data.multimodal.image_processor import sft_images_of
+
+        def images_of(sample):
+            messages = sample[messages_key]
+            if history_policy is not None:
+                from titaninfra.data.schema import ImageBlock
+                from titaninfra.data.sft.normalize import from_sft_sample
+
+                view = from_sft_sample({"messages": messages, "history_policy": history_policy})
+                messages = [{"blocks": [
+                    {"type": "image", "source": b.source}
+                    for m in view.messages for b in m.blocks if isinstance(b, ImageBlock)
+                ]}]
+            return sft_images_of({"messages": messages}, strict=mini)
 
         def _sample_source_gen():
             with ImageDecodePool(
                 workers=image_decode_workers,
                 preprocess_kwargs={
+                    "family": _family,
                     "min_pixels": _resolution_policy.min_pixels,
                     "max_pixels": _resolution_policy.max_pixels,
                     "spatial_merge_size": _spatial_merge_size,
                 },
             ) as pool:
-                yield from pool.map_docs(streaming_ds, _sft_images_of)
+                yield from pool.map_docs(prepared_rows(), images_of)
 
         _sample_source = _sample_source_gen()
     else:
-        _sample_source = ((s, None) for s in streaming_ds)
+        _sample_source = ((s, None) for s in prepared_rows())
 
+    excluded = 0
     for sample, _decoded in _sample_source:
-        raw = sample.get(messages_key, "")
-        if not raw:
-            continue
-
-        if isinstance(raw, str):
-            try:
-                messages = json.loads(raw)
-            except json.JSONDecodeError:
-                logger.warning(f"[{sid}] 无法解析 messages JSON，跳过")
-                continue
-        elif isinstance(raw, list):
-            messages = raw
-        else:
-            continue
-
-        if not messages:
-            continue
-
-        if max_turns is not None:
-            messages = _truncate_turns(messages, max_turns)
-
+        messages = sample[messages_key]
         lc_raw = sample.get("loss_config", "")
         loss_config = None
         if lc_raw:
@@ -979,7 +1013,7 @@ def _make_messages_doc_iter(
 
         sample_json = {"messages": messages, "system": system, "tools": tools}
 
-        if thinking_mode is not None:
+        if thinking_mode is not None or sample.get("thinking_intent"):
             ti_raw = sample.get("thinking_intent", None)
             if isinstance(ti_raw, str) and ti_raw:
                 try:
@@ -995,7 +1029,8 @@ def _make_messages_doc_iter(
                 ti = dict(ti_raw)
             else:
                 ti = {}
-            ti["mode"] = thinking_mode
+            if thinking_mode is not None:
+                ti["mode"] = thinking_mode
             sample_json["thinking_intent"] = ti
 
         try:
@@ -1007,17 +1042,22 @@ def _make_messages_doc_iter(
                 loss_config=loss_config,
                 truncate_at_last_segment=_truncate_at_last_segment,
                 sft_mask_mode=getattr(stream_cfg, "sft_mask_mode", "auto"),
-                history_policy=getattr(stream_cfg, "history_policy", None),
+                history_policy=history_policy,
                 spatial_merge_size=_spatial_merge_size,
                 decoded_images=_decoded,
             )
-        except TruncatedToEmptyError:
+        except (TruncatedToEmptyError, InvalidSampleError) as exc:
+            excluded += 1
+            logger.warning("[%s] id=%s excluded=%d: %s", sid, sample_identity(sample), excluded, exc)
             continue
         input_ids = encoded.input_ids
         labels = encoded.labels
         loss_weights = encoded.loss_weights
 
-        if not input_ids or (_is_full_sample and len(input_ids) > seq_len):
+        if not input_ids or (_is_full_sample and len(input_ids) > full_sample_limit):
+            excluded += 1
+            logger.warning("[%s] id=%s excluded=%d: full_sample length=%d, limit=%d before shift",
+                           sid, sample_identity(sample), excluded, len(input_ids), full_sample_limit)
             continue
 
         if validate_alignment and (_alignment_checked < 5 or _alignment_checked % 1000 == 0):
@@ -1072,7 +1112,7 @@ class _FlatTokenCollator:
         outputs = [b[0] for b in batch]
         labels_list = [b[1] for b in batch]
         has_positions = "positions" in outputs[0]
-        has_weights = "loss_weights" in outputs[0]
+        has_weights = any("loss_weights" in o for o in outputs)
 
         num_tokens = sum(len(o["input"]) for o in outputs)
         if num_tokens > self._size:
@@ -1100,7 +1140,10 @@ class _FlatTokenCollator:
                 positions[offset : offset + n] = torch.arange(n)
                 offset += n
         if has_weights:
-            torch.cat([o["loss_weights"] for o in outputs], out=loss_weights[:num_tokens])
+            torch.cat([
+                o["loss_weights"] if "loss_weights" in o else (target != -100).float()
+                for o, target in batch
+            ], out=loss_weights[:num_tokens])
 
         pad_len = size - num_tokens
         if pad_len:
@@ -1135,6 +1178,21 @@ class _FlatTokenCollator:
 # ============================================================================
 
 
+@dataclass(frozen=True)
+class _CheckedCollator:
+    collate: Callable
+    vocab_size: int
+
+    def __call__(self, batch) -> TokenizedTrainingMicrobatch:
+        result = self.collate(batch)
+        labels = result.labels
+        invalid = (labels != -100) & ((labels < 0) | (labels >= self.vocab_size))
+        if invalid.any():
+            index = invalid.nonzero()[0].item()
+            raise ValueError(f"target {labels[index].item()} at token {index} outside [0, {self.vocab_size})")
+        return result
+
+
 class StreamingTextDataLoader(StatefulDataLoader, BaseDataLoader):
     """Streaming text data loader configuration and behavior."""
 
@@ -1144,6 +1202,8 @@ class StreamingTextDataLoader(StatefulDataLoader, BaseDataLoader):
 
         streams: list[StreamConfig]
         """StreamConfig entries with independent source, tokenization, and packing."""
+
+        label_vocab_size: int | None = None
 
         repeat: bool = True
         """Whether to repeat iteration; Pretrain defaults to True and validation to False."""
@@ -1201,6 +1261,9 @@ class StreamingTextDataLoader(StatefulDataLoader, BaseDataLoader):
         image_decode_prefetch: int | None = None
         """Image decode future queue depth; None defaults to twice workers."""
 
+        def checked_collator(self, collate: Callable) -> Callable:
+            return collate if self.label_vocab_size is None else _CheckedCollator(collate, self.label_vocab_size)
+
         def __post_init__(self):
             """Post init."""
             super(StreamingTextDataLoader.Config, self).__post_init__()
@@ -1251,6 +1314,18 @@ class StreamingTextDataLoader(StatefulDataLoader, BaseDataLoader):
         stream_ids: list[str] = []
         weights = _compute_per_stream_weights(config.streams, seq_len=seq_len)
         base_kwargs = self._streaming_dataset_kwargs(config, local_batch_size)
+        self._packed_replay: tuple[int, dict[str, Any]] | None = None
+        self._replay_config = {
+            "seq_len": seq_len,
+            "tokens_per_batch": num_tokens_per_microbatch,
+            "shuffle": config.shuffle,
+            "shuffle_seed": config.shuffle_seed,
+            "shuffle_algo": config.shuffle_algo,
+            "shuffle_block_size": config.shuffle_block_size,
+            "batch_size_per_device": base_kwargs["batch_size"],
+            "repeat": config.repeat,
+            "streams": [],
+        }
 
         # --- Data distribution strategy ---
         # Non-DP dimensions (CP, TP, PP) must see identical data.
@@ -1335,6 +1410,14 @@ class StreamingTextDataLoader(StatefulDataLoader, BaseDataLoader):
                     streams=[Stream(**mosaicml_kwargs)],
                     **build_kwargs,
                 )
+                index = os.path.join(stream_cfg.local, stream_cfg.split or "", "index.json")
+                with open(index, "rb") as f:
+                    index_hash = hashlib.sha256(f.read()).hexdigest()
+                options = stream_cfg.model_dump(exclude={"local", "cache_limit", "validate_template_alignment"})
+                signature = json.dumps(options, sort_keys=True, default=str).encode()
+                self._replay_config["streams"].append(
+                    (sid, weights[i], ds_i.epoch_size, index_hash, hashlib.sha256(signature).hexdigest())
+                )
 
                 sent_ids: list[int] = []
                 for s in stream_cfg.sentence_end_tokens:
@@ -1392,17 +1475,20 @@ class StreamingTextDataLoader(StatefulDataLoader, BaseDataLoader):
                     _dw = config.image_decode_workers
                     _dp = config.image_decode_prefetch
 
-                    def _mm_iter(_ds=ds_i, _t=_tok, _a=_abe, _rp=_rp, _dw=_dw, _dp=_dp):
+                    _family = stream_cfg.family or stream_cfg.tokenizer_name
+
+                    def _mm_iter(_ds=ds_i, _t=_tok, _a=_abe, _rp=_rp, _dw=_dw, _dp=_dp, _f=_family):
                         pool = ImageDecodePool(
                             workers=_dw,
                             prefetch=_dp,
                             preprocess_kwargs={
+                                "family": _f,
                                 "min_pixels": _rp.min_pixels,
                                 "max_pixels": _rp.max_pixels,
                             },
                         )
                         return _make_multimodal_pretrain_doc_iter(
-                            _ds, _t, pool, add_bos_eos=_a
+                            _ds, _t, pool, add_bos_eos=_a, seq_len=seq_len
                         )
 
                     doc_factory = _mm_iter
@@ -1486,6 +1572,7 @@ class StreamingTextDataLoader(StatefulDataLoader, BaseDataLoader):
                 pad_id=StreamingTextDataset._resolve_pad_id(tokenizer),
             )
 
+        dataloader_kwargs["collate_fn"] = config.checked_collator(dataloader_kwargs["collate_fn"])
         super().__init__(
             dataset,
             **dataloader_kwargs,
@@ -1505,13 +1592,32 @@ class StreamingTextDataLoader(StatefulDataLoader, BaseDataLoader):
         """Bool."""
         return True
 
+    def __iter__(self):
+        batches = super().__iter__()
+        if self._packed_replay is not None:
+            count, _ = self._packed_replay
+            logger.info("Replaying %d packed batches to restore the data cursor on DP rank %d", count, self.dp_rank)
+            for i in range(count):
+                try:
+                    next(batches)
+                except StopIteration as exc:
+                    raise RuntimeError(f"Packed stream exhausted after {i}/{count} replay batches") from exc
+            self._packed_replay = None
+        return batches
+
     def state_dict(self) -> dict[str, Any]:
         import pickle
 
-        return {
-            self._rank_id: pickle.dumps(StatefulDataLoader.state_dict(self)),
-            "world_size": self.dp_world_size,
-        }
+        # DCP requests a load template before restoring. Starting workers here would advance the Mosaic epoch.
+        if self._packed_replay is not None:
+            _, state = self._packed_replay
+        elif self._iterator is None:
+            state = self.next_iter_state or {}
+        else:
+            state = super().state_dict()
+        if state:
+            state = {**state, "_packed_config": self._replay_config}
+        return {self._rank_id: pickle.dumps(state), "world_size": self.dp_world_size}
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         import pickle
@@ -1528,7 +1634,39 @@ class StreamingTextDataLoader(StatefulDataLoader, BaseDataLoader):
             "dp_degree is inconsistent before and after checkpoint, "
             "dataloader resharding is not supported yet."
         )
-        StatefulDataLoader.load_state_dict(self, pickle.loads(state_dict[self._rank_id]))
+        state = pickle.loads(state_dict[self._rank_id])
+        saved_config = state.pop("_packed_config", None)
+        if "_snapshot" in state:
+            snapshot = state["_snapshot"]
+            workers = list(snapshot["_worker_snapshots"].values())
+            count = snapshot["_snapshot_step"] + state["_steps_since_snapshot"]
+        else:
+            workers = [state]
+            count = state.get("_num_yielded", 0)
+
+        # Factory generators have no cursor. Replay delivered batches from the original seed so the
+        # packer's unconsumed document tail and the mixer's RNG advance together, excluding prefetch.
+        def missing_cursor(worker):
+            dataset = worker.get("dataset_state") or {}
+            streams = dataset.get("mixer", {}).get("stream_states")
+            return bool(streams) and not any(streams)
+
+        if count and workers and all(missing_cursor(w) for w in workers):
+            if self._iterator is not None:
+                raise RuntimeError("Packed stream replay requires a fresh dataloader")
+            saved_workers = len(workers) if "_snapshot" in state else 0
+            if saved_workers != self.num_workers:
+                raise ValueError(f"Packed stream replay requires num_workers={saved_workers}")
+            if saved_config is None:
+                logger.warning("Legacy checkpoint lacks replay settings; using the current stream and packing settings")
+            elif saved_config != self._replay_config:
+                changed = [k for k, v in self._replay_config.items() if saved_config.get(k) != v]
+                raise ValueError(f"Packed stream replay settings differ: {changed}")
+            self._packed_replay = (count, state)
+            state = {}
+        else:
+            self._packed_replay = None
+        super().load_state_dict(state)
 
     def get_total_tokens_seen(self) -> int:
         """Return the requested value."""

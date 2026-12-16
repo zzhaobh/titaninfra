@@ -19,6 +19,7 @@ _KNOWN_MOE_PATTERNS = [
     "deepseek_v3",
     "deepseek_v4",       # titaninfra V4 family
     "gpt_oss",
+    "inkling2_loop",
     "gemma4",            # titaninfra Gemma4 MoE
 ]
 
@@ -170,6 +171,7 @@ except dp_shard=-1 for automatic FSDP sharding."""
         ),
     )
 
+    freeze_expert_bias: bool = Field(default=False, description="保留已加载的专家选择偏置，禁用优化器偏置更新")
     moe_load_balance_coeff: float | None = Field(
         default=None,
         ge=0,
@@ -367,6 +369,11 @@ except dp_shard=-1 for automatic FSDP sharding."""
                 f"model name 必须包含 '/'，格式为 'family/flavor'，例如 'qwen3/8B'，当前值：{self.name!r}"
             )
         family, flavor = self.name.split("/", 1)
+        if family == "inkling2_loop" and self.moe_load_balance_coeff == 0:
+            raise ValueError(
+                "inkling2_loop requires moe_load_balance_coeff > 0 to retain the expert bias buffer; "
+                "use freeze_expert_bias=True with the default coefficient to disable updates"
+            )
         if not family or not flavor:
             raise ValueError(
                 f"model name 格式错误，family 和 flavor 都不能为空，当前值：{self.name!r}"

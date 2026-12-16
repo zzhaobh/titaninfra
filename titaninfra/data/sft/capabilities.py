@@ -86,8 +86,8 @@ the user's intent."""
 
 FEATURE_THINKING_INTENT_EFFORT = "thinking_intent_effort"
 """Honors top-level ``SFTSample.thinking_intent.effort`` (low/medium/high
-reasoning depth dial). Currently ONLY gpt_oss has a wire-level field for
-this (the Harmony ``Reasoning: <effort>`` line); qwen3 / dsv4 / gemma4
+reasoning depth dial). gpt_oss and inkling2_loop render an effort field;
+qwen3 / dsv4 / gemma4
 chat templates carry no equivalent. See the 2026-05-31 wire survey in
 ``docs/superpowers/research/2026-06-thinking-intent-next-session.md`` —
 declaring absence here means a sample with ``effort`` set against e.g.

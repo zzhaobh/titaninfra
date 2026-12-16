@@ -22,6 +22,9 @@ def apply_template(  # noqa: C901 - deprecated legacy formatter
     add_generation_prompt: bool = False,
     enable_thinking: bool | None = None,
     default_system: str | None = None,
+    *,
+    tools: list | None = None,
+    reasoning_effort: str | float | None = None,
 ) -> list[tuple[str, bool]]:
     """Format messages into (text, is_loss) turns without mutating input.
 
@@ -29,6 +32,11 @@ def apply_template(  # noqa: C901 - deprecated legacy formatter
     handling run before optional generation-prompt output. The caller owns
     tokenization and label construction.
     """
+    if template.name == "inkling2_loop":
+        from titaninfra.data.sft.encoders.inkling2_loop import render_turns
+
+        return render_turns(messages, tools, reasoning_effort, default_system)
+
     # Validate message structure before formatting.
     validation_result = validate_messages(messages, template.name)
 
@@ -153,6 +161,9 @@ def encode_with_template(
     enable_thinking: bool | None = None,
     default_system: str | None = None,
     debug: bool = False,
+    *,
+    tools: list | None = None,
+    reasoning_effort: str | float | None = None,
 ) -> tuple[list[int], list[int]]:
     """Format and tokenize messages into input_ids and IGNORE_INDEX labels.
 
@@ -162,6 +173,8 @@ def encode_with_template(
     turns = apply_template(
         template,
         messages,
+        tools=tools,
+        reasoning_effort=reasoning_effort,
         enable_thinking=enable_thinking,
         default_system=default_system,
     )

@@ -9,6 +9,8 @@ import json
 import logging
 import re
 
+from titaninfra.data.schema import InvalidSampleError
+
 logger = logging.getLogger(__name__)
 
 
@@ -237,7 +239,7 @@ def _content_to_blocks(content) -> list[dict]:
     return [{"type": "text", "text": str(content)}]
 
 
-def _hf_tool_calls_to_blocks(tool_calls: list) -> list[dict]:
+def _hf_tool_calls_to_blocks(tool_calls: list, *, strict: bool = False) -> list[dict]:
     """HF-standard ``tool_calls`` list → titaninfra ``tool_use`` blocks.
 
     HF entry shape: ``{"id", "type": "function", "function": {"name", "arguments": str|dict}}``.
@@ -247,6 +249,8 @@ def _hf_tool_calls_to_blocks(tool_calls: list) -> list[dict]:
     """
     blocks: list[dict] = []
     for entry in tool_calls or []:
+        if strict and (not isinstance(entry, dict) or not isinstance(entry.get("function", entry), dict)):
+            raise InvalidSampleError("invalid tool call")
         if not isinstance(entry, dict):
             continue
         fn = entry.get("function", entry)
@@ -256,8 +260,12 @@ def _hf_tool_calls_to_blocks(tool_calls: list) -> list[dict]:
             try:
                 args = json.loads(args)
             except (ValueError, TypeError):
+                if strict:
+                    raise InvalidSampleError("invalid tool call arguments") from None
                 args = {"_raw": args}
         if not isinstance(args, dict):
+            if strict:
+                raise InvalidSampleError("tool call arguments must be an object")
             args = {"_raw": args}
         blocks.append({
             "type": "tool_use",
@@ -268,12 +276,41 @@ def _hf_tool_calls_to_blocks(tool_calls: list) -> list[dict]:
     return blocks
 
 
-def _to_ir_one_message(msg: dict) -> dict:
+def _to_ir_one_message(msg: dict, *, strict: bool = False) -> dict:
     """Adapt one HF/loose message dict to a strict titaninfra IR message."""
     if not isinstance(msg, dict):
         raise TypeError(f"message must be a dict, got {type(msg).__name__}")
 
     role = msg.get("role", "user")
+
+    if strict:
+        content = msg.get("content")
+        calls = msg.get("tool_calls")
+        reasoning = msg.get("reasoning_content")
+        if content is not None and not isinstance(content, (str, list)):
+            raise InvalidSampleError("content must be a string or list")
+        if calls is not None and not isinstance(calls, list):
+            raise InvalidSampleError("tool_calls must be a list")
+        if reasoning is not None and not isinstance(reasoning, str):
+            raise InvalidSampleError("reasoning_content must be a string")
+        if role != "assistant" and (calls or reasoning):
+            raise InvalidSampleError("tool_calls and reasoning_content require assistant role")
+        if role == "tool" and "tool_use_id" in msg and (
+            msg.get("tool_call_id", msg["tool_use_id"]) != msg["tool_use_id"]
+        ):
+            raise InvalidSampleError("conflicting tool_call_id and tool_use_id")
+        if "blocks" in msg:
+            if content or calls or reasoning:
+                raise InvalidSampleError("ambiguous blocks with content, tool_calls or reasoning_content")
+            return msg
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, str):
+                    continue
+                if not isinstance(part, dict) or not isinstance(part.get("type"), str):
+                    raise InvalidSampleError("invalid content part")
+                if (part["type"] == "thinking" and reasoning) or (part["type"] == "tool_use" and calls):
+                    raise InvalidSampleError("duplicate reasoning or tool call representation")
 
     # Preserve messages already in IR form verbatim.
     if "blocks" in msg and msg.get("content") is None:
@@ -283,21 +320,30 @@ def _to_ir_one_message(msg: dict) -> dict:
     if role == "tool":
         tool_call_id = msg.get("tool_call_id") or msg.get("tool_use_id") or ""
         content = msg.get("content")
-        text = content if isinstance(content, str) else ""
-        return {
-            "role": "tool",
-            "blocks": [{
-                "type": "tool_result",
-                "tool_use_id": tool_call_id,
-                "text": text,
-            }],
-        }
+        if not strict:
+            text = content if isinstance(content, str) else ""
+            return {"role": "tool", "blocks": [{"type": "tool_result", "tool_use_id": tool_call_id, "text": text}]}
+        parts = _content_to_blocks(content) if isinstance(content, list) else [{"type": "text", "text": content or ""}]
+        blocks = [
+            {**b, "type": "tool_result", "tool_use_id": tool_call_id} if b["type"] == "text" else b
+            for b in parts
+        ]
+        out = {"role": "tool", "blocks": blocks}
+        if msg.get("name"):
+            out["name"] = msg["name"]
+        if tool_call_id and any(b["type"] == "image" for b in blocks):
+            out["tool_call_id"] = tool_call_id
+        return out
 
     blocks: list[dict] = []
-    blocks.extend(_content_to_blocks(msg.get("content")))
+    if strict and isinstance(msg.get("content"), str):
+        if msg["content"] or not (msg.get("reasoning_content") or msg.get("tool_calls")):
+            blocks.append({"type": "text", "text": msg["content"]})
+    else:
+        blocks.extend(_content_to_blocks(msg.get("content")))
 
     if role == "assistant" and isinstance(msg.get("tool_calls"), list):
-        blocks.extend(_hf_tool_calls_to_blocks(msg["tool_calls"]))
+        blocks.extend(_hf_tool_calls_to_blocks(msg["tool_calls"], strict=strict))
 
     if role == "assistant":
         reasoning = msg.get("reasoning_content")
@@ -317,7 +363,7 @@ def _to_ir_one_message(msg: dict) -> dict:
     return out
 
 
-def to_ir_messages(messages: list) -> list[dict]:
+def to_ir_messages(messages: list, *, family: str | None = None) -> list[dict]:
     """Adapt a list of HF / loose-shape messages to titaninfra IR.
 
     Single chokepoint called from the converter before strict
@@ -325,7 +371,66 @@ def to_ir_messages(messages: list) -> list[dict]:
     mixing IR and HF-style fixtures in one source is safe.
     """
     if not isinstance(messages, list):
+        if family == "inkling2_loop":
+            raise InvalidSampleError("messages must be a list")
         raise TypeError(
             f"messages must be a list, got {type(messages).__name__}"
         )
-    return [_to_ir_one_message(m) for m in messages]
+    strict = family == "inkling2_loop"
+    if strict and any(
+        not isinstance(m, dict) or m.get("role") not in ("user", "assistant", "system", "tool") for m in messages
+    ):
+        raise InvalidSampleError("invalid message or missing role")
+    result = [_to_ir_one_message(m, strict=strict) for m in messages]
+    if strict:
+        seen = set()
+        for i, msg in enumerate(result):
+            if not isinstance(msg["blocks"], list):
+                raise InvalidSampleError("blocks must be a list")
+            if msg.get("tool_call_id") is not None and not isinstance(msg["tool_call_id"], str):
+                raise InvalidSampleError("invalid tool_call_id")
+            refs = set()
+            for block in msg["blocks"]:
+                if not isinstance(block, dict) or block.get("type") not in (
+                    "text", "thinking", "tool_use", "tool_result", "image",
+                ):
+                    raise InvalidSampleError("unsupported content block type")
+                if block["type"] == "tool_use":
+                    if not isinstance(block.get("input", {}), dict):
+                        raise InvalidSampleError("tool call arguments must be an object")
+                    ref = block.get("id", "")
+                    if not isinstance(ref, str) or (not ref.strip() and i != len(result) - 1):
+                        raise InvalidSampleError("nonterminal tool call requires a nonempty id")
+                    if ref in seen:
+                        raise InvalidSampleError(f"duplicate tool id={ref!r}")
+                    seen.add(ref)
+                if block["type"] == "tool_result":
+                    ref = block.get("tool_use_id")
+                    if not isinstance(ref, str) or not ref.strip() or msg.get("tool_call_id", ref) != ref:
+                        raise InvalidSampleError("missing or conflicting tool result id")
+                    refs.add(ref)
+            if msg["role"] == "tool" and any(b["type"] == "image" for b in msg["blocks"]):
+                if msg.get("tool_call_id"):
+                    refs.add(msg["tool_call_id"])
+                if len(refs) != 1:
+                    raise InvalidSampleError("tool image requires one unambiguous tool id")
+    return result
+
+
+def resolve_tool_names(messages: list[dict], history: list[dict]) -> list[dict]:
+    """Restore names on retained tool replies even if the caller was truncated."""
+    names = {
+        b["id"]: b["name"] for msg in history if msg["role"] == "assistant"
+        for b in msg.get("blocks", ()) if b.get("type") == "tool_use" and b.get("id")
+    }
+    resolved = []
+    for msg in messages:
+        if msg["role"] != "tool" or msg.get("name"):
+            resolved.append(msg)
+            continue
+        blocks = msg["blocks"]
+        ref = msg.get("tool_call_id") or next((b["tool_use_id"] for b in blocks if b["type"] == "tool_result"), None)
+        for block in blocks:
+            name = names.get(block.get("tool_use_id", ref))
+            resolved.append({**msg, "blocks": [block], "name": name, "tool_call_id": block.get("tool_use_id", ref)})
+    return resolved

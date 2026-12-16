@@ -225,7 +225,7 @@ BOS/EOS 作为文档边界。
 | 字段 | 取值 | 语义 |
 |---|---|---|
 | `mode` | `on`、`off` 或省略 | 在 family 支持时控制样本推理分支开关。 |
-| `effort` | `low`、`medium`、`high` 或省略 | 推理深度。**当前仅 GPT-OSS 消费该字段**，其他 family 会警告并忽略。 |
+| `effort` | `low`、`medium`、`high` 或省略；Mini 还支持 `none`、`minimal`、`xhigh`、`max` 和 `[0, 0.99]` 内的数值 | GPT-OSS 和 Inkling 2 Mini 渲染推理强度提示。其他家族会警告并忽略标准取值。 |
 
 该 intent 作用于整个样本，而不是单条 message。这与推理时选择下一次回答
 的推理行为相符，而不是逐条修改历史消息。
@@ -311,7 +311,7 @@ blocks。反向转换保留普通 `thinking + text` 的顺序和内容，不会�
 
 ## 8. 原生 encoder family 与能力边界
 
-九个 encoder 均声明文本、system、多轮、消息权重与 `FEATURE_HISTORY_POLICY_DROP`。Y 表示声明，— 表示未声明。工具包括声明、调用和结果。思考包括当前轮、历史轮与 mode；只有 `gpt_oss` 声明 effort。所有家族均实现 `stop_policy` 与 ID-level `parse_completion`。
+十个 SFT encoder 均声明文本、system、多轮、消息权重与 `FEATURE_HISTORY_POLICY_DROP`。Y 表示声明，— 表示未声明。工具包括声明、调用和结果。思考包括当前轮、历史轮与 mode；`gpt_oss` 和 `inkling2_loop` 声明 effort。Stop/parser 列标记支持 RL 消息协议的九个家族。
 
 | 家族 | 工具 | 并行调用 | 思考 | 图像 | History | 摘要 block/style | Stop/parser |
 |---|---|---|---|---|---|---|---|
@@ -324,9 +324,12 @@ blocks。反向转换保留普通 `thinking + text` 的顺序和内容，不会�
 | `gpt_oss` | Y | Y | Y | — | drop | — | Y |
 | `gemma4` | Y | Y | Y | — | drop | — | Y |
 | `kimi_vl` | — | — | — | — | drop | — | Y |
+| `inkling2_loop` | Y | Y | Y | Y | drop | — | — |
+
+[Inkling 2 Mini](training.md#inkling-2-mini) 在文本和图文 SFT 中使用原生消息编码。`mode="off"` 渲染 effort 0，默认值为 0.9。每个 assistant 轮次有一个受监督的 EOS，图片位置与填充不参与损失。网络固定循环三轮，与 effort 独立。
 
 仅 DeepSeek V4 声明 `FEATURE_HISTORY_SUMMARY_BLOCK` 与
-`FEATURE_HISTORY_SUMMARY_LATEST_REMINDER`；其他八家拒绝摘要块与样式。所有家族均不支持
+`FEATURE_HISTORY_SUMMARY_LATEST_REMINDER`；其他九家拒绝摘要块与样式。所有家族均不支持
 逐类型 summarize 或 `system_prefix` / `ephemeral_block`。`require_normalized_history`
 在 SFT dispatch 与 RL prompt 构造中归一化后校验策略能力。不支持的 block 产生结构化
 `capability_mismatch` 告警并裁剪；assistant 内容全部丢失时可抛 `EmptyAssistantError`。
@@ -493,7 +496,7 @@ tokenize_sample(
 }
 ```
 
-当前版本中，`effort` 仅对 GPT-OSS 生效。
+`effort` 调节 GPT-OSS 与 Inkling 2 Mini 的推理强度提示。
 
 ### Tool loop
 

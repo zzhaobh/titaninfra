@@ -312,6 +312,7 @@ Trainer → DCP checkpoint → 恢复训练或导出 HF
 | **Gemma4** | Sliding/full 混合注意力、并行 MLP+MoE、GELU experts 和 weight tying。 |
 | **Qwen3.5** | GatedDeltaNet/full-attention 混合 decoder、vision encoder、MRoPE 和多模态训练。 |
 | **Kimi-VL** | MoonViT 视觉塔 + projector + DeepSeek-V3 语言塔。 |
+| **[Inkling 2 Mini](docs/zh-CN/training.md#inkling-2-mini)** | `inkling2_loop/Mini`：共享核心循环三轮，128 个专家选 8，支持文本预训练、文本与图文 SFT。 |
 | **TorchTitan fallback** | 通过上游 registry 接入 Llama4、Kimi K2.7/Kimi-VL 等其他家族。 |
 
 ## 自研 GPU kernels
@@ -505,7 +506,7 @@ from titaninfra import (
 ## 当前范围与未来方向
 
 - **当前可用：** Pretrain、SFT、CPT、原生 RL（同步 GRPO 与 critic-free PPO，单轮或有界多轮环境，on-policy DCP-save 与 age-one 流水线调度，指令遵循与任务 gym——固定 `kimi_k2_7/Kimi-VL-A3B` 支持矩阵，见 [RL 指南](docs/zh-CN/rl.md)）、文本/消息流、MDS 转换、DCP/HF 转换、FSDP2/TP/CP/EP 配置、监控和 checkpoint 恢复。
-- **模型注册：** Qwen3、Qwen2.5、Llama3、DeepSeek V3/V4、GPT-OSS、Gemma4、Qwen3.5 和 Kimi-VL 配置；其他家族可通过 TorchTitan fallback 接入。
+- **模型注册：** Qwen3、Qwen2.5、Llama3、DeepSeek V3/V4、GPT-OSS、Gemma4、Qwen3.5、Kimi-VL 和 Inkling 2 Mini 配置；其他家族可通过 TorchTitan fallback 接入。
 - **当前不包含：** Pipeline Parallelism 不在当前支持范围内。RL 方面：actor-critic PPO（GAE/value model）、多轮 expert replay、prefill/decode 分离、超出有界 age-one 的 policy age，以及支持矩阵以外的模型与优化器，均不在本 release。
 
 ## 文档

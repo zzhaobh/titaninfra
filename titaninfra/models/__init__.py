@@ -81,6 +81,7 @@ def strip_titaninfra_suffix(flavor: str) -> tuple[str, bool]:
 # failures are logged at info level; genuine internal import errors emit a
 # warning instead of being hidden as an unsupported-model error.
 _FAMILY_MODULES: tuple[str, ...] = (
+    "inkling2_loop",
     "qwen3",        # Qwen3 dense and MoE variants
     "qwen2_5",      # Dense with QKV biases
     "gemma4",       # Hybrid attention and parallel MLP/MoE

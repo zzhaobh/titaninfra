@@ -319,7 +319,10 @@ class StreamingPacker:
 
         if images is not None:
             pixel_values, grid_thw = images
-            self._image_buffer.append((len(self._buffer), pixel_values, grid_thw))
+            if (pixel_values is None) != (not grid_thw):
+                raise ValueError("pixel_values and grid_thw must be supplied together")
+            if pixel_values is not None:
+                self._image_buffer.append((len(self._buffer), pixel_values, grid_thw))
 
     def _add_document_no_pack(self, tokens: list[tuple[int, int]]) -> None:
         """Add document no pack."""
@@ -433,6 +436,8 @@ class StreamingPacker:
 
         if fit_count == 0:
             first_end = self._doc_boundaries[0]
+            if self._image_buffer and self._image_buffer[0][0] <= first_end:
+                raise ValueError(f"oversized image document: length={first_end}, limit={target}")
             self._buffer = self._buffer[first_end:]
             self._position_buffer = self._position_buffer[first_end:]
             if self._weight_buffer is not None:

@@ -22,6 +22,10 @@ FIXTURES_DIR = Path(__file__).parent
 HF_ENDPOINT = os.environ.get("HF_ENDPOINT", "https://hf-mirror.com")
 
 TOKENIZER_REGISTRY: dict[str, dict] = {
+    "inkling2_loop": {
+        "hf_model_id": "thinkingmachines/Inkling-2-Mini",
+        "files": ["tokenizer.json", "tokenizer_config.json", "chat_template.jinja"],
+    },
     "qwen3": {
         "hf_model_id": "Qwen/Qwen3-8B",
         "files": ["tokenizer.json", "tokenizer_config.json"],
