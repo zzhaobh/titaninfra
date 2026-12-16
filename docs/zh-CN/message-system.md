@@ -1,6 +1,6 @@
 # TitanInfra Message 系统规范
 
-[English guide](docs/en/message-system.md)
+[English guide](../en/message-system.md) · [README](../../README.md) · [API 参考](api.md) · [数据管道](data.md)
 
 **我们的 Message 系统是为训练而生的。** 它是 SFT 和 Pretrain+SFT 混合训练的
 规范表示，不仅承载文本，还承载推理、工具、图像、loss policy 和 history
