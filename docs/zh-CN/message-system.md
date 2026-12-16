@@ -382,10 +382,14 @@ segment 对齐截断，否则截断会明确失败。
 校验结束标记。Qwen3.5 的 RL trailer 使用 Qwen3 bare assistant header，其 SFT empty-thinking
 envelope 属 class-C recipe difference。Gemma4 的 RL trailer 同样为 bare `<|turn>model\n`，模板
 channel framing 属 class-C formatting。仅 DeepSeek V4 接受
-`HistorySummaryBlock(style="latest_reminder")`；其 RL compaction 因无法保持替换区间外 IDs 而
-fail closed。`tests/sft/test_golden_token_matrix.py` 检查 SFT mask/stop、RL prefix、spans、receipt
-与摘要 admission。矩阵记录一项尚待对齐的 GPT-OSS 多轮 SFT/RL 前缀差异：SFT 用 `<|return|>` 结束中间
-assistant 消息，RL 历史中则为 `<|end|>`。CPU protocol、tokenizer fixture 和 engine evidence
+`HistorySummaryBlock(style="latest_reminder")`，并支持多轮 RL 摘要压缩：逐 token 保持 system 前导与
+保留轮次不变，摘要 span 零损失（在实现旧摘要组合前，重复摘要压缩会 fail closed）。
+`tests/sft/test_golden_token_matrix.py` 检查 SFT mask/stop、RL prefix、spans、receipt
+与摘要 admission，九个家族的多轮 SFT/RL prompt 均满足精确前缀一致。GPT-OSS 遵循官方 Harmony
+`loop.last` 规则：历史 `final` 轮以 `<|end|>` 收尾，仅会话最后一条消息使用 `<|return|>`，因此
+`bridge` 对采样 `<|return|>` 被历史重写为 `<|end|>` 的情况拒绝 `EXTEND`，需显式 `FULL_RENDER`。
+`HistoryPolicy.insert_summary` 要求 `FEATURE_HISTORY_SUMMARY_BLOCK` 及对应 style 能力位；同一样本
+混入冲突摘要 style 或多个摘要块会抛出 `ValueError`。CPU protocol、tokenizer fixture 和 engine evidence
 分层；仅 Kimi 有真实 vLLM 0.33 stop-retention 证据，DeepSeek V4 的
 `retains_stop_token` 未知。
 

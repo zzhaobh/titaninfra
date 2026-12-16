@@ -410,13 +410,11 @@ def _build_renderer(
     """Build the explicitly mapped native renderer from the pinned snapshot."""
     from transformers import AutoTokenizer
 
-    from titaninfra.rl.environments.renderer import KimiVLRenderer
+    from titaninfra.rl.environments.renderer import renderer_for_family
 
     selected = _validate_renderer_family(model_family, renderer_family)
     tokenizer = AutoTokenizer.from_pretrained(hf_ckpt_path, trust_remote_code=True)
-    if selected == "kimi_vl":
-        return KimiVLRenderer(tokenizer)
-    raise NotImplementedError(f"unsupported native renderer family {selected!r}")
+    return renderer_for_family(tokenizer, selected)
 
 
 def _replica_generator_config(config: RLConfig, index: int) -> VLLMConfig:

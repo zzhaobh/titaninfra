@@ -407,13 +407,19 @@ validate their family grammar and stops. Qwen3.5 uses Qwen3's bare assistant
 header for RL, while its SFT empty-thinking envelope remains a class-C recipe
 difference. Gemma4 similarly uses the bare model header as RL trailer; template
 channel framing is class-C formatting. Only DeepSeek V4 admits
-`HistorySummaryBlock(style="latest_reminder")`; RL compaction for this summary
-currently fails closed because the replacement cannot preserve IDs outside the
-selected span. The golden matrix in `tests/sft/test_golden_token_matrix.py`
-checks SFT masks/stops, RL prefix closure, spans, receipts and summary admission.
-The matrix records one outstanding GPT-OSS multi-turn SFT/RL prefix difference:
-SFT closes the intermediate assistant message with `<|return|>`, while the RL
-history contains `<|end|>`. CPU protocol, tokenizer fixture and engine evidence
+`HistorySummaryBlock(style="latest_reminder")`, including multi-turn RL summary
+compaction that preserves the system preamble and retained turns byte-for-byte
+with a zero-loss reminder span (repeated summary compaction fails closed until
+prior-summary composition is implemented). The golden matrix in
+`tests/sft/test_golden_token_matrix.py` checks SFT masks/stops, RL prefix closure,
+spans, receipts and summary admission, with exact multi-turn SFT/RL prompt prefix
+parity across all nine families. GPT-OSS follows the official Harmony `loop.last`
+rule: historical `final` turns close with `<|end|>` and only the final conversation
+message uses `<|return|>`, so `bridge` refuses `EXTEND` across a sampled
+`<|return|>` → `<|end|>` history rewrite and requires an explicit `FULL_RENDER`.
+`HistoryPolicy.insert_summary` requires `FEATURE_HISTORY_SUMMARY_BLOCK` plus the
+style capability; conflicting summary styles or multiple summary blocks in one
+sample raise `ValueError`. CPU protocol, tokenizer fixture and engine evidence
 remain distinct: only Kimi has real vLLM 0.33 stop-retention evidence; DeepSeek V4
 `retains_stop_token` is unknown.
 

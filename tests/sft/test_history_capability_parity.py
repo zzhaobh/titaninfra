@@ -62,7 +62,7 @@ def _assert_rejected(family, policy, summary, match):
     (HistoryPolicy(per_type={'thinking': HistoryAction(action='summarize')}), None, 'history_policy_summarize'),
     ({'insert_summary': True}, None, '^insert_summary requires a supplied HistorySummaryBlock$'),
     ({'insert_summary': True}, {'type': 'history_summary', 'text': 'prior', 'style': 'system_prefix'},
-     'history_policy_summarize.*history_summary_block.*history_summary_system_prefix'),
+     'history_summary_block.*history_summary_system_prefix'),
     (None, HistorySummaryBlock(text='prior', style='latest_reminder'), 'history_summary_latest_reminder'),
     (None, {'type': 'history_summary', 'text': 'prior'}, 'history_summary_block'),
 ])

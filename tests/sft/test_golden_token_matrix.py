@@ -266,10 +266,6 @@ def test_golden(tokenizer, family, scenario, caplog):
         joined = tokenizer.encode('Answer.\n\nNext', add_special_tokens=False)
         assert any(list(encoded.input_ids[i:i+len(joined)]) == joined for i in range(stops[-1].start))
     ids = build_rl_prompt_ids(prompt, tokenizer, family)
-    divergence = family == 'gpt_oss' and scenario in ('historical', 'multi')
-    if divergence:
-        assert ids and ids != list(encoded.input_ids[:len(ids)])
-        return
     assert ids and ids == list(encoded.input_ids[:len(ids)])
     stop = stops[-1]
     completion_end = max(span.end for span in trace.debug['token_spans']

@@ -3,6 +3,8 @@
 import pytest
 
 from titaninfra.data.schema import TextBlock, ThinkingBlock, ToolUseBlock
+from titaninfra.data.sft import normalize
+from titaninfra.data.sft.encoders import get_encoder
 from titaninfra.data.sft.renderer import parse_completion, render_prompt, stop_policy_for
 from titaninfra.data.sft.rl_prompt import assert_rl_prompt_parity, build_rl_prompt_ids
 from titaninfra.data.sft.types import ParseContext
@@ -142,3 +144,42 @@ def test_split_stop(family):
     tok.encode = lambda *args, **kwargs: [1, 2]
     with pytest.raises(ValueError):
         stop_policy_for(tok, family)
+
+
+def test_gpt_oss_official_history_final_uses_end_not_return():
+    tok = Stub()
+    messages = [
+        {'role': 'user', 'content': 'First?'},
+        {'role': 'assistant', 'content': 'First answer'},
+        {'role': 'user', 'content': 'Second?'},
+        {'role': 'assistant', 'blocks': [ThinkingBlock('Reason'), TextBlock('Second answer')]},
+    ]
+    prompt = render_prompt({'messages': messages[:-1]}, tok, H)
+    encoded = get_encoder(H, tok).encode(normalize.from_sft_sample({'messages': messages}))
+    assert tuple(encoded.input_ids[:len(prompt.token_ids)]) == prompt.token_ids
+    return_id = tok.convert_tokens_to_ids('<|return|>')
+    end_id = tok.convert_tokens_to_ids('<|end|>')
+    assert encoded.input_ids.count(return_id) == 1
+    assert encoded.input_ids[-1] == return_id
+    history = render_prompt({'messages': messages + [{'role': 'user', 'content': 'Third?'}]}, tok, H)
+    assert history.token_ids.count(return_id) == 0
+    assert end_id in history.token_ids
+
+
+def test_gpt_oss_bridge_rejects_return_to_end_history_rewrite():
+    from titaninfra.rl.environments.renderer import FamilyMessageRenderer
+    from titaninfra.rl.types import BridgeAction
+
+    tok = Stub()
+    renderer = FamilyMessageRenderer(tok, H)
+    messages = [{'role': 'user', 'content': 'First?'}]
+    prompt = renderer.render_prompt(messages)
+    completion = tuple(tok.encode(FINAL + 'First answer<|return|>'))
+    next_messages = [*messages, {'role': 'assistant', 'content': 'First answer'},
+                     {'role': 'user', 'content': 'Second?'}]
+    result = renderer.bridge(prompt, completion, next_messages)
+    assert result.action is BridgeAction.REJECT
+    assert result.prompt is None
+    full = renderer.bridge(prompt, completion, next_messages, allow_full_render=True)
+    assert full.action is BridgeAction.FULL_RENDER
+    assert full.prefix_len == 0

@@ -68,6 +68,6 @@ def test_native_drop_preserves_pinned_prompt_and_receipt(monkeypatch):
     assert before[:a] + before[b:] == event.after_tokens == expected
     assert event.summary_tokens == ()
     hook = Mock(return_value="brief")
-    with pytest.raises(ValueError, match="history_policy_summarize"):
+    with pytest.raises(ValueError, match="history_summary_block.*history_summary_system_prefix"):
         compact(renderer, messages, (2, 4), before, len(expected), summarize=hook)
     hook.assert_not_called()

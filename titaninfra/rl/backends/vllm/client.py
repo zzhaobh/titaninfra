@@ -128,6 +128,13 @@ ParseCompletionFn = Callable[
 class VLLMGenerateClient:
     """Thin, strict HTTP client producing domain ``Completion`` records."""
 
+    @staticmethod
+    def _log_abort_failure(task: asyncio.Task) -> None:
+        try:
+            task.result()
+        except Exception:
+            _LOGGER.exception("failed to abort cancelled vLLM request")
+
     def __init__(
         self,
         config: VLLMConfig,
@@ -185,8 +192,12 @@ class VLLMGenerateClient:
         try:
             response = await request
         except asyncio.CancelledError:
+            abort_task = asyncio.create_task(abort_request())
             try:
-                await asyncio.shield(abort_request())
+                await asyncio.shield(abort_task)
+            except asyncio.CancelledError:
+                abort_task.add_done_callback(self._log_abort_failure)
+                raise
             except Exception:
                 _LOGGER.exception("failed to abort cancelled vLLM request %s", request_id)
             raise

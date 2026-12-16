@@ -101,11 +101,11 @@ def resolve_history_window(messages, starts, policy: HistoryPolicy, *, family: s
     from titaninfra.data.sft.capabilities import FEATURE_HISTORY_SUMMARY_LATEST_REMINDER
     from titaninfra.data.sft.dispatch import _get_supported_features
 
-    if summarize is None or FEATURE_HISTORY_SUMMARY_LATEST_REMINDER not in (_get_supported_features(family) or ()):
+    if summarize is None:
+        return HistoryWindow.resolve(messages, starts, policy, family=family)
+    if FEATURE_HISTORY_SUMMARY_LATEST_REMINDER not in (_get_supported_features(family) or ()):
         return HistoryWindow.resolve(messages, starts, policy, family=family, summarize=summarize)
     window = HistoryWindow.resolve(messages, starts, policy, family=family)
-    if window.start < starts[-1] - 1:
-        raise ValueError("DeepSeek V4 latest_reminder summaries cannot replace history before the latest user turn")
     text = summarize(tuple(messages[window.start:window.end]))
     if not isinstance(text, str) or not text.strip():
         raise ValueError("history summary must be nonempty text")

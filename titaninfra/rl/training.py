@@ -380,8 +380,7 @@ def _validate_training_versions(rollout: Rollout) -> None:
                 f"turn completion policy_version {completion.policy_version} differs from "
                 f"rollout policy_version {rollout.policy_version}: mixed policy versions cannot enter training"
             )
-        if completion.weight_version_spans:
-            validate_completion_versions(completion, rollout.policy_version)
+        validate_completion_versions(completion, rollout.policy_version)
 
 
 def _validate_completion(completion: Completion) -> None:

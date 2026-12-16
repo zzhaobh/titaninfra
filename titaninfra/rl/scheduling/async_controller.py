@@ -91,12 +91,11 @@ class AsyncController(SyncController):
         batch = self._validate_samples(samples)
         sample_ids = [sample.sample_id for sample in batch]
         serial = self._step_serial + 1
-        interrupted = self._interrupted_by_serial.pop(serial, None)
+        interrupted = self._interrupted_by_serial.get(serial)
         if interrupted is not None and interrupted["sample_ids"] != sample_ids:
-            self._interrupted_by_serial[serial] = interrupted
             raise ControllerStateError("interrupted batch sample ids do not match replay")
-        self._step_serial = serial
         task = asyncio.create_task(self._rollout_groups(batch, serial=serial))
+        self._step_serial = serial
         self._queue.append(_Batch(serial, self._version, batch, task, include_groups))
         return serial
 
