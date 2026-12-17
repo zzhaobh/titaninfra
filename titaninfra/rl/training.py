@@ -241,8 +241,6 @@ def _pack_training_sample(
             raise ValueError(f"{name} must be a nonnegative integer, got {index!r}")
 
     if len(rollout.turns) > 1:
-        if any(turn.images for turn in rollout.turns):
-            raise ValueError('image inputs require a single-turn rollout')
         return _continuous_multi_turn_sample(
             rollout, advantage, group_index=group_index, rollout_index=rollout_index
         )
@@ -289,28 +287,47 @@ def _pack_training_sample(
         images=(),
         image_placeholders=(),
     )
-    if turn.images:
-        import base64
-
-        from renderers import PlaceholderRange
-        from torchtitan.rl.rollout.types import PromptImage
-
-        from titaninfra.rl.vision import MEDIA_PAD, placeholder_ranges
-
-        if MEDIA_PAD in completion.token_ids:
-            raise ValueError('sampled image placeholder cannot be trained')
-        sample_kwargs['images'] = tuple(
-            PromptImage(hash_value=image.digest, source_path='inline', grid_thw=image.grid_thw,
-                        data=base64.b64decode(image.png, validate=True)) for image in turn.images
-        )
-        sample_kwargs['image_placeholders'] = tuple(
-            PlaceholderRange(offset=offset, length=length)
-            for offset, length in placeholder_ranges(turn.prompt_token_ids, turn.images)
-        )
+    _attach_images(sample_kwargs, rollout)
     if completion.routed_experts is not None:
         sample_kwargs["routed_experts"] = completion.routed_experts.to_numpy()
         return ExpertReplayTrainingSample(**sample_kwargs)
     return TrainingSample(**sample_kwargs)
+
+
+def _attach_images(sample_kwargs, rollout: Rollout) -> None:
+    if not any(turn.images for turn in rollout.turns):
+        return
+    import base64
+    import hashlib
+
+    from renderers import PlaceholderRange
+    from torchtitan.rl.rollout.types import PromptImage
+
+    from titaninfra.rl.vision import SPECS, placeholder_ranges
+
+    previous = ()
+    for turn in rollout.turns:
+        if turn.images[:len(previous)] != previous:
+            raise ValueError('image prefix changed during training')
+        if turn.images:
+            families = {image.family for image in turn.images}
+            if len(families) != 1:
+                raise ValueError('mixed image families')
+            token = SPECS[next(iter(families))].token
+            if token in turn.completion.token_ids:
+                raise ValueError('sampled image placeholder cannot be trained')
+        ranges = placeholder_ranges(turn.prompt_token_ids, turn.images)
+        previous = turn.images
+    images = []
+    for image in previous:
+        data = base64.b64decode(image.png, validate=True)
+        if hashlib.sha256(data).hexdigest() != image.digest:
+            raise ValueError('image digest mismatch')
+        images.append(PromptImage(hash_value=image.digest, source_path='inline', grid_thw=image.grid_thw, data=data))
+    sample_kwargs['images'] = tuple(images)
+    sample_kwargs['image_placeholders'] = tuple(
+        PlaceholderRange(offset=offset, length=length) for offset, length in ranges
+    )
 
 
 def _continuous_multi_turn_sample(
@@ -438,6 +455,7 @@ def _continuous_multi_turn_sample(
         images=(),
         image_placeholders=(),
     )
+    _attach_images(sample_kwargs, rollout)
     if not missing:
         # Every turn carries a capture: stitch the per-turn artifacts into
         # the one continuous routing array (L - 1 rows over the identical

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
+from math import prod
 from typing import Any
 
 _REQUIRED = (
@@ -19,6 +20,11 @@ _REQUIRED = (
     "_checked_iter",
     "_post_send_sync",
 )
+
+
+def fits_pack_buffer(metadata: Iterable[Any], buffer_bytes: int) -> bool:
+    """Both endpoints negotiate one mode before the first full-tensor gather."""
+    return all(prod(item.shape) * item.dtype.itemsize <= buffer_bytes for item in metadata)
 
 
 def can_fanout(engines: Sequence[Any]) -> bool:

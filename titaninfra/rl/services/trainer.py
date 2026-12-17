@@ -175,6 +175,14 @@ _LM_TRAINABLE_PREFIXES = ("language_model.",)
 _VISION_FROZEN_PREFIXES = ("vision_tower.", "mm_projector.", "multi_modal_projector.")
 """HF key prefixes the inference side owns at the pinned revision."""
 
+
+
+def _export_prefixes(family):
+    if family == "inkling2_loop":
+        return ("model.language_model.", "lm_head."), ("model.vision_tower.",)
+    return _LM_TRAINABLE_PREFIXES, _VISION_FROZEN_PREFIXES
+
+
 _TRAIN_SIDE_VISION_PREFIXES = (
     "vision_tower.",
     "projector.",
@@ -1276,9 +1284,10 @@ def _default_batcher_factory(**kwargs: Any) -> Any:
 
         config = ActorCriticBatcher.Config(rdma_min_tensor_bytes=None)
     elif kwargs.pop('image_inputs', False):
-        from titaninfra.rl.vision_batcher import KimiImageBatcher
+        from titaninfra.rl.vision_batcher import VisionBatcher
 
-        config = KimiImageBatcher.Config(rdma_min_tensor_bytes=None, hf_assets_path=hf_assets_path)
+        config = VisionBatcher.Config(rdma_min_tensor_bytes=None, hf_assets_path=hf_assets_path,
+                                      family=kwargs.pop('image_family', 'kimi_vl'))
     elif expert_replay is None:
         config = Batcher.Config(rdma_min_tensor_bytes=None)
     else:
@@ -1345,12 +1354,15 @@ def _default_transfer_factory(
 
     from vllm.distributed.weight_transfer import WeightTransferTrainerFactory
     from vllm.distributed.weight_transfer.nccl_engine import NCCLTrainerInitInfo
+
+    from titaninfra.rl.weights.nccl_fanout import fits_pack_buffer
+
     init_info = NCCLTrainerInitInfo(
         master_address=host,
         master_port=master_port,
         world_size=1 + num_inference_workers,
         rank=rank,
-        packed=True,
+        packed=fits_pack_buffer(source.metadata, NCCLTrainerInitInfo.packed_buffer_size_bytes),
     )
     logger.info(
         "RL weight transfer rendezvous: backend=nccl rank=%d master=%s:%d world_size=%d",
@@ -1492,6 +1504,7 @@ class TrainerService:
         }
         if self._config.generator.image_inputs:
             self._batcher_kwargs['image_inputs'] = True
+            self._batcher_kwargs['image_family'] = self._config.renderer.family
         if self._config.algorithm.expert_replay.enabled:
             # Routes the default factory to ExpertReplayBatcher; a partial
             # batch rebuilds from these same kwargs, so the subclass
@@ -2351,12 +2364,15 @@ class TrainerService:
         allocator still holds reserved-but-unused blocks that the woken vLLM
         server cannot reclaim, so the next rollout generation OOMs. This
         releases exactly those blocks on every trainer rank — model, master
-        weights, optimizer state and gradients are never moved or deleted,
+        weights and optimizer state stay resident; completed gradients are dropped,
         and ``empty_cache`` cannot lower the live-tensor floor — and returns
         this rank's real byte counters read around the release. Requires
         ``initialize()``; raises :class:`TrainerStateError` after ``close()`.
         """
         self._ensure_initialized()
+        if self._config.resources.colocate_generators:
+            for part in self._engine.model_parts:
+                part.zero_grad(set_to_none=True)
         stats = await asyncio.to_thread(_release_unused_cuda_memory)
         logger.info(
             "RL trainer released unused CUDA memory: allocated %d -> %d bytes, "
@@ -2493,9 +2509,18 @@ class TrainerService:
             for name, tensor in model_part.state_dict().items()
             if not name.startswith(VALUE_HEAD_STATE_DICT_PREFIX)
         }
+        trainable, frozen = _export_prefixes(self._config.model.family)
+        expected = _expected_hf_keys(self._hf_ckpt_path)
+        adapter = engine.state_dict_adapter
+        if self._config.model.family == 'inkling2_loop':
+            from titaninfra.rl.weights.inkling import ServingAdapter, serving_names
+
+            expected = {name for key in expected for name in serving_names(key)}
+            trainable = ('model.llm.',)
+            adapter = ServingAdapter(adapter)
         scope = export_scope_cls(
-            trainable_prefixes=_LM_TRAINABLE_PREFIXES,
-            frozen_prefixes=_VISION_FROZEN_PREFIXES,
+            trainable_prefixes=trainable,
+            frozen_prefixes=frozen,
             revision=self._hf_ckpt_path,
         )
         options = {}
@@ -2510,10 +2535,10 @@ class TrainerService:
         source = source_cls(
             **options,
             state_dict=state_dict,
-            adapter=engine.state_dict_adapter,
+            adapter=adapter,
             transfer_dtype=getattr(torch, self._config.weights.transfer_dtype),
             scope=scope,
-            expected_hf_keys=_expected_hf_keys(self._hf_ckpt_path),
+            expected_hf_keys=expected,
             ulp_sample_size=self._config.diagnostics.weight_ulp_sample_size,
         )
         logger.info(

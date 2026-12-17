@@ -590,3 +590,7 @@ Do not bypass these checks by rendering a string outside the native pipeline.
 
 For usage, continue with [Data formats](data.md), [API reference](api.md), and
 [Training recipes](training.md). For design rationale, see [Research](research.md).
+
+### Kimi-VL image sessions
+
+`image_inputs=True` supports 1–8 message turns with Kimi-VL-A3B GRPO, `cp=1`, expert replay off and no compaction. Each request carries all images in order. EXTEND checks sampled tokens and prior image identity; only sampled assistant tokens train. An optional async `score_session(session_id, policy_version)` returns a private `SessionScore` before close. `require_session_score=True` excludes missing receipts. Invalid identity, turn count or non-finite scores exclude the rollout.

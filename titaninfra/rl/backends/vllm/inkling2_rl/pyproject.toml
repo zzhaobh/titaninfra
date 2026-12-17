@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "titaninfra-inkling2-rl"
+version = "0.1.0"
+
+[project.entry-points."vllm.general_plugins"]
+inkling2_rl = "inkling2_rl:plugin"
+
+[tool.setuptools]
+packages = ["inkling2_rl"]
+package-dir = {inkling2_rl = "."}

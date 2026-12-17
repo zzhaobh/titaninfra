@@ -227,6 +227,10 @@ def rollout_json_records(groups: Any, *, record_artifacts: bool = False) -> list
                 reward = rollout.reward.reward
                 if rollout.reward.breakdown is not None:
                     reward_breakdown = _json_safe(rollout.reward.breakdown)
+            if rollout.environment_score is not None:
+                from dataclasses import asdict
+
+                base['environment_score'] = asdict(rollout.environment_score)
             base["reward"] = reward
             base["reward_breakdown"] = reward_breakdown
             if not rollout.turns:

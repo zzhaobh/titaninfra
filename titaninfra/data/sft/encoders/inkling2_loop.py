@@ -3,6 +3,7 @@ import json
 from titaninfra.data.schema import (
     ImageBlock,
     InvalidSampleError,
+    Message,
     TextBlock,
     ThinkingBlock,
     ToolResultBlock,
@@ -13,7 +14,7 @@ from titaninfra.data.sft.encoders import register
 from titaninfra.data.sft.message_converter import to_ir_messages
 from titaninfra.data.sft.normalize import from_sft_sample
 from titaninfra.data.sft.segment import SegKind, Segment, TokenClass
-from titaninfra.data.sft.types import NormalizedSample
+from titaninfra.data.sft.types import NormalizedSample, ParsedCompletion, StopPolicy
 from titaninfra.data.templates.definition import _INKLING2
 
 SUPPORTED_BLOCKS = frozenset({ImageBlock, TextBlock, ThinkingBlock, ToolResultBlock, ToolUseBlock})
@@ -88,6 +89,31 @@ class Inkling2Encoder:
 
     def __init__(self, tokenizer):
         self.tokenizer = tokenizer
+
+    def generation_transition(self, sample):
+        return ""
+
+    def stop_policy(self):
+        ids = tuple(self.tokenizer.encode(_INKLING2.eos_token, add_special_tokens=False))
+        eos = getattr(self.tokenizer, "eos_token_id", None)
+        if ids != (200006,) or eos not in (None, 200006):
+            raise ValueError("inkling2_loop requires EOS 200006")
+        return StopPolicy(self.name, ids, eos)
+
+    def parse_completion(self, token_ids, *, finish_reason, context=None):
+        stop = 200006 if token_ids and token_ids[-1] == 200006 else None
+        text = self.tokenizer.decode(list(token_ids[:-1] if stop else token_ids))
+        blocks = []
+        for part in text.split(_END):
+            if not part:
+                continue
+            body = part.removeprefix(_ROLE["assistant"])
+            if body.startswith("<|content_thinking|>"):
+                blocks.append(ThinkingBlock(body.removeprefix("<|content_thinking|>")))
+            else:
+                blocks.append(TextBlock(body.removeprefix("<|content_text|>")))
+        content = "".join(block.text for block in blocks if isinstance(block, TextBlock))
+        return ParsedCompletion(Message("assistant", blocks), content, stop, finish_reason)
 
     def encode_segments(self, sample: NormalizedSample, *, type_overrides=None) -> list[Segment]:
         overrides = type_overrides or {}

@@ -374,6 +374,7 @@ def _resolve_trusted_path(path: str, *, what: str) -> Any:
 
 _MODEL_TEMPLATE_FAMILIES = {
     "kimi_k2_7": "kimi_vl",
+    "inkling2_loop": "inkling2_loop",
     "kimi_vl": "kimi_vl",
 }
 
@@ -530,6 +531,9 @@ class RolloutServiceFactory:
             model_family=self.config.model.family,
             renderer_family=_resolve_renderer_family(self.config),
         )
+        if self.config.renderer.family == "inkling2_loop":
+            renderer.reasoning_effort = self.config.renderer.reasoning_effort
+            renderer.system_instruction = self.config.renderer.system_instruction
         if actor_mode:
             from titaninfra.rl.environments.actor import ActorMessageEnv
 
@@ -719,8 +723,18 @@ def _default_generator_server_spec(
         if shares_trainer_card
         else config.generator.gpu_memory_utilization
     )
+    executable = "vllm"
+    if config.model.family == "inkling2_loop":
+        import os
+        from pathlib import Path
+
+        raw = os.getenv("TITANINFRA_INKLING2_RAW")
+        if not raw or not (Path(raw) / "hf_quant_config.json").is_file():
+            raise ValueError("TITANINFRA_INKLING2_RAW must point to the original packed Mini snapshot")
+        hf_ckpt_path = raw
+        executable = os.environ.get("TITANINFRA_INKLING2_VLLM", executable)
     command = (
-        "vllm",
+        executable,
         "serve",
         hf_ckpt_path,
         "--host",
@@ -779,6 +793,8 @@ def _default_generator_server_spec(
     env = (("VLLM_SERVER_DEV_MODE", "1"),) + (
         (_NCCL_MULTI_RANK_GPU_ENV,) if config.resources.colocate_generators else ()
     )
+    if config.model.family == "inkling2_loop":
+        env += (("VLLM_PLUGINS", "inkling2_rl"), ("TITANINFRA_INKLING2_RL", "1"))
     return command, port, env
 
 

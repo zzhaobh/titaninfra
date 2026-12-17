@@ -42,3 +42,20 @@ def test_dist_muon_rejects_unimplemented_layout(tmp_path):
 def test_invalid_muon_lr(tmp_path):
     with pytest.raises(ValueError, match="muon_lr"):
         recipe(tmp_path, muon_lr=0)
+
+
+def test_inkling_expert_routing():
+    import torch
+
+    from titaninfra.optimizers.mixed_optimizer import _classify_params
+
+    model = torch.nn.Module()
+    model.routed_experts = torch.nn.Module()
+    for name, shape in [('w13', (2, 2, 8, 4)), ('w2', (2, 4, 8))]:
+        layer = torch.nn.Module()
+        layer.weight = torch.nn.Parameter(torch.ones(shape))
+        setattr(model.routed_experts, name, layer)
+    model.message_gate = torch.nn.Linear(4, 4, bias=False)
+    muon, adam = _classify_params(model, min_ndim_size=1)
+    assert {id(p) for p in muon} == {id(p) for p in model.routed_experts.parameters()}
+    assert adam == [model.message_gate.weight]
