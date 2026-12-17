@@ -430,3 +430,9 @@ RL 运行需要完整 GPU 依赖栈：
 
 共享 `ModelConfig`/`TrainConfig` 字段见 [API 参考](api.md)，通用
 checkpoint/导出流程见[训练指南](training.md)。
+
+## 检查点和权重校验开销
+
+实测 16B MoE 每次同步 DCP 保存写入约 125 GB，每次全量 CPU SHA-256 校验含设备拷贝约 34 秒。生产长跑可设 `train.ckpt_interval=10`、`train.keep_latest_k=2`（不允许 1）。故障时可能丢失上次保存后的更新；末步强制保存。严格恢复验收仍应每步保存。
+
+`weights.verification_mode` 默认为 `"full"`。选择 `"sampled"` 时，TitanInfra 启动器会通过 vLLM 的 `--worker-extension-cls` 与 `--middleware` 自动加载内置扩展（`titaninfra.rl.backends.vllm.digest_extension`），使全量响应声明 `supports_tensor_names: true`，并在 worker 端先按 `tensor_names` 过滤再做 CPU 哈希；未具备该能力的外部服务端会在首次采样时响亮报错。启动、恢复、每隔 `weights.full_verify_interval` 个版本（默认 20）和末步均全量校验。普通步跨副本对比轮换抽取的 16 个张量，可能漏检未采样的差异。在 Kimi-VL-A3B 双训练卡/双推理卡布局上，组合 `ckpt_interval=10` 与采样校验将 12 次更新吞吐从 18.52 提升至 **46.60 updates/hour（2.52×）**，普通步中位耗时降至 32.96 秒，checksum RPC 从约 33 秒降至 0.03–1.73 秒。变化数量以各张量上次观测值为基准。

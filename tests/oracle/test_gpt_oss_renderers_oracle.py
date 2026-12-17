@@ -6,7 +6,7 @@ native-only structural/capability checks. Those golden arrays and native-only
 assertions are deliberately NOT copied here. Instead, the same nine fixture
 *inputs* are submitted to ``renderers.gpt_oss`` as a genuinely independent
 oracle. This is especially strong evidence because that renderer directly wraps
-``openai_harmony``, the package used by vLLM's serving path, rather than
+the official ``openai-harmony`` distribution rather than
 reimplementing Harmony itself.
 
 Raw L1 is not identical. The helpers below first prove that the complete raw
@@ -49,13 +49,40 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from importlib import metadata
+from pathlib import Path
 
 import pytest
 
-renderers = pytest.importorskip("renderers", reason="renderers package not installed")
-openai_harmony = pytest.importorskip(
-    "openai_harmony", reason="openai-harmony package not installed"
-)
+_PINS = "openai-harmony==0.0.8 renderers==0.2.0"
+openai_harmony = pytest.importorskip("openai_harmony", reason=f"Install {_PINS} for the GPT-OSS oracle")
+
+
+def _check_oracle_versions():
+    # A venv can see the serving fork through system site-packages.
+    active = Path(openai_harmony.__file__).resolve()
+    providers = []
+    for name in ("openai-harmony", "oss-harmony"):
+        try:
+            dist = metadata.distribution(name)
+        except metadata.PackageNotFoundError:
+            continue
+        if dist.locate_file("openai_harmony/__init__.py").resolve() == active:
+            providers.append(f"{name}=={dist.version}")
+    try:
+        renderer = metadata.version("renderers")
+    except metadata.PackageNotFoundError:
+        renderer = None
+    if providers != ["openai-harmony==0.0.8"] or renderer not in (None, "0.2.0"):
+        pytest.skip(
+            f"GPT-OSS oracle requires {_PINS} in an isolated environment; found "
+            f"{providers}, renderers=={renderer}. oss-harmony changes tool-result recipient placement.",
+            allow_module_level=True,
+        )
+
+
+_check_oracle_versions()
+renderers = pytest.importorskip("renderers", reason=f"Install {_PINS} for the GPT-OSS oracle")
 
 from openai_harmony import (  # noqa: E402
     HarmonyEncoding,

@@ -784,6 +784,8 @@ class VLLMWeightConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     backend: Literal["nccl", "sparse_nccl"] = "nccl"
+    verification_mode: Literal["full", "sampled"] = "full"
+    full_verify_interval: int = Field(default=20, ge=1)
     sparse_cpu_offload: bool = Field(default=True, strict=True)
     """Keep sparse BF16 snapshots on pinned CPU for CUDA masters, else on the master device when disabled."""
     transfer_dtype: Literal["bfloat16"] = "bfloat16"

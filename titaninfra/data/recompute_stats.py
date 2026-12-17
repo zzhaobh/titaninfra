@@ -38,9 +38,9 @@ def recompute_token_stats(
     dropped by EmptyAssistantError are excluded from counts and histograms.
     """
     from streaming import StreamingDataset
-    from transformers import AutoTokenizer
 
     from titaninfra.data.converter import _empty_hist, _tc_to_bucket, _tc_to_fine_bucket
+    from titaninfra.data.sft_utils import load_tokenizer
 
     if data_type == "messages" and not family:
         raise ValueError(
@@ -52,7 +52,7 @@ def recompute_token_stats(
     if num_workers is None:
         num_workers = min(os.cpu_count() or 4, 8)
 
-    tokenizer = AutoTokenizer.from_pretrained(tokenizer_path, trust_remote_code=True)
+    tokenizer = load_tokenizer(tokenizer_path, trust_remote_code=True)
     ds = StreamingDataset(local=mds_path, shuffle=False)
 
     try:

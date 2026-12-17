@@ -49,8 +49,8 @@
   },
   "max_length": 512,
   "expected": {
-    "n_tokens": 78,
-    "n_loss_tokens": 56,
-    "decoded": "<｜begin▁of▁sentence｜><｜User｜>Weather in SF?<｜Assistant｜></think>\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"get_weather\">\n<｜DSML｜parameter name=\"city\" string=\"true\">SF</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls><｜end▁of▁sentence｜><｜User｜><tool_result>sunny 72F</tool_result><｜Assistant｜></think>It is sunny, 72F.<｜end▁of▁sentence｜>"
+    "n_tokens": 80,
+    "n_loss_tokens": 58,
+    "decoded": "<｜begin▁of▁sentence｜><｜User｜>Weather in SF?<｜Assistant｜><think></think>\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"get_weather\">\n<｜DSML｜parameter name=\"city\" string=\"true\">SF</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls><｜end▁of▁sentence｜><｜User｜><tool_result>sunny 72F</tool_result><｜Assistant｜><think></think>It is sunny, 72F.<｜end▁of▁sentence｜>"
   }
 }

@@ -33,6 +33,7 @@ class VLLMWeightClient:
     """Thin, strict HTTP client for the weight-update control endpoints."""
 
     def __init__(self, config: VLLMConfig, transport: Transport | None = None):
+        self._supports_tensor_names = False
         self._config = config
         self._transport = (
             transport
@@ -111,9 +112,17 @@ class VLLMWeightClient:
         payload = await self._post("/resume", None)
         raise_for_api_error(payload)
 
-    async def checksum(self) -> dict[str, str]:
-        """Return the server's per-weight-name checksum map."""
-        payload = await self._post("/weight_checker", {"action": "checksum"})
+    async def checksum(self, *, tensor_names: Sequence[str] | None = None) -> dict[str, str]:
+        """Require explicit capability advertisement on the born checksum response."""
+        body: dict[str, Any] = {"action": "checksum"}
+        if tensor_names is not None:
+            if not self._supports_tensor_names:
+                raise NotImplementedError(
+                    "sampled verification requires /weight_checker supports_tensor_names=true; "
+                    "stock vLLM 0.33.1 only supports full checksums"
+                )
+            body["tensor_names"] = list(tensor_names)
+        payload = await self._post("/weight_checker", body)
         raise_for_api_error(payload)
         checksums = payload.get("checksums") if isinstance(payload, dict) else None
         if (
@@ -124,6 +133,10 @@ class VLLMWeightClient:
                 f"checksum response must carry a string->string 'checksums' "
                 f"map, got {checksums!r}"
             )
+        if tensor_names is None:
+            self._supports_tensor_names = payload.get("supports_tensor_names") is True
+        elif set(checksums) != set(tensor_names):
+            raise VLLMResponseError("checksum response did not match requested tensor_names")
         return dict(checksums)
 
     async def compare(self, baseline: Mapping[str, str]) -> list[str]:

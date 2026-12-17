@@ -342,6 +342,24 @@ class WeightVerification:
     added: tuple[str, ...]
     removed: tuple[str, ...]
     generator_index: int | None = None
+    verification_mode: str = "full"
+    total_tensor_count: int = 0
+    last_full_verified_version: int = 0
+    sampled_digests: tuple[tuple[str, str], ...] = ()
+    get_version_rpc_seconds: float = 0.0
+    checksum_rpc_seconds: float = 0.0
+    resume_rpc_seconds: float = 0.0
+
+    def verification_metrics(self) -> dict:
+        return {
+            "weights/verification_mode": self.verification_mode,
+            "weights/verified_tensor_count": self.checksum_count,
+            "weights/total_tensor_count": self.total_tensor_count,
+            "weights/last_full_verified_version": self.last_full_verified_version,
+            "weights/get_version_rpc_seconds": self.get_version_rpc_seconds,
+            "weights/checksum_rpc_seconds": self.checksum_rpc_seconds,
+            "weights/resume_rpc_seconds": self.resume_rpc_seconds,
+        }
 
 
 @dataclass(frozen=True, slots=True)

@@ -34,7 +34,6 @@ def run_roundtrip(
     }
 
     try:
-        import torchtitan.distributed.checkpoint as dcp
         from torch.distributed.checkpoint import (
             HuggingFaceStorageReader,
             HuggingFaceStorageWriter,
@@ -50,25 +49,13 @@ def run_roundtrip(
 
     family, flavor = model_name.split("/", 1)
 
-    import importlib
+    from titaninfra.engine.pretrain import _load_model_spec
+
     try:
-        model_module = importlib.import_module(f"torchtitan.models.{family}")
-        model_spec = model_module.model_registry(flavor)
-    except (ImportError, KeyError) as e:
+        model_spec = _load_model_spec(family, flavor)
+        model_config = getattr(model_spec, "model", model_spec)
+    except (ImportError, KeyError, ValueError) as e:
         errors.append(f"加载模型 spec 失败：{e}")
-        return result
-
-    try:
-        sd_adapter = model_spec.state_dict_adapter(model_spec.model, hf_path)
-    except Exception as e:
-        errors.append(f"创建 state_dict_adapter 失败：{e}")
-        return result
-
-    if sd_adapter is None:
-        errors.append(
-            f"{family}/{flavor} 没有 state_dict_adapter，无法做 HF↔DCP 转换。"
-            "请先实现 model_spec.state_dict_adapter。"
-        )
         return result
 
     tmp_dir = None
@@ -83,13 +70,16 @@ def run_roundtrip(
 
     try:
         logger.info(f"[1/3] 加载 HF 权重：{hf_path}")
-        model_config = model_spec.model
 
         with torch.device("cpu"):
             model = model_config.build()
+        adapter_cls = getattr(model, "state_dict_adapter_cls", None) or getattr(model_spec, "state_dict_adapter", None)
         model = ModelWrapper(model)
         state_dict = model._get_state_dict()
 
+        if adapter_cls is None:
+            raise RuntimeError(f"No state dict adapter for {model_name}")
+        sd_adapter = adapter_cls(model_config, hf_path)
         hf_state_dict = sd_adapter.to_hf(state_dict)
 
         import torch.distributed.checkpoint as dcp
@@ -119,7 +109,7 @@ def run_roundtrip(
 
         dcp.load(state_dict2, checkpoint_id=dcp_dir)
 
-        sd_adapter2 = model_spec.state_dict_adapter(model_config, hf_path)
+        sd_adapter2 = adapter_cls(model_config, hf_path)
         hf_state_dict_out = sd_adapter2.to_hf(state_dict2)
 
         from torchtitan.config import TORCH_DTYPE_MAP
@@ -182,11 +172,12 @@ def run_roundtrip_random_init(model_name: str, work_dir: str | None = None) -> d
 
     family, flavor = model_name.split("/", 1)
 
-    import importlib
+    from titaninfra.engine.pretrain import _load_model_spec
+
     try:
-        model_module = importlib.import_module(f"torchtitan.models.{family}")
-        model_spec = model_module.model_registry(flavor)
-    except (ImportError, KeyError) as e:
+        model_spec = _load_model_spec(family, flavor)
+        model_config = getattr(model_spec, "model", model_spec)
+    except (ImportError, KeyError, ValueError) as e:
         errors.append(f"加载模型 spec 失败：{e}")
         return result
 
@@ -203,11 +194,11 @@ def run_roundtrip_random_init(model_name: str, work_dir: str | None = None) -> d
         import torch.distributed.checkpoint as dcp
         from torchtitan.components.checkpointer import ModelWrapper
 
-        model_config = model_spec.model
         logger.info(f"[随机初始化] 构建模型 {model_name}...")
 
         with torch.device("cpu"):
             model = model_config.build()
+        adapter_cls = getattr(model, "state_dict_adapter_cls", None) or getattr(model_spec, "state_dict_adapter", None)
         model = ModelWrapper(model)
         state_dict = model._get_state_dict()
 
@@ -239,8 +230,8 @@ def run_roundtrip_random_init(model_name: str, work_dir: str | None = None) -> d
         else:
             logger.info("   DCP 保存/加载数值验证通过")
 
-        sd_adapter = model_spec.state_dict_adapter(model_config, None)
-        if sd_adapter is not None:
+        if adapter_cls is not None:
+            sd_adapter = adapter_cls(model_config, None)
             logger.info("[随机初始化] 测试 state_dict_adapter HF↔DCP 转换...")
             hf_sd = sd_adapter.to_hf(state_dict)
             tt_sd = sd_adapter.from_hf(hf_sd)

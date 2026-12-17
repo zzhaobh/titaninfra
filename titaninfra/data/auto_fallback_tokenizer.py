@@ -52,9 +52,9 @@ class AutoFallbackTokenizer(HuggingFaceTokenizer):
             # which upstream's tokenizer.json/BPE loader does not support.
             # Keep BOS/EOS inference and encode semantics in the upstream
             # wrapper; only the low-level tokenizer implementation changes.
-            from transformers import AutoTokenizer
+            from titaninfra.data.sft_utils import load_tokenizer
 
-            tokenizer = AutoTokenizer.from_pretrained(
+            tokenizer = load_tokenizer(
                 tokenizer_path, trust_remote_code=True
             )
             return _HFAutoTokenizerAdapter(tokenizer)

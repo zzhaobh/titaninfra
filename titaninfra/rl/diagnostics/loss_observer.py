@@ -164,6 +164,17 @@ class LogprobULPObserver:
                 temperature=temperature,
             )
         effective_mask = loss_mask if self.parity else loss_mask & torch.isfinite(generator_logprobs)
+        import os
+
+        if folder := os.getenv('TITANINFRA_LOGPROB_DUMP'):
+            import json
+            from pathlib import Path
+
+            rank = torch.distributed.get_rank()
+            rows = list(zip(labels.tolist(), trainer_logprobs.tolist(), generator_logprobs.tolist(),
+                            effective_mask.tolist(), strict=True))
+            with (Path(folder) / f'rank-{rank}.jsonl').open('a') as stream:
+                print(json.dumps(rows), file=stream)
         self._pending.append(
             (
                 trainer_logprobs.detach(),

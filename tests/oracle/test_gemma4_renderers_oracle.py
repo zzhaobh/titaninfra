@@ -453,6 +453,14 @@ def test_gemma4_bos_is_single_despite_tokenizer_auto_bos(
 ):
     """Both implementations explicitly emit BOS and tokenize text with special tokens off."""
     bos_id = gemma4_tokenizer.convert_tokens_to_ids("<bos>")
+    from copy import deepcopy
+
+    from tokenizers.processors import TemplateProcessing
+
+    gemma4_tokenizer = deepcopy(gemma4_tokenizer)
+    gemma4_tokenizer.backend_tokenizer.post_processor = TemplateProcessing(
+        single="<bos> $A", special_tokens=[("<bos>", bos_id)],
+    )
     plain = gemma4_tokenizer.encode("hello", add_special_tokens=False)
     assert gemma4_tokenizer.encode("hello", add_special_tokens=True) == [bos_id, *plain]
     fx = load_oracle_fixture("gemma4/01_single_turn_plain.json")

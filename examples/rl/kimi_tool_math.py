@@ -21,6 +21,9 @@ and the served-weight ULP diagnostics are on.
 
 This recipe re-exports :func:`titaninfra.rl.gym.tools.calculator`. Invalid
 expressions produce the model-negative ``ERROR_PARSE`` status.
+
+For longer production runs, override train.ckpt_interval=10 and train.keep_latest_k=2.
+Preserve the recipe cadence for acceptance and matched comparisons.
 """
 
 from __future__ import annotations

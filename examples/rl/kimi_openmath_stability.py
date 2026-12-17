@@ -1,4 +1,8 @@
-"""Matched 32-update, 4x4 OpenMath stream experiments."""
+"""Matched 32-update, 4x4 OpenMath stream experiments.
+
+For longer production runs, override train.ckpt_interval=10 and train.keep_latest_k=2.
+Preserve the recipe cadence for acceptance and matched comparisons.
+"""
 
 from examples.rl.kimi_openmath16 import make_kimi_openmath16_config
 from titaninfra.rl import AsyncConfig, DAPOConfig, GRPOConfig, RLConfig, TISConfig

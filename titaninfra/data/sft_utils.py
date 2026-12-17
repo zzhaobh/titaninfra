@@ -6,8 +6,10 @@ path. A legacy template path remains for backward compatibility.
 """
 
 import glob as _glob
+import json
 import logging
 import os
+from pathlib import Path
 
 from titaninfra.data.templates import ChatTemplate, encode_with_template, validate_messages
 
@@ -144,12 +146,35 @@ def tokenize_conversation(
     return list(encoded.input_ids), list(encoded.labels)
 
 
-def load_hf_tokenizer(tokenizer_path: str):
-    """Load a trusted HF tokenizer and ensure pad_token is set."""
+def load_tokenizer(tokenizer_path: str | Path, **kwargs):
+    """Preserve local ByteLevel BPEs advertised as Llama tokenizers."""
     if AutoTokenizer is None:
         raise ImportError("SFT 需要 transformers 库：pip install transformers")
 
-    tokenizer = AutoTokenizer.from_pretrained(
+    root = Path(tokenizer_path) / kwargs.get("subfolder", "")
+    tokenizer_file = root / "tokenizer.json"
+    if tokenizer_file.exists():
+        data = json.loads(tokenizer_file.read_bytes())
+        pre = data.get("pre_tokenizer") or {}
+        stages = pre["pretokenizers"] if pre.get("type") == "Sequence" else [pre]
+        config_file = root / "tokenizer_config.json"
+        if (
+            data["model"].get("type") == "BPE"
+            and any(stage["type"] == "ByteLevel" for stage in stages)
+            and config_file.exists()
+            and json.loads(config_file.read_bytes()).get("tokenizer_class")
+            in ("LlamaTokenizerFast", "LlamaTokenizer")
+        ):
+            # Transformers 5's LlamaTokenizer replaces ByteLevel with Metaspace.
+            from transformers import PreTrainedTokenizerFast
+
+            return PreTrainedTokenizerFast.from_pretrained(tokenizer_path, **kwargs)
+    return AutoTokenizer.from_pretrained(tokenizer_path, **kwargs)
+
+
+def load_hf_tokenizer(tokenizer_path: str):
+    """Load a trusted HF tokenizer and ensure pad_token is set."""
+    tokenizer = load_tokenizer(
         tokenizer_path,
         trust_remote_code=True,  # Only load tokenizer code from a trusted source.
     )

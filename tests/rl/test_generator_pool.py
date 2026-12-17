@@ -781,3 +781,13 @@ def test_generator_client_init_configures_session_logging_before_building_pool(
 
     assert calls == ["configure", ("from_actors", actor)]
     assert client._pool is sentinel_pool
+
+
+@pytest.mark.parametrize("index", [0, 1])
+def test_pool_names_replica_with_missing_verification(index):
+    generators = [_FakeGenerator("a"), _FakeGenerator("b")]
+    pool = _pool(generators)
+    evidence = [_verification(1), _verification(1)]
+    evidence[index] = None
+    with pytest.raises(TypeError, match=rf"generator-{index}.*WeightVerification"):
+        pool._aggregate(evidence)

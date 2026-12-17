@@ -979,7 +979,13 @@ class SyncController:
             verification = await self._generator_service.verify_and_resume(new_version, receipt)
             phases["verify_and_resume"] = time.monotonic() - verify_start
             phases["weight_sync"] += phases["verify_and_resume"]
+            if getattr(verification, "total_tensor_count", 0):
+                training_metrics = {**(training_metrics or {}), **verification.verification_metrics()}
+                for rpc in ("get_version_rpc", "checksum_rpc", "resume_rpc"):
+                    phases[rpc] = training_metrics[f"weights/{rpc}_seconds"]
             probe = await self._generator_service.probe(new_version)
+            if probe is None:
+                raise RuntimeError("missing born-fresh probe")
             save_start = time.monotonic()
             await self._save_barrier(
                 version=new_version,

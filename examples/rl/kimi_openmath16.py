@@ -29,6 +29,9 @@ ranks keep the landed EP=2 topology, while ``trainer_gpus=4`` runs the real
 training (``model.ep=4``) and the four sleeping vLLM replicas. Phase 1 does
 not reshard between two and four ranks inside a run, and two-rank DCP
 optimizer state is not claimed to restore into the four-rank mesh.
+
+For longer production runs, override train.ckpt_interval=10 and train.keep_latest_k=2.
+Preserve the recipe cadence for acceptance and matched comparisons.
 """
 
 from __future__ import annotations

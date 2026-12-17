@@ -186,17 +186,22 @@ def test_thinking_block_produces_think_tokens(tok, encoder):
     assert ids.index(think_s) < ids.index(think_e)
 
 
-def test_no_thinking_produces_skip_marker(tok, encoder):
-    from titaninfra.data.schema import Message, TextBlock
-    msgs = [
-        Message(role="user", blocks=[TextBlock(text="hi")]),
-        Message(role="assistant", blocks=[TextBlock(text="hello")]),
-    ]
-    ids, _ = encoder.encode(msgs)
-    think_s = tok.encode("<think>", add_special_tokens=False)[0]
-    think_e = tok.encode("</think>", add_special_tokens=False)[0]
-    assert think_s not in ids, "<think> should not appear when no ThinkingBlock"
-    assert think_e in ids, "</think> skip marker must always appear"
+@pytest.mark.parametrize(("intent", "marker"), [
+    pytest.param({"mode": "off"}, "</think>", id="chat"),
+    pytest.param(None, "<think></think>", id="default-thinking"),
+])
+def test_no_thinking_produces_skip_marker(tok, encoder, intent, marker):
+    from titaninfra.data.sft.normalize import from_sft_sample
+
+    sample = from_sft_sample({
+        "messages": [
+            {"role": "user", "blocks": [{"type": "text", "text": "hi"}]},
+            {"role": "assistant", "blocks": [{"type": "text", "text": "hello"}]},
+        ],
+        "thinking_intent": intent,
+    })
+    decoded = tok.decode(encoder.encode(sample).input_ids, skip_special_tokens=False)
+    assert f"<｜Assistant｜>{marker}hello<｜end▁of▁sentence｜>" in decoded
 
 
 def test_tool_result_merged_into_user_turn(tok, encoder):

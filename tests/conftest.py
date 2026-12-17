@@ -85,16 +85,15 @@ def pytest_configure(config):
     if importlib.util.find_spec("transformers") is None or importlib.util.find_spec("streaming") is None:
         return
 
-    from tests.fixtures.tokenizers.download_all import check_missing, download_all
+    from tests.fixtures.tokenizers.download_all import check_missing, download_all, offline
 
     missing = check_missing()
-    if missing:
-        print(f"\n[conftest] Downloading missing tokenizer fixtures: {missing}", file=sys.stderr)
-        ok, fail = download_all()
-        if fail:
-            print(f"[conftest] WARNING: {fail} tokenizer(s) failed to download", file=sys.stderr)
-        else:
-            print(f"[conftest] All {ok} tokenizer fixtures ready", file=sys.stderr)
+    if missing and offline():
+        print(f"[conftest] Offline; missing tokenizer fixtures: {missing}", file=sys.stderr)
+        if "llama4" in missing:
+            print("[conftest] llama4 tokenizer fixture unavailable: gated Meta repo", file=sys.stderr)
+    elif missing:
+        download_all()
 
     # Build small MDS inputs from tracked raw fixtures when runtime dependencies
     # are available. Static release checks on lightweight hosts skip this path.

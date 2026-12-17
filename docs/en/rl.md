@@ -517,3 +517,9 @@ RL runs need the full GPU dependency stack:
 See the [API reference](api.md) for the shared `ModelConfig`/`TrainConfig`
 fields and the [training guide](training.md) for the common checkpoint/export
 workflow.
+
+## Checkpoint and verification costs
+
+On a 16B MoE, each synchronous DCP save wrote about 125 GB and each full CPU SHA-256 check took about 34 s including device copies. For production, try `train.ckpt_interval=10`, `train.keep_latest_k=2` (1 is invalid). A crash can lose updates since the last save; the final update forces a save. Keep per-update saves for strict recovery tests.
+
+`weights.verification_mode="full"` is the default. When `"sampled"` is selected, the TitanInfra launcher automatically loads the bundled worker/middleware extension (`titaninfra.rl.backends.vllm.digest_extension`) via vLLM's `--worker-extension-cls` and `--middleware`, so full responses advertise `supports_tensor_names: true` and `tensor_names` are filtered on the worker before CPU hashing. An external server without that capability fails loudly on the first sampled request. Startup, recovery, every `weights.full_verify_interval` versions (default 20) and the final update use full checks. Other versions compare 16 rotating tensors across replicas; unsampled drift may go undetected. With Kimi-VL-A3B on a two-trainer/two-generator GPU split, combining `ckpt_interval=10` with sampled checks improved 12-update throughput from 18.52 to **46.60 updates/hour (2.52x)**, cutting normal-step median time to 32.96 s and checksum RPC from ~33 s to 0.03–1.73 s. Changed counts compare against each tensor’s last observation.

@@ -16,10 +16,12 @@ from __future__ import annotations
 
 import json
 import pathlib
+import runpy
 
 import pytest
 
 from titaninfra.data.sft.dispatch import tokenize_sample
+from titaninfra.data.sft.message_converter import normalize_to_hf_messages
 
 _FIXTURES = pathlib.Path("tests/fixtures/tokenizers/deepseek_v4")
 _ENCODING_TESTS = _FIXTURES / "encoding" / "tests"
@@ -59,6 +61,8 @@ def _load_raw(name: str) -> dict:
 def test_dispatch_byte_matches_legacy_gold(tok, case_json, gold_txt):
     """Segment pipeline via dispatch.tokenize_sample matches the legacy gold."""
     sample_json = _load_raw(case_json)
+    if case_json == "titaninfra_case_4.json":
+        sample_json["thinking_intent"] = {"mode": "off"}
     enc = tokenize_sample(sample_json, tok, family="deepseek_v4")
     decoded = tok.decode(enc.input_ids, skip_special_tokens=False)
     assert decoded == _gold(gold_txt)
@@ -93,9 +97,7 @@ def test_legacy_encode_rejects_positional_tools_with_sample(tok):
 
 # ---------------------------------------------------------------------------
 # P0 fixture matrix: tests/fixtures/sft/deepseek_v4/*.json
-# DSv4 has no jinja template, so these are self-locking golden snapshots —
-# the expected.decoded field is the encoder's own output frozen at fixture
-# creation time. A divergence means the encoder drifted.
+# Check frozen wire bytes against both the official encoder and dispatch.
 # ---------------------------------------------------------------------------
 
 _DSV4_FIXTURE_DIR = pathlib.Path("tests/fixtures/sft/deepseek_v4")
@@ -125,6 +127,19 @@ def test_dsv4_fixture_golden(tok, fixture_name):
     )
 
     expected = fx["expected"]
+    encode_messages = runpy.run_path(str(_FIXTURES / "encoding" / "encoding_dsv4.py"))["encode_messages"]
+    raw_messages = fx["sample"]["messages"]
+    messages, _ = normalize_to_hf_messages(raw_messages)
+    for raw, message in zip(raw_messages, messages, strict=True):
+        for block in raw["blocks"]:
+            if block["type"] == "thinking":
+                message["reasoning_content"] = block["text"]
+                message["content"] = "".join(b["text"] for b in raw["blocks"] if b["type"] == "text")
+    mode = "chat" if fx["sample"].get("thinking_intent", {}).get("mode") == "off" else "thinking"
+    # SFT retains history for tool loops and explicitly supervised reasoning.
+    keep_history = fixture_name in ("05_tool_call_result_loop", "06_multi_turn_history_thinking")
+    assert expected["decoded"] == encode_messages(messages, thinking_mode=mode, drop_thinking=not keep_history)
+
     assert len(enc.input_ids) == expected["n_tokens"], (
         f"{fixture_name}: encoder emitted {len(enc.input_ids)} tokens, "
         f"fixture expects {expected['n_tokens']}"

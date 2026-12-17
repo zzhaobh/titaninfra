@@ -307,6 +307,24 @@ class _FakeValueMesh:
         return f"_FakeValueMesh({self._values!r})"
 
 
+def _verification(version, receipt=None, *, restore=False):
+    return WeightVerification(
+        policy_version=version,
+        previous_policy_version=0 if restore else version - 1,
+        weight_version=str(version),
+        checksum_count=1,
+        changed=1,
+        unchanged=0,
+        changed_keys=("weight",),
+        added=(),
+        removed=(),
+    )
+
+
+def _restore_verification(version, receipt):
+    return _verification(version, receipt, restore=True)
+
+
 class _Endpoint:
     """Stand-in for a Monarch actor endpoint with real mesh semantics.
 
@@ -397,9 +415,14 @@ class _FakeActor:
         self.hibernate = _Endpoint(events, f"{name}.hibernate")
         self.wake_for_publish = _Endpoint(events, f"{name}.wake_for_publish")
         self.complete_wakeup = _Endpoint(events, f"{name}.complete_wakeup")
-        self.verify_and_resume = _Endpoint(events, f"{name}.verify_and_resume")
-        self.restore = _Endpoint(events, f"{name}.restore", returns=restore_result)
-        self.probe = _Endpoint(events, f"{name}.probe")
+        self.verify_and_resume = _Endpoint(events, f"{name}.verify_and_resume", returns=_verification)
+        self.restore = _Endpoint(
+            events, f"{name}.restore",
+            returns=restore_result if restore_result is not None else _restore_verification,
+        )
+        self.probe = _Endpoint(
+            events, f"{name}.probe", returns=lambda version: _make_completion(f"{name}-probe-v{version}", version)
+        )
         self.initialize = _Endpoint(events, f"{name}.initialize", num_actors=num_actors)
         self.start = _Endpoint(events, f"{name}.start")
         self.close = _Endpoint(events, f"{name}.close", error=close_error, num_actors=num_actors)
@@ -641,7 +664,7 @@ def _make_seams(
             events,
             name,
             close_error=generator_close_error,
-            restore_result={"restored": True} if restore_result is None else restore_result,
+            restore_result=restore_result,
         )
         generator_actors.append(actor)
         generator_meshes.append(_FakeProcMesh(events, name, actors={name: actor}))
@@ -802,7 +825,7 @@ def test_generator_factory_build_wires_native_parser_and_stop_policy(monkeypatch
     )
 
     class _Service:
-        def __init__(self, config, *, detokenize, parse_completion, expert_replay=None):
+        def __init__(self, config, *, detokenize, parse_completion, expert_replay=None, weights=None, final_version=None):
             self.config = config
             self.detokenize = detokenize
             self.parse_completion = parse_completion
@@ -855,7 +878,7 @@ def test_generator_factory_forwards_expert_replay_spec_to_service(monkeypatch):
     monkeypatch.setattr(runtime_module, "_build_renderer", lambda path, **kwargs: renderer)
 
     class _Service:
-        def __init__(self, config, *, detokenize, parse_completion, expert_replay=None):
+        def __init__(self, config, *, detokenize, parse_completion, expert_replay=None, weights=None, final_version=None):
             self.expert_replay = expert_replay
 
     class _Server:
@@ -1151,6 +1174,21 @@ def test_multi_worker_rollout_spawns_one_mesh_and_routes_each_group_by_rank():
 # ---------------------------------------------------------------------------
 # Joint resume: rank-0 resume record -> optional weight replay -> controller
 # ---------------------------------------------------------------------------
+
+
+def test_digest_hooks_are_sampled_only():
+    config = _make_config()
+    full, _, _ = _default_generator_server_spec(config, _HF_CKPT_PATH)
+    assert "--middleware" not in full and "--worker-extension-cls" not in full
+    weights = config.weights.model_copy(update={"verification_mode": "sampled"})
+    sampled, _, _ = _default_generator_server_spec(
+        config.model_copy(update={"weights": weights}), _HF_CKPT_PATH
+    )
+    module = "titaninfra.rl.backends.vllm.digest_extension"
+    assert sampled == full + (
+        "--worker-extension-cls", f"{module}.DigestWorker",
+        "--middleware", f"{module}.digest_middleware",
+    )
 
 
 def test_default_generator_disables_prefix_caching_explicitly():
@@ -1857,7 +1895,7 @@ def test_fresh_run_skips_the_resume_weight_transaction():
 
 def test_resume_replays_weights_without_training_and_passes_initial_state():
     config = _make_config()
-    evidence = {"restored": True, "weight_version": "3", "rank_count": 1}
+    evidence = _verification(3, restore=True)
     seams = _make_seams(
         config,
         resume_state=_RESUME_STATE_N3,
@@ -2663,7 +2701,7 @@ def test_controller_services_reach_actor_endpoints_verbatim():
         await generator_service.complete_wakeup()
         return _committed_result(new_version)
 
-    evidence = {"restored": True, "weight_version": "9"}
+    evidence = _verification(9, restore=True)
     seams = _make_seams(config, controller_body=body, restore_result=evidence)
     runtime = _make_runtime(config, seams)
     result = runtime.run_step(("s1", "s2"))
