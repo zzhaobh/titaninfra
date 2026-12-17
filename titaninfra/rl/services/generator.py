@@ -72,8 +72,11 @@ resume) and the owner/controller owns the transaction latch.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
+import time
 from collections.abc import Sequence
+from dataclasses import replace
 from enum import Enum
 from typing import Any
 
@@ -103,6 +106,11 @@ logger = logging.getLogger(__name__)
 # contract pins is "fixed tokens, fresh request, committed-version stamp".
 _PROBE_TOKEN_IDS: tuple[int, ...] = (9707, 11, 1217)
 _PROBE_MAX_TOKENS = 16
+
+
+def _sample_names(names, version: int) -> tuple[str, ...]:
+    """Use the same rotation across replicas so every sampled digest is comparable."""
+    return tuple(sorted(names, key=lambda name: hashlib.sha256(f"{version}:{name}".encode()).digest())[:16])
 
 
 def _weight_label(version: int) -> str:
@@ -159,6 +167,8 @@ class GeneratorService:
         parse_completion: ParseCompletionFn | None = None,
         sleep_client: Any | None = None,
         expert_replay: ExpertReplayConfig | None = None,
+        weights: Any = None,
+        final_version: int | None = None,
     ) -> None:
         if detokenize is not None and not callable(detokenize):
             raise TypeError(
@@ -177,6 +187,9 @@ class GeneratorService:
                 "detokenize=(token_ids) -> text or parse_completion="
                 "(token_ids, finish_reason) -> assistant message mapping"
             )
+        self._weights = weights
+        self._final_version = final_version
+        self._last_full = 0
         self._config = config
         self._detokenize = detokenize
         self._parse_completion = parse_completion
@@ -455,7 +468,7 @@ class GeneratorService:
         """Verify the trainer's published version and only then resume.
 
         The returned evidence compares the server's checksum map locally with
-        the previously committed map. The key set must stay exact; changed and
+        the last observation of each requested key. Within that scope, changed and
         unchanged counts are evidence, not a claim of trainer/server numeric
         equality.
 
@@ -498,7 +511,9 @@ class GeneratorService:
                 f"{self._version} and only the next version may be verified"
             )
         evidence = await self._verified_resume(
-            version, expected_label, resume_server=self._sleep_phase is _GeneratorSleepPhase.AWAKE
+            version, expected_label, resume_server=self._sleep_phase is _GeneratorSleepPhase.AWAKE,
+            sampled=(self._weights is not None and self._weights.verification_mode == "sampled"
+                     and version != self._final_version and version % self._weights.full_verify_interval != 0),
         )
         logger.info(
             "generator service verified and resumed policy version %s "
@@ -574,15 +589,15 @@ class GeneratorService:
     # ------------------------------------------------------------------
 
     async def _verified_resume(
-        self, version: int, expected_label: str, *, resume_server: bool
+        self, version: int, expected_label: str, *, resume_server: bool, sampled: bool = False
     ) -> WeightVerification:
         """Shared server-side half of ``verify_and_resume`` and ``restore``.
 
         Assumes the local receipt/version checks already passed and the
         generator is paused. Strict order: (1) the server label must equal
         ``expected_label``; (2) a fresh checksum readback must be nonempty;
-        (3) the readback key set must exactly match the previously committed
-        map; (4) only then resume. When ``resume_server`` is ``False`` (the
+        (3) the readback key set must exactly match the requested sample or
+        full inventory; (4) only then resume. When ``resume_server`` is ``False`` (the
         sleep-aware path: the kv-cache wakeup already restored the scheduler)
         the final ``POST /resume`` is skipped; the strict label/checksum
         verification is identical on both paths. On success the service
@@ -595,22 +610,29 @@ class GeneratorService:
         latching.
         """
         try:
+            start = time.monotonic()
             actual = await self._weight_client.current_version()
+            version_seconds = time.monotonic() - start
             if actual != expected_label:
                 raise GeneratorVerificationError(
                     f"server weight version is {actual!r}, expected "
                     f"{expected_label!r} after publishing version {version}; "
                     f"refusing to resume on a half-updated generator"
                 )
-            checksums = await self._weight_client.checksum()
+            previous = self._committed_checksums
+            names = _sample_names(previous, version) if sampled else None
+            start = time.monotonic()
+            checksums = (await self._weight_client.checksum(tensor_names=names) if sampled
+                         else await self._weight_client.checksum())
+            checksum_seconds = time.monotonic() - start
             if not checksums:
                 raise GeneratorVerificationError(
                     "the checksum readback after the weight update is empty; "
                     "refusing to resume on a half-updated generator"
                 )
-            previous = self._committed_checksums
-            added = tuple(sorted(set(checksums) - set(previous)))
-            removed = tuple(sorted(set(previous) - set(checksums)))
+            expected = set(names if names is not None else previous)
+            added = tuple(sorted(set(checksums) - expected))
+            removed = tuple(sorted(expected - set(checksums)))
             if added or removed:
                 raise GeneratorVerificationError(
                     "server weight key set changed during the update: "
@@ -623,6 +645,12 @@ class GeneratorService:
                 policy_version=version,
                 previous_policy_version=self._version,
                 weight_version=expected_label,
+                verification_mode="sampled" if sampled else "full",
+                total_tensor_count=len(previous),
+                last_full_verified_version=self._last_full if sampled else version,
+                sampled_digests=tuple(sorted(checksums.items())) if sampled else (),
+                get_version_rpc_seconds=version_seconds,
+                checksum_rpc_seconds=checksum_seconds,
                 checksum_count=len(checksums),
                 changed=len(changed_keys),
                 unchanged=len(checksums) - len(changed_keys),
@@ -631,7 +659,9 @@ class GeneratorService:
                 removed=removed,
             )
             if resume_server:
+                start = time.monotonic()
                 await self._weight_client.resume()
+                evidence = replace(evidence, resume_rpc_seconds=time.monotonic() - start)
         except asyncio.CancelledError:
             # External cancellation is never rewritten and never latches
             # quarantine; the generator simply stays paused and the owner
@@ -640,7 +670,8 @@ class GeneratorService:
         except Exception:
             self._quarantined = True
             raise
-        self._committed_checksums = dict(checksums)
+        self._committed_checksums.update(checksums)
+        self._last_full = evidence.last_full_verified_version
         self._paused = False
         self._version = version
         self._sleep_phase = _GeneratorSleepPhase.AWAKE

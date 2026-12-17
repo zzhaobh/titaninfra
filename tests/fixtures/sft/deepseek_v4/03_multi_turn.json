@@ -44,8 +44,8 @@
   },
   "max_length": 512,
   "expected": {
-    "n_tokens": 26,
-    "n_loss_tokens": 8,
-    "decoded": "<｜begin▁of▁sentence｜><｜User｜>What is 2+2?<｜Assistant｜></think>4.<｜end▁of▁sentence｜><｜User｜>And 3+3?<｜Assistant｜></think>6.<｜end▁of▁sentence｜>"
+    "n_tokens": 27,
+    "n_loss_tokens": 9,
+    "decoded": "<｜begin▁of▁sentence｜><｜User｜>What is 2+2?<｜Assistant｜></think>4.<｜end▁of▁sentence｜><｜User｜>And 3+3?<｜Assistant｜><think></think>6.<｜end▁of▁sentence｜>"
   }
 }

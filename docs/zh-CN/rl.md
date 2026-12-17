@@ -430,3 +430,9 @@ RL 运行需要完整 GPU 依赖栈：
 
 共享 `ModelConfig`/`TrainConfig` 字段见 [API 参考](api.md)，通用
 checkpoint/导出流程见[训练指南](training.md)。
+
+## 检查点和权重校验开销
+
+实测 16B MoE 每次同步 DCP 保存写入约 125 GB，每次全量 CPU SHA-256 校验含设备拷贝约 34 秒。生产长跑可设 `train.ckpt_interval=10`、`train.keep_latest_k=2`（不允许 1）。故障时可能丢失上次保存后的更新；末步强制保存。严格恢复验收仍应每步保存。
+
+`weights.verification_mode` 默认为 `"full"`。`"sampled"` 要求服务端在全量响应中声明 `supports_tensor_names: true` 并在哈希前按 `tensor_names` 过滤。原版 vLLM 0.33.1 在首次采样时会报错。启动、恢复、每隔 `weights.full_verify_interval` 个版本（默认 20）和末步均全量校验。普通步跨副本对比轮换抽取的最多 16 个张量，可能漏检未采样的差异。变化数量以各张量上次观测值为基准。

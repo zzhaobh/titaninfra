@@ -215,6 +215,9 @@ class TestCrossValidateWithTokenizer:
 
     @pytest.fixture
     def tokenizer(self, model_name):
+        from tests.fixtures.tokenizers.download_all import require_tokenizer
+
+        require_tokenizer(TOKENIZERS_DIR / model_name)
         from transformers import AutoTokenizer
         return AutoTokenizer.from_pretrained(
             str(TOKENIZERS_DIR / model_name), trust_remote_code=True

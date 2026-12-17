@@ -335,7 +335,8 @@ def logprob_ulp_metrics(
 
     return {
         "count": count,
-        "abs_diff": {"mean": float(abs_diff.mean()), "max": float(abs_diff.max())},
+        "abs_diff": {"mean": float(abs_diff.mean()), "max": float(abs_diff.max()),
+                     "p95": float(torch.quantile(abs_diff, 0.95))},
         "ulp": {
             "mean": float(ulp_distance.mean()),
             "p50": _quantile(sorted_distance, 0.5),

@@ -517,3 +517,9 @@ RL runs need the full GPU dependency stack:
 See the [API reference](api.md) for the shared `ModelConfig`/`TrainConfig`
 fields and the [training guide](training.md) for the common checkpoint/export
 workflow.
+
+## Checkpoint and verification costs
+
+On a 16B MoE, each synchronous DCP save wrote about 125 GB and each full CPU SHA-256 check took about 34 s including device copies. For production, try `train.ckpt_interval=10`, `train.keep_latest_k=2` (1 is invalid). A crash can lose updates since the last save; the final update forces a save. Keep per-update saves for strict recovery tests.
+
+`weights.verification_mode="full"` is the default. `"sampled"` requires a server advertising `supports_tensor_names: true` in full checksum responses and filtering `tensor_names` before hashing. Stock vLLM 0.33.1 fails on the first sampled request. Startup, recovery, every `weights.full_verify_interval` versions (default 20) and the final update use full checks. Other versions compare up to 16 rotating tensors across replicas; unsampled drift may go undetected. Changed counts compare against each tensor’s last observation.

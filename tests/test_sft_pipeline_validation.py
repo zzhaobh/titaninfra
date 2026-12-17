@@ -4,12 +4,12 @@ import json
 from pathlib import Path
 
 import pytest
-from transformers import AutoTokenizer
 
 from tests.oracle._jinja_oracle._jinja_renderer import tokenize_with_hf_template
 from titaninfra.data.packer import PackMode, StreamingPacker
 from titaninfra.data.sft.message_converter import normalize_to_hf_messages
 from titaninfra.data.sft.types import IGNORE_INDEX
+from titaninfra.data.sft_utils import load_tokenizer
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures" / "tokenizers"
 REPO_ROOT = Path(__file__).parent.parent
@@ -28,7 +28,10 @@ TOKENIZER_PARAMS = [
 def tokenizer(request):
     name = request.param
     path = str(FIXTURES_DIR / name)
-    return AutoTokenizer.from_pretrained(path, trust_remote_code=True)
+    from tests.fixtures.tokenizers.download_all import require_tokenizer
+
+    require_tokenizer(path)
+    return load_tokenizer(path, trust_remote_code=True)
 
 
 
@@ -367,7 +370,7 @@ class TestThinkingScalePipeline:
 
     @pytest.fixture
     def qwen3_tokenizer(self):
-        return AutoTokenizer.from_pretrained(
+        return load_tokenizer(
             str(FIXTURES_DIR / "qwen3"), trust_remote_code=True,
         )
 
@@ -466,7 +469,7 @@ class TestFSBLongThinkingData:
 
     @pytest.fixture
     def qwen3_tokenizer(self):
-        return AutoTokenizer.from_pretrained(
+        return load_tokenizer(
             str(FIXTURES_DIR / "qwen3"), trust_remote_code=True,
         )
 

@@ -46,6 +46,7 @@ from titaninfra.rl.types import (
     RubricOutput,
     Sample,
     Turn,
+    WeightVerification,
 )
 
 _GROUP_SIZE = 2
@@ -125,9 +126,21 @@ class _FakeGeneratorService:
 
     async def verify_and_resume(self, version, receipt):
         self._events.append(("verify", version, receipt))
+        return WeightVerification(
+            policy_version=version,
+            previous_policy_version=version - 1,
+            weight_version=str(version),
+            checksum_count=1,
+            changed=1,
+            unchanged=0,
+            changed_keys=("weight",),
+            added=(),
+            removed=(),
+        )
 
     async def probe(self, version):
         self._events.append(("probe", version))
+        return _completion((12,), f"probe-v{version}", version)
 
 
 def _services(rewards_by_sample):

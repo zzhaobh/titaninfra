@@ -120,10 +120,10 @@ def gpt_oss_tokenizer():
 @pytest.fixture(scope="session")
 def deepseek_v3_tokenizer():
     """Session-scoped DeepSeek-V3 tokenizer loaded from the offline fixture."""
-    from transformers import AutoTokenizer
+    from titaninfra.data.sft_utils import load_tokenizer
 
     tok_dir = _REPO_ROOT / "tests" / "fixtures" / "tokenizers" / "deepseek_v3"
-    return AutoTokenizer.from_pretrained(str(tok_dir))
+    return load_tokenizer(str(tok_dir))
 
 
 @pytest.fixture(autouse=True)

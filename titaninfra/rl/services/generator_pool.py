@@ -304,6 +304,8 @@ class GeneratorPool:
         """Born-fresh canary on every replica: one replica returns its bare
         completion, multiple replicas return the tuple in replica order."""
         completions = await self._fan_out("probe", version)
+        if any(item is None for item in completions):
+            raise RuntimeError("missing born-fresh replica probe")
         if len(completions) == 1:
             return completions[0]
         return tuple(completions)
@@ -364,6 +366,21 @@ class GeneratorPool:
         ``replicas`` preserves every original record restamped with its
         ``generator_index``.
         """
+        for index, current in enumerate(verifications):
+            if not isinstance(current, WeightVerification):
+                raise TypeError(
+                    f"generator-{index} expected WeightVerification, got {type(current).__name__}"
+                )
+        first = verifications[0]
+        for index, current in enumerate(verifications):
+            if current.verification_mode != first.verification_mode or (
+                current.verification_mode == "sampled" and (
+                    not current.sampled_digests or current.sampled_digests != first.sampled_digests
+                    or current.policy_version != first.policy_version or current.weight_version != first.weight_version
+                    or current.total_tensor_count != first.total_tensor_count
+                )
+            ):
+                raise RuntimeError(f"generator-{index} verification mismatch across replicas")
         if len(verifications) == 1:
             return verifications[0]
         replicas = tuple(
@@ -382,6 +399,12 @@ class GeneratorPool:
             policy_version=verifications[0].policy_version,
             previous_policy_version=verifications[0].previous_policy_version,
             weight_version=verifications[0].weight_version,
+            verification_mode=first.verification_mode,
+            total_tensor_count=sum(v.total_tensor_count for v in verifications),
+            last_full_verified_version=min(v.last_full_verified_version for v in verifications),
+            get_version_rpc_seconds=max(v.get_version_rpc_seconds for v in verifications),
+            checksum_rpc_seconds=max(v.checksum_rpc_seconds for v in verifications),
+            resume_rpc_seconds=max(v.resume_rpc_seconds for v in verifications),
             checksum_count=sum(v.checksum_count for v in verifications),
             changed=sum(v.changed for v in verifications),
             unchanged=sum(v.unchanged for v in verifications),

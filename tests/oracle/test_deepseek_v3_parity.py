@@ -92,7 +92,7 @@ def test_deepseek_v3_tool_loop_deliberate_loss_divergence(
     assert report["levels"]["L2"]["ok"] is False, (
         "L2 must diverge — native deliberately masks the outputs-begin delimiter"
     )
-    assert report["first_divergence"] == fx.expected["first_divergence"]
+    assert report["first_divergence"] == fx.expected["first_divergence"] == 24
     # The divergent token must be the masked delimiter: native IGNORE, jinja trained.
     from titaninfra.data.sft.types import IGNORE_INDEX
     idx = fx.expected["first_divergence"]

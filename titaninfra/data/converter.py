@@ -986,10 +986,10 @@ def _generic_tokenizer_worker(
     spatial_merge_size: int | None = None,
 ) -> None:
     """Generic tokenizer worker."""
-    from transformers import AutoTokenizer
+    from titaninfra.data.sft_utils import load_tokenizer
 
     try:
-        tokenizer = AutoTokenizer.from_pretrained(tokenizer_path, trust_remote_code=True)
+        tokenizer = load_tokenizer(tokenizer_path, trust_remote_code=True)
         lookup = getattr(tokenizer, "convert_tokens_to_ids", None)
         mini = lookup is not None and lookup("<|unused_200054|>") == 200054
         if family == "inkling2_loop" and not mini:

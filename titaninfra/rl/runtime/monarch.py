@@ -414,12 +414,11 @@ def _build_renderer(
     hf_ckpt_path: str, *, model_family: str, renderer_family: str
 ) -> Any:
     """Build the explicitly mapped native renderer from the pinned snapshot."""
-    from transformers import AutoTokenizer
-
+    from titaninfra.data.sft_utils import load_tokenizer
     from titaninfra.rl.environments.renderer import renderer_for_family
 
     selected = _validate_renderer_family(model_family, renderer_family)
-    tokenizer = AutoTokenizer.from_pretrained(hf_ckpt_path, trust_remote_code=True)
+    tokenizer = load_tokenizer(hf_ckpt_path, trust_remote_code=True)
     return renderer_for_family(tokenizer, selected)
 
 
@@ -642,6 +641,8 @@ class GeneratorServiceFactory:
     run_identity: RunIdentity | None = None
     replica_index: int | None = None
     monitor_config: Any = None
+    weights: Any = None
+    final_version: int | None = None
 
     def __post_init__(self) -> None:
         _require_ckpt_path(self.hf_ckpt_path)
@@ -674,6 +675,8 @@ class GeneratorServiceFactory:
             detokenize=renderer.detokenize,
             parse_completion=renderer.parse_completion,
             expert_replay=self.expert_replay,
+            weights=self.weights,
+            final_version=self.final_version,
         )
         server = VLLMServerProcess(
             list(self.server_command),
@@ -765,6 +768,14 @@ def _default_generator_server_spec(
         if config.algorithm.expert_replay.enabled
         else ()
     )
+    if config.weights.verification_mode == "sampled":
+        module = "titaninfra.rl.backends.vllm.digest_extension"
+        command += (
+            "--worker-extension-cls",
+            f"{module}.DigestWorker",
+            "--middleware",
+            f"{module}.digest_middleware",
+        )
     env = (("VLLM_SERVER_DEV_MODE", "1"),) + (
         (_NCCL_MULTI_RANK_GPU_ENV,) if config.resources.colocate_generators else ()
     )
@@ -1383,6 +1394,8 @@ class MonarchRuntime:
                 hf_ckpt_path=ckpt_path,
                 model_family=config.model.family,
                 renderer_family=_resolve_renderer_family(config),
+                weights=config.weights,
+                final_version=config.train.steps,
                 server_command=command,
                 server_port=port,
                 server_env=env,

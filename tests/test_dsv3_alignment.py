@@ -38,8 +38,8 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture(scope="module")
 def tok():
-    from transformers import AutoTokenizer
-    return AutoTokenizer.from_pretrained(str(_FIXTURES), trust_remote_code=True)
+    from titaninfra.data.sft_utils import load_tokenizer
+    return load_tokenizer(str(_FIXTURES), trust_remote_code=True)
 
 
 def _load_raw(name: str) -> dict:

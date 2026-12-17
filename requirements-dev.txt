@@ -16,8 +16,9 @@ datasets>=2.14.0
 langdetect>=0.1.9
 
 # Optional SFT renderer and Harmony oracles (importorskip-guarded)
-renderers>=0.2.0
-openai-harmony>=0.0.4
+# GPT-OSS wire oracle: oss-harmony exports the same import with different headers.
+renderers==0.2.0
+openai-harmony==0.0.8
 
 # Packaging, formatting, linting, typing, and pre-commit checks
 build>=1.2

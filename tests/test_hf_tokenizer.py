@@ -827,9 +827,9 @@ class TestDecodeMaskingVisual:
 
     @staticmethod
     def _load(name: str):
-        from transformers import AutoTokenizer
+        from titaninfra.data.sft_utils import load_tokenizer
         path = f"tests/fixtures/tokenizers/{name}"
-        return AutoTokenizer.from_pretrained(path, trust_remote_code=True)
+        return load_tokenizer(path, trust_remote_code=True)
 
     # ---- Qwen3: basic SFT ----
 
@@ -2042,9 +2042,9 @@ class TestBoundaryFallbackPath:
 
     def test_deepseek_system_no_marker(self):
         """DeepSeek: system role has no dedicated marker, falls back correctly."""
-        from transformers import AutoTokenizer
+        from titaninfra.data.sft_utils import load_tokenizer
 
-        tok = AutoTokenizer.from_pretrained(DEEPSEEK_V3_TOKENIZER, trust_remote_code=True)
+        tok = load_tokenizer(DEEPSEEK_V3_TOKENIZER, trust_remote_code=True)
         msgs = [
             {"role": "system", "content": "You are a helpful assistant."},
             {"role": "user", "content": "Hello"},
@@ -2064,9 +2064,9 @@ class TestBoundaryFallbackPath:
 
     def test_deepseek_system_loss_mask_correct(self):
         """DeepSeek system: system tokens must be masked, assistant gets loss."""
-        from transformers import AutoTokenizer
+        from titaninfra.data.sft_utils import load_tokenizer
 
-        tok = AutoTokenizer.from_pretrained(DEEPSEEK_V3_TOKENIZER, trust_remote_code=True)
+        tok = load_tokenizer(DEEPSEEK_V3_TOKENIZER, trust_remote_code=True)
         msgs = [
             {"role": "system", "content": "You are helpful."},
             {"role": "user", "content": "What is 1+1?"},
@@ -2179,8 +2179,11 @@ class TestMultiTokenizerTransformersAlignment:
 
     @staticmethod
     def _load(path):
-        from transformers import AutoTokenizer
-        return AutoTokenizer.from_pretrained(path, trust_remote_code=True)
+        from tests.fixtures.tokenizers.download_all import require_tokenizer
+        from titaninfra.data.sft_utils import load_tokenizer
+
+        require_tokenizer(path)
+        return load_tokenizer(path, trust_remote_code=True)
 
     @pytest.mark.parametrize("tok_path", _TOKENIZER_PARAMS)
     def test_single_turn_alignment(self, tok_path):
