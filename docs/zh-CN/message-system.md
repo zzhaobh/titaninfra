@@ -554,3 +554,7 @@ tokenize_sample(
 - 跨环境比较行为时，固定同一 TitanInfra 和 TorchTitan revision。
 
 更多使用说明见数据格式、API 参考和训练 recipe 文档。
+
+### Kimi-VL 图文会话
+
+`image_inputs=True` 支持 Kimi-VL-A3B GRPO 的 1–8 轮消息，要求 `cp=1`，关闭专家回放与压缩。每轮按序提交全部图片。EXTEND 核对原始采样前缀和历史图片身份，仅训练助手采样位置。可选异步 `score_session(session_id, policy_version)` 在关闭前返回模型不可见的 `SessionScore`。`require_session_score=True` 时缺失回执会排除轨迹；身份、轮数错配或分数非有限值也会排除轨迹。

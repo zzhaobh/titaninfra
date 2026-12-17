@@ -124,7 +124,7 @@ def _rl_prompt_segments(
 
     transition = getattr(enc, "generation_transition", None)
     trailer = transition(normalized) if transition else generation_prompt_for(family)
-    if trailer:
+    if trailer or (transition is not None and trailer == ""):
         # qwen3 / qwen2_5 / deepseek_v3 / kimi_vl / gemma4: the encoder does
         # not emit a trailing assistant marker for last-user samples;
         # synthesize it. token_class=PROTOCOL — the inference framework

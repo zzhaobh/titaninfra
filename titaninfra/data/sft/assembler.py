@@ -225,7 +225,7 @@ def assemble(
                 "assemble(mode='rl_prompt'): first segment is generation -- "
                 "nothing to encode on the prompt side."
             )
-        if add_generation_prompt:
+        if add_generation_prompt and (segments[cut].text or segments[cut].token_ids):
             # vLLM-aligned: include the assistant role marker so the
             # returned token IDs match what an inference engine feeds
             # the model. The marker stays loss_scale=0 (prompt side

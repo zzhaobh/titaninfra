@@ -46,6 +46,7 @@ from titaninfra.rl.types import (
     RolloutStatus,
     RubricOutput,
     Sample,
+    SessionScore,
     Turn,
 )
 
@@ -101,6 +102,7 @@ class EnvStep:
 class MessageEnv(Protocol):
     """Message-only interaction contract.
 
+    Optional score_session(session_id, policy_version) returns a private SessionScore before close.
     A non-terminal step must append environment observations and leave the
     conversation ending in a user message. Invalid transitions are
     infrastructure failures, not model-negative rewards.
@@ -123,6 +125,7 @@ class MessageRolloutConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    require_session_score: bool = False
     max_turns: int = Field(default=2, strict=True, ge=1, le=8)
     timeout_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     max_context_tokens: int | None = Field(default=None, ge=1, strict=True)
@@ -340,241 +343,260 @@ async def run_message_rollout(
                                       partial_rollout=config.partial_rollout)
             return cached
 
+    async def interact() -> Rollout:
+        if not isinstance(request_id_prefix, str) or not request_id_prefix:
+            raise ValueError("request_id_prefix must be a nonempty string")
+        if ledger and not boundary:
+            ledger.claim(request_id_prefix, 0, f'{request_id_prefix}-turn-0')
+        if boundary:
+            resume = getattr(environment, 'resume_turn', None)
+            if resume is None:
+                ledger.exclude(request_id_prefix, 'environment cannot restore without replay')
+                return _infra_failure(sample, policy_version)
+            messages = tuple(boundary['messages'])
+            await resume(sample, messages, len(previous))
+            prompt_ids = tuple(boundary['prompt_ids'])
+            prompt_images = boundary.get('images', ())
+        else:
+            with phase("env.init"):
+                initialized = await environment.init(sample)
+            if not isinstance(initialized, EnvInit):
+                raise TypeError("environment.init must return EnvInit")
+            messages = initialized.messages
+            prompt_images = images
+            if (
+                (images or _has_image_blocks(messages))
+                and getattr(renderer, 'family', None) == 'kimi_vl'
+                and hasattr(renderer, 'render')
+            ):
+                rendered = renderer.render(messages, history=None)
+                prompt_ids = rendered.token_ids
+                prompt_images = getattr(rendered, 'multimodal', None) or ()
+            elif prompt_token_ids is not None:
+                prompt_ids = tuple(prompt_token_ids)
+            else:
+                prompt_ids = renderer.render_prompt(messages)
+            if prompt_images and config.compaction:
+                raise ValueError('image inputs conflict with compaction')
+        for token_id in prompt_ids:
+            if isinstance(token_id, bool) or not isinstance(token_id, int):
+                raise ValueError(
+                    f"prompt_token_ids must contain integers, got {token_id!r}"
+                )
+        prefix_len: int | None = None
+        bridge_action: BridgeAction | None = None
+        turns: list[Turn] = []
+        starts: list[int] = []
+        history = None
+        event = None
+        epoch = 0
+        salt = None
+        budget = config.compaction
+        policy = budget.policy if isinstance(budget, CompactionConfig) and budget.policy.enabled else None
+        if policy and summarize is not None:
+            raise ValueError("policy compaction conflicts with a supplied summarizer")
+        if summarize is not None and budget is None:
+            raise ValueError("summarize requires compaction")
+        if budget is not None:
+            if not getattr(renderer, "family", None):
+                raise ValueError("compaction requires a family renderer")
+            if summarize is None and policy is None:
+                require_history(renderer.family, HistoryPolicy(keep_last_n=1), set())
+            else:
+                summary_style(renderer.family)
+
+        if boundary:
+            turns.extend(previous)
+            starts = boundary['starts']
+            prefix_len, bridge_action = boundary['prefix_len'], BridgeAction(boundary['bridge_action'])
+            history, event = boundary['history'], boundary['event']
+            epoch, salt = boundary['epoch'], boundary['salt']
+        for turn_index in range(len(previous), config.max_turns):
+            if (
+                config.max_context_tokens is not None
+                and len(prompt_ids) > config.max_context_tokens
+            ):
+                status = (
+                    RolloutStatus.FIRST_PROMPT_TOO_LONG
+                    if turn_index == 0
+                    else RolloutStatus.TRUNCATED_PROMPT_TOO_LONG
+                )
+                return _terminal_rollout(sample, policy_version, status, turns)
+
+            key = f'{request_id_prefix}-turn-{turn_index}'
+            if ledger and turn_index:
+                ledger.claim(request_id_prefix, turn_index, key)
+            completion = await generate_ids_fn(
+                key,
+                prompt_ids,
+                **({"cache_salt": salt} if salt else {}),
+                **({"images": prompt_images} if prompt_images else {}),
+            )
+            if not isinstance(completion, Completion):
+                raise TypeError("generate_ids_fn must return Completion")
+            if ledger and completion.request_id != key:
+                raise ValueError('completion does not match turn idempotency key')
+            if event and (completion.cached_tokens or completion.cache_salt not in (None, salt)):
+                raise ValueError('compaction cache boundary violated')
+            if config.partial_rollout.mixed_version_policy == "latest_only":
+                validate_completion_versions(completion)
+                if completion.policy_version > policy_version:
+                    raise ValueError("completion exceeds rollout policy_version")
+            elif completion.policy_version != policy_version:
+                if config.partial_rollout.mixed_version_policy == "audit":
+                    counts = version_counts((*turns, Turn(completion)), config.partial_rollout)
+                    logger.error("agent/1 request=%s sampled_tokens_by_version=%s", request_id_prefix, counts)
+                raise ValueError(
+                    "policy_version mismatch: requested "
+                    f"{policy_version}, completion has {completion.policy_version}"
+                )
+            turns.append(
+                Turn(
+                    completion=completion,
+                    prompt_token_ids=prompt_ids,
+                    prompt_prefix_len=prefix_len,
+                    bridge_action=bridge_action,
+                    compaction_event=event,
+                    images=prompt_images,
+                )
+            )
+            if completion.finish_reason != "stop":
+                return _terminal_rollout(
+                    sample,
+                    policy_version,
+                    _status_for_completion(completion),
+                    turns,
+                )
+
+            parsed = renderer.parse_completion(
+                completion.token_ids,
+                completion.finish_reason,
+            )
+            assistant_message = {
+                "role": "assistant",
+                "content": parsed.content,
+            }
+            blocks = getattr(getattr(parsed, 'message', None), 'blocks', ())
+            if any(isinstance(b, ToolUseBlock) for b in blocks):
+                assistant_message['blocks'] = list(blocks)
+            try:
+                with phase("env.step", turn_index=turn_index):
+                    step = await environment.step(assistant_message)
+            except ValueError:
+                logger.exception(
+                    "environment transition failed (sample_id=%s)",
+                    sample.sample_id,
+                )
+                return _terminal_rollout(
+                    sample,
+                    policy_version,
+                    RolloutStatus.ERROR_INFRA,
+                    turns,
+                )
+            if not isinstance(step, EnvStep):
+                raise TypeError("environment.step must return EnvStep")
+            if budget is not None:
+                starts.append(len(messages))
+            messages = (*messages, assistant_message, *step.messages)
+            if step.done:
+                return _terminal_rollout(
+                    sample,
+                    policy_version,
+                    step.status or RolloutStatus.COMPLETED,
+                    turns,
+                )
+            if turn_index + 1 >= config.max_turns:
+                return _terminal_rollout(
+                    sample,
+                    policy_version,
+                    RolloutStatus.TRUNCATED_MAX_TURNS,
+                    turns,
+                )
+
+            try:
+                bridged = renderer.bridge(
+                    prompt_ids,
+                    completion.token_ids,
+                    messages,
+                    allow_full_render=False,
+                    **({"previous_images": prompt_images} if prompt_images else {}),
+                    **({"history": history} if history else {}),
+                )
+            except ValueError:
+                logger.exception(
+                    "environment produced an invalid next-turn prompt (sample_id=%s)",
+                    sample.sample_id,
+                )
+                return _terminal_rollout(
+                    sample,
+                    policy_version,
+                    RolloutStatus.ERROR_INFRA,
+                    turns,
+                )
+            if bridged.action is not BridgeAction.EXTEND:
+                return _terminal_rollout(
+                    sample,
+                    policy_version,
+                    RolloutStatus.ERROR_INFRA,
+                    turns,
+                )
+            if bridged.prompt is None:
+                raise RuntimeError("EXTEND bridge returned no prompt")
+            prompt_images = getattr(bridged.prompt, 'multimodal', None) or ()
+            if prompt_images and budget:
+                raise ValueError('image inputs conflict with compaction')
+            prompt_ids = bridged.prompt.token_ids
+            prefix_len = bridged.prefix_len
+            bridge_action = bridged.action
+            event = None
+            if budget is not None and len(prompt_ids) > budget.trigger_tokens:
+                result = None
+                if epoch < budget.max_compactions and policy:
+                    result = await compact_with_policy(
+                        renderer, messages, tuple(starts), prompt_ids, budget, previous=history,
+                        generate=generate_ids_fn, request_id=f"{request_id_prefix}-summary-{epoch}",
+                        policy_version=policy_version, context_limit=config.max_context_tokens,
+                    )
+                elif epoch < budget.max_compactions:
+                    result = compact(
+                        renderer, messages, tuple(starts), prompt_ids, budget.trigger_tokens,
+                        previous=history, summarize=summarize,
+                    )
+                if result is None:
+                    return _terminal_rollout(
+                        sample, policy_version, RolloutStatus.TRUNCATED_PROMPT_TOO_LONG, turns
+                    )
+                history, event = result
+                prompt_ids = event.after_tokens
+                prefix_len = 0
+                bridge_action = BridgeAction.FULL_RENDER
+                epoch += 1
+                salt = f"rl:{request_id_prefix}:v{policy_version}:seg-{epoch}"
+            if ledger:
+                ledger.commit(request_id_prefix, turns[-1], boundary=dict(
+                    messages=messages, starts=starts, prompt_ids=prompt_ids, images=prompt_images,
+                    prefix_len=prefix_len,
+                    bridge_action=bridge_action, history=history, event=event, epoch=epoch, salt=salt,
+                ))
+
+        raise AssertionError("message rollout exhausted without a terminal state")
+
     async def execute() -> Rollout:
         try:
-            if not isinstance(request_id_prefix, str) or not request_id_prefix:
-                raise ValueError("request_id_prefix must be a nonempty string")
-            if ledger and not boundary:
-                ledger.claim(request_id_prefix, 0, f'{request_id_prefix}-turn-0')
-            if boundary:
-                resume = getattr(environment, 'resume_turn', None)
-                if resume is None:
-                    ledger.exclude(request_id_prefix, 'environment cannot restore without replay')
-                    return _infra_failure(sample, policy_version)
-                messages = tuple(boundary['messages'])
-                await resume(sample, messages, len(previous))
-                prompt_ids = tuple(boundary['prompt_ids'])
-                prompt_images = ()
-            else:
-                with phase("env.init"):
-                    initialized = await environment.init(sample)
-                if not isinstance(initialized, EnvInit):
-                    raise TypeError("environment.init must return EnvInit")
-                messages = initialized.messages
-                prompt_images = images
-                if prompt_token_ids is not None:
-                    prompt_ids = tuple(prompt_token_ids)
-                elif (
-                    (images or _has_image_blocks(messages))
-                    and getattr(renderer, 'family', None) == 'kimi_vl'
-                    and hasattr(renderer, 'render')
-                ):
-                    rendered = renderer.render(messages, history=None)
-                    prompt_ids = rendered.token_ids
-                    prompt_images = getattr(rendered, 'multimodal', None) or ()
-                else:
-                    prompt_ids = renderer.render_prompt(messages)
-                if prompt_images and config.max_turns != 1:
-                    raise ValueError('image inputs require a single-turn message environment')
-            for token_id in prompt_ids:
-                if isinstance(token_id, bool) or not isinstance(token_id, int):
-                    raise ValueError(
-                        f"prompt_token_ids must contain integers, got {token_id!r}"
-                    )
-            prefix_len: int | None = None
-            bridge_action: BridgeAction | None = None
-            turns: list[Turn] = []
-            starts: list[int] = []
-            history = None
-            event = None
-            epoch = 0
-            salt = None
-            budget = config.compaction
-            policy = budget.policy if isinstance(budget, CompactionConfig) and budget.policy.enabled else None
-            if policy and summarize is not None:
-                raise ValueError("policy compaction conflicts with a supplied summarizer")
-            if summarize is not None and budget is None:
-                raise ValueError("summarize requires compaction")
-            if budget is not None:
-                if not getattr(renderer, "family", None):
-                    raise ValueError("compaction requires a family renderer")
-                if summarize is None and policy is None:
-                    require_history(renderer.family, HistoryPolicy(keep_last_n=1), set())
-                else:
-                    summary_style(renderer.family)
-
-            if boundary:
-                turns.extend(previous)
-                starts = boundary['starts']
-                prefix_len, bridge_action = boundary['prefix_len'], BridgeAction(boundary['bridge_action'])
-                history, event = boundary['history'], boundary['event']
-                epoch, salt = boundary['epoch'], boundary['salt']
-            for turn_index in range(len(previous), config.max_turns):
-                if (
-                    config.max_context_tokens is not None
-                    and len(prompt_ids) > config.max_context_tokens
-                ):
-                    status = (
-                        RolloutStatus.FIRST_PROMPT_TOO_LONG
-                        if turn_index == 0
-                        else RolloutStatus.TRUNCATED_PROMPT_TOO_LONG
-                    )
-                    return _terminal_rollout(sample, policy_version, status, turns)
-
-                key = f'{request_id_prefix}-turn-{turn_index}'
-                if ledger and turn_index:
-                    ledger.claim(request_id_prefix, turn_index, key)
-                completion = await generate_ids_fn(
-                    key,
-                    prompt_ids,
-                    **({"cache_salt": salt} if salt else {}),
-                    **({"images": prompt_images} if prompt_images else {}),
-                )
-                if not isinstance(completion, Completion):
-                    raise TypeError("generate_ids_fn must return Completion")
-                if ledger and completion.request_id != key:
-                    raise ValueError('completion does not match turn idempotency key')
-                if event and (completion.cached_tokens or completion.cache_salt not in (None, salt)):
-                    raise ValueError('compaction cache boundary violated')
-                if config.partial_rollout.mixed_version_policy == "latest_only":
-                    validate_completion_versions(completion)
-                    if completion.policy_version > policy_version:
-                        raise ValueError("completion exceeds rollout policy_version")
-                elif completion.policy_version != policy_version:
-                    if config.partial_rollout.mixed_version_policy == "audit":
-                        counts = version_counts((*turns, Turn(completion)), config.partial_rollout)
-                        logger.error("agent/1 request=%s sampled_tokens_by_version=%s", request_id_prefix, counts)
-                    raise ValueError(
-                        "policy_version mismatch: requested "
-                        f"{policy_version}, completion has {completion.policy_version}"
-                    )
-                turns.append(
-                    Turn(
-                        completion=completion,
-                        prompt_token_ids=prompt_ids,
-                        prompt_prefix_len=prefix_len,
-                        bridge_action=bridge_action,
-                        compaction_event=event,
-                        images=prompt_images,
-                    )
-                )
-                if completion.finish_reason != "stop":
-                    return _terminal_rollout(
-                        sample,
-                        policy_version,
-                        _status_for_completion(completion),
-                        turns,
-                    )
-
-                parsed = renderer.parse_completion(
-                    completion.token_ids,
-                    completion.finish_reason,
-                )
-                assistant_message = {
-                    "role": "assistant",
-                    "content": parsed.content,
-                }
-                blocks = getattr(getattr(parsed, 'message', None), 'blocks', ())
-                if any(isinstance(b, ToolUseBlock) for b in blocks):
-                    assistant_message['blocks'] = list(blocks)
-                try:
-                    with phase("env.step", turn_index=turn_index):
-                        step = await environment.step(assistant_message)
-                except ValueError:
-                    logger.exception(
-                        "environment transition failed (sample_id=%s)",
-                        sample.sample_id,
-                    )
-                    return _terminal_rollout(
-                        sample,
-                        policy_version,
-                        RolloutStatus.ERROR_INFRA,
-                        turns,
-                    )
-                if not isinstance(step, EnvStep):
-                    raise TypeError("environment.step must return EnvStep")
-                if budget is not None:
-                    starts.append(len(messages))
-                messages = (*messages, assistant_message, *step.messages)
-                if step.done:
-                    return _terminal_rollout(
-                        sample,
-                        policy_version,
-                        step.status or RolloutStatus.COMPLETED,
-                        turns,
-                    )
-                if turn_index + 1 >= config.max_turns:
-                    return _terminal_rollout(
-                        sample,
-                        policy_version,
-                        RolloutStatus.TRUNCATED_MAX_TURNS,
-                        turns,
-                    )
-
-                try:
-                    bridged = renderer.bridge(
-                        prompt_ids,
-                        completion.token_ids,
-                        messages,
-                        allow_full_render=False,
-                        **({"history": history} if history else {}),
-                    )
-                except ValueError:
-                    logger.exception(
-                        "environment produced an invalid next-turn prompt (sample_id=%s)",
-                        sample.sample_id,
-                    )
-                    return _terminal_rollout(
-                        sample,
-                        policy_version,
-                        RolloutStatus.ERROR_INFRA,
-                        turns,
-                    )
-                if bridged.action is not BridgeAction.EXTEND:
-                    return _terminal_rollout(
-                        sample,
-                        policy_version,
-                        RolloutStatus.ERROR_INFRA,
-                        turns,
-                    )
-                if bridged.prompt is None:
-                    raise RuntimeError("EXTEND bridge returned no prompt")
-                if getattr(bridged.prompt, 'multimodal', None):
-                    raise ValueError('image inputs require a single-turn message environment')
-                prompt_ids = bridged.prompt.token_ids
-                prefix_len = bridged.prefix_len
-                bridge_action = bridged.action
-                event = None
-                if budget is not None and len(prompt_ids) > budget.trigger_tokens:
-                    result = None
-                    if epoch < budget.max_compactions and policy:
-                        result = await compact_with_policy(
-                            renderer, messages, tuple(starts), prompt_ids, budget, previous=history,
-                            generate=generate_ids_fn, request_id=f"{request_id_prefix}-summary-{epoch}",
-                            policy_version=policy_version, context_limit=config.max_context_tokens,
-                        )
-                    elif epoch < budget.max_compactions:
-                        result = compact(
-                            renderer, messages, tuple(starts), prompt_ids, budget.trigger_tokens,
-                            previous=history, summarize=summarize,
-                        )
-                    if result is None:
-                        return _terminal_rollout(
-                            sample, policy_version, RolloutStatus.TRUNCATED_PROMPT_TOO_LONG, turns
-                        )
-                    history, event = result
-                    prompt_ids = event.after_tokens
-                    prefix_len = 0
-                    bridge_action = BridgeAction.FULL_RENDER
-                    epoch += 1
-                    salt = f"rl:{request_id_prefix}:v{policy_version}:seg-{epoch}"
-                if ledger:
-                    ledger.commit(request_id_prefix, turns[-1], boundary=dict(
-                        messages=messages, starts=starts, prompt_ids=prompt_ids, prefix_len=prefix_len,
-                        bridge_action=bridge_action, history=history, event=event, epoch=epoch, salt=salt,
-                    ))
-
-            raise AssertionError("message rollout exhausted without a terminal state")
+            result = await interact()
+            if not result.status.is_trainable:
+                return result
+            hook = getattr(environment, 'score_session', None)
+            receipt = await hook(request_id_prefix, policy_version) if hook else None
+            if receipt is None and not config.require_session_score:
+                return result
+            if (not isinstance(receipt, SessionScore) or receipt.session_id != request_id_prefix
+                    or receipt.sample_id != sample.sample_id or receipt.policy_version != policy_version
+                    or receipt.turn_count != len(result.turns) or not receipt.state_digest
+                    or not math.isfinite(receipt.score)):
+                logger.error('invalid session score for %s', request_id_prefix)
+                return dataclasses.replace(result, status=RolloutStatus.ERROR_INFRA)
+            return dataclasses.replace(result, environment_score=receipt, reward=RubricOutput(receipt.score))
         finally:
             with phase("env.close"):
                 await environment.close()
@@ -624,7 +646,8 @@ async def run_message_rollout(
     if rollout.turns and config.partial_rollout.mixed_version_policy == "latest_only":
         require_current_turn(rollout.turns[-1].completion, policy_version)
         rollout = MessageRollout(
-            rollout.sample_id, policy_version, rollout.status, rollout.turns,
+            rollout.sample_id, policy_version, rollout.status, rollout.turns, rollout.reward,
+            environment_score=rollout.environment_score,
             partial_rollout=config.partial_rollout,
         )
     if rollout.turns and (config.compaction or config.partial_rollout.mixed_version_policy == "audit"):
@@ -636,6 +659,7 @@ async def run_message_rollout(
                 raise ValueError("missing trajectory segments")
     if (
         reward_fn is not None
+        and rollout.environment_score is None
         and rollout.turns
         and rollout.status.is_trainable
     ):

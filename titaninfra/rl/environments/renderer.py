@@ -97,7 +97,9 @@ class BridgeResult:
 class FamilyMessageRenderer:
     """Adapter from family message encoders to the RL renderer interface."""
 
-    def __init__(self, tokenizer: Any, family: str) -> None:
+    def __init__(self, tokenizer: Any, family: str, *, reasoning_effort=None, system_instruction=None) -> None:
+        self.reasoning_effort = reasoning_effort
+        self.system_instruction = system_instruction
         self._tokenizer = tokenizer
         self.family = family
         self._stop_policy = stop_policy_for(tokenizer, family)
@@ -111,6 +113,22 @@ class FamilyMessageRenderer:
         return self._stop_policy
 
     def render(self, messages: Sequence[Mapping[str, Any]], *, history: HistoryWindow | None = None) -> RenderedPrompt:
+        if self.family == 'inkling2_loop':
+            from titaninfra.rl.vision import SPECS, placeholder_ranges, prepare_images
+
+            sample = {'messages': [dict(m) for m in messages]}
+            if self.reasoning_effort is not None:
+                sample['thinking_intent'] = {'effort': self.reasoning_effort}
+            if self.system_instruction:
+                sample['system'] = self.system_instruction
+            decoded = []
+            images = prepare_images(sample['messages'], self.family, decoded=decoded)
+            prompt = render_prompt(sample, self._tokenizer, family=self.family, history=history,
+                                   decoded_images=decoded, reserved_image_id=SPECS[self.family].token)
+            if images:
+                placeholder_ranges(prompt.token_ids, images)
+                return replace(prompt, multimodal=images)
+            return prompt
         for message in messages:
             blocks = message.get('blocks') or message.get('content')
             if isinstance(blocks, (list, tuple)) and any(
@@ -220,6 +238,7 @@ class KimiVLRenderer(FamilyMessageRenderer):
         messages: Sequence[Mapping[str, Any]],
         *,
         allow_full_render: bool = False,
+        previous_images: tuple = (),
         history: HistoryWindow | None = None,
     ) -> BridgeResult:
         """Prove that a new prompt extends the original sampled token history.
@@ -254,6 +273,16 @@ class KimiVLRenderer(FamilyMessageRenderer):
                 prefix_len=prefix_len,
                 reason="previous completion has no sampled family stop token",
             )
+        from titaninfra.rl.vision import MEDIA_PAD, placeholder_ranges
+
+        images = rendered.multimodal or ()
+        if previous_images or images or MEDIA_PAD in previous:
+            if (prefix_len != len(previous) or images[:len(previous_images)] != previous_images
+                    or MEDIA_PAD in previous_completion):
+                return BridgeResult(action=BridgeAction.REJECT, prompt=None, prefix_len=prefix_len,
+                                    reason='multimodal history changed')
+            placeholder_ranges(previous_prompt, previous_images)
+            placeholder_ranges(candidate[prefix_len:], images[len(previous_images):])
         if prefix_len == len(previous):
             return BridgeResult(
                 action=BridgeAction.EXTEND,

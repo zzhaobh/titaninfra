@@ -29,6 +29,7 @@ __all__ = [
     "TreeRollout",
     "RolloutGroup",
     "RubricOutput",
+    "SessionScore",
     "WeightVerification",
     "PoolWeightVerification",
     "RolloutStatus",
@@ -387,6 +388,18 @@ class PoolWeightVerification(WeightVerification):
 
 
 @dataclass(frozen=True, slots=True)
+class SessionScore:
+    """Private verifier receipt for one sibling at one terminal boundary."""
+
+    session_id: str
+    sample_id: str
+    policy_version: int
+    turn_count: int
+    score: float
+    state_digest: str
+
+
+@dataclass(frozen=True, slots=True)
 class Rollout:
     """The full record of one sampled trajectory for one sample."""
 
@@ -395,6 +408,7 @@ class Rollout:
     status: RolloutStatus
     turns: tuple[Turn, ...]
     reward: RubricOutput | None = None
+    environment_score: SessionScore | None = field(default=None, kw_only=True)
 
     @property
     def segments(self) -> tuple[Segment, ...]:

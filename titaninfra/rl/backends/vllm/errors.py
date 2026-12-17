@@ -22,6 +22,13 @@ class VLLMHTTPError(VLLMBackendError):
         self.status_code = status_code
         self.body = body
 
+    def __reduce__(self):
+        return _restore_http_error, (self.args[0], self.status_code, self.body)
+
+
+def _restore_http_error(message, status_code, body):
+    return VLLMHTTPError(message, status_code=status_code, body=body)
+
 
 class VLLMAPIError(VLLMBackendError):
     """A 2xx response carried an API error payload."""

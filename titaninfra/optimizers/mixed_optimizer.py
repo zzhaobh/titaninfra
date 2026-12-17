@@ -78,6 +78,7 @@ def _classify_params(
 
     A parameter goes to Muon if: ndim == 2, numel >= min_ndim_size, requires_grad,
     not matched by any freeze pattern, and not an embedding/lm_head/gate param.
+    Eligible 3D expert and packed 4D W13 matrices also use Muon.
     Everything else goes to AdamW. Frozen params are excluded from both lists.
     When ``include_router`` is True, the MoE router/gate is allowed into Muon.
 
@@ -101,7 +102,11 @@ def _classify_params(
         is_muon_2d = param.ndim == 2 and param.numel() >= min_ndim_size and not is_excluded
         is_muon_3d = param.ndim == 3 and param.numel() >= min_ndim_size and _is_expert_param(name)
 
-        if is_muon_2d or is_muon_3d:
+        packed_w13 = (
+            param.ndim == 4 and name.endswith("routed_experts.w13.weight")
+            and param.shape[1] == 2 and param.numel() >= min_ndim_size
+        )
+        if is_muon_2d or is_muon_3d or packed_w13:
             muon_params.append(param)
         else:
             adamw_params.append(param)

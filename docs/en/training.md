@@ -61,6 +61,8 @@ torchrun --nproc_per_node=8 examples/sft.py
 
 ### Inkling 2 Mini
 
+[RL preparation](rl.md#inkling-2-mini-experimental) uses the same floating-point conversion. Text rollout is experimental; image rollout remains gated.
+
 The [four-GPU recipe](../../examples/inkling2_loop.py) uses the dedicated `inkling2_loop/Mini` family. The [released checkpoint](https://huggingface.co/thinkingmachines/Inkling-2-Mini) has 24 physical layers. Layers 6–17 share weights across three fixed passes. Each pass starts from the same prefix; passes two and three read the previous pass through separate Q, K, V, and MLP gates. This gives 48 layer visits per token, one final cross-entropy loss, and gradients through all three passes. `thinking_intent.effort` sets a reasoning prompt; the checkpoint configuration sets the pass count.
 
 Run the [converter](../../scripts/tools/convert_inkling2_loop.py) in a separate `transformers==5.25.0` environment. It keeps the original FP32 scales while decoding NVFP4 experts in the first 20 layers and MXFP8 experts in the last four. The floating-point HF directory includes the vision tower, tokenizer, chat template, and processor. `mtp.safetensors` contains a separate drafter. Use new or empty directories outside the input trees for conversion and export.

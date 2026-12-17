@@ -60,6 +60,7 @@ def render_prompt(
     *,
     max_length: int | None = None,
     history: HistoryWindow | None = None,
+    decoded_images=None, reserved_image_id=None,
 ) -> RenderedPrompt:
     """Render one RL rollout prompt as a ``RenderedPrompt``.
 
@@ -79,6 +80,7 @@ def render_prompt(
         add_generation_prompt=True,
         max_length=max_length,
         include_token_spans=True,
+        decoded_images=decoded_images, reserved_image_id=reserved_image_id,
     )
     spans = encoded.debug.get("token_spans", ())
     receipt = RenderReceipt(

@@ -475,7 +475,9 @@ class RendererConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    family: Literal["kimi_vl"] = "kimi_vl"
+    family: Literal["kimi_vl", "inkling2_loop"] = "kimi_vl"
+    reasoning_effort: float | None = Field(default=None, ge=0, le=0.99, exclude_if=lambda value: value is None)
+    system_instruction: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class RolloutTestConfig(BaseModel):
@@ -908,6 +910,7 @@ class MessageEnvironmentConfig(FunctionEnvConfig):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     factory: str
+    require_session_score: bool = False
     max_turns: int = Field(default=2, strict=True, ge=1, le=8)
     max_context_tokens: int = Field(..., ge=1, strict=True)
     compaction: CompactionConfig | None = None
@@ -1141,15 +1144,25 @@ class RLConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_recipe(self) -> RLConfig:
+        if self.model.family == "inkling2_loop" or self.renderer.family == "inkling2_loop":
+            if self.model.name != "inkling2_loop/Mini" or self.renderer.family != "inkling2_loop":
+                raise ValueError("inkling2_loop/Mini requires the inkling2_loop renderer")
+            if (self.model.tp, self.model.cp, self.model.pp) != (1, 1, 1) or self.model.ep_backend != "standard":
+                raise ValueError("inkling2_loop requires tp=cp=pp=1 and standard EP")
+            if (not isinstance(self.schedule, SyncConfig) or not isinstance(self.algorithm, GRPOConfig)
+                    or self.algorithm.expert_replay.enabled or self.weights.backend != "nccl"):
+                raise ValueError("inkling2_loop requires synchronous GRPO with NCCL and no expert replay")
+            if self.generator.image_inputs:
+                raise ValueError("inkling2_loop image_inputs requires verified vLLM content_parts and weight sync")
         if self.generator.image_inputs and (
             self.model.name != 'kimi_k2_7/Kimi-VL-A3B'
             or not isinstance(self.environment, MessageEnvironmentConfig)
-            or self.environment.max_turns != 1
+            or self.environment.compaction is not None
             or not isinstance(self.algorithm, GRPOConfig)
             or self.algorithm.expert_replay.enabled
             or self.model.cp > 1
         ):
-            raise ValueError('image_inputs requires single-turn Kimi-VL message GRPO with cp=1 and no expert replay')
+            raise ValueError('image_inputs requires Kimi-VL message GRPO with cp=1, no compaction and no expert replay')
         if isinstance(self.schedule, AsyncConfig):
             if self.resources.colocate_generators or self.physical_schedule is ScheduleMode.COLOCATED_SLEEP:
                 raise ValueError(

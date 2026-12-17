@@ -36,7 +36,7 @@ def _should_gather(update) -> bool:
     False for:
     - plain tensors (single-card / non-distributed) — already a full matrix;
     - fully-replicated DTensors — every rank already holds the full matrix;
-    - 3D expert tensors — Shard(0) makes per-expert local NS exact, and
+    - 3D and packed 4D expert tensors — Shard(0) makes per-expert local NS exact, and
       gathering Shard(1) experts across EP is prohibitive (~1GB+) and undoes
       expert parallelism. Experts always stay on per-shard NS.
 
@@ -46,7 +46,7 @@ def _should_gather(update) -> bool:
         return False
     if all(p.is_replicate() for p in update.placements):
         return False
-    if update.ndim == 3:
+    if update.ndim in (3, 4):
         return False
     return True
 
@@ -253,6 +253,9 @@ class Muon(Optimizer):
             if local.ndim == 1:
                 local = local.unsqueeze(0)
 
+            if local.ndim == 4:
+                # Orthogonalize gate and up matrices separately for each local expert.
+                local = local.flatten(0, 1)
             if local.ndim == 3:
                 # 3D expert tensor [E, m, n]: run batched NS per expert.
                 _, m, n = local.shape
@@ -280,7 +283,7 @@ class Muon(Optimizer):
 
             if is_dtensor:
                 update = torch.distributed.tensor.DTensor.from_local(
-                    local, update.device_mesh, update.placements
+                    local, update.device_mesh, update.placements, shape=update.shape, stride=update.stride()
                 )
             else:
                 update = local

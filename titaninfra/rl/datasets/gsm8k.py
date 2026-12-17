@@ -33,8 +33,18 @@ def load_gsm8k_rows(split: Split, revision: str) -> list[Mapping]:
     inside the call so importing this module never touches the network.
     """
     from datasets import load_dataset
+    from huggingface_hub import constants, snapshot_download
 
-    dataset = load_dataset(GSM8K_DATASET, "main", split=split, revision=revision)
+    if constants.HF_HUB_OFFLINE:
+        from pathlib import Path
+
+        root = snapshot_download(GSM8K_DATASET, repo_type="dataset", revision=revision, local_files_only=True)
+        files = sorted(str(path) for path in (Path(root) / "main").glob(f"{split}-*.parquet"))
+        if not files:
+            raise FileNotFoundError(f"Missing GSM8K main/{split} parquet at {revision}")
+        dataset = load_dataset("parquet", data_files={split: files}, split=split)
+    else:
+        dataset = load_dataset(GSM8K_DATASET, "main", split=split, revision=revision)
     return list(dataset)
 
 

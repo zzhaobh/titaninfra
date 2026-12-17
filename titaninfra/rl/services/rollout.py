@@ -232,8 +232,8 @@ class RolloutService:
         rendered = self._renderer.render(sample.messages)
         prompt_ids = rendered.token_ids
         images = getattr(rendered, 'multimodal', None) or ()
-        if images and (self._environment_factory is None or self._config.max_turns != 1):
-            raise ValueError('image inputs require a single-turn message environment')
+        if images and self._environment_factory is None:
+            raise ValueError('image inputs require a message environment')
         if self._max_prompt_tokens is not None and len(prompt_ids) > self._max_prompt_tokens:
             # Preflight rejection: the prompt can never fit the budget, so no
             # sibling is generated, scored or assigned a request id. Every
@@ -314,7 +314,7 @@ class RolloutService:
             outputs = self._group_reward_fn(sample, tuple(rollouts))
             intervals.append((score_start, time.monotonic()))
             rollouts = [
-                dataclasses.replace(rollout, reward=output)
+                dataclasses.replace(rollout, reward=output if is_scoreable(rollout) else None)
                 for rollout, output in zip(rollouts, outputs, strict=True)
             ]
         if isinstance(self._config, MessageEnvironmentConfig) and self._config.compaction:
@@ -464,6 +464,7 @@ class RolloutService:
             policy_version=policy_version,
             config=MessageRolloutConfig(
                 max_turns=config.max_turns,
+                require_session_score=config.require_session_score,
                 timeout_seconds=config.timeout_seconds,
                 max_context_tokens=config.max_context_tokens,
                 compaction=config.compaction,

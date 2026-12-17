@@ -1326,3 +1326,13 @@ def test_generate_supports_injected_transport_with_parse_completion_only():
     completion = _run(client.generate("req-abc", (5, 6)))
     assert parser_calls == [((11, 12), "stop")]
     assert completion.message == {"role": "assistant", "content": "parsed"}
+
+
+def test_http_error_actor_roundtrip():
+    import pickle
+
+    from titaninfra.rl.backends.vllm.errors import VLLMHTTPError
+
+    error = VLLMHTTPError('wake failed', status_code=503, body=b'oom\xff')
+    restored = pickle.loads(pickle.dumps(error))
+    assert (str(restored), restored.status_code, restored.body) == ('wake failed', 503, b'oom\xff')

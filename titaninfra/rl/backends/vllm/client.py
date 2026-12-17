@@ -220,9 +220,9 @@ class VLLMGenerateClient:
         raise_for_api_error(body)
         parsed = self._parse_choice(request_id, body, len(prompt_ids))
         if images:
-            from titaninfra.rl.vision import placeholder_ranges
+            from titaninfra.rl.vision import server_ranges
 
-            ranges = [{'offset': offset, 'length': length} for offset, length in placeholder_ranges(prompt_ids, images)]
+            ranges = server_ranges(prompt_ids, images)
             if body.get('prompt_token_ids') != prompt_ids or body.get('mm_placeholders') != {'image': ranges}:
                 raise ValueError('vLLM expanded image prompt mismatch; check content_parts support and tokenizer')
         constraint = payload["sampling_params"].get("structured_outputs")
@@ -414,7 +414,7 @@ class VLLMGenerateClient:
             from titaninfra.rl.vision import image_payload
 
             if not config.image_inputs:
-                raise ValueError('Kimi-VL images require image_inputs=True and vLLM 0.33.1 content_parts')
+                raise ValueError('images require image_inputs=True and vLLM content_parts')
             payload.update(image_payload(token_ids, images))
         return payload
 

@@ -17,7 +17,8 @@ class Tokenizer:
         return ''.join(map(chr, ids))
 
     def encode(self, text, **kwargs):
-        return [163605 if t == '<|media_pad|>' else ord(t) for t in re.findall(r'<\|media_pad\|>|.', text, re.S)]
+        return [ord(t) if len(t) == 1 else (163605 if 'media_pad' in t else 163586)
+                for t in re.findall(r'<\|(?:media_pad|im_end)\|>|.', text, re.S)]
 
 
 def messages(color='red'):
@@ -113,3 +114,79 @@ async def test_gym_rollout_and_expansion_check():
     transport.echo = []
     with pytest.raises(ValueError, match='expanded image prompt'):
         await client.generate('req', prompt.token_ids, images=prompt.multimodal)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('fault', [None, 'missing', 'session', 'sample', 'nan'])
+async def test_image_session(fault):
+    from dataclasses import replace
+
+    from titaninfra.rl.environments.message import EnvInit, EnvStep, MessageRolloutConfig, run_message_rollout
+    from titaninfra.rl.types import BridgeAction, Sample, SessionScore
+    from titaninfra.rl.vision import image_payload
+
+    renderer = KimiVLRenderer(Tokenizer())
+    calls = []
+
+    class Env:
+        closed = False
+
+        async def init(self, sample):
+            return EnvInit(messages())
+
+        async def step(self, assistant):
+            return EnvStep(messages('blue')) if len(calls) == 1 else EnvStep(done=True)
+
+        async def score_session(self, session_id, policy_version):
+            assert not self.closed
+            if fault == 'missing':
+                return None
+            return SessionScore('other' if fault == 'session' else session_id,
+                                'wrong' if fault == 'sample' else 's', policy_version, 2,
+                                float('nan') if fault == 'nan' else 0.25, 'private')
+
+        async def close(self):
+            self.closed = True
+
+    async def generate(key, ids, *, images):
+        calls.append(image_payload(ids, images))
+        assert 'private' not in renderer.detokenize(ids)
+        return Completion((52, 163586), (-0.2, -0.3), 'stop', 0, {'role': 'assistant', 'content': '4'}, key)
+
+    env = Env()
+    result = await run_message_rollout(Sample('s', tuple(messages('green')), {}), environment=env,
+                                       renderer=renderer, generate_ids_fn=generate, request_id_prefix='a',
+                                       policy_version=0, config=MessageRolloutConfig(require_session_score=True))
+    assert env.closed
+    if fault:
+        assert result.status is RolloutStatus.ERROR_INFRA and result.reward is None
+        return
+    assert result.environment_score.state_digest == 'private' and result.reward.reward == 0.25
+    first, second = result.turns
+    assert second.bridge_action is BridgeAction.EXTEND
+    assert calls[1]['token_ids'].count(163605) == len(calls[1]['content_parts']) == 2
+    assert calls[1]['content_parts'][:1] == calls[0]['content_parts']
+    packed = rollout_to_training_sample(result, 1.0)
+    assert [i.hash_value for i in packed.images] == [i.digest for i in second.images]
+    assert [i.grid_thw for i in packed.images] == [(1, 4, 4)] * 2
+    assert packed.loss_mask.nonzero()[0].tolist() == [len(t.prompt_token_ids) + j for t in result.turns for j in range(2)]
+    with pytest.raises(ValueError):
+        rollout_to_training_sample(replace(result, turns=(first, replace(second, images=second.images[::-1]))), 1.0)
+    for prior in (messages('blue'), [{'role': 'user', 'content': 'Color?'}]):
+        bridge = renderer.bridge(first.prompt_token_ids, first.completion.token_ids,
+                                 [*prior, first.completion.message, *messages('blue')],
+                                 previous_images=first.images, allow_full_render=True)
+        assert bridge.action is BridgeAction.REJECT
+
+
+def test_image_turn_config():
+    from examples.rl.kimi_vlm_grpo import build_config
+    from titaninfra.rl import RLConfig
+
+    data = build_config().model_dump()
+    for n in range(2, 9):
+        data['environment']['max_turns'] = n
+        assert RLConfig(**data).environment.max_turns == n
+    data['environment']['compaction'] = {'trigger_tokens': 256, 'max_compactions': 1}
+    with pytest.raises(ValueError, match='compaction'):
+        RLConfig(**data)
