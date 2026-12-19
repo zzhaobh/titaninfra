@@ -138,8 +138,20 @@ def scatter_vision_embeds(
 # ─────────────────────────────────────────────────────────────────────────────
 try:
     from dataclasses import dataclass
+    from typing import Any
 
+    from torchtitan.distributed.spmd_types import (
+        annotate_input_spmd_types,
+        spmd_local_context,
+    )
     from torchtitan.models.common.attention import AttentionMetadataMap
+    from torchtitan.models.common.multimodal import (
+        add_zero_vision_dependency,
+        build_dummy_vision_inputs,
+    )
+    from torchtitan.models.common.vision_encoder_sharding import (
+        multimodal_input_sharding,
+    )
 
     from titaninfra.models.deepseek_v3.model import DeepSeekV3Model
     from titaninfra.models.kimi_vl.state_dict_adapter import KimiVLStateDictAdapter
@@ -176,7 +188,7 @@ configs, which is why protocol validation explicitly excludes them.
             vision_mlp_dim: int = 4304
             vision_patch_size: int = 14
             vision_merge_kernel: tuple = (2, 2)
-            vision_init_pos_emb_hw: int = 14
+            vision_init_pos_emb_hw: int = 64
             vision_attn_impl: str = "flex"
 
             # Projector input is vision_hidden * merge[0] * merge[1]; output
@@ -251,12 +263,54 @@ configs, which is why protocol validation explicitly excludes them.
                 parallelism=parallelism,
             )
 
+        def preprocess_inputs(
+            self,
+            input_dict: dict[str, Any],
+            *,
+            parallelism_context,
+            **kwargs: Any,
+        ):
+            if parallelism_context.cp_enabled and input_dict.get("pixel_values") is not None:
+                raise NotImplementedError(
+                    "KimiVLModel.preprocess_inputs: CP with real image inputs is not validated."
+                )
+            layout = multimodal_input_sharding()
+            vision = {k: input_dict.pop(k) for k in layout if k in input_dict}
+            inputs, labels, model_kwargs, loss_kwargs = super().preprocess_inputs(
+                input_dict, parallelism_context=parallelism_context, **kwargs
+            )
+            if vision:
+                model_kwargs.update(
+                    annotate_input_spmd_types(parallelism_context, vision, layout)
+                )
+            return inputs, labels, model_kwargs, loss_kwargs
+
+        def _vision_forward(self, pixel_values: torch.Tensor, grid_hws: torch.Tensor) -> list[torch.Tensor]:
+            patch_size = self.config.vision_patch_size
+            dtype = self.vision_tower.patch_embed.proj.weight.dtype
+            if pixel_values.dtype == torch.uint8:
+                pixel_values = (
+                    pixel_values.view(-1, 3, patch_size, patch_size)
+                    .to(dtype=dtype)
+                    .div_(127.5)
+                    .sub_(1.0)
+                )
+            else:
+                pixel_values = pixel_values.to(dtype=dtype)
+                if pixel_values.ndim == 2:
+                    pixel_values = pixel_values.view(-1, 3, patch_size, patch_size)
+            return self.vision_tower(pixel_values, grid_hws)
+
         def forward(  # pyrefly: ignore [bad-override]
             self,
             tokens: torch.Tensor,
             *,
             pixel_values: torch.Tensor | None = None,
+            grid_thw: torch.Tensor | None = None,
             image_grid_hws: torch.Tensor | None = None,
+            special_tokens: dict[str, int] | None = None,
+            pixel_values_videos: torch.Tensor | None = None,
+            grid_thw_videos: torch.Tensor | None = None,
             attention_metadata: AttentionMetadataMap | None = None,
             positions: torch.Tensor | None = None,
             padding_mask: torch.Tensor | None = None,
@@ -266,45 +320,61 @@ configs, which is why protocol validation explicitly excludes them.
 
             Args:
                 tokens: ``(T,)`` packed token IDs (flat, no batch dim).
-                pixel_values: packed image patches, or None for text-only.
-                image_grid_hws: ``(num_images, 2)`` patch grid ``[h, w]`` per image.
-                attention_metadata: per-layer attention metadata map (from
-                    ``self._get_attention_metadata(positions)``), matching the
-                    ``Decoder``/``DeepSeekV3Model`` contract.
+                pixel_values: packed ``(N, 3*14*14)`` uint8 or normalized patches.
+                grid_thw: ``(num_images, 3)`` temporal/height/width patch grid.
+                image_grid_hws: optional ``(num_images, 2)`` alias for ``grid_thw``.
+                special_tokens: media placeholder IDs; ``image_id`` must match config.
+                attention_metadata: per-layer attention metadata map.
                 positions: per-token position IDs for packed sequences;
                     ``torch.arange(T)`` if omitted (single-document convenience).
                 padding_mask: threaded into MoE token dispatch.
-                aux_loss_denominators: per-depth routing-token counts (MTP; kimi_vl
-                    has no MTP layers, so this is always None in practice).
+                aux_loss_denominators: per-depth routing-token counts.
 
             Returns:
                 ``(T, vocab_size)`` logits.
             """
-            # 1) Compute text embeddings.
+            if pixel_values_videos is not None or grid_thw_videos is not None:
+                raise NotImplementedError("Kimi-VL supports images but not videos.")
+            if grid_thw is not None and image_grid_hws is not None:
+                if not torch.equal(grid_thw[:, 1:], image_grid_hws):
+                    raise ValueError("grid_thw and image_grid_hws disagree")
+            grid_hws = grid_thw[:, 1:] if grid_thw is not None else image_grid_hws
+            if (pixel_values is None) != (grid_hws is None):
+                raise ValueError("pixel_values and grid_thw must be provided together")
+            if special_tokens is not None and special_tokens.get("image_id") != self.media_placeholder_token_id:
+                raise ValueError(f"Expected image_id={self.media_placeholder_token_id}")
+            if pixel_values is None and (tokens == self.media_placeholder_token_id).any():
+                raise ValueError("Image placeholder without pixel_values")
+
             embeds = self.tok_embeddings(tokens) if self.tok_embeddings is not None else tokens
+            if self.tok_embeddings is not None:
+                with spmd_local_context("dp"):
+                    if pixel_values is not None:
+                        vis_list = self._vision_forward(pixel_values, grid_hws)
+                        num_vision_tokens_per_item = torch.tensor(
+                            [v.shape[0] for v in vis_list], device=tokens.device
+                        )
+                        feats = self.projector(vis_list)
+                        vision_positions = get_vision_positions(
+                            tokens, num_vision_tokens_per_item, self.media_placeholder_token_id
+                        )
+                        embeds = scatter_vision_embeds(
+                            embeds, vision_embeds=feats, vision_positions=vision_positions
+                        )
+                    elif special_tokens is not None:
+                        kh, kw = self.config.vision_merge_kernel
+                        ps = self.config.vision_patch_size
+                        dummy_pixels, dummy_grid = build_dummy_vision_inputs(
+                            patch_dim=3 * ps * ps,
+                            grid_thw=(1, kh, kw),
+                            device=embeds.device,
+                        )
+                        dummy_feats = self.projector(self._vision_forward(dummy_pixels, dummy_grid))
+                        embeds = add_zero_vision_dependency(embeds, dummy_feats)
 
-            # 2) For image inputs, run MoonViT and the projector, then scatter
-            # features into placeholder positions. Text-only batches skip this.
-            if pixel_values is not None:
-                assert image_grid_hws is not None, "pixel_values 需配套 image_grid_hws"
-                vis_list = self.vision_tower(pixel_values, image_grid_hws)
-                num_vision_tokens_per_item = torch.tensor(
-                    [v.shape[0] for v in vis_list], device=tokens.device
-                )
-                feats = self.projector(vis_list)
-                vision_positions = get_vision_positions(
-                    tokens, num_vision_tokens_per_item, self.media_placeholder_token_id
-                )
-                embeds = scatter_vision_embeds(
-                    embeds, vision_embeds=feats, vision_positions=vision_positions
-                )
-
-            # 3) Use sequential 1D positions when the caller does not supply them.
             if positions is None:
                 positions = torch.arange(tokens.shape[0], device=tokens.device)
 
-            # 4) Delegate decoder layers, norm, and lm_head to the base
-            # forward_embeddings implementation with vision-enriched embeds.
             return self.forward_embeddings(
                 embeds,
                 positions,

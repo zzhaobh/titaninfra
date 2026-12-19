@@ -1,9 +1,9 @@
 """
 Dispatch — the single runtime entrypoint for SFT tokenisation.
 
-Every production callsite (``streaming_dataset.py``, ``sft_utils.py``,
-recipe-level helpers) calls ``tokenize_sample(...)``. There is no mode
-switch: one capability-check → normalize → router → encoder → encode
+Every production callsite (``native_documents.py``, ``grain_documents.py``,
+``sft_utils.py``, recipe-level helpers) calls ``tokenize_sample(...)``. There
+is no mode switch: one capability-check → normalize → router → encoder → encode
 flow per sample.
 
 Capability check (P0-1c, 2026-05-31): before normalize, dispatch
@@ -42,7 +42,6 @@ assembly and keeps it separate from this SFT-only dispatch path.
 from __future__ import annotations
 
 import copy
-import importlib
 
 from titaninfra.data.schema import (
     HistorySummaryBlock,
@@ -72,7 +71,7 @@ from titaninfra.data.sft.capabilities import (
     warn_unsupported_block,
     warn_unsupported_feature,
 )
-from titaninfra.data.sft.encoders import get_encoder
+from titaninfra.data.sft.encoders import get_capabilities, get_encoder, supervision_types
 from titaninfra.data.sft.loss_policy import LossPolicy, resolve_weights
 from titaninfra.data.sft.types import EncodedSample
 
@@ -87,36 +86,16 @@ _BLOCK_TAG_TO_CLASS: dict[str, type] = {
 }
 
 
-def _get_supported_blocks(family: str) -> frozenset[type] | None:
-    """Return the target family encoder's ``SUPPORTED_BLOCKS`` set, or None.
-
-    Lazily imports the encoder module so the registry side effects fire.
-    Returns None when the encoder module does not declare the constant —
-    in that case capability check is skipped (legacy encoder; treat as
-    "supports everything" until it opts in).
-    """
-    try:
-        module = importlib.import_module(f"titaninfra.data.sft.encoders.{family}")
-    except ModuleNotFoundError:
-        return None
-    return getattr(module, "SUPPORTED_BLOCKS", None)
-
-
 def _get_supported_features(family: str) -> frozenset[str] | None:
-    """Return the target family encoder's ``SUPPORTED_FEATURES`` set, or None.
-
-    Mirrors ``_get_supported_blocks``; legacy encoders without the
-    declaration are treated as supports-everything and skip feature
-    warnings. Adding the declaration is the migration path.
-    """
-    try:
-        module = importlib.import_module(f"titaninfra.data.sft.encoders.{family}")
-    except ModuleNotFoundError:
-        return None
-    return getattr(module, "SUPPORTED_FEATURES", None)
+    """Share registry declarations with history policy validation."""
+    return get_capabilities(family)[1]
 
 
-def _detect_features(sample_json: dict) -> frozenset[str]:
+def _get_supported_blocks(family: str) -> frozenset[type] | None:
+    return get_capabilities(family)[0]
+
+
+def _detect_features(sample_json: dict, *, family: str | None = None) -> frozenset[str]:
     """Inspect a (post-prune) sample and return the set of features it uses.
 
     Detection rules are intentionally syntactic — we read the same dict
@@ -198,6 +177,8 @@ def _detect_features(sample_json: dict) -> frozenset[str]:
                 features.add(FEATURE_IMAGE)
             elif btag == "tool_result":
                 features.add(FEATURE_TOOL_RESULT)
+            if family == "qwen3" and msg.get("role") == "assistant" and btag in ("tool_use", "text", "thinking"):
+                continue
             if isinstance(block.get("weight"), (int, float)):
                 features.add(FEATURE_LOSS_WEIGHT_PER_BLOCK)
         if role == "tool":
@@ -388,6 +369,27 @@ def _resolve_history_policy(family: str, user_policy):
     return user_policy
 
 
+def _validate_supervision(sample: dict, loss_config: dict | None, family: str) -> dict[str, float]:
+    from titaninfra.config.message_mask import MessageMaskConfig, block_multiplier
+    from titaninfra.data.schema import InvalidSampleError
+
+    if loss_config is not None and not isinstance(loss_config, dict):
+        raise InvalidSampleError(f"{family}: expected a loss_config object")
+    overrides = (loss_config or {}).get("type_overrides", {})
+    try:
+        if isinstance(overrides, dict):
+            for tag in overrides:
+                block_multiplier(tag, None, overrides)
+        checked = MessageMaskConfig(type_overrides=overrides)
+        for message in sample.get("messages") or []:
+            for item in (message, *(message.get("blocks") or [])):
+                if isinstance(item, dict) and item.get("weight") is not None:
+                    block_multiplier(item.get("type", "message"), item["weight"])
+    except (ValueError, OverflowError) as exc:
+        raise InvalidSampleError(f"{family}: invalid supervision weight: {exc}") from exc
+    return checked.type_overrides
+
+
 def tokenize_sample(
     sample_json: dict,
     tokenizer,
@@ -456,7 +458,20 @@ def tokenize_sample(
         from titaninfra.data.sft.message_converter import to_ir_messages
 
         sample_json = {**sample_json, "messages": to_ir_messages(sample_json["messages"], family=family)}
-    supported = _get_supported_blocks(family)
+    supported, supported_features = get_capabilities(family)
+    if loss_config is None:
+        loss_config = sample_json.get("loss_config")
+    if loss_config is not None:
+        sample_json = {**sample_json, "loss_config": loss_config}
+    overrides, weights = supervision_types(family)
+    requested = _validate_supervision(sample_json, loss_config, family)
+    for tag, value in requested.items():
+        if supported_features is not None and FEATURE_TYPE_OVERRIDES not in supported_features:
+            raise ValueError(f"{family} does not support loss_config.type_overrides.{tag}")
+        if overrides is not None and tag not in overrides:
+            external = tag in {"image", "tool_result", "history_summary"}
+            if type(value) not in (int, float) or value != (0 if external else 1):
+                raise ValueError(f"{family} does not support loss_config.type_overrides.{tag}")
     if supported is not None:
         sample_json, skipped, _emptied_assistants = _prune_unsupported_blocks(
             sample_json, supported, family,
@@ -472,14 +487,23 @@ def tokenize_sample(
                 skipped_block_types=skipped,
                 sample_repr=f"messages={len(sample_json.get('messages') or [])}",
             )
+    if supported_features is not None:
+        for msg in sample_json.get("messages", []):
+            if msg.get("role") != "assistant":
+                continue
+            for block in msg.get("blocks") or []:
+                if not isinstance(block, dict) or block.get("weight") is None:
+                    continue
+                tag = block.get("type")
+                if tag not in (weights or ()) and block["weight"] != requested.get(tag, 1):
+                    raise ValueError(f"{family} does not support {tag} block.weight")
 
     _eff_hp = _resolve_history_policy(family, history_policy)
     if _eff_hp is not None:
         sample_json = {**sample_json, "history_policy": _eff_hp}
 
-    supported_features = _get_supported_features(family)
     if supported_features is not None:
-        used_features = _detect_features(sample_json)
+        used_features = _detect_features(sample_json, family=family)
         _warn_unsupported_features(used_features, supported_features, family)
 
     normalized = normalize.from_sft_sample(sample_json)

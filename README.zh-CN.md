@@ -1,6 +1,6 @@
 # TitanInfra
 
-**简体中文** · [English](README.md) · [BSD 3-Clause](LICENSE) · 已验证 Python 3.12 / PyTorch 2.15
+**简体中文** · [English](README.md) · [BSD 3-Clause](LICENSE) · 安装：Python 3.12 / PyTorch 2.16.0
 
 <div align="center">
   <img src="docs/assets/titaninfra-logo.svg" alt="TitanInfra — 全栈 LM 模型开发" width="440"/>
@@ -19,7 +19,7 @@
 | 目标领域 | 我们提供的能力 |
 |---|---|
 | **分布式数据调度** | DP 感知分片、token-aware epoch/step sizing、`proportion`/`repeat`/`choose` 混合、packing 和确定性恢复。 |
-| **数据策略** | MDS 转换、精确 token 统计、两层 packing、history/turn 策略、优化器与 LR 调度、精度控制。 |
+| **数据策略** | Grain 本地数据流、输入 token 预算、打包、历史策略、优化器与学习率调度、精度控制。 |
 | **后训练 Message 系统** | 原生 family encoder、rich message blocks、loss mask、thinking/effort、tools、history，以及 Pretrain+SFT 混合流。 |
 | **MoE 与参数可视化** | Expert 利用率、不均衡/dead-expert 检测、expert-bias 生命周期和 MoE 健康指标。 |
 | **模型参数与计算统计** | 参数量/FLOP 估算、通过奇异值熵观察参数分布变化、MFU/profiling 和算子归因。 |
@@ -38,76 +38,34 @@ TitanInfra 覆盖模型的完整开发周期。每个阶段把 checkpoint 交给
 ┌──────────────┐   DCP    ┌──────────────┐   DCP→HF   ┌──────────────┐
 │ 1. PRETRAIN  │─────────▶│ 2. SFT       │───────────▶│ 3. RL        │
 │ 文本流        │          │ 富消息        │            │ GRPO / PPO   │
-│ MDS packing  │          │ loss masks   │            │ vLLM rollout │
+│ Grain packing│          │ loss masks   │            │ vLLM rollout │
 └──────────────┘          └──────────────┘            └──────────────┘
       └──── 统一 run 日志 · 指标导出 · 监控 · resume ────┘
 ```
 
-```python
-# 1. Pretrain：文本流 → DCP checkpoint。
-pretrain = Trainer(model=model, train=train, streams=[pretrain_stream])
-
-# 2. SFT：同一模型与运行时，从 pretrain checkpoint 热启动。
-sft_train = train.model_copy(
-    update={"resume_from": "/outputs/pretrain/checkpoints/step-100000"}
-)
-sft = Trainer(model=model, train=sft_train, streams=[sft_stream])
-
-# 3. RL：导出一次 SFT 权重，然后基于 vLLM rollout 训练 GRPO。
-to_hf("/outputs/sft/checkpoints/step-3000", "/exports/sft-hf", model_name="qwen3/8B")
-rl_config = make_kimi_math_config(dump_folder="/outputs/rl", ckpt_subdir="ckpt")
-rl_result = RLTrainer(rl_config, hf_ckpt_path="/exports/sft-hf").run()
-```
-
-每个阶段也都可以从自己的 committed checkpoint 恢复，模型因此可以在
-pretrain → SFT → RL 之间流转——需要时还能回到上一阶段再来一轮——全程
-不离开框架。
+阶段切换时使用匹配的权重。SFT 从对应的预训练模型初始化，各阶段从自己的已提交检查点恢复。Kimi RL 示例使用配套的 HF 权重。
 
 ## 一套 API 定义 Pretrain、SFT 和 CPT，并扩展到 RL
 
-我们的核心易用性目标是：**设计训练流程就像设计数据流程一样自然。**
-运行时和模型资产准备好之后，你可以保留同一份 `ModelConfig`、分布式策略、
-优化器和 checkpoint 工作流，只需准备 MDS 数据并组合需要的 streams：
+从仓库根目录开始，**准备数据、定义 streams、调用同一套 API**。下列工厂通过 `TrainConfig(data_backend="grain", ...)` 构造稠密 Qwen3-8B 配方，返回模型、训练配置及 `StreamConfig` 列表。先检查配置，再设置本地路径并启动训练。
 
 ```python
-# 1. Pretrain：一路或多路文本流。
-pretrain_stream = StreamConfig(
-    local="/data/mds/general/train", tokenizer_name="qwen3",
-    data_type="text", proportion=1.0,
-)
-result = Trainer(model=model, train=train, streams=[pretrain_stream])
+from examples.pretrain import build_config as pretrain
+from examples.sft import build_config as sft
+from examples.api_tour import build_config as cpt
 
-# 2. SFT：原生 rich messages，模型和运行时配置保持不变。
-sft_stream = StreamConfig(
-    local="/data/mds/sft/train", tokenizer_name="qwen3",
-    data_type="messages", family="qwen3", proportion=1.0,
-)
-result = Trainer(model=model, train=train, streams=[sft_stream],
-                 hf_ckpt_path="/models/Qwen3-8B")
-
-# 3. CPT：在同一次训练中混合两种数据类型，无需迁移框架。
-result = Trainer(
-    model=model,
-    train=train,
-    streams=[
-        pretrain_stream.model_copy(update={"proportion": 0.7}),
-        sft_stream.model_copy(update={"proportion": 0.3}),
-    ],
-    hf_ckpt_path="/models/Qwen3-8B",
-)
-# 4. RL：同一套 ModelConfig/TrainConfig，加上 typed 算法 recipe。
-from titaninfra.rl import RLTrainer
-from examples.rl.kimi_math import make_kimi_math_config
-
-rl_config = make_kimi_math_config(dump_folder="/outputs/rl", ckpt_subdir="ckpt")
-# rl_config 在相同 model/train 之上组合 GRPOConfig、message 原生环境、
-# rubric、rollout、vLLM 权重同步与调度。
-result = RLTrainer(rl_config, hf_ckpt_path="/models/Kimi-VL-A3B").run()
+for recipe in (pretrain, sft, cpt):
+    model, train, streams = recipe()
+    print(model.name, train.data_backend, [(s.local, s.data_type) for s in streams])
 ```
 
-核心工作流就是：**准备数据、定义 streams、调用同一套 API**。从 Pretrain
-迁移到 SFT、CPT 或 RL，不需要更换 Trainer、模型注册、分布式运行时或
-checkpoint 格式。Recipe 需要时，仍应提供初始 HF 权重或 resume checkpoint。
+Pretrain 按打包行以 0.7/0.3 混合通用文本和代码。SFT 使用 `repeat=3.0` 和 `full_sample`，省略显式步数。CPT 按打包行以 0.7/0.3 混合文本与消息。流省略 family 时继承模型家族。RL 使用下文的独立配方和 `RLTrainer`。
+
+在仓库根目录启动预训练。两路输入均可分别使用本地原文记录或完整 RecordV1 目录。流标识设置见[训练指南](docs/zh-CN/training.md)。
+
+```bash
+torchrun --standalone --nproc-per-node=4 examples/pretrain.py --data-a /data/general.jsonl --data-b /data/code.parquet --model-dir /models/Qwen3-8B --output /outputs/pretrain-qwen3-8b
+```
 
 ## 原生 RL：同一运行时上的 GRPO 与 PPO
 
@@ -132,9 +90,12 @@ committed update 与 checkpoint/held-out 验收（`RESUME_AND_HELDOUT_PASS`）�
 
 ## 一个 Python 示例看遍公开 API
 
-我们把完整、可安全导入的示例放在 [examples/api_tour.py](examples/api_tour.py)。
-下面的调用展示各组件如何配合。请先准备好输入路径，再执行转换和训练；
-仅导入示例不会启动训练或访问网络。
+[API 示例](examples/api_tour.py)：`python examples/api_tour.py` 默认预览配置，显式传入 `--train` 才启动 CPT。两路输入均可使用原始记录或完整 RecordV1 包，流标识见[训练指南](docs/zh-CN/training.md)。
+
+```bash
+torchrun --standalone --nproc-per-node=4 examples/api_tour.py --train --text /data/raw/pretrain.jsonl --messages /data/raw/sft.parquet --model-dir /models/Qwen3-8B --output /outputs/cpt-qwen3-8b
+```
+模型列表仅演示配置。稠密 Qwen3 Flex 纯 DP 的 [Grain CPT](docs/zh-CN/training.md) 直接读取 JSONL 原文和 Parquet 对话。CPT 使用 `qwen3/8B`，从 `/models/Qwen3-8B` 加载 HF 权重。`tokenizer_path` 指向带有效 EOS 和聊天模板的兼容快速分词器，BOS 可选。
 
 ```python
 from titaninfra import (
@@ -142,67 +103,21 @@ from titaninfra import (
     to_hf, from_hf, download_hf_assets, compare_losses, diagnose_hf_checkpoint,
     get_template, list_templates, register_template, MoEHealthPlugin, MoEBiasSchedule,
 )
-from titaninfra.data.converter import DataConvertConfig, DataConverter, convert_messages_to_mds
 from titaninfra.data.sft.message_converter import normalize_to_hf_messages, to_ir_messages
 from titaninfra.rl import GRPOConfig, PPOConfig, RLConfig, RLResult, RLTrainer
-from examples.api_tour import MODEL_DEFAULTS, MODEL_NAMES
+from examples.api_tour import HF_CHECKPOINT, MODEL_DEFAULTS, MODEL_NAMES, build_config, convert_records
 from examples.rl.kimi_math import make_kimi_math_config
 
 # 用同一套策略定义多个模型家族。
 models = {name: ModelConfig(name=name, **MODEL_DEFAULTS) for name in MODEL_NAMES}
 
-# 混合 Pretrain 文本流 + SFT 消息流（CPT），比例 70%/30%。
-model = ModelConfig(name="qwen3/debugmodel", **MODEL_DEFAULTS)
-train = TrainConfig(
-    local_batch_size=1,
-    global_batch_size=8,
-    seq_len=4096,
-    steps=1000,
-    optimizer_name="AdamW",
-    lr=3e-4,
-    beta1=0.9,
-    beta2=0.95,
-    eps=1e-8,
-    weight_decay=0.1,
-    optimizer_state_dtype="fp32",
-    min_lr_ratio=0.1,
-    lr_decay_type="cosine",
-    warmup_steps=100,
-    max_grad_norm=1.0,
-)
-streams = [
-    StreamConfig(
-        local="/data/mds/general/train",
-        tokenizer_name="qwen3",
-        data_type="text",
-        proportion=0.7,
-        pack_strategy=PackStrategy.HARD_TRUNCATE,
-    ),
-    StreamConfig(
-        local="/data/mds/sft/train",
-        tokenizer_name="qwen3",
-        data_type="messages",
-        family="qwen3",
-        proportion=0.3,
-        pack_strategy=PackStrategy.FULL_SAMPLE,
-    ),
-]
+model, train, streams = build_config()
 rich_messages = [{"role": "user", "blocks": [{"type": "text", "text": "Hello"}]}]
 
-# 文本与 rich message 的 MDS 转换。
-DataConverter(DataConvertConfig(
-    source="/data/raw/pretrain.jsonl", output="/data/mds/general/train",
-    tokenizer_path="/models/Qwen3-8B", tokenizer_name="qwen3", num_shards=16,
-)).convert()
-convert_messages_to_mds(
-    source="/data/raw/sft.jsonl", output="/data/mds/sft/train",
-    tokenizer_path="/models/Qwen3-8B", tokenizer_name="qwen3", family="qwen3",
-)
-
-# MDS 和模型资产准备好之后再训练。
-result: TrainResult = Trainer(
-    model=model, train=train, streams=streams, hf_ckpt_path="/models/Qwen3-8B"
-)
+# 可选：在已有目录中创建两个新 RecordV1 包并核对读回。
+# reports = convert_records(streams[0].local, streams[1].local, "/exports")
+# assert all(r.same_content and r.same_identity for r in reports)
+result: TrainResult = Trainer(model=model, train=train, streams=streams, hf_ckpt_path=HF_CHECKPOINT, task_name="api-tour-cpt")
 
 # 同一运行时上的原生 RL：typed 算法配置（GRPOConfig/PPOConfig）、message
 # 原生环境、NCCL 权重同步与 DCP resume。recipe 工厂在相同
@@ -211,6 +126,10 @@ rl_config: RLConfig = make_kimi_math_config(dump_folder="/outputs/rl", ckpt_subd
 rl_result: RLResult = RLTrainer(rl_config, hf_ckpt_path="/models/Kimi-VL-A3B").run()
 
 # Rich blocks <-> Hugging Face messages。
+rich_messages = [
+    {"role": "user", "blocks": [{"type": "text", "text": "2+2?"}]},
+    {"role": "assistant", "blocks": [{"type": "text", "text": "4"}]},
+]
 hf_messages, weights = normalize_to_hf_messages(rich_messages, system="Be helpful.")
 rich_messages = to_ir_messages(hf_messages)
 
@@ -237,36 +156,11 @@ bias_schedule = MoEBiasSchedule(calibration_steps=100)
 
 ## 弹性数据管道
 
-这里的“弹性”指数据组合、序列打包、分片利用率和可恢复的扩展能力，不是自动增减集群节点。
+将 `StreamConfig.local` 指向本地 JSONL、Parquet、Lance 或完整 RecordV1 包，省略 `remote`。Grain 直接读取 `text` 和 `messages`。Qwen3 文本流启用 `add_bos_eos=True` 时，每篇仅在词表定义了 BOS 时添加一次篇首 BOS，篇尾追加一次 EOS。切分处不补标记，设为 `False` 时两端都不加。
 
-```text
-JSONL / Parquet
-      │
-      ▼
-DataConverter / convert_messages_to_mds
-      │  MDS 分片 + stream_stats.json
-      ▼
-每个流独立的 StreamingDataset
-      │  基于 token 的 epoch 估算 + DP 感知分片
-      ▼
-打包：hard_truncate / sentence_boundary / full_sample / no_pack
-      │
-      ▼
-混合：proportion / repeat / choose
-      │
-      ▼
-Trainer → DCP checkpoint → 恢复训练或导出 HF
-```
+`proportion` 配合显式步数；有限数据可用 `repeat` 或 `choose`。Grain 的 `grain_budget_policy` 默认使用 `exact`，每步真实输入必须恰好达到预算。固定步数或有限配额的消息 SFT 可参考[累计预算示例](docs/zh-CN/data.md#为自己的数据选择预算)。固定步数文本预训练可用 [`grain_end_policy="cycle"`](docs/zh-CN/data.md#逐流循环文本)，从同一流的下一轮补齐短行。按完整数据集的实际分词和打包结果核对预算。Grain 是唯一支持的训练后端。
 
-| 层级 | TitanInfra 提供的能力 |
-|---|---|
-| **逐流转换** | 均衡 MDS 分片、精确 token 统计、`stream_stats.json` 和可恢复转换。 |
-| **两层打包** | 离线 shard 均衡与运行时序列打包分层处理，显式保留文档边界。 |
-| **基于 token 的调度** | 使用真实 token 统计与 packing 效率估算 epoch size 和总步数。 |
-| **三种混合模式** | `proportion` 用于按 token 比例预训练，`repeat` 用于按轮次 SFT/CPT，`choose` 用于精确样本数。 |
-| **DP 感知分片** | 每个数据并行 rank 获得确定性分片，TP/CP 同行共享同一 DP 数据列。 |
-| **远程 + 本地流** | MDS 可从共享存储流式进入每个节点的本地缓存。 |
-| **Checkpoint 连续性** | DCP 恢复保留模型、优化器、调度器和 dataloader 状态，无需经过 HF 往返转换。 |
+**Elastic Grain（实验性）**：调度器从本地 JSONL、Parquet 或 Lance 读取原始记录，逐流打包，再把整行分配给各张 GPU。选择配方前，先检查[输入预算与 GPU 分配](docs/zh-CN/data.md#elastic-grain输入预算)和[尾批处理](docs/zh-CN/data.md#elastic-grain尾批处理)。
 
 数据 schema、转换 API、packing 限制与调度组合见[数据管道指南](docs/zh-CN/data.md)。
 
@@ -278,8 +172,8 @@ Trainer → DCP checkpoint → 恢复训练或导出 HF
 | 模块 | 作用 | 主要入口 |
 |---|---|---|
 | **配置系统** | Pydantic 模型、训练和流配置，算法字段显式声明。 | `titaninfra/config/`、[配置参考](docs/zh-CN/config.md) |
-| **MDS 转换** | 将 JSONL/Parquet 转为均衡 MDS shard 和精确 `stream_stats.json`。 | `titaninfra/data/converter.py`、`recompute_stats.py`、[转换 API](docs/zh-CN/api.md#mds-格式转换-api) |
-| **运行时数据管道** | MDS 加载、token-aware epoch sizing、packing、混合和 DP 感知分片。 | `streaming_dataset.py`、`packer.py`、`token_estimator.py` |
+| **数据转换** | 跨 JSONL、Parquet 和 Lance 的无损 RecordV1 导出、格式转换与来源核对。 | `titaninfra/data/grain_records.py`、`titaninfra/data/grain_cli.py`、[数据指南](docs/zh-CN/data.md#recordv1) |
+| **运行时数据管道** | Grain 本地读取、弹性 token 预算、打包与 DP/CP 调度，支持完整断点恢复。 | `grain_loader.py`、`elastic_plan.py`、`titaninfra/engine/grain.py` |
 | **Message 系统** | 训练原生 rich blocks、loss mask、history policy、thinking/effort、tools 和 HF/IR 转换。 | `data/schema.py`、`sft/dispatch.py`、`sft/message_converter.py`、[Message 完整规范](docs/zh-CN/message-system.md) |
 | **多模态数据** | Lance/图像解码、patch/token 估算、decode pool 和多模态 collate。 | `titaninfra/data/multimodal/` |
 | **训练引擎** | Pretrain、SFT、CPT 共用一套模型、优化器、checkpoint 和 data-loader 装配。 | `titaninfra/trainer.py`、`engine/pretrain.py`、`engine/train_step.py` |
@@ -327,8 +221,8 @@ Trainer → DCP checkpoint → 恢复训练或导出 HF
 
 | Recipe | 数据与调度 | 运行 |
 |---|---|---|
-| [Pretrain](examples/pretrain.py) | 两路文本 MDS，`proportion=0.7/0.3`，硬截断，100K steps，bf16 计算 + fp32 master/state。 | `python examples/pretrain.py` |
-| [SFT](examples/sft.py) | Qwen3 原生消息编码，`repeat=3.0`，完整样本 packing，三轮训练，fp32 master/state。 | `python examples/sft.py` |
+| [Pretrain](examples/pretrain.py) | Grain 直读 JSONL 和 Parquet 原文，按打包行混合 `proportion=0.7/0.3`，硬截断，100K steps，bf16 计算 + fp32 master/state。见[分词器要求](docs/zh-CN/training.md#2-完整-pretrain-recipe)。 | `python examples/pretrain.py` |
+| [SFT](examples/sft.py) | Grain 直读本地 Qwen3 对话 JSONL，`repeat=3.0`，完整样本 packing，三轮训练，fp32 master/state。[核对严格预算](docs/zh-CN/training.md#3-完整-sft-recipe)。 | `python examples/sft.py` |
 | [数学 GRPO](examples/rl/kimi_math.py) | 固定版本 GSM8K train split，2 样本组，token-mean GRPO，vLLM NCCL 权重同步，2 次更新。 | `RLTrainer(make_kimi_math_config(...)).run()` |
 | [OpenMath GRPO 16×16](examples/rl/kimi_openmath16.py) | fixed_batch 16 题 × 16 采样，static-disjoint 或同卡 sleep 放置，固定 held-out 评估。 | `RLTrainer(make_kimi_openmath16_config(...)).run()` |
 | [PPO](examples/rl/kimi_ppo.py) / [actor-critic PPO](examples/rl/kimi_ppo_critic.py) | critic-free PPO，或共享 value head + token 级 GAE。 | `RLTrainer(make_kimi_ppo_config(...)).run()`<br>`RLTrainer(make_kimi_ppo_critic_config(...)).run()` |
@@ -342,46 +236,61 @@ RL 是独立的公开 API（`from titaninfra.rl import RLConfig, RLTrainer, RLRe
 
 ## 安装
 
-请参阅[昇腾 NPU 平台部署指南（实验性）](docs/zh-CN/ascend.md)，了解所需的兼容补丁，以及如何使用合成数据完成双卡两步训练验证。
+### Elastic Grain
 
-已验证的训练环境是 **Python 3.12 + PyTorch 2.15**。我们采用滚动开发方式：`open-source` 是公开开发分支，因此要在 CPU/GPU 上复现结果，请同时固定该分支的 commit 和下面的 TorchTitan revision。同一 commit 中的 README、recipe 和 API 文档就是接口依据。
+`data_backend="grain"` 的用法见 [RecordV1](docs/zh-CN/data.md#recordv1)、[本地图像引用](docs/zh-CN/data.md#recordv1-图片引用)和[静态 RL 任务](docs/zh-CN/rl.md#recordv1-rl)。
+
+**Kimi-VL-A3B-Thinking-2506 CPU 数据验证。** 在 Grain 测试环境的仓库根目录运行[定向测试](tests/test_grain_kimi_pipeline.py)，将路径替换为受信的本地词表目录（会执行其中的 `tokenization_moonshot.py`）。测试覆盖 JSONL、Parquet、Lance 互转、纯文本消息，以及底层 GrainLoader 的纯文本与外部 PNG 图文预训练跨格式恢复。Grain 消息入口支持一轮用户内联 Base64 PNG 多图与助手纯文本回复；独立 Kimi 编码器仍只接受文本。官方像素处理等价性和模型训练需独立验证。
+
+[Thinking-2506](https://huggingface.co/moonshotai/Kimi-VL-A3B-Thinking-2506/tree/aa1730989e7558695b44ee493623e03bd325a994) 单轮 Grain 数据验证使用 `family="kimi_vl_thinking_2506"` 和 `full_sample`。默认使用 manual 掩码和空 `message_mask`。助手可在正文前提供思考块，用 `message_mask={"type_overrides": {"thinking": 0.25}}` 调整倍率。旧 `thinking_scale` 可单独使用。显式 `auto` 或两项并用会报错。
+
+```bash
+KIMI_VL_TOKENIZER_DIR=/path/to/Kimi-VL-A3B-Thinking-2506 HF_HUB_OFFLINE=1 CUDA_VISIBLE_DEVICES='' python -m pytest -q tests/test_grain_kimi_pipeline.py
+```
+
+`data_backend="grain"` 是默认且唯一支持的训练后端。Grain 的常规训练路径支持稠密 Qwen3 和 Qwen2.5 的 Flex 纯 DP。Qwen3-30B-A3B 双卡文本预训练和四种实验性 CP 对话微调配置见[Grain 训练布局与验收范围](docs/zh-CN/training.md#grain-cp-sft)。请从仓库根目录新建独立环境（Python ≥3.11，推荐 3.12，PyTorch 2.16.0）。上游固定版本要求 Grain 0.2.18；脚本核对提交和依赖文件哈希，只在临时归档中将其改为 0.2.19，并将版本标为 `0.2.2+titaninfra.grain019`。不要把旧引擎放在 `PYTHONPATH`。安装需要网络访问 Git 依赖。
+
+在 Debian/Ubuntu 上，请先安装对应的 `python3.12-venv` 软件包，确保创建虚拟环境时可用 `ensurepip`。
+
+```bash
+python3.12 -m venv .venv-grain
+source .venv-grain/bin/activate
+python -m pip install --upgrade pip
+# 仅限 Linux CUDA 13.2：若默认镜像缺少此版本，取消下一行注释，先从 PyTorch 官方索引安装。
+# python -m pip install --index-url https://download.pytorch.org/whl/cu132 torch==2.16.0
+work=$(mktemp -d)
+git init "$work/engine"
+git -C "$work/engine" fetch --depth 1 https://github.com/pytorch/torchtitan.git 3f967b109edc0c3653fd5a7c82152636a0cb6cdd
+git -C "$work/engine" checkout --detach FETCH_HEAD
+bash scripts/build_grain_engine.sh "$work/engine" "$work/wheels"
+python -m pip install "$work"/wheels/torchtitan-*.whl -e '.[train]'
+python -m pip check
+bash scripts/verify_install.sh --quick
+(cd "$work" && python -c "from importlib.metadata import version; from titaninfra.engine.pretrain import check_grain_runtime; check_grain_runtime(); import grain, lance, pyarrow, torchtitan.trainer, titaninfra.engine.grain, titaninfra.data.grain_loader; assert grain.__version__ == '0.2.19' and version('torchtitan') == '0.2.2+titaninfra.grain019'; print(grain.__file__, torchtitan.__file__, titaninfra.engine.grain.__file__, titaninfra.data.grain_loader.__file__)")
+python tests/fixtures/tokenizers/download_all.py qwen3
+```
+
+安装适配引擎后，`--quick` 还会按已安装包的元数据检查核心和 `train` 直接依赖，补充 `pip check` 可能漏掉的可选依赖冲突。
+
+接下来运行[四卡 SFT 与文本预训练](docs/zh-CN/data.md#elastic-grain输入预算)，参见[恢复训练](docs/zh-CN/training.md#grain-dcp)。
+
+### 数据包与环境
+
+使用 `python -m titaninfra.data.grain_cli convert SOURCE BUNDLE --dst-format parquet --stream-id NAME` 从 JSONL、Parquet 或 Lance 记录准备训练数据包。请参阅[昇腾 NPU 平台部署指南（实验性）](docs/zh-CN/ascend.md)，了解所需的兼容补丁，以及如何使用合成数据完成双卡两步训练验证。
+
+此前 GPU 训练和恢复测试使用 PyTorch 2.15.0+cu132 和 Transformers 5.20.2。当前安装固定为 PyTorch 2.16.0 和 Transformers 5.25.1，训练和恢复需另行验证。我们采用滚动开发方式：`open-source` 是公开开发分支，因此要在 CPU/GPU 上复现结果，请同时固定该分支的 commit 和上面的 TorchTitan revision。同一 commit 中的 README、recipe 和 API 文档就是接口依据。
+
+根 Dockerfile 的目标环境：CUDA 13.2.2 / PyTorch 2.16.0+cu132 / Transformers 5.25.1 / vLLM 0.35.0 （使用已安装的 PyTorch 源码编译 vLLM）。
 
 ```bash
 git clone https://github.com/zzhaobh/titaninfra.git
 cd titaninfra
 git checkout open-source
 
-python3.12 -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip
-
-# 安装 TitanInfra 核心依赖。
-python -m pip install -r requirements.txt
-
-# 安装已验证的公开 TorchTitan 运行时。
-git clone https://github.com/pytorch/torchtitan.git ../torchtitan
-git -C ../torchtitan checkout 3f967b109edc0c3653fd5a7c82152636a0cb6cdd
-python -m pip install --no-deps -e ../torchtitan
-
-# 从源码安装 MosaicML Streaming，避开旧版 Transformers<5 元数据限制。
-git clone --depth 1 https://github.com/mosaicml/streaming.git ../streaming
-(cd ../streaming && git fetch --depth 1 origin 1381ca1213fc95b6573efb44e5ec9f85c765ce1c \
-  && git checkout --detach FETCH_HEAD \
-  && python -m pip install --no-build-isolation --no-deps .)
-
-# 安装 TitanInfra，同时避免替换固定引擎。
-python -m pip install --no-deps -e ".[data]"
-python -c "from titaninfra import Trainer, ModelConfig, TrainConfig, StreamConfig; print('OK')"
+# 从此目录执行上方 Elastic Grain 安装步骤。
 ```
 
-依赖分工如下：
-
-- `requirements.txt`：PyTorch 2.15、配置校验、Transformers、TorchData、Parquet 和核心数据运行时。MosaicML Streaming 按上面的步骤从源码安装。
-- `.[data]`：与可编辑安装匹配的 MDS/数据可选依赖，不会替换固定版本的引擎。
-- `requirements-dev.txt`：测试、lint、构建和多模态/Lance fixture；对应的可编辑安装 extras 为 `.[data,dev]`。
-- GPU：请安装适合当前平台的 CUDA 版 PyTorch 2.15，训练前执行 `python -c "import torch; print(torch.cuda.is_available())"` 检查。
-
-开发环境请运行 `python -m pip install -r requirements-dev.txt`，并阅读[开发指南](docs/zh-CN/development.md)。
+开发时在 [Grain 环境](#elastic-grain)中运行 `python -m pip install -e '.[dev]'`。详见[开发指南](docs/zh-CN/development.md)。
 
 ## 标准 Docker 运行环境
 
@@ -403,7 +312,7 @@ docker run --rm --gpus all -it \
   titaninfra:rolling
 ```
 
-容器中的源码位于 `/workspace`，固定引擎位于 `/opt/torchtitan`。数据集、模型
+容器中的源码位于 `/workspace`，引擎构建源码位于 `/opt/torchtitan`，运行时使用兼容 Grain 的引擎 wheel。数据集、模型
 资产和输出目录由你自行挂载，不会复制进镜像。Apple Silicon 上请在
 `docker build` 和 `docker run` 时加上 `--platform=linux/amd64`，因为 NVIDIA
 CUDA/cuDNN 镜像面向 amd64。
@@ -412,7 +321,7 @@ CUDA/cuDNN 镜像面向 amd64。
 
 完整的上游依赖栈见
 [docker/titaninfra-full.Dockerfile](docker/titaninfra-full.Dockerfile)。其中保留
-CUDA 13.2.1/cuDNN、PyTorch 2.15、DeepEP、FlashMLA、vLLM、MosaicML Streaming、
+CUDA 13.2.1/cuDNN、PyTorch 2.16（实验性）、DeepEP、FlashMLA、vLLM、Grain、
 多模态依赖、profiling 工具和运行时检查。根目录 `Dockerfile` 仍是精简标准环境。
 
 ```bash
@@ -424,38 +333,31 @@ docker run --rm --gpus all -it \
 
 源码、模型和数据资产在运行时挂载，不复制进镜像；仓库不发布预构建镜像。
 
-## MDS 与 Message 格式转换 API
+## RecordV1 与 Message 转换
 
-预训练文本转换：
+在已安装 Grain 依赖的仓库根目录，用同一个本地样本核对三个新包。检查每份报告的 `same_content` 和 `same_identity`。详见 [CLI](docs/zh-CN/data.md#recordv1-cli)。
 
-```python
-from titaninfra.data.converter import DataConvertConfig, DataConverter
-
-config = DataConvertConfig(
-    source="/data/raw/pretrain.jsonl",
-    output="/data/mds/general/train",
-    tokenizer_path="/models/Qwen3-8B",
-    tokenizer_name="qwen3",
-    text_key="text",
-    num_shards=16,
-)
-DataConverter(config).convert()
+```bash
+set -e
+src=tests/fixtures/datasets/math_tools_multiturn.jsonl
+out=$(mktemp -d)
+for fmt in jsonl parquet lance; do
+  python -m titaninfra.data.grain_cli convert "$src" "$out/chat.$fmt" --stream-id chat
+  python -m titaninfra.data.grain_cli inspect "$out/chat.$fmt" --baseline "$src" --baseline-stream-id chat --stats
+done
 ```
 
-SFT 消息转换与训练使用同一个原生 encoder，因此 token 统计和运行时 loss mask 共享同一实现：
+使用完整包目录作为 `local`，并匹配流 ID。以下示例为 Lance 输出构造原生消息流。
 
-```python
-from titaninfra.data.converter import convert_messages_to_mds
+```bash
+python - "$out/chat.lance" <<'PYTHON'
+import sys
+from titaninfra import PackStrategy, StreamConfig
 
-convert_messages_to_mds(
-    source="/data/raw/sft.jsonl",
-    output="/data/mds/sft/train",
-    tokenizer_path="/models/Qwen3-8B",
-    tokenizer_name="qwen3",
-    family="qwen3",
-    num_shards=16,
-    overwrite=True,
-)
+stream = StreamConfig(local=sys.argv[1], stream_id="chat", data_type="messages",
+                      repeat=1.0, pack_strategy=PackStrategy.FULL_SAMPLE)
+print(stream.local)
+PYTHON
 ```
 
 ### Message 结构转换
@@ -464,7 +366,7 @@ convert_messages_to_mds(
 训练引擎，原生 family encoder、loss mask、history policy、token 统计和
 packing 共用同一套契约。
 
-在不 tokenize、不写 MDS 的情况下，将 TitanInfra rich blocks 转为 HF
+在不 tokenize、不写数据包 的情况下，将 TitanInfra rich blocks 转为 HF
 messages，或转回 rich IR：
 
 ```python
@@ -473,6 +375,10 @@ from titaninfra.data.sft.message_converter import (
     to_ir_messages,
 )
 
+rich_messages = [
+    {"role": "user", "blocks": [{"type": "text", "text": "2+2?"}]},
+    {"role": "assistant", "blocks": [{"type": "text", "text": "4"}]},
+]
 hf_messages, weights = normalize_to_hf_messages(
     rich_messages,
     system="You are a helpful assistant.",
@@ -482,9 +388,9 @@ rich_messages = to_ir_messages(hf_messages)
 
 `normalize_to_hf_messages` 返回 `(hf_messages, weights)`，并保留 tool
 call/result 和推理字段；`to_ir_messages` 还原为 TitanInfra `blocks`。转换后的
-messages 可交给 `convert_messages_to_mds` 或 `tokenize_sample`。
+messages 可作为样本的 `messages` 字段交给 `tokenize_sample`。
 
-完整的 [MDS/Message API 参考](docs/zh-CN/api.md#mds-格式转换-api)和
+完整的 [RecordV1/Message API 参考](docs/zh-CN/api.md#grain-cli-and-recordv1-api)和
 [Message 系统指南](docs/zh-CN/data.md#message-系统-schema)包含 schema、loss
 weight、history policy、tools、image、校验和端到端用法。
 
@@ -505,7 +411,7 @@ from titaninfra import (
 
 ## 当前范围与未来方向
 
-- **当前可用：** Pretrain、SFT、CPT、原生 RL（同步 GRPO 与 critic-free PPO，单轮或有界多轮环境，on-policy DCP-save 与 age-one 流水线调度，指令遵循与任务 gym——固定 `kimi_k2_7/Kimi-VL-A3B` 支持矩阵，见 [RL 指南](docs/zh-CN/rl.md)）、文本/消息流、MDS 转换、DCP/HF 转换、FSDP2/TP/CP/EP 配置、监控和 checkpoint 恢复。
+- **当前可用：** Pretrain、SFT、CPT、原生 RL（同步 GRPO 与 critic-free PPO，单轮或有界多轮环境，on-policy DCP-save 与 age-one 流水线调度，指令遵循与任务 gym——固定 `kimi_k2_7/Kimi-VL-A3B` 支持矩阵，见 [RL 指南](docs/zh-CN/rl.md)）、文本/消息流、Grain、DCP/HF 转换、FSDP2/TP/CP/EP 配置、监控和 checkpoint 恢复。
 - **模型注册：** Qwen3、Qwen2.5、Llama3、DeepSeek V3/V4、GPT-OSS、Gemma4、Qwen3.5、Kimi-VL 和 Inkling 2 Mini 配置；其他家族可通过 TorchTitan fallback 接入。
 - **当前不包含：** Pipeline Parallelism 不在当前支持范围内。RL 方面：actor-critic PPO（GAE/value model）、多轮 expert replay、prefill/decode 分离、超出有界 age-one 的 policy age，以及支持矩阵以外的模型与优化器，均不在本 release。
 
@@ -518,7 +424,8 @@ from titaninfra import (
 - [Message 系统完整规范](docs/zh-CN/message-system.md)
 - [数据管道与格式](docs/zh-CN/data.md)
 - [训练与完整 recipe](docs/zh-CN/training.md)
-- [原生 RL（GRPO/PPO）指南](docs/zh-CN/rl.md)
+- [离线 Checkpoint 评估](docs/zh-CN/eval.md)
+- [原生 RL（GRPO/PPO）指南](docs/zh-CN/rl.md) · [异步导出 rollout 到 Parquet](docs/zh-CN/rl.md#rollout-parquet)
 - [开发与测试](docs/zh-CN/development.md)
 - [贡献指南](CONTRIBUTING.md)
 - [第三方声明](THIRD_PARTY_NOTICES.md)

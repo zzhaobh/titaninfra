@@ -92,6 +92,7 @@ class NormalizedMessage:
     turn_role: Literal["current", "history", "summary"] = "current"
     name: str | None = None
     tool_call_id: str | None = None
+    user_query: bool | None = None
 
     def __post_init__(self) -> None:
         if not 0.0 <= self.weight <= 1.0:

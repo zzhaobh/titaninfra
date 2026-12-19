@@ -1,6 +1,6 @@
 # TitanInfra
 
-[简体中文](README.zh-CN.md) · **English** · [BSD 3-Clause](LICENSE) · Python 3.12 / PyTorch 2.15 verified
+[简体中文](README.zh-CN.md) · **English** · [BSD 3-Clause](LICENSE) · Install: Python 3.12 / PyTorch 2.16.0
 
 <div align="center">
   <img src="docs/assets/titaninfra-logo.svg" alt="TitanInfra — Full-Stack LM Development" width="440"/>
@@ -20,7 +20,7 @@ through SFT and CPT with one coherent programming model.
 | Goal area | What we provide |
 |---|---|
 | **Distributed data scheduling** | DP-aware sharding, token-aware epoch/step sizing, `proportion`/`repeat`/`choose` mixing, packing, and deterministic resume. |
-| **Data policies** | MDS conversion, exact token statistics, two-layer packing, history/turn policies, optimizer and LR scheduling, and precision controls. |
+| **Data policies** | Local Grain streams, input-token budgets, packing, history policies, optimizer and LR scheduling, and precision control. |
 | **Post-training Message system** | Native family encoders, rich message blocks, loss masks, thinking/effort, tools, history, and mixed Pretrain+SFT streams. |
 | **MoE and parameter visibility** | Expert utilization, imbalance/dead-expert detection, expert-bias lifecycle, and MoE health metrics. |
 | **Model parameter and compute statistics** | Parameter/FLOP estimation, singular-value entropy to observe changes in parameter distributions, MFU/profiling, and operator attribution. |
@@ -40,79 +40,34 @@ format, and monitoring stay identical throughout.
 ┌──────────────┐   DCP    ┌──────────────┐   DCP→HF   ┌──────────────┐
 │ 1. PRETRAIN  │─────────▶│ 2. SFT       │───────────▶│ 3. RL        │
 │ text streams │          │ rich messages│            │ GRPO / PPO   │
-│ MDS packing  │          │ loss masks   │            │ vLLM rollout │
+│ Grain packing│          │ loss masks   │            │ vLLM rollout │
 └──────────────┘          └──────────────┘            └──────────────┘
       └──── unified run logging · metrics export · monitoring · resume ────┘
 ```
 
-```python
-# 1. Pretrain: text streams → DCP checkpoint.
-pretrain = Trainer(model=model, train=train, streams=[pretrain_stream])
-
-# 2. SFT: same model and runtime, warm-started from the pretrain checkpoint.
-sft_train = train.model_copy(
-    update={"resume_from": "/outputs/pretrain/checkpoints/step-100000"}
-)
-sft = Trainer(model=model, train=sft_train, streams=[sft_stream])
-
-# 3. RL: export the SFT weights once, then train GRPO against vLLM rollouts.
-to_hf("/outputs/sft/checkpoints/step-3000", "/exports/sft-hf", model_name="qwen3/8B")
-rl_config = make_kimi_math_config(dump_folder="/outputs/rl", ckpt_subdir="ckpt")
-rl_result = RLTrainer(rl_config, hf_ckpt_path="/exports/sft-hf").run()
-```
-
-Every stage resumes from its own committed checkpoints as well, so a model can
-move pretrain → SFT → RL — and back for another round — without leaving the
-framework.
+Use compatible weights at each transition. Start SFT from the matching pretrained model and resume each stage from its own committed checkpoint. The Kimi RL example uses its own matching HF weights.
 
 ## One API for Pretrain, SFT, and CPT, extended to RL
 
-Our main usability goal is to make training-stage design feel like data design.
-Once the runtime and model assets are ready, you can keep the same
-`ModelConfig`, distributed strategy, optimizer, and checkpoint workflow. Prepare
-the MDS streams, then compose the process you need:
+From the repository root, **prepare data, define streams, run the same API**. The factories below build dense Qwen3-8B recipes with `TrainConfig(data_backend="grain", ...)` and return the model, training settings and `StreamConfig` list. Inspect them before setting local paths and launching training.
 
 ```python
-# 1. Pretrain: one or more text streams.
-pretrain_stream = StreamConfig(
-    local="/data/mds/general/train", tokenizer_name="qwen3",
-    data_type="text", proportion=1.0,
-)
-result = Trainer(model=model, train=train, streams=[pretrain_stream])
+from examples.pretrain import build_config as pretrain
+from examples.sft import build_config as sft
+from examples.api_tour import build_config as cpt
 
-# 2. SFT: native rich messages with the same model/runtime configuration.
-sft_stream = StreamConfig(
-    local="/data/mds/sft/train", tokenizer_name="qwen3",
-    data_type="messages", family="qwen3", proportion=1.0,
-)
-result = Trainer(model=model, train=train, streams=[sft_stream],
-                 hf_ckpt_path="/models/Qwen3-8B")
-
-# 3. CPT: mix the two data types in one run—no framework migration.
-result = Trainer(
-    model=model,
-    train=train,
-    streams=[
-        pretrain_stream.model_copy(update={"proportion": 0.7}),
-        sft_stream.model_copy(update={"proportion": 0.3}),
-    ],
-    hf_ckpt_path="/models/Qwen3-8B",
-)
-
-# 4. RL: the same ModelConfig/TrainConfig plus a typed algorithm recipe.
-from titaninfra.rl import RLTrainer
-from examples.rl.kimi_math import make_kimi_math_config
-
-rl_config = make_kimi_math_config(dump_folder="/outputs/rl", ckpt_subdir="ckpt")
-# rl_config composes the same model/train sections with GRPOConfig, a
-# message-native environment, rubric, rollout, vLLM weights, and schedule.
-result = RLTrainer(rl_config, hf_ckpt_path="/models/Kimi-VL-A3B").run()
+for recipe in (pretrain, sft, cpt):
+    model, train, streams = recipe()
+    print(model.name, train.data_backend, [(s.local, s.data_type) for s in streams])
 ```
 
-That is the core workflow: **prepare data, define streams, run the same API**.
-Moving from Pretrain to SFT, CPT, or RL does not require a different trainer,
-model registry, distributed runtime, or checkpoint format. Initial HF weights
-or a resume checkpoint are still supplied when the recipe requires them.
+Pretrain mixes general and code text at 0.7/0.3 by packed row. SFT uses `repeat=3.0` and `full_sample` with no explicit step count. CPT mixes text and messages at 0.7/0.3 by packed row. Streams inherit the model family when omitted. RL uses its own typed recipe and `RLTrainer` below.
+
+Launch pretraining from the repository root. Either input can be local text records or a complete RecordV1 directory. See the [training guide](docs/en/training.md) for stream IDs.
+
+```bash
+torchrun --standalone --nproc-per-node=4 examples/pretrain.py --data-a /data/general.jsonl --data-b /data/code.parquet --model-dir /models/Qwen3-8B --output /outputs/pretrain-qwen3-8b
+```
 
 ## Native RL: GRPO and PPO on the same runtime
 
@@ -139,10 +94,12 @@ verification (`RESUME_AND_HELDOUT_PASS`). See the [RL guide](docs/en/rl.md) and
 
 ## One Python example: the public API tour
 
-We put the complete, import-safe tour in [examples/api_tour.py](examples/api_tour.py).
-The calls below show how the pieces fit together. Run conversion and training
-only after preparing the input paths; importing the example itself has no
-training or network side effects.
+[API tour](examples/api_tour.py): `python examples/api_tour.py` previews the configuration. Add `--train` to launch CPT. Each input accepts raw records or a complete RecordV1 bundle; see the [training guide](docs/en/training.md) for stream IDs.
+
+```bash
+torchrun --standalone --nproc-per-node=4 examples/api_tour.py --train --text /data/raw/pretrain.jsonl --messages /data/raw/sft.parquet --model-dir /models/Qwen3-8B --output /outputs/cpt-qwen3-8b
+```
+The model list illustrates configuration. [Grain CPT](docs/en/training.md) uses dense Qwen3 Flex with world DP and reads JSONL text and Parquet conversations directly. CPT loads `qwen3/8B` HF weights from `/models/Qwen3-8B`. Set `tokenizer_path` to a compatible fast tokenizer with a valid EOS and a chat template. BOS is optional.
 
 ```python
 from titaninfra import (
@@ -150,67 +107,21 @@ from titaninfra import (
     to_hf, from_hf, download_hf_assets, compare_losses, diagnose_hf_checkpoint,
     get_template, list_templates, register_template, MoEHealthPlugin, MoEBiasSchedule,
 )
-from titaninfra.data.converter import DataConvertConfig, DataConverter, convert_messages_to_mds
 from titaninfra.data.sft.message_converter import normalize_to_hf_messages, to_ir_messages
 from titaninfra.rl import GRPOConfig, PPOConfig, RLConfig, RLResult, RLTrainer
-from examples.api_tour import MODEL_DEFAULTS, MODEL_NAMES
+from examples.api_tour import HF_CHECKPOINT, MODEL_DEFAULTS, MODEL_NAMES, build_config, convert_records
 from examples.rl.kimi_math import make_kimi_math_config
 
 # Define several model families with one shared policy.
 models = {name: ModelConfig(name=name, **MODEL_DEFAULTS) for name in MODEL_NAMES}
 
-# Mixed Pretrain text + SFT messages (CPT), with 70%/30% proportions.
-model = ModelConfig(name="qwen3/debugmodel", **MODEL_DEFAULTS)
-train = TrainConfig(
-    local_batch_size=1,
-    global_batch_size=8,
-    seq_len=4096,
-    steps=1000,
-    optimizer_name="AdamW",
-    lr=3e-4,
-    beta1=0.9,
-    beta2=0.95,
-    eps=1e-8,
-    weight_decay=0.1,
-    optimizer_state_dtype="fp32",
-    min_lr_ratio=0.1,
-    lr_decay_type="cosine",
-    warmup_steps=100,
-    max_grad_norm=1.0,
-)
-streams = [
-    StreamConfig(
-        local="/data/mds/general/train",
-        tokenizer_name="qwen3",
-        data_type="text",
-        proportion=0.7,
-        pack_strategy=PackStrategy.HARD_TRUNCATE,
-    ),
-    StreamConfig(
-        local="/data/mds/sft/train",
-        tokenizer_name="qwen3",
-        data_type="messages",
-        family="qwen3",
-        proportion=0.3,
-        pack_strategy=PackStrategy.FULL_SAMPLE,
-    ),
-]
+model, train, streams = build_config()
 rich_messages = [{"role": "user", "blocks": [{"type": "text", "text": "Hello"}]}]
 
-# MDS conversion for text and rich messages.
-DataConverter(DataConvertConfig(
-    source="/data/raw/pretrain.jsonl", output="/data/mds/general/train",
-    tokenizer_path="/models/Qwen3-8B", tokenizer_name="qwen3", num_shards=16,
-)).convert()
-convert_messages_to_mds(
-    source="/data/raw/sft.jsonl", output="/data/mds/sft/train",
-    tokenizer_path="/models/Qwen3-8B", tokenizer_name="qwen3", family="qwen3",
-)
-
-# Train after MDS and model assets are ready.
-result: TrainResult = Trainer(
-    model=model, train=train, streams=streams, hf_ckpt_path="/models/Qwen3-8B"
-)
+# Optional: create two new RecordV1 bundles in an existing directory and verify readback.
+# reports = convert_records(streams[0].local, streams[1].local, "/exports")
+# assert all(r.same_content and r.same_identity for r in reports)
+result: TrainResult = Trainer(model=model, train=train, streams=streams, hf_ckpt_path=HF_CHECKPOINT, task_name="api-tour-cpt")
 
 # Native RL on the same runtime: typed algorithm configs (GRPOConfig/PPOConfig),
 # message-native environments, NCCL weight sync, and DCP resume. The recipe
@@ -220,6 +131,10 @@ rl_config: RLConfig = make_kimi_math_config(dump_folder="/outputs/rl", ckpt_subd
 rl_result: RLResult = RLTrainer(rl_config, hf_ckpt_path="/models/Kimi-VL-A3B").run()
 
 # Rich blocks <-> Hugging Face message dictionaries.
+rich_messages = [
+    {"role": "user", "blocks": [{"type": "text", "text": "2+2?"}]},
+    {"role": "assistant", "blocks": [{"type": "text", "text": "4"}]},
+]
 hf_messages, weights = normalize_to_hf_messages(rich_messages, system="Be helpful.")
 rich_messages = to_ir_messages(hf_messages)
 
@@ -246,36 +161,11 @@ The full file also includes the exact `TrainConfig`, native `decode_sample` and
 
 ## Elastic data pipeline
 
-“Elastic” describes data composition, sequence packing, shard utilization, and resumable scaling—not automatic cluster resizing.
+Set `StreamConfig.local` to local JSONL, Parquet, Lance or a complete RecordV1 bundle and omit `remote`. Grain reads `text` and `messages` directly. With `add_bos_eos=True`, Qwen3 text streams prepend BOS if defined and append the required EOS once per document. Internal cuts add no markers. Set `False` to omit both.
 
-```text
-JSONL / Parquet
-      │
-      ▼
-DataConverter / convert_messages_to_mds
-      │  MDS shards + stream_stats.json
-      ▼
-Per-stream StreamingDataset
-      │  token-aware epoch sizing + DP-aware sharding
-      ▼
-Packing: hard_truncate / sentence_boundary / full_sample / no_pack
-      │
-      ▼
-Mixing: proportion / repeat / choose
-      │
-      ▼
-Trainer → DCP checkpoints → resume or HF export
-```
+Use `proportion` with explicit steps, or select finite data with `repeat` or `choose`. Grain’s `grain_budget_policy` requires exact real inputs per update by default (`exact`). For message SFT with fixed steps or finite quotas, see the [cumulative budget examples](docs/en/data.md#choose-a-budget-for-your-data). For fixed-step text pretraining, [`grain_end_policy="cycle"`](docs/en/data.md#cycle-text-streams) fills short rows from the same stream’s next pass. Check actual tokenization and packing on the full split. Grain is the only supported training backend.
 
-| Layer | What TitanInfra provides |
-|---|---|
-| **Per-stream conversion** | Balanced MDS shards, exact token counts, `stream_stats.json`, and resumable conversion. |
-| **Two-layer packing** | Offline shard balancing followed by runtime sequence packing with explicit document boundaries. |
-| **Token-aware scheduling** | Epoch sizes and total steps use real token statistics and packing-efficiency estimates. |
-| **Three mixing modes** | `proportion` for token-weighted Pretrain, `repeat` for epoch-based SFT/CPT, and `choose` for exact sample counts. |
-| **DP-aware sharding** | Every data-parallel rank receives a deterministic shard; TP/CP peers share the same DP column. |
-| **Remote + local streams** | MDS can stream from shared storage into per-node local caches. |
-| **Checkpoint continuity** | DCP resume preserves model, optimizer, scheduler, and dataloader state without an HF round trip. |
+**Elastic Grain (experimental).** The planner packs raw records from local JSONL, Parquet or Lance by stream, then assigns whole rows to GPUs. Check the [input budget and GPU placement](docs/en/data.md#elastic-grain-input-budgets) and [how to handle the final batch](docs/en/data.md#elastic-grain-final-batches) before choosing a recipe.
 
 See the [data pipeline guide](docs/en/data.md) for schemas, conversion APIs, packing constraints, and scheduling combinations.
 
@@ -287,8 +177,8 @@ entry point instead of reading the whole tree first.
 | Area | What it does | Main entry points |
 |---|---|---|
 | **Configuration** | Pydantic model, training, and stream configs with explicit algorithm fields. | `titaninfra/config/`, [Configuration reference](docs/en/config.md) |
-| **MDS conversion** | Converts JSONL/Parquet into balanced MDS shards and exact `stream_stats.json`. | `titaninfra/data/converter.py`, `recompute_stats.py`, [Conversion APIs](docs/en/api.md#mds-conversion-apis) |
-| **Runtime data pipeline** | MDS loading, token-aware epoch sizing, packing, mixing, and DP-aware sharding. | `streaming_dataset.py`, `packer.py`, `token_estimator.py` |
+| **Data conversion** | Lossless RecordV1 export, format conversion and source verification across JSONL, Parquet and Lance. | `titaninfra/data/grain_records.py`, `titaninfra/data/grain_cli.py`, [Data guide](docs/en/data.md#recordv1) |
+| **Runtime data pipeline** | Grain local reads, elastic token budgets, packing and DP/CP scheduling with FULL checkpoint recovery. | `grain_loader.py`, `elastic_plan.py`, `titaninfra/engine/grain.py` |
 | **Message system** | Training-native rich blocks, loss masks, history policy, thinking/effort, tools, and HF/IR conversion. | `data/schema.py`, `sft/dispatch.py`, `sft/message_converter.py`, [Message specification](docs/en/message-system.md) |
 | **Multimodal data** | Lance/image decoding, patch/token estimation, image decode pooling, and multimodal collation. | `titaninfra/data/multimodal/` |
 | **Training engine** | One engine for Pretrain, SFT, and CPT with shared model, optimizer, checkpoint, and data-loader setup. | `titaninfra/trainer.py`, `engine/pretrain.py`, `engine/train_step.py` |
@@ -340,8 +230,8 @@ run needs the referenced data/model assets (and GPUs for RL).
 
 | Recipe | Data and schedule | Run |
 |---|---|---|
-| [Pretrain](examples/pretrain.py) | Two text MDS streams, `proportion=0.7/0.3`, hard truncation, 100K steps, bf16 compute with fp32 master/state. | `python examples/pretrain.py` |
-| [SFT](examples/sft.py) | Native Qwen3 message encoding, `repeat=3.0`, full-sample packing, three epochs, fp32 master/state. | `python examples/sft.py` |
+| [Pretrain](examples/pretrain.py) | Grain reads raw JSONL and Parquet text, `proportion=0.7/0.3` by packed row, hard truncation, 100K steps, bf16 compute with fp32 master/state. See [tokenizer requirements](docs/en/training.md#2-complete-pretrain-recipe). | `python examples/pretrain.py` |
+| [SFT](examples/sft.py) | Grain reads local Qwen3 JSONL conversations, `repeat=3.0`, full-sample packing, three epochs, fp32 master/state. [Check the strict budget](docs/en/training.md#3-complete-sft-recipe). | `python examples/sft.py` |
 | [Math GRPO](examples/rl/kimi_math.py) | Pinned GSM8K train split, 2-sample groups, token-mean GRPO, vLLM NCCL weight sync, 2 updates. | `RLTrainer(make_kimi_math_config(...)).run()` |
 | [OpenMath GRPO 16×16](examples/rl/kimi_openmath16.py) | Fixed-batch 16 prompts × 16 samples, static-disjoint or co-located sleep placement, fixed held-out evaluation. | `RLTrainer(make_kimi_openmath16_config(...)).run()` |
 | [PPO](examples/rl/kimi_ppo.py) / [actor-critic PPO](examples/rl/kimi_ppo_critic.py) | Critic-free PPO, or the shared value head with token-level GAE. | `RLTrainer(make_kimi_ppo_config(...)).run()`<br>`RLTrainer(make_kimi_ppo_critic_config(...)).run()` |
@@ -355,47 +245,62 @@ Replace the neutral `/data/...`, `/models/...`, and `/outputs/...` paths first. 
 
 ## Installation
 
-For the Ascend NPU platform, follow the [experimental deployment guide](docs/en/ascend.md).
+### Elastic Grain
+
+For `data_backend="grain"`, see [RecordV1](docs/en/data.md#recordv1), [local image references](docs/en/data.md#recordv1-image-references) and [static RL tasks](docs/en/rl.md#recordv1-rl).
+
+**Kimi-VL-A3B-Thinking-2506 CPU data check.** From the repository root in a Grain test environment, point this command at a trusted local directory containing `tiktoken.model`, `tokenizer_config.json` and `tokenization_moonshot.py` (loaded as Python code). It checks JSONL, Parquet and Lance conversion, text-only messages and lower-level GrainLoader resume for text and interleaved PNG pretraining (`image_refs` bundles). Grain accepts one user turn with inline Base64 PNG images and a text assistant reply. The standalone Kimi encoder remains text-only. Official pixel preprocessing parity and Kimi model training require separate validation.
+
+[Thinking-2506](https://huggingface.co/moonshotai/Kimi-VL-A3B-Thinking-2506/tree/aa1730989e7558695b44ee493623e03bd325a994) For single-turn Grain data checks use `family="kimi_vl_thinking_2506"` and `full_sample`. Manual masking and an empty `message_mask` are the defaults. Use `message_mask={"type_overrides": {"thinking": 0.25}}` for optional thinking before text. Legacy `thinking_scale` is an alternative. Explicit `auto` or combining the two settings is rejected.
+
+```bash
+KIMI_VL_TOKENIZER_DIR=/path/to/Kimi-VL-A3B-Thinking-2506 HF_HUB_OFFLINE=1 CUDA_VISIBLE_DEVICES='' python -m pytest -q tests/test_grain_kimi_pipeline.py
+```
+
+`data_backend="grain"` is the default and only supported training backend. The standard Grain path uses dense Qwen3 or Qwen2.5 with Flex and world DP. See [Grain training layouts and validation scope](docs/en/training.md#grain-cp-sft) for two-rank Qwen3-30B-A3B text pretraining and four experimental CP SFT configurations. Start in the repository root with a separate environment (Python ≥3.11, recommended 3.12, PyTorch 2.16.0). Upstream pins Grain 0.2.18. The script checks the commit and dependency hashes, changes only that pin to 0.2.19 and marks the version `0.2.2+titaninfra.grain019` in a temporary archive. Keep old engine paths off `PYTHONPATH`. Installation needs network access for Git dependencies.
+
+On Debian/Ubuntu, install the matching `python3.12-venv` package before creating the virtual environment so `ensurepip` is available.
+
+```bash
+python3.12 -m venv .venv-grain
+source .venv-grain/bin/activate
+python -m pip install --upgrade pip
+# Linux CUDA 13.2 only: if your mirror lacks this version, uncomment the next line to install from the official PyTorch index first.
+# python -m pip install --index-url https://download.pytorch.org/whl/cu132 torch==2.16.0
+work=$(mktemp -d)
+git init "$work/engine"
+git -C "$work/engine" fetch --depth 1 https://github.com/pytorch/torchtitan.git 3f967b109edc0c3653fd5a7c82152636a0cb6cdd
+git -C "$work/engine" checkout --detach FETCH_HEAD
+bash scripts/build_grain_engine.sh "$work/engine" "$work/wheels"
+python -m pip install "$work"/wheels/torchtitan-*.whl -e '.[train]'
+python -m pip check
+bash scripts/verify_install.sh --quick
+(cd "$work" && python -c "from importlib.metadata import version; from titaninfra.engine.pretrain import check_grain_runtime; check_grain_runtime(); import grain, lance, pyarrow, torchtitan.trainer, titaninfra.engine.grain, titaninfra.data.grain_loader; assert grain.__version__ == '0.2.19' and version('torchtitan') == '0.2.2+titaninfra.grain019'; print(grain.__file__, torchtitan.__file__, titaninfra.engine.grain.__file__, titaninfra.data.grain_loader.__file__)")
+python tests/fixtures/tokenizers/download_all.py qwen3
+```
+
+With the adapted engine installed, `--quick` checks core and `train` requirements from the installed distribution metadata. `pip check` alone can miss optional dependency conflicts.
+
+Continue with [four-GPU SFT and text pretraining](docs/en/data.md#elastic-grain-input-budgets) and [recovery](docs/en/training.md#grain-dcp).
+
+### Data bundles and environment
+
+Prepare training inputs from JSONL, Parquet or Lance records with `python -m titaninfra.data.grain_cli convert SOURCE BUNDLE --dst-format parquet --stream-id NAME`. For the Ascend NPU platform, follow the [experimental deployment guide](docs/en/ascend.md).
 It covers the required compatibility patches and a two-step training check on two NPUs with synthetic data.
 
-The verified training environment is **Python 3.12 + PyTorch 2.15**. We develop TitanInfra on a rolling basis: `open-source` is our public development branch, so pin both its commit and the TorchTitan revision below for reproducible CPU/GPU runs. The README, recipes, and API reference in the same commit are the source of truth.
+Earlier GPU training and resume tests used PyTorch 2.15.0+cu132 and Transformers 5.20.2. Current installs pin PyTorch 2.16.0 and Transformers 5.25.1. Training and resume on these versions require separate validation. We develop TitanInfra on a rolling basis: `open-source` is our public development branch, so pin both its commit and the TorchTitan revision above for reproducible CPU/GPU runs. The README, recipes, and API reference in the same commit are the source of truth.
+
+Root Dockerfile target: CUDA 13.2.2 / PyTorch 2.16.0+cu132 / Transformers 5.25.1 / vLLM 0.35.0 (vLLM built from source against the installed PyTorch).
 
 ```bash
 git clone https://github.com/zzhaobh/titaninfra.git
 cd titaninfra
 git checkout open-source
 
-python3.12 -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip
-
-# Install TitanInfra's core dependencies.
-python -m pip install -r requirements.txt
-
-# Install the verified public TorchTitan runtime.
-git clone https://github.com/pytorch/torchtitan.git ../torchtitan
-git -C ../torchtitan checkout 3f967b109edc0c3653fd5a7c82152636a0cb6cdd
-python -m pip install --no-deps -e ../torchtitan
-
-# Install MosaicML Streaming from source, avoiding its legacy Transformers<5 cap.
-git clone --depth 1 https://github.com/mosaicml/streaming.git ../streaming
-(cd ../streaming && git fetch --depth 1 origin 1381ca1213fc95b6573efb44e5ec9f85c765ce1c \
-  && git checkout --detach FETCH_HEAD \
-  && python -m pip install --no-build-isolation --no-deps .)
-
-# Install TitanInfra without replacing the pinned engine.
-python -m pip install --no-deps -e ".[data]"
-python -c "from titaninfra import Trainer, ModelConfig, TrainConfig, StreamConfig; print('OK')"
+# Follow the Elastic Grain steps above from this directory.
 ```
 
-Dependency responsibilities:
-
-- `requirements.txt`: PyTorch 2.15, configuration/validation, Transformers, TorchData, Parquet, and the core data runtime. MosaicML Streaming is installed from source as shown above.
-- `.[data]`: the matching MDS/data optional dependencies for an editable install without replacing the pinned engine.
-- `requirements-dev.txt`: test, lint, packaging, and multimodal/Lance fixtures; use `.[data,dev]` for the equivalent editable-install extras.
-- GPU: install the CUDA-enabled PyTorch 2.15 build appropriate for your platform, then check `python -c "import torch; print(torch.cuda.is_available())"` before training.
-
-For development, use `python -m pip install -r requirements-dev.txt` and see the [development guide](docs/en/development.md).
+For development, install `python -m pip install -e '.[dev]'` in the [Grain environment](#elastic-grain). See the [development guide](docs/en/development.md).
 
 ## Standard Docker runtime
 
@@ -418,7 +323,7 @@ docker run --rm --gpus all -it \
 ```
 
 The container uses `/workspace` for the source tree and `/opt/torchtitan` for the
-pinned engine. Mount your own datasets, model assets, and output directories;
+pinned build source. The runtime uses the Grain-compatible engine wheel. Mount your own datasets, model assets, and output directories;
 they are not copied into the image. On Apple Silicon, add
 `--platform=linux/amd64` to `docker build` and `docker run` because NVIDIA's
 CUDA/cuDNN images target amd64.
@@ -427,8 +332,8 @@ CUDA/cuDNN images target amd64.
 
 For the complete upstream dependency stack, use
 [docker/titaninfra-full.Dockerfile](docker/titaninfra-full.Dockerfile). It keeps
-the full CUDA 13.2.1/cuDNN environment: PyTorch 2.15, DeepEP, FlashMLA, vLLM,
-MosaicML Streaming, multimodal libraries, profiling tools, and runtime checks.
+the full CUDA 13.2.1/cuDNN environment: PyTorch 2.16 (experimental), DeepEP, FlashMLA, vLLM,
+Grain, multimodal libraries, profiling tools, and runtime checks.
 The root `Dockerfile` remains the smaller standard environment.
 
 ```bash
@@ -441,38 +346,31 @@ docker run --rm --gpus all -it \
 Mount the source checkout and model/data assets at runtime; they are not copied
 into the image. No prebuilt image is published by this repository.
 
-## MDS and Message conversion APIs
+## RecordV1 and Message conversion
 
-Pretrain text conversion:
+From the repository root with Grain dependencies installed, compare three new bundles against the same local fixture. Check `same_content` and `same_identity` in each report. See the [CLI](docs/en/data.md#recordv1-cli).
 
-```python
-from titaninfra.data.converter import DataConvertConfig, DataConverter
-
-config = DataConvertConfig(
-    source="/data/raw/pretrain.jsonl",
-    output="/data/mds/general/train",
-    tokenizer_path="/models/Qwen3-8B",
-    tokenizer_name="qwen3",
-    text_key="text",
-    num_shards=16,
-)
-DataConverter(config).convert()
+```bash
+set -e
+src=tests/fixtures/datasets/math_tools_multiturn.jsonl
+out=$(mktemp -d)
+for fmt in jsonl parquet lance; do
+  python -m titaninfra.data.grain_cli convert "$src" "$out/chat.$fmt" --stream-id chat
+  python -m titaninfra.data.grain_cli inspect "$out/chat.$fmt" --baseline "$src" --baseline-stream-id chat --stats
+done
 ```
 
-SFT message conversion uses the same native encoder as training, so token counts and runtime loss masks share one implementation:
+For a bundle, point `local` at the whole directory and match its stream ID. This example constructs a native message stream for the Lance output.
 
-```python
-from titaninfra.data.converter import convert_messages_to_mds
+```bash
+python - "$out/chat.lance" <<'PYTHON'
+import sys
+from titaninfra import PackStrategy, StreamConfig
 
-convert_messages_to_mds(
-    source="/data/raw/sft.jsonl",
-    output="/data/mds/sft/train",
-    tokenizer_path="/models/Qwen3-8B",
-    tokenizer_name="qwen3",
-    family="qwen3",
-    num_shards=16,
-    overwrite=True,
-)
+stream = StreamConfig(local=sys.argv[1], stream_id="chat", data_type="messages",
+                      repeat=1.0, pack_strategy=PackStrategy.FULL_SAMPLE)
+print(stream.local)
+PYTHON
 ```
 
 ### Message structure conversion
@@ -482,7 +380,7 @@ family encoders, loss masks, history policy, token statistics, and packing share
 one contract from raw messages to the training engine.
 
 Convert rich TitanInfra blocks to Hugging Face messages, or back to the rich IR,
-without tokenizing or writing MDS:
+without tokenizing or writing bundles:
 
 ```python
 from titaninfra.data.sft.message_converter import (
@@ -490,6 +388,10 @@ from titaninfra.data.sft.message_converter import (
     to_ir_messages,
 )
 
+rich_messages = [
+    {"role": "user", "blocks": [{"type": "text", "text": "2+2?"}]},
+    {"role": "assistant", "blocks": [{"type": "text", "text": "4"}]},
+]
 hf_messages, weights = normalize_to_hf_messages(
     rich_messages,
     system="You are a helpful assistant.",
@@ -499,10 +401,9 @@ rich_messages = to_ir_messages(hf_messages)
 
 `normalize_to_hf_messages` returns `(hf_messages, weights)` and preserves tool
 calls/results and reasoning fields. `to_ir_messages` restores TitanInfra
-`blocks`. The resulting messages can be passed to `convert_messages_to_mds` or
-`tokenize_sample`.
+`blocks`. The resulting messages can be passed to `tokenize_sample` in a `messages` sample.
 
-See the complete [MDS/message API reference](docs/en/api.md#mds-conversion-apis)
+See the complete [RecordV1/message API reference](docs/en/api.md#grain-cli-and-recordv1-api)
 and [Message system guide](docs/en/data.md#message-system-schema) for schemas,
 loss weights, history policy, tools, images, validation, and end-to-end usage.
 
@@ -523,7 +424,7 @@ from titaninfra import (
 
 ## Current scope and future direction
 
-- **Available:** Pretrain, SFT, CPT, native RL (synchronous GRPO and critic-free PPO with single-turn or bounded multi-turn environments, on-policy DCP-save and age-one pipeline schedules, instruction-following and task gyms — pinned `kimi_k2_7/Kimi-VL-A3B` matrix, see the [RL guide](docs/en/rl.md)), text/message streams, MDS conversion, DCP/HF conversion, FSDP2/TP/CP/EP configurations, monitoring, and checkpoint resume.
+- **Available:** Pretrain, SFT, CPT, native RL (synchronous GRPO and critic-free PPO with single-turn or bounded multi-turn environments, on-policy DCP-save and age-one pipeline schedules, instruction-following and task gyms — pinned `kimi_k2_7/Kimi-VL-A3B` matrix, see the [RL guide](docs/en/rl.md)), text/message streams, Grain, DCP/HF conversion, FSDP2/TP/CP/EP configurations, monitoring, and checkpoint resume.
 - **Model registry:** Qwen3, Qwen2.5, Llama3, DeepSeek V3/V4, GPT-OSS, Gemma4, Qwen3.5, Kimi-VL, and Inkling 2 Mini configurations, with TorchTitan fallback for additional families.
 - **Not in this release:** Pipeline Parallelism is outside the current supported scope. For RL: actor-critic PPO (GAE/value models), multi-turn expert replay, prefill/decode disaggregation, policy age beyond the bounded age-one schedule, and models or optimizers outside the RL support matrix are not included.
 
@@ -536,7 +437,8 @@ from titaninfra import (
 - [Message system specification](docs/en/message-system.md)
 - [Data pipeline and formats](docs/en/data.md)
 - [Training and complete recipes](docs/en/training.md)
-- [Native RL (GRPO/PPO) guide](docs/en/rl.md)
+- [Offline checkpoint evaluation](docs/en/eval.md)
+- [Native RL (GRPO/PPO) guide](docs/en/rl.md) · [Export rollouts asynchronously to Parquet](docs/en/rl.md#rollout-parquet)
 - [Development and testing](docs/en/development.md)
 - [Contribution guide](CONTRIBUTING.md)
 - [Third-party notices](THIRD_PARTY_NOTICES.md)

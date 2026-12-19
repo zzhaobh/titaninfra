@@ -18,9 +18,9 @@ streams use the same scheduling and packing interfaces:
 
 ```python
 streams = [
-    StreamConfig(local="/data/mds/general/train", tokenizer_name="qwen3",
+    StreamConfig(local="/data/general.jsonl", tokenizer_name="qwen3",
                  data_type="text", proportion=0.7),
-    StreamConfig(local="/data/mds/sft/train", tokenizer_name="qwen3",
+    StreamConfig(local="/data/sft.parquet", tokenizer_name="qwen3",
                  data_type="messages", family="qwen3", proportion=0.3),
 ]
 result = Trainer(model=model, train=train, streams=streams)
@@ -44,70 +44,32 @@ publishing, and committed-barrier checkpoints are described in the
 ## End-to-end path
 
 ```text
-Raw JSONL / JSON / Parquet
-  → MDS conversion and native token statistics
-  → per-stream StreamingDataset
-  → per-stream PackedStream
-  → StreamMixer
-  → TorchTitan training engine
-  → DCP checkpoint
-  → optional Hugging Face export
+JSONL / Parquet / Lance → optional RecordV1 bundle → Grain indexed source
+  → per-stream Grain packing → elastic planner / mixer
+  → TorchTitan training engine → DCP checkpoint
 ```
-
-The same path handles text, rich messages, and multimodal inputs. The data
-pipeline owns conversion, token statistics, packing, mixing, DP sharding, and
-resume; the model and optimizer consume the resulting token stream.
 
 ## Elastic data pipeline
 
-### Conversion and statistics
+### Indexed input and packing
 
-`DataConverter` handles text records. `convert_messages_to_mds` handles rich
-messages through the same native encoder used at training time. Both produce
-balanced MDS shards, `index.json`, and `stream_stats.json`.
+Grain indexes raw records or reads a complete [RecordV1 bundle](data.md#recordv1).
+The tokenizer and native message encoder turn source records into documents.
+Each stream packs its own rows, preserving document boundaries for masking.
+Continuous text can use `HARD_TRUNCATE`; messages default to `FULL_SAMPLE`.
 
-`stream_stats.json` records the sample count, total and average token counts,
-and coarse/fine token-length histograms per tokenizer. These statistics are the
-input to token-aware scheduling rather than an informational side file.
+### Mixing and scheduling
 
-Conversion is resumable and validated. Existing outputs are not silently
-overwritten, and message conversion requires an explicit native `family` so the
-statistics match runtime encoding.
+`proportion` weights packed rows for an explicit number of steps. With finite
+`choose` or `repeat` quotas, Grain plans updates from selected records after
+packing. Each row contributes its shifted length to the real input budget.
+The default `exact` policy requires whole rows to meet each target. See
+[input budgets and end policies](data.md#elastic-grain-input-budgets).
 
-### Two-layer packing
-
-1. Offline conversion distributes records across shards using token counts.
-2. Runtime packing combines documents into `seq_len` sequences.
-
-Available strategies are:
-
-| Strategy | Behavior |
-|---|---|
-| `HARD_TRUNCATE` | Fixed-length text windows with high utilization. |
-| `SENTENCE_BOUNDARY` | Prefer sentence boundaries when cutting text. |
-| `FULL_SAMPLE` | Preserve complete messages where possible; the normal SFT choice. |
-| `NO_PACK` | One sample per sequence for specialized experiments. |
-
-Message streams reject `HARD_TRUNCATE` because it can split protocol and loss-mask
-boundaries. `positions == 0` marks a document start and drives document-aware
-attention masks; BOS/EOS tokens are not used as the boundary oracle.
-
-### Mixing and epoch sizing
-
-All streams in one run use one mixing mode:
-
-- `proportion`: token-weighted sampling with explicit `TrainConfig.steps`;
-- `repeat`: per-stream repeat factors with derived total steps;
-- `choose`: exact sample counts with derived total steps.
-
-The estimator uses average tokens, fine length histograms, packing efficiency,
-local/global batch sizes, gradient accumulation, sequence length, and DP world
-size. `epoch_size_margin` protects against packing tails and shard imbalance.
-Every rank computes the same epoch sizing from the same statistics, preventing
-divergent iteration lengths and collective deadlocks.
-
-See [Message system specification](message-system.md) and [Configuration reference](config.md) for the
-exact controls.
+The planner separates logical row order from physical placement. Workers
+reconstruct assigned rows and the engine verifies per-rank input and label
+counts. Only acknowledged updates advance the committed cursor. A full
+[Grain checkpoint](training.md#grain-dcp) preserves the plan and progress.
 
 ## Message system for training
 
@@ -197,21 +159,13 @@ The device mesh constrains the degrees. Data parallelism for the loader is:
 dp_world_size = dp_replicate × dp_shard
 ```
 
-MosaicML's rank/world-size view is mapped to that DP grid so TP/CP peers in the
-same DP column receive identical samples. This avoids input/label mismatches and
-keeps collective operations aligned.
+Grain distributes stripes of packed rows across DP ranks, balancing token and
+compute costs. Empty slots use dummy rows with zero real inputs and labels.
+In supported CP layouts, peers share a DP assignment.
 
-Batch semantics are:
-
-```text
-gradient_accumulation_steps =
-    global_batch_size / (local_batch_size × dp_world_size)
-tokens_per_step = global_batch_size × seq_len
-```
-
-Packing means a batch item is a `seq_len` token window, not necessarily one raw
-document. Token-based scheduling therefore measures actual token consumption
-instead of estimating steps from file counts.
+The target is `global_batch_size × seq_len` real inputs per update. With
+`global_batch_size=-1`, the initial DP degree times `local_batch_size` sets
+the batch size. The number of microbatches depends on row placement.
 
 ## Custom kernels and optimizers
 
@@ -242,7 +196,6 @@ Available mechanisms include:
 
 - family-declared expert-bias updates and optional auxiliary loss;
 - `MoEBiasSchedule` for HF cold-start calibration and optional late freezing;
-- `freeze_params=["router"]` to preserve pretrained routing during SFT;
 - `MoEHealthPlugin` for utilization CV, min/max load, imbalance ratio, and a
   sliding-window dead-expert ratio;
 - optional EP-global metric reduction and WandB reporting.

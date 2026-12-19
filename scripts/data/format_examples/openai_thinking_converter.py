@@ -4,14 +4,7 @@ Assistant thinking content becomes a ThinkingBlock without the tags, and the
 remaining answer becomes a TextBlock. The default thinking loss weight is 0.5.
 
 Example:
-    convert_messages_to_mds(
-        source="/data/distill.jsonl",
-        output="/data/distill/mds/train",
-        tokenizer_path="/models/Qwen3-8B",
-        family="qwen3",
-        message_converter_fn=convert_openai_thinking,
-        num_shards=16,
-    )
+    python scripts/data/prepare_sft.py --input raw.jsonl --output chat.parquet --format openai-thinking
 """
 
 import re

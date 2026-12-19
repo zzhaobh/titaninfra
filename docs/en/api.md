@@ -4,6 +4,10 @@
 
 We provide a unified API for data conversion, model configuration, training, and checkpoint management. Pretrain, SFT, and CPT share `Trainer`. Native RL (GRPO and critic-free PPO, 1.3.0; actor-critic PPO, 1.4.0) is a separate public API under `titaninfra.rl` — see the [RL guide](rl.md).
 
+**Grain** is the default and only `TrainConfig.data_backend`. After [installation](../../README.md#elastic-grain), pass [indexed streams](data.md#elastic-grain-input-budgets) to `Trainer`: text for pretraining, messages for SFT or both for CPT. See [supported layouts](training.md#grain-dcp).
+
+[Grain CPT](../../examples/api_tour.py) reads JSONL and Parquet directly. Optional `convert_records(text, messages, output)` uses `read`, `write`, `convert` and `inspect` to export and compare two [RecordV1 bundles](data.md#recordv1). Use new destinations under an existing parent. `name` and `tokenization.name` are optional; the library manages digests. The stream IDs are `text` and `messages`. Export fails on a content or identity mismatch against the original stream. To use the bundles, change only each `local` to the full `text.parquet` or `messages.jsonl` directory, respectively.
+
 ## Root exports
 
 ```python
@@ -54,11 +58,11 @@ Frequently used optional fields include `ckpt_interval`, `keep_latest_k`, `resum
 
 ## StreamConfig
 
-Each stream independently declares its MDS source, tokenizer, data type, packing, and mixing mode.
+Each stream independently declares its Grain source, tokenizer, data type, packing, and mixing mode.
 
 ```python
 StreamConfig(
-    local="/data/mds/general/train",
+    local="/data/general.jsonl",
     tokenizer_name="qwen3",
     data_type="text",
     proportion=0.7,
@@ -66,19 +70,12 @@ StreamConfig(
 )
 ```
 
-Required fields:
-
-- `local`: local MDS directory or cache directory.
-- `tokenizer_name`: key matching the conversion-time `stream_stats.json` entry.
-
-Important fields:
-
+- `local` (required): a local source or complete bundle; with `remote`, a dedicated writable cache directory.
+- `tokenizer_name` and `family`: optional; must match the model family when set. `TrainConfig.tokenizer_path` supplies the assets.
 - `data_type`: `"text"` (default) or `"messages"`.
-- `family`: required for native message encoding; supported values include `qwen3`, `qwen2_5`, `llama3`, `deepseek_v3`, `deepseek_v4`, `gpt_oss`, and `gemma4`.
-- `remote`: optional remote MDS source used with `local` as a node-local cache.
+- `remote`: optional remote Parquet or Lance source.
 - `pack_strategy`: `HARD_TRUNCATE`, `SENTENCE_BOUNDARY`, `FULL_SAMPLE`, or `NO_PACK`.
 - `proportion`, `repeat`, `choose`: mutually exclusive mixing controls. All streams in one run must use the same mode.
-- `epoch_size_margin`: safety margin for token-length variance and packing tails.
 - `history_policy`: optional per-block-type history `keep`/`drop`/family-supported `summarize` and `keep_last_n`; configured on the stream, not the sample. `insert_summary=True` replaces history with supplied summary blocks and is mutually exclusive with `keep_last_n`.
 - `add_bos_eos`: text-only runtime option; do not explicitly set it to `True` for message streams.
 
@@ -194,98 +191,39 @@ from_hf(
 - `MoEHealthPlugin` exposes MoE expert-utilization monitoring hooks.
 - `MoEBiasSchedule(calibration_steps=0, calibration_multiplier=50.0, freeze_after=None)` configures expert-bias calibration and optional late freezing.
 
-## MDS conversion APIs
+## Grain CLI and RecordV1 API
 
-After installing `requirements.txt` and the pinned TorchTitan engine, install
-MosaicML Streaming from source (`python -m pip install --no-build-isolation --no-deps .`),
-then run `python -m pip install --no-deps -e ".[data]"`.
+The CLI and Python API accept local JSONL, Parquet, Lance and RecordV1 bundles. Choose `jsonl`, `parquet` or `lance` for `--dst-format`. Use new destination directories.
 
-### `DataConvertConfig` and `DataConverter`
-
-```python
-from titaninfra.data.converter import DataConvertConfig, DataConverter
-
-config = DataConvertConfig(
-    source="/data/raw/pretrain.jsonl",       # required: file or directory
-    output="/data/mds/general/train",        # required
-    tokenizer_path="/models/Qwen3-8B",
-    tokenizer_name="qwen3",                 # must match StreamConfig
-    text_key="text",
-    add_bos=True,
-    add_eos=True,
-    num_shards=16,
-    num_workers=4,
-    checkpoint_interval=50,
-    resume=True,
-    overwrite=False,
-)
-stats = DataConverter(config).convert()
+```bash
+python -m titaninfra.data.grain_cli read chat.jsonl --start 0 --count 2 --preview-chars 80
+python -m titaninfra.data.grain_cli write chat.jsonl chat-copy --dst-format jsonl
+python -m titaninfra.data.grain_cli convert chat.jsonl chat-bundle --dst-format parquet --check-messages --stream-id chat
+python -m titaninfra.data.grain_cli inspect chat-bundle --stats --baseline chat.jsonl --baseline-stream-id chat
 ```
 
-Required fields are `source` and `output`. `tokenizer_path` and
-`tokenizer_name` are strongly recommended for Pretrain so `stream_stats.json`
-contains exact token statistics. Important optional fields:
-
-| Group | Fields |
-|---|---|
-| Input selection | `file_format`, `columns`, `field_mapping`, `text_key`, `row_filter` |
-| Output/schema | `output_format="mds"`, `mds_columns`, `compression`, `size_limit`, `hashes`, `keep_local` |
-| Tokenization | `add_bos=True`, `add_eos=True`, `store_token_count=False`, `num_tokenizer_workers` |
-| Parallelism | `num_shards=16`, `num_workers=4`, `max_workers`, `batch_size=1000`, `retry=2`, `preload` |
-| Resume/safety | `checkpoint_interval`, `resume=False`, `overwrite=False`, `validate_after_convert=True`, `validate_sample_ratio=0.01`, `validate_min_samples=2` |
-| Stream metadata | `stream_id`, `stream_type="pretrain"`, `family` for message-aware conversion |
-
-`convert() -> dict[str, Any]` returns aggregate statistics and writes balanced
-MDS shards, `index.json`, and `stream_stats.json`. Existing output is not
-silently overwritten. Remote output paths may be used according to `OutputPath`;
-`keep_local` controls whether the local copy is retained.
-
-### `convert_messages_to_mds`
+`read` previews records from a zero-based offset. `write` exports the complete source. `convert --check-messages` checks nonempty Qwen3-compatible message structure before export. `inspect --stats` counts raw content; `--baseline` compares ordered content and origin across formats (exit 1 on mismatch).
 
 ```python
-from titaninfra.data.converter import convert_messages_to_mds
+from titaninfra.data.grain_records import read, write, convert, inspect
 
-stats = convert_messages_to_mds(
-    source="/data/raw/sft.jsonl",
-    output="/data/mds/sft/train",
-    tokenizer_path="/models/Qwen3-8B",
-    tokenizer_name="qwen3",
-    family="qwen3",
-    messages_key="messages",
-    stream_id="instruction_v1",
-    num_shards=16,
-    num_workers=4,
-    checkpoint_interval=50,
-    resume=True,
-    overwrite=False,
-)
+rows = read("chat.jsonl", stream_id="chat")
+write(rows, "chat-lance", format="lance")
+convert("chat.jsonl", "chat-parquet", dst_format="parquet", stream_id="chat",
+        name="chat", tokenization={"name": "qwen3"})
+report = inspect("chat-parquet", baseline=rows, stats=True)
+assert report.same_content and report.same_identity
 ```
 
-`source`, `output`, `tokenizer_path`, and `family` are required. `family` must
-name the native SFT encoder used by training; this is what makes token counts,
-protocol markers, and loss masks consistent between conversion and runtime.
-`tokenizer_name` is inferred from the tokenizer directory when omitted, but set
-it explicitly so it matches `StreamConfig.tokenizer_name`.
-
-Additional parameters are `num_tokenizer_workers`, `batch_size=1000`,
-`queue_size=4096`, `row_filter`, `preload`, `compression`,
-`message_converter_fn`, `size_limit="256MB"`, `resolution_policy`, and
-`spatial_merge_size`. `message_converter_fn(record) -> record` can normalize a
-source-specific schema before native tokenization. Resume uses
-`checkpoint_interval` plus `resume=True`; do not combine overwrite semantics
-with resume accidentally.
-
-The MDS columns are `messages`, `stream_id`, `token_count`, `loss_config`,
-`system`, and `tools`. The returned dictionary contains sample/token/shard
-statistics; the same values are persisted in `stream_stats.json`.
+`read` returns indexed records. `write` reads back the bundle before publishing it; `convert` combines reading and writing. `name` and `tokenization` are optional labels, not strict tokenizer fingerprints.
 
 ## Message-format conversion APIs
 
-For the complete schema, loss/history rules, capability matrix, MDS contract,
+For the complete schema, loss/history rules, capability matrix, RecordV1 contract,
 and native encoding pipeline, see the [Message system specification](message-system.md).
 
 These functions live in `titaninfra.data.sft.message_converter`. They convert
-message structure only; they do not tokenize or write MDS.
+message structure only; they do not tokenize or write RecordV1.
 
 ### `normalize_to_hf_messages`
 
@@ -317,7 +255,7 @@ Converts HF or loose message dictionaries back to TitanInfra `blocks` IR.
 Existing IR messages are preserved. HF `tool_calls`, `tool_call_id`,
 `reasoning_content`, and text content are converted into the corresponding rich
 blocks. The result can be embedded in the `messages` field of an SFT sample and
-passed to `convert_messages_to_mds` or `tokenize_sample`.
+passed to `tokenize_sample`.
 
 For the full schema, block table, loss-weight cascade, history policy, and a
 complete tool-loop example, see [Message system and data formats](data.md#message-system-schema).

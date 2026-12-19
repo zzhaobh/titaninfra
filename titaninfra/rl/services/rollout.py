@@ -86,6 +86,7 @@ import logging
 import time
 from typing import Any
 
+from titaninfra.config.message_mask import MessageMaskConfig
 from titaninfra.monitoring.resources import observed
 from titaninfra.rl.config import MessageEnvironmentConfig
 from titaninfra.rl.environments.function import FunctionEnvConfig, run_function_rollout
@@ -156,9 +157,13 @@ class RolloutService:
         max_concurrent_rollouts: int | None = None,
         *,
         max_prompt_tokens: int | None = None,
+        block_metrics: bool = False,
+        message_mask: MessageMaskConfig | None = None,
         environment_factory: Any | None = None,
         group_reward_fn: GroupRewardCallable | None = None,
     ) -> None:
+        self._block_metrics = block_metrics
+        self._message_mask = message_mask
         self._renderer = renderer
         self._generator = generator
         self._rollout_fn = rollout_fn
@@ -385,10 +390,18 @@ class RolloutService:
 
         try:
             if self._environment_factory is not None:
-                return await self._run_message_sibling(sample, request_id, prompt_ids, policy_version, generate, images)
-            if images:
-                raise ValueError("image inputs require a message environment")
-            return await self._run_function_sibling(sample, request_id, prompt_ids, policy_version, generate)
+                rollout = await self._run_message_sibling(
+                    sample, request_id, prompt_ids, policy_version, generate, images
+                )
+            else:
+                if images:
+                    raise ValueError("image inputs require a message environment")
+                rollout = await self._run_function_sibling(sample, request_id, prompt_ids, policy_version, generate)
+            if self._block_metrics:
+                from titaninfra.rl.diagnostics.blocks import classify
+
+                return classify(rollout, self._renderer)
+            return rollout
         finally:
             intervals.append((env_start, time.monotonic()))
             try:
@@ -412,7 +425,9 @@ class RolloutService:
             # re-tokenized.
             return await generate(request_id, prompt_ids)
 
-        return await run_function_rollout(
+        from titaninfra.rl.message_mask import apply_message_mask
+
+        rollout = await run_function_rollout(
             sample,
             generate_fn,
             self._rollout_fn,
@@ -421,6 +436,8 @@ class RolloutService:
             config=self._config,
             prompt_token_ids=prompt_ids,
         )
+
+        return apply_message_mask(rollout, self._renderer, self._message_mask)
 
     async def _run_message_sibling(
         self,
@@ -454,7 +471,11 @@ class RolloutService:
                 **({"images": images} if images else {}),
             )
 
-        return await run_message_rollout(
+        from titaninfra.rl.environments.message import LocalToolEnv
+
+        if self._block_metrics and isinstance(environment, LocalToolEnv):
+            environment.tool_events = []
+        result = await run_message_rollout(
             sample,
             environment=environment,
             renderer=self._renderer,
@@ -463,6 +484,7 @@ class RolloutService:
             request_id_prefix=request_id,
             policy_version=policy_version,
             config=MessageRolloutConfig(
+                message_mask=self._message_mask,
                 max_turns=config.max_turns,
                 require_session_score=config.require_session_score,
                 timeout_seconds=config.timeout_seconds,
@@ -474,6 +496,10 @@ class RolloutService:
             prompt_token_ids=prompt_ids,
             images=images,
         )
+
+        if self._block_metrics and isinstance(environment, LocalToolEnv):
+            return dataclasses.replace(result, tool_events=tuple(environment.tool_events))
+        return result
 
     async def close(self) -> None:
         """Idempotent terminal latch on this worker only.

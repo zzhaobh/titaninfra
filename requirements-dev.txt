@@ -1,3 +1,4 @@
+# Legacy environment. For Grain use a separate Python 3.11+ venv with .[train] and the README engine wheel.
 # TitanInfra development dependencies
 # Install with: pip install -r requirements-dev.txt
 

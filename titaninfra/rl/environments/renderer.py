@@ -50,6 +50,7 @@ class ParsedCompletion:
     stop_token_id: int | None
     finish_reason: str
     diagnostics: tuple[str, ...] = ()
+    token_spans: tuple = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -307,6 +308,37 @@ class KimiVLRenderer(FamilyMessageRenderer):
         """Map sampled token ids back to text via the wrapped tokenizer."""
         return self._tokenizer.decode(list(token_ids))
 
+    def supervision_spans(self, ids, parsed):
+        from titaninfra.data.sft.types import SegKind, completion_span
+
+        text = parsed.content
+        if any(marker in text for marker in ("<tool_call>", "</tool_call>", "◁tool", "<|tool", "<tool_response>")):
+            raise ValueError("Kimi-VL has no verified tool spans")
+        opening, closing = "◁think▷", "◁/think▷"
+        if "\ufffd" in text:
+            raise ValueError("ambiguous UTF-8 in sampled Kimi completion")
+        if opening not in text and closing not in text:
+            return parsed.token_spans
+        if not text.startswith(opening) or text.count(opening) != 1 or text.count(closing) != 1:
+            raise ValueError("incomplete or ambiguous Kimi thinking span")
+        prefix, _, suffix = text.partition(closing)
+        prefix += closing
+        end = parsed.token_spans[0].end
+        lo, hi = 1, end
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if self._tokenizer.decode(list(ids[:mid])).startswith(prefix):
+                hi = mid
+            else:
+                lo = mid + 1
+        if (self._tokenizer.decode(list(ids[:lo])) != prefix
+                or self._tokenizer.decode(list(ids[lo:end])) != suffix):
+            raise ValueError("Kimi thinking boundary does not align with sampled tokens")
+        spans = [completion_span(0, lo, SegKind.THINKING)]
+        if lo < end:
+            spans.append(completion_span(lo, end, SegKind.CONTENT))
+        return (*spans, *parsed.token_spans[1:])
+
     def parse_completion(
         self,
         token_ids: Sequence[int],
@@ -315,4 +347,6 @@ class KimiVLRenderer(FamilyMessageRenderer):
     ) -> ParsedCompletion:
         parsed = parse_completion(token_ids, finish_reason=finish_reason, context=context,
                                   tokenizer=self._tokenizer, family=self.family)
-        return ParsedCompletion(parsed.content, parsed.stop_token_id, parsed.finish_reason, parsed.diagnostics)
+        return ParsedCompletion(
+            parsed.content, parsed.stop_token_id, parsed.finish_reason, parsed.diagnostics, parsed.token_spans
+        )

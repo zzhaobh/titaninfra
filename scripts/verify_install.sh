@@ -6,7 +6,7 @@ set -euo pipefail
 #
 # Usage:
 #   bash scripts/verify_install.sh          # full check (build + install + import)
-#   bash scripts/verify_install.sh --quick  # import-only (assumes already installed)
+#   bash scripts/verify_install.sh --quick  # check an existing installation
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
@@ -21,12 +21,15 @@ fail() { echo -e "${RED}✗ $1${NC}"; exit 1; }
 if [[ "${1:-}" != "--quick" ]]; then
     echo "=== Building wheel ==="
     cd "$PROJECT_DIR"
-    rm -rf build/ dist/
-    "${PYTHON_BIN:-python3}" -m build --wheel --quiet 2>&1 || fail "python -m build failed"
+    TARGET=$(mktemp -d)
+    trap 'rm -rf "$TARGET"' EXIT
+    PYTHON=$("${PYTHON_BIN:-python3}" -c 'import sys; print(sys.executable)')
+    unset PYTHONPATH
+    "$PYTHON" -m pip wheel --no-deps --quiet --wheel-dir "$TARGET" . || fail "pip wheel failed"
     pass "Wheel built"
 
-    WHEEL=$(ls dist/*.whl 2>/dev/null | head -1)
-    [[ -n "$WHEEL" ]] || fail "No wheel found in dist/"
+    WHEEL=$(ls "$TARGET"/*.whl)
+    [[ -n "$WHEEL" ]] || fail "No wheel found in target"
 
     echo ""
     echo "=== Wheel contents (subpackages) ==="
@@ -46,60 +49,112 @@ if len(pkgs) < 10:
     pass "Wheel subpackage count OK"
 
     echo ""
-    echo "=== Installing in clean venv ==="
-    VENV_DIR=$(mktemp -d)
-    trap "rm -rf $VENV_DIR" EXIT
-    "${PYTHON_BIN:-python3}" -m venv --system-site-packages "$VENV_DIR"
-    "$VENV_DIR/bin/pip" install --quiet --no-deps "$WHEEL" 2>&1 || fail "pip install wheel failed"
-    pass "Wheel installed"
-    pass "Wheel installed"
+    echo "=== Installing wheel in isolated target ==="
+    "$PYTHON" -m pip install --quiet --no-deps --target "$TARGET/site" "$WHEEL" || fail "wheel install failed"
+    cd "$TARGET"
+    export PYTHONPATH="$TARGET/site"
+    "$PYTHON" - <<'PY'
+from pathlib import Path
+import titaninfra
 
-    PYTHON="$VENV_DIR/bin/python"
+path = Path(titaninfra.__file__).resolve()
+assert path == Path.cwd().resolve() / 'site/titaninfra/__init__.py', path
+print('Installed wheel:', path)
+PY
+    pass "Wheel installed"
 else
-    PYTHON="${PYTHON_BIN:-python3}"
+    PYTHON=$("${PYTHON_BIN:-python3}" -c 'import sys; print(sys.executable)')
+    TARGET=$(mktemp -d)
+    trap 'rm -rf "$TARGET"' EXIT
+    cd "$TARGET"
 fi
+
+"$PYTHON" - <<'PY'
+from importlib.metadata import PackageNotFoundError, distribution, version
+
+try:
+    engine = version("torchtitan")
+except PackageNotFoundError:
+    engine = None
+if engine == "0.2.2+titaninfra.grain019":
+    from packaging.requirements import Requirement
+
+    dist = distribution("titaninfra")
+    if "train" not in dist.metadata.get_all("Provides-Extra", []):
+        raise SystemExit("Installed titaninfra metadata lacks the train extra")
+    errors = []
+    for raw in dist.requires or []:
+        req = Requirement(raw)
+        if req.marker and not any(req.marker.evaluate({"extra": extra}) for extra in ("", "train")):
+            continue
+        expected = f"{req.name}{req.specifier}"
+        try:
+            installed = version(req.name)
+        except PackageNotFoundError:
+            errors.append(f"{expected}: missing")
+        else:
+            if not req.specifier.contains(installed, prereleases=True):
+                errors.append(f"{expected}: installed {installed}")
+    if errors:
+        raise SystemExit("Unsatisfied titaninfra[train] dependencies:\n" + "\n".join(errors))
+
+    from titaninfra.engine.pretrain import check_grain_runtime
+
+    check_grain_runtime()
+    import torchtitan.trainer
+    import titaninfra.engine.grain
+    from titaninfra import Trainer
+    from titaninfra.data.grain_loader import GrainLoader
+
+    print("Grain training imports:", titaninfra.engine.grain.__file__, GrainLoader, Trainer)
+PY
 
 echo ""
 echo "=== Import smoke tests ==="
 
-$PYTHON -c "from titaninfra.config import ModelConfig, TrainConfig, StreamConfig" \
+"$PYTHON" -c "from titaninfra.config import ModelConfig, TrainConfig, StreamConfig" \
     || fail "titaninfra.config import failed"
 pass "titaninfra.config"
 
-$PYTHON -c "from titaninfra.config.data import PackStrategy, StreamConfig" \
+"$PYTHON" -c "from titaninfra.config.data import PackStrategy, StreamConfig" \
     || fail "titaninfra.config.data import failed"
 pass "titaninfra.config.data"
 
-$PYTHON -c "from titaninfra.data.schema import SFTSample, StreamStats" \
+"$PYTHON" -c "from titaninfra.data.schema import SFTSample, StreamStats" \
     || fail "titaninfra.data.schema import failed"
 pass "titaninfra.data.schema"
 
-$PYTHON -c "from titaninfra.data.templates import get_template, list_templates" \
+"$PYTHON" -c "from titaninfra.data.templates import get_template, list_templates" \
     || fail "titaninfra.data.templates import failed"
 pass "titaninfra.data.templates"
 
-$PYTHON -c "from titaninfra.tools import compare_losses, diagnose_hf_checkpoint" \
+"$PYTHON" -c "from titaninfra.tools import compare_losses, diagnose_hf_checkpoint" \
     || fail "titaninfra.tools import failed"
 pass "titaninfra.tools"
 
-$PYTHON -c "from titaninfra.data.loss import resolve_weight" \
+"$PYTHON" -c "from titaninfra.data.loss import resolve_weight" \
     || fail "titaninfra.data.loss import failed"
 pass "titaninfra.data.loss"
 
-$PYTHON -c "from titaninfra.models import _SUPPORTED_FAMILIES" \
+"$PYTHON" -c "from titaninfra.models import _SUPPORTED_FAMILIES" \
     || fail "titaninfra.models import failed"
 pass "titaninfra.models"
+
+"$PYTHON" -c "import titaninfra.eval; import titaninfra.eval.cli" || fail "eval imports failed"
+"$PYTHON" -m titaninfra.eval --help >/dev/null || fail "eval CLI failed"
+pass "Offline evaluation CLI"
 
 # Eager-chain purity: `import titaninfra` must NOT transitively pull in any optional
 # heavy dependency. Production installs with `pip install --no-deps`, so a stray
 # top-level `import transformers` in an eager module silently breaks `import titaninfra`
 # in the field. This guard fails the build the moment that regression lands.
-$PYTHON -c "
+"$PYTHON" -c "
 import sys
-HEAVY = {'transformers', 'datasets', 'pandas', 'pyarrow', 'vllm', 'sglang',
-         'omegaconf', 'hydra', 'boto3', 'streaming', 'wandb'}
+HEAVY = {'transformers', 'datasets', 'pandas', 'pyarrow', 'grain', 'lance', 'torchdata', 'vllm', 'sglang',
+         'omegaconf', 'hydra', 'boto3', 'wandb', 'math_verify', 'torchtitan', 'torch', 'monarch'}
 before = set(sys.modules)
-import titaninfra  # noqa: F401
+import titaninfra.eval
+import titaninfra.eval.cli
 leaked = sorted(m for m in (set(sys.modules) - before)
                 if m.split('.')[0] in HEAVY)
 if leaked:
@@ -109,7 +164,7 @@ print('  eager chain pulls no optional heavy deps')
 " || fail "eager-chain purity check failed (an eager module top-level-imports an optional dep)"
 pass "Eager-chain purity"
 
-$PYTHON -c "
+"$PYTHON" -c "
 from importlib.metadata import version
 v = version('titaninfra')
 assert v, 'version is empty'

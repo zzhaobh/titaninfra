@@ -1,4 +1,4 @@
-"""Unified training entry point for Pretrain, SFT, and CPT."""
+"""Unified training entry point for Pretrain, SFT, and RL."""
 
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -40,7 +40,7 @@ def Trainer(
     Args:
         model: Model architecture and parallel strategy.
         train: Optimizer, scheduler, checkpoint, and runtime configuration.
-        streams: MDS text and/or message streams used for training.
+        streams: Text and/or message streams for the backend selected by train.data_backend.
         hf_ckpt_path: Optional Hugging Face or DCP checkpoint path.
         task_name: Optional output-directory suffix.
 
@@ -57,6 +57,12 @@ def Trainer(
 
     if isinstance(train, TrainConfig):
         from titaninfra.config.data import validate_scheduling_combination, validate_streams_mixing_mode
+
+        from titaninfra.engine.grain import bind_bundle
+
+        streams = [bind_bundle(s) for s in streams]
+        if train.val_streams:
+            train = train.model_copy(update={"val_streams": [bind_bundle(s) for s in train.val_streams]})
 
         validate_streams_mixing_mode(streams)
         validate_scheduling_combination(streams, train)

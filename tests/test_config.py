@@ -1,5 +1,6 @@
 """Unit tests for config."""
 
+import itertools
 import warnings
 
 import pytest
@@ -484,11 +485,14 @@ class TestStreamConfig:
 
 
 class TestTrainConfigWarnings:
-    def test_global_batch_size_with_local_emits_user_warning(self):
-        """Verify global batch size with local emits user warning."""
+    def test_global_batch_size_with_local_no_legacy_warning(self):
+        """Grain plans token budgets directly without the legacy GAS warning."""
 
-        with pytest.warns(UserWarning, match="同时指定了 global_batch_size"):
-            make_test_train_config(global_batch_size=128, local_batch_size=4)
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            cfg = make_test_train_config(global_batch_size=128, local_batch_size=4)
+        assert cfg.global_batch_size == 128
+        assert not [x for x in w if "gradient_accumulation_steps" in str(x.message)]
 
     def test_global_batch_size_negative_no_warning(self):
         """Verify global batch size negative no warning."""
@@ -668,11 +672,14 @@ class TestTrainConfigGuards:
         c = make_test_train_config(keep_latest_k=0)
         assert c.keep_latest_k == 0
 
-    def test_batch_size_warning_explains_grad_accum(self):
-        """Verify batch size warning explains grad accum."""
+    def test_batch_size_accepted_without_grad_accum_warning(self):
+        """Grain accepts explicit global/local batch sizes without GAS warnings."""
 
-        with pytest.warns(UserWarning, match="gradient_accumulation_steps"):
-            make_test_train_config(global_batch_size=64, local_batch_size=2)
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            cfg = make_test_train_config(global_batch_size=64, local_batch_size=2)
+        assert cfg.global_batch_size == 64 and cfg.local_batch_size == 2
+        assert not [x for x in w if "gradient_accumulation_steps" in str(x.message)]
 
 
 class TestWarmupRatio:
@@ -737,10 +744,12 @@ class TestWarmupRatio:
 class TestSchedulingCombinationValidation:
     """Tests for test scheduling combination validation."""
 
-    @staticmethod
-    def _stream(**kw):
+    _stream_ids = itertools.count()
+
+    @classmethod
+    def _stream(cls, **kw):
         from titaninfra.config.data import StreamConfig
-        defaults = {"local": "/tmp/fake_mds"}
+        defaults = {"local": "/tmp/fake_train", "stream_id": f"stream-{next(cls._stream_ids)}"}
         defaults.update(kw)
         return StreamConfig(tokenizer_name="qwen3", **defaults)
 
@@ -910,16 +919,15 @@ def test_last_save_in_hf_default_false():
     assert cfg.export_dtype == "float32"
 
 
-def test_last_save_in_hf_requires_model_only():
-    with pytest.raises(ValidationError, match="last_save_model_only=True"):
+def test_last_save_in_hf_rejected_for_grain():
+    with pytest.raises(ValidationError, match="synchronous full checkpoints"):
         make_test_train_config(last_save_in_hf=True, last_save_model_only=False)
 
 
-def test_last_save_in_hf_ok_with_model_only():
-    cfg = make_test_train_config(last_save_in_hf=True, last_save_model_only=True,
-                                 export_dtype="bfloat16")
-    assert cfg.last_save_in_hf is True
-    assert cfg.export_dtype == "bfloat16"
+def test_last_save_model_only_rejected_for_grain():
+    with pytest.raises(ValidationError, match="synchronous full checkpoints"):
+        make_test_train_config(last_save_in_hf=True, last_save_model_only=True,
+                               export_dtype="bfloat16")
 
 
 def test_export_dtype_invalid_raises():

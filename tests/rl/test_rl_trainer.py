@@ -2469,6 +2469,8 @@ def test_record_rollouts_default_writes_no_rollouts_jsonl(tmp_path):
     result, _ = _run_trainer(config, runtime)
 
     assert not (Path(result.run_dir) / "rollouts.jsonl").exists()
+    assert not (Path(result.run_dir) / "rollouts").exists()
+    assert "rollout_parquet" not in json.loads(Path(result.manifest_path).read_text())
     assert runtime.run_step_include_groups == [False, False]
 
 
@@ -3549,3 +3551,245 @@ def test_force_final_barrier(tmp_path):
     config = _make_config(tmp_path, train=_train(tmp_path, steps=6, ckpt_interval=4))
     _run_trainer(config, Runtime([_committed(i) for i in range(1, 7)]))
     assert flags == [False] * 5 + [True]
+
+
+@pytest.mark.parametrize("jsonl", [False, True])
+@pytest.mark.parametrize("mode", ["full", "delta"])
+def test_rollout_parquet_trainer(tmp_path, jsonl, mode):
+    pq = pytest.importorskip("pyarrow.parquet")
+    config = _make_config(
+        tmp_path,
+        diagnostics=DiagnosticsConfig(rollout_parquet=True, rollout_parquet_prompt_mode=mode, record_rollouts=jsonl),
+    )
+    runtime = _FakeRuntime([_committed(1), _committed(2)], record_rollouts=True)
+    result, _ = _run_trainer(config, runtime)
+    root = Path(result.run_dir)
+    assert (root / "rollouts.jsonl").exists() == jsonl
+    table = pq.read_table(root / "rollouts")
+    assert ("prompt_delta_ids" in table.column_names) == (mode == "delta")
+    assert table.num_rows == 8
+    from titaninfra.rl.diagnostics.parquet import verified_rollout_parts
+
+    assert len(verified_rollout_parts(root)) == 2
+    assert sorted(table["step"].to_pylist()) == [1] * 4 + [2] * 4
+    assert json.loads((root / "manifest.json").read_text())["rollout_parquet"] == dict(written=2, skipped=0, failed=0)
+
+
+def test_rollout_parquet_overflow_and_resume(tmp_path, monkeypatch, caplog):
+    from threading import Event
+
+    from titaninfra.rl.diagnostics.parquet import RolloutParquetWriter
+
+    pq = pytest.importorskip("pyarrow.parquet")
+    from titaninfra.rl.types import Completion, Rollout, RolloutGroup, RolloutStatus, RubricOutput, Turn
+
+    c = Completion(
+        (3, 4), (-0.5, -0.75), "stop", 0, dict(role="assistant", content="A", weight=0.25), "r", stop_reason=4
+    )
+    t = Turn(c, (1, 2), message_mask_json='{"history_scope":"last_assistant"}', token_scales=(2.0, 1.0))
+    r = Rollout("s", 0, RolloutStatus.COMPLETED, (t, t), RubricOutput(2.0))
+    empty = Rollout("s", 0, RolloutStatus.ERROR_INFRA, ())
+    groups = (RolloutGroup(group_id="g", sample_id="s", rollouts=(r, empty)),)
+    entered, release = Event(), Event()
+    original = pq.write_table
+
+    def blocked(*args, **kwargs):
+        entered.set()
+        assert release.wait(10)
+        original(*args, **kwargs)
+
+    monkeypatch.setattr(pq, "write_table", blocked)
+    writer = RolloutParquetWriter(tmp_path, 1)
+    try:
+        writer.submit(1, groups)
+        assert entered.wait(10)
+        assert not list((tmp_path / "rollouts").glob("*.parquet"))
+        writer.submit(2, groups)
+        writer.submit(3, groups)
+        assert writer.skipped == 1
+    finally:
+        release.set()
+        writer.close()
+    assert writer.written == 2 and "skipped" in caplog.text
+    from titaninfra.rl.diagnostics.parquet import verified_rollout_parts
+
+    assert json.loads(next(tmp_path.glob("rollout-delivery-*.json")).read_text())["skipped"] == [3]
+    with pytest.raises(ValueError, match="incomplete"):
+        verified_rollout_parts(tmp_path)
+    writer = RolloutParquetWriter(tmp_path, 1)
+    writer.submit(1, groups)
+    writer.close()
+    paths = list((tmp_path / "rollouts").glob("*.parquet"))
+    assert len(paths) == 3
+    rows = pq.read_table(paths[0]).to_pylist()
+    assert [row["turn_index"] for row in rows] == [0, 1, None]
+    assert rows[0]["token_scales"] == [2, 1] and rows[0]["behavior_logprobs"] == [-0.5, -0.75]
+    assert rows[0]["provenance"] == c.provenance.value and json.loads(rows[0]["stop_reason"]) == 4
+    assert json.loads(rows[0]["message"])["weight"] == 0.25
+
+
+def test_rollout_parquet_failure(tmp_path, monkeypatch):
+    pq = pytest.importorskip("pyarrow.parquet")
+
+    def broken(*args, **kwargs):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(pq, "write_table", broken)
+    config = _make_config(tmp_path, diagnostics=DiagnosticsConfig(rollout_parquet=True))
+    with pytest.raises(RuntimeError, match="denied"):
+        _run_trainer(config, _FakeRuntime([_committed(1), _committed(2)], record_rollouts=True))
+    root = _only_run_dir(tmp_path)
+    assert json.loads((root / "manifest.json").read_text())["rollout_parquet"]["failed"] == 2
+    assert not list((root / "rollouts").iterdir())
+
+
+@pytest.mark.parametrize("broken", [True, False])
+def test_rollout_parquet_training_progress_and_abort(tmp_path, monkeypatch, broken):
+    from threading import Event
+
+    pq = pytest.importorskip("pyarrow.parquet")
+    entered, release = Event(), Event()
+    original = pq.write_table
+
+    def blocked(*args, **kwargs):
+        entered.set()
+        assert release.wait(8)
+        if broken:
+            raise PermissionError("secondary failure")
+        original(*args, **kwargs)
+
+    monkeypatch.setattr(pq, "write_table", blocked)
+
+    class Runtime(_FakeRuntime):
+        def run_step(self, *args, **kwargs):
+            if self.received_sample_batches:
+                assert entered.wait(8)
+                release.set()
+                raise RuntimeError("training aborted")
+            return super().run_step(*args, **kwargs)
+
+    config = _make_config(tmp_path, diagnostics=DiagnosticsConfig(rollout_parquet=True))
+    with pytest.raises(RuntimeError, match="training aborted"):
+        _run_trainer(config, Runtime([_committed(1)], record_rollouts=True))
+    root = _only_run_dir(tmp_path)
+    counts = json.loads((root / "manifest.json").read_text())["rollout_parquet"]
+    assert counts == dict(written=int(not broken), skipped=0, failed=int(broken))
+    assert len(list((root / "rollouts").glob("*.parquet"))) == int(not broken)
+    from titaninfra.rl.diagnostics.parquet import verified_rollout_parts
+
+    delivery = json.loads(next(root.glob("rollout-delivery-*.json")).read_text())
+    assert delivery["aborted"] and delivery["failed"] == ([1] if broken else [])
+    with pytest.raises(ValueError, match="incomplete"):
+        verified_rollout_parts(root)
+
+
+def test_rollout_parquet_config():
+    assert DiagnosticsConfig().rollout_parquet_queue_size == 8
+    assert not DiagnosticsConfig().needs_rollout_groups
+    assert DiagnosticsConfig(rollout_parquet=True).needs_rollout_groups
+    for bad in (0, -1, True, 1.5):
+        with pytest.raises(ValueError):
+            DiagnosticsConfig(rollout_parquet_queue_size=bad)
+
+
+def test_rollout_parquet_delivery(tmp_path):
+    from titaninfra.rl.diagnostics import parquet as delivery
+    from titaninfra.rl.types import Rollout, RolloutGroup, RolloutStatus
+
+    groups = (RolloutGroup("g", "s", (Rollout("s", 0, RolloutStatus.ERROR_INFRA, ()),)),)
+    writer = delivery.RolloutParquetWriter(tmp_path, 8)
+    writer.submit(9, groups)
+    writer.submit(10, groups)
+    writer.close()
+    assert hasattr(delivery, "verified_rollout_parts")
+    verify = delivery.verified_rollout_parts
+    parts = verify(tmp_path, expected_steps=[9, 10])
+    assert len(parts) == 2 and parts == verify(tmp_path)
+    assert parts[0].name.startswith("part-000000000009-")
+    with pytest.raises(ValueError):
+        verify(tmp_path, expected_steps=[9, 10, 11])
+    part = parts[0]
+    original = part.read_bytes()
+    part.unlink()
+    with pytest.raises(ValueError):
+        verify(tmp_path)
+    part.write_bytes(original[:-4])
+    with pytest.raises(ValueError):
+        verify(tmp_path)
+    part.write_bytes(original)
+    index = next(tmp_path.glob("rollout-delivery-*.json"))
+    raw = index.read_bytes()
+    index.unlink()
+    with pytest.raises(ValueError):
+        verify(tmp_path)
+    index.write_bytes(raw[:-5])
+    with pytest.raises(ValueError):
+        verify(tmp_path)
+    index.write_bytes(raw)
+    retry = delivery.RolloutParquetWriter(tmp_path, 8)
+    retry.submit(9, groups)
+    retry.close()
+    assert len(list(part.parent.glob("*.parquet"))) == 3
+    with pytest.raises(ValueError, match="duplicate"):
+        verify(tmp_path)
+
+
+@pytest.mark.parametrize("steps", [(), (8, 10), (9, 9)])
+def test_rollout_parquet_incomplete(tmp_path, steps):
+    from titaninfra.rl.diagnostics.parquet import RolloutParquetWriter, verified_rollout_parts
+    from titaninfra.rl.types import Rollout, RolloutGroup, RolloutStatus
+
+    writer = RolloutParquetWriter(tmp_path, 8)
+    groups = (RolloutGroup("g", "s", (Rollout("s", 0, RolloutStatus.ERROR_INFRA, ()),)),)
+    for step in steps:
+        writer.submit(step, groups)
+    writer.close()
+    with pytest.raises(ValueError):
+        verified_rollout_parts(tmp_path)
+
+
+def test_rollout_parquet_delta(tmp_path):
+    from titaninfra.rl.diagnostics import parquet as delivery
+    from titaninfra.rl.types import BridgeAction, Completion, Rollout, RolloutGroup, RolloutStatus, Turn
+
+    pq = pytest.importorskip("pyarrow.parquet")
+    assert DiagnosticsConfig(rollout_parquet_prompt_mode="delta").rollout_parquet_prompt_mode == "delta"
+    c = Completion(
+        (3, 4), (-0.5, -0.75), "stop", 0, dict(role="assistant", content="A", weight=0.25), "r", stop_reason=4
+    )
+    turns = (
+        Turn(c, (1, 2)),
+        Turn(c, (1, 2, 3, 4, 7), 4, BridgeAction.EXTEND),
+        Turn(c, (1, 2, 3, 4, 7, 3, 4), 7, BridgeAction.EXTEND),
+        Turn(c, (8,), 0, BridgeAction.FULL_RENDER),
+    )
+    r = Rollout("s", 0, RolloutStatus.COMPLETED, turns)
+    g = RolloutGroup("g", "s", (r, r))
+    for mode in ("full", "delta"):
+        d = tmp_path / mode
+        d.mkdir()
+        writer = delivery.RolloutParquetWriter(d, 2, prompt_mode=mode)
+        writer.submit(9, (g,))
+        writer.close()
+        rows = list(delivery.iter_rollout_records(d, expected_steps=[9]))
+        assert [x["prompt_token_ids"] for x in rows] == [list(t.prompt_token_ids) for t in turns] * 2
+        assert rows[2]["message"] == c.message and rows[2]["behavior_logprobs"] == [-0.5, -0.75]
+    (path,) = delivery.verified_rollout_parts(d)
+    raw = pq.read_table(path).to_pylist()
+    assert [x["prompt_delta_ids"] for x in raw] == [None, [7], [], None] * 2
+    assert [x["prompt_token_ids"] for x in raw] == [[1, 2], None, None, [8]] * 2
+    for bad in (
+        raw[1:],
+        [raw[0], raw[2]],
+        [raw[0], dict(raw[1], prompt_token_ids=[])],
+        [raw[0], dict(raw[1], rollout_index=1)],
+    ):
+        with pytest.raises(ValueError):
+            list(delivery._restore(bad))
+    for ids, prefix in [((9, 2, 3, 4), 4), ((1, 2, 3, 4), 3)]:
+        bad = dataclasses.replace(r, turns=(turns[0], Turn(c, ids, prefix, BridgeAction.EXTEND)))
+        with pytest.raises(ValueError, match="prefix"):
+            delivery._table(1, (dataclasses.replace(g, rollouts=(bad,)),), False, prompt_mode="delta")
+    path.write_bytes(b"bad")
+    with pytest.raises(ValueError):
+        list(delivery.iter_rollout_records(d))

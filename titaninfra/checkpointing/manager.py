@@ -59,6 +59,9 @@ def _observed(method):
         except BaseException as error:
             emit("failed", error=error)
             raise
+        finally:
+            if operation == "close":
+                self.event_observer = None
         emit("returned", result=result)
         return result
 

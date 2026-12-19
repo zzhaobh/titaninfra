@@ -5,9 +5,12 @@ from pathlib import Path
 import pytest
 from transformers import AutoTokenizer
 
-from titaninfra.data.converter import DataConvertConfig, DataConverter, _prepare_pretrain_item
+from titaninfra.config.data import StreamConfig
+from titaninfra.data.grain_documents import process_window
+from titaninfra.data.grain_records import convert, read
+from titaninfra.data.grain_sources import RawRow
+from titaninfra.data.native_documents import _encode_text_to_pairs, _make_messages_doc_iter
 from titaninfra.data.sft.dispatch import tokenize_sample
-from titaninfra.data.streaming_dataset import _make_pretrain_doc_iter
 from titaninfra.data.templates import apply_template, get_template, infer_template_from_model_name
 
 FAMILY = "inkling2_loop"
@@ -50,72 +53,25 @@ def oracle(hf, messages, **kwargs):
     return [(i, i if m else -100) for i, m in zip(ref["input_ids"], ref["assistant_masks"], strict=True)]
 
 
-@pytest.mark.parametrize("preload", [False, True])
-@pytest.mark.parametrize("messages", [False, True])
-def test_bad_jsonl_row_preserves_neighbors(hf, tmp_path, caplog, preload, messages):
-    from streaming import LocalDataset
-
-    from titaninfra.data.converter import convert_messages_to_mds, convert_to_mds
-
-    source = tmp_path / "src"
-    source.mkdir()
-    output = tmp_path / "out"
-
-    def row(i):
-        data = {"messages": [QA[0], {"role": "assistant", "content": str(i)}]} if messages else {"text": str(i)}
-        return json.dumps(data) + "\n"
-
-    (source / "a.jsonl").write_text('{"id":"missing-column"}\n' + row(1))
-    (source / "b.jsonl").write_text(row(2) + "{broken\nnull\n" + row(3))
-    kwargs = dict(tokenizer_path=str(ROOT), tokenizer_name=FAMILY, num_workers=2, num_shards=2, preload=preload)
-    if messages:
-        stats = convert_messages_to_mds(str(source), str(output), family=FAMILY, **kwargs)
-    else:
-        stats = convert_to_mds(str(source), str(output), add_bos=False, **kwargs)
-    docs = list(LocalDataset(local=str(output)))
-    assert len(docs) == stats["num_samples" if messages else "samples"] == 3
-    assert sorted(json.loads(r["messages"])[-1]["blocks"][0]["text"] if messages else r["text"] for r in docs) == [
-        "1",
-        "2",
-        "3",
-    ]
-    assert stats["excluded"] == 3
-    assert "missing-column" in caplog.text
-    assert "b.jsonl:2" in caplog.text and "b.jsonl:3" in caplog.text and "excluded=3" in caplog.text
+def roundtrip(tmp_path, rows):
+    source = tmp_path / "raw.jsonl"
+    source.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    output = tmp_path / "records.parquet"
+    manifest = convert(source, output)
+    assert manifest.accepted == manifest.written == manifest.read_back == len(rows)
+    records = list(read(output))
+    assert records == list(read(source))
+    assert [record.payload for record in records] == rows
+    return [record.payload for record in records]
 
 
-@pytest.mark.parametrize("preload", [False, True])
-def test_reader_failure_never_marks_batch_complete(hf, tmp_path, preload):
-    from titaninfra.data.converter import convert_messages_to_mds
-
-    src, out = tmp_path / "src", tmp_path / "mds"
-    src.mkdir()
-    (src / "a.jsonl").write_text(json.dumps({"messages": QA}))
-    (src / "b.parquet").write_bytes(b"incomplete parquet")
-    with pytest.raises(RuntimeError, match="reader"):
-        convert_messages_to_mds(
-            str(src), str(out), str(ROOT), FAMILY, num_workers=1, num_shards=2, checkpoint_interval=2, preload=preload
-        )
-    assert not (out / "_checkpoint.json").exists() and not (out / "stream_stats.json").exists()
-
-
-def test_converter_resume_preserves_exclusions(hf, tmp_path):
-    from streaming import LocalDataset
-
-    from titaninfra.data.converter import convert_messages_to_mds
-
-    source = tmp_path / "src"
-    source.mkdir()
-    output = tmp_path / "out"
-    (source / "a.jsonl").write_text("{broken\n" + json.dumps({"messages": QA}))
-    (source / "b.jsonl").write_text(json.dumps({"messages": QA[:1]}) + "\n" + json.dumps({"messages": QA}))
-    kwargs = dict(tokenizer_name=FAMILY, num_workers=1, num_shards=2, checkpoint_interval=1, resume=True)
-    counts = convert_messages_to_mds(str(source), str(output), str(ROOT), FAMILY, **kwargs)
-    assert counts["num_samples"] == len(LocalDataset(local=str(output))) == 2
-    assert counts["excluded"] == 2 and counts["total_tokens"] == 48
-    again = convert_messages_to_mds(str(source), str(output), str(ROOT), FAMILY, **kwargs)
-    for key in ("num_samples", "excluded", "total_tokens"):
-        assert again[key] == counts[key]
+def test_invalid_jsonl_aborts_conversion(tmp_path):
+    source = tmp_path / "raw.jsonl"
+    source.write_text('{"text":"before"}\n{broken\n{"text":"after"}\n')
+    output = tmp_path / "records.parquet"
+    with pytest.raises(ValueError):
+        convert(source, output)
+    assert not output.exists()
 
 
 def test_template(hf):
@@ -152,35 +108,13 @@ def test_bad_input(hf):
 
 
 def test_pretrain(hf, tmp_path):
-    from streaming import LocalDataset
-
     tok = native()
     assert tok.bos_id is None and tok.eos_id == 200006
     texts = ["中文\n换行", "a+<|endoftext|>\n", "B"]
-    assert _prepare_pretrain_item({"text": ""}, hf, "text", "t", False, True, True) == ({}, 0)
-    source = tmp_path / "text.jsonl"
-    source.write_text("".join(json.dumps({"text": t}) + "\n" for t in ["", *texts]))
-    output = tmp_path / "mds"
-    DataConverter(
-        DataConvertConfig(
-            source=str(source),
-            output=str(output),
-            tokenizer_path=str(ROOT),
-            tokenizer_name=FAMILY,
-            num_shards=1,
-            num_workers=1,
-            add_bos=False,
-            add_eos=True,
-            store_token_count=True,
-        )
-    ).convert()
-    rows = list(LocalDataset(local=str(output)))
-    assert [r["text"] for r in rows] == texts
-    docs = _make_pretrain_doc_iter(rows, tok, "text", "t", True)
-    for row, doc in zip(rows, docs, strict=True):
+    rows = roundtrip(tmp_path, [{"text": t} for t in texts])
+    for row in rows:
         expected = hf.encode(row["text"], add_special_tokens=False) + [200006]
-        assert row["token_count"] == len(doc)
-        assert doc == [(t, t) for t in expected]
+        assert _encode_text_to_pairs(row["text"], tok, True) == [(t, t) for t in expected]
 
 
 @pytest.mark.parametrize("content", ["", None, []])
@@ -189,8 +123,7 @@ def test_empty_assistant(hf, content):
         tokenize_sample({"messages": [QA[0], {"role": "assistant", "content": content}]}, hf, FAMILY)
 
 
-def test_parallel_hf_tools(hf):
-    from titaninfra.data.converter import _prepare_messages_item
+def test_parallel_hf_tools(hf, tmp_path):
 
     calls = [{"id": k, "function": {"name": k, "arguments": {"a": k}}} for k in ["x", "y"]]
     messages = [
@@ -200,22 +133,20 @@ def test_parallel_hf_tools(hf):
         {"role": "tool", "tool_call_id": "x", "name": "explicit", "content": "r2"},
         QA[1],
     ]
-    row, count = _prepare_messages_item({"messages": messages}, hf, "messages", "t", FAMILY)
-    out = tokenize_sample({"messages": json.loads(row["messages"])}, hf, FAMILY)
+    (row,) = roundtrip(tmp_path, [{"messages": messages}])
+    out = tokenize_sample(row, hf, FAMILY)
     assert list(zip(out.input_ids, out.labels, strict=True)) == oracle(hf, messages)
-    assert count == len(out.input_ids)
 
 
-def test_unknown_image_reference(hf):
-    from titaninfra.data.converter import _prepare_messages_item
+def test_inline_image_requires_predecode(hf):
 
     bad = {
         "role": "tool",
         "tool_call_id": "unknown",
         "content": [{"type": "image", "source": {"type": "base64", "data": "abc"}}],
     }
-    with pytest.raises(ValueError, match="unknown"):
-        _prepare_messages_item({"messages": [QA[0], bad, QA[1]]}, hf, "messages", "t", FAMILY)
+    with pytest.raises(ValueError, match="decoded_images is None"):
+        tokenize_sample({"messages": [QA[0], bad, QA[1]]}, hf, FAMILY)
 
 
 @pytest.mark.parametrize(
@@ -285,13 +216,8 @@ def test_legacy_tool():
     ]
 
 
-def test_worker_isolation(hf, monkeypatch, caplog):
-    from queue import Queue
-
-    from titaninfra.data import converter as c
-
-    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *a, **kw: hf)
-    output = Queue()
+def test_invalid_messages_preserve_neighbors(hf, monkeypatch):
+    cfg = StreamConfig(local="s", family=FAMILY, tokenizer_name=FAMILY, data_type="messages", pack_strategy="full_sample")
     invalid = [
         {"messages": "{}"},
         {"messages": "{"},
@@ -304,34 +230,24 @@ def test_worker_isolation(hf, monkeypatch, caplog):
         },
         {"messages": QA, "system": "<|unused_200054|>"},
     ]
-    for rows in (invalid[:2], invalid[2:]):
-        src = Queue()
-        src.put([{"messages": QA}, *[{**r, "id": "bad"} for r in rows]])
-        src.put(c._SENTINEL)
-        c._generic_tokenizer_worker(str(ROOT), src, output, "messages", family=FAMILY)
-    from unittest.mock import Mock
-
-    writer = Mock()
-    result = c._run_heap_packing_loop(output, 2, [writer], None, 1)
-    assert result[0] == writer.write.call_count == 2
-    assert "excluded=5" in caplog.text
-    assert caplog.text.count("id=bad") == 5
+    samples = [{"messages": QA}, *invalid, {"messages": QA}]
+    rows = [RawRow("snapshot", i, dict(sample, id=str(i))) for i, sample in enumerate(samples)]
+    outcomes = process_window(rows, cfg, hf, seq_len=512, epoch=0, start_ordinal=0)
+    assert outcomes[0].document == outcomes[-1].document == oracle(hf, QA)
+    assert [o.business_id for o in outcomes if o.reason] == ["1", "2", "3", "4", "5"]
 
     def fail(*args, **kwargs):
         raise ValueError("internal fault")
 
     monkeypatch.setattr(hf, "encode", fail)
-    src.put([{"messages": QA}])
-    src.put(c._SENTINEL)
     with pytest.raises(ValueError, match="internal fault"):
-        c._generic_tokenizer_worker(str(ROOT), src, output, "messages", family=FAMILY)
-    assert output.get()[0] == c._WORKER_ERROR_TAG
+        process_window(rows[:1], cfg, hf, seq_len=512, epoch=0, start_ordinal=0)
 
 
 def test_reserved(hf):
     token = "<|unused_200054|>"
     with pytest.raises(ValueError, match="200054"):
-        _prepare_pretrain_item({"text": token}, hf, "text", "s", False, True, True)
+        _encode_text_to_pairs(token, native(), True)
     for sample in (
         {"messages": [QA[0], {"role": "assistant", "content": token}]},
         {"messages": QA, "tools": [{"name": "call", "description": token}]},
@@ -341,8 +257,6 @@ def test_reserved(hf):
 
 
 def test_length_boundary(hf, caplog):
-    from titaninfra.config.data import StreamConfig
-    from titaninfra.data.streaming_dataset import _make_messages_doc_iter
 
     cfg = StreamConfig(
         local="test", family=FAMILY, tokenizer_name=FAMILY, data_type="messages", pack_strategy="full_sample"
@@ -358,8 +272,6 @@ def test_length_boundary(hf, caplog):
 
 
 def test_multi_result_names(hf):
-    from titaninfra.config.data import StreamConfig
-    from titaninfra.data.streaming_dataset import _make_messages_doc_iter
 
     calls = [{"type": "tool_use", "name": k, "id": k, "input": {}} for k in ["x", "y"]]
     results = [{"type": "tool_result", "tool_use_id": k, "text": k} for k in ["y", "x"]]
@@ -385,32 +297,13 @@ def test_bad_tool_args_json(hf):
         tokenize_sample({"messages": [QA[0], bad]}, hf, FAMILY)
 
 
-def test_pretraining_reserved_wire(hf):
-    from titaninfra.data.multimodal.lance_to_mds import estimate_est_tokens
-    from titaninfra.data.schema import InvalidSampleError
-
-    token = "<|unused_200054|>"
-    with pytest.raises(InvalidSampleError, match="200054"):
-        estimate_est_tokens([token], [(41, 43)], hf, family=FAMILY)
-    with pytest.raises(InvalidSampleError, match="200054"):
-        list(_make_pretrain_doc_iter([{"text": token}], native(), "text", "s", True))
-
-
-def test_empty_text_trace(hf, monkeypatch, caplog):
-    from queue import Queue
-    from unittest.mock import Mock
-
-    from titaninfra.data import converter as c
-
-    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *a, **kw: hf)
-    q = Queue()
-    out = Queue()
-    q.put([{"text": "ok"}, {"id": 2, "text": ""}, {"id": 3, "text": None}, {"id": 4}])
-    q.put(None)
-    c._generic_tokenizer_worker(str(ROOT), q, out, "pretrain", add_bos=False)
-    writer = Mock()
-    assert c._run_heap_packing_loop(out, 1, [writer], None, 1)[0] == 1
-    assert all(x in caplog.text for x in ("id=2", "id=3", "id=4", "excluded=3"))
+def test_empty_text_trace(hf):
+    cfg = StreamConfig(local="s", family=FAMILY, tokenizer_name=FAMILY, add_bos_eos=False)
+    rows = [RawRow("snapshot", i, {"id": i, "text": text}) for i, text in enumerate(["ok", "", None, "end"])]
+    outcomes = process_window(rows, cfg, native(), seq_len=128, epoch=0, start_ordinal=0)
+    assert [(o.business_id, o.reason) for o in outcomes] == [(0, None), (1, "empty"), (2, "invalid_text"), (3, None)]
+    with pytest.raises(ValueError, match="incomplete projection"):
+        process_window([RawRow("snapshot", 4, {"id": 4})], cfg, native(), seq_len=128, epoch=0, start_ordinal=0)
 
 
 def test_legacy_ir_and_effort(hf):
@@ -445,20 +338,15 @@ def test_legacy_ir_and_effort(hf):
     ],
 )
 def test_tool_id_conflicts(hf, ids, reply):
-    from titaninfra.data.converter import _prepare_messages_item
 
     calls = [{"id": k, "function": {"name": "lookup", "arguments": {}}} for k in ids]
     row = {"messages": [QA[0], {"role": "assistant", "tool_calls": calls}, reply, QA[1]]}
-    with pytest.raises(ValueError, match="id"):
-        _prepare_messages_item(row, hf, "messages", "s", FAMILY)
     with pytest.raises(ValueError, match="id"):
         tokenize_sample(row, hf, FAMILY)
 
 
 @pytest.mark.parametrize("field,bad", [("tools", "{}"), ("thinking_intent", "{"), ("loss_config", "[]")])
 def test_corrupt_metadata(hf, field, bad):
-    from titaninfra.config.data import StreamConfig
-    from titaninfra.data.streaming_dataset import _make_messages_doc_iter
 
     cfg = StreamConfig(local="s", family=FAMILY, tokenizer_name=FAMILY, data_type="messages")
     with pytest.raises(ValueError, match="bad-meta"):

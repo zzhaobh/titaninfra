@@ -52,9 +52,8 @@ class TruncatedToEmptyError(ValueError):
     """truncate_at_last_segment=True kept 0 segments — sample is empty.
 
     Raised when the very first segment exceeds max_length. Parent
-    callers (streaming_dataset._make_messages_doc_iter) should treat
-    this like EmptyAssistantError: warn + skip the sample, do not
-    abort the pipeline.
+    callers (native_documents._make_messages_doc_iter) treat this like
+    EmptyAssistantError: reject the sample without aborting the stream.
     """
 
 
@@ -338,8 +337,8 @@ def assemble(
                         "prompt boundaries; pre-trim or raise max_length instead."
                     )
                 # kept==0 → even the first segment exceeds max_length. We
-                # raise a sentinel that callers like streaming_dataset
-                # treat as "skip this sample" (parallel to EmptyAssistantError).
+                # raise a sentinel that document iterators treat as "skip
+                # this sample" (parallel to EmptyAssistantError).
                 if kept == 0:
                     first_seg = effective[0]
                     raise TruncatedToEmptyError(
@@ -372,9 +371,8 @@ def assemble(
             # BEFORE the first loss-bearing segment, leaving every retained
             # segment at loss_scale==0.0 -> an all-IGNORE_INDEX sample with
             # zero training signal. Previously this only warned and fell
-            # through, silently emitting a dead sample (streaming_dataset's
-            # guard only checks for empty input_ids, not zero loss). Raise the
-            # same sentinel the kept==0 path uses so callers skip it.
+            # through, silently emitting a dead sample. Raise the same
+            # sentinel the kept==0 path uses so callers skip it.
             if mode == "sft" and not any(s.has_target and s.loss_scale > 0.0 for s in effective):
                 raise TruncatedToEmptyError(
                     f"assemble: truncation to max_length={max_length} retained "
@@ -400,6 +398,8 @@ def assemble(
             raise ValueError(
                 "assemble(mode='rl_full'): no segment with is_generation=True."
             )
+
+    from titaninfra.data.block_metrics import append_segment
 
     # Walk and emit.
     input_ids: list[int] = []
@@ -428,6 +428,7 @@ def assemble(
                 loss_scale=effective_scale,
             ))
 
+        append_segment(seg.kind, len(ids), effective_scale)
         input_ids.extend(ids)
 
         if effective_scale == 0.0:

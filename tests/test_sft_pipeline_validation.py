@@ -12,7 +12,6 @@ from titaninfra.data.sft.types import IGNORE_INDEX
 from titaninfra.data.sft_utils import load_tokenizer
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures" / "tokenizers"
-REPO_ROOT = Path(__file__).parent.parent
 
 TOKENIZER_PARAMS = [
     pytest.param("qwen3", id="qwen3"),
@@ -450,123 +449,121 @@ class TestThinkingScalePipeline:
 # Class 6: FSB Long Thinking Data
 # ══════════════════════════════════════════════════════
 
-class TestFSBLongThinkingData:
-    """Tests for test fsblong thinking data."""
+@pytest.fixture(scope="module")
+def fsb_chain(tmp_path_factory):
+    from tests.test_fsb_pipeline import _load_fsb_samples
+    from titaninfra.config.data import StreamConfig
+    from titaninfra.config.message_mask import MessageMaskConfig
+    from titaninfra.data.grain_documents import process_window
+    from titaninfra.data.grain_records import read
+    from titaninfra.data.grain_sources import RawRow
+    from titaninfra.engine.grain import Processor
 
-    FSB_JSONL = REPO_ROOT / "data" / "fsb" / "sft" / "train" / "fsb_v1_think.jsonl"
-
-    @pytest.fixture
-    def fsb_samples(self):
-        if not self.FSB_JSONL.exists():
-            pytest.skip(f"FSB data not found: {self.FSB_JSONL}")
-        samples = []
-        with open(self.FSB_JSONL) as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    samples.append(json.loads(line))
-        return samples
-
-    @pytest.fixture
-    def qwen3_tokenizer(self):
-        return load_tokenizer(
-            str(FIXTURES_DIR / "qwen3"), trust_remote_code=True,
+    path = tmp_path_factory.mktemp("fsb") / "train.jsonl"
+    samples = _load_fsb_samples()
+    path.write_text("".join(json.dumps({"messages": m}) + "\n" for m in samples))
+    rows = [RawRow(r.source_id, r.ordinal, r.payload) for r in read(path, stream_id="fsb")]
+    processor = Processor(str(FIXTURES_DIR / "qwen3"), True, "qwen3")
+    tok = processor()
+    gold = []
+    for messages in samples:
+        chat, _ = normalize_to_hf_messages(messages)
+        prompt = tok.apply_chat_template(chat[:-1], tokenize=True, add_generation_prompt=True, return_dict=False)
+        ids = tok.apply_chat_template(chat, tokenize=True, add_generation_prompt=False, return_dict=False)
+        n = len(prompt)
+        assert ids[:n] == prompt and ids[n] == tok.convert_tokens_to_ids("<think>")
+        stop = ids.index(tok.convert_tokens_to_ids("</think>"), n)
+        assert n + 1 < stop < len(ids) - 4 and ids[-2:] == [151645, 198]
+        gold.append((ids, n, stop))
+    configs, docs = {}, {}
+    for scale in (0.5, 0.0):
+        cfg = StreamConfig(
+            local=str(path),
+            stream_id="fsb",
+            family="qwen3",
+            tokenizer_name="qwen3",
+            data_type="messages",
+            pack_strategy="full_sample",
+            add_bos_eos=False,
+            repeat=1,
+            message_mask=MessageMaskConfig(type_overrides={"thinking": scale}),
         )
+        outcomes = process_window(rows, cfg, tok, seq_len=32768, epoch=0, start_ordinal=0)
+        assert all(o.reason is None for o in outcomes)
+        configs[scale] = cfg
+        docs[scale] = [o.document for o in outcomes]
+    return gold, docs, configs, processor
 
-    def test_all_samples_tokenize_successfully(self, fsb_samples, qwen3_tokenizer):
-        """Verify all samples tokenize successfully."""
-        for i, sample in enumerate(fsb_samples):
-            messages = sample["messages"]
-            input_ids, labels = tokenize_with_hf_template(
-                messages=messages,
-                tokenizer=qwen3_tokenizer,
-                max_length=16384,
+
+class TestFSBLongThinkingData:
+    def test_all_samples_tokenize_successfully(self, fsb_chain):
+        gold, docs, *_ = fsb_chain
+        assert len(gold) == 10 and max(len(ids) for ids, _, _ in gold) > 4096
+        for group in docs.values():
+            assert len(group) == 10 and sum(map(len, group)) == 26843
+            assert all(any(t[1] != IGNORE_INDEX for t in doc) for doc in group)
+
+    def test_thinking_blocks_detected(self, fsb_chain):
+        gold, docs, *_ = fsb_chain
+        for (_, n, stop), doc in zip(gold, docs[0.5], strict=True):
+            assert [i for i, t in enumerate(doc) if t[2] == 0.5] == list(range(n + 1, stop))
+
+    def test_fsb_input_ids_match_hf(self, fsb_chain):
+        gold, docs, *_ = fsb_chain
+        for group in docs.values():
+            for (ids, _, _), doc in zip(gold, group, strict=True):
+                assert [t[0] for t in doc] == ids
+
+    def test_thinking_scale_with_fsb(self, fsb_chain):
+        gold, docs, *_ = fsb_chain
+        for scale, group in docs.items():
+            for (ids, n, stop), doc in zip(gold, group, strict=True):
+                weights = [0.0] * n + [1.0] * (len(ids) - n)
+                weights[n + 1 : stop] = [scale] * (stop - n - 1)
+                assert [t[2] if len(t) == 3 else float(t[1] != IGNORE_INDEX) for t in doc] == weights
+                assert [t[1] for t in doc] == [x if w else IGNORE_INDEX for x, w in zip(ids, weights, strict=True)]
+
+    def test_no_position_drift(self, fsb_chain):
+        from contextlib import closing
+
+        from titaninfra.data.grain_loader import GrainLoader
+
+        _, docs, configs, processor = fsb_chain
+        size = 32768
+        cfg = GrainLoader.Config(
+            streams=[configs[0.5]],
+            processors=[processor],
+            asset_files=[(str(FIXTURES_DIR / "qwen3/tokenizer.json"),)],
+            label_vocab_size=152064,
+            global_batch_size=1,
+            shuffle=False,
+            weighted=True,
+            budget_policy="cumulative",
+            mode="strict",
+            steps=None,
+        )
+        with closing(
+            cfg.build(
+                dp_world_size=1, dp_rank=0, tokenizer=None, max_context_length=size, num_tokens_per_microbatch=size
             )
-            assert len(input_ids) > 0, f"sample {i}: empty input_ids"
-            assert len(input_ids) == len(labels), f"sample {i}: length mismatch"
-            loss_count = sum(1 for v in labels if v != IGNORE_INDEX)
-            assert loss_count > 0, f"sample {i}: no loss tokens"
-
-    def test_thinking_blocks_detected(self, fsb_samples, qwen3_tokenizer):
-        """Verify thinking blocks detected."""
-        for i, sample in enumerate(fsb_samples):
-            messages = sample["messages"]
-            hf_messages, _ = normalize_to_hf_messages(messages)
-
-            has_thinking = any(
-                "<think>" in m.get("content", "")
-                for m in hf_messages
-                if m["role"] == "assistant"
+        ) as dl:
+            it = iter(dl)
+            u = dl.prepare_step()
+            b = next(it)
+            tokens = [t for doc in docs[0.5] for t in doc]
+            positions = [i for doc in docs[0.5] for i in range(len(doc))]
+            n = len(tokens) - 1
+            assert u.gas == 1 and u.global_trajectories == 10 and u.global_input_tokens == n
+            assert b.input[:n].tolist() == [t[0] for t in tokens[:-1]]
+            assert b.positions.tolist() == positions[:-1] + [-1] * (size - n)
+            assert b.padding_mask.tolist() == [False] * n + [True] * (size - n)
+            assert b.labels.tolist() == [t[1] for t in tokens[1:]] + [IGNORE_INDEX] * (size - n)
+            assert b.model_kwargs["loss_kwargs"]["loss_weights"].tolist() == [t[2] for t in tokens[1:]] + [0.0] * (
+                size - n
             )
-            assert has_thinking, f"sample {i}: no thinking content after normalize"
-
-    def test_no_position_drift(self, fsb_samples, qwen3_tokenizer):
-        """Verify no position drift."""
-        packer = StreamingPacker(seq_len=4096, mode=PackMode.SFT)
-
-        for sample in fsb_samples:
-            messages = sample["messages"]
-            input_ids, labels = tokenize_with_hf_template(
-                messages=messages,
-                tokenizer=qwen3_tokenizer,
-                max_length=4096,
-            )
-            tokens = list(zip(input_ids, labels, strict=False))
-            packer.add_document(tokens)
-
-        for sample in packer.flush_all():
-            positions = sample.positions
-            assert positions is not None
-            assert positions[0] == 0
-
-            for i in range(1, len(positions)):
-                if positions[i] == 0:
-                    assert positions[i - 1] > 0, (
-                        f"false doc boundary at pos {i}: prev={positions[i - 1]}"
-                    )
-                else:
-                    assert positions[i] == positions[i - 1] + 1, (
-                        f"position gap at {i}: {positions[i - 1]} -> {positions[i]}"
-                    )
-
-    def test_fsb_input_ids_match_hf(self, fsb_samples, qwen3_tokenizer):
-        """Verify fsb input ids match hf."""
-        for i, sample in enumerate(fsb_samples):
-            messages = sample["messages"]
-            input_ids_j, _ = tokenize_with_hf_template(
-                messages=messages,
-                tokenizer=qwen3_tokenizer,
-                max_length=16384,
-            )
-            hf_messages, _ = normalize_to_hf_messages(messages)
-            input_ids_h = qwen3_tokenizer.apply_chat_template(
-                hf_messages, tokenize=True, add_generation_prompt=False, return_dict=False,
-            )[:16384]
-
-            assert input_ids_j == input_ids_h, (
-                f"[FSB sample {i}] input_ids mismatch!\n"
-                f"titaninfra len={len(input_ids_j)}, hf len={len(input_ids_h)}\n"
-                f"first diff: {_first_diff(input_ids_j, input_ids_h)}"
-            )
-
-    def test_thinking_scale_with_fsb(self, fsb_samples, qwen3_tokenizer):
-        """Verify thinking scale with fsb."""
-        for i, sample in enumerate(fsb_samples):
-            messages = sample["messages"]
-            ids, labels, weights = tokenize_with_hf_template(
-                messages=messages,
-                tokenizer=qwen3_tokenizer,
-                max_length=4096,
-                loss_config={"type_overrides": {"thinking": 0.5}},
-                return_weights=True,
-            )
-
-            if weights is not None:
-                has_scaled = any(0.0 < w < 1.0 for w in weights)
-                assert has_scaled, f"sample {i}: no fractional weights with thinking_scale=0.5"
-                for w in weights:
-                    if 0.0 < w < 1.0:
-                        assert abs(w - 0.5) < 0.01, f"sample {i}: unexpected weight {w}"
+            assert u.global_loss_tokens == int(b.loss_token_counts) == 23570
+            dl.commit(u.step)
+            assert dl.index == 1 and dl.prepare_step() is None
 
 
 # ══════════════════════════════════════════════════════

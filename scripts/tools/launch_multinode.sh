@@ -202,14 +202,13 @@ fi
 export CUDA_DEVICE_MAX_CONNECTIONS=32              # Concurrent MoE streams (Megatron recommendation)
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
-# Export cache paths for torchrun, torchelastic, NCCL, and MosaicML.
+# Export cache paths for torchrun, torchelastic, and NCCL.
 # On GPU nodes, /tmp shares the roughly 50 GB root overlay. Triton and Inductor builds,
-# HF downloads, MosaicML shard locks (streaming uses tempfile.gettempdir()), and the
-# torchelastic error_file can fill it and trigger [Errno 28] No space left on device.
-# Redirect them to LOCAL_CACHE_ROOT on node-local /dev/shm for atomic access and isolation.
-# NFS propagation delays can cause crashes when readers cannot see .so or .source files.
-# Export these paths in the shell because torchrun and rendezvous use /tmp before
-# Python imports the training script.
+# HF downloads, and the torchelastic error_file can fill it and trigger
+# [Errno 28] No space left on device. Redirect them to LOCAL_CACHE_ROOT on node-local
+# /dev/shm for atomic access and isolation. NFS propagation delays can cause crashes
+# when readers cannot see .so or .source files. Export these paths in the shell because
+# torchrun and rendezvous use /tmp before Python imports the training script.
 export TMPDIR="${LOCAL_CACHE_ROOT}/tmp"
 export TORCHINDUCTOR_CACHE_DIR="${LOCAL_CACHE_ROOT}/inductor"
 export TRITON_CACHE_DIR="${LOCAL_CACHE_ROOT}/triton"
@@ -227,7 +226,7 @@ echo "[launch] Local cache (builds/file locks/HF) → ${LOCAL_CACHE_ROOT} (node-
 export TORCHINDUCTOR_FX_GRAPH_CACHE="${TORCHINDUCTOR_FX_GRAPH_CACHE:-0}"
 
 # Submitted jobs lack interactive SSH access, so remove stale files automatically:
-# Triton, MosaicML locks, and torchelastic files in /tmp, plus old locks in TMPDIR.
+# Triton and torchelastic files in /tmp, plus old locks in TMPDIR.
 rm -rf /tmp/torchinductor_* /tmp/triton_* /tmp/*_cache_filelock \
        /tmp/torchelastic_* 2>/dev/null || true
 rm -rf "${TMPDIR:?}"/*_cache_filelock 2>/dev/null || true
@@ -238,20 +237,7 @@ echo "[launch] NCCL_IB_HCA=${NCCL_IB_HCA}"
 # 5. Run preflight checks on every node
 # ─────────────────────────────────────────────
 
-# 5a. Remove stale MosaicML StreamingDataset shared memory.
-#     An abnormal exit can leave segments in /dev/shm, causing FileExistsError
-#     or barrier timeouts on the next run, especially across nodes.
-shm_stale=$(find /dev/shm -maxdepth 1 -name '*_locals' -o -name '*_cache_usage' 2>/dev/null | head -20)
-if [[ -n "$shm_stale" ]]; then
-    echo "[clean] Removing stale MosaicML shared memory:"
-    echo "$shm_stale" | head -5
-    find /dev/shm -maxdepth 1 \( -name '*_locals' -o -name '*_cache_usage' \) -delete 2>/dev/null || true
-    echo "[clean] Cleanup complete"
-else
-    echo "[check] No stale shared memory in /dev/shm"
-fi
-
-# 5b. Remove stale torchrun processes, especially on restart.
+# 5a. Remove stale torchrun processes, especially on restart.
 ZOMBIE_PROCS=$(ps aux | grep -E '[t]orchrun|[t]orch.distributed.run' | grep -v $$ || true)
 if [[ -n "$ZOMBIE_PROCS" ]]; then
     echo "[clean] Found stale torchrun processes:"

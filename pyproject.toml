@@ -3,7 +3,7 @@
 # -------------------------------
 [build-system]
 requires = [
-    "setuptools>=61.0",
+    "setuptools>=77.0.3",
     "wheel"
 ]
 build-backend = "setuptools.build_meta"
@@ -44,7 +44,7 @@ classifiers = [
 
 # Core dependencies (minimal, no heavy ML frameworks)
 dependencies = [
-    "torch>=2.15.0,<2.16.0",
+    "torch==2.16.0",
     "pyyaml>=6.0",
     "click>=8.0",
     "tensordict>=0.3.0",
@@ -57,19 +57,31 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+eval = ["math-verify[antlr4_13_2]"]
+# Grain itself requires Python >=3.11; do not silently skip it on older Python.
+train = [
+    "grain==0.2.19",
+    "torchdata>=0.11.0",
+    "pyarrow>=24,<26",
+    "pylance==14.0.2",
+    "transformers==5.25.1",
+    "tokenizers==0.23.3",
+    "datasets==5.2.0",
+    "openai-harmony==0.0.8",
+]
 # Data processing
 data = [
     "pandas>=2.0.0",
     "pyarrow>=14.0.0",
     "datasets>=2.14.0",
-    "transformers>=5.10.0",
+    "transformers==5.25.1",
     "torchdata>=0.11.0",
     "langdetect>=0.1.9",
 ]
 
 # Ray data conversion (lightweight: no torch/torchtitan)
 ray-data = [
-    "transformers>=5.10.0",
+    "transformers==5.25.1",
     "pyarrow>=24.0.0",
     "msgspec>=0.21.0",
     "pydantic>=2.13.0",

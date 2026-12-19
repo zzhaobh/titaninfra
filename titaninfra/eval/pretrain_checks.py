@@ -38,7 +38,9 @@ def check_train_result(result, *, expected_stage: str, min_steps: int | None = N
 
 # =========================================================================
 # =========================================================================
-def check_checkpoint_dir(ckpt_dir: str, *, expect_dataloader_state: bool = True):
+def check_checkpoint_dir(
+    ckpt_dir: str, *, expect_dataloader_state: bool = True, checkpoint_format=None, expected_next=None,
+):
     """Check checkpoint dir."""
     rank = int(os.environ.get("RANK", os.environ.get("LOCAL_RANK", "0")))
     if rank != 0:
@@ -46,6 +48,13 @@ def check_checkpoint_dir(ckpt_dir: str, *, expect_dataloader_state: bool = True)
 
     ckpt_path = Path(ckpt_dir)
     assert ckpt_path.exists(), f"checkpoint 目录不存在: {ckpt_dir}"
+
+    if checkpoint_format == "grain":
+        from titaninfra.checkpointing.grain import check_directory, latest
+
+        target = latest(ckpt_path)
+        assert target is not None, f"No published Grain checkpoint: {ckpt_dir}"
+        return check_directory(target, grain=True, expected_next=expected_next)
 
     step_dirs = sorted(
         [d for d in ckpt_path.iterdir() if d.is_dir() and d.name.startswith("step-")],
@@ -71,6 +80,11 @@ def check_checkpoint_dir(ckpt_dir: str, *, expect_dataloader_state: bool = True)
         f"checkpoint 目录下无包含有效 shard 文件的 step 子目录: {ckpt_dir}"
     )
 
+    assert checkpoint_format in (None, "grain")
+    if expect_dataloader_state:
+        from titaninfra.checkpointing.grain import check_directory
+
+        check_directory(target, expected_next=expected_next)
     logger.info(
         f"[check_checkpoint_dir] PASS: {target.name}, "
         f"{len(shard_files)} shards"

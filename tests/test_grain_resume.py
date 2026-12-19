@@ -1,0 +1,1520 @@
+import json
+import pickle
+import random
+from pathlib import Path
+from types import SimpleNamespace as NS
+
+import numpy as np
+import pytest
+import torch
+import torch.distributed.checkpoint as dcp
+
+from tests.test_grain_trainer import recipe
+from titaninfra.checkpointing import grain as ck
+from titaninfra.utils.resume import CheckpointSetup
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        dict(optimizer_name="DistMuon"),
+        dict(optimizer_name="Adam"),
+        dict(async_checkpoint="async"),
+        dict(exclude_from_loading=["optimizer"]),
+    ],
+)
+def test_unsupported(options):
+    with pytest.raises(ValueError):
+        recipe(**options)
+
+
+@pytest.mark.parametrize("surface", ["eval.pretrain_checks", "tools.training_checks"])
+def test_missing_plan(tmp_path, surface):
+    from importlib import import_module
+
+    check = import_module("titaninfra." + surface).check_checkpoint_dir
+    dcp.save(
+        {"train_state": {"step": 1}, "layers.weight": torch.ones(2)}, checkpoint_id=tmp_path / "step-1", no_dist=True
+    )
+    check(tmp_path, expect_dataloader_state=False)
+    with pytest.raises(AssertionError):
+        check(tmp_path)
+
+
+def test_streams():
+    from titaninfra.checkpointing.grain import capture, restore
+
+    def draw():
+        return (
+            random.random(),
+            np.random.rand(),
+            torch.rand(1).item(),
+            torch.rand(1, device="cuda").item() if torch.cuda.is_available() else None,
+        )
+
+    state = capture()
+    expected = draw()
+    restore([state], 0)
+    assert draw() == expected
+    restore([state], 2)
+    new = draw()
+    restore([state], 2)
+    assert draw() == new != expected
+
+
+@pytest.mark.parametrize("metadata", [True, False])
+def test_failed_publish(tmp_path, metadata):
+    from titaninfra.checkpointing.grain import publish
+
+    old = tmp_path / "step-1"
+    old.mkdir()
+
+    def fail(path):
+        if metadata:
+            (path / ".metadata").touch()
+        raise RuntimeError("writer")
+
+    with pytest.raises(RuntimeError, match="writer"):
+        publish(tmp_path / "step-2", fail)
+    assert old.exists() and not (tmp_path / "step-2").exists()
+
+
+def setup(root, initial=None, hf=False):
+    return CheckpointSetup("checkpoints", str(root), str(initial) if initial else None, hf)
+
+
+def test_discovery(tmp_path):
+    for name in ["step-3", "step-10", "step-011", "step_12", ".grain-13", "step-14-old", "exports/step-15", "step-16"]:
+        p = tmp_path / name
+        p.mkdir(parents=True)
+        if name != "step-16":
+            (p / ".metadata").touch()
+    from torchtitan.components.checkpointer import CheckpointManager
+
+    manager = object.__new__(CheckpointManager)
+    manager.folder = str(tmp_path)
+    manager._storage = NS(isdir=ck.os.path.isdir, listdir=ck.os.listdir, isfile=ck.os.path.isfile)
+    assert manager._find_load_step() == 10
+    assert ck.latest(tmp_path) == tmp_path / "step-10"
+    with pytest.raises((ValueError, FileNotFoundError)):
+        ck.select(recipe(), setup(tmp_path.parent / tmp_path.name, tmp_path / "step-10"))
+
+
+@pytest.mark.parametrize("boundary", ["root", "file", "stage", "rename", "after", "parent", "commit"])
+def test_publication_fault(tmp_path, monkeypatch, boundary):
+    root = tmp_path / "checkpoints"
+    old = root / "step-1"
+    target = root / "step-2"
+    if boundary != "root":
+        old.mkdir(parents=True)
+        (old / ".metadata").touch()
+    sync, rename = ck.sync, Path.rename
+
+    def fault(path):
+        if (
+            (boundary == "root" and path == tmp_path)
+            or (boundary == "file" and path.is_file())
+            or (boundary == "stage" and path.name.startswith(".grain-") and path.is_dir())
+            or (boundary == "parent" and path == root and target.exists())
+            or (boundary == "commit" and path == target)
+        ):
+            raise OSError("fault")
+        sync(path)
+
+    def move(path, dst):
+        if dst == target and boundary == "rename":
+            raise OSError("fault")
+        out = rename(path, dst)
+        if dst == target and boundary == "after":
+            raise OSError("fault")
+        return out
+
+    monkeypatch.setattr(ck, "sync", fault)
+    monkeypatch.setattr(Path, "rename", move)
+    with pytest.raises(OSError, match="fault"):
+        ck.publish(target, lambda p: (p / ".metadata").touch())
+    assert ck.latest(root) == (old if old.exists() else None)
+
+
+def seed(path, value=1):
+    dcp.save({"layers.weight": torch.tensor([value])}, checkpoint_id=path, no_dist=True)
+    return path
+
+
+def test_initial(tmp_path):
+    src = seed(tmp_path / "base/step-0")
+    assert ck.select(recipe(), setup(tmp_path, src)).model_only
+    assert ck.select(recipe(initial_load_model_only=True), setup(tmp_path, src.parent)).model_only
+    assert ck.select(recipe(), setup(tmp_path, src.parent, True)).hf
+    folder = seed(tmp_path / "checkpoints/step-0")
+    choice = ck.select(recipe(), setup(tmp_path, tmp_path / "missing", True))
+    assert choice.path == folder and choice.model_only and not choice.hf
+    with pytest.raises(ValueError, match="lineage"):
+        ck.select(recipe(resume_from=str(seed(tmp_path / "other/step-0", 2))), setup(tmp_path))
+
+
+def full(root, step=1, parents=(), run="run", fault=None, loader=None, *, budget=None, topology=None):
+    path = root / f"step-{step}"
+    model = {k: torch.ones(1) for k in ["layers.weight", "lm_head.weight", "tok_embeddings.weight", "norm.weight"]}
+    opt = {}
+    for k, v in model.items():
+        for name in ["exp_avg", "exp_avg_sq"]:
+            opt[f"state.{k}.{name}"] = v
+        opt[f"state.{k}.step"] = torch.tensor(float(step))
+        opt[f"param_groups.{k}.lr"] = 0.1
+    planner = dict(
+        cursor=dict(step=step, last_row_id=2 * step - 1),
+        target=1792,
+        trained={"a": [1792 * step, step, step]},
+        key="plan",
+    )
+
+    def occurrences(n):
+        return {"a": dict(admitted=n, trained=n, pending=0, dropped=0, excluded=0, calibration=0, partial_tokens=0)}
+
+    planner["state"] = {"audit": {"a": {}}}
+    planner["calibrated"] = {"a": [0, 0, 0]}
+    planner["started"] = {"a": step}
+    planner["prefix"] = {"a": 0}
+    terminal = None
+    if fault in ("totals", "stream", "tail", "reverse", "duplicate", "digest", "count", "sid", "budget"):
+        planner["chains"] = {"a": ck.digest("rows")}
+        counts = dict(trained=[1792, 1, 1], selected=[1800, 2, 2], dropped=[8, 1, 1], calibration=[0, 0, 0])
+        rows = [
+            dict(
+                row_id=i,
+                content_digest=ck.digest(i),
+                stream_id="a",
+                input_tokens=4,
+                loss_tokens=int(i == 2),
+                trajectories=int(i == 2),
+            )
+            for i in (2, 3)
+        ]
+        anchor = ck.digest([(r["row_id"], r["content_digest"]) for r in rows])
+        if fault == "reverse":
+            rows.reverse()
+        if fault == "duplicate":
+            rows[1]["row_id"] = 2
+        if fault == "digest":
+            rows[0]["content_digest"] = ck.digest(99)
+        if fault == "count":
+            rows[0]["input_tokens"] += 1
+        if fault == "sid":
+            rows[0]["stream_id"] = "other"
+        if fault == "budget":
+            for row in rows:
+                row["input_tokens"] = 896
+            counts.update(dropped=[1792, 1, 1], selected=[3584, 2, 2])
+        stream = dict(
+            **counts,
+            trained_rows=planner["chains"]["a"],
+            selected_ids=ck.digest(1),
+            excluded_ids=ck.digest([]),
+            dropped_rows=anchor,
+            exclusions={},
+        )
+        terminal = dict(totals=counts, streams={"a": stream}, tail=anchor, rows=rows)
+        if fault == "totals":
+            del counts["selected"]
+        if fault == "stream":
+            del stream["excluded_ids"]
+    if fault == "empty":
+        terminal = {}
+    if fault in ("mixed", "short", "gap"):
+        planner["trained"] = {"a": [896 * step, step, step], "text": [896 * step, 0, 0]}
+        planner["started"]["text"] = 1
+        planner["prefix"]["text"] = 0
+        planner["calibrated"]["text"] = [0, 0, 0]
+        planner["state"]["audit"]["text"] = {}
+    if fault == "zero_supervision":
+        planner["trained"]["a"][1] = 0
+    planner["checksum"] = ck.digest(planner)
+    data = dict(
+        terminal=terminal,
+        occurrences=occurrences(step),
+        exclusions={"a": {}},
+        planner=planner,
+        version=3,
+        size=896,
+        steps=1 if terminal is not None else 4,
+    )
+    if terminal:
+        data["mode"] = "drop_last"
+        data["occurrences"]["a"].update(admitted=2, dropped=1)
+
+    def partial(n):
+        return dict(admitted=1, trained=0, pending=1, dropped=0, excluded=0, calibration=0, partial_tokens=897 * n)
+
+    if "text" in planner["trained"]:
+        data["occurrences"]["text"] = partial(step)
+        data["exclusions"]["text"] = {}
+    data["checksum"] = ck.digest(data)
+    raw = json.dumps(data).encode()
+    if loader is not None:
+        raw = loader.state_dict()["data_plan"]
+        data = json.loads(raw)
+        terminal = data["terminal"]
+    events = [
+        dict(
+            run_id=run,
+            step_id=i,
+            global_input_tokens=1792,
+            global_loss_tokens=1,
+            global_trajectories=1,
+            input_tokens_total=1792 * (i + 1),
+            loss_tokens_total=i + 1,
+            trajectories_total=i + 1,
+            plan_digest=ck.digest(i),
+            step=i,
+            parent=None,
+            key="plan",
+            audit={"a": {}},
+            attempt=1,
+            start=0,
+            rank_inputs=[896, 896],
+            rank_losses=[1, 0],
+            gas=1,
+            physical_slots=1792,
+            in_row_padding=0,
+            dummy_slots=0,
+            pending={"a": 0},
+            row_counts={"a": 2},
+            occurrences=occurrences(i + 1),
+            exclusions={"a": {}},
+            terminal=None,
+            per_stream={"a": [1792, 1, 1]},
+            lr={},
+            row_hashes=[ck.digest(i), ck.digest(i + 1)],
+            realized_digest=ck.digest([ck.digest(i), ck.digest(i + 1)]),
+        )
+        for i in range(step)
+    ]
+    path.mkdir(parents=True)
+    if terminal is not None:
+        events[-1].update(terminal=terminal, occurrences=data["occurrences"])
+    if "text" in planner["trained"]:
+        for i, event in enumerate(events):
+            event["occurrences"]["text"] = partial(i + 1)
+            event["pending"]["text"] = 1
+            event["audit"]["text"] = {}
+            event["exclusions"]["text"] = {}
+            event.update(
+                row_counts={"a": 1, "text": 1},
+                per_stream={"a": [896, 1, 1], "text": [896, 0, 0]},
+                spans={"text": [[897 * i, 897 * (i + 1)]]},
+            )
+        if fault == "short":
+            events[0]["spans"]["text"][0][1] -= 1
+        if fault == "gap":
+            events[1]["spans"]["text"][0][0] += 1
+    if fault == "zero_supervision":
+        events[0]["per_stream"]["a"][1] = 0
+        events[0].update(global_loss_tokens=0, loss_tokens_total=0, rank_losses=[0, 0])
+    if fault == "balanced":
+        events[0]["occurrences"]["a"].update(trained=0, pending=1)
+        events[0]["pending"]["a"] = 1
+    if fault == "pending":
+        events[0]["pending"]["a"] = 1
+    if fault == "terminal":
+        events[0]["terminal"] = {}
+    if fault == "trained":
+        events[-1]["occurrences"]["a"]["trained"] = 0
+    if fault == "parent":
+        events[-1]["parent"] = "a" * 64
+    if loader is not None:
+        events[0].update(
+            key=data["planner"]["key"],
+            exclusions=data["exclusions"],
+            spans={"a": [[0, 897], [0, 897]]},
+            per_stream={"a": [1792, 1792, 0]},
+            global_loss_tokens=1792,
+            global_trajectories=0,
+            loss_tokens_total=1792,
+            trajectories_total=0,
+            rank_losses=[896, 896],
+        )
+    if budget is not None:
+        budget(data, events)
+        for obj in (planner, data):
+            obj.pop("checksum")
+            obj["checksum"] = ck.digest(obj)
+        raw = json.dumps(data).encode()
+    for event in events:
+        event["logical"] = ck.logical(event)
+    (path / "steps.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+    info = dict(
+        plan=ck.hashlib.sha256(raw).hexdigest(),
+        run=run,
+        step=step,
+        lr=0.1,
+        model=set(model),
+        params=set(model),
+        streams={i: ck.capture() for i in range(1 if fault == "dp" else 2)},
+        dp=1 if fault == "dp" else 2,
+        boundaries=dict(zip(parents, range(1, len(parents) + 1), strict=True)),
+        auto=terminal is not None if loader is None else loader.auto,
+        cuda=torch.cuda.is_available(),
+        history=ck.checksum(path / "steps.jsonl"),
+        next=ck.digest(["end", step, None]) if step == 4 else ck.digest(-1 if fault == "next" else step),
+        contract=({k: (k, (1,), torch.float32) for k in model}, {k: ("AdamW", {}) for k in model}),
+        calibration=0,
+        end=data["steps"],
+        ancestors=parents,
+        parent=parents[-1] if parents else None,
+    )
+    if topology is not None:
+        dp, world, count = topology
+        info.update(dp=dp, world_size=world, streams={i: ck.capture() for i in range(count)})
+    if terminal is not None:
+        info["next"] = ck.digest(["end", step, terminal])
+    dcp.save(
+        dict(
+            **model,
+            optimizer=opt,
+            train_state=dict(step=step, ntokens_seen=1),
+            grain=dict(snapshot=pickle.dumps(info)),
+            lr_scheduler=dict(last_epoch=step),
+            dataloader=dict(data_plan=raw),
+        ),
+        checkpoint_id=path,
+        no_dist=True,
+    )
+    (path / "READY").write_text(json.dumps({f.name: ck.checksum(f) for f in path.iterdir()}))
+    return path
+
+
+def test_migrate(tmp_path):
+    src = full(tmp_path / "source")
+    (src.parent / "step-9").mkdir()
+    train = recipe(resume_from=str(src))
+    out = setup(tmp_path)
+    dest = tmp_path / "checkpoints"
+    assert ck.select(recipe(), setup(tmp_path, src)).path == src
+    choice = ck.select(train, out)
+    assert not dest.exists()
+    choice.migrate()
+    assert ck.select(train, out).path == dest / "step-1"
+    child = full(dest, 2, (ck.verify(src),))
+    assert ck.select(train, out).path == child
+    full(dest, 3, ("a" * 64,))
+    with pytest.raises(ValueError, match="lineage"):
+        ck.select(train, out)
+
+
+@pytest.mark.parametrize("when", ["source", "copy"])
+def test_bad_copy(tmp_path, monkeypatch, when):
+    src = full(tmp_path / "source")
+    train = recipe(resume_from=str(src))
+
+    def damage(path):
+        f = next(path.glob("*.distcp"))
+        f.write_bytes(f.read_bytes() + b"bad")
+
+    copy = ck.shutil.copytree
+
+    def broken(source, target, **kw):
+        copy(source, target, **kw)
+        damage(target)
+
+    if when == "source":
+        damage(src)
+    else:
+        monkeypatch.setattr(ck.shutil, "copytree", broken)
+    with pytest.raises(ValueError):
+        ck.select(train, setup(tmp_path)).migrate()
+    assert ck.latest(tmp_path / "checkpoints") is None
+
+
+def peer(rank, root):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    from titaninfra.data.grain_workers import Group
+
+    dist.init_process_group(
+        "gloo", init_method=(root / "rendezvous").as_uri(), rank=rank, world_size=2, timeout=timedelta(seconds=15)
+    )
+    try:
+        group = Group()
+        from contextlib import nullcontext
+        from unittest.mock import patch
+
+        train = recipe(resume_from=str(root / "src"))
+        choice = ck.discover(lambda: ck.select(train, setup(root)))
+        for name in ["verify", "header"]:
+            with patch.object(ck, name, side_effect=OSError(name)) if rank else nullcontext():
+                with pytest.raises(ValueError, match="rank 1: OSError: " + name):
+                    ck.discover(lambda: ck.select(train, setup(root)))
+            dist.barrier()
+        tx = object.__new__(ck.Transaction)
+        tx.group = group
+        tx.selection = ck.select(recipe(), setup(root, root / "src/step-1"))
+        tx.root = root / "checkpoints"
+        tx.manager = NS(_find_load_step=lambda: -1, _is_resumable_checkpoint=lambda path: True)
+        tx.preload()
+
+        def fault(*args, **kwargs):
+            assert kwargs["no_dist"] is True
+            raise dcp.CheckpointException("fault on local header read", {})
+
+        with patch.object(dcp, "load", side_effect=fault) if rank else nullcontext():
+            with pytest.raises(ValueError, match="rank 1: .*fault on local header read"):
+                tx.load(lambda: pytest.fail("tensor load entered"))
+        dist.barrier()
+        tx.manager._is_resumable_checkpoint = lambda path: rank == 0
+        with pytest.raises(ValueError, match="rank 1: .*disappeared"):
+            tx.preload()
+        dist.barrier()
+        dist.barrier()
+        if not rank:
+            (root / "src/step-1/READY").unlink()
+        with pytest.raises((ValueError, FileNotFoundError)):
+            group.leader(choice.migrate)
+        tx = object.__new__(ck.Transaction)
+        tx.group = group
+        tx.run = "test"
+        tx.schedule = {"end": 4, "calibration": 0}
+        tx.ancestors = ()
+        model = torch.nn.Linear(2, 2)
+        opt = torch.optim.AdamW(model.parameters())
+        scheduler = torch.optim.lr_scheduler.LambdaLR(opt, lambda _: 1.0)
+        model(torch.ones(2)).sum().backward()
+        opt.step()
+        scheduler.step()
+        scheduler.host_lrs = scheduler.get_last_lr()
+        engine = NS(
+            model_parts=[model],
+            num_completed_steps=1,
+            optim=NS(lr_schedulers=NS(schedulers=[scheduler], get_metrics=lambda: {})),
+        )
+        tx.manager = NS(_should_save=lambda *args: True, states={"model": model})
+        tx.trainer = NS(
+            grain_failed=False, dataloader=NS(index=1, state_dict=lambda: {"data_plan": b"plan"}), engine=engine
+        )
+        tx.contract = group.agree(lambda: ck.live(tx.trainer, 1))
+        prepared = group.agree(lambda: tx.prepare(1))
+        assert prepared["step"] == 1 and prepared["params"] == {"weight", "bias"}
+        tx.trainer.grain_failed = bool(rank)
+        with pytest.raises(ValueError, match="rank 1: ValueError: inconsistent Grain FULL checkpoint or lineage"):
+            tx.save(1)
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_rank_failures(tmp_path):
+    full(tmp_path / "src")
+    torch.multiprocessing.spawn(peer, args=(tmp_path,), nprocs=2)
+
+
+@pytest.mark.parametrize("surface", ["eval.pretrain_checks", "tools.training_checks"])
+def test_grain_required(tmp_path, surface):
+    from importlib import import_module
+
+    check = import_module("titaninfra." + surface).check_checkpoint_dir
+    dcp.save(
+        dict(
+            dataloader={"dp_rank_0": b"x"}, train_state={"step": 1}, lr_scheduler={"last_epoch": 1}, optimizer={"x": 1}
+        ),
+        checkpoint_id=tmp_path / "step-1",
+        no_dist=True,
+    )
+    check(tmp_path)
+    with pytest.raises(AssertionError):
+        check(tmp_path, checkpoint_format="grain")
+
+
+@pytest.mark.parametrize("world", [2, 4])
+def test_cp_header_save(tmp_path, monkeypatch, world):
+    path = full(tmp_path)
+    _, info = ck.header(path)
+    tx = object.__new__(ck.Transaction)
+    tx.group = NS(size=world, agree=lambda f: f(), leader=lambda f: f(), collect=lambda f: [f() for _ in range(world)])
+    tx.trainer = NS(dataloader=NS(dp_size=2, auto=False), events=NS(name=path / "steps.jsonl"))
+    tx.schedule = tx.prefix = None
+    tx.boundaries, tx.contract = {}, info["contract"]
+    tx.prepare = lambda step: dict(phase={"lr": info["lr"]})
+    tx._idle_encoders = set
+    monkeypatch.setattr(ck, "live", lambda *args: tx.contract)
+    monkeypatch.setattr(ck, "peek", lambda t: info["next"])
+
+    def flatten():
+        raise StopIteration
+
+    tx.manager = NS(_should_save=lambda *args: True, _flattened_model_states_sd=flatten)
+    with pytest.raises(StopIteration):
+        tx.save(1)
+    saved = pickle.loads(tx.snapshot)
+    assert saved["dp"] == 2
+    assert ("world_size" in saved) == (world != 2)
+    assert saved.get("world_size", 2) == world
+    ck.validate_rng(saved["streams"], world, saved["cuda"])
+
+
+def test_cp_header(tmp_path):
+    _, info = ck.header(full(tmp_path, topology=(2, 4, 4)))
+    assert info["dp"] == 2 and set(info["streams"]) == set(range(4))
+
+
+@pytest.mark.parametrize(
+    "topology",
+    [(2, 4, 2), (2, 4, 3), (2, 3, 3), (2, 0, 2), (2, True, 2), (2, 4.0, 4), (1, 4, 4), (2.0, 4, 4), (0, 4, 4)],
+)
+def test_bad_cp_header(tmp_path, topology):
+    path = full(tmp_path, topology=topology)
+    ck.verify(path, full=True)
+    with pytest.raises(ValueError):
+        ck.header(path)
+
+
+def test_dp_drift(tmp_path):
+    def drift(data, events):
+        events[0].update(rank_inputs=[1792], rank_losses=[1])
+
+    path = full(tmp_path, 2, budget=drift)
+    with pytest.raises(ValueError):
+        ck.header(path)
+
+
+def test_rng_membership():
+    raw = ck.capture()
+    for states in [{False: raw, 1: raw}, {0: raw}, {0: raw, 2: raw}, {0: raw, 1: b"bad"}]:
+        with pytest.raises(ValueError):
+            ck.validate_rng(states, 2, False)
+    with pytest.raises(ValueError):
+        ck.validate_rng({0: pickle.dumps((*pickle.loads(raw)[:3], None))}, 1, True)
+
+
+def test_contract():
+    model = torch.nn.Module()
+    model.a = torch.nn.Linear(2, 2, bias=False)
+    model.b = model.a
+    opt = torch.optim.AdamW(model.parameters())
+    model.a(torch.ones(2)).sum().backward()
+    opt.step()
+    before = ck.contract(model, [opt], 1)
+    model.b = torch.nn.Linear(2, 2, bias=False)
+    with pytest.raises(ValueError):
+        ck.contract(model, [opt], 1)
+    model.b = model.a
+    opt.param_groups[0]["eps"] = 0.1
+    assert ck.contract(model, [opt], 1) != before
+    state = opt.state[model.a.weight]
+    for bad in [torch.zeros(3), torch.zeros(2, 2).double(), None]:
+        state["exp_avg"] = bad
+        with pytest.raises(ValueError):
+            ck.contract(model, [opt], 1)
+
+
+def test_rollback():
+    seen = {}
+    for i in range(4):
+        ck.remember(seen, i, str(i))
+    ck.remember(seen, 1, "1")
+    with pytest.raises(ValueError):
+        ck.remember(seen, 1, "different")
+    assert len(seen) == 4
+
+
+@pytest.mark.parametrize("field", ["plan_digest", "row_hashes", "per_stream", "parent", "terminal"])
+def test_history_drift(tmp_path, field):
+    path = full(tmp_path)
+    file = path / "steps.jsonl"
+    e = json.loads(file.read_text())
+    e[field] = "changed"
+    file.write_text(json.dumps(e) + "\n")
+    with pytest.raises(ValueError):
+        ck.header(path)
+
+
+@pytest.mark.parametrize("depth", [0, 1, 2])
+def test_retry_parent_sync(tmp_path, monkeypatch, depth):
+    root = tmp_path / "nested/checkpoints"
+    target = root / "step-1"
+    if depth == 2:
+        root.mkdir(parents=True)
+    failed = [tmp_path, root.parent, None][depth]
+    calls = []
+
+    def sync(path):
+        nonlocal failed
+        if path == failed:
+            failed = None
+            raise OSError("parent")
+        calls.append((path, (target / ".metadata").exists()))
+
+    monkeypatch.setattr(ck, "sync", sync)
+
+    def write(path):
+        (path / ".metadata").touch()
+
+    if failed:
+        with pytest.raises(OSError, match="parent"):
+            ck.publish(target, write)
+    calls.clear()
+    ck.publish(target, write)
+    assert (tmp_path, False) in calls and (root.parent, False) in calls
+    assert ck.latest(root) == target
+
+
+@pytest.mark.parametrize("fault", ["pending", "terminal", "trained", "parent", "dp", "balanced"])
+def test_resealed(tmp_path, fault):
+    path = full(tmp_path, 2, fault=fault)
+    ck.verify(path, full=True)
+    with pytest.raises(ValueError):
+        ck.header(path)
+
+
+@pytest.mark.parametrize("surface", ["eval.pretrain_checks", "tools.training_checks"])
+def test_reference(tmp_path, surface):
+    from importlib import import_module
+
+    check = import_module("titaninfra." + surface).check_checkpoint_dir
+    full(tmp_path)
+    with pytest.raises(AssertionError):
+        check(tmp_path, checkpoint_format="grain")
+    check(tmp_path, checkpoint_format="grain", expected_next=ck.digest(1))
+    full(tmp_path, 2, fault="next")
+    with pytest.raises(AssertionError):
+        check(tmp_path, checkpoint_format="grain", expected_next=ck.digest(2))
+    full(tmp_path, 4)
+    check(tmp_path, checkpoint_format="grain")
+
+
+def test_attempt_files(tmp_path):
+    src = full(tmp_path / "src", 2)
+    choice = ck.select(recipe(resume_from=str(src)), setup(tmp_path))
+    tx = NS(
+        run="run",
+        trainer=NS(grain_key="plan"),
+        root=tmp_path / "checkpoints",
+        selection=choice,
+        prefix=src / "steps.jsonl",
+        boundaries={choice.receipt: 2},
+    )
+    log = tmp_path / "logs/sft/run/attempt-0001/grain.jsonl"
+    log.parent.mkdir(parents=True)
+    log.write_bytes(tx.prefix.read_bytes() + b'{"torn')
+    assert len(ck.reconcile(tx)) == 2
+    events = list(map(json.loads, tx.prefix.read_text().splitlines()))
+    events[0]["parent"] = choice.receipt
+    log.write_text(json.dumps(events[0]) + "\n")
+    with pytest.raises(ValueError):
+        ck.reconcile(tx)
+    events[0].update(parent=None, plan_digest="f" * 64)
+    events[0]["logical"] = ck.logical(events[0])
+    log.write_text(json.dumps(events[0]) + "\n")
+    with pytest.raises(ValueError):
+        ck.reconcile(tx)
+
+
+def test_local_failure(tmp_path, monkeypatch):
+    path = full(tmp_path / "source")
+    choice = ck.select(recipe(resume_from=str(path)), setup(tmp_path))
+
+    def fail(*args, **kw):
+        raise dcp.CheckpointException("local failure", {})
+
+    monkeypatch.setattr(dcp, "load", fail)
+    with pytest.raises(AssertionError):
+        ck.check_directory(path, grain=True)
+    with pytest.raises(ValueError, match="local failure"):
+        choice.migrate()
+    with pytest.raises(ValueError, match="local failure") as err:
+        ck.publish(tmp_path / "save/step-1", lambda _: ck.header(path))
+    assert isinstance(err.value.__cause__, dcp.CheckpointException)
+    assert not (tmp_path / "save/step-1").exists()
+
+
+def test_retained_child(tmp_path):
+    root = tmp_path / "checkpoints"
+    first = full(root)
+    choice = ck.select(recipe(), setup(tmp_path))
+    child = full(root, 2, (choice.receipt,))
+    grand = full(root, 3, (choice.receipt, ck.verify(child)))
+    tx = NS(
+        root=root,
+        selection=choice,
+        prefix=first / "steps.jsonl",
+        run="run",
+        trainer=NS(grain_key="plan"),
+        boundaries={choice.receipt: 1},
+    )
+    log = tmp_path / "logs/sft/run/attempt-0003/grain.jsonl"
+    log.parent.mkdir(parents=True)
+    event = json.loads((grand / "steps.jsonl").read_text().splitlines()[2])
+    event.update(start=2, attempt=3, parent=ck.verify(child))
+    log.write_text(json.dumps(event) + "\n")
+    seen = ck.reconcile(tx)
+    ck.remember(seen, 2, event["logical"])
+    event["plan_digest"] = "f" * 64
+    event["logical"] = ck.logical(event)
+    log.write_text(json.dumps(event) + "\n")
+    with pytest.raises(ValueError):
+        ck.reconcile(tx)
+
+
+@pytest.mark.parametrize("fault", ["totals", "stream", "reverse", "duplicate", "digest", "count", "sid", "budget"])
+def test_tail_schema(tmp_path, fault):
+    ck.header(full(tmp_path / "valid", fault="tail"))
+    with pytest.raises(ValueError):
+        ck.header(full(tmp_path / "invalid", fault=fault))
+
+
+def test_migrated_history(tmp_path):
+    src = full(tmp_path / "source/checkpoints")
+    log = tmp_path / "source/logs/sft/run/attempt-0001/grain.jsonl"
+    log.parent.mkdir(parents=True)
+    event = json.loads((src / "steps.jsonl").read_text())
+    event["plan_digest"] = "e" * 64
+    event["logical"] = ck.logical(event)
+    log.write_text(json.dumps(event) + "\n")
+    train = recipe(resume_from=str(src))
+    out = tmp_path / "dest"
+    for _ in range(2):
+        choice = ck.select(train, setup(out))
+        tx = NS(
+            root=out / "checkpoints",
+            selection=choice,
+            prefix=(choice.source or choice.path) / "steps.jsonl",
+            run="run",
+            trainer=NS(grain_key="plan"),
+            boundaries={choice.receipt: 1},
+        )
+        with pytest.raises(ValueError, match="conflicting"):
+            ck.reconcile(tx)
+        choice.migrate()
+
+
+@pytest.mark.parametrize(
+    "case", ["strict", "infinite", "below", "tie", "legacy", "unknown", "labels", "slots", "rank", "total", "mode"]
+)
+def test_header_budget(tmp_path, case):
+    def budget(data, events):
+        data["mode"] = "drop_last" if case == "mode" else "infinite" if case == "infinite" else "strict"
+        if case != "legacy":
+            data["budget_policy"] = "unknown" if case == "unknown" else "cumulative"
+        first = {"below": 447, "tie": 1344, "unknown": 896, "mode": 896}.get(case, 448)
+        planner = data["planner"]
+        planner.update(target=896, trained={"a": [1792, 2, 4]}, started={"a": 4})
+        for i, (event, n) in enumerate(zip(events, (first, 1792 - first), strict=True), 1):
+            left = min(n - 1, 896)
+            event.update(
+                global_input_tokens=n,
+                rank_inputs=[left, n - left],
+                in_row_padding=1792 - n,
+                input_tokens_total=first if i == 1 else 1792,
+                per_stream={"a": [n, 1, 2]},
+                global_trajectories=2,
+                trajectories_total=2 * i,
+            )
+            event["occurrences"]["a"].update(trained=2 * i, admitted=2 * i)
+        data["occurrences"] = events[-1]["occurrences"]
+        if case == "labels":
+            events[0]["rank_losses"][0] += 1
+        if case == "slots":
+            events[0]["physical_slots"] += 1
+        if case == "rank":
+            events[0]["rank_inputs"][0] -= 1
+        if case == "total":
+            events[0]["input_tokens_total"] += 1
+
+    path = full(tmp_path, 2, budget=budget)
+    ck.verify(path, full=True)
+    if case in ("strict", "infinite"):
+        ck.header(path)
+    else:
+        with pytest.raises(ValueError):
+            ck.header(path)
+
+
+def test_header_rejects_zero_supervision(tmp_path):
+    path = full(tmp_path, fault="zero_supervision")
+    ck.verify(path, full=True)
+    with pytest.raises(ValueError):
+        ck.header(path)
+
+
+def test_empty_terminal(tmp_path):
+    path = full(tmp_path, fault="empty")
+    ck.verify(path, full=True)
+    with pytest.raises(ValueError):
+        ck.header(path)
+
+
+@pytest.mark.parametrize("fault", ["short", "gap"])
+def test_mixed_shift(tmp_path, fault):
+    ck.header(full(tmp_path / "valid", 2, fault="mixed"))
+    with pytest.raises(ValueError):
+        ck.header(full(tmp_path / "bad", 2, fault=fault))
+
+
+@pytest.mark.parametrize("surface", ["eval.pretrain_checks", "tools.training_checks"])
+def test_latest_published(tmp_path, surface):
+    from importlib import import_module
+
+    check = import_module("titaninfra." + surface).check_checkpoint_dir
+    full(tmp_path, 4)
+    newer = tmp_path / "step-5"
+    newer.mkdir()
+    (newer / "READY").write_text("{}")
+    check(tmp_path, checkpoint_format="grain")
+    (newer / ".metadata").touch()
+    with pytest.raises(AssertionError, match="step-5"):
+        check(tmp_path, checkpoint_format="grain")
+    newer.rename(tmp_path / "step-bad")
+    check(tmp_path, checkpoint_format="grain")
+
+
+def test_plateau_resume(tmp_path, monkeypatch):
+    from torchtitan.components.optim.lr_scheduler import LRSchedulersContainer as LR
+
+    monkeypatch.setattr(ck, "live", lambda *_: ())
+    monkeypatch.setattr(ck, "reconcile", lambda _: {})
+    group = NS(agree=lambda fn: fn(), leader=lambda fn: fn())
+    loader = NS(group=group, cfg=NS(calibration=0), main_steps=100)
+
+    def start(ratio, selection=None):
+        selection = selection or ck.Selection()
+        cfg = LR.Config(decay_type="cosine", warmup_steps=1, decay_ratio=ratio, min_lr_factor=0.1)
+        manager = NS(folder=tmp_path, states={}, _load_checkpoint=None)
+        trainer = NS(
+            engine=NS(checkpointer=manager),
+            dataloader=loader,
+            grain_key="plan",
+            output=NS(identity=NS(run_id="run")),
+            config=NS(training=NS(steps=100), optim=NS(lr_scheduler=cfg)),
+        )
+        return ck.Transaction(trainer, selection, recipe(steps=100, decay_ratio=ratio)), cfg
+
+    def rates(cfg):
+        opt = torch.optim.AdamW([torch.nn.Parameter(torch.ones(1))], lr=torch.tensor(1e-4, dtype=torch.float64))
+        sched = LR(cfg, optimizers=[opt], training_steps=100)
+        result = []
+        for _ in range(100):
+            opt.step()
+            sched.step()
+            result.append(float(opt.param_groups[0]["lr"]))
+        return result
+
+    tx, cfg = start(0.1)
+    before, after = rates(cfg), rates(start(0.5)[1])
+    assert before[:2] == after[:2] and before[70] != after[70]
+    saved = ck.Selection(
+        tmp_path / "step-1",
+        "receipt",
+        info=dict(run="run", step=1, schedule=tx.schedule, contract=(), cuda=torch.cuda.is_available(), boundaries={}),
+        data=dict(planner=dict(key="plan"), steps=100),
+    )
+    monkeypatch.setattr(ck.Selection, "verify", lambda *_: None)
+    assert rates(start(0.1, saved)[1]) == before
+    with pytest.raises(ValueError, match="inconsistent"):
+        start(0.5, saved)
+
+
+@pytest.mark.parametrize("quota", [dict(choose=3), dict(repeat=1.0)])
+def test_finite_publication(tmp_path, quota):
+    from dataclasses import replace
+
+    from tests.test_grain_loader import config
+    from tests.test_grain_plan import stream
+    from titaninfra.eval.pretrain_checks import check_checkpoint_dir as evaluate
+    from titaninfra.tools.training_checks import check_checkpoint_dir as training
+
+    source = stream(tmp_path, ["x" * 897, "", "y" * 897, "zzz"], pack_strategy="no_pack", **quota)
+    cfg = config(source.config, mode="drop_last", global_batch_size=2, steps=None)
+
+    def build(steps):
+        return replace(cfg, steps=steps).build(
+            dp_world_size=1,
+            dp_rank=0,
+            tokenizer=None,
+            vision_processor=None,
+            max_context_length=896,
+            num_tokens_per_microbatch=896,
+        )
+
+    with pytest.raises(ValueError, match="override"):
+        build(2)
+    states = []
+    for steps in (None, 1):
+        loader = build(steps)
+        try:
+            info = loader.prepare_step()
+            it = iter(loader)
+            for _ in range(info.gas):
+                next(it)
+            loader.commit(info.step)
+            root = tmp_path / str(steps)
+            path = full(root, loader=loader)
+            evaluate(root, checkpoint_format="grain")
+            training(root, checkpoint_format="grain")
+            state = {"dataloader": {"data_plan": b""}}
+            dcp.load(state, checkpoint_id=path, no_dist=True)
+            states.append(state["dataloader"])
+            restored = build(None if steps else 1)
+            try:
+                restored.load_state_dict(states[-1])
+                assert restored.terminal_audit["totals"]["dropped"] == [2, 2, 0]
+                assert restored.terminal_audit["streams"]["a"]["exclusions"] == {"empty": 1}
+            finally:
+                restored.close()
+        finally:
+            loader.close()
+    assert states[0] == states[1]
+
+
+def test_committed_coordinates(tmp_path):
+    from tests.test_grain_loader import build, config
+    from tests.test_grain_plan import stream
+    from titaninfra.engine.grain import update
+
+    source = stream(tmp_path, ["abcdefghijkl"] * 2, pack_strategy="hard_truncate")
+    dl = build(config(source.config, steps=5, mode="infinite", lookahead=16))
+
+    def step(trainer, it, u, lr):
+        next(it)
+        trainer.engine.num_completed_steps += 1
+
+    path = tmp_path / "steps.jsonl"
+    try:
+        with path.open("w") as events:
+            trainer = NS(
+                dataloader=dl,
+                engine=NS(num_completed_steps=0, optim=NS(lr_schedulers=NS(get_metrics=dict))),
+                output=NS(identity=NS(attempt=1)),
+                transaction=NS(run="r", selection=NS(info=None), seen={}),
+                grain_key="key",
+                events=events,
+            )
+            it = iter(dl)
+            dl.prepare_step()
+            assert not path.read_bytes()
+            for i in range(5):
+                update(trainer, step, it)
+                lines = path.read_text().splitlines()
+                assert len(lines) == i + 1
+                event = json.loads(lines[-1])
+                coords = event["coordinates"]
+                start = 6 * (i % 2)
+                index = i // 2 % 2
+                assert coords["first_row"] == i
+                assert coords["sources"] == {"a": source.source.digest}
+                assert coords["rows"] == [["a", [[i // 4, index, index, start, start + 6]]]]
+                assert event["spans"] == {"a": [[start, start + 6]]}
+                assert "abcdefghijkl" not in lines[-1]
+                assert ck.logical(event) == event["logical"]
+                del event["coordinates"]
+                assert ck.logical(event) == event["logical"]
+    finally:
+        dl.close()
+
+
+@pytest.mark.parametrize("fault", ["index", "order", "row", "snapshot", "message", "length"])
+def test_coordinate_history(tmp_path, fault):
+    path = full(tmp_path / "history", 2, fault="mixed")
+    log = path / "steps.jsonl"
+    events = list(map(json.loads, log.read_text().splitlines()))
+    sources = {k: ck.digest(k) for k in ("text", "a")}
+    last, known = {}, {}
+    for i, event in enumerate(events):
+        event["coordinates"] = dict(
+            first_row=2 * i,
+            sources=dict(sources),
+            rows=[["a", [[0, i, i, 0, 897]]], ["text", [[0, 0, 0, i * 897, (i + 1) * 897]]]],
+        )
+        ck._check_coordinates(event, 2 * i, 896, known, last, events[0]["occurrences"] if i else {})
+        assert ck.logical(event) == event["logical"]
+    coords = events[1]["coordinates"]
+    chat, text = [r[1][0] for r in coords["rows"]]
+    if fault == "index":
+        text[2] += 1
+    if fault == "order":
+        chat[1] = 0
+    if fault == "row":
+        coords["first_row"] = 1
+    if fault == "snapshot":
+        coords["sources"]["a"] = ck.digest(42)
+    if fault == "message":
+        chat[3] = 1
+    if fault == "length":
+        chat[4] -= 1
+    prior = {sid: parts[-1] for sid, parts in events[0]["coordinates"]["rows"]}
+    with pytest.raises(ValueError):
+        ck._check_coordinates(events[1], 2, 896, known, prior, events[0]["occurrences"])
+
+
+@pytest.mark.parametrize("fault", [None, "gamma", "freeze", "hard", "shape", "dtype", "key"])
+def test_bias_schedule_disk(tmp_path, fault):
+    _schedule_disk(tmp_path, None, None, bias=True, fault=fault)
+
+
+@pytest.mark.parametrize("saved,requested", [(8, 8), (8, 2), (8, None), (None, None), (None, 8)])
+def test_chunk_schedule_disk(tmp_path, saved, requested):
+    _schedule_disk(tmp_path, saved, requested)
+
+
+@pytest.mark.parametrize("case", ["restore", "recipe", "exp_avg", "exp_avg_sq"])
+def test_bf16_moments_disk(tmp_path, case):
+    _schedule_disk(tmp_path, 8, 8, bias=True, moments=case)
+
+
+def test_tied_layout_disk(tmp_path):
+    _schedule_disk(tmp_path, None, None, tied=True)
+
+
+@pytest.mark.parametrize("case", ["lazy", "zero", "missing_active", "stateful"])
+def test_text_vision_disk(tmp_path, case):
+    _schedule_disk(tmp_path, 8, 8, inkling=True, text_only=case)
+
+
+def test_inkling_layout_disk(tmp_path):
+    _schedule_disk(tmp_path, 8, 8, inkling=True)
+
+
+@pytest.mark.parametrize("corruption", ["extra", "missing", "shape", "dtype", "moment"])
+def test_layout_disk_reject(tmp_path, corruption):
+    _schedule_disk(tmp_path, None, None, corruption=corruption)
+
+
+@pytest.mark.parametrize("causal", [False, True])
+def test_cycle_disk(tmp_path, causal):
+    from dataclasses import replace
+
+    from tests.test_grain_loader import Text, config
+    from titaninfra.config.data import StreamConfig
+    from titaninfra.data.grain_records import convert
+
+    streams, converted = [], []
+    for sid, text, suffix in (("a", "abcdefg" * 6, "parquet"), ("b", "xyz" * 17, "lance")):
+        src = tmp_path / f"{sid}.jsonl"
+        src.write_text(json.dumps(dict(text=text)) + "\n")
+        dst = src.with_suffix(f".{suffix}")
+        convert(src, dst, stream_id=sid)
+        stream = StreamConfig(
+            local=str(src),
+            stream_id=sid,
+            tokenizer_name="test",
+            add_bos_eos=False,
+            proportion=0.5,
+            pack_strategy="hard_truncate",
+        )
+        streams.append(stream)
+        converted.append(stream.model_copy(update={"local": str(dst)}))
+    cfg = config(
+        streams[0],
+        streams=streams,
+        processors=[Text, Text],
+        asset_files=[(__file__,)] * 2,
+        steps=2,
+        global_batch_size=2,
+        mode="cycle",
+    )
+    cfg = replace(cfg, causal_rows=causal)
+    _schedule_disk(tmp_path, None, None, finite=cfg, resume_cfg=replace(cfg, streams=converted))
+
+
+def _schedule_disk(
+    tmp_path,
+    saved,
+    requested,
+    *,
+    bias=False,
+    fault=None,
+    moments=None,
+    inkling=False,
+    text_only=None,
+    tied=False,
+    corruption=None,
+    finite=None,
+    resume_cfg=None,
+):
+    from contextlib import ExitStack
+
+    from torch.distributed.checkpoint.state_dict import (
+        StateDictOptions,
+        get_optimizer_state_dict,
+        set_optimizer_state_dict,
+    )
+    from torchtitan.components.optim.lr_scheduler import LRSchedulersContainer as LR
+
+    from tests.test_grain_loader import config
+    from tests.test_grain_plan import stream
+    from titaninfra.engine.grain import update
+
+    folder = tmp_path / "checkpoints"
+    folder.mkdir()
+    if finite is None:
+        source = stream(tmp_path, [ch * 897 for ch in "abcd"], pack_strategy="no_pack")
+        cfg = config(source.config, global_batch_size=2, steps=2)
+    else:
+        cfg = finite
+    size = 64 if finite is not None else 896
+    options = StateDictOptions(flatten_optimizer_state_dict=True)
+
+    def start(stack, chunks, attempt, cfg=cfg):
+        train = recipe(
+            steps=2,
+            seq_len=size,
+            global_batch_size=cfg.global_batch_size,
+            chunked_loss=chunks is not None,
+            loss_num_chunks=chunks or 1,
+        )
+        if moments and not (attempt == 2 and moments == "recipe"):
+            train = train.model_copy(update={"optimizer_state_dtype": "bf16"})
+        selection = ck.select(train, setup(tmp_path))
+        dl = cfg.build(
+            dp_world_size=1,
+            dp_rank=0,
+            tokenizer=None,
+            vision_processor=None,
+            max_context_length=size,
+            num_tokens_per_microbatch=size,
+        )
+        stack.callback(dl.close)
+        model = torch.nn.ModuleDict(
+            {key: torch.nn.Linear(1, 1, bias=False) for key in ("layers", "lm_head", "tok_embeddings", "norm")}
+        )
+        if tied:
+            model["lm_head"].weight = model["tok_embeddings"].weight
+        if inkling:
+            from titaninfra.models.inkling2_loop.flavors import model_registry
+
+            model = model_registry("debugmodel").build()
+            with torch.no_grad():
+                for i, param in enumerate(model.parameters(), 1):
+                    param.fill_(i / 512 if attempt == 1 else -1)
+                for i, (name, buf) in enumerate(model.named_buffers(), 1):
+                    if name.endswith("expert_bias_E"):
+                        buf.fill_(i if attempt == 1 else -1)
+        if bias:
+            layer = model["layers"]
+            layer.load_balance_coeff = 0.002 if attempt == 2 and fault == "gamma" else 0.001
+            layer.freeze_expert_bias = attempt == 2 and fault == "hard"
+            if attempt == 2 and fault == "freeze":
+                from titaninfra.config.train import MoEBiasSchedule
+
+                train = train.model_copy(update={"moe_bias_schedule": MoEBiasSchedule(freeze_after=1)})
+            layer.register_buffer(
+                "other_bias" if attempt == 2 and fault == "key" else "expert_bias_E",
+                torch.arange(
+                    5 if attempt == 2 and fault == "shape" else 4,
+                    dtype=torch.float64 if attempt == 2 and fault == "dtype" else torch.float32,
+                ),
+            )
+        if text_only == "stateful":
+            from titaninfra.engine._pretrain_helpers import _build_optimizer_config
+            from titaninfra.utils.optim_load_compat import install_preserve_state_dtype_on_load_compat
+
+            install_preserve_state_dtype_on_load_compat()
+            container = _build_optimizer_config(train, []).build(model_parts=[model])
+            (opt,) = container.optimizers
+        else:
+            container = None
+            opt = torch.optim.AdamW(model.parameters(), lr=train.lr)
+        schedule = LR.Config(decay_type="cosine", warmup_steps=1, min_lr_factor=0.1)
+        lr = LR(schedule, optimizers=[opt], training_steps=2)
+
+        def states():
+            data = dict(
+                **model.state_dict(),
+                optimizer=container if container is not None else get_optimizer_state_dict(model, opt, options=options),
+                lr_scheduler=lr.state_dict(),
+                train_state=dict(step=engine.num_completed_steps, ntokens_seen=0),
+                grain=manager.states["grain"].state_dict(),
+                dataloader=dl.state_dict(),
+            )
+
+            if corruption == "extra":
+                data["unexpected.weight"] = torch.ones(1)
+            if corruption == "missing":
+                del data["layers.weight"]
+            if corruption == "shape":
+                data["layers.weight"] = data["layers.weight"].flatten()
+            if corruption == "dtype":
+                data["layers.weight"] = data["layers.weight"].double()
+            if corruption == "moment":
+                data["optimizer"]["state.layers.weight.exp_avg"] = data["layers.weight"].double()
+            return data
+
+        def load(target, checkpoint_id, **kwargs):
+            data = states()
+            if moments:
+                for key, value in data["optimizer"].items():
+                    if key.endswith((".exp_avg", ".exp_avg_sq")):
+                        data["optimizer"][key] = value.bfloat16()
+            dcp.load(data, checkpoint_id=checkpoint_id, no_dist=True)
+            model.load_state_dict({k: data[k] for k in model.state_dict()})
+            if container is not None:
+                assert data["optimizer"] is container
+            elif moments:
+                from titaninfra.utils.optim_load_compat import install_preserve_state_dtype_on_load_compat
+
+                install_preserve_state_dtype_on_load_compat()
+                with torch.optim.preserve_state_dtype_on_load():
+                    set_optimizer_state_dict(model, opt, data["optimizer"], options=options)
+            else:
+                set_optimizer_state_dict(model, opt, data["optimizer"], options=options)
+            lr.load_state_dict(data["lr_scheduler"])
+            engine.num_completed_steps = data["train_state"]["step"]
+            dl.load_state_dict(data["dataloader"])
+            target["grain"].load_state_dict(data["grain"])
+
+        manager = NS(
+            folder=folder,
+            states=dict(
+                model=model,
+                optimizer=container if container is not None else opt,
+                lr_scheduler=lr,
+                train_state={},
+                dataloader=dl,
+            ),
+            _load_checkpoint=load,
+            _should_save=lambda *_: True,
+            _flattened_model_states_sd=states,
+        )
+        engine = NS(model_parts=[model], optim=NS(lr_schedulers=lr), num_completed_steps=0, checkpointer=manager)
+        trainer = NS(
+            engine=engine,
+            dataloader=dl,
+            grain_key=json.loads(dl.state_dict()["data_plan"])["planner"]["key"],
+            config=NS(training=NS(steps=2), optim=NS(lr_scheduler=schedule)),
+            output=NS(identity=NS(run_id="run", attempt=attempt)),
+            events=stack.enter_context((tmp_path / f"events-{attempt}").open("w")),
+        )
+        return trainer, selection, train
+
+    def advance(trainer):
+        batches = []
+
+        def step(t, it, u, metrics):
+            for _ in range(u.gas):
+                batch = next(it)
+                if resume_cfg is not None:
+                    batches.append((u, batch.input.tolist(), batch.labels.tolist()))
+            manager = t.engine.checkpointer
+            opt = manager.states["optimizer"]
+            opt.zero_grad()
+            model = manager.states["model"]
+            if text_only:
+                vision = set(model.vision_encoder.parameters())
+                assert len(vision) == 44
+                sum(x.sum() for x in model.parameters() if x not in vision).backward()
+                assert all(x.grad is None for x in vision)
+            else:
+                sum(x.sum() for x in model.parameters()).backward()
+            opt.step()
+            manager.states["lr_scheduler"].step()
+            t.engine.num_completed_steps += 1
+
+        update(trainer, step, iter(trainer.dataloader))
+        return batches
+
+    def files():
+        return {f.relative_to(folder): ck.checksum(f) for f in folder.rglob("*") if f.is_file()}
+
+    with ExitStack() as stack:
+        trainer, choice, train = start(stack, saved, 1)
+        trainer.transaction = ck.Transaction(trainer, choice, train)
+        if text_only:
+            model = trainer.engine.model_parts[0]
+            initial_vision = [p.detach().clone() for p in model.vision_encoder.parameters()]
+        advance(trainer)
+        if text_only:
+            opt = trainer.engine.optim.lr_schedulers.schedulers[0].optimizer
+            assert len(opt.state) == 237
+            if text_only == "missing_active":
+                del opt.state[next(iter(opt.state))]
+                with pytest.raises(ValueError, match="inconsistent Grain FULL"):
+                    trainer.transaction.save(1)
+                return
+            if text_only == "zero":
+                for param in model.vision_encoder.parameters():
+                    opt.state[param] = dict(
+                        step=torch.tensor(0.0), exp_avg=torch.zeros_like(param), exp_avg_sq=torch.zeros_like(param)
+                    )
+        if bias:
+            trainer.engine.model_parts[0]["layers"].expert_bias_E.add_(7)
+        if moments:
+            # Build a mixed-state fixture after a real FP32 CPU step.
+            original = trainer.engine.checkpointer.states["optimizer"]
+            for state in original.state.values():
+                for key in ("exp_avg", "exp_avg_sq"):
+                    if key != moments:
+                        state[key] = state[key].bfloat16()
+            if moments in ("exp_avg", "exp_avg_sq"):
+                with pytest.raises(ValueError, match="inconsistent Grain FULL"):
+                    trainer.transaction.save(1)
+                assert not list(folder.iterdir())
+                return
+        if corruption:
+            with pytest.raises(ValueError, match="inconsistent Grain FULL"):
+                trainer.transaction.save(1)
+            assert ck.latest(folder) is None
+            assert not (folder / "step-1").exists() and not list(folder.rglob("READY"))
+            return
+        if inkling:
+            expected = {k: v.clone() for k, v in trainer.engine.model_parts[0].state_dict().items()}
+            assert len(expected) == 289 and sum(k.endswith("expert_bias_E") for k in expected) == 8
+
+        def check_native(owner, step):
+            optimizer = owner.engine.optim.lr_schedulers.schedulers[0].optimizer
+            current = owner.engine.model_parts[0]
+            vision = set(current.vision_encoder.parameters())
+            assert len(vision) == 44 and len(optimizer.state) == 281
+            for param, initial in zip(current.vision_encoder.parameters(), initial_vision, strict=True):
+                assert param.grad is None and torch.equal(param, initial)
+            for param, state in optimizer.state.items():
+                assert state["step"].item() == (0 if param in vision else step)
+                for key in ("exp_avg", "exp_avg_sq"):
+                    assert bool(state[key].any()) == (param not in vision)
+
+        assert trainer.transaction.save(1)
+        if text_only == "stateful":
+            check_native(trainer, 1)
+        path = folder / "step-1"
+        before = files()
+        assert (path / "READY").is_file()
+        if finite is not None and resume_cfg is None:
+            middle, _ = ck.header(path)
+            assert middle["occurrences"]["chat"]["pending"] == 2
+        if not moments:
+            expected_batch = advance(trainer)
+        if resume_cfg is not None:
+            from dataclasses import replace
+
+            data, _ = ck.header(path)
+            assert data["mode"] == "cycle"
+            assert {k: v["partial_tokens"] for k, v in data["occurrences"].items()} == {"a": 23, "b": 14}
+            other, selected, train = start(
+                stack, requested, 5, replace(resume_cfg, causal_rows=not resume_cfg.causal_rows)
+            )
+            with pytest.raises(ValueError, match="inconsistent Grain FULL"):
+                ck.Transaction(other, selected, train)
+            assert other.dataloader.index == 0
+            wrong, selected, train = start(stack, requested, 4, replace(resume_cfg, mode="infinite"))
+            with pytest.raises(ValueError, match="inconsistent Grain"):
+                ck.Transaction(wrong, selected, train)
+        restored, choice, train = start(stack, requested, 2, resume_cfg or cfg)
+        assert choice.path == path
+        actual = choice.info["schedule"]["recipe"]
+        assert len(actual) == (10 if saved else 9)
+        if saved:
+            assert actual[-1] == {"loss_num_chunks": saved}
+        dl = restored.dataloader
+        initial = dl.state_dict()
+        if saved != requested or fault or moments == "recipe":
+            with pytest.raises(ValueError, match="inconsistent Grain FULL"):
+                ck.Transaction(restored, choice, train)
+            assert dl.index == restored.engine.num_completed_steps == 0 and dl.state_dict() == initial
+        else:
+            restored.transaction = tx = ck.Transaction(restored, choice, train)
+            tx.read(restored.engine.checkpointer.states, path, from_hf=False)
+            tx.validate(True)
+            if text_only == "stateful":
+                check_native(restored, 1)
+            if inkling:
+                assert len(choice.info["params"]) == 281
+                torch.testing.assert_close(restored.engine.model_parts[0].state_dict(), expected, atol=0, rtol=0)
+            if bias:
+                torch.testing.assert_close(
+                    restored.engine.model_parts[0]["layers"].expert_bias_E, torch.arange(4.0) + 7
+                )
+            assert dl.index == 1 and ck.peek(restored) == choice.info["next"]
+            if moments:
+                loaded = restored.engine.checkpointer.states["optimizer"]
+                for left, right in zip(original.state.values(), loaded.state.values(), strict=True):
+                    for key in ("exp_avg", "exp_avg_sq"):
+                        assert right[key].dtype == torch.bfloat16
+                        assert torch.equal(left[key], right[key])
+            else:
+                assert advance(restored) == expected_batch
+                if text_only:
+                    opt = restored.engine.optim.lr_schedulers.schedulers[0].optimizer
+                    for param, initial_param in zip(
+                        restored.engine.model_parts[0].vision_encoder.parameters(), initial_vision, strict=True
+                    ):
+                        assert torch.equal(param, initial_param) and param.grad is None
+                        state = opt.state[param]
+                        assert (
+                            state["step"].item() == 0 and not state["exp_avg"].any() and not state["exp_avg_sq"].any()
+                        )
+                    assert sum(float(v["step"]) == 2 for v in opt.state.values()) == 237
+                if inkling:
+                    torch.testing.assert_close(
+                        restored.engine.model_parts[0].state_dict(),
+                        trainer.engine.model_parts[0].state_dict(),
+                        atol=0,
+                        rtol=0,
+                    )
+                assert dl.index == 2 and dl.state_dict() == trainer.dataloader.state_dict()
+        assert files() == before and list(folder.iterdir()) == [path]
+        if finite is not None:
+            assert tx.save(2)
+            end = folder / "step-2"
+            assert (end / "READY").is_file()
+            final, _ = ck.header(end)
+            if resume_cfg is not None:
+                assert final["planner"]["trained"] == {"a": [128, 128, 0], "b": [128, 128, 0]}
+                assert final["terminal"] is None
+                for line in (end / "steps.jsonl").read_text().splitlines():
+                    rows = json.loads(line)["coordinates"]["rows"]
+                    assert all(parts[0][0] < parts[-1][0] for _, parts in rows)
+            else:
+                print("finite", final["finite_budget"], final["terminal"]["totals"])
+                assert final["terminal"]["totals"]["selected"] == final["terminal"]["totals"]["trained"]
+            last, choice, train = start(stack, requested, 3)
+            assert choice.path == end
+            last.transaction = terminal = ck.Transaction(last, choice, train)
+            terminal.read(last.engine.checkpointer.states, end, from_hf=False)
+            terminal.validate(True)
+            assert last.dataloader.state_dict() == dl.state_dict() and last.dataloader.prepare_step() is None
+        if text_only == "stateful":
+            check_native(restored, 2)
+            assert tx.save(2)
+            check_native(restored, 2)
+            assert ck.select(train, setup(tmp_path)).info["step"] == 2
+
+
+def test_effective_bias_schedule():
+    from titaninfra.config.train import MoEBiasSchedule
+    from titaninfra.models import inkling2_loop
+    from titaninfra.models.moe_balance import resolve_balance
+
+    assert inkling2_loop is not None
+    layer = torch.nn.Module()
+    layer.register_buffer("expert_bias_E", torch.zeros(4))
+    model = torch.nn.ModuleDict({"layers": layer})
+
+    def resolve(coeff=None, frozen=False, calibration=2, multiplier=3, freeze=None):
+        layer.freeze_expert_bias = frozen
+        layer.load_balance_coeff = resolve_balance("inkling2_loop", NS(moe_load_balance_coeff=coeff)).bias_gamma
+        opts = MoEBiasSchedule(calibration_steps=calibration, calibration_multiplier=multiplier, freeze_after=freeze)
+        return ck._bias_schedule(model, NS(moe_bias_schedule=opts), 10)
+
+    assert resolve() == resolve(0.001)
+    assert resolve() != resolve(multiplier=4)
+    assert resolve(calibration=0) == resolve(calibration=0, multiplier=4)
+    assert resolve(frozen=True) == resolve(0.002, True, multiplier=4)
+    assert resolve(freeze=11) == resolve()
+    assert resolve(freeze=5) != resolve()
+
+
+@pytest.mark.parametrize("fault", ["grad", "exp_avg", "exp_avg_sq"])
+def test_idle_encoder_requires_pristine_state(fault):
+    model = torch.nn.Linear(2, 1)
+    optimizer = torch.optim.AdamW(model.parameters())
+    model.bias.grad = torch.ones_like(model.bias)
+    optimizer.step()
+    if fault == "grad":
+        model.weight.grad = torch.ones_like(model.weight)
+    else:
+        state = optimizer.state[model.weight]
+        state.update(
+            step=torch.tensor(0.0), exp_avg=torch.zeros_like(model.weight), exp_avg_sq=torch.zeros_like(model.weight)
+        )
+        state[fault].fill_(1)
+    with pytest.raises(ValueError, match="inconsistent Grain FULL"):
+        ck.contract(model, [optimizer], 1, inactive={"weight"})

@@ -517,55 +517,29 @@ class TestToolUseFailLoud:
 
 
 # ============================================================
-# TestConverterToolColumns — converter MDS column extension
+# Native tool declarations
 # ============================================================
 
 
-class TestConverterToolColumns:
-    """converter.py system/tools MDS column tests."""
+@pytest.mark.skipif(not _has_tokenizer(QWEN3_TOKENIZER), reason="missing qwen3 tokenizer")
+@pytest.mark.parametrize("with_tools", [False, True])
+def test_native_tool_declarations(with_tools):
+    from transformers import AutoTokenizer
 
-    QWEN3_TOKENIZER_PATH = "tests/fixtures/tokenizers/qwen3"
+    from titaninfra.data.sft.dispatch import tokenize_sample
 
-    def _real_tokenizer(self):
-        from transformers import AutoTokenizer
-
-        return AutoTokenizer.from_pretrained(self.QWEN3_TOKENIZER_PATH, trust_remote_code=True)
-
-    def test_prepare_messages_item_with_tools(self):
-        """_prepare_messages_item extracts system and tools into payload."""
-        from titaninfra.data.converter import _prepare_messages_item
-
-        tokenizer = self._real_tokenizer()
-        record = {
-            "messages": [
-                {"role": "user", "blocks": [{"type": "text", "text": "hi"}]},
-                {"role": "assistant", "blocks": [{"type": "text", "text": "hello"}]},
-            ],
-            "system": "You are helpful.",
-            "tools": [{"name": "fn", "description": "desc", "input_schema": {}}],
-        }
-
-        payload, tc = _prepare_messages_item(record, tokenizer, "messages", "test_stream", "qwen3")
-        assert payload["system"] == "You are helpful."
-        assert json.loads(payload["tools"]) == record["tools"]
-        assert tc > 0
-
-    def test_prepare_messages_item_without_tools(self):
-        """Missing system/tools → empty strings."""
-        from titaninfra.data.converter import _prepare_messages_item
-
-        tokenizer = self._real_tokenizer()
-        record = {
-            "messages": [
-                {"role": "user", "blocks": [{"type": "text", "text": "q"}]},
-                {"role": "assistant", "blocks": [{"type": "text", "text": "a"}]},
-            ],
-        }
-
-        payload, tc = _prepare_messages_item(record, tokenizer, "messages", "s", "qwen3")
-        assert payload["system"] == ""
-        assert payload["tools"] == ""
-        assert tc > 0
+    tokenizer = AutoTokenizer.from_pretrained(QWEN3_TOKENIZER, local_files_only=True)
+    record = {"messages": [
+        {"role": "user", "blocks": [{"type": "text", "text": "hi"}]},
+        {"role": "assistant", "blocks": [{"type": "text", "text": "hello"}]},
+    ]}
+    if with_tools:
+        record.update(system="You are helpful.", tools=[{"name": "lookup_city", "description": "Find a city", "input_schema": {}}])
+    encoded = tokenize_sample(record, tokenizer, "qwen3")
+    text = tokenizer.decode(list(encoded.input_ids))
+    assert "hello" in text and any(label != -100 for label in encoded.labels)
+    for value in ("You are helpful.", "lookup_city", "Find a city", "<tools>"):
+        assert (value in text) == with_tools
 
 
 # ============================================================

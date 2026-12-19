@@ -245,6 +245,10 @@ _TOOLS_HEADER_SUFFIX = (
 )
 
 
+SUPPORTED_TYPE_OVERRIDES = frozenset({"text", "thinking", "tool_use"})
+SUPPORTED_BLOCK_WEIGHTS = SUPPORTED_TYPE_OVERRIDES
+
+
 @register("qwen3")
 class Qwen3Encoder(ChatMLCompletion):
     """Token-first encoder for the Qwen3 / Qwen3.5 family."""
@@ -286,6 +290,15 @@ class Qwen3Encoder(ChatMLCompletion):
         type_overrides: dict[str, float] | None = None,
     ) -> list[Segment]:
         thinking_scale = (type_overrides or {}).get("thinking", 1.0)
+        scales = None
+        if self.name == "qwen3":
+            scales = {} if type_overrides is None else type_overrides
+            for tag in scales:
+                if tag not in {"thinking", "text", "tool_use"} and not (
+                    tag in {"tool_result", "image", "history_summary"} and scales[tag] == 0
+                ):
+                    raise ValueError(f"Qwen3 unsupported type override: {tag}")
+                _scale(tag, None, scales)
         segs: list[Segment] = []
 
         # Build effective message list with optional synthesized system at idx None.
@@ -356,6 +369,7 @@ class Qwen3Encoder(ChatMLCompletion):
                 segs.extend(_assistant_segments(
                     msg, msg_index, idx, n, last_query_index,
                     thinking_scale=thinking_scale,
+                    scales=scales,
                     mode_off=mode_off,
                 ))
                 continue
@@ -439,6 +453,23 @@ def _format_tool_call(tc: ToolUseBlock) -> str:
     return f'<tool_call>\n{{"name": "{tc.name}", "arguments": {args_text}}}\n</tool_call>'
 
 
+def _scale(tag, weight, overrides):
+    from titaninfra.config.message_mask import block_multiplier
+    from titaninfra.data.schema import InvalidSampleError
+
+    try:
+        return block_multiplier(tag, weight, overrides)
+    except ValueError as exc:
+        raise InvalidSampleError(str(exc)) from exc
+
+
+def _merged_scale(blocks, cls, tag, overrides):
+    factors = {_scale(tag, b.weight, overrides) for b in blocks if isinstance(b, cls)}
+    if len(factors) > 1:
+        raise ValueError(f"Qwen3 merges {tag} blocks; distinct weights are unsupported")
+    return next(iter(factors), 1.0)
+
+
 def _assistant_segments(
     msg: NormalizedMessage,
     msg_index: int | None,
@@ -448,6 +479,7 @@ def _assistant_segments(
     *,
     thinking_scale: float,
     mode_off: bool,
+    scales: dict[str, float] | None = None,
 ) -> list[Segment]:
     """Emit MARKER + (THINKING)? + CONTENT + (TOOL_CALL)* + MARKER for one assistant turn.
 
@@ -458,6 +490,10 @@ def _assistant_segments(
     ``...</think>\\n\\n<tool_call>...`` form.
     """
     msg_weight = float(msg.weight)
+    text_scale = 1.0
+    if scales is not None:
+        text_scale = _merged_scale(msg.blocks, TextBlock, "text", scales)
+        thinking_scale = _merged_scale(msg.blocks, ThinkingBlock, "thinking", scales)
     text_body = _block_text(msg.blocks)
     thinking = _extract_thinking(msg.blocks)
     tool_calls = _extract_tool_calls(msg.blocks)
@@ -647,7 +683,7 @@ def _assistant_segments(
             token_ids=None,
             kind=SegKind.CONTENT,
             role="assistant",
-            scale_factor=msg_weight,
+            scale_factor=msg_weight * text_scale,
             is_generation=after_query,
             token_class=TokenClass.DECODED,
             msg_index=msg_index,
@@ -656,13 +692,14 @@ def _assistant_segments(
     # Tool calls. Body's trailing \n (above) handles the body→first-call
     # seam. Between calls: \n.
     for j, tc in enumerate(tool_calls):
+        multiplier = _scale("tool_use", tc.weight, scales) if scales is not None else 1.0
         prefix = "\n" if j > 0 else ""
         out.append(Segment(
             text=prefix + _format_tool_call(tc),
             token_ids=None,
             kind=SegKind.TOOL_CALL,
             role="assistant",
-            scale_factor=msg_weight,
+            scale_factor=msg_weight * multiplier,
             is_generation=after_query,
             token_class=TokenClass.DECODED,
             msg_index=msg_index,

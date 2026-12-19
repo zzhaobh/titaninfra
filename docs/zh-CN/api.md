@@ -4,6 +4,10 @@
 
 我们为 TitanInfra 提供统一的数据转换、模型配置、训练和 checkpoint 管理 API。Pretrain、SFT 和 CPT 共用 `Trainer`。原生 RL（GRPO 与 critic-free PPO，1.3.0；actor-critic PPO，1.4.0）是 `titaninfra.rl` 下的独立公开 API——见 [RL 指南](rl.md)。
 
+`TrainConfig.data_backend` 默认且仅支持 `"grain"`。[安装](../../README.zh-CN.md#elastic-grain)后向 `Trainer` 传入[索引数据流](data.md#elastic-grain输入预算)：纯文本为预训练，纯消息为 SFT，混合为 CPT。详见[支持的布局](training.md#grain-dcp)。
+
+[Grain CPT 示例](../../examples/api_tour.py) 直接读取 JSONL 和 Parquet。可选的 `convert_records(text, messages, output)` 用 `read`、`write`、`convert`、`inspect` 导出并核对两个 [RecordV1 包](data.md#recordv1)。输出父目录须已存在，目标须为新目录。`name`、`tokenization.name` 可省略，摘要由库管理。流 ID 固定为 `text` 和 `messages`。导出时按原始流核对内容与身份，不一致立即报错。切换到导出包时只需将两路 `local` 分别指向完整的 `text.parquet` 和 `messages.jsonl` 目录。
+
 ## 根导出
 
 ```python
@@ -54,11 +58,11 @@ optimizer_state_dtype, min_lr_ratio, lr_decay_type, max_grad_norm
 
 ## StreamConfig
 
-每个流独立声明 MDS 数据源、tokenizer、数据类型、packing 和混合方式。
+每个流独立声明 Grain 数据源、tokenizer、数据类型、packing 和混合方式。
 
 ```python
 StreamConfig(
-    local="/data/mds/general/train",
+    local="/data/general.jsonl",
     tokenizer_name="qwen3",
     data_type="text",
     proportion=0.7,
@@ -66,19 +70,12 @@ StreamConfig(
 )
 ```
 
-必填字段：
-
-- `local`：本地 MDS 目录或缓存目录。
-- `tokenizer_name`：必须与转换时写入 `stream_stats.json` 的 key 一致。
-
-重要字段：
-
+- `local`（必填）：本地源或完整包；指定 `remote` 时为独立可写缓存目录。
+- `tokenizer_name` 和 `family`：可省略，显式设置时须与模型家族一致。分词器资产由 `TrainConfig.tokenizer_path` 提供。
 - `data_type`：`"text"`（默认）或 `"messages"`。
-- `family`：原生消息编码必填；支持 `qwen3`、`qwen2_5`、`llama3`、`deepseek_v3`、`deepseek_v4`、`gpt_oss` 和 `gemma4` 等。
-- `remote`：可选远程 MDS 数据源，与 `local` 节点缓存配合使用。
+- `remote`：可选的远程 Parquet 或 Lance 源。
 - `pack_strategy`：`HARD_TRUNCATE`、`SENTENCE_BOUNDARY`、`FULL_SAMPLE` 或 `NO_PACK`。
 - `proportion`、`repeat`、`choose`：互斥的混合控制；同一次训练的所有流必须使用同一种模式。
-- `epoch_size_margin`：用于 token 长度方差和 packing 尾部的安全余量。
 - `history_policy`：可选的逐 block 类型 history `keep`/`drop`/family 支持的 `summarize` 和 `keep_last_n`；配置在流上，而不是 sample 上。`insert_summary=True` 会用上游提供的 summary block 替换 history，且不能与 `keep_last_n` 同用。
 - `add_bos_eos`：仅文本运行时选项；不要在消息流上显式设置为 `True`。
 
@@ -185,94 +182,39 @@ from_hf(
 - `MoEHealthPlugin` 提供 MoE 专家利用率监控 hook。
 - `MoEBiasSchedule(calibration_steps=0, calibration_multiplier=50.0, freeze_after=None)` 配置 expert bias 校准和可选的末期冻结。
 
-## MDS 格式转换 API
+## Grain CLI and RecordV1 API
 
-先安装固定版本 TorchTitan 和 `requirements.txt`，再在 MosaicML Streaming
-源码目录执行 `python -m pip install --no-build-isolation --no-deps .`，最后执行
-`python -m pip install --no-deps -e ".[data]"` 安装数据运行时。
+CLI 和 Python API 均支持本地 JSONL、Parquet、Lance 和 RecordV1 包。`--dst-format` 可选 `jsonl`、`parquet` 或 `lance`。目标须为新目录。
 
-### `DataConvertConfig` 与 `DataConverter`
-
-```python
-from titaninfra.data.converter import DataConvertConfig, DataConverter
-
-config = DataConvertConfig(
-    source="/data/raw/pretrain.jsonl",       # 必填：文件或目录
-    output="/data/mds/general/train",        # 必填
-    tokenizer_path="/models/Qwen3-8B",
-    tokenizer_name="qwen3",                 # 必须与 StreamConfig 一致
-    text_key="text",
-    add_bos=True,
-    add_eos=True,
-    num_shards=16,
-    num_workers=4,
-    checkpoint_interval=50,
-    resume=True,
-    overwrite=False,
-)
-stats = DataConverter(config).convert()
+```bash
+python -m titaninfra.data.grain_cli read chat.jsonl --start 0 --count 2 --preview-chars 80
+python -m titaninfra.data.grain_cli write chat.jsonl chat-copy --dst-format jsonl
+python -m titaninfra.data.grain_cli convert chat.jsonl chat-bundle --dst-format parquet --check-messages --stream-id chat
+python -m titaninfra.data.grain_cli inspect chat-bundle --stats --baseline chat.jsonl --baseline-stream-id chat
 ```
 
-`source` 和 `output` 必填。Pretrain 应显式提供 `tokenizer_path` 与
-`tokenizer_name`，以便 `stream_stats.json` 记录精确 token 统计。常用可选字段：
-
-| 分组 | 字段 |
-|---|---|
-| 输入选择 | `file_format`、`columns`、`field_mapping`、`text_key`、`row_filter` |
-| 输出/schema | `output_format="mds"`、`mds_columns`、`compression`、`size_limit`、`hashes`、`keep_local` |
-| Tokenize | `add_bos=True`、`add_eos=True`、`store_token_count=False`、`num_tokenizer_workers` |
-| 并行转换 | `num_shards=16`、`num_workers=4`、`max_workers`、`batch_size=1000`、`retry=2`、`preload` |
-| 恢复与安全 | `checkpoint_interval`、`resume=False`、`overwrite=False`、`validate_after_convert=True`、`validate_sample_ratio=0.01`、`validate_min_samples=2` |
-| 流元数据 | `stream_id`、`stream_type="pretrain"`；消息感知转换使用 `family` |
-
-`convert() -> dict[str, Any]` 返回聚合统计，并写出均衡 MDS shard、
-`index.json` 和 `stream_stats.json`。已有输出不会被静默覆盖。远程输出遵循
-`OutputPath` 约定，`keep_local` 控制是否保留本地副本。
-
-### `convert_messages_to_mds`
+`read` 从零基序号开始预览。`write` 导出完整源。`convert --check-messages` 在导出前检查非空、兼容 Qwen3 的消息结构。`inspect --stats` 汇总原始内容；`--baseline` 跨格式按顺序比较内容和来源，不一致时退出码为 1。
 
 ```python
-from titaninfra.data.converter import convert_messages_to_mds
+from titaninfra.data.grain_records import read, write, convert, inspect
 
-stats = convert_messages_to_mds(
-    source="/data/raw/sft.jsonl",
-    output="/data/mds/sft/train",
-    tokenizer_path="/models/Qwen3-8B",
-    tokenizer_name="qwen3",
-    family="qwen3",
-    messages_key="messages",
-    stream_id="instruction_v1",
-    num_shards=16,
-    num_workers=4,
-    checkpoint_interval=50,
-    resume=True,
-    overwrite=False,
-)
+rows = read("chat.jsonl", stream_id="chat")
+write(rows, "chat-lance", format="lance")
+convert("chat.jsonl", "chat-parquet", dst_format="parquet", stream_id="chat",
+        name="chat", tokenization={"name": "qwen3"})
+report = inspect("chat-parquet", baseline=rows, stats=True)
+assert report.same_content and report.same_identity
 ```
 
-`source`、`output`、`tokenizer_path` 和 `family` 必填。`family` 必须指定训练
-使用的原生 SFT encoder，从而保证转换和运行时的 token 数、协议标记及 loss
-mask 一致。省略 `tokenizer_name` 时会从 tokenizer 目录名推导，但建议显式
-设置为与 `StreamConfig.tokenizer_name` 相同的值。
-
-其他参数包括 `num_tokenizer_workers`、`batch_size=1000`、`queue_size=4096`、
-`row_filter`、`preload`、`compression`、`message_converter_fn`、
-`size_limit="256MB"`、`resolution_policy` 和 `spatial_merge_size`。
-`message_converter_fn(record) -> record` 可在原生 tokenize 前把特定数据源
-schema 归一化。恢复转换使用 `checkpoint_interval` 与 `resume=True`，不要与
-`overwrite` 语义误用。
-
-MDS 列为 `messages`、`stream_id`、`token_count`、`loss_config`、`system`
-和 `tools`。返回字典包含样本/token/shard 统计，同样的数据写入
-`stream_stats.json`。
+`read` 返回索引记录。`write` 发布前回读校验数据包；`convert` 组合读取和写入。`name` 和 `tokenization` 仅作可选标签，不绑定严格的分词器指纹。
 
 ## Message 格式转换 API
 
-完整 schema、loss/history 规则、能力矩阵、MDS 契约和原生编码管线见
+完整 schema、loss/history 规则、能力矩阵、RecordV1 契约和原生编码管线见
 [Message 系统完整规范](message-system.md)。
 
 以下函数位于 `titaninfra.data.sft.message_converter`，只转换消息结构，
-不负责 tokenize 或写入 MDS。
+不负责 tokenize 或写入 RecordV1。
 
 ### `normalize_to_hf_messages`
 
@@ -301,7 +243,7 @@ rich_messages = to_ir_messages(hf_messages)
 将 HF 或宽松格式消息转回 TitanInfra `blocks` IR。已经是 IR 的消息会保持
 不变；HF `tool_calls`、`tool_call_id`、`reasoning_content` 和文本 content
 会转成对应 rich block。结果可放入 SFT sample 的 `messages` 字段，再交给
-`convert_messages_to_mds` 或 `tokenize_sample`。
+`tokenize_sample`。
 
 完整 schema、block 表、loss weight 瀑布、history policy 和 tool-loop 示例见
 [Message 系统与数据格式](data.md#message-系统-schema)。

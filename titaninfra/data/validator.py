@@ -11,7 +11,7 @@ Design principles (per [[feedback_validate_at_converter_not_runtime]]):
   per the global schema. Family-specific render concerns (capability
   prune) belong to ``dispatch.tokenize_sample``.
 * **Offline only.** Callers are converters and CI lints; the SFT
-  runtime trusts MDS contents and never invokes this.
+  runtime trusts validated records and never invokes this.
 * **Strict by default.** ``validate_or_raise`` is the production entry
   point — it raises ``InvalidTitanInfraMessageError`` on the first bad
   sample, forcing the data producer to fix the source. ``validate``
@@ -22,8 +22,8 @@ Design principles (per [[feedback_validate_at_converter_not_runtime]]):
 Cross-references:
 * doc spec: ``docs/titaninfra_message_format.md`` §2
 * schema struct definitions: ``titaninfra/data/schema.py``
-* converter wire point: ``titaninfra/data/converter.py``
-  (``convert_messages_to_mds``)
+* conversion entry points: ``titaninfra/data/grain_records.py`` and
+  ``titaninfra/data/grain_cli.py``
 """
 
 from __future__ import annotations
@@ -83,7 +83,7 @@ CODE_TYPE_WEIGHT_RANGE = "TYPE_WEIGHT_RANGE"
 # assistant ThinkingBlock alongside it is a literal contradiction and
 # any silent resolution corrupts training data (see v2 next-session
 # doc, Decision 2). The validator fails this loud at the converter
-# stage so it never lands in MDS.
+# stage so it never lands in a training bundle.
 CODE_THINKING_INTENT_CONFLICT = "THINKING_INTENT_CONFLICT"
 
 # Set of all roles allowed in a titaninfra message. Adding a role is a
@@ -524,8 +524,7 @@ _BLOCK_CLASS_TO_TAG: dict[type, str] = {
 def validate(raw: dict | bytes | str, *, family: str | None = None) -> ValidationResult:
     """Validate one sample and return all issues found, no raise.
 
-    Use this from inspection tooling (lint reports, ``inspect_mds.py``,
-    test fixtures). For converter pipelines see ``validate_or_raise``.
+    Use for inspection and lint reports. For strict validation see ``validate_or_raise``.
 
     The input may be a Python dict (already parsed) or raw JSON
     bytes/str (will be decoded). Decode failure produces an issue

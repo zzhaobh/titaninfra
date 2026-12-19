@@ -2,34 +2,19 @@
 
 [简体中文](../zh-CN/development.md) · [README](../../README.md) · [Architecture](architecture.md) · [Research](research.md)
 
+For Grain use the [separate training install](../../README.md#elastic-grain), then `python -m pip install -e '.[dev]'` and `bash scripts/verify_install.sh`. Keep legacy `requirements-dev.txt` separate (different renderer pin). The full GPU image has a different runtime; a Grain pin alone does not qualify it.
+
 ## Environment
 
-Use Python 3.12 and the verified PyTorch 2.15 baseline. Do not replace the pinned TorchTitan engine through implicit dependency resolution.
+Start with a fresh Python 3.12 environment. Earlier GPU training and resume tests used PyTorch 2.15.0+cu132 and Transformers 5.20.2. Current installs pin PyTorch 2.16.0 and Transformers 5.25.1. Training and resume on these versions require separate validation.On Linux with CUDA 13.2 only, if your mirror lacks the pinned PyTorch build, run the README’s `cu132` command first. Do not replace the pinned TorchTitan engine through implicit dependency resolution.
 
 ```bash
 git clone https://github.com/zzhaobh/titaninfra.git
 cd titaninfra
 git checkout open-source
-python3.12 -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip
-
-# Core and development dependencies.
-python -m pip install -r requirements-dev.txt
-
-# Compatible public TorchTitan runtime.
-git clone https://github.com/pytorch/torchtitan.git ../torchtitan
-git -C ../torchtitan checkout 3f967b109edc0c3653fd5a7c82152636a0cb6cdd
-python -m pip install --no-deps -e ../torchtitan
-
-# Install MDS streaming from source to avoid its legacy Transformers<5 cap.
-git clone --depth 1 https://github.com/mosaicml/streaming.git ../streaming
-(cd ../streaming && git fetch --depth 1 origin 1381ca1213fc95b6573efb44e5ec9f85c765ce1c \
-  && git checkout --detach FETCH_HEAD \
-  && python -m pip install --no-build-isolation --no-deps .)
-
-# TitanInfra itself.
-python -m pip install --no-deps -e ".[data,dev]"
+# Complete the README Elastic Grain installation first.
+python -m pip install -e '.[dev]'
+bash scripts/verify_install.sh
 ```
 
 For CPU-only lint/release checks, a lightweight virtual environment with `pytest` is enough. Runtime tests require the dependencies above.
@@ -42,7 +27,7 @@ Download tokenizer assets before running the full suite:
 python tests/fixtures/tokenizers/download_all.py
 ```
 
-These files are generated test inputs and are intentionally ignored by Git. Some upstream assets require access approval or may be unavailable. Small FSB, MATH500, AIME/basic, and multi-turn fixtures are tracked under `tests/fixtures/datasets/`. During pytest startup, `tests/_fixture_mds.py` uses the public conversion APIs to materialize their MDS form under the ignored `data/` directory when runtime dependencies are available.
+These files are generated test inputs and are intentionally ignored by Git. Some upstream assets require access approval or may be unavailable. Small FSB, MATH500, AIME/basic, and multi-turn fixtures are tracked under `tests/fixtures/datasets/`.
 
 ## CPU tests
 

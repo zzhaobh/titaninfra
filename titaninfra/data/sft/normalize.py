@@ -39,6 +39,7 @@ from titaninfra.data.schema import (
     ThinkingBlock,
     ToolResultBlock,
     ToolUseBlock,
+    is_user_query,
 )
 from titaninfra.data.sft.history import HistoryWindow, Summarizer
 from titaninfra.data.sft.message_converter import _render_block, normalize_content
@@ -70,7 +71,7 @@ def _compute_history_boundary(raw_messages: list, keep_last_n: int | None) -> in
     if not keep_last_n or keep_last_n < 1:
         last_user_idx = -1
         for i, raw in enumerate(raw_messages):
-            if isinstance(raw, dict) and raw.get("role") == "user":
+            if isinstance(raw, dict) and is_user_query(raw.get("role"), raw.get("user_query", msgspec.UNSET)):
                 last_user_idx = i
         return last_user_idx if last_user_idx > 0 else 0
 
@@ -108,7 +109,7 @@ def summary_role(style: str) -> Role:
 def from_sft_sample(sample_json: dict, *, history: HistoryWindow | None = None) -> NormalizedSample:
     """Normalize a raw titaninfra SFTSample dict into a NormalizedSample.
 
-    Input shape (titaninfra on-disk MDS row, ``messages`` column already
+    Input shape (titaninfra SFT record, ``messages`` column already
     JSON-decoded into a dict / list)::
 
         {
@@ -159,7 +160,7 @@ def from_sft_sample(sample_json: dict, *, history: HistoryWindow | None = None) 
 
     last_user_idx = -1
     for i, raw in enumerate(raw_messages):
-        if isinstance(raw, dict) and raw.get("role") == "user":
+        if isinstance(raw, dict) and is_user_query(raw.get("role"), raw.get("user_query", msgspec.UNSET)):
             last_user_idx = i
 
     normalized: list[NormalizedMessage] = []
@@ -291,6 +292,7 @@ def _normalize_one_message(raw: dict, *, turn_role: str = "current") -> Normaliz
 
     return NormalizedMessage(
         role=role,
+        user_query=raw.get("user_query"),
         weight=weight,
         task=task if isinstance(task, str) else None,
         name=raw.get("name"),
@@ -308,7 +310,7 @@ def _coerce_blocks(
 ) -> tuple[Block, ...]:
     """Build the structured Block tuple Phase 2+ encoders walk directly.
 
-    Three input shapes (all observed in production MDS):
+    Three input shapes (all observed in production records):
 
     1. ``blocks`` is a list of dicts with ``type`` discriminators — decode
        each through msgspec into the appropriate Block subclass.
@@ -416,6 +418,7 @@ def _apply_history_policy_to_message(
             new_blocks.append(TextBlock(text=summary_text))
     return NormalizedMessage(
         role=nm.role,
+        user_query=nm.user_query,
         weight=nm.weight,
         task=nm.task,
         name=nm.name,

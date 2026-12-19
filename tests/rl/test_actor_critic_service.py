@@ -575,8 +575,11 @@ def test_batch_mean_loss_config_is_the_legacy_grpo_path():
     from torchtitan.components.loss import ChunkedLossWrapper
     from torchtitan.rl.trainer.losses.grpo import GRPOLoss
 
+    from titaninfra.rl.services.supervision import MessageGRPOLoss
+
     plain = _default_loss_config(_ppo_algorithm(), global_vocab_size=6)
-    assert type(plain) is GRPOLoss.Config
+    assert type(plain) is MessageGRPOLoss.Config
+    assert isinstance(plain, GRPOLoss.Config)
     chunked = _default_loss_config(_ppo_algorithm(num_loss_chunks=2), global_vocab_size=6)
     assert type(chunked) is ChunkedLossWrapper.Config
 

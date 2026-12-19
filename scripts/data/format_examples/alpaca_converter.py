@@ -5,14 +5,7 @@ The optional input context is appended to the instruction. Records using prompt
 instead of instruction are also accepted.
 
 Example:
-    convert_messages_to_mds(
-        source="/data/alpaca.jsonl",
-        output="/data/alpaca/mds/train",
-        tokenizer_path="/models/Qwen3-8B",
-        family="qwen3",
-        message_converter_fn=convert_alpaca,
-        num_shards=16,
-    )
+    python scripts/data/prepare_sft.py --input raw.jsonl --output chat.parquet --format alpaca
 """
 
 

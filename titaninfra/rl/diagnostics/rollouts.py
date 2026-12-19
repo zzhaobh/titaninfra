@@ -112,6 +112,7 @@ def summarize_rollout_groups(groups: Any) -> dict:
     """
     checked = _checked_groups(groups)
 
+    block_metrics = {}
     num_rollouts = 0
     identities: list[dict] = []
     finish_reasons: dict[str, int] = {}
@@ -133,6 +134,10 @@ def summarize_rollout_groups(groups: Any) -> dict:
         )
         group_rewards: list[float] = []
         for rollout in group.rollouts:
+            if rollout.block_observed and not block_metrics:
+                from titaninfra.rl.diagnostics.blocks import rollout_counts
+
+                block_metrics = rollout_counts(checked)
             num_rollouts += 1
             policy_versions.append(rollout.policy_version)
             if rollout.status in _TRUNCATED_STATUSES:
@@ -170,6 +175,7 @@ def summarize_rollout_groups(groups: Any) -> dict:
         return count / num_rollouts if num_rollouts else 0.0
 
     return {
+        **block_metrics,
         "num_groups": len(checked),
         "num_rollouts": num_rollouts,
         "groups": identities,
@@ -209,6 +215,10 @@ def rollout_json_records(groups: Any, *, record_artifacts: bool = False) -> list
     when ``False`` (the default) the field is absent entirely and the raw
     array never enters the records.
     """
+    return _records(groups, record_artifacts=record_artifacts, include_prompts=True)
+
+
+def _records(groups, *, record_artifacts, include_prompts):
     if not isinstance(record_artifacts, bool):
         raise ValueError(f"record_artifacts must be a bool, got {record_artifacts!r}")
     checked = _checked_groups(groups)
@@ -257,13 +267,24 @@ def rollout_json_records(groups: Any, *, record_artifacts: bool = False) -> list
                     "rollout_id": completion.rollout_id,
                     "request_id": completion.request_id,
                     "turn_index": turn_index,
-                    "prompt_token_ids": list(turn.prompt_token_ids),
+                    "prompt_token_ids": list(turn.prompt_token_ids) if include_prompts else None,
                     "completion_token_ids": list(completion.token_ids),
                     "behavior_logprobs": list(completion.behavior_logprobs),
                     "finish_reason": completion.finish_reason,
                     "stop_reason": completion.stop_reason,
                     "message": _json_safe(completion.message),
                 }
+                if turn.query_start is not None or turn.bridge_action is not None:
+                    record.update(
+                        query_start=turn.query_start,
+                        bridge_action=turn.bridge_action.value if turn.bridge_action else None,
+                        prompt_prefix_len=turn.prompt_prefix_len,
+                    )
+                if turn.message_mask_json is not None:
+                    import json
+
+                    record["message_mask"] = json.loads(turn.message_mask_json)
+                    record["token_scales"] = list(turn.token_scales)
                 if turn.images:
                     record['image_sha256'] = [image.digest for image in turn.images]
                 if record_artifacts:

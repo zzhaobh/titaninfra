@@ -45,7 +45,10 @@ except PackageNotFoundError:
     __version__ = "1.4.0"
 
 _LAZY_EXPORTS = {
+    "MessageMaskConfig": ("titaninfra.config", "MessageMaskConfig"),
     "ModelConfig": ("titaninfra.config", "ModelConfig"),
+    "DiagnosticsConfig": ("titaninfra.config", "DiagnosticsConfig"),
+    "BlockMetricsConfig": ("titaninfra.config", "BlockMetricsConfig"),
     "TrainConfig": ("titaninfra.config", "TrainConfig"),
     "StreamConfig": ("titaninfra.config", "StreamConfig"),
     "PackStrategy": ("titaninfra.config", "PackStrategy"),
@@ -64,7 +67,10 @@ _LAZY_EXPORTS = {
 }
 
 __all__ = [
+    "MessageMaskConfig",
     "ModelConfig",
+    "DiagnosticsConfig",
+    "BlockMetricsConfig",
     "TrainConfig",
     "StreamConfig",
     "PackStrategy",

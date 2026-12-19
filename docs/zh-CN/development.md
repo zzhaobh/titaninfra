@@ -2,34 +2,19 @@
 
 [English](../en/development.md) · [README](../../README.zh-CN.md)
 
+Grain 请使用[独立训练环境](../../README.zh-CN.md#elastic-grain)，再运行 `python -m pip install -e '.[dev]'` 和 `bash scripts/verify_install.sh`。旧版 `requirements-dev.txt` 固定了不同的 renderer 版本，请分开使用。完整 GPU 镜像使用不同运行时，仅固定 Grain 版本不能证明兼容。
+
 ## 环境
 
-使用 Python 3.12 和已验证的 PyTorch 2.15 基线。不要通过隐式依赖解析替换固定的 TorchTitan 引擎。
+新建 Python 3.12 环境。此前 GPU 训练和恢复测试使用 PyTorch 2.15.0+cu132 和 Transformers 5.20.2。当前安装固定为 PyTorch 2.16.0 和 Transformers 5.25.1，训练和恢复需另行验证。仅在 Linux CUDA 13.2 上，若默认镜像缺少指定的 PyTorch 版本，请按 README 中的 `cu132` 命令先安装 PyTorch。不要通过隐式依赖解析替换固定的 TorchTitan 引擎。
 
 ```bash
 git clone https://github.com/zzhaobh/titaninfra.git
 cd titaninfra
 git checkout open-source
-python3.12 -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip
-
-# 核心与开发依赖。
-python -m pip install -r requirements-dev.txt
-
-# 兼容的公开 TorchTitan 运行时。
-git clone https://github.com/pytorch/torchtitan.git ../torchtitan
-git -C ../torchtitan checkout 3f967b109edc0c3653fd5a7c82152636a0cb6cdd
-python -m pip install --no-deps -e ../torchtitan
-
-# 从源码安装 MDS streaming，避开旧版 Transformers<5 元数据限制。
-git clone --depth 1 https://github.com/mosaicml/streaming.git ../streaming
-(cd ../streaming && git fetch --depth 1 origin 1381ca1213fc95b6573efb44e5ec9f85c765ce1c \
-  && git checkout --detach FETCH_HEAD \
-  && python -m pip install --no-build-isolation --no-deps .)
-
-# 安装 TitanInfra 本身。
-python -m pip install --no-deps -e ".[data,dev]"
+# 先完成 README 的 Elastic Grain 安装。
+python -m pip install -e '.[dev]'
+bash scripts/verify_install.sh
 ```
 
 如果只是运行 CPU 静态/release 检查，安装 `pytest` 的轻量虚拟环境即可。运行时测试需要上述完整依赖。
@@ -42,7 +27,7 @@ python -m pip install --no-deps -e ".[data,dev]"
 python tests/fixtures/tokenizers/download_all.py
 ```
 
-这些文件是生成的测试输入，已被 Git 忽略。部分上游资源需要访问授权或可能不可用。FSB、MATH500、AIME/basic 和多轮测试所需的小型 fixture 已保存在 `tests/fixtures/datasets/`。pytest 启动时，`tests/_fixture_mds.py` 会在运行时依赖可用的环境中，通过公开转换 API 将这些原料的 MDS 形式生成到被忽略的 `data/` 目录。
+这些文件是生成的测试输入，已被 Git 忽略。部分上游资源需要访问授权或可能不可用。FSB、MATH500、AIME/basic 和多轮测试所需的小型 fixture 已保存在 `tests/fixtures/datasets/`。
 
 ## CPU 测试
 

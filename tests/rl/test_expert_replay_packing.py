@@ -263,8 +263,11 @@ def test_real_batcher_factory_selects_subclass_only_when_replay_enabled():
         hf_assets_path="unused",
     )
 
+    from titaninfra.rl.services.supervision import MessageBatcher
+
     disabled = _default_batcher_factory(**common)
-    assert type(disabled) is Batcher
+    assert type(disabled) is MessageBatcher
+    assert isinstance(disabled, Batcher)
 
     enabled = _default_batcher_factory(
         **{**common, "expert_replay": ExpertReplayConfig(enabled=True)}

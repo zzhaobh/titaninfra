@@ -6,9 +6,12 @@ from pathlib import Path
 import pytest
 from transformers import AutoTokenizer
 
-from tests._mds_utils import load_mds_samples
 from tests.oracle._jinja_oracle._jinja_renderer import tokenize_with_hf_template
-from titaninfra.data.converter import convert_messages_to_mds
+from titaninfra.config.data import StreamConfig
+from titaninfra.config.message_mask import MessageMaskConfig
+from titaninfra.data.grain_documents import process_window
+from titaninfra.data.grain_records import convert, inspect, read
+from titaninfra.data.grain_sources import RawRow
 from titaninfra.data.sft.message_converter import normalize_to_hf_messages
 from titaninfra.data.sft.types import IGNORE_INDEX
 
@@ -51,48 +54,6 @@ def _write_jsonl(path: str, records: list[dict]):
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
 
-def _extract_user_text(messages: list[dict]) -> str:
-    """Extract user text from messages (either raw block format or HF format)."""
-    for m in messages:
-        if m.get("role") != "user":
-            continue
-        blocks = m.get("blocks")
-        if blocks:
-            return blocks[0].get("text", "")
-        content = m.get("content")
-        if isinstance(content, str):
-            return content
-        if isinstance(content, list):
-            for b in content:
-                if b.get("type") == "text":
-                    return b.get("text", "")
-    return ""
-
-
-def _find_matching_raw(mds_messages: list[dict], raw_samples: list[list[dict]]) -> list[dict] | None:
-    """Find the raw sample whose user text matches the MDS-loaded sample."""
-    mds_user = _extract_user_text(mds_messages)
-    for raw_msgs in raw_samples:
-        if _extract_user_text(raw_msgs) == mds_user:
-            return raw_msgs
-    return None
-
-
-def _create_mds(samples: list[dict], tmp_dir: str, num_shards: int = 2) -> str:
-    jsonl_path = str(Path(tmp_dir) / "input.jsonl")
-    mds_out = str(Path(tmp_dir) / "mds_out")
-    _write_jsonl(jsonl_path, samples)
-    convert_messages_to_mds(
-        source=jsonl_path,
-        output=mds_out,
-        tokenizer_path=QWEN3_TOKENIZER,
-        family="qwen3",
-        num_shards=num_shards,
-        overwrite=True,
-    )
-    return mds_out
-
-
 @pytest.fixture(scope="module")
 def fsb_raw_samples():
     if not FSB_DATA_PATH.exists():
@@ -102,7 +63,7 @@ def fsb_raw_samples():
 
 @pytest.fixture(scope="module")
 def tokenizer():
-    return AutoTokenizer.from_pretrained(QWEN3_TOKENIZER, trust_remote_code=True)
+    return AutoTokenizer.from_pretrained(QWEN3_TOKENIZER, local_files_only=True, trust_remote_code=False)
 
 
 class TestFSBRawParsing:
@@ -146,80 +107,94 @@ class TestFSBRawParsing:
                 assert "</think>" not in text, f"Sample {i}: raw block text contains </think> tag"
 
 
-class TestFSBMDSConversion:
-    """Tests for test fsbmdsconversion."""
+@pytest.fixture(scope="module")
+def source(tmp_path_factory, fsb_raw_samples):
+    path = tmp_path_factory.mktemp("fsb") / "source.jsonl"
+    _write_jsonl(str(path), [_wrap_as_titaninfra_jsonl(m) for m in fsb_raw_samples])
+    return path
 
-    @pytest.fixture(autouse=True)
-    def setup(self, tmp_path, fsb_raw_samples, tokenizer):
-        self.tmp_dir = str(tmp_path)
-        self.tokenizer = tokenizer
-        titaninfra_records = [_wrap_as_titaninfra_jsonl(msgs) for msgs in fsb_raw_samples]
-        self.mds_path = _create_mds(titaninfra_records, self.tmp_dir, num_shards=2)
-        self.loaded = load_mds_samples(self.mds_path)
-        self.raw_samples = fsb_raw_samples
 
-    def test_sample_count_preserved(self):
-        assert len(self.loaded) == 10
-
-    def test_messages_parseable(self):
-        for i, sample in enumerate(self.loaded):
-            msgs = sample["messages"]
-            assert isinstance(msgs, list), f"Sample {i}: messages not a list"
-            assert len(msgs) >= 2, f"Sample {i}: fewer than 2 messages"
-
-    def test_thinking_block_survives_roundtrip(self):
-        """ThinkingBlock must survive MDS roundtrip as blocks format."""
-        for i, sample in enumerate(self.loaded):
-            msgs = sample["messages"]
-            asst_msgs = [m for m in msgs if m["role"] == "assistant"]
-            assert len(asst_msgs) >= 1, f"Sample {i}: no assistant message"
-            asst = asst_msgs[0]
-            content = asst.get("content") or asst.get("blocks")
-            assert isinstance(content, list), (
-                f"Sample {i}: assistant content should be blocks list, got {type(content)}"
+@pytest.fixture(scope="module", params=["jsonl", "parquet", "lance"])
+def grain_samples(request, source, fsb_raw_samples, tokenizer):
+    dst = source.with_name("bundle." + request.param)
+    convert(source, dst, stream_id="fsb")
+    view = read(dst)
+    comparison = inspect(view, baseline=read(source, stream_id="fsb"))
+    assert comparison.same_identity and comparison.same_content and len(view) == 10
+    assert view.stream_id == "fsb" and view.format == request.param
+    rows = [RawRow(r.source_id, r.ordinal, r.payload) for r in view]
+    for ordinal, row in enumerate(rows):
+        assert row.index == ordinal
+        messages = row.data["messages"]
+        assert isinstance(messages, list) and len(messages) >= 2
+        assistant = next(m for m in messages if m["role"] == "assistant")
+        assert any(b["type"] == "thinking" for b in assistant["blocks"])
+        assert row.data == {"messages": fsb_raw_samples[ordinal]}
+    samples = [row.data for row in rows]
+    encodings = {}
+    for scale in (None, 0.0, 0.5):
+        overrides = {} if scale is None else {"thinking": scale}
+        config = StreamConfig(
+            local=str(dst),
+            stream_id="fsb",
+            family="qwen3",
+            data_type="messages",
+            pack_strategy="full_sample",
+            message_mask=None if scale is None else MessageMaskConfig(type_overrides=overrides),
+        )
+        outcomes = process_window(rows, config, tokenizer, seq_len=32768, epoch=0, start_ordinal=0)
+        encodings[scale] = []
+        assert len(outcomes) == len(rows)
+        for ordinal, outcome in enumerate(outcomes):
+            assert outcome.occurrence.ordinal == outcome.occurrence.index == ordinal
+            assert outcome.reason is None
+            doc = outcome.document
+            assert len(doc) > 0
+            ids = [t[0] for t in doc]
+            labels = [t[1] for t in doc]
+            weights = [t[2] for t in doc] if len(doc[0]) == 3 else None
+            oracle = tokenize_with_hf_template(
+                messages=fsb_raw_samples[ordinal],
+                tokenizer=tokenizer,
+                max_length=32768,
+                loss_config={"type_overrides": overrides} if overrides else None,
+                return_weights=True,
             )
-            block_types = [b.get("type") for b in content]
-            assert "thinking" in block_types, (
-                f"Sample {i}: thinking block lost after MDS roundtrip. "
-                f"Block types: {block_types}"
-            )
+            assert ids == oracle[0]
+            assert labels == oracle[1]
+            assert labels[-2:] == [151645, 198]
+            if scale is not None:
+                assert weights == oracle[2]
+            else:
+                assert oracle[2] is None
+                if weights is not None:
+                    assert weights == [float(y != IGNORE_INDEX) for y in labels]
+            encodings[scale].append((ids, labels, weights))
+    assert sum(len(s[0]) for s in encodings[None]) == 26843
+    assert sum(y != IGNORE_INDEX for s in encodings[None] for y in s[1]) == 23570
+    return samples, encodings
 
-    def test_token_count_column_positive(self):
-        for i, sample in enumerate(self.loaded):
-            assert sample["token_count"] > 0, f"Sample {i}: token_count <= 0"
 
-    def test_stream_id_column_present(self):
-        for i, sample in enumerate(self.loaded):
-            assert "stream_id" in sample
-
-
-class TestFSBTokenization:
-    """Tests for test fsbtokenization."""
-
+class _GrainSamples:
     @pytest.fixture(autouse=True)
-    def setup(self, tmp_path, fsb_raw_samples, tokenizer):
-        self.tmp_dir = str(tmp_path)
-        self.tokenizer = tokenizer
-        titaninfra_records = [_wrap_as_titaninfra_jsonl(msgs) for msgs in fsb_raw_samples]
-        self.mds_path = _create_mds(titaninfra_records, self.tmp_dir, num_shards=2)
-        self.loaded = load_mds_samples(self.mds_path)
+    def setup(self, grain_samples, fsb_raw_samples, tokenizer):
+        self.loaded, self.encodings = grain_samples
         self.raw_samples = fsb_raw_samples
+        self.tokenizer = tokenizer
 
+
+class TestFSBTokenization(_GrainSamples):
     def test_input_ids_match_hf_apply_chat_template(self):
         """Verify input ids match hf apply chat template."""
         for i, sample in enumerate(self.loaded):
-            mds_messages = sample["messages"]
-            input_ids_titaninfra, _ = tokenize_with_hf_template(
-                messages=mds_messages,
-                tokenizer=self.tokenizer,
-                max_length=32768,
-            )
+            input_ids_titaninfra, _ = self.encodings[None][i][:2]
 
-            raw_msgs = _find_matching_raw(mds_messages, self.raw_samples)
-            assert raw_msgs is not None, f"Sample {i}: no matching raw sample found"
+            raw_msgs = self.raw_samples[i]
             hf_messages, _ = normalize_to_hf_messages(raw_msgs)
             input_ids_hf = self.tokenizer.apply_chat_template(
-                hf_messages, tokenize=True, add_generation_prompt=False,
+                hf_messages,
+                tokenize=True,
+                add_generation_prompt=False,
                 return_dict=False,
             )
 
@@ -231,11 +206,7 @@ class TestFSBTokenization:
     def test_think_tags_in_tokenized_text(self):
         """Tokenized text must contain <think> and </think> tags."""
         for i, sample in enumerate(self.loaded):
-            input_ids, _ = tokenize_with_hf_template(
-                messages=sample["messages"],
-                tokenizer=self.tokenizer,
-                max_length=32768,
-            )
+            input_ids, _ = self.encodings[None][i][:2]
             decoded = self.tokenizer.decode(input_ids, skip_special_tokens=False)
             assert "<think>" in decoded, f"Sample {i}: <think> tag missing from decoded text"
             assert "</think>" in decoded, f"Sample {i}: </think> tag missing from decoded text"
@@ -243,78 +214,44 @@ class TestFSBTokenization:
     def test_thinking_content_present_in_tokenized_text(self):
         """The thinking content from ThinkingBlock must appear in the final tokenized sequence."""
         for i, sample in enumerate(self.loaded):
-            input_ids, _ = tokenize_with_hf_template(
-                messages=sample["messages"],
-                tokenizer=self.tokenizer,
-                max_length=32768,
-            )
+            input_ids, _ = self.encodings[None][i][:2]
             decoded = self.tokenizer.decode(input_ids, skip_special_tokens=False)
 
-            raw_msgs = _find_matching_raw(sample["messages"], self.raw_samples)
-            assert raw_msgs is not None, f"Sample {i}: no matching raw sample found"
+            raw_msgs = self.raw_samples[i]
             original_thinking = raw_msgs[1]["blocks"][0]["text"]
             snippet = original_thinking[:50]
             assert snippet in decoded, (
-                f"Sample {i}: thinking content not found in tokenized text. "
-                f"Expected snippet: '{snippet}'"
+                f"Sample {i}: thinking content not found in tokenized text. Expected snippet: '{snippet}'"
             )
 
     def test_think_tag_order(self):
         """<think> must appear before </think> in the decoded sequence."""
         for i, sample in enumerate(self.loaded):
-            input_ids, _ = tokenize_with_hf_template(
-                messages=sample["messages"],
-                tokenizer=self.tokenizer,
-                max_length=32768,
-            )
+            input_ids, _ = self.encodings[None][i][:2]
             decoded = self.tokenizer.decode(input_ids, skip_special_tokens=False)
             think_pos = decoded.find("<think>")
             end_think_pos = decoded.find("</think>")
-            assert think_pos < end_think_pos, (
-                f"Sample {i}: <think> at {think_pos} but </think> at {end_think_pos}"
-            )
+            assert think_pos < end_think_pos, f"Sample {i}: <think> at {think_pos} but </think> at {end_think_pos}"
 
     def test_response_text_after_think_close(self):
         """The text block content must appear AFTER </think> in the final sequence."""
         for i, sample in enumerate(self.loaded):
-            input_ids, _ = tokenize_with_hf_template(
-                messages=sample["messages"],
-                tokenizer=self.tokenizer,
-                max_length=32768,
-            )
+            input_ids, _ = self.encodings[None][i][:2]
             decoded = self.tokenizer.decode(input_ids, skip_special_tokens=False)
             end_think_pos = decoded.find("</think>")
 
-            raw_msgs = _find_matching_raw(sample["messages"], self.raw_samples)
-            assert raw_msgs is not None, f"Sample {i}: no matching raw sample found"
+            raw_msgs = self.raw_samples[i]
             original_text = raw_msgs[1]["blocks"][1]["text"]
             snippet = original_text[:50]
             text_pos = decoded.find(snippet)
-            assert text_pos > end_think_pos, (
-                f"Sample {i}: response text at {text_pos} but </think> at {end_think_pos}"
-            )
+            assert text_pos > end_think_pos, f"Sample {i}: response text at {text_pos} but </think> at {end_think_pos}"
 
 
-class TestFSBLossMask:
-    """Tests for test fsbloss mask."""
-
-    @pytest.fixture(autouse=True)
-    def setup(self, tmp_path, fsb_raw_samples, tokenizer):
-        self.tmp_dir = str(tmp_path)
-        self.tokenizer = tokenizer
-        titaninfra_records = [_wrap_as_titaninfra_jsonl(msgs) for msgs in fsb_raw_samples]
-        self.mds_path = _create_mds(titaninfra_records, self.tmp_dir, num_shards=2)
-        self.loaded = load_mds_samples(self.mds_path)
-        self.raw_samples = fsb_raw_samples
-
+class TestFSBLossMask(_GrainSamples):
     def test_user_tokens_all_masked(self):
         """User message tokens must all have labels = IGNORE_INDEX."""
         for i, sample in enumerate(self.loaded):
-            input_ids, labels = tokenize_with_hf_template(
-                messages=sample["messages"],
-                tokenizer=self.tokenizer,
-                max_length=32768,
-            )
+            input_ids, labels = self.encodings[None][i][:2]
             hf_messages, weights = normalize_to_hf_messages(sample["messages"])
             user_text = hf_messages[0]["content"]
             user_tokens = self.tokenizer.encode(user_text, add_special_tokens=False)
@@ -335,26 +272,19 @@ class TestFSBLossMask:
     def test_assistant_tokens_have_loss(self):
         """Assistant message tokens (thinking + text) must have loss > 0 total."""
         for i, sample in enumerate(self.loaded):
-            input_ids, labels = tokenize_with_hf_template(
-                messages=sample["messages"],
-                tokenizer=self.tokenizer,
-                max_length=32768,
-            )
+            input_ids, labels = self.encodings[None][i][:2]
             loss_token_count = sum(1 for lbl in labels if lbl != IGNORE_INDEX)
             assert loss_token_count > 0, f"Sample {i}: no tokens have loss"
 
     def test_thinking_tokens_participate_in_loss(self):
         """By default, <think>...</think> content tokens should have loss (not masked)."""
         for i, sample in enumerate(self.loaded):
-            input_ids, labels = tokenize_with_hf_template(
-                messages=sample["messages"],
-                tokenizer=self.tokenizer,
-                max_length=32768,
-            )
+            input_ids, labels = self.encodings[None][i][:2]
             think_open_ids = self.tokenizer.encode("<think>", add_special_tokens=False)
             think_close_ids = self.tokenizer.encode("</think>", add_special_tokens=False)
 
             from tests.oracle._jinja_oracle._jinja_renderer import _find_thinking_ranges
+
             ranges = _find_thinking_ranges(input_ids, 0, len(input_ids), think_open_ids, think_close_ids)
             assert len(ranges) >= 1, f"Sample {i}: no thinking ranges found"
 
@@ -364,18 +294,13 @@ class TestFSBLossMask:
             thinking_labels = labels[inner_start:inner_end]
             loss_count = sum(1 for lbl in thinking_labels if lbl != IGNORE_INDEX)
             assert loss_count == len(thinking_labels), (
-                f"Sample {i}: thinking tokens partially masked! "
-                f"{loss_count}/{len(thinking_labels)} have loss"
+                f"Sample {i}: thinking tokens partially masked! {loss_count}/{len(thinking_labels)} have loss"
             )
 
     def test_loss_mask_no_gap_in_assistant_content(self):
         """Within the assistant's loss region, there should be no unexpected masked gaps."""
         for i, sample in enumerate(self.loaded):
-            input_ids, labels = tokenize_with_hf_template(
-                messages=sample["messages"],
-                tokenizer=self.tokenizer,
-                max_length=32768,
-            )
+            input_ids, labels = self.encodings[None][i][:2]
             first_loss = None
             last_loss = None
             for j, lbl in enumerate(labels):
@@ -395,45 +320,24 @@ class TestFSBLossMask:
     def test_loss_ratio_reasonable(self):
         """Loss tokens should be a significant portion (>20%) of total tokens."""
         for i, sample in enumerate(self.loaded):
-            input_ids, labels = tokenize_with_hf_template(
-                messages=sample["messages"],
-                tokenizer=self.tokenizer,
-                max_length=32768,
-            )
+            input_ids, labels = self.encodings[None][i][:2]
             total = len(labels)
             loss_count = sum(1 for lbl in labels if lbl != IGNORE_INDEX)
             ratio = loss_count / total if total > 0 else 0
             assert ratio > 0.2, (
-                f"Sample {i}: loss ratio too low ({ratio:.2%}). "
-                f"Only {loss_count}/{total} tokens have loss"
+                f"Sample {i}: loss ratio too low ({ratio:.2%}). Only {loss_count}/{total} tokens have loss"
             )
 
 
-class TestFSBThinkingScaling:
-    """Tests for test fsbthinking scaling."""
-
-    @pytest.fixture(autouse=True)
-    def setup(self, tmp_path, fsb_raw_samples, tokenizer):
-        self.tmp_dir = str(tmp_path)
-        self.tokenizer = tokenizer
-        titaninfra_records = [_wrap_as_titaninfra_jsonl(msgs) for msgs in fsb_raw_samples]
-        self.mds_path = _create_mds(titaninfra_records, self.tmp_dir, num_shards=2)
-        self.loaded = load_mds_samples(self.mds_path)
-
+class TestFSBThinkingScaling(_GrainSamples):
     def test_thinking_scale_zero_masks_thinking_content(self):
         """type_overrides={"thinking": 0.0} should mask thinking content but keep markers."""
-        sample = self.loaded[0]
-        input_ids, labels, loss_weights = tokenize_with_hf_template(
-            messages=sample["messages"],
-            tokenizer=self.tokenizer,
-            max_length=32768,
-            loss_config={"type_overrides": {"thinking": 0.0}},
-            return_weights=True,
-        )
+        input_ids, labels, loss_weights = self.encodings[0.0][0]
         think_open_ids = self.tokenizer.encode("<think>", add_special_tokens=False)
         think_close_ids = self.tokenizer.encode("</think>", add_special_tokens=False)
 
         from tests.oracle._jinja_oracle._jinja_renderer import _find_thinking_ranges
+
         ranges = _find_thinking_ranges(input_ids, 0, len(input_ids), think_open_ids, think_close_ids)
         assert len(ranges) >= 1
 
@@ -451,20 +355,14 @@ class TestFSBThinkingScaling:
 
     def test_thinking_scale_half_produces_weights(self):
         """type_overrides={"thinking": 0.5} should produce non-None loss_weights."""
-        sample = self.loaded[0]
-        input_ids, labels, loss_weights = tokenize_with_hf_template(
-            messages=sample["messages"],
-            tokenizer=self.tokenizer,
-            max_length=32768,
-            loss_config={"type_overrides": {"thinking": 0.5}},
-            return_weights=True,
-        )
+        input_ids, labels, loss_weights = self.encodings[0.5][0]
         assert loss_weights is not None, "loss_weights should not be None with scale=0.5"
 
         think_open_ids = self.tokenizer.encode("<think>", add_special_tokens=False)
         think_close_ids = self.tokenizer.encode("</think>", add_special_tokens=False)
 
         from tests.oracle._jinja_oracle._jinja_renderer import _find_thinking_ranges
+
         ranges = _find_thinking_ranges(input_ids, 0, len(input_ids), think_open_ids, think_close_ids)
         inner_start, inner_end = ranges[0]
 
@@ -475,13 +373,7 @@ class TestFSBThinkingScaling:
 
     def test_no_scaling_produces_no_weights(self):
         """Without type_overrides, loss_weights should be None (fast path)."""
-        sample = self.loaded[0]
-        input_ids, labels, loss_weights = tokenize_with_hf_template(
-            messages=sample["messages"],
-            tokenizer=self.tokenizer,
-            max_length=32768,
-            return_weights=True,
-        )
+        input_ids, labels, loss_weights = self.encodings[None][0]
         assert loss_weights is None, "loss_weights should be None without type_overrides"
 
 
@@ -490,7 +382,7 @@ class TestFSBConversionScript:
 
     def test_parse_assistant_blocks_with_think_tags(self):
         """_parse_assistant_blocks correctly splits <think>...</think> + text."""
-        from scripts.data.convert_fsb_to_mds import _parse_assistant_blocks
+        from scripts.data.fsb_normalize import _parse_assistant_blocks
 
         content = "<think>Let me analyze this problem.\nStep 1: ...</think>Here is the answer."
         blocks = _parse_assistant_blocks(content)
@@ -504,7 +396,7 @@ class TestFSBConversionScript:
 
     def test_parse_assistant_blocks_no_think_tags(self):
         """Content without <think> tags becomes a single TextBlock."""
-        from scripts.data.convert_fsb_to_mds import _parse_assistant_blocks
+        from scripts.data.fsb_normalize import _parse_assistant_blocks
 
         content = "Direct answer without thinking."
         blocks = _parse_assistant_blocks(content)
@@ -514,7 +406,7 @@ class TestFSBConversionScript:
 
     def test_convert_row_basic(self):
         """_convert_row produces correct titaninfra message structure."""
-        from scripts.data.convert_fsb_to_mds import _convert_row
+        from scripts.data.fsb_normalize import _convert_row
 
         messages = [
             {"role": "user", "content": "What is 2+2?"},
@@ -532,7 +424,7 @@ class TestFSBConversionScript:
 
     def test_sanitize_strips_foreign_tokens(self):
         """Foreign special tokens from other models are stripped."""
-        from scripts.data.convert_fsb_to_mds import _sanitize_text
+        from scripts.data.fsb_normalize import _sanitize_text
 
         text = "Hello <|begin_of_text|>world<|end_of_text|>"
         cleaned = _sanitize_text(text, "test")
@@ -542,46 +434,23 @@ class TestFSBConversionScript:
         assert "world" in cleaned
 
 
-class TestFSBAllSamplesE2E:
-    """Tests for test fsball samples e2 e."""
-
-    @pytest.fixture(autouse=True)
-    def setup(self, tmp_path, fsb_raw_samples, tokenizer):
-        self.tmp_dir = str(tmp_path)
-        self.tokenizer = tokenizer
-        titaninfra_records = [_wrap_as_titaninfra_jsonl(msgs) for msgs in fsb_raw_samples]
-        self.mds_path = _create_mds(titaninfra_records, self.tmp_dir, num_shards=2)
-        self.loaded = load_mds_samples(self.mds_path)
-        self.raw_samples = fsb_raw_samples
-
+class TestFSBAllSamplesE2E(_GrainSamples):
     def test_all_samples_tokenize_without_error(self):
         for i, sample in enumerate(self.loaded):
-            input_ids, labels = tokenize_with_hf_template(
-                messages=sample["messages"],
-                tokenizer=self.tokenizer,
-                max_length=32768,
-            )
+            input_ids, labels = self.encodings[None][i][:2]
             assert len(input_ids) > 0, f"Sample {i}: empty input_ids"
             assert len(labels) == len(input_ids), f"Sample {i}: labels length mismatch"
 
     def test_all_samples_have_think_tags(self):
         for i, sample in enumerate(self.loaded):
-            input_ids, _ = tokenize_with_hf_template(
-                messages=sample["messages"],
-                tokenizer=self.tokenizer,
-                max_length=32768,
-            )
+            input_ids, _ = self.encodings[None][i][:2]
             decoded = self.tokenizer.decode(input_ids, skip_special_tokens=False)
             assert "<think>" in decoded, f"Sample {i}: missing <think>"
             assert "</think>" in decoded, f"Sample {i}: missing </think>"
 
     def test_all_samples_loss_mask_valid(self):
         for i, sample in enumerate(self.loaded):
-            input_ids, labels = tokenize_with_hf_template(
-                messages=sample["messages"],
-                tokenizer=self.tokenizer,
-                max_length=32768,
-            )
+            input_ids, labels = self.encodings[None][i][:2]
             loss_count = sum(1 for lbl in labels if lbl != IGNORE_INDEX)
             masked_count = sum(1 for lbl in labels if lbl == IGNORE_INDEX)
             assert loss_count > 0, f"Sample {i}: no loss tokens"
@@ -594,32 +463,21 @@ class TestFSBAllSamplesE2E:
         from tests.oracle._jinja_oracle._jinja_renderer import _find_thinking_ranges
 
         for i, sample in enumerate(self.loaded):
-            input_ids, labels = tokenize_with_hf_template(
-                messages=sample["messages"],
-                tokenizer=self.tokenizer,
-                max_length=32768,
-            )
-            ranges = _find_thinking_ranges(
-                input_ids, 0, len(input_ids), think_open_ids, think_close_ids
-            )
+            input_ids, labels = self.encodings[None][i][:2]
+            ranges = _find_thinking_ranges(input_ids, 0, len(input_ids), think_open_ids, think_close_ids)
             assert len(ranges) >= 1, f"Sample {i}: no thinking range found"
             inner_start, inner_end = ranges[0]
             thinking_labels = labels[inner_start:inner_end]
             masked_in_thinking = sum(1 for lbl in thinking_labels if lbl == IGNORE_INDEX)
             assert masked_in_thinking == 0, (
-                f"Sample {i}: {masked_in_thinking}/{len(thinking_labels)} "
-                f"thinking tokens masked (should be 0)"
+                f"Sample {i}: {masked_in_thinking}/{len(thinking_labels)} thinking tokens masked (should be 0)"
             )
 
     def test_token_lengths_vary_across_samples(self):
         """FSB samples have varying lengths — verify the pipeline handles all sizes."""
         lengths = []
-        for sample in self.loaded:
-            input_ids, _ = tokenize_with_hf_template(
-                messages=sample["messages"],
-                tokenizer=self.tokenizer,
-                max_length=32768,
-            )
+        for i, sample in enumerate(self.loaded):
+            input_ids, _ = self.encodings[None][i][:2]
             lengths.append(len(input_ids))
 
         assert min(lengths) > 50, f"Shortest sample suspiciously short: {min(lengths)}"

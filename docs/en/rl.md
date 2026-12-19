@@ -24,6 +24,31 @@ combinations, but a successfully constructed recipe is not evidence that an
 undocumented feature is supported — the validated matrix is stated explicitly
 below.
 
+## RecordV1 RL
+
+Run in the Grain environment. Pass `dataset` and `dataset_kwargs` below to your math recipe’s `environment`, replacing the temporary path with persistent local JSONL, Parquet, Lance or a complete [RecordV1](data.md#recordv1) directory. Select `math_reward` in the recipe. Optional `reward_type` must be `math`. Original fields travel as metadata; decimal `ground_truth` supplies `expected` and `answer`. Instead of `prompt`, use text `messages` with only `role` and `content`, ending with a user message.
+
+Required `max_samples` bounds the ordered prefix. Defaults are 32 rows and 256 MiB per window (`batch_size`, `max_bytes`). Opening still verifies the snapshot. Use consistent, unique `sample_id`, `task_id` or `id`; missing IDs use source identity and ordinal. Duplicate IDs fail when encountered. Supply enough tasks for complete batches; `fixed_batch` reuses the first batch. The controller manages policy versions and commits.
+
+```python
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from titaninfra.rl.datasets.records import tasks
+from titaninfra.rl.rubrics.math import math_reward
+
+with TemporaryDirectory() as tmp:
+    path = Path(tmp) / "math.jsonl"
+    row = dict(id="q1", prompt="1+1?", ground_truth="2", reward_type="math")
+    path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    dataset = "titaninfra.rl.datasets.records:tasks"
+    dataset_kwargs = dict(path=str(path), max_samples=1)
+    sample = next(tasks(**dataset_kwargs))
+    assert sample.sample_id == "q1" and math_reward(sample, "2").reward == 1
+```
+
+For converted tasks, point `path` at the complete bundle directory so the reader can decode the rows and preserve generated IDs after a rename. Omit `stream_id` and `split` from `dataset_kwargs` to inherit both from the manifest. Explicit values must match it.
+
 ## Quick Start
 
 Complete recipes live in the repository. All of them are import-safe: importing
@@ -82,7 +107,7 @@ misspelled or unsupported field fails at construction time:
 | `schedule` (`SyncConfig` \| `PipelinedConfig` \| `AsyncConfig`) | Strictly synchronous steps, the on-policy DCP-save overlap (age 0), the bounded age-one lookahead, or bounded FIFO asynchronous rollout with `wait`/`drop`/`correct` stale-policy handling. |
 | `stability` (`StabilityConfig`) | Consistency-gate mode and thresholds (recipe must state them explicitly). |
 | `rollout_test` / `evaluation` | Optional frozen-policy preflight and periodic fixed-sample evaluation; `None` by default. |
-| `diagnostics` (`DiagnosticsConfig`) | Optional heavy artifacts; scalar metrics and sample identity are always recorded. |
+| `diagnostics` ([DiagnosticsConfig](config.md#diagnosticsconfig)) | Optional heavy artifacts; scalar metrics and sample identity are always recorded. |
 
 `num_prompts_per_step × group_size = train.global_batch_size` holds for every
 recipe. `train.steps` is the total optimizer-update target across runs;
@@ -446,6 +471,79 @@ remains synchronous-only and additionally requires TP=1, PP=CP=1 and no MTP.
 Other combinations are unvalidated rather than supported. Do not build
 production workflows on it.
 
+## Rollout Parquet
+
+Pass this as `diagnostics` when constructing `RLConfig`. Parquet defaults to off;
+`record_rollouts` independently controls `run_dir/rollouts.jsonl`.
+
+```python
+from titaninfra import DiagnosticsConfig
+
+diagnostics = DiagnosticsConfig(
+    rollout_parquet=True,
+    rollout_parquet_prompt_mode="delta",
+    rollout_parquet_queue_size=8,
+)
+```
+
+Use the default `"full"` for independent rows: `prompt_token_ids` stores the
+complete prompt. For long multi-turn trajectories, `"delta"` adds
+`prompt_format="delta-v1"` and `prompt_delta_ids`. The first turn and each
+re-rendered segment start store a full prompt. For an uncompacted `EXTEND`,
+`prompt_prefix_len` must match the length of the previous prompt plus its
+sampled completion, and those IDs must match the new prefix exactly. The writer
+stores only the suffix in `prompt_delta_ids` and leaves `prompt_token_ids` null.
+It rejects compacted `EXTEND`. Direct writers use `RolloutParquetWriter(run_dir,
+capacity=8, prompt_mode="delta")`.
+
+After shutdown, set `RUN_DIR` to the attempt root containing `manifest.json`.
+Check `rollout-delivery-*.json` against independently known steps. For example,
+a run resumed at 40 and ending at 60 expects steps 41 through 60:
+
+```bash
+python - "$RUN_DIR" <<'PY'
+import sys
+from pathlib import Path
+from titaninfra.rl.diagnostics.parquet import iter_rollout_records
+
+root = Path(sys.argv[1])
+for row in iter_rollout_records(root, expected_steps=range(41, 61)):
+    print(row["step"], row["turn_index"], len(row["prompt_token_ids"]), row["finish_reason"])
+PY
+```
+
+`iter_rollout_records` calls `verified_rollout_parts`, which returns `rollouts/part-*.parquet` paths in step order after checking
+SHA-256, row counts and the `step` column. It rejects legacy exports without an
+index, pending or aborted deliveries, skipped or failed steps, unindexed files
+and duplicate steps even when contents match. Without `expected_steps`, it checks
+continuity only between observed endpoints, so missing leading or trailing steps
+can escape detection. Keep the original rollout for SFT verification.
+
+The training loop submits without waiting for disk. The queue holds 8 pending
+steps by default (minimum 1). A full queue skips the incoming step and logs a
+warning. The writer logs write errors and continues. Closing drains queued work,
+joins the worker and raises `RuntimeError` for failed writes. Inspect `manifest.json` → `rollout_parquet` (`written`, `skipped`, `failed`).
+Counts alone cannot prove that each expected step appears exactly once.
+
+Each row covers one turn (`step`, `group_id`, `sample_id`, `rollout_index`,
+`rollout_id`, `request_id`, `turn_index`); zero-turn rollouts have one placeholder
+with null `turn_index`. Inspect `status`, `reward`, `provenance`, `policy_version`,
+`completion_policy_version`, `weight_version_spans`, `prompt_token_ids`,
+`completion_token_ids`, `behavior_logprobs` and `finish_reason`.
+
+The iterator accepts indexed full and delta files, restores `prompt_token_ids`
+in turn order from the previous prompt, sampled completion and suffix, and
+removes both delta columns. It decodes all five JSON columns: `message`,
+`message_mask`, `reward_breakdown`, `environment_score` and `stop_reason`.
+A string stop reason stays a Python string. Use `json.loads` only for non-null
+raw JSON columns read directly with PyArrow.
+
+Configured
+supervision includes `token_scales`; these precede the message weight and RL
+loss mask. For SFT, retain the trusted rollout and full messages and call
+`verified_sft_record` below. A single completion message and `image_sha256`
+cannot reconstruct the conversation or media.
+
 ## Diagnostics boundaries
 
 Training scalar metrics and sample identity are always recorded and cannot be
@@ -505,14 +603,10 @@ RL runs need the full GPU dependency stack:
   revision `3f967b109edc0c3653fd5a7c82152636a0cb6cdd` (verified to include the
   upstream `torchtitan.rl` package and native LoRA checkpoint type mapping).
 - [docker/titaninfra-full.Dockerfile](../../docker/titaninfra-full.Dockerfile)
-  defines the complete upstream GPU environment on top of that base: PyTorch
-  2.15, vLLM 0.33.x, torchmonarch 0.7.0, DeepEP, FlashMLA, and MosaicML
-  Streaming. That image is a build definition; building it and verifying it on
+  defines the full GPU environment, including vLLM, torchmonarch, DeepEP and FlashMLA. Building it and verifying it on
   your own GPUs is the operator's responsibility — the repository does not
   publish a prebuilt or pre-verified image.
-- There is no RL pip extra. Do not install additional extras; use the same
-  `pip install --no-deps -e ".[data]"` flow as Pretrain/SFT/CPT and provision
-  vLLM and torchmonarch from the full Dockerfile definitions.
+- There is no RL pip extra. Provision vLLM and torchmonarch from the full Dockerfile definitions.
 
 See the [API reference](api.md) for the shared `ModelConfig`/`TrainConfig`
 fields and the [training guide](training.md) for the common checkpoint/export
@@ -535,3 +629,53 @@ The [recipe](../../examples/rl/inkling2_mini_grpo.py) requires the [converted fl
 Set `TITANINFRA_INKLING2_RAW` to the original packed snapshot and `TITANINFRA_INKLING2_VLLM` to the isolated vLLM executable with the BF16 plugin installed. Pass the converted directory to the trainer. The four-device recipe colocates four TP1 replicas with EP4 trainer ranks, sleep level 1, a 0.40 generator memory fraction, eight loss chunks and `MuonAdamW` (`muon_lr=1e-4`). At publication, W13 gate and up rows are interleaved for native SwiGLU.
 
 GSM8K at effort 0.1 yielded 64/72 correct responses and zero within-group variance. The smoke uses the pinned OpenMathInstruct-2 `train_1M` split with strict boxed scoring. Eight seed-0 training questions scored 2–6 of eight siblings at temperature 1, effort 0.1 and a 1024-token response budget. Stream mode draws two fresh questions per attempt. Three attempts committed versions 1 and 2, with one empty batch, 12 accepted, 12 excluded and zero pending. All four replicas agreed at both versions and the vision digest stayed fixed.
+
+## Rollout supervision
+
+```python
+from titaninfra.rl.config import RolloutConfig
+
+rollout = RolloutConfig(
+    temperature=1.0, top_p=1.0, top_k=0, seed=42,
+    max_prompt_tokens=2048, max_response_tokens=512,
+    logprobs_mode="processed_logprobs",
+    message_mask={"history_scope": "last_user_turn",
+                  "type_overrides": {"thinking": 0.25, "text": 1.0, "tool_use": 2.0}},
+)
+print(rollout.model_dump_json())
+```
+
+Set `rollout.message_mask` on GRPO or PPO `batch_mean` recipes. Omit it for legacy behavior. `all_assistant` (default) keeps eligible sampled actions; `last_assistant` keeps the final response; `last_user_turn` keeps actions after the last user query, including tool calls. Set `EnvStep(user_query=False)` for observations represented as user messages. Prompts, tool results and environment input stay masked.
+
+Set `EnvStep.user_query=True` for a new query and `False` for a tool observation, even with role `user`. With `None`, a user message without a `tool_result` block starts a query. At sampling time `Turn.query_start` records the zero-based index of the first sampled turn for that query. `last_user_turn` uses the last sampled boundary. Terminal feedback has no subsequent sample and cannot change supervision retroactively. End the replay row at the final sampled assistant.
+
+For configured supervision, each boundary must carry forward or start at the current turn. `apply_message_mask` rejects partial evidence and conflicting explicit `user_start`. For legacy multi-turn `last_user_turn` with all boundaries missing, supply a trusted in-range `user_start` when applying the mask before replay. Strict replay cannot infer it from roles.
+
+The trainer multiplies message weight by explicit block weight or the type override. Sampled stops inherit message weight. Zero excludes a target; positive targets count once in the denominator. An empty supervised batch raises before optimizer update. Non-default type weights require complete sampled token spans; explicit blocks must correspond one-to-one in order. GAE, expert replay, ledger replay and compaction are unsupported with configured supervision. Turn records include `message_mask` and `token_scales`.
+
+## Verify RL samples for SFT
+
+Keep the trusted in-memory rollout and full original messages including the final assistant. Use the target SFT `StreamConfig` and tokenizer:
+
+```python
+from titaninfra.rl.sft_replay import verified_sft_record
+
+row = {"sample_id": rollout.sample_id, "messages": messages}
+record = verified_sft_record(rollout, row, config, tokenizer, seq_len=8192)
+```
+
+JSONL and Parquet rollout diagnostics expose `query_start`, `bridge_action` and `prompt_prefix_len` when available. For `verified_sft_record`, keep the original `Turn.prompt_token_ids` and behavior `Completion.token_ids`. Require `finish_reason="stop"` and a single family stop ID at the end; a supplied `stop_reason` must match that ID. Exclude `length` even if rendering the visible text would append a stop.
+
+Write the returned row to JSONL. Recheck it against the trusted rollout after reading it back. Each `rl_replay` entry preserves the sampled IDs, identity, version, provenance, stop information and completion-aligned `loss_weights`. Only positive weights earn supervision. Grain must match the unshifted RL training IDs, labels and weights at every position.
+
+For continuous `kimi_vl` text use `sft_mask_mode="manual"` and pass the same `MessageMaskConfig` to RL and the Grain stream. Grain applies `all_assistant`, `last_user_turn` or `last_assistant` once. Omitting the stream mask folds scope into message weights. After an optional system message, prior user/assistant pairs require explicit assistant `weight=0` and must match the first sampled prompt. Each sampled turn requires a plain user/assistant pair with a retained stop and exact `EXTEND` after the first. `verified_sft_record` checks saved `query_start` when present. Replay excludes structured tool blocks, media and compaction. Thinking-2506 replay is single-turn.
+
+For `last_user_turn`, check the result against the trusted rollout. Suppose each of three replies has two eligible targets including its stop. With `query_start=[0,1,1]`, the third prompt carries a user-role observation (`user_query=False`): keep four targets across replies 2 and 3. With `[0,1,2]`, identical tokens represent a new query: keep only the two targets in reply 3. For a continuing query, `verified_sft_record` writes `user_query=False` on the user message. Replay rejects a conflicting flag or a missing observation flag in a saved row. Recheck saved rows with `verified_sft_record` for matching token IDs, labels and effective weights at every position.
+
+## Block monitoring
+
+Set `diagnostics=DiagnosticsConfig(block_metrics=True)` in `RLConfig` (default off). Existing JSONL, TensorBoard and W&B exports share their usual cadence. On `rl/step_serial`, `tools/calls_per_rollout` divides actual executions by `tools/observed_rollouts` (instrumented LocalToolEnv). `tools/execution_success_rate` and `tools/execution_failure_rate` divide by `tools/executions`; `tools/parse_error_rate` and `tools/schema_error_rate` divide by `tools/attempts` (executions plus rejected attempts). `agent/task_success_rate` uses explicit boolean `RubricOutput.breakdown["task_success"]` over `agent/scored_rollouts`. Undefined rates are omitted.
+
+On committed `trainer/step`, `rl_block_tokens/{text,thinking,tool_use,stop,unclassified}` counts finite, loss-enabled sampled positions after correction, once per DP column. Unknown or unsupported span paths contribute to unclassified. A plain JSON call in a text-only protocol retains its text classification.
+
+Qwen3 strict replay: `verified_sft_record` supports a single user → assistant tool call → paired tool result → optional `Observation:` → assistant text (optionally explicit thinking). Use manual SFT and the same `MessageMaskConfig` on both sides; only `tool_use` may override the multiplier. For the five-message LocalToolEnv form, both turns require `query_start=0` and the exact EXTEND prompt. The saved user observation requires `user_query=false` and stays masked. Grain re-encodes either form, masks the separator after the first stop, excludes the final separator and omits the injected empty thinking envelope for plain replies. Keep both turns of `rl_replay` and the original messages together.

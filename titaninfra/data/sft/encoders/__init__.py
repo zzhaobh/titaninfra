@@ -1,46 +1,20 @@
-"""
-Encoder registry — the single source of truth for ``family → encoder``.
-
-Why a registry instead of an ``if/elif`` chain in ``dispatch.py``:
-
-* **Adding a family is a one-file change.** Drop
-  ``titaninfra/data/sft/encoders/<family>.py``, decorate the class with
-  ``@register("<family>")``, and the dispatcher discovers it without
-  any edit elsewhere. This is the M3 acceptance criterion ("new
-  family = 1 encoder file + 1 fixture set + 1 test file").
-* **Re-registration is fail-loud.** Two encoders silently shadowing
-  the same name was the failure mode that produced the legacy
-  ``tool_use_adapters`` patchwork; ``register()`` raises on collision.
-* **Backward compatibility for the pre-M0 caller.** ``deepseek_v4``
-  predates this module and still exposes the old
-  ``encode(messages, tools=..., max_length=..., train_on_inputs=...,
-  loss_config=...) -> (input_ids, labels)`` Protocol. We lazy-import
-  it and return it unchanged so existing tests
-  (``tests/test_dsv4_encoder.py``, ``tests/alignment/test_template_decoupling.py``)
-  keep passing while M2 migrates the rest of the families.
-
-The dispatcher is the only runtime caller. Tests and tooling MAY
-``get_encoder(name, tokenizer)`` directly, but production paths go
-through ``titaninfra.data.sft.dispatch.tokenize_sample``.
-"""
+"""Resolve tokenizer-bound encoders and their capabilities from one registry."""
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable
+from typing import Any, TypeVar
 
 from titaninfra.data.sft.encoders.base import SFTEncoder
 from titaninfra.data.sft.types import IGNORE_INDEX
 
-# ----------------------------------------------------------------------
-# Registry
-# ----------------------------------------------------------------------
-# ``_REGISTRY`` maps family name → encoder *class* (NOT instance). A new
-# instance is constructed per ``get_encoder()`` call because encoders
-# bind to a tokenizer; we cannot share instances across tokenizers.
-_REGISTRY: dict[str, type] = {}
+Factory = Callable[[Any], SFTEncoder]
+_F = TypeVar("_F", bound=Factory)
+_REGISTRY: dict[str, Factory] = {}
 
 
-def register(name: str) -> Callable[[type], type]:
+def register(name: str) -> Callable[[_F], _F]:
     """Decorator: register ``cls`` as the encoder for ``name``.
 
     Example::
@@ -56,7 +30,7 @@ def register(name: str) -> Callable[[type], type]:
     so the conflict surfaces at import time, not at the first batch.
     """
 
-    def _decorator(cls: type) -> type:
+    def _decorator(cls: _F) -> _F:
         if name in _REGISTRY:
             existing = _REGISTRY[name]
             raise ValueError(
@@ -84,91 +58,73 @@ def list_encoders() -> list[str]:
     return sorted(_REGISTRY)
 
 
-# ----------------------------------------------------------------------
-# Factory
-# ----------------------------------------------------------------------
-def get_encoder(encoder_name: str, tokenizer) -> SFTEncoder:
-    """Construct the encoder for ``encoder_name`` bound to ``tokenizer``.
+def _factory(encoder_name: str) -> Factory:
+    if encoder_name in _REGISTRY:
+        return _REGISTRY[encoder_name]
 
-    Resolution order:
-
-    1. Registered encoders (``@register("...")``). This is the new
-       Protocol — ``encode(sample, *, max_length=None) -> EncodedSample``.
-    2. Pre-M0 ``deepseek_v4`` lazy import. Old Protocol
-       ``encode(messages, *, tools=..., max_length=..., train_on_inputs=...,
-       loss_config=...) -> (input_ids, labels)``. Kept until M2 migrates it.
-
-    Order matters: a future ``@register("deepseek_v4")`` overrides the
-    lazy import. That is the intended migration path — the new
-    encoder replaces the legacy one in the same PR that ships it.
-    """
-    cls = _REGISTRY.get(encoder_name)
-    if cls is not None:
-        return cls(tokenizer)
-
-    # Lazy-import families that register at module load. The import has
-    # the side effect of running ``@register("...")``, after which a
-    # second registry lookup hits the fast path on subsequent calls.
     if encoder_name == "qwen3":
-        from titaninfra.data.sft.encoders import qwen3 as _qwen3  # noqa: F401
+        from titaninfra.data.sft.encoders import qwen3  # noqa: F401
+    elif encoder_name == "inkling2_loop":
+        from titaninfra.data.sft.encoders import inkling2_loop  # noqa: F401
+    elif encoder_name == "qwen3_5":
+        from titaninfra.data.sft.encoders import qwen3_5  # noqa: F401
+    elif encoder_name == "qwen2_5":
+        from titaninfra.data.sft.encoders import qwen2_5  # noqa: F401
+    elif encoder_name == "llama3":
+        from titaninfra.data.sft.encoders import llama3  # noqa: F401
+    elif encoder_name == "gemma4":
+        from titaninfra.data.sft.encoders import gemma4  # noqa: F401
+    elif encoder_name == "deepseek_v3":
+        from titaninfra.data.sft.encoders import deepseek_v3  # noqa: F401
+    elif encoder_name == "deepseek_v4":
+        from titaninfra.data.sft.encoders import deepseek_v4  # noqa: F401
+    elif encoder_name == "gpt_oss":
+        from titaninfra.data.sft.encoders import gpt_oss  # noqa: F401
+    elif encoder_name == "kimi_vl":
+        from titaninfra.data.sft.encoders import kimi_vl  # noqa: F401
+    if encoder_name in _REGISTRY:
+        return _REGISTRY[encoder_name]
 
-        return _REGISTRY["qwen3"](tokenizer)
-
-    if encoder_name == "inkling2_loop":
-        from titaninfra.data.sft.encoders.inkling2_loop import Inkling2Encoder
-
-        return Inkling2Encoder(tokenizer)
-
-    if encoder_name == "qwen3_5":
-        from titaninfra.data.sft.encoders import qwen3_5 as _qwen3_5  # noqa: F401
-
-        return _REGISTRY["qwen3_5"](tokenizer)
-
-    if encoder_name == "qwen2_5":
-        from titaninfra.data.sft.encoders import qwen2_5 as _qwen2_5  # noqa: F401
-
-        return _REGISTRY["qwen2_5"](tokenizer)
-
-    if encoder_name == "llama3":
-        from titaninfra.data.sft.encoders import llama3 as _llama3  # noqa: F401
-
-        return _REGISTRY["llama3"](tokenizer)
-
-    if encoder_name == "gemma4":
-        from titaninfra.data.sft.encoders import gemma4 as _gemma4  # noqa: F401
-
-        return _REGISTRY["gemma4"](tokenizer)
-
-    if encoder_name == "deepseek_v3":
-        from titaninfra.data.sft.encoders import deepseek_v3 as _deepseek_v3  # noqa: F401
-
-        return _REGISTRY["deepseek_v3"](tokenizer)
-
-    if encoder_name == "deepseek_v4":
-        from titaninfra.data.sft.encoders.deepseek_v4 import DeepSeekV4Encoder
-
-        return DeepSeekV4Encoder(tokenizer)
-
-    if encoder_name == "gpt_oss":
-        from titaninfra.data.sft.encoders import gpt_oss as _gpt_oss  # noqa: F401
-
-        return _REGISTRY["gpt_oss"](tokenizer)
-
-    if encoder_name == "kimi_vl":
-        from titaninfra.data.sft.encoders import kimi_vl as _kimi_vl  # noqa: F401
-
-        return _REGISTRY["kimi_vl"](tokenizer)
-
-    available = sorted({
-        *_REGISTRY, "inkling2_loop", "qwen3", "qwen3_5", "qwen2_5", "llama3", "gemma4",
-        "deepseek_v3", "deepseek_v4", "gpt_oss", "kimi_vl",
-    })
-    raise ValueError(
-        f"Unknown encoder: {encoder_name!r}. Available: {available!r}"
+    available = sorted(
+        {
+            *_REGISTRY,
+            "inkling2_loop",
+            "qwen3",
+            "qwen3_5",
+            "qwen2_5",
+            "llama3",
+            "gemma4",
+            "deepseek_v3",
+            "deepseek_v4",
+            "gpt_oss",
+            "kimi_vl",
+        }
     )
+    raise ValueError(f"Unknown encoder: {encoder_name!r}. Available: {available!r}")
+
+
+def get_encoder(encoder_name: str, tokenizer: Any) -> SFTEncoder:
+    return _factory(encoder_name)(tokenizer)
+
+
+def _declaration(name: str, attribute: str) -> frozenset | None:
+    factory = _factory(name)
+    module = sys.modules.get(getattr(factory, "__module__", ""))
+    return getattr(factory, attribute, getattr(module, attribute, None))
+
+
+def get_capabilities(name: str) -> tuple[frozenset[type] | None, frozenset[str] | None]:
+    """Prefer factory attributes, then declarations in the defining module."""
+    return _declaration(name, "SUPPORTED_BLOCKS"), _declaration(name, "SUPPORTED_FEATURES")
+
+
+def supervision_types(name: str) -> tuple[frozenset[str] | None, frozenset[str] | None]:
+    """Return type multipliers and per-instance weights separately."""
+    return _declaration(name, "SUPPORTED_TYPE_OVERRIDES"), _declaration(name, "SUPPORTED_BLOCK_WEIGHTS")
 
 
 __all__ = [
+    "get_capabilities",
     "IGNORE_INDEX",
     "SFTEncoder",
     "register",

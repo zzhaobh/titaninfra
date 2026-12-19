@@ -283,6 +283,10 @@ def _to_ir_one_message(msg: dict, *, strict: bool = False) -> dict:
 
     role = msg.get("role", "user")
 
+    if "user_query" in msg:
+        from titaninfra.data.schema import is_user_query
+
+        is_user_query(msg.get("role"), msg["user_query"])
     if strict:
         content = msg.get("content")
         calls = msg.get("tool_calls")
@@ -357,7 +361,7 @@ def _to_ir_one_message(msg: dict, *, strict: bool = False) -> dict:
         blocks = [{"type": "text", "text": ""}]
 
     out: dict = {"role": role, "blocks": blocks}
-    for passthrough in ("weight", "name", "task"):
+    for passthrough in ("weight", "name", "task", "user_query"):
         if passthrough in msg and msg[passthrough] is not None:
             out[passthrough] = msg[passthrough]
     return out

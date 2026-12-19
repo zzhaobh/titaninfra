@@ -1207,6 +1207,7 @@ class RLTrainer:
         train = config.train
         runtime = None
         run_dir = output.paths.attempt_root
+        parquet = None
         digest = output.state["resolved_config_sha256"]
         rollout_test_record: dict[str, Any] | None = None
         step_index = -1
@@ -1330,6 +1331,14 @@ class RLTrainer:
                     # post-loop final evaluation dedups against this one.
                     run_evaluation(initial_version)
             record_rollouts = config.diagnostics.record_rollouts
+            if config.diagnostics.rollout_parquet:
+                from titaninfra.rl.diagnostics.parquet import RolloutParquetWriter
+
+                parquet = RolloutParquetWriter(
+                    run_dir, config.diagnostics.rollout_parquet_queue_size,
+                    prompt_mode=config.diagnostics.rollout_parquet_prompt_mode,
+                    record_artifacts=config.algorithm.expert_replay.record_artifacts,
+                )
             expected_slots = (
                 config.algorithm.group_size * config.algorithm.num_prompts_per_step
             )
@@ -1372,6 +1381,12 @@ class RLTrainer:
                         "the runtime returned a malformed StepResult"
                     )
                 step_records.append(_step_record(index, batch, step_result))
+                if parquet is not None:
+                    groups = getattr(step_result, "rollout_groups", None)
+                    if groups is not None:
+                        parquet.submit(index + 1, tuple(groups))
+                    elif step_result.state is RunState.COMMITTED or step_result.rollout_metrics is not None:
+                        raise ValueError(f"missing rollout_groups at step {index + 1} for diagnostics.rollout_parquet")
                 if record_rollouts and (
                     step_result.state is RunState.COMMITTED
                     or step_result.rollout_metrics is not None
@@ -1835,6 +1850,8 @@ class RLTrainer:
                 # Normal completion: the final version is evaluated once if
                 # no evaluation just covered it. Failed runs never reach this.
                 run_evaluation(final_policy_version)
+            if parquet is not None:
+                parquet.close()
             manifest_path = _write_manifest(
                 config,
                 run_dir,
@@ -1847,6 +1864,7 @@ class RLTrainer:
                 rollout_test_record,
                 evaluator.records if evaluator is not None else None,
                 interrupted,
+                parquet.counts if parquet is not None else None,
             )
             logger.info(
                 "RL run finished: run_dir=%s updates=%d/%d final_policy_version=%d totals=%s",
@@ -1866,6 +1884,12 @@ class RLTrainer:
                 final_policy_version=final_policy_version,
             )
         except BaseException as exc:
+            if parquet is not None:
+                try:
+                    parquet.close(aborted=True)
+                except BaseException as writer_error:
+                    if str(writer_error) != str(exc):
+                        exc.add_note(str(writer_error))
             if not failure_recorded:
                 index = step_index if step_index >= 0 else 0
                 failures.append({"index": index, "error": str(exc)})
@@ -1925,6 +1949,7 @@ class RLTrainer:
                         rollout_test_record,
                         evaluator.records if evaluator is not None else None,
                         interrupted,
+                        parquet.counts if parquet is not None else None,
                     )
                 except BaseException:
                     try:
@@ -1949,6 +1974,7 @@ def _write_manifest(
     rollout_test_record: dict[str, Any] | None = None,
     evaluation_records: list[dict[str, Any]] | None = None,
     interrupted: list[dict[str, Any]] | None = None,
+    parquet_counts: dict[str, int] | None = None,
 ) -> Path:
     """Write the run manifest and return its path.
 
@@ -1983,6 +2009,8 @@ def _write_manifest(
         manifest["evaluations"] = list(evaluation_records)
     if rollout_test_record is not None:
         manifest["rollout_test"] = dict(rollout_test_record)
+    if parquet_counts is not None:
+        manifest["rollout_parquet"] = parquet_counts
     path = run_dir / "manifest.json"
     path.write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",

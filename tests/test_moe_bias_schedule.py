@@ -81,6 +81,7 @@ def _make_trainer(model):
     # see _pretrain_helpers.py's matching trainer.engine.optim.optimizers
     # reads and engine/train_step.py's TitanInfraTrainingEngine for the
     # real optim_step()/num_completed_steps semantics this mock mirrors.
+    trainer.engine._apply_bias_schedule = None
     trainer.engine.model_parts = [model]
     trainer.engine.optim.optimizers = MockOptimizers()
     trainer.engine.num_completed_steps = 0
@@ -96,14 +97,21 @@ def _tc(calibration_steps=0, calibration_multiplier=50.0, freeze_after=None):
 
 
 def _mc(coeff=1e-3):
+    import titaninfra.models.inkling2_loop  # noqa: F401
+
     cfg = MagicMock()
+    cfg.family = "inkling2_loop" if coeff is not None else "unsupported"
+    cfg.freeze_expert_bias = False
+    cfg.moe_aux_loss_coeff = None
     cfg.moe_load_balance_coeff = coeff
     return cfg
 
 
 def _step(trainer, optimizer, model):
     model.weight.grad = torch.randn_like(model.weight)
-    optimizer.step()  # fires the pre-hook with num_completed_steps(old)+1
+    if trainer.engine._apply_bias_schedule is not None:
+        trainer.engine._apply_bias_schedule(trainer.engine.num_completed_steps + 1)
+    optimizer.step()
     optimizer.zero_grad()
     trainer.engine.num_completed_steps += 1  # mirrors TrainingEngine.optim_step() post-assign
 
@@ -233,3 +241,47 @@ class TestApplyCalibrationSchedule:
         trainer.config.training.steps = 100
         apply_calibration_schedule(trainer, train_config)
         assert trainer.config.training.steps == 100
+
+
+@pytest.mark.parametrize("coeff,completed,frozen", [(None, 0, False), (0.002, 0, False), (None, 3, False), (0.002, 1, True)])
+def test_native_bias_schedule(coeff, completed, frozen):
+    from dataclasses import replace
+    from types import SimpleNamespace as NS
+
+    from titaninfra.models.inkling2_loop.flavors import _DEBUG, _moe
+    from titaninfra.models.inkling2_loop.model import Inkling2Mini
+
+    base = coeff or 0.001
+    spec = _moe(replace(_DEBUG, num_experts=4, top_k=1), enable_ep=False)
+    moe = replace(spec, load_balance_coeff=base, freeze_expert_bias=frozen).build()
+    model = nn.Module()
+    model.layers = nn.ModuleList([nn.Module()])
+    model.layers[0].feed_forward = moe
+    optimizer = optim.SGD(model.parameters(), lr=0.01)
+    context = NS(ep_enabled=False, get_optional_mesh=lambda name: None)
+    Inkling2Mini._register_optimizer_hooks(optimizer, [model], context)
+    from unittest.mock import patch
+
+    from torchtitan.training_engine import TrainingEngine
+
+    from titaninfra.engine.train_step import TitanInfraTrainingEngine
+
+    engine = object.__new__(TitanInfraTrainingEngine)
+    engine.model_parts = [model]
+    engine.optim = NS(optimizers=optimizer)
+    engine.num_completed_steps = 0
+    cfg = NS(family="inkling2_loop", moe_load_balance_coeff=coeff, freeze_expert_bias=frozen)
+    _setup_moe_bias_schedule(NS(engine=engine), _tc(2, 10, 3), cfg)
+    engine.num_completed_steps = completed
+    for scale in [10, 10, 1, 0, 0][completed:]:
+        before = moe.expert_bias_E.clone()
+        moe.router.tokens_per_expert_E.copy_(torch.tensor([5, 1, 0, 0]))
+        with patch.object(TrainingEngine, "forward_backward"):
+            TitanInfraTrainingEngine.forward_backward(
+                engine, microbatch_groups=[[], []], global_loss_token_counts=3,
+                global_routing_token_counts=torch.tensor([6]),
+            )
+        optimizer.step()
+        delta = torch.tensor([-1.5, 0.5, 0.5, 0.5]) * base * (0 if frozen else scale)
+        torch.testing.assert_close(moe.expert_bias_E - before, delta)
+        engine.num_completed_steps += 1

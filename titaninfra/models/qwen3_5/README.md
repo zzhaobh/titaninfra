@@ -41,7 +41,7 @@ use the native Qwen3.5 family encoder rather than a Jinja training fallback.
 - FSDP/HSDP sharding for decoder layers and the vision encoder.
 - Tensor/Sequence Parallel declarations for supported projections.
 - Expert Parallel declarations for MoE variants.
-- MDS text/message streams with document-aware packing and multimodal collation.
+- Grain text/message streams with document-aware packing and multimodal collation.
 
 Pipeline Parallelism is outside the current supported public scope. Video data
 pipelines and CP+VLM combinations are not presented as verified features.

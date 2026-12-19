@@ -1,5 +1,6 @@
 import json
 
+from titaninfra.config.message_mask import block_multiplier
 from titaninfra.data.schema import (
     ImageBlock,
     InvalidSampleError,
@@ -83,6 +84,10 @@ def _system(content, kind=SegKind.SYSTEM):
     return Segment(_ROLE["system"] + content + _END, None, kind, "system", False, TokenClass.METADATA)
 
 
+SUPPORTED_TYPE_OVERRIDES = frozenset({"text", "thinking", "tool_use"})
+SUPPORTED_BLOCK_WEIGHTS = SUPPORTED_TYPE_OVERRIDES
+
+
 @register("inkling2_loop")
 class Inkling2Encoder:
     name = "inkling2_loop"
@@ -116,7 +121,6 @@ class Inkling2Encoder:
         return ParsedCompletion(Message("assistant", blocks), content, stop, finish_reason)
 
     def encode_segments(self, sample: NormalizedSample, *, type_overrides=None) -> list[Segment]:
-        overrides = type_overrides or {}
         segments = []
         if sample.tools:
             specs = [tool_spec(tool) for tool in sample.tools]
@@ -184,7 +188,7 @@ class Inkling2Encoder:
                 else:
                     text = header + "<|content_text|>" + block.text
                     kind, tag = SegKind.CONTENT, "text"
-                scale = msg.weight * (block.weight if block.weight is not None else overrides.get(tag, 1.0))
+                scale = msg.weight * block_multiplier(tag, block.weight, type_overrides) if assistant else 0.0
                 target = isinstance(block, ToolUseBlock) or bool(block.text)
                 segments.append(
                     Segment(text + _END, None, kind, role, assistant, TokenClass.DECODED, i, scale, has_target=target)

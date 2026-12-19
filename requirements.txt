@@ -1,9 +1,7 @@
-# TitanInfra core dependencies
-# Install with: pip install -r requirements.txt
-# For an editable install without dependency resolution: pip install --no-deps -e .
-
-# Core ML (the verified training baseline is PyTorch 2.15)
-torch>=2.15.0,<2.16.0
+# Shared core only. Resolve both pinned Git packages in the README MDS command.
+# Stock TorchTitan supplies grain==0.2.18 and spmd_types==0.3.1; use a separate venv for .[train].
+# Core ML
+torch==2.16.0
 numpy>=1.24.0
 
 # Configuration and CLI
@@ -17,7 +15,7 @@ tensordict>=0.3.0
 pandas>=2.0.0
 pyarrow>=14.0.0
 datasets>=2.14.0
-transformers>=5.10.0
+transformers==5.25.1
 torchdata>=0.11.0
 
 # Serialization and validation required by top-level imports

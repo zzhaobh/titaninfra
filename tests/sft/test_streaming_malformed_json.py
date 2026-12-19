@@ -1,16 +1,4 @@
-"""F7: malformed per-sample JSON in the messages doc-iter must warn, not swallow.
-
-``_make_messages_doc_iter`` reads ``loss_config`` and ``tools`` as JSON
-strings off each MDS sample. A malformed value previously hit a silent
-``except: pass`` — a bad loss_config would make thinking_scale /
-type_overrides vanish with zero signal. The runtime contract is
-"data is valid by the time it reaches here" (validate-at-converter), so
-we do NOT raise; but we must warn-loud so the drift is visible.
-
-This feeds a tiny in-memory iterable (the function only does
-``for sample in streaming_ds``) plus a real qwen3 tokenizer fixture, and
-asserts the warning fires while encoding still succeeds.
-"""
+"""Malformed optional metadata must warn without dropping valid messages."""
 
 from __future__ import annotations
 
@@ -19,13 +7,8 @@ import logging
 
 import pytest
 
-# streaming_dataset.py imports torchtitan (ParallelAwareDataloader) at module
-# load; skip the whole module on hosts without it (macOS CPU box). Runs on the
-# GPU node where torchtitan is installed.
-pytest.importorskip("torchtitan", reason="streaming_dataset requires torchtitan")
-
-from titaninfra.config.data import StreamConfig  # noqa: E402
-from titaninfra.data.streaming_dataset import _make_messages_doc_iter  # noqa: E402
+from titaninfra.config.data import StreamConfig
+from titaninfra.data.native_documents import _make_messages_doc_iter
 
 _GOOD_MESSAGES = json.dumps(
     [
@@ -51,7 +34,7 @@ def test_malformed_loss_config_warns_and_continues(qwen3_tokenizer, caplog):
     samples = [
         {"messages": _GOOD_MESSAGES, "loss_config": "{not valid json"},
     ]
-    with caplog.at_level(logging.WARNING, logger="titaninfra.data.streaming_dataset"):
+    with caplog.at_level(logging.WARNING, logger="titaninfra.data.native_documents"):
         docs = list(
             _make_messages_doc_iter(samples, qwen3_tokenizer, _stream_cfg(), seq_len=128)
         )
@@ -69,7 +52,7 @@ def test_malformed_tools_warns_and_continues(qwen3_tokenizer, caplog):
     samples = [
         {"messages": _GOOD_MESSAGES, "tools": "[{broken"},
     ]
-    with caplog.at_level(logging.WARNING, logger="titaninfra.data.streaming_dataset"):
+    with caplog.at_level(logging.WARNING, logger="titaninfra.data.native_documents"):
         docs = list(
             _make_messages_doc_iter(samples, qwen3_tokenizer, _stream_cfg(), seq_len=128)
         )
@@ -89,7 +72,7 @@ def test_valid_loss_config_does_not_warn(qwen3_tokenizer, caplog):
             "loss_config": json.dumps({"type_overrides": {"thinking": 0.5}}),
         },
     ]
-    with caplog.at_level(logging.WARNING, logger="titaninfra.data.streaming_dataset"):
+    with caplog.at_level(logging.WARNING, logger="titaninfra.data.native_documents"):
         docs = list(
             _make_messages_doc_iter(samples, qwen3_tokenizer, _stream_cfg(), seq_len=128)
         )

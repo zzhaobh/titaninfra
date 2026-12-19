@@ -26,6 +26,9 @@ SUPPORTED_BLOCKS = _Q3_BLOCKS | frozenset({ImageBlock})
 SUPPORTED_FEATURES = _Q3_FEATURES | frozenset({FEATURE_IMAGE})
 
 
+SUPPORTED_TYPE_OVERRIDES = frozenset({"thinking"})
+
+
 @register("qwen3_5")
 class Qwen3_5Encoder(Qwen3Encoder):
     """Qwen3.5 VLM SFT encoder: qwen3 text path + vision user turns."""

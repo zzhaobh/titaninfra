@@ -1,10 +1,15 @@
-"""Complete SFT recipe: three epochs of native Qwen3 message streams."""
+"""Grain SFT: three passes over local conversations using the Qwen3 chat template."""
+
+import argparse
+from pathlib import Path
 
 from titaninfra import ModelConfig, PackStrategy, StreamConfig, TrainConfig, Trainer
 
 
-def build_config() -> tuple[ModelConfig, TrainConfig, list[StreamConfig]]:
-    """Return a fully explicit configuration without reading data or starting training."""
+def build_config(
+    data: str = "/data/sft.jsonl", *, model_dir: str = "/models/Qwen3-8B", output: str = "/outputs/sft-qwen3-8b"
+) -> tuple[ModelConfig, TrainConfig, list[StreamConfig]]:
+    """Leave RecordV1 bundle identity to Trainer."""
     model = ModelConfig(
         name="qwen3/8B",
         dp_shard=-1,
@@ -21,6 +26,9 @@ def build_config() -> tuple[ModelConfig, TrainConfig, list[StreamConfig]]:
         compile=False,
     )
     train = TrainConfig(
+        data_backend="grain",
+        grain_end_policy="strict",
+        tokenizer_path=model_dir,
         local_batch_size=1,
         global_batch_size=-1,
         seq_len=8_192,
@@ -37,37 +45,37 @@ def build_config() -> tuple[ModelConfig, TrainConfig, list[StreamConfig]]:
         max_grad_norm=1.0,
         ckpt_interval=500,
         keep_latest_k=3,
-        dump_folder="/outputs/sft-qwen3-8b",
+        dump_folder=output,
         task_name="sft-qwen3-8b",
         log_interval=10,
         seed=42,
     )
     streams = [
         StreamConfig(
-            stream_id="instruction-messages",
-            local="/data/mds/sft/train",
-            tokenizer_name="qwen3",
+            stream_id=None if (Path(data) / "manifest.json").is_file() else "instruction-messages",
+            local=str(data),
             data_type="messages",
-            family="qwen3",
             repeat=3.0,
             pack_strategy=PackStrategy.FULL_SAMPLE,
-            epoch_size_margin=0.1,
         )
     ]
     return model, train, streams
 
 
-def main() -> None:
-    """Run the recipe after replacing the neutral data/checkpoint paths."""
-    model, train, streams = build_config()
+def main(**paths: str) -> None:
+    model, train, streams = build_config(**paths)
     result = Trainer(
         model=model,
         train=train,
         streams=streams,
-        hf_ckpt_path="/models/Qwen3-8B",
+        hf_ckpt_path=train.tokenizer_path,
     )
     print(result)
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__, argument_default=argparse.SUPPRESS)
+    parser.add_argument("--data", help="Local messages file or complete RecordV1 bundle")
+    parser.add_argument("--model-dir", help="Local Qwen3-8B weights and tokenizer")
+    parser.add_argument("--output", help="Training output directory")
+    main(**vars(parser.parse_args()))

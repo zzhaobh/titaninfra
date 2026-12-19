@@ -63,8 +63,7 @@ class LossPolicy:
     def __post_init__(self) -> None:
         if self.sft_mask_mode not in _VALID_MODES:
             raise ValueError(
-                f"LossPolicy.sft_mask_mode must be one of {sorted(_VALID_MODES)}, "
-                f"got {self.sft_mask_mode!r}"
+                f"LossPolicy.sft_mask_mode must be one of {sorted(_VALID_MODES)}, got {self.sft_mask_mode!r}"
             )
 
 
@@ -78,10 +77,7 @@ def resolve_weights(
     NormalizedMessage field other than ``weight`` is carried through
     unchanged via ``dataclasses.replace``.
     """
-    new_messages = tuple(
-        replace(m, weight=_resolve_one(m.role, m.weight, policy))
-        for m in sample.messages
-    )
+    new_messages = tuple(replace(m, weight=_resolve_one(m.role, m.weight, policy)) for m in sample.messages)
     return replace(sample, messages=new_messages)
 
 
@@ -103,3 +99,23 @@ def _resolve_one(role: str, weight: float, policy: LossPolicy) -> float:
 
 
 __all__ = ["LossPolicy", "resolve_weights"]
+
+
+def masked_messages(messages, mask, loss_config):
+    """Keep the entire wire context; only assistant targets in scope earn loss."""
+    from titaninfra.config.message_mask import MessageMaskConfig
+
+    overrides = MessageMaskConfig(type_overrides=(loss_config or {}).get("type_overrides", {})).type_overrides
+    import msgspec
+
+    from titaninfra.data.schema import is_user_query
+
+    start = 0
+    for i, message in enumerate(messages):
+        query = is_user_query(message["role"], message.get("user_query", msgspec.UNSET))
+        if (mask.history_scope == "last_user_turn" and query) or (
+            mask.history_scope == "last_assistant" and message["role"] == "assistant"
+        ):
+            start = i
+    scoped = [m if i >= start and m["role"] == "assistant" else {**m, "weight": 0.0} for i, m in enumerate(messages)]
+    return scoped, mask.type_overrides | overrides

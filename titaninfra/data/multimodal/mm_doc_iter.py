@@ -1,4 +1,4 @@
-"""Build interleaved multimodal Pretrain documents from MDS samples.
+"""Build interleaved multimodal Pretrain documents from raw samples.
 
 For each image position, emit vision_start, N image_pad tokens with label -100,
 and vision_end before the next text segment. decode_pool preprocesses images in
@@ -28,6 +28,8 @@ if TYPE_CHECKING:
 def _resolve_vision_token_ids(tokenizer: BaseTokenizer) -> tuple[int, int, int]:
     """Resolve vision_start/image_pad/vision_end IDs or raise ValueError."""
     vocab = tokenizer.get_vocab()
+    if "<|media_pad|>" in vocab:
+        return vocab["<|media_start|>"], vocab["<|media_pad|>"], vocab["<|media_end|>"]
     if vocab.get("<|unused_200054|>") == 200054:
         return vocab["<|content_image|>"], 200054, vocab["<|end_message|>"]
     try:
@@ -57,6 +59,7 @@ def _build_interleaved_doc(
     *,
     spatial_merge_size: int,
     add_bos_eos: bool,
+    image_header: tuple[int, ...] = (),
 ) -> MMDoc | None:
     """Rebuild one interleaved document as tokens and image tensors.
 
@@ -90,6 +93,7 @@ def _build_interleaved_doc(
                 raise ValueError("image patches disagree with grid")
             # Vision markers and image pads never contribute to loss.
             tokens.append((vision_start_id, -100))
+            tokens.extend((token, -100) for token in image_header)
             tokens.extend((image_pad_id, -100) for _ in range(n_tokens))
             tokens.append((vision_end_id, -100))
             pixel_values_parts.append(pixel_values)
@@ -123,10 +127,10 @@ def _make_multimodal_pretrain_doc_iter(
     add_bos_eos: bool = True,
     seq_len: int | None = None,
 ) -> Iterator[MMDoc]:
-    """Yield multimodal MMDoc values from one StreamingDataset.
+    """Yield multimodal MMDoc values from an ordered sample iterable.
 
     Every invocation creates a fresh generator and a new decode-pool lifetime,
-    allowing PackedStream to restart iteration safely.
+    allowing the consumer to restart iteration safely.
     """
     vision_ids = _resolve_vision_token_ids(tokenizer)
     if vision_ids[1] == 200054:

@@ -1,11 +1,7 @@
 """Unit tests for conftest."""
 
-import gc
-import glob
 import importlib.util
-import os
 import sys
-from multiprocessing.shared_memory import SharedMemory
 
 import pytest
 
@@ -82,7 +78,7 @@ def pytest_configure(config):
 
     # Lightweight release/lint environments should never access the network.
     # Runtime suites with data dependencies opt into fixture materialization.
-    if importlib.util.find_spec("transformers") is None or importlib.util.find_spec("streaming") is None:
+    if importlib.util.find_spec("transformers") is None:
         return
 
     from tests.fixtures.tokenizers.download_all import check_missing, download_all, offline
@@ -94,42 +90,3 @@ def pytest_configure(config):
             print("[conftest] llama4 tokenizer fixture unavailable: gated Meta repo", file=sys.stderr)
     elif missing:
         download_all()
-
-    # Build small MDS inputs from tracked raw fixtures when runtime dependencies
-    # are available. Static release checks on lightweight hosts skip this path.
-    from tests._fixture_mds import ensure_test_mds
-
-    ensure_test_mds()
-
-
-def _purge_mosaicml_shm() -> int:
-    """Purge mosaicml shm."""
-    shm_dir = "/dev/shm"
-    if not os.path.isdir(shm_dir):
-        return 0
-
-    cleaned = 0
-    for path in glob.glob(os.path.join(shm_dir, "[0-9][0-9][0-9][0-9][0-9][0-9]_*")):
-        name = os.path.basename(path)
-        try:
-            shm = SharedMemory(name=name, create=False)
-            shm.close()
-            shm.unlink()
-            cleaned += 1
-        except (FileNotFoundError, OSError):
-            pass
-    return cleaned
-
-
-@pytest.fixture(autouse=True)
-def _clean_stale_streaming_shm_fixture(request):
-    """Clean stale streaming shm fixture."""
-    marker = request.node.get_closest_marker("xdist_group")
-    if marker is None or not marker.args or marker.args[0] != "streaming_shm":
-        yield
-        return
-
-    _purge_mosaicml_shm()
-    yield
-    gc.collect()
-    _purge_mosaicml_shm()

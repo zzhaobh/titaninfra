@@ -4,14 +4,7 @@ Accepted question fields include question, input, prompt, and instruction.
 Accepted answer fields include answer, response, output, and solution.
 
 Example:
-    convert_messages_to_mds(
-        source="/data/qa.parquet",
-        output="/data/qa/mds/train",
-        tokenizer_path="/models/Qwen2.5-7B-Instruct",
-        family="qwen2_5",
-        message_converter_fn=convert_qa,
-        num_shards=16,
-    )
+    python scripts/data/prepare_sft.py --input raw.jsonl --output chat.parquet --format qa
 """
 
 

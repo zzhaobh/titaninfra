@@ -1101,6 +1101,38 @@ class TestQKClip:
 class TestSVEntropyPlugin:
     """Test SVEntropyPlugin for singular value entropy monitoring."""
 
+    @pytest.mark.parametrize("enabled, size", [(False, 64), (True, 8), (True, 64)])
+    def test_router_only_injection(self, enabled, size):
+        from types import SimpleNamespace
+
+        from titaninfra.config import DiagnosticsConfig
+        from titaninfra.engine._pretrain_helpers import build_and_inject_data_metrics
+
+        diagnostics = DiagnosticsConfig()
+        if enabled:
+            diagnostics = DiagnosticsConfig(enable_sv_entropy_monitor=True, sv_entropy_interval=2)
+        config = make_test_train_config(diagnostics=diagnostics, log_interval=1, muon_min_ndim_size=4096)
+        model = nn.Module()
+        model.gate = nn.Linear(size, size, bias=False)
+        nn.init.eye_(model.gate.weight)
+        logs = {}
+
+        def log(step, loss, max_loss, grad_norm, metrics):
+            logs[step] = {k: v for k, v in metrics.items() if k.startswith("sv_entropy/")}
+
+        trainer = SimpleNamespace(
+            engine=SimpleNamespace(model_parts=[model]), metrics_processor=SimpleNamespace(log=log)
+        )
+        build_and_inject_data_metrics(trainer, config)
+        for step in range(1, 7):
+            trainer.metrics_processor.log(step, 1.0, 1.0, 0.0)
+            if enabled and size == 64 and step % 2 == 0:
+                assert logs[step]["sv_entropy/router_layer_0"] == pytest.approx(1.0)
+                assert logs[step]["sv_entropy/router_mean"] == pytest.approx(1.0)
+                assert "sv_entropy/mean" not in logs[step]
+            else:
+                assert logs[step] == {}
+
     def test_uniform_sv_max_entropy(self):
         """Orthogonal matrix → all SVs equal → max entropy ≈ 1.0."""
         from titaninfra.monitoring.sv_entropy import _compute_sv_entropy

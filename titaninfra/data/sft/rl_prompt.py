@@ -6,7 +6,7 @@ RL mask-semantics rules for the rollout case):
 These entry points return token ids byte-identical to what
 ``tokenizer.apply_chat_template(messages, add_generation_prompt=True,
 tokenize=True)`` would produce, for the **RL rollout case** — samples whose
-last message is ``role='user'`` and the model is being asked to generate the
+last message is a user message or a paired Qwen3 tool result. The model generates the
 next assistant turn.
 
 The implementation reuses the SFT encoder's ``encode_segments`` to build the
@@ -20,7 +20,7 @@ sequence.
 Per-family trailer policy (matches ``gen_prompt.py``):
 
 * qwen3 / qwen2_5 / deepseek_v3 / kimi_vl / gemma4: the encoder does NOT emit
-  the trailing assistant marker for last-user samples, so a static trailer is
+  the trailing assistant marker for these prompts, so a static trailer is
   synthesized and appended (``is_generation=True``). Encoder segments are
   cleared of ``is_generation`` first: in the rollout case the synthesized
   trailer is definitionally the generation boundary, and encoders that mark
@@ -63,10 +63,11 @@ def build_rl_prompt_ids(
     """Construct a vLLM-aligned RL prompt as a list of token ids.
 
     The input ``sample_json`` follows the titaninfra SFTSample shape
-    (``{system?, tools?, messages: [...]}``). Only the rollout case is
-    supported: ``messages[-1]['role']`` must be ``"user"``.
+    (``{system?, tools?, messages: [...]}``). The prompt must end in a user
+    message or consist of a Qwen3 user message, one assistant tool call,
+    and its matching tool result.
 
-    Raises ``ValueError`` for empty messages, last-message-not-user, or
+    Raises ``ValueError`` for empty messages, unsupported endings, or
     unknown families.
     """
     segments, _encoder_name, _encoder = _rl_prompt_segments(sample_json, tokenizer, family)
@@ -82,13 +83,49 @@ def build_rl_prompt_ids(
 # ---------------------------------------------------------------------------
 # Validation
 # ---------------------------------------------------------------------------
-def _validate_sample(sample_json: dict) -> None:
+def _validate_sample(sample_json: dict, family: str | None = None) -> None:
     messages = sample_json.get("messages")
     if not messages:
-        raise ValueError(
-            "build_rl_prompt_ids: sample_json['messages'] must be a non-empty list"
-        )
+        raise ValueError("build_rl_prompt_ids: sample_json['messages'] must be a non-empty list")
     last_role = messages[-1].get("role")
+    if family == "qwen3" and last_role == "tool" and len(messages) == 3:
+        from titaninfra.data.schema import ToolResultBlock, ToolUseBlock
+
+        user, action, receipt = messages
+        if user.get("role") != "user" or action.get("role") != "assistant":
+            raise ValueError("expected user and tool action before tool receipt")
+        calls = action.get("blocks")
+        results = receipt.get("blocks")
+        if not all(isinstance(items, (list, tuple)) and len(items) == 1 for items in (calls, results)):
+            raise ValueError("expected one tool call and one receipt")
+        import msgspec
+
+        call, result = calls[0], results[0]
+        if isinstance(call, ToolUseBlock):
+            call = msgspec.to_builtins(call)
+        if isinstance(result, ToolResultBlock):
+            result = msgspec.to_builtins(result)
+        if not isinstance(call, dict) or not isinstance(result, dict):
+            raise ValueError("invalid tool exchange")
+        ref = call.get("id")
+        if (
+            call.get("type") != "tool_use"
+            or not isinstance(ref, str)
+            or not ref.strip()
+            or not isinstance(call.get("name"), str)
+            or not call["name"].strip()
+            or not isinstance(call.get("input"), dict)
+            or result.get("type") != "tool_result"
+            or result.get("tool_use_id") != ref
+            or receipt.get("tool_call_id") != ref
+            or not isinstance(result.get("text"), str)
+            or not result["text"].strip()
+            or action.get("content")
+            or receipt.get("content")
+            or action.get("tool_calls")
+        ):
+            raise ValueError("invalid or unmatched Qwen3 tool receipt")
+        return
     if last_role != "user":
         raise ValueError(
             f"build_rl_prompt_ids: last message role must be 'user' (the RL "
@@ -104,7 +141,7 @@ def _rl_prompt_segments(
     sample_json: dict,
     tokenizer,
     family: str,
-    *, history: HistoryWindow | None = None,
+    *, history: HistoryWindow | None = None, options: dict | None = None,
 ) -> tuple[list[Segment], str, object]:
     """Normalize → route → encode_segments → attach generation trailer.
 
@@ -114,19 +151,42 @@ def _rl_prompt_segments(
     encoder)`` — the encoder instance lets the full view project the
     family stop policy without reconstructing it.
     """
-    _validate_sample(sample_json)
+    _validate_sample(sample_json, family)
 
     normalized = normalize.from_sft_sample(sample_json, history=history)
     encoder_name = router.route(normalized, family)
     require_normalized_history(encoder_name, normalized)
     enc = get_encoder(encoder_name, tokenizer)
     segments = enc.encode_segments(normalized)
+    if options is not None:
+        options["prompt_end_role"] = normalized.messages[-1].role
+        options["has_system"] = bool(normalized.system)
+        intent = normalized.thinking_intent
+        if intent is not None:
+            request = {}
+            if intent.mode in ("on", "off"):
+                request["mode"] = intent.mode
+            if intent.effort in ("none", "minimal", "low", "medium", "high", "xhigh", "max") or (
+                type(intent.effort) in (int, float) and 0 <= intent.effort <= 1
+            ):
+                request["effort"] = intent.effort
+            if request:
+                options["requested_thinking_intent"] = request
+        if history is not None:
+            options["history_window"] = {"start": history.start, "end": history.end}
+        policy = normalized.history_policy
+        if policy is not None:
+            options["history_policy"] = {
+                "keep_last_n": policy.keep_last_n,
+                "insert_summary": policy.insert_summary,
+                "per_type": {k: {"action": v.action} for k, v in policy.per_type.items()},
+            }
 
     transition = getattr(enc, "generation_transition", None)
     trailer = transition(normalized) if transition else generation_prompt_for(family)
     if trailer or (transition is not None and trailer == ""):
         # qwen3 / qwen2_5 / deepseek_v3 / kimi_vl / gemma4: the encoder does
-        # not emit a trailing assistant marker for last-user samples;
+        # not emit a trailing assistant marker for these rollout prompts;
         # synthesize it. token_class=PROTOCOL — the inference framework
         # injects this generation prompt deterministically (class A).
         #

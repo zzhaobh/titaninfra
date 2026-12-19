@@ -12,15 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from titaninfra.engine._pretrain_helpers import (
-    _all_streams_have_choose,
-    _all_streams_have_repeat,
-    apply_calibration_schedule,
-    apply_choose_scheduling,
-    apply_repeat_scheduling,
-    build_and_inject_data_metrics,
-    build_dataloader,
     build_torchtitan_trainer_config,
-    log_multi_stream_epoch_estimates,
     setup_training_hooks,
     validate_initial_checkpoint,
 )
@@ -53,10 +45,60 @@ def _infer_stage(streams) -> str:
     return "pretrain"
 
 
+def check_grain_runtime():
+    import sys
+    from importlib import metadata
+
+    if sys.version_info < (3, 11):
+        raise RuntimeError("Grain training requires Python >=3.11; create a Python 3.12 environment")
+    for name, expected in (("grain", "0.2.19"), ("torchtitan", "0.2.2+titaninfra.grain019")):
+        try:
+            installed = metadata.version(name)
+        except metadata.PackageNotFoundError:
+            installed = "missing"
+        if installed != expected:
+            raise RuntimeError(
+                f"Expected {name}=={expected}, found {installed}. Install .[train] with the engine wheel "
+                "from scripts/build_grain_engine.sh (see README)."
+            )
+        spec = importlib.util.find_spec(name)
+        origin = spec.origin if spec else None
+        path = metadata.distribution(name).locate_file(f"{name}/__init__.py")
+        if not origin or Path(origin).resolve() != Path(path).resolve():
+            raise RuntimeError(f"Missing or shadowed {name}: found {origin}, expected {path}. Check PYTHONPATH.")
+
+
+def _wire_grain_loss(trainer, train_weighted: bool, eval_weighted: bool | None) -> None:
+    """Keep TorchTitan's bound head on the outer chunked loss."""
+    from torchtitan.components.loss import ChunkedLossWrapper
+
+    from titaninfra.data.loss import WeightedCELoss
+
+    loss = trainer.engine.loss_fn
+    if isinstance(loss, ChunkedLossWrapper):
+        if (train_weighted or eval_weighted) and not isinstance(loss.loss_fn, WeightedCELoss):
+            loss.loss_fn = WeightedCELoss(loss.loss_fn)
+    elif train_weighted and not isinstance(loss, WeightedCELoss):
+        trainer.engine.loss_fn = loss = WeightedCELoss(loss)
+    if eval_weighted is not None:
+        if eval_weighted and not isinstance(loss, (WeightedCELoss, ChunkedLossWrapper)):
+            loss = WeightedCELoss(loss)
+        trainer.validator.loss_fn = loss
+
+
 def run_train(
     model_config, train_config, streams: list, hf_ckpt_path: str | None = None,
     task_name: str | None = None, _batch_validator=None,
 ) -> "TrainResult":
+    return _launch(model_config, train_config, streams, hf_ckpt_path, task_name, _batch_validator)
+
+
+def _launch(model_config, train_config, streams, hf_ckpt_path=None, task_name=None,
+            _batch_validator=None, *, mini_mode=None):
+    if mini_mode is not None:
+        _validate_mini(model_config, train_config, streams, hf_ckpt_path, mini_mode)
+    if getattr(train_config, "data_backend", None) == "grain":
+        check_grain_runtime()
     if train_config.use_torchtitan_npu:
         # Activate the optional plugin before importing the training engine.
         import torch_npu  # noqa: F401
@@ -70,7 +112,62 @@ def run_train(
     with OrdinaryRunOutput(model_config, train_config, streams, stage=_infer_stage(streams),
                            hf_ckpt_path=hf_ckpt_path, task_name=task_name) as output:
         return _run_train(model_config, train_config, streams, hf_ckpt_path, task_name,
-                          _batch_validator=_batch_validator, _run_output=output)
+                          _batch_validator=_batch_validator, _run_output=output, mini_mode=mini_mode)
+
+
+def _validate_mini(m, t, streams, hf_ckpt_path, mode):
+    import os
+
+    from titaninfra.config.data import ResolutionPolicy, validate_scheduling_combination, validate_streams_mixing_mode
+
+    if os.getenv("WORLD_SIZE") != "4" or os.getenv("LOCAL_WORLD_SIZE") != "4":
+        raise ValueError("Mini requires four local torchrun ranks")
+    scratch = mode == "scratch"
+    pretrain = mode == "pretrain"
+    sft = mode in ("sft", "vision-sft")
+    if not (scratch or pretrain or sft) or len(streams) != 1:
+        raise ValueError("expected a Mini Grain mode with one stream")
+    stream = streams[0]
+    policy = ResolutionPolicy(min_pixels=1, max_pixels=4096**2) if mode == "vision-sft" else None
+    if not (
+        m.name == "inkling2_loop/Mini" and (m.dp_shard, m.dp_replicate, m.tp, m.cp, m.pp) == (4, 1, 1, 1, 1)
+        and m.ep == (2 if pretrain else 4) and m.freeze_expert_bias is (not scratch)
+        and (m.ep_backend, m.attn_backend, m.attn_mask_type) == ("standard", "flex", "block_causal")
+        and (m.dtype, m.param_dtype, m.ac_mode) == ("bf16", "fp32", "full")
+        and not (m.compile or t.moe_bias_schedule or t.use_torchtitan_npu or m.use_mxfp8)
+        and m.moe_top_k is None and m.lora_rank is None
+        and t.data_backend == "grain" and not t.val_streams and stream.remote is None
+        and stream.family == stream.tokenizer_name == m.family
+        and stream.data_type == ("messages" if sft else "text")
+        and stream.pack_strategy.value == ("full_sample" if sft else "hard_truncate")
+        and stream.add_bos_eos is (not sft) and stream.resolution_policy == policy
+        and (t.local_batch_size, t.global_batch_size, t.seq_len) == (1, 4, 2048)
+        and (t.steps, t.warmup_steps) == ((15, 3) if sft else (20, 5))
+        and t.chunked_loss and t.loss_num_chunks == 8
+        and (t.optimizer_name, t.optimizer_state_dtype) == ("AdamW", "bf16")
+        and t.lr == (5e-6 if sft else 1e-5 if pretrain else 1e-4)
+        and (t.beta1, t.beta2, t.eps, t.weight_decay, t.max_grad_norm) == (0.9, 0.95, 1e-8, 0.1, 1.0)
+        and (t.min_lr_ratio, t.lr_decay_type) == (0.1, "cosine")
+        and (t.seed, t.shuffle_seed, t.shuffle, t.num_workers) == (42, 42, True, 1)
+        and t.ckpt_interval == (10 if pretrain else 100) and t.keep_latest_k == 2
+        and t.enable_first_step_checkpoint is (not pretrain) and t.async_checkpoint == "disabled"
+        and not (t.last_save_model_only or t.last_save_in_hf)
+        and hf_ckpt_path is None and t.resume_from is None and t.initial_load_model_only is None
+        and t.tokenizer_path and t.initial_load_path == (None if scratch else t.tokenizer_path)
+        and t.initial_load_in_hf is (not scratch)
+    ):
+        raise ValueError(f"expected the four-rank Mini Grain {mode} recipe")
+    validate_streams_mixing_mode(streams)
+    validate_scheduling_combination(streams, t)
+
+
+def _log_training_start(model_config, train_config):
+    auto = getattr(train_config, "data_backend", None) == "grain" and "steps" not in train_config.model_fields_set
+    steps = "待规划" if auto else train_config.steps
+    logger.info(
+        f"开始训练：模型={model_config.name}，步数={steps}，"
+        f"local_batch_size={train_config.local_batch_size}，seq_len={train_config.seq_len}"
+    )
 
 
 def _run_train(
@@ -82,35 +179,18 @@ def _run_train(
     _batch_validator=None,
     *,
     _run_output,
+    mini_mode=None,
 ) -> "TrainResult":
     """Run train."""
-    #
-    # name ∈ {locals, barrier, next_epoch, cache_usage, shard_states,
-    #          shard_access_times, resume, epoch_shape, epoch_data}
-    import os as _os
-    import re as _re
-    _SHM_PATTERN = _re.compile(
-        r"^\d{6}_(locals|barrier|next_epoch|cache_usage|shard_states"
-        r"|shard_access_times|resume|epoch_shape|epoch_data)$"
-    )
-    if int(_os.environ.get("LOCAL_RANK", "0")) == 0:
-        _shm_dir = "/dev/shm"
-        try:
-            _entries = _os.listdir(_shm_dir)
-        except OSError:
-            _entries = []
-        for _name in _entries:
-            if _SHM_PATTERN.match(_name):
-                try:
-                    _os.remove(_os.path.join(_shm_dir, _name))
-                except OSError:
-                    pass
+    for stream in (*streams, *(getattr(train_config, "val_streams", None) or ())):
+        local = getattr(stream, "local", None)
+        if local and (Path(local) / "index.json").is_file() and not (Path(local) / "manifest.json").is_file():
+            raise ValueError(f"legacy MDS directory is not supported: convert {local} to a Grain bundle")
 
     try:
         import torchtitan.trainer  # noqa: F401  # gate: verify torchtitan importable
 
         from titaninfra.engine.train_step import (
-            TitanInfraTrainer,
             install_torch_dist_set_timeout_compat,
         )
         from titaninfra.utils.optim_load_compat import (
@@ -125,6 +205,183 @@ def _run_train(
             "请参考 torchtitan 文档安装：https://github.com/pytorch/torchtitan"
         ) from e
 
+    model_spec = build_model_spec(model_config, train_config)
+    family = model_config.family
+
+    if model_config.fsdp_explicit_prefetch:
+        if model_config.pp > 1:
+            logger.warning(
+                "fsdp_explicit_prefetch=True 但 pp>1 → PP 路径 prefetch 时序复杂，"
+                "本版强制关闭（仅 pp=1 生效）。"
+            )
+        elif family == "deepseek_v3":
+            raise NotImplementedError(
+                "fsdp_explicit_prefetch 在 torchtitan upstream-tip 迁移后"
+                "暂不支持（deepseek_v3 尚未迁移到新 ModelSpec-less 架构，"
+                "新架构下 explicit_prefetch 的正确实现方式待 deepseek_v3 "
+                "自身迁移时一并确定）。"
+            )
+
+    tokenizer_path = train_config.tokenizer_path or hf_ckpt_path or ""
+    hf_assets_path = tokenizer_path or "./assets"
+
+    stage = _infer_stage(streams)
+    ckpt_setup = resolve_checkpoint_config(
+        resume_from=None,
+        ckpt_subdir=train_config.ckpt_subdir,
+        dump_folder=train_config.dump_folder,
+        hf_ckpt_path=None,
+        task_name=task_name,
+        stage=stage,
+        is_hf_path_fn=_is_hf_path,
+        initial_load_path=None,
+        initial_load_in_hf=train_config.initial_load_in_hf,
+    )
+    from dataclasses import replace
+
+    from titaninfra.checkpointing.grain import discover, select
+
+    def choose():
+        initial = train_config.initial_load_path or hf_ckpt_path
+        choice = select(train_config, replace(
+            ckpt_setup, initial_load_path=initial,
+            initial_load_in_hf=(train_config.initial_load_in_hf if train_config.initial_load_path
+                                else bool(initial and _is_hf_path(initial))),
+        ))
+        if mini_mode and choice.path is not None and not choice.info:
+            if not (choice.hf and train_config.initial_load_in_hf):
+                raise ValueError(f"Mini {mini_mode} requires a full Grain checkpoint")
+        validate_initial_checkpoint(choice.setup(ckpt_setup))
+        return choice
+
+    selection = discover(choose)
+    ckpt_setup = selection.setup(ckpt_setup)
+    ckpt_subdir = ckpt_setup.ckpt_subdir
+    dump_folder = ckpt_setup.dump_folder
+
+    logger.info(
+        f"Checkpoint 配置详情：\n"
+        f"  - hf_ckpt_path (输入): {hf_ckpt_path or 'None'}\n"
+        f"  - initial_load_path: {ckpt_setup.initial_load_path or 'None'}\n"
+        f"  - initial_load_in_hf: {ckpt_setup.initial_load_in_hf}\n"
+        f"  - checkpoint 目录: {ckpt_subdir}\n"
+        f"  - dump_folder: {dump_folder}"
+    )
+    is_resume = bool(train_config.resume_from) or (
+        ckpt_setup.initial_load_path is not None and not ckpt_setup.initial_load_in_hf
+    )
+    setup_wandb_env(train_config, dump_folder=dump_folder, is_resume=is_resume,
+                    resume_folders=tuple(path for path in (
+                        ckpt_setup.initial_load_path, ckpt_subdir, train_config.resume_from,
+                        str(Path(train_config.resume_from).parent) if train_config.resume_from else None,
+                    ) if path) + _run_output.resume_folders)
+    _run_output.checkpoint(ckpt_setup)
+
+    from titaninfra.engine import grain
+
+    load = grain.data_loaders if mini_mode else grain.loaders
+    dataloader_cfg, validator_cfg = load(
+        streams, train_config, model_config, spec=model_spec, path=hf_assets_path,
+        dump_folder=dump_folder,
+        **grain.resume_options(selection.data, train_config),
+    )
+
+    trainer_cfg = build_torchtitan_trainer_config(
+        model_spec=model_spec,
+        hf_assets_path=hf_assets_path,
+        dump_folder=dump_folder,
+        dataloader_cfg=dataloader_cfg,
+        validator_cfg=validator_cfg,
+        train_config=train_config,
+        model_config=model_config,
+        ckpt_setup=ckpt_setup,
+        ckpt_dir=ckpt_subdir,
+        build_quantization_config_fn=_build_quantization_config,
+        run_paths=_run_output.paths,
+    )
+
+    _log_training_start(model_config, train_config)
+
+    trainer_cfg.checkpointer.initial_load_model_only = selection.model_only
+    trainer = grain.build(trainer_cfg, train_config, _run_output, selection)
+    _run_output.trainer = trainer
+    trainer.engine.checkpointer.event_observer = _run_output.observe_checkpoint
+    if hasattr(trainer.engine, 'model_parts'):
+        from titaninfra.monitoring.evidence import bind_engine_evidence
+
+        bind_engine_evidence(_run_output, trainer.engine)
+        _run_output.stack.callback(_run_output.checkpoint_evidence.deactivate)
+    if hasattr(trainer, 'metrics_processor'):
+        _run_output.connect_metrics()
+
+    if _batch_validator is not None:
+        trainer._batch_validator = _batch_validator
+
+    if train_config.fsdp_gas_no_sync:
+        logger.warning(
+            "fsdp_gas_no_sync=True 但当前 torchtitan upstream-tip 升级阶段暂未"
+            "重新接回新 TrainingEngine（见 docs/torchtitan_upgrade_plan_2026-11.md "
+            "§42）——训练数值结果不受影响，只是缺少这项 GAS 跨机 all-reduce "
+            "skip 通信优化，仍会按『每 microbatch 都 all-reduce』的默认路径跑。"
+        )
+
+    _wire_grain_loss(
+        trainer, dataloader_cfg.weighted,
+        validator_cfg.dataloader.weighted if validator_cfg is not None else None,
+    )
+
+    if train_config.chunked_loss:
+        logger.info(
+            f"已启用分块 CE loss（upstream ChunkedLossWrapper，num_chunks={train_config.loss_num_chunks}）"
+        )
+
+    setup_training_hooks(trainer, train_config, model_config=model_config)
+    logger.info("Grain target=%s main_steps=%s", trainer.dataloader.target, trainer.dataloader.main_steps)
+
+    if train_config.enable_wandb:
+        _run_output.record_wandb()
+
+    from titaninfra.profiling import install_op_region_hooks
+    if train_config.enable_profiling:
+        install_op_region_hooks(trainer.engine.model_parts)
+
+    import torch.distributed
+    torch.distributed.barrier()
+    logger.info("Phase 1 barrier: all ranks finished model/dataloader construction")
+
+    _original_ckpt_load = trainer.engine.checkpointer.load
+
+    def _load_then_barrier(*args, **kwargs):
+        result = trainer.transaction.load(_original_ckpt_load, *args, **kwargs)
+        from titaninfra.checkpointing.grain import peek, require
+
+        trainer.dataloader.group.agree(lambda: trainer.transaction.validate(result))
+        if selection.info:
+            require(peek(trainer) == selection.info["next"])
+        trainer.dataloader.group.agree(lambda: grain.check(trainer))
+        torch.distributed.barrier()
+        logger.info("Phase 2 barrier: all ranks finished checkpoint load")
+        return result
+
+    trainer.engine.checkpointer.load = _load_then_barrier
+
+    trainer.train()
+    trainer.dataloader.group.agree(lambda: grain.check(trainer, finish=True))
+
+    if train_config.enable_wandb:
+        _run_output.record_wandb()
+
+    from titaninfra.trainer import TrainResult
+    return TrainResult(
+        stage=stage,
+        ckpt_dir=ckpt_subdir,
+        steps=trainer.config.training.steps,
+        model_name=model_config.name,
+    )
+
+
+def build_model_spec(model_config, train_config):
+    """Resolve and validate the training spec without constructing model weights."""
     family, flavor = model_config.parse_name()
     _parallelism_for_build = model_config.to_torchtitan_parallelism_config()
     model_spec = _load_model_spec(
@@ -140,8 +397,12 @@ def _run_train(
         family, flavor, _parallelism_for_build, model_config.dtype, model_config.param_dtype, model_config.compile,
     )
 
-    # local_batch_size = num_tokens_per_microbatch_per_dp_rank //
     model_spec.max_context_length = train_config.seq_len
+    if family == "qwen2_5":
+        # CosSinRoPE allocates its cache from the layer config, not the decoder limit.
+        for layer in model_spec.layers:
+            rope = layer.attention.rope
+            rope.max_context_length = max(rope.max_context_length, train_config.seq_len)
 
     _transforms = _build_quantization_config(model_config)
     if _transforms:
@@ -195,206 +456,7 @@ def _run_train(
             f"target={model_config.lora_target_modules}）"
         )
 
-    if model_config.fsdp_explicit_prefetch:
-        if model_config.pp > 1:
-            logger.warning(
-                "fsdp_explicit_prefetch=True 但 pp>1 → PP 路径 prefetch 时序复杂，"
-                "本版强制关闭（仅 pp=1 生效）。"
-            )
-        elif family == "deepseek_v3":
-            raise NotImplementedError(
-                "fsdp_explicit_prefetch 在 torchtitan upstream-tip 迁移后"
-                "暂不支持（deepseek_v3 尚未迁移到新 ModelSpec-less 架构，"
-                "新架构下 explicit_prefetch 的正确实现方式待 deepseek_v3 "
-                "自身迁移时一并确定）。"
-            )
-
-    tokenizer_path = train_config.tokenizer_path or hf_ckpt_path or ""
-    hf_assets_path = tokenizer_path or "./assets"
-
-    stage = _infer_stage(streams)
-    ckpt_setup = resolve_checkpoint_config(
-        resume_from=train_config.resume_from,
-        ckpt_subdir=train_config.ckpt_subdir,
-        dump_folder=train_config.dump_folder,
-        hf_ckpt_path=hf_ckpt_path,
-        task_name=task_name,
-        stage=stage,
-        is_hf_path_fn=_is_hf_path,
-        initial_load_path=train_config.initial_load_path,
-        initial_load_in_hf=train_config.initial_load_in_hf,
-    )
-    ckpt_subdir = ckpt_setup.ckpt_subdir
-    dump_folder = ckpt_setup.dump_folder
-
-    logger.info(
-        f"Checkpoint 配置详情：\n"
-        f"  - hf_ckpt_path (输入): {hf_ckpt_path or 'None'}\n"
-        f"  - initial_load_path: {ckpt_setup.initial_load_path or 'None'}\n"
-        f"  - initial_load_in_hf: {ckpt_setup.initial_load_in_hf}\n"
-        f"  - checkpoint 目录: {ckpt_subdir}\n"
-        f"  - dump_folder: {dump_folder}"
-    )
-    validate_initial_checkpoint(ckpt_setup)
-
-    is_resume = bool(train_config.resume_from) or (
-        ckpt_setup.initial_load_path is not None and not ckpt_setup.initial_load_in_hf
-    )
-    setup_wandb_env(train_config, dump_folder=dump_folder, is_resume=is_resume,
-                    resume_folders=tuple(path for path in (
-                        ckpt_setup.initial_load_path, ckpt_subdir, train_config.resume_from,
-                        str(Path(train_config.resume_from).parent) if train_config.resume_from else None,
-                    ) if path) + _run_output.resume_folders)
-    _run_output.checkpoint(ckpt_setup)
-
-    dataloader_cfg, validator_cfg = build_dataloader(
-        streams,
-        train_config,
-        hf_ckpt_path=hf_ckpt_path,
-        needs_packing=model_config.needs_packing,
-        model_spec=model_spec,
-        model_config=model_config,
-    )
-
-    trainer_cfg = build_torchtitan_trainer_config(
-        model_spec=model_spec,
-        hf_assets_path=hf_assets_path,
-        dump_folder=dump_folder,
-        dataloader_cfg=dataloader_cfg,
-        validator_cfg=validator_cfg,
-        train_config=train_config,
-        model_config=model_config,
-        ckpt_setup=ckpt_setup,
-        ckpt_dir=ckpt_subdir,
-        build_quantization_config_fn=_build_quantization_config,
-        run_paths=_run_output.paths,
-    )
-
-    logger.info(
-        f"开始训练：模型={model_config.name}，步数={train_config.steps}，"
-        f"local_batch_size={train_config.local_batch_size}，seq_len={train_config.seq_len}"
-    )
-
-    trainer = TitanInfraTrainer(trainer_cfg)
-    _run_output.trainer = trainer
-    trainer.engine.checkpointer.event_observer = _run_output.observe_checkpoint
-    if hasattr(trainer.engine, 'model_parts'):
-        from titaninfra.monitoring.evidence import bind_engine_evidence
-
-        bind_engine_evidence(_run_output, trainer.engine)
-        _run_output.stack.callback(_run_output.checkpoint_evidence.deactivate)
-    if hasattr(trainer, 'metrics_processor'):
-        _run_output.connect_metrics()
-
-    if _batch_validator is not None:
-        trainer._batch_validator = _batch_validator
-
-    if train_config.fsdp_gas_no_sync:
-        logger.warning(
-            "fsdp_gas_no_sync=True 但当前 torchtitan upstream-tip 升级阶段暂未"
-            "重新接回新 TrainingEngine（见 docs/torchtitan_upgrade_plan_2026-11.md "
-            "§42）——训练数值结果不受影响，只是缺少这项 GAS 跨机 all-reduce "
-            "skip 通信优化，仍会按『每 microbatch 都 all-reduce』的默认路径跑。"
-        )
-
-    # NOTE: MoE aux-loss (moe_aux_loss_coeff) wires set_aux_loss_source onto
-    # trainer.engine.loss_fn later, inside build_and_inject_data_metrics — after this wrap.
-    has_thinking_scale = any(
-        getattr(s, "thinking_scale", None) is not None for s in streams
-    )
-
-    if has_thinking_scale:
-        from titaninfra.data.loss import WeightedCELoss
-
-        # Idempotence guard (unchanged semantics, updated mechanism): avoid
-        # double-wrapping if this function somehow runs twice on the same
-        # trainer. Previously checked hasattr(loss_fn, "set_loss_weights")
-        # (the old mutable-state setter, now removed -- see WeightedCELoss's
-        # module-level design-change docstring in data/loss.py); isinstance
-        # is the direct, equivalent check against the wrapper class itself.
-        if not isinstance(trainer.engine.loss_fn, WeightedCELoss):
-            if train_config.chunked_loss:
-                raise NotImplementedError(
-                    "chunked_loss 与 thinking_scale 暂不支持同开：per-token 权重需经 "
-                    "ChunkedLossWrapper 的 per-chunk loss_inputs 接线（M-beta）。当前请关闭其一。"
-                )
-            trainer.engine.loss_fn = WeightedCELoss(trainer.engine.loss_fn)
-            logger.info("已包装 loss_fn → WeightedCELoss（支持 thinking_scale per-token 权重）")
-
-    if train_config.chunked_loss:
-        logger.info(
-            f"已启用分块 CE loss（upstream ChunkedLossWrapper，num_chunks={train_config.loss_num_chunks}）"
-        )
-
-    from titaninfra.engine._pretrain_helpers import patch_dataloader_resilient_resume
-    patch_dataloader_resilient_resume(trainer)
-
-    setup_training_hooks(trainer, train_config, model_config=model_config)
-
-    if _all_streams_have_choose(streams):
-        apply_choose_scheduling(
-            trainer,
-            streams=streams,
-            local_batch_size=train_config.local_batch_size,
-            seq_len=train_config.seq_len,
-            warmup_steps=train_config.warmup_steps,
-            warmup_ratio=train_config.warmup_ratio,
-        )
-    elif _all_streams_have_repeat(streams):
-        apply_repeat_scheduling(
-            trainer,
-            streams=streams,
-            local_batch_size=train_config.local_batch_size,
-            seq_len=train_config.seq_len,
-            warmup_steps=train_config.warmup_steps,
-            warmup_ratio=train_config.warmup_ratio,
-        )
-    elif len(streams) > 1:
-        log_multi_stream_epoch_estimates(
-            streams=streams,
-            steps=train_config.steps,
-            seq_len=train_config.seq_len,
-            global_batch_size=train_config.global_batch_size,
-            local_batch_size=train_config.local_batch_size,
-        )
-
-    apply_calibration_schedule(trainer, train_config)
-
-    build_and_inject_data_metrics(trainer, train_config, streams, model_config=model_config)
-
-    if train_config.enable_wandb:
-        _run_output.record_wandb()
-
-    from titaninfra.profiling import install_op_region_hooks
-    if train_config.enable_profiling:
-        install_op_region_hooks(trainer.engine.model_parts)
-
-    import torch.distributed
-    torch.distributed.barrier()
-    logger.info("Phase 1 barrier: all ranks finished model/dataloader construction")
-
-    _original_ckpt_load = trainer.engine.checkpointer.load
-
-    def _load_then_barrier(*args, **kwargs):
-        result = _original_ckpt_load(*args, **kwargs)
-        torch.distributed.barrier()
-        logger.info("Phase 2 barrier: all ranks finished checkpoint load")
-        return result
-
-    trainer.engine.checkpointer.load = _load_then_barrier
-
-    trainer.train()
-
-    if train_config.enable_wandb:
-        _run_output.record_wandb()
-
-    from titaninfra.trainer import TrainResult
-    return TrainResult(
-        stage=stage,
-        ckpt_dir=ckpt_subdir,
-        steps=trainer.config.training.steps,
-        model_name=model_config.name,
-    )
+    return model_spec
 
 
 def _build_quantization_config(model_config) -> list:

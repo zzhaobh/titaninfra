@@ -210,7 +210,7 @@ def _render_dsml_tool_calls_text(tool_calls: list) -> str:
     as one ``<｜DSML｜tool_calls>`` block with multiple ``<｜DSML｜invoke>``
     elements the model cannot reproduce at inference. dsv4 does not declare
     FEATURE_PARALLEL_TOOL_CALLS, so dispatch already warns; this drops the
-    sample (ValueError → streaming_dataset skips) instead of emitting a
+    sample (rejected by the document iterator) instead of emitting a
     malformed wire.
     """
     if not tool_calls:
@@ -219,8 +219,7 @@ def _render_dsml_tool_calls_text(tool_calls: list) -> str:
         # EmptyAssistantError (not ValueError) keeps this consistent with the
         # capability contract: a parallel-call turn carries no DSv4-renderable
         # assistant content, so it is dropped like any unsupported-content
-        # sample (streaming_dataset catches it; the capability matrix classifies
-        # the cell EMPTY-RAISE).
+        # sample (the capability matrix classifies the cell EMPTY-RAISE).
         raise EmptyAssistantError(
             family="deepseek_v4",
             skipped_block_types=["ToolUseBlock"] * len(tool_calls),
@@ -277,6 +276,9 @@ def _merge_consecutive_tool_messages(messages):
     consumer that imported the helper before this refactor still works.
     """
     return list(messages)
+
+
+SUPPORTED_TYPE_OVERRIDES = frozenset({"thinking"})
 
 
 @register("deepseek_v4")

@@ -24,6 +24,8 @@ def _resolve_special_token_ids(tokenizer: Any) -> dict[str, int]:
     should be resolved from the same vocab used by the data pipeline.
     """
     vocab = tokenizer.get_vocab()
+    if "<|media_pad|>" in vocab:
+        return {"image_id": vocab["<|media_pad|>"], "media_start_id": vocab["<|media_start|>"]}
     if vocab.get("<|unused_200054|>") == 200054:
         return {"image_id": 200054}
     return {
@@ -146,7 +148,8 @@ class MMCollator:
                 grid = o.get("grid_thw") or []
                 patches = o.get("pixel_values")
                 runs = torch.unique_consecutive(o["input"] == self._special_token_ids["image_id"], return_counts=True)
-                if runs[1][runs[0]].tolist() != [t * h * w for t, h, w in grid]:
+                merge = self.spatial_merge_size if "media_start_id" in self._special_token_ids else 1
+                if runs[1][runs[0]].tolist() != [t * h * w // merge**2 for t, h, w in grid]:
                     raise ValueError("image token order or count disagrees with grid")
                 if (0 if patches is None else len(patches)) != sum(t * h * w for t, h, w in grid):
                     raise ValueError("image patches disagree with grid")

@@ -118,8 +118,7 @@ when the family and loss policy allow them. Invalid ID pairing fails loudly.
 
 `normalize_to_hf_messages` and `to_ir_messages` provide compatibility conversion
 between rich blocks and HF-style dictionaries. The conversion preserves tool
-calls/results and reasoning fields; it is not itself tokenization or MDS
-conversion.
+calls/results and reasoning fields; tokenization and RecordV1 export are separate steps.
 
 ### Thinking and effort
 
@@ -149,9 +148,9 @@ This enables mixed Pretrain + SFT (CPT) without an intermediate format rewrite:
 
 ```python
 streams = [
-    StreamConfig(local="/data/mds/general/train", tokenizer_name="qwen3",
+    StreamConfig(local="/data/general.jsonl", tokenizer_name="qwen3",
                  data_type="text", proportion=0.7),
-    StreamConfig(local="/data/mds/sft/train", tokenizer_name="qwen3",
+    StreamConfig(local="/data/sft.parquet", tokenizer_name="qwen3",
                  data_type="messages", family="qwen3", proportion=0.3),
 ]
 ```
@@ -163,23 +162,11 @@ parallel or kernel combination.
 
 ### Token-aware scheduling
 
-File count and byte size are poor proxies for training work. For token-packed
-streams, TitanInfra uses conversion-time token statistics to estimate epoch
-sizes and total steps:
-
-```text
-tokens_per_step = global_batch_size × seq_len
-samples_per_rank ≈
-    steps × local_batch_size × GAS × seq_len × weight
-    / (avg_tokens_per_sample × packing_efficiency)
-```
-
-Fine-grained token-length histograms inform packing efficiency, while DP-aware
-epoch sizing prevents ranks from iterating for different lengths. Offline shard
-balancing and runtime sequence packing solve different parts of the utilization
-problem and should not be conflated. `NO_PACK` uses sample-based sizing instead:
-`steps × local_batch_size × GAS × weight`, without the average-token or
-packing-efficiency divisor.
+File count and byte size are poor proxies for training work.
+Grain plans updates from packed rows. A row of `n` tokens contributes `n - 1`
+real inputs after shifting. The default exact budget requires the sum to reach
+`global_batch_size × seq_len` at a row boundary. Physical placement across DP
+ranks follows selection, so the logical order is independent of placement.
 
 ## Muon and MuonAdamW recipe design
 
@@ -290,7 +277,7 @@ single-node problems:
 - EP dispatch/combine can become a communication bottleneck.
 - Incorrect parameter sharding or adapter FQNs can silently break resume.
 
-TitanInfra addresses these with DP-aware data sharding, consistent epoch sizing,
+TitanInfra addresses these with DP-aware data sharding, a shared update plan,
 family-specific parallel declarations, checkpoint adapters, MoE health metrics,
 and explicit validation boundaries. No single test suite proves every model,
 kernel, and topology combination.

@@ -1,10 +1,23 @@
-"""Complete Pretrain recipe: two token-weighted MDS streams on Qwen3-8B."""
+"""Qwen3-8B Grain pretraining: mix raw JSONL/Parquet text or RecordV1 bundles.
+
+Supply unmarked text and a local fast tokenizer with a valid EOS. Each document
+gets one EOS and, if defined, one BOS. Long-document cuts add no markers.
+"""
+
+import argparse
+from pathlib import Path
 
 from titaninfra import ModelConfig, PackStrategy, StreamConfig, TrainConfig, Trainer
 
 
-def build_config() -> tuple[ModelConfig, TrainConfig, list[StreamConfig]]:
-    """Return a fully explicit configuration without reading data or starting training."""
+def build_config(
+    data_a: str = "/data/general.jsonl",
+    data_b: str = "/data/code.parquet",
+    *,
+    model_dir: str = "/models/Qwen3-8B",
+    output: str = "/outputs/pretrain-qwen3-8b",
+) -> tuple[ModelConfig, TrainConfig, list[StreamConfig]]:
+    """Leave RecordV1 bundle identity to Trainer."""
     model = ModelConfig(
         name="qwen3/8B",
         dp_shard=-1,
@@ -21,6 +34,8 @@ def build_config() -> tuple[ModelConfig, TrainConfig, list[StreamConfig]]:
         compile=False,
     )
     train = TrainConfig(
+        data_backend="grain",
+        tokenizer_path=model_dir,
         local_batch_size=1,
         global_batch_size=-1,
         seq_len=16_384,
@@ -38,47 +53,40 @@ def build_config() -> tuple[ModelConfig, TrainConfig, list[StreamConfig]]:
         max_grad_norm=1.0,
         ckpt_interval=1_000,
         keep_latest_k=3,
-        dump_folder="/outputs/pretrain-qwen3-8b",
+        dump_folder=output,
         task_name="pretrain-qwen3-8b",
         log_interval=10,
         seed=42,
     )
     streams = [
         StreamConfig(
-            stream_id="general-text",
-            local="/data/mds/general/train",
-            tokenizer_name="qwen3",
+            stream_id=None if (Path(data) / "manifest.json").is_file() else raw_id,
+            local=str(data),
             data_type="text",
-            proportion=0.7,
+            proportion=proportion,
             pack_strategy=PackStrategy.HARD_TRUNCATE,
             add_bos_eos=True,
-            epoch_size_margin=0.1,
-        ),
-        StreamConfig(
-            stream_id="code-text",
-            local="/data/mds/code/train",
-            tokenizer_name="qwen3",
-            data_type="text",
-            proportion=0.3,
-            pack_strategy=PackStrategy.HARD_TRUNCATE,
-            add_bos_eos=True,
-            epoch_size_margin=0.1,
-        ),
+        )
+        for data, raw_id, proportion in ((data_a, "general-text", 0.7), (data_b, "code-text", 0.3))
     ]
     return model, train, streams
 
 
-def main() -> None:
-    """Run the recipe after replacing the neutral data/checkpoint paths."""
-    model, train, streams = build_config()
+def main(**paths: str) -> None:
+    model, train, streams = build_config(**paths)
     result = Trainer(
         model=model,
         train=train,
         streams=streams,
-        hf_ckpt_path="/models/Qwen3-8B",
+        hf_ckpt_path=train.tokenizer_path,
     )
     print(result)
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__, argument_default=argparse.SUPPRESS)
+    parser.add_argument("--data-a", help="General text file or complete RecordV1 bundle (70%% of packed rows)")
+    parser.add_argument("--data-b", help="Code text file or complete RecordV1 bundle (30%% of packed rows)")
+    parser.add_argument("--model-dir", help="Local Qwen3-8B weights and tokenizer")
+    parser.add_argument("--output", help="Training output directory")
+    main(**vars(parser.parse_args()))

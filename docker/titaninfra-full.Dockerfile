@@ -1,28 +1,28 @@
 # TitanInfra full GPU training environment
 #
 # Complete upstream runtime definition: CUDA 13.2.1 + cuDNN, Python 3.12,
-# PyTorch 2.15, DeepEP, FlashMLA, vLLM, MosaicML Streaming, multimodal
+# PyTorch 2.16, DeepEP, FlashMLA, vLLM, Grain, multimodal
 # libraries, profiling tools, and runtime verification helpers.
 #
 # BuildKit is recommended. Project sources and model/data assets are mounted
 # at runtime rather than embedded in the image.
 
-FROM <previous tag>` file. The base's steps are kept verbatim
+# FROM <previous tag>` file. The base's steps are kept verbatim
 # and in order; the ex-layers live in PART 8, right before the inherited PART 7
 # (whole-image self-check + final cleanup) so that self-check covers them too.
 #
-# Current forward profile (researched 2026-11-06; not yet built or runtime-verified)
+# Current forward profile (researched 2026-12-18; not yet built or runtime-verified)
 # ---------------------------------------------------------------------------------
 # Ubuntu 24.04 / Python 3.12 / CUDA toolkit 13.2.1, with official stable wheels:
-#   TORCH_VERSION=2.15.0        TORCHVISION_VERSION=0.29.2
+#   TORCH_VERSION=2.16.0        TORCHVISION_VERSION=0.29.2
 #   TORCHAUDIO_VERSION=2.11.1   TRITON_EXPECTED_PREFIX=3.9
 #   TORCH_INDEX_URL=https://download.pytorch.org/whl/cu132
-# Torch 2.15 wheel metadata pins NCCL 2.30.7, NVSHMEM 3.7.2 and cuDNN 9.26.0.51.
+# Torch 2.16 wheel metadata pins NCCL 2.32.3, NVSHMEM 3.8.0 and cuDNN 9.28.1.4.
 # The base stays at 13.2.1 because NVIDIA publishes no 13.2.2 devel image; the
 # torch wheel's pip cuda-toolkit is 13.2.2. CUDA 13.x requires a 580+ driver.
 #
-# vLLM defaults to the latest stable release, v0.33.0, source-built against the
-# installed torch 2.15. Upstream v0.33.0 declares torch 2.14.0, so this is a forward
+# vLLM defaults to the patched release, v0.33.0, source-built against the
+# installed torch 2.16. Upstream v0.33.0 declares torch 2.14.0, so this is a forward
 # compatibility build, not an upstream-supported torch combination. The source step
 # applies an inline vLLM compatibility patch ported from PR #62519: NCCL2 lazy
 # process groups plus the cuBLAS pre-profile warmup. No C++/CUDA source is patched.
@@ -31,7 +31,7 @@ FROM <previous tag>` file. The base's steps are kept verbatim
 #
 # Build from an empty directory containing only this Dockerfile:
 #   docker buildx build --platform linux/amd64 --load \
-#     -f titaninfra_env.dockerfile -t titaninfra-env:local .
+#     -f docker/titaninfra-full.Dockerfile -t titaninfra-env:local .
 # Required before promotion: whole-image imports, GPU generate, TP2/PP2 NCCL2 smoke,
 # tier-0, kernel parity and the RL battery (including case_rl_05 and case_rl_32).
 #
@@ -54,8 +54,7 @@ FROM <previous tag>` file. The base's steps are kept verbatim
 #   attn-gym 0.0.17 -> 0.0.20     (attn_gym.mla exists only from 0.0.20)
 #   datasets 4.7.0 -> 5.2.0       (upstream floor; lifts the fsspec cap)
 #   torch_remat 0.2.2 -> git 6c05e8d8  (no release reports SavedTensorInfo.region)
-#   mosaicml-streaming: PyPI 0.13.0 -> source build of main (0.14.0.dev0)
-# Unchanged on purpose: grain 0.2.18, torch_checkpointing 0.1.1, pyarrow<26,
+# Unchanged on purpose: torch_checkpointing 0.1.1, pyarrow<26,
 # torchdata 0.11.0, torchao 0.18.0, torchmonarch 0.7.0, tyro 1.0.17.
 #
 # =====================================================================
@@ -63,10 +62,10 @@ FROM <previous tag>` file. The base's steps are kept verbatim
 FROM nvidia/cuda:13.2.1-cudnn-devel-ubuntu24.04@sha256:6435dc5a825b0095648d87a3c91240fd7788a85fafaf215739544d389ab74366
 
 LABEL org.opencontainers.image.title="titaninfra-env" \
-      org.opencontainers.image.description="titaninfra forward GPU environment (Ubuntu 24.04 + Python 3.12 + CUDA 13.2.1 + torch 2.15.0 + vLLM v0.33.0 built from source). Source-researched 2026-11-06; runtime verification is required before promotion. Project sources are mounted at runtime." \
+      org.opencontainers.image.description="titaninfra forward GPU environment (Ubuntu 24.04 + Python 3.12 + CUDA 13.2.1 + torch 2.16.0 + vLLM v0.33.0 built from source). Source-researched 2026-12-18; runtime verification is required before promotion. Project sources are mounted at runtime." \
       org.opencontainers.image.source="docker/titaninfra-full.Dockerfile" \
-      org.titaninfra.build.stable_tag="TORCH_VERSION=2.15.0 TORCHVISION_VERSION=0.29.2 TORCHAUDIO_VERSION=2.11.1 TORCH_INDEX_URL=https://download.pytorch.org/whl/cu132 VLLM_VERSION=v0.33.0" \
-      org.titaninfra.build.tip_tag="Historical nightly metadata only; this standalone build uses stable Torch 2.15 and inline constraints."
+      org.titaninfra.build.stable_tag="TORCH_VERSION=2.16.0 TORCHVISION_VERSION=0.29.2 TORCHAUDIO_VERSION=2.11.1 TORCH_INDEX_URL=https://download.pytorch.org/whl/cu132 VLLM_VERSION=v0.33.0" \
+      org.titaninfra.build.tip_tag="Historical nightly metadata only; this standalone build uses stable Torch 2.16 and inline constraints."
 
 # ---------------------------------------------------------------------
 # Inherited header of InfraEnv.dockerfile (2026-09-05 upgrade record), kept
@@ -76,7 +75,7 @@ LABEL org.opencontainers.image.title="titaninfra-env" \
 # Current base: CUDA 13.2.1 + cuDNN + Ubuntu 24.04; the notes below are historical.
 #
 #     peft 0.20.0 / torchmonarch 0.6.0 / datasets 5.0.1 / helion 1.4.0 /
-#     fla-core 0.5.2 / torchdata 0.11.0 / mosaicml-streaming 0.13.0 /
+#     fla-core 0.5.2 / torchdata 0.11.0 /
 #     （flashinfer 0.6.16.post3 / tilelang 0.1.12 / apache-tvm-ffi 0.1.11 /
 #     numba 0.65.0 / torchcodec>=0.14 / PyNvVideoCodec 2.0.4 / cutlass-dsl 4.6.2 /
 #     quack-kernels 0.6.4 / tokenspeed-mla 0.1.8 / humming-kernels[cu13] 0.1.12）——
@@ -228,13 +227,13 @@ ARG CMAKE_BUILD_PARALLEL_LEVEL=1
 ARG CCACHE_MAXSIZE=5G
 
 #
-#  Current stable constraints are embedded below and follow the Torch 2.15 wheel.
+#  Current stable constraints are embedded below and follow the Torch 2.16 wheel.
 #  Historical nightly constraint files are neither required nor supported here.
 # =====================================================================
 RUN cat > /opt/constraints.txt <<'titaninfra_CONSTRAINTS_EOF'
 #
 #
-#   triton ~=3.9.0 / nccl 2.30.7 / nvshmem 3.7.2 / cudnn 9.26.0.51
+#   triton ~=3.9.0 / nccl 2.32.3 / nvshmem 3.8.0 / cudnn 9.28.1.4
 numpy>=2.1,<2.2
 triton~=3.9.0
 transformers==5.20.2
@@ -242,13 +241,14 @@ tokenizers==0.23.3
 typing-extensions>=4.13.0
 cuda-toolkit==13.2.2
 cuda-bindings>=13.0.3,<14
-nvidia-nccl-cu13==2.30.7
-nvidia-nvshmem-cu13==3.7.2
-nvidia-cudnn-cu13==9.26.0.51
+nvidia-nccl-cu13==2.32.3
+nvidia-nvshmem-cu13==3.8.0
+nvidia-cudnn-cu13==9.28.1.4
 nvidia-cutlass-dsl==4.8.0
 apache-tvm-ffi==0.1.12
 tilelang==0.1.15
-pyarrow<26
+pyarrow>=24,<26
+grain==0.2.19
 # spmd_types 0.3.x is the first line that ships the `spmd_types.rules` submodule.
 # torchtitan tip imports it unconditionally at package import time
 # (torchtitan/models/common/linear/linear.py: `spmd.rules.einsum`,
@@ -262,22 +262,22 @@ pyarrow<26
 spmd_types==0.3.2
 titaninfra_CONSTRAINTS_EOF
 
-ARG TORCH_VERSION=2.15.0
+ARG TORCH_VERSION=2.16.0
 ARG TORCHVISION_VERSION=0.29.2
 ARG TORCHAUDIO_VERSION=2.11.1
-# torch 2.15.0+cu132 METADATA requires triton~=3.9.0. The 2.16 nightly also used 3.9.
+# torch 2.16.0+cu132 METADATA requires triton~=3.9.0. The 2.16 nightly also used 3.9.
 ARG TRITON_EXPECTED_PREFIX=3.9
-# All three stable cu132 wheels are on the same index as of 2026-11-06; the former
+# All three stable cu132 wheels are on the same index as of 2026-12-18; the former
 # separate torchaudio test-channel install is no longer needed.
 ARG TORCH_INDEX_URL=https://download.pytorch.org/whl/cu132
-ARG TORCH_WHEEL_URL=https://download.pytorch.org/whl/cu132/torch-2.15.0%2Bcu132-cp312-cp312-manylinux_2_28_x86_64.whl
-ARG TORCH_WHEEL_SHA256=84936484ed0a2e55fc89f29c7e580be2eff4fb4c9c2c46c88849cf8062281f96
-ARG TORCH_WHEEL=/tmp/torch-2.15.0+cu132-cp312-cp312-manylinux_2_28_x86_64.whl
+ARG TORCH_WHEEL_URL=${TORCH_INDEX_URL}/torch-${TORCH_VERSION}%2Bcu132-cp312-cp312-manylinux_2_28_x86_64.whl
+ARG TORCH_WHEEL_SHA256=1c5c9113f63258c0924db0dddaae8086df8e1bccfbec0bb1b8e67d14641f4872
+ARG TORCH_WHEEL=/tmp/torch-${TORCH_VERSION}+cu132-cp312-cp312-manylinux_2_28_x86_64.whl
 RUN --mount=type=cache,target=/root/.cache/pip \
     curl -fL --retry 8 --retry-all-errors --retry-delay 2 --connect-timeout 30 \
     "${TORCH_WHEEL_URL}" -o ${TORCH_WHEEL} && \
     echo "${TORCH_WHEEL_SHA256}  ${TORCH_WHEEL}" | sha256sum -c - && \
-    pip install -c /opt/constraints.txt 'nvidia-nccl-cu13==2.30.7' 'triton~=3.9.0' \
+    pip install -c /opt/constraints.txt 'nvidia-nccl-cu13==2.32.3' 'triton~=3.9.0' \
     'cuda-bindings==13.4.4' 'cuda-pathfinder>=1.4.2' 'networkx>=2.5.1' \
     'sympy>=1.13.3' 'numpy==2.1.3' 'mpmath<1.4,>=1.1.0' && \
     pip install -c /opt/constraints.txt \
@@ -288,6 +288,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     # Torch 2.15 removed cuRAND from its cuda-toolkit extras; retain it explicitly
     # for compiled extensions that used to receive it transitively from torch.
     pip install -c /opt/constraints.txt 'cuda-toolkit[curand]==13.2.2' && \
+    echo "torch==${TORCH_VERSION}+cu132" >> /opt/constraints.txt && \
     rm -f ${TORCH_WHEEL}
 RUN python3 -c "import torch, triton; assert torch.__version__.startswith('${TORCH_VERSION}+cu132'), torch.__version__; assert torch.version.cuda.startswith('13.2'), torch.version.cuda; assert triton.__version__.startswith('${TRITON_EXPECTED_PREFIX}'), triton.__version__; print('  torch/triton OK:', torch.__version__, triton.__version__)"
 
@@ -304,7 +305,7 @@ ENV TORCH_CUDA_ARCH_LIST=${TORCH_CUDA_ARCH_LIST} \
 # The pip index remains enabled for nccl-extensions and other runtime dependencies;
 # --no-index would hide those requirements. Both exact wheel paths are installed
 # explicitly so pip cannot silently select a different cubin release.
-# JIT compilation against torch 2.15/cu132 still requires GPU verification.
+# JIT compilation against torch 2.16/cu132 still requires GPU verification.
 # The pair moves as one: flashinfer's import-time guard compares the two
 # distributions, so a single version ARG is the invariant rather than a shortcut.
 ARG FLASHINFER_VERSION=0.7.2.post1
@@ -322,7 +323,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     /tmp/flashinfer_cubin-${FLASHINFER_VERSION}-py3-none-any.whl && \
     rm -rf /tmp/flashinfer-python /tmp/flashinfer_cubin-${FLASHINFER_VERSION}-py3-none-any.whl
 
-# ---- TileLang + apache-tvm-ffi (2026-11-06) ----
+# ---- TileLang + apache-tvm-ffi (2026-12-18) ----
 # tilelang 0.1.15 requires tvm-ffi>=0.1.11,<0.1.13, so 0.1.12 is the newest
 # coherent pair. It also satisfies attn-gym 0.0.20, FlashInfer and Dist-MoE.
 # This deliberately updates beyond vLLM 0.33's exact 0.1.12/0.1.11 pair.
@@ -360,11 +361,11 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 # ---- DeepEP main (v2, installed in one stage) ----
 ENV GDRCOPY_HOME=/usr/local \
     NVSHMEM_DIR=/usr/local/lib/python3.12/dist-packages/nvidia/nvshmem
-# 2026-11-06: still the newest DeepEP compatible with torch's NCCL pin. V2.5
+# 2026-12-18: still the newest DeepEP compatible with torch's NCCL pin. V2.5
 # (`def865146e95`, 2026-09-29) and current HEAD require NCCL >= 2.32.3, while torch
-# 2.15.0 requires `nvidia-nccl-cu13==2.30.7` exactly. NCCL is the training stack's ABI,
+# 2.16.0 requires `nvidia-nccl-cu13==2.32.3` exactly. NCCL is the training stack's ABI,
 # not a build-only dependency, so do not override it for a DeepEP bump. This revision
-# must be rebuilt and retested against torch 2.15's NVSHMEM 3.7.2.
+# must be rebuilt and retested against torch 2.16's NVSHMEM 3.8.0.
 # Previous pins: 93eb6eb23812 (2026-09-30, V2.5), 01dc3aaac820 (2026-08-04).
 ARG DEEPEP_REF=a56d6156febcd9976e55adc85b5155bfac9f28f8
 RUN cat > /opt/deepep-nvshmem36-p2p.patch <<'DEEPEP_PATCH_EOF'
@@ -398,7 +399,7 @@ diff --git a/csrc/kernels/legacy/internode_ll.cu b/csrc/kernels/legacy/internode
 DEEPEP_PATCH_EOF
 RUN --mount=type=cache,target=/root/.cache/pip \
     --mount=type=cache,target=/root/.cache/ccache \
-    pip install -c /opt/constraints.txt 'nvidia-nccl-cu13==2.30.7' && \
+    pip install -c /opt/constraints.txt 'nvidia-nccl-cu13==2.32.3' && \
     # `--recurse-submodules` + the post-checkout update: the newest DeepEP vendors
     # `deep_jit` (its own submodule, `third-party/deep_jit/include`) and includes
     # <deep_jit/utils/no_ref_ptr.hpp>; the previous pin did not, so a plain shallow
@@ -498,8 +499,8 @@ ENV LD_LIBRARY_PATH=/usr/local/lib/python3.12/dist-packages/torch/lib:/usr/local
 WORKDIR /root
 
 # =====================================================================
-#  PART 4: latest stable vLLM source build (default v0.33.0 on torch 2.15.0)
-#  This layer compiles v0.33.0 against torch 2.15.0 and applies the checked
+#  PART 4: pinned vLLM source build (default v0.33.0 on torch 2.16.0)
+#  This layer compiles v0.33.0 against torch 2.16.0 and applies the checked
 #  NCCL2/cuBLAS compatibility patch. The v0.28/v0.31 notes below are historical
 #  provenance only; the header describes current behavior.
 #
@@ -508,9 +509,8 @@ WORKDIR /root
 # =====================================================================
 ARG VLLM_VERSION=v0.33.0
 ARG VLLM_TORCH_PIN_FROM=2.14.0
-# v0.33.0 declares torch 2.14.0; build its C++/CUDA extensions against torch 2.15.0.
+# v0.33.0 declares torch 2.14.0; build its C++/CUDA extensions against torch 2.16.0.
 # The grep assertion turns the CMake compatibility edit into a required, checked step.
-ARG VLLM_TORCH_PIN_TO=2.15.0
 # Override to 9.0 on memory-constrained H20 builders; Dist-MoE retains SM100 separately.
 ARG VLLM_CUDA_ARCH_LIST=${TORCH_CUDA_ARCH_LIST}
 ARG VLLM_USE_EXISTING_TORCH=tools/use_existing_torch.py
@@ -715,8 +715,8 @@ RUN --mount=type=cache,target=/root/.cache/ccache \
     test -f "${VLLM_PRECOMPILED_WHEEL_LOCATION}" && \
     git clone --depth 1 --branch ${VLLM_VERSION} https://github.com/vllm-project/vllm /tmp/vllm && \
     cd /tmp/vllm && \
-    sed -i "s/TORCH_SUPPORTED_VERSION_CUDA \"${VLLM_TORCH_PIN_FROM}\"/TORCH_SUPPORTED_VERSION_CUDA \"${VLLM_TORCH_PIN_TO}\"/" CMakeLists.txt && \
-    grep -q "TORCH_SUPPORTED_VERSION_CUDA \"${VLLM_TORCH_PIN_TO}\"" CMakeLists.txt && \
+    sed -i "s/TORCH_SUPPORTED_VERSION_CUDA \"${VLLM_TORCH_PIN_FROM}\"/TORCH_SUPPORTED_VERSION_CUDA \"${TORCH_VERSION}\"/" CMakeLists.txt && \
+    grep -q "TORCH_SUPPORTED_VERSION_CUDA \"${TORCH_VERSION}\"" CMakeLists.txt && \
     test -f "${VLLM_USE_EXISTING_TORCH}" && \
     python "${VLLM_USE_EXISTING_TORCH}" && \
     git apply --check /opt/vllm-0.33.0-torch215.patch && \
@@ -736,7 +736,7 @@ RUN --mount=type=cache,target=/root/.cache/ccache \
     VLLM_USE_PRECOMPILED=0 VLLM_USE_PRECOMPILED_RUST=1 \
     VLLM_DISABLE_MACHETE=${VLLM_DISABLE_MACHETE} \
     pip install -v -c /opt/constraints.txt --no-build-isolation --no-deps . && \
-    python3 -c "import importlib.metadata as m; v=m.version('vllm'); print('built vLLM version:', v); assert 'precompiled' not in v, v" && \
+    python3 -c "import importlib.metadata as m; v=m.version('vllm'); print('built vLLM version:', v); assert v.split('+')[0] == '${VLLM_VERSION}'.lstrip('v') and 'precompiled' not in v, v" && \
     cd / && rm -rf /tmp/vllm "${VLLM_PRECOMPILED_WHEEL_LOCATION}"
 
 # ---- vLLM runtime closure (v0.33.0 requirements/common.txt + cuda.txt) ----
@@ -793,57 +793,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     /tmp/vllm-router/vllm_router-${VLLM_ROUTER_VERSION}-cp38-abi3-manylinux_2_28_x86_64.whl && \
     rm -rf /tmp/vllm-router
 
-# =====================================================================
-# =====================================================================
-
-# ---- mosaicml streaming: source build of main (0.14.0.dev0) -------------------
-# Installed from source on request, not from the 0.13.0 wheel: main carries fixes
-# that have no release yet (main is at 0.14.0.dev0 while the newest tag is v0.13.0).
-# Reproducibility rule of this file still holds: the branch tip is pinned to the
-# commit that was actually read, never to a floating "@main". Re-point
-# STREAMING_REF (and STREAMING_VERSION_EXPECTED) when bumping, and re-read the
-# dependency list below: the caps below are copied from setup.py AT THAT COMMIT,
-# not guessed.
-#   STREAMING_REF=1381ca1213fc95b6573efb44e5ec9f85c765ce1c  (main HEAD, 2026-11-03)
-# Build: pure Python (no C/C++ extension), so the only build requirements are the
-# image's setuptools<81+wheel -- already present -- and `--no-build-isolation`
-# keeps pip from resolving a second setuptools against the network.
-# Runtime deps are still installed explicitly (--no-deps build), from setup.py at
-# the pinned commit. Two caps moved vs 0.13.0 and are the reason a wheel-era list
-# cannot be reused: Brotli >=1.2.1 (was >=1.0.9) and paramiko <6 (was <4).
-# Upstream's own declarations at this commit, for the record: numpy>=1.21.5,<2.5.0
-# (image holds 2.1.3) and transformers>=4.21.3,<6 -- the former "transformers<5,
-# deliberately violated" override is GONE: 5.20.2 now satisfies streaming itself.
-# Note that `import streaming` executes streaming/__init__.py, which imports
-# streaming.text -> `from transformers import AutoTokenizer`; so the import probe
-# for this package lives in PART 7 (after transformers is pinned in PART 6), not
-# here.
-ARG STREAMING_REF=1381ca1213fc95b6573efb44e5ec9f85c765ce1c
-ARG STREAMING_VERSION_EXPECTED=0.14.0.dev0
-RUN --mount=type=cache,target=/root/.cache/pip \
-    apt-get remove -y python3-cryptography python3-jwt || true && \
-    pip install --ignore-installed PyJWT && \
-    # Same shallow-two-step shape as the DeepEP block: clone the default branch,
-    # then fetch the pinned commit explicitly. A plain full clone would pull the
-    # whole history for a build that only needs one tree.
-    git clone --depth 1 https://github.com/mosaicml/streaming.git /opt/streaming-src && \
-    cd /opt/streaming-src && \
-    git fetch --depth 1 origin ${STREAMING_REF} && \
-    git checkout --detach FETCH_HEAD && \
-    test "$(git rev-parse HEAD)" = "${STREAMING_REF}" && \
-    rm -rf .git && \
-    pip install -c /opt/constraints.txt --no-build-isolation --no-deps . && \
-    cd / && rm -rf /opt/streaming-src && \
-    pip install -c /opt/constraints.txt \
-    'boto3>=1.21.45,<2' 'Brotli>=1.2.1' 'google-cloud-storage>=2.9.0,<3.3.0' \
-    'paramiko>=2.11.0,<6' 'python-snappy>=0.6.1,<1' 'xxhash>=3.0.0,<4' \
-    'zstd>=1.5.2.5,<2' 'oci>=2.88,<3' 'azure-storage-blob>=12.0.0,<13' \
-    'azure-storage-file-datalake>=12.11.0,<13' 'azure-identity>=1.13.0' \
-    'catalogue>=2,<3' && \
-    python3 -c "import importlib.metadata as m; v=m.version('mosaicml-streaming'); assert v=='${STREAMING_VERSION_EXPECTED}', f'mosaicml-streaming {v} != ${STREAMING_VERSION_EXPECTED}'; print('  mosaicml-streaming', v, 'built from', '${STREAMING_REF}'[:12])" && \
-    rm -rf /tmp/* /var/lib/apt/lists/*
-
-# ---- torch ecosystem (2026-11-06): TRL 1.17.1 / Accelerate 1.15.0 / PEFT
+# ---- torch ecosystem (2026-12-18): TRL 1.17.1 / Accelerate 1.15.0 / PEFT
 # 0.21.2 / Liger 0.8.5 / TensorDict 0.15.5 / TorchFT 0.3.1 / Tyro 1.0.17.
 # TorchAO 0.18.0 and TorchData 0.11.0 remain the latest stable releases.
 # spmd_types is 0.3.2, not the 0.2.5 the old "three-way source/image gate" held:
@@ -916,11 +866,14 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 #   Current ATTN_GYM_SPEC pins the released 0.0.20; the dependency surface stays checked.
 RUN --mount=type=cache,target=/root/.cache/pip \
     pip install -c /opt/constraints.txt helion==1.5.2 fla-core==0.6.0 \
-    'grain==0.2.18'
+    'grain==0.2.19'
 
 # =====================================================================
 # =====================================================================
 # Latest stable inside vLLM 0.33's transformers>=5.16.1,<5.21.0 range.
+RUN pip install -c /opt/constraints.txt 'math-verify[antlr4_13_2]==0.9.0' && \
+    python -c 'from math_verify import parse, verify; assert verify(parse("$1+1$"), parse("$2$"))'
+
 ARG TRANSFORMERS_SPEC="transformers==5.20.2"
 ARG TOKENIZERS_SPEC="tokenizers==0.23.3"
 ARG NUMPY_SPEC="numpy==2.1.3"
@@ -974,7 +927,7 @@ ARG DIST_MOE_SPEC="dist-moe @ git+https://github.com/meta-pytorch/dist_moe.git@2
 
 # ---- 8.0 [new] the rest of upstream's declared dependency set ------------------
 # Read at torchtitan HEAD ea6334273, .ci/docker/requirements.txt:
-#   grain == 0.2.18              -> installed in PART 5, unchanged
+#   grain: use the TitanInfra 0.2.19 override in PART 5
 #   datasets >= 5.2.0            -> here (was 4.7.0)
 #   pyarrow < 26                 -> global constraint, unchanged
 #   torch_checkpointing == 0.1.1 -> here, unchanged
@@ -1005,7 +958,7 @@ print(f"  torch_checkpointing {md.version('torch_checkpointing')} / datasets {da
 PYEOF
 
 # ---- 8.1 [merged from post_sync_layer.dockerfile] torchstore + reasoning-gym ----
-# 2026-11-06 paired upgrade: torchstore e500a6ff uses monarch.job.spmd.StoreJob;
+# 2026-12-18 paired upgrade: torchstore e500a6ff uses monarch.job.spmd.StoreJob;
 # monarch 0.6 lacks it, while the old torchstore's host_mesh_from_store is absent
 # from monarch 0.7. Install --no-deps, then lock the cross-package API in one build.
 RUN pip install -q --no-cache-dir --no-deps \
@@ -1204,14 +1157,14 @@ print("8.5 self-check passed: attn-gym 0.0.20 (release pin), CP entry points, CP
 PY
 
 # ---- 8.6 Final assertions for critical pins ----
-#     renderers 0.1.12 / attn-gym 0.0.20 / datasets 5.2.x / mosaicml-streaming 0.14.0.dev0.
+#     renderers 0.1.12 / attn-gym 0.0.20 / datasets 5.2.x.
 RUN python3 -c "import transformers, tokenizers; assert transformers.__version__=='5.20.2', transformers.__version__; assert tokenizers.__version__=='0.23.3', tokenizers.__version__; print('  transformers 5.20.2 / tokenizers 0.23.3 OK')" && \
-    python3 -c "import grain; print('  grain OK', grain.__version__)" && \
+    python3 -c "import grain, lance, pyarrow; assert grain.__version__=='0.2.19'; print('  grain OK', grain.__version__)" && \
     python3 -c "import importlib.metadata as m; assert m.version('apache-tvm-ffi')=='0.1.12', m.version('apache-tvm-ffi'); assert m.version('tilelang')=='0.1.15', m.version('tilelang'); print('  tvm-ffi 0.1.12 / tilelang 0.1.15 OK')" && \
     python3 -c "import importlib.metadata as m; names={d.metadata['Name'] for d in m.distributions()}; owners=[n for n in ('oss-harmony','openai-harmony') if n in names]; assert owners==['oss-harmony'], owners; print('  oss-harmony is the sole openai_harmony owner')" && \
     python3 -c "import importlib.util; assert importlib.util.find_spec('tokenspeed_mla') is None, 'tokenspeed-mla should be removed'; print('  tokenspeed-mla removed OK')" && \
     python3 -c "import importlib.metadata as m; v=m.version('spmd_types'); assert v=='0.3.2', v; v=m.version('renderers'); assert v=='0.1.12', v; v=m.version('attn-gym'); assert v=='0.0.20', v; print('  torchtitan pins: spmd_types 0.3.2 / renderers 0.1.12 / attn-gym 0.0.20')" && \
-    python3 -c "import importlib.metadata as m; v=m.version('datasets'); assert tuple(int(x) for x in v.split('.')[:2]) >= (5,2), v; s=m.version('mosaicml-streaming'); assert s=='0.14.0.dev0', s; print(f'  data stack: datasets {v} / mosaicml-streaming {s} (built from main)')" && \
+    python3 -c "import importlib.metadata as m; v=m.version('datasets'); assert tuple(int(x) for x in v.split('.')[:2]) >= (5,2), v; print(f'  data stack: datasets {v} / grain 0.2.19')" && \
     python3 -c "import importlib.metadata as m, json; d=json.loads(m.distribution('torch_remat').read_text('direct_url.json')); c=d['vcs_info']['commit_id']; assert c.startswith('6c05e8d8'), c; print('  torch_remat from git', c[:12])" && \
     python3 -c "import torchstore; print('  torchstore OK', torchstore.__file__)" && \
     python3 -c "import reasoning_gym; print('  reasoning_gym OK', reasoning_gym.__version__)" && \
@@ -1297,10 +1250,10 @@ check() {
 
 # ---- Tier 1: version and ABI consistency at import time ----
 step "T1 versions and ABI"
-check "torch 2.15.0+cu132" "import torch; assert torch.__version__.startswith('2.15.0+cu132'), torch.__version__"
+check "torch cu132" "import torch; assert 'torch==' + torch.__version__ in open('/opt/constraints.txt').read().splitlines(), torch.__version__"
 check "cuda 13.2" "import torch; assert torch.version.cuda.startswith('13.2'), torch.version.cuda"
 check "triton 3.9" "import triton; assert triton.__version__.startswith('3.9'), triton.__version__"
-check "nccl 2.30.7" "import torch; assert tuple(torch.cuda.nccl.version()) == (2,30,7), torch.cuda.nccl.version()"
+check "nccl 2.32.3" "import torch; assert tuple(torch.cuda.nccl.version()) == (2,32,3), torch.cuda.nccl.version()"
 check "cudnn 9.x" "import torch; assert str(torch.backends.cudnn.version()).startswith('9'), torch.backends.cudnn.version()"
 check "torchvision 0.29.2" "import torchvision; assert torchvision.__version__.startswith('0.29.2'), torchvision.__version__"
 check "torchaudio 2.11.1" "import torchaudio; assert torchaudio.__version__.startswith('2.11.1'), torchaudio.__version__"
@@ -1311,7 +1264,6 @@ check "attn-gym 0.0.20" "import importlib.metadata as m; assert m.version('attn-
 check "renderers 0.1.12 (torchtitan pin)" "import importlib.metadata as m; assert m.version('renderers')=='0.1.12', m.version('renderers')"
 check "spmd_types 0.3.2 + rules submodule" "import importlib.metadata as m, spmd_types; assert m.version('spmd_types')=='0.3.2', m.version('spmd_types'); assert hasattr(spmd_types, 'rules') and hasattr(spmd_types.rules, 'einsum'), 'spmd_types.rules missing'"
 check "datasets 5.2.x (upstream floor)" "import importlib.metadata as m; v=m.version('datasets'); assert tuple(int(x) for x in v.split('.')[:2]) >= (5,2), v"
-check "mosaicml-streaming 0.14.0.dev0 (source build)" "import importlib.metadata as m; assert m.version('mosaicml-streaming')=='0.14.0.dev0', m.version('mosaicml-streaming')"
 check "torch_checkpointing 0.1.1" "import importlib.metadata as m; assert m.version('torch_checkpointing')=='0.1.1', m.version('torch_checkpointing')"
 check "dist-moe import (execution requires SM100+)" "import dist_moe, inspect; assert {'fuse_swiglu','weight_block_size'} <= set(inspect.signature(dist_moe.prepare_block_scaled_weight).parameters)"
 check "torchmonarch 0.7.0" "import importlib.metadata as m; assert m.version('torchmonarch')=='0.7.0', m.version('torchmonarch')"
@@ -1345,7 +1297,7 @@ check "NVSHMEM path" "import nvidia.nvshmem; p=next(iter(nvidia.nvshmem.__path__
 
 # ---- Tier 3: ecosystem packages ----
 step "T3 ecosystem"
-for mod in "liger_kernel" "torchft" "trl" "ray" "tensordict" "datasets" "helion" "fla" "streaming" "torchao" "spmd_types" "tyro" "av" "wandb" "xdist" "torchdata"; do
+for mod in "liger_kernel" "torchft" "trl" "ray" "tensordict" "datasets" "helion" "fla" "grain" "torchao" "spmd_types" "tyro" "av" "wandb" "xdist" "torchdata"; do
     check "import $mod" "import $mod"
 done
 (pip check || echo "Informational pip check: compare reports with the deliberate overrides in env_scripts/README.md.")
@@ -1431,7 +1383,7 @@ RUN python3 -c "import torch; print(f'  torch {torch.__version__}')" && \
     (python3 -c "import deep_ep; print('  deep_ep', deep_ep.__version__)" || echo "  deep_ep: import deferred to GPU verification (may need GPU runtime)") && \
     python3 -c "import tilelang; print('  tilelang OK')" && \
     (python3 -c "import flash_mla; print('  flash_mla OK')" || echo "  flash_mla: import deferred to GPU verification (may need GPU runtime)") && \
-    python3 -c "import streaming; import importlib.metadata as m; print('  mosaicml-streaming', m.version('mosaicml-streaming'))" && \
+    python3 -c "import grain; import importlib.metadata as m; print('  grain', m.version('grain'))" && \
     python3 -c "import fastapi; print(f'  fastapi {fastapi.__version__}')" && \
     python3 -c "import uvicorn; print(f'  uvicorn {uvicorn.__version__}')" && \
     python3 -c "import PIL; print(f'  Pillow {PIL.__version__}')" && \

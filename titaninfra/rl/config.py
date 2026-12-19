@@ -12,8 +12,10 @@ from enum import Enum
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_serializer, model_validator
 
+from titaninfra.config.diagnostics import TRAIN_OPTIONS, BlockMetricsConfig, DiagnosticsConfig, RolloutParityConfig
+from titaninfra.config.message_mask import MessageMaskConfig
 from titaninfra.config.model import ModelConfig
 from titaninfra.config.train import TrainConfig
 from titaninfra.rl.agent.config import CompactionConfig as BaseCompactionConfig
@@ -354,6 +356,7 @@ class RolloutConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    message_mask: MessageMaskConfig | None = None
     temperature: float = Field(ge=0, allow_inf_nan=False)
     top_p: float = Field(gt=0, le=1, allow_inf_nan=False)
     top_k: int = Field(strict=True, ge=0)
@@ -510,52 +513,6 @@ class RolloutTestConfig(BaseModel):
         if isinstance(value, bool):
             raise ValueError(f"value must be a number, not a boolean: {value!r}")
         return value
-
-
-class RolloutParityConfig(BaseModel):
-    """Per-rank limits over a full packed step; bitwise ignores native limits."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, allow_inf_nan=False)
-
-    mode: Literal["off", "native", "bitwise"] = "off"
-    max_ulp: float = Field(default=1073741824.0, ge=0)
-    max_mean_abs_diff: float = Field(default=0.05, ge=0)
-    abs_tolerance: float = Field(default=0.1, ge=0)
-    max_exceed_fraction: float = Field(default=0.1, ge=0, le=1)
-
-
-class DiagnosticsConfig(BaseModel):
-    """Switches for optional heavy diagnostics artifacts.
-
-    ``record_rollouts`` gates only the complete raw rollout JSONL dump.
-    Training scalar metrics and sample identity are always recorded and can
-    never be switched off through this config. The default (``False``) keeps
-    the legacy no-rollout-artifact behavior.
-    """
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    record_rollouts: bool = Field(default=False, strict=True)
-    """Persist the full raw rollout JSONL; metrics and sample identity stay
-    always-on regardless of this switch."""
-    weight_ulp_sample_size: int = Field(default=1024, strict=True, ge=1)
-    """Deterministic per-tensor sample budget for served-weight ULP metrics."""
-    parity: RolloutParityConfig = Field(default_factory=RolloutParityConfig)
-    logprob_ulp: bool = Field(default=False, strict=True)
-    """Recompute per-token logprobs from existing logits for ULP diagnostics."""
-    record_gae_evidence: bool = Field(default=False, strict=True)
-    """Persist the actor-critic per-rank GAE evidence npz per committed update.
-
-    Off by default: an ordinary actor-critic run writes no ``gae_evidence/``
-    records (the scalar ``critic/explained_variance`` / ``value_loss/*``
-    metrics stay always-on). When enabled, each committed gae-arm update
-    persists one compressed ``step-{N}-rank-{R}.npz`` under
-    ``{ckpt_root}/gae_evidence/`` carrying the span identities, pre-update
-    behavior values and written-back GAE targets — O(tokens) per admitted
-    sample per update, so long-run recipes must budget the disk growth.
-    Acceptance harnesses that independently recompute GAE enable it
-    explicitly. Critic-free arms never produce these records regardless of
-    the switch."""
 
 
 class EvaluationConfig(BaseModel):
@@ -1142,8 +1099,48 @@ class RLConfig(BaseModel):
             return ScheduleMode.COLOCATED_SLEEP
         return ScheduleMode.STATIC_DISJOINT
 
+    @model_serializer(mode="wrap")
+    def _serialize_recipe(self, handler):
+        values = handler(self)
+        if "train" in values:
+            values["train"].pop("diagnostics", None)
+        return values
+
+    def model_copy(self, *, update=None, deep=False):
+        if not update or not (update.keys() & {"diagnostics", "train"}):
+            return super().model_copy(update=update, deep=deep)
+        values = {key: getattr(self, key) for key in self.model_fields_set}
+        if "diagnostics" in update and "train" not in update:
+            incoming = DiagnosticsConfig.model_validate(update["diagnostics"])
+            if "resources" in incoming.model_fields_set:
+                values["train"] = self.train.model_copy(update={"diagnostics": DiagnosticsConfig()})
+        result = type(self).model_validate(values | update)
+        return result.model_copy(deep=True) if deep else result
+
     @model_validator(mode="after")
     def _validate_recipe(self) -> RLConfig:
+        inner = self.train.diagnostics
+        outer = self.diagnostics
+        defaults = DiagnosticsConfig()
+        for diag in (inner, outer):
+            for key in TRAIN_OPTIONS:
+                if getattr(diag,key) != getattr(defaults,key):
+                    raise ValueError(f"unsupported RL diagnostics: {key}")
+        if "resources" in outer.model_fields_set:
+            if "resources" in inner.model_fields_set and outer.resources != inner.resources:
+                raise ValueError("conflicting diagnostics.resources")
+            if outer.resources != inner.resources:
+                object.__setattr__(self,"train",self.train.model_copy(update={"diagnostics":inner.model_copy(update={"resources":outer.resources})}))
+        if isinstance(outer.block_metrics,BlockMetricsConfig):
+            if not (outer.block_metrics.loss and outer.block_metrics.token_counts):
+                raise ValueError("RL supports only boolean block_metrics")
+            outer=outer.model_copy(update={"block_metrics":outer.block_metrics.enabled})
+        if "block_metrics" in inner.model_fields_set and self.train.block_metrics.enabled:
+            raise ValueError("set RL block_metrics on RLConfig.diagnostics")
+        if "resources" in inner.model_fields_set or "resources" in outer.model_fields_set:
+            outer = outer.model_copy(update={"resources": self.train.logging.resources})
+            self.__pydantic_fields_set__.add("diagnostics")
+        object.__setattr__(self, "diagnostics", outer)
         if self.model.family == "inkling2_loop" or self.renderer.family == "inkling2_loop":
             if self.model.name != "inkling2_loop/Mini" or self.renderer.family != "inkling2_loop":
                 raise ValueError("inkling2_loop/Mini requires the inkling2_loop renderer")

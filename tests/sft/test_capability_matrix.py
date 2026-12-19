@@ -139,7 +139,7 @@ def _expected_feature_warnings(fixture: dict, family: str) -> frozenset[str]:
             # Only fires if a SURVIVING block (its type ∈ SUPPORTED_BLOCKS)
             # actually carries a ``weight`` key. A weight on a pruned
             # block disappears with the block.
-            if not _any_surviving_block_has_weight(sample, supported_blocks):
+            if not _any_surviving_block_has_weight(sample, supported_blocks, family):
                 continue
         expected.add(feature)
     return frozenset(expected)
@@ -154,13 +154,8 @@ _TAG_TO_CLASS_NAME = {
 }
 
 
-def _any_surviving_block_has_weight(sample: dict, supported_blocks: frozenset[str]) -> bool:
-    """True iff any block whose type maps to a surviving block class
-    has a numeric ``weight`` key set in the fixture.
-
-    Used to decide whether ``loss_weight_per_block`` should still fire
-    after block-level prune.
-    """
+def _any_surviving_block_has_weight(sample: dict, supported_blocks: frozenset[str], family: str) -> bool:
+    """Mirror dispatch._detect_features for surviving weighted blocks."""
     for msg in sample.get("messages") or []:
         if not isinstance(msg, dict):
             continue
@@ -170,8 +165,11 @@ def _any_surviving_block_has_weight(sample: dict, supported_blocks: frozenset[st
         for block in blocks:
             if not isinstance(block, dict):
                 continue
-            cls_name = _TAG_TO_CLASS_NAME.get(block.get("type"))
+            tag = block.get("type")
+            cls_name = _TAG_TO_CLASS_NAME.get(tag)
             if cls_name is None or cls_name not in supported_blocks:
+                continue
+            if family == "qwen3" and msg.get("role") == "assistant" and tag in ("tool_use", "text", "thinking"):
                 continue
             if isinstance(block.get("weight"), (int, float)):
                 return True
@@ -190,6 +188,26 @@ def _collect_fixtures() -> list[tuple[str, dict]]:
         with path.open("r", encoding="utf-8") as f:
             out.append((f"{path.parent.name}/{path.stem}", json.load(f)))
     return out
+
+
+def _unsupported_block_weight(sample: dict, family: str) -> bool:
+    """Mirror dispatch's post-prune check for non-unit block weights."""
+    module = importlib.import_module(f"titaninfra.data.sft.encoders.{family}")
+    weights = getattr(module, "SUPPORTED_BLOCK_WEIGHTS", None)
+    supported_blocks = _supported_block_names(family)
+    overrides = ((sample.get("loss_config") or {}).get("type_overrides") or {})
+    for msg in sample.get("messages") or []:
+        if msg.get("role") != "assistant":
+            continue
+        for block in msg.get("blocks") or []:
+            if not isinstance(block, dict) or block.get("weight") is None:
+                continue
+            tag = block.get("type")
+            if _TAG_TO_CLASS_NAME.get(tag) not in supported_blocks:
+                continue
+            if tag not in (weights or ()) and block["weight"] != overrides.get(tag, 1):
+                return True
+    return False
 
 
 _FIXTURES: list[tuple[str, dict]] = _collect_fixtures()
@@ -269,6 +287,17 @@ def test_capability_matrix(fixture_label, family, request, caplog):
     # not length-trimming behaviour.
     max_length = 2048
 
+    expected_features = _expected_feature_warnings(fixture, family)
+
+    if "type_overrides" in expected_features or _unsupported_block_weight(sample, family):
+        with pytest.raises(ValueError, match="does not support"):
+            tokenize_sample(sample, tokenizer, family=family, max_length=max_length)
+        return
+    if family == "qwen3" and fixture_label == "weight_per_block/minimal":
+        with pytest.raises(ValueError, match="merges text blocks"):
+            tokenize_sample(sample, tokenizer, family=family, max_length=max_length)
+        return
+
     if expected == "EMPTY":
         with caplog.at_level(logging.WARNING, logger=_CAPS_LOGGER):
             with pytest.raises(EmptyAssistantError) as exc_info:
@@ -282,8 +311,6 @@ def test_capability_matrix(fixture_label, family, request, caplog):
             f"{exc_info.value.skipped_block_types!r}"
         )
         return
-
-    expected_features = _expected_feature_warnings(fixture, family)
 
     if expected == "PARTIAL":
         with caplog.at_level(logging.WARNING, logger=_CAPS_LOGGER):

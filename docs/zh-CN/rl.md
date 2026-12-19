@@ -20,6 +20,31 @@ from titaninfra.rl import RLConfig, RLTrainer, RLResult, GRPOConfig, PPOConfig
 本 release 的支持范围刻意保持较窄。专门的校验器会拒绝非法组合，但成功构造
 配置并不等于未文档化的特性受支持——经过验证的矩阵在下文明确列出。
 
+## RecordV1 RL
+
+在 Grain 环境中运行。将下例的 `dataset` 和 `dataset_kwargs` 传给已有数学配方的 `environment`，训练时把临时路径换成持久的本地 JSONL、Parquet、Lance 或完整 [RecordV1](data.md#recordv1) 目录。配方负责选择 `math_reward`，行内 `reward_type` 只支持 `math`（可省略）。原字段作为元数据传递，十进制 `ground_truth` 提供 `expected` 和 `answer`。也可用以 user 结尾的纯文本 `messages`（每项仅含 `role`、`content`）替代 `prompt`。
+
+按原顺序最多读必填的 `max_samples` 条，默认每批 32 条、256 MiB（`batch_size`、`max_bytes`），打开时仍校验源快照。`sample_id`、`task_id` 或 `id` 须一致且唯一；缺失时用来源身份和序号。重复 ID 在读取时失败。确保任务数足够组成完整批次，`fixed_batch` 重用首批。控制器管理策略版本和提交。
+
+```python
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from titaninfra.rl.datasets.records import tasks
+from titaninfra.rl.rubrics.math import math_reward
+
+with TemporaryDirectory() as tmp:
+    path = Path(tmp) / "math.jsonl"
+    row = dict(id="q1", prompt="1+1?", ground_truth="2", reward_type="math")
+    path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    dataset = "titaninfra.rl.datasets.records:tasks"
+    dataset_kwargs = dict(path=str(path), max_samples=1)
+    sample = next(tasks(**dataset_kwargs))
+    assert sample.sample_id == "q1" and math_reward(sample, "2").reward == 1
+```
+
+读取转换后的任务时，将 `path` 指向完整包目录，读者才能按清单解码各行，并在目录改名后保留自动生成的 ID。`dataset_kwargs` 中省略 `stream_id` 和 `split` 时，两者从清单继承；显式传入的值必须与清单一致。
+
 ## 快速开始
 
 仓库中提供完整 recipe。它们都可安全导入：导入 recipe 模块或调用其工厂不
@@ -73,7 +98,7 @@ RL 专用副本，也没有字段翻译。其余 section 是冻结的小型 Pyda
 | `schedule`（`SyncConfig` \| `PipelinedConfig` \| `AsyncConfig`） | 严格同步步、on-policy DCP-save 重叠（age 0）、有界 age-one lookahead，或带 `wait`/`drop`/`correct` 陈旧策略处理的有界 FIFO 异步 rollout。 |
 | `stability`（`StabilityConfig`） | 一致性门模式与阈值（recipe 必须显式声明）。 |
 | `rollout_test` / `evaluation` | 可选冻结策略 preflight 与周期固定样本评估；默认为 `None`。 |
-| `diagnostics`（`DiagnosticsConfig`） | 可选重产物；标量指标与样本身份始终记录。 |
+| `diagnostics`（[DiagnosticsConfig](config.md#diagnosticsconfig)） | 可选重产物；标量指标与样本身份始终记录。 |
 
 每个 recipe 都满足 `num_prompts_per_step × group_size =
 train.global_batch_size`。`train.steps` 是跨运行的总 optimizer update
@@ -373,6 +398,67 @@ prefix caching。同步、age-0/age-1 流水线以及异步调度（搭配
 同步调度，且额外要求 TP=1、PP=CP=1 且无 MTP。其他组合属于未验证而非受
 支持。不要在其上构建生产工作流。
 
+## Rollout Parquet
+
+构造 `RLConfig` 时传入 `diagnostics=diagnostics`。Parquet 默认关闭；
+`record_rollouts` 独立控制 `run_dir/rollouts.jsonl`。
+
+```python
+from titaninfra import DiagnosticsConfig
+
+diagnostics = DiagnosticsConfig(
+    rollout_parquet=True,
+    rollout_parquet_prompt_mode="delta",
+    rollout_parquet_queue_size=8,
+)
+```
+
+默认 `"full"` 将完整提示存入 `prompt_token_ids`，适合独立读取单行。长多轮轨迹可选
+`"delta"`，新增 `prompt_format="delta-v1"` 和 `prompt_delta_ids`。首轮和重新渲染的段首保存完整提示。
+未压缩的 `EXTEND` 要求 `prompt_prefix_len` 等于上一轮完整提示与采样回复的总长度，且两者拼接的 ID
+必须与本轮前缀完全一致。此时仅将新增后缀存入 `prompt_delta_ids`，`prompt_token_ids` 为空。
+写入器拒绝压缩后的 `EXTEND`。直接调用时使用 `RolloutParquetWriter(run_dir, capacity=8, prompt_mode="delta")`。
+
+退出后将 `RUN_DIR` 设为包含 `manifest.json` 的 attempt 根目录。
+用独立确定的预期步号核对 `rollout-delivery-*.json`。例如从第 40 步恢复，
+到第 60 步结束，预期交付第 41 至 60 步：
+
+```bash
+python - "$RUN_DIR" <<'PY'
+import sys
+from pathlib import Path
+from titaninfra.rl.diagnostics.parquet import iter_rollout_records
+
+root = Path(sys.argv[1])
+for row in iter_rollout_records(root, expected_steps=range(41, 61)):
+    print(row["step"], row["turn_index"], len(row["prompt_token_ids"]), row["finish_reason"])
+PY
+```
+
+`iter_rollout_records` 先调用 `verified_rollout_parts`，核对 SHA-256、行数及 `step` 列，按步号返回 `rollouts/part-*.parquet` 路径。
+缺清单的旧导出、待完成或已中止的交付、跳过或失败的步骤、未登记的分片均会被拒绝。
+同一步重复交付即使内容相同也会被拒绝。省略 `expected_steps` 时仅检查已见首尾之间的连续性，
+可能漏掉开头或末尾的缺步。回流 SFT 时仍须保留可信原始 rollout。
+
+训练循环提交后无需等待磁盘写入。队列默认容纳 8 个待写步（最小为 1），满时跳过新提交的整步并告警。
+后台线程记录写入异常后继续处理。关闭时会排空队列、等待线程退出，若有写入失败则抛出 `RuntimeError`。
+查看 `manifest.json` 的 `rollout_parquet` 步数统计（`written`、`skipped`、`failed`）。
+仅凭计数无法证明每个预期步骤都恰好出现一次。
+
+每轮一行，以 `step`、`group_id`、`sample_id`、`rollout_index`、`rollout_id`、
+`request_id` 和 `turn_index` 定位；零轮轨迹保留一行，`turn_index` 为空。
+可查 `status`、`reward`、`provenance`、`policy_version`、`completion_policy_version`、
+`weight_version_spans`、`prompt_token_ids`、`completion_token_ids`、`behavior_logprobs`
+和 `finish_reason`。
+
+迭代器兼容带交付清单的 full 和 delta 文件，按轮次用上一轮提示、采样回复与新增后缀还原
+`prompt_token_ids`，移除两个增量列。`message`、`message_mask`、`reward_breakdown`、
+`environment_score` 和 `stop_reason` 五个 JSON 列均已解码。字符串终止原因仍是 Python 字符串。
+仅直接用 PyArrow 读取非空原始 JSON 列时才需要 `json.loads`。
+
+配置消息监督时记录的 `token_scales` 尚未应用消息权重和 RL 损失掩码。回流 SFT 时保留可信 rollout
+和完整消息，按下文调用 `verified_sft_record`。单条回复和 `image_sha256` 无法还原对话与媒体。
+
 ## 诊断边界
 
 训练标量指标与样本身份始终记录，无法关闭。更重的产物通过
@@ -420,13 +506,10 @@ RL 运行需要完整 GPU 依赖栈：
   `3f967b109edc0c3653fd5a7c82152636a0cb6cdd`（已验证包含上游
   `torchtitan.rl` 包与原生 LoRA checkpoint 类型映射）。
 - [docker/titaninfra-full.Dockerfile](../../docker/titaninfra-full.Dockerfile)
-  在此基础上定义完整上游 GPU 环境：PyTorch 2.15、vLLM 0.33.x、
-  torchmonarch 0.7.0、DeepEP、FlashMLA 与 MosaicML Streaming。该镜像只是
+  在此基础上定义完整 GPU 环境，包括 vLLM、torchmonarch、DeepEP 和 FlashMLA。该镜像只是
   构建定义；构建并在你自己的 GPU 上验证是运维方的责任——本仓库不发布预
   构建或预验证镜像。
-- 没有 RL pip extra。不要安装额外 extras；使用与 Pretrain/SFT/CPT 相同的
-  `pip install --no-deps -e ".[data]"` 流程，并按完整 Dockerfile 定义准备
-  vLLM 与 torchmonarch。
+- 没有 RL pip extra。请按完整 Dockerfile 定义准备 vLLM 与 torchmonarch。
 
 共享 `ModelConfig`/`TrainConfig` 字段见 [API 参考](api.md)，通用
 checkpoint/导出流程见[训练指南](training.md)。
@@ -448,3 +531,53 @@ checkpoint/导出流程见[训练指南](training.md)。
 将 `TITANINFRA_INKLING2_RAW` 指向原始量化快照，`TITANINFRA_INKLING2_VLLM` 指向已安装 BF16 插件的独立 vLLM 可执行文件。训练端使用转换后的浮点目录。四个 TP1 推理副本与 EP4 训练进程同卡部署，使用一级休眠、0.40 推理显存比例、八块损失计算和 `MuonAdamW`（`muon_lr=1e-4`）。换权时交错排列 W13 的 gate 与 up 行以匹配原生 SwiGLU。
 
 GSM8K 在推理强度 0.1 下答对 64/72 题，所有组内奖励方差均为零。冒烟测试改用固定版本的 OpenMathInstruct-2 `train_1M` 训练集和严格 boxed 评分。以种子 0、温度 1、推理强度 0.1 和 1024 词元回答预算筛选出八道题，每题八次采样答对 2–6 次。每次从流中读取两道新题。三次尝试中有一个空批次，成功提交版本 1 和 2，接受 12 条、排除 12 条、待处理 0 条。两个版本的四个副本校验均一致，视觉权重摘要保持不变。
+
+## Rollout 监督范围
+
+```python
+from titaninfra.rl.config import RolloutConfig
+
+rollout = RolloutConfig(
+    temperature=1.0, top_p=1.0, top_k=0, seed=42,
+    max_prompt_tokens=2048, max_response_tokens=512,
+    logprobs_mode="processed_logprobs",
+    message_mask={"history_scope": "last_user_turn",
+                  "type_overrides": {"thinking": 0.25, "text": 1.0, "tool_use": 2.0}},
+)
+print(rollout.model_dump_json())
+```
+
+在 GRPO 或 PPO `batch_mean` 配方中设置 `rollout.message_mask`，省略时沿用原行为。`all_assistant`（默认）保留可训练采样动作，`last_assistant` 仅保留最后一条回复，`last_user_turn` 保留最后一次真实用户提问后的所有动作及工具调用。用 user 角色包装工具观察时应设置 `EnvStep(user_query=False)`。初始提示、环境输入与工具返回始终屏蔽。
+
+新查询设 `EnvStep.user_query=True`；工具观察即使使用 `user` 角色也设为 `False`。设为 `None` 时，不含 `tool_result` 块的用户消息会开启新查询。采样时，`Turn.query_start` 记录本次查询首个采样轮的零基索引。`last_user_turn` 使用最后一次采样记录的边界。终止反馈后没有新采样，因而不会追溯改变已有监督。回流行截止于最后一条采样的助手回复。
+
+配置消息监督时，每轮边界须沿用上一轮或从当前轮开始。`apply_message_mask` 拒绝部分缺失的边界及与记录冲突的显式 `user_start`。旧多轮 `last_user_turn` 若全部缺失边界，须在回流前调用该函数施加掩码时提供可信且在范围内的 `user_start`。严格回流无法从角色推断该值。
+
+消息权重乘显式块权重，块未指定时乘对应类型倍率；采样 stop 继承消息权重。零权位置移出分母，正倍率按位置计数，全零批在优化器更新前报错。非默认类型倍率要求解析器完整覆盖实际采样 token；显式块需逐个按顺序对应。配置监督时暂不支持 GAE、专家回放、账本重放及压缩。逐轮记录包含 `message_mask` 与 `token_scales`。
+
+## 严格核验 RL 回流 SFT
+
+保留可信的内存 `rollout` 和完整原始对话（含最终 assistant）。传入训练时实际使用的消息流 `StreamConfig` 和 tokenizer：
+
+```python
+from titaninfra.rl.sft_replay import verified_sft_record
+
+row = {"sample_id": rollout.sample_id, "messages": messages}
+record = verified_sft_record(rollout, row, config, tokenizer, seq_len=8192)
+```
+
+JSONL 和 Parquet 轨迹诊断按可用证据记录 `query_start`、`bridge_action` 和 `prompt_prefix_len`。调用 `verified_sft_record` 需保留原始 `Turn.prompt_token_ids` 和行为采样的 `Completion.token_ids`。要求 `finish_reason="stop"`，且唯一的家族终止 ID 位于末尾；若提供 `stop_reason`，必须与该 ID 一致。`length` 截断即使经模板重编码补出终止符也须排除。
+
+返回值可写入 JSONL，读回后用可信 rollout 再次核验。`rl_replay` 逐轮保留采样 ID、身份、版本、来源、终止信息及与回复对齐的 `loss_weights`。正权位置参与监督。Grain 未移位文档的 ID、标签和权重必须逐位置匹配 RL 训练样本。
+
+普通 `kimi_vl` 连续文本多轮使用 `sft_mask_mode="manual"`，RL 和 Grain 流传入相同的 `MessageMaskConfig`。Grain 只应用一次 `all_assistant`、`last_user_turn` 或 `last_assistant`；省略流级 mask 时将范围折算到消息权重。可选首条 system，初始历史须为完整 user/assistant 对，历史助手显式设置 `weight=0`，并与首轮采样 prompt 逐 token 匹配。每轮须有纯文本 user/assistant 对并保留真实 stop，后续轮须以 `EXTEND` 精确延续采样前缀。`verified_sft_record` 核对已有的 `query_start` 证据。回流排除结构化工具块、媒体和压缩。Thinking-2506 仅支持单轮回流。
+
+使用 `last_user_turn` 时，以可信原始 rollout 核对结果。假设三轮回复在范围筛选前各有两个有效目标（含 stop）。`query_start=[0,1,1]` 表示第三轮提示中包含 `user` 角色的观察（`user_query=False`），应保留第 2、3 轮共 4 个目标。相同 token 在 `[0,1,2]` 下对应新查询，仅保留第 3 轮的 2 个目标。查询延续时，`verified_sft_record` 在对应的用户消息上写入 `user_query=False`。标志与可信边界冲突或已保存行缺少该观察标志时，复核会拒绝。用 `verified_sft_record` 复核读回行，逐位置比对 token ID、标签和有效权重。
+
+## 分块监控
+
+在 `RLConfig` 设置 `diagnostics=DiagnosticsConfig(block_metrics=True)`（默认关闭），沿用 JSONL、TensorBoard、W&B 导出频率。`rl/step_serial` 轴上，`tools/calls_per_rollout` 为实际执行次数除以 `tools/observed_rollouts`（已采集的 LocalToolEnv）；`tools/execution_success_rate` 和 `tools/execution_failure_rate` 以 `tools/executions` 为分母，`tools/parse_error_rate` 和 `tools/schema_error_rate` 以 `tools/attempts`（执行加拒绝的尝试）为分母。`agent/task_success_rate` 只统计 `RubricOutput.breakdown["task_success"]` 明确为布尔值的 `agent/scored_rollouts`。分母为零时省略比率。
+
+已提交的 `trainer/step` 轴上，`rl_block_tokens/{text,thinking,tool_use,stop,unclassified}` 按 DP 列去重求和，仅计校正后掩码有效且日志概率有限的采样位置。无法验证的区间计入 unclassified。纯文本协议中以 JSON 表达的调用仍归入 text。
+
+Qwen3 严格回流：`verified_sft_record` 支持单次用户提问、助手工具调用、配对工具结果、可选的 `Observation:` 环境观察、助手文本回复（可含显式思考）。使用 manual SFT 和相同的 `MessageMaskConfig`，仅允许覆盖 `tool_use` 倍率。LocalToolEnv 五消息形式要求两轮 `query_start=0` 且 EXTEND 提示逐 ID 一致；保存的 user 观察必须带 `user_query=false`，始终屏蔽。Grain 按四条或五条消息重新编码，屏蔽首次 stop 后的换行，去除末尾分隔换行，普通回答省去模板注入的空思考包络。两轮 `rl_replay` 证据须与原消息一起保留。

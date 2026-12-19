@@ -1,6 +1,7 @@
 """Validate the complete public Pretrain, SFT, and native RL recipes without training."""
 
 import importlib.util
+import shutil
 from pathlib import Path
 
 import pytest
@@ -177,11 +178,22 @@ def test_tool_recipes_reuse_the_bounded_two_turn_contract() -> None:
     assert search.rubric.fn == "titaninfra.rl.rubrics.qa:qa_reward"
 
 
-def test_pretrain_recipe_uses_token_proportions() -> None:
-    """Pretrain combines two text streams with explicit steps and packing."""
+def test_pretrain_recipe_uses_packed_row_proportions() -> None:
+    """Grain mixes raw text by packed row while retaining the Qwen3 recipe."""
     from titaninfra.config.data import PackStrategy
 
-    _, train, streams = _load_example("pretrain").build_config()
+    model, train, streams = _load_example("pretrain").build_config()
+    assert train.data_backend == "grain"
+    assert train.tokenizer_path and Path(train.tokenizer_path).is_absolute()
+    assert (model.name, model.attn_backend, model.attn_mask_type) == ("qwen3/8B", "flex", "block_causal")
+    assert (train.local_batch_size, train.global_batch_size, train.seed) == (1, -1, 42)
+    assert (train.optimizer_name, train.lr, train.warmup_steps) == ("AdamW", 3e-4, 2_000)
+    assert (train.ckpt_interval, train.keep_latest_k) == (1_000, 3)
+    assert [s.stream_id for s in streams] == ["general-text", "code-text"]
+    assert [Path(s.local).suffix for s in streams] == [".jsonl", ".parquet"]
+    for stream in streams:
+        assert stream.add_bos_eos is True
+        assert {"tokenizer_name", "family"}.isdisjoint(stream.model_fields_set)
     assert train.steps == 100_000
     assert train.seq_len == 16_384
     assert [stream.data_type for stream in streams] == ["text", "text"]
@@ -189,34 +201,477 @@ def test_pretrain_recipe_uses_token_proportions() -> None:
     assert all(stream.pack_strategy == PackStrategy.HARD_TRUNCATE for stream in streams)
 
 
+def test_pretrain_main_forwards_grain_recipe() -> None:
+    """Exercise Trainer validation and dispatch without starting the engine."""
+    from unittest.mock import patch
+
+    module = _load_example("pretrain")
+    model, train, streams = module.build_config()
+    with patch("titaninfra.engine.pretrain.run_train", autospec=True) as run:
+        module.main()
+    run.assert_called_once_with(model, train, streams, "/models/Qwen3-8B", train.task_name, _batch_validator=None)
+    assert run.call_args.args[1].tokenizer_path == train.tokenizer_path == "/models/Qwen3-8B"
+
+
+@pytest.mark.parametrize("bundled", [(False, False), (False, True), (True, False), (True, True)])
+def test_pretrain_cli(tmp_path, monkeypatch, bundled):
+    import json
+    import runpy
+    import sys
+    from unittest.mock import patch
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from torchtitan.trainer import Trainer as TorchTitanTrainer
+
+    from titaninfra.data.grain_records import convert
+
+    module = _load_example("pretrain")
+    model, train, defaults = module.build_config()
+    assets, output = tmp_path / "assets", tmp_path / "run"
+    shutil.copytree(REPO_ROOT / "tests/fixtures/tokenizers/qwen3", assets)
+    (assets / "config.json").write_text("{}")
+    (assets / "model.safetensors").touch()
+    raw = [tmp_path / "a.jsonl", tmp_path / "b.parquet"]
+    raw[0].write_text(json.dumps({"text": " hello" * train.seq_len}) + "\n")
+    pq.write_table(pa.table({"text": [" code" * train.seq_len]}), raw[1])
+    paths, expected = [], []
+    for i, source in enumerate(raw):
+        path = source
+        sid, split = defaults[i].stream_id, None
+        if bundled[i]:
+            path = tmp_path / f"bundle{i}.parquet"
+            sid, split = f"corpus-{i}", f"part-{i}"
+            (tmp_path / split).mkdir()
+            shutil.copy(source, tmp_path / split)
+            convert(tmp_path, path, stream_id=sid, split=split)
+        paths.append(str(path))
+        expected.append((str(path), sid, split))
+
+    actual_model, actual_train, streams = module.build_config(*paths)
+    assert (actual_model, actual_train) == (model, train)
+    for i, stream in enumerate(streams):
+        assert stream == defaults[i].model_copy(update={
+            "local": paths[i], "stream_id": None if bundled[i] else defaults[i].stream_id,
+        })
+
+    script = str(REPO_ROOT / "examples/pretrain.py")
+    monkeypatch.setattr(sys, "argv", [script, "--data-a", paths[0], "--data-b", paths[1],
+                                      "--model-dir", str(assets), "--output", str(output)])
+
+    class AtBuild(Exception):
+        pass
+
+    with patch.object(TorchTitanTrainer, "__init__", side_effect=AtBuild) as build, pytest.raises(AtBuild):
+        runpy.run_path(script, run_name="__main__")
+    (cfg,) = build.call_args.args
+    loader = cfg.dataloader
+    assert cfg.hf_assets_path == str(assets)
+    assert Path(cfg.dump_folder) == Path(f"{output}_{train.task_name}")
+    assert [(s.local, s.stream_id, s.split) for s in loader.streams] == expected
+    assert [s.proportion for s in loader.streams] == [0.7, 0.3]
+    dl = loader.build(dp_world_size=1, dp_rank=0, tokenizer=None, max_context_length=train.seq_len,
+                      num_tokens_per_microbatch=train.seq_len, vision_processor=None)
+    try:
+        batch = next(iter(dl))
+        assert batch.labels.numel() == train.seq_len
+        assert batch.labels.flatten()[-1].item() == 151645
+    finally:
+        dl.close()
+
+
+def test_pretrain_rejects_duplicate_bundle_ids(tmp_path):
+    from titaninfra.data.grain_records import convert
+
+    src = tmp_path / "text.jsonl"
+    src.write_text('{"text":"hello"}\n')
+    a, b = tmp_path / "a.parquet", tmp_path / "b.parquet"
+    for split, dst in (("first", a), ("second", b)):
+        (tmp_path / split).mkdir()
+        shutil.copy(src, tmp_path / split)
+        convert(tmp_path, dst, stream_id="shared", split=split)
+    with pytest.raises(ValueError, match="duplicate Grain stream identity"):
+        _load_example("pretrain").main(data_a=str(a), data_b=str(b))
+
+
 def test_sft_recipe_uses_native_messages_and_repeat() -> None:
     """SFT uses the native Qwen3 encoder, full samples, and three epochs."""
+    from unittest.mock import patch
+
     from titaninfra.config.data import PackStrategy
 
-    _, train, streams = _load_example("sft").build_config()
+    module = _load_example("sft")
+    with patch("builtins.open", side_effect=AssertionError), patch("io.open", side_effect=AssertionError):
+        model, train, streams = module.build_config()
+    assert (model.name, model.family, model.attn_backend, model.attn_mask_type) == (
+        "qwen3/8B", "qwen3", "flex", "block_causal",
+    )
+    assert (train.data_backend, train.grain_end_policy) == ("grain", "strict")
+    assert {"data_backend", "grain_end_policy", "tokenizer_path"} <= train.model_fields_set
+    assert "steps" not in train.model_fields_set
+    assert (train.local_batch_size, train.global_batch_size, train.seed) == (1, -1, 42)
+    assert (train.optimizer_name, train.lr, train.warmup_steps) == ("AdamW", 1e-5, 200)
+    assert (train.ckpt_interval, train.keep_latest_k) == (500, 3)
     assert train.seq_len == 8_192
     assert len(streams) == 1
     stream = streams[0]
     assert stream.data_type == "messages"
-    assert stream.family == "qwen3"
+    assert stream.stream_id == "instruction-messages"
+    assert (stream.messages_key, stream.sft_mask_mode, stream.thinking_scale) == ("messages", "auto", None)
+    assert Path(stream.local).suffix == ".jsonl" and stream.remote is None
+    assert stream.family is None and stream.tokenizer_name is None
+    assert {"tokenizer_name", "family"}.isdisjoint(stream.model_fields_set)
     assert stream.repeat == 3.0
     assert stream.pack_strategy == PackStrategy.FULL_SAMPLE
     assert "add_bos_eos" not in stream.model_fields_set
 
 
+def test_sft_main_forwards_grain_recipe() -> None:
+    """Validate the public Trainer call before engine startup."""
+    from unittest.mock import patch
+
+    module = _load_example("sft")
+    model, train, streams = module.build_config()
+    with patch("titaninfra.engine.pretrain.run_train", autospec=True) as run:
+        module.main()
+    run.assert_called_once_with(model, train, streams, "/models/Qwen3-8B", train.task_name, _batch_validator=None)
+    assert train.tokenizer_path == "/models/Qwen3-8B"
+
+
+def test_sft_fsb_cli(tmp_path, monkeypatch):
+    import json
+    import runpy
+    import sys
+    from unittest.mock import patch
+
+    from torchtitan.trainer import Trainer as TorchTitanTrainer
+    from transformers import PreTrainedTokenizerFast
+
+    from scripts.data.prepare_fsb import prepare
+    from titaninfra import Trainer
+    from titaninfra.data.grain_token_stats import token_stats
+
+    module = _load_example("sft")
+    src, dst = tmp_path / "raw.jsonl", tmp_path / "fsb.parquet"
+    assets = tmp_path / "assets"
+    shutil.copytree(REPO_ROOT / "tests/fixtures/tokenizers/qwen3", assets)
+    (assets / "config.json").write_text("{}")
+    (assets / "model.safetensors").touch()
+    tokenizer = PreTrainedTokenizerFast.from_pretrained(str(assets), local_files_only=True)
+    row = {"messages": [
+        {"role": "user", "content": "问题 Question"},
+        {"role": "assistant", "content": "<think>推理 reason</think>答案 answer"},
+    ]}
+    src.write_text(json.dumps(row) + "\n")
+    prepare(src, dst, "fsb")
+    model, train, (stream,) = module.build_config(data=str(dst))
+    default_model, default_train, (default_stream,) = module.build_config()
+    assert (model, train) == (default_model, default_train)
+    assert stream == default_stream.model_copy(update={"local": str(dst), "stream_id": None})
+    assert module.build_config(data=str(src))[2][0].stream_id == "instruction-messages"
+    with pytest.raises(ValueError, match="conflicts with bundle"):
+        Trainer(model, train, [stream.model_copy(update={"stream_id": "wrong"})])
+
+    def stats(path):
+        return token_stats(path, tokenizer, family="qwen3", seq_len=train.seq_len, data_type="messages")
+
+    # Each extra ' x' adds one token, aligning two separate packed rows to one DP=1 update.
+    row["messages"][0]["content"] += " x" * (train.seq_len // 2 + 1 - stats(dst)["encoded_tokens"])
+    src = tmp_path / "aligned.jsonl"
+    src.write_text((json.dumps(row) + "\n") * 2)
+    bundle = tmp_path / "aligned.parquet"
+    prepare(src, bundle, "fsb")
+    counts = stats(bundle)
+    assert counts["encoded_tokens"] == 8194
+    output = tmp_path / "run"
+    script = str(REPO_ROOT / "examples/sft.py")
+    monkeypatch.setattr(sys, "argv", [script, "--data", str(bundle), "--model-dir", str(assets), "--output", str(output)])
+
+    class AtBuild(Exception):
+        pass
+
+    with patch.object(TorchTitanTrainer, "__init__", side_effect=AtBuild) as build, pytest.raises(AtBuild):
+        runpy.run_path(script, run_name="__main__")
+    (cfg,) = build.call_args.args
+    loader = cfg.dataloader
+    assert cfg.hf_assets_path == str(assets)
+    assert Path(loader.metadata_dir) == Path(f"{output}_{train.task_name}") / "grain-metadata"
+    (bound,) = loader.streams
+    assert (bound.local, bound.stream_id, bound.split) == (str(bundle), "fsb", None)
+    dl = loader.build(dp_world_size=1, dp_rank=0, tokenizer=None, max_context_length=8192,
+                      num_tokens_per_microbatch=8192, vision_processor=None)
+    try:
+        batch = next(iter(dl))
+        assert dl.main_steps == 3 and dl.info.global_input_tokens == 8192
+        assert list(Path(loader.metadata_dir).glob("*.jsonl"))
+        valid = batch.labels[batch.labels != -100]
+        assert len(valid) * 2 == counts["valid_labels"]
+        supervised = tokenizer.decode(valid.tolist())
+        assert "问题" not in supervised and "答案 answer" in supervised and "推理 reason" in supervised
+    finally:
+        dl.close()
+
+
 def test_api_tour_mixed_recipe_and_model_families() -> None:
     """The opening API tour builds valid mixed streams and model families."""
-    from titaninfra.config.data import validate_scheduling_combination, validate_streams_mixing_mode
+    from unittest.mock import patch
+
+    from titaninfra.config.data import PackStrategy, validate_scheduling_combination, validate_streams_mixing_mode
 
     module = _load_example("api_tour")
     models = module.build_model_configs()
     assert tuple(models) == module.MODEL_NAMES
-    model, train, streams = module.build_config()
-    assert model.name == "qwen3/debugmodel"
+    with patch("builtins.open", side_effect=AssertionError), patch("io.open", side_effect=AssertionError):
+        model, train, streams = module.build_config()
+    assert train.data_backend == "grain"
+    assert train.tokenizer_path == "/models/Qwen3-8B"
+    assert (train.steps, train.seq_len, train.local_batch_size, train.global_batch_size) == (1000, 4096, 1, 8)
+    assert (train.optimizer_name, train.lr, train.warmup_steps) == ("AdamW", 3e-4, 100)
+    text, chat = streams
+    assert [Path(s.local).suffix for s in streams] == [".jsonl", ".parquet"]
+    assert [s.proportion for s in streams] == [0.7, 0.3]
+    assert text.pack_strategy == PackStrategy.HARD_TRUNCATE and text.add_bos_eos
+    assert chat.pack_strategy == PackStrategy.FULL_SAMPLE and "add_bos_eos" not in chat.model_fields_set
+    assert (chat.sft_mask_mode, chat.thinking_scale) == ("auto", None)
+    for stream in streams:
+        assert {"family", "tokenizer_name"}.isdisjoint(stream.model_fields_set)
+    assert model.name == "qwen3/8B"
+    assert [text.stream_id, chat.stream_id] == ["text", "messages"]
     assert {stream.data_type for stream in streams} == {"text", "messages"}
     validate_streams_mixing_mode(streams)
     validate_scheduling_combination(streams, train)
     module.main()
+
+
+def test_api_tour_train_dispatch() -> None:
+    """Forward the matching Qwen3-8B checkpoint for CPT."""
+    from unittest.mock import patch
+
+    module = _load_example("api_tour")
+    model, train, streams = module.build_config()
+    with patch("titaninfra.engine.pretrain.run_train", autospec=True) as run:
+        assert module.train() is run.return_value
+    run.assert_called_once_with(model, train, streams, "/models/Qwen3-8B", "api-tour-cpt", _batch_validator=None)
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_api_tour_preview(tmp_path, monkeypatch, capsys, explicit):
+    import runpy
+    import sys
+
+    script = str(REPO_ROOT / "examples/api_tour.py")
+    args = [script]
+    if explicit:
+        for flag, name in (("text", "raw.jsonl"), ("messages", "bundle"), ("model-dir", "assets"), ("output", "run")):
+            args.extend([f"--{flag}", str(tmp_path / name)])
+        (tmp_path / "raw.jsonl").write_bytes(b"\xff")
+        (tmp_path / "bundle").mkdir()
+        (tmp_path / "bundle/manifest.json").write_text("unreadable manifest")
+    monkeypatch.setattr(sys, "argv", args)
+    runpy.run_path(script, run_name="__main__")
+    preview = capsys.readouterr().out
+    assert "stage=cpt, steps=1000" in preview and "streams=2" in preview
+    assert all(value in preview for value in args[2::2])
+    assert not (tmp_path / "run_api-tour-cpt").exists()
+
+
+@pytest.mark.parametrize("bundled", [(False, False), (True, False), (False, True), (True, True)])
+def test_api_tour_cli(tmp_path, monkeypatch, bundled):
+    import runpy
+    import sys
+    from unittest.mock import patch
+
+    from torchtitan.trainer import Trainer as TorchTitanTrainer
+
+    from titaninfra.data.grain_records import convert
+
+    module = _load_example("api_tour")
+    model, train, defaults = module.build_config()
+    assert train.dump_folder == "./outputs" and train.grain_end_policy == "strict"
+    assert [s.local for s in defaults] == ["/data/raw/pretrain.jsonl", "/data/raw/sft.parquet"]
+    assets, output = tmp_path / "assets", tmp_path / "run"
+    shutil.copytree(REPO_ROOT / "tests/fixtures/tokenizers/qwen3", assets)
+    (assets / "config.json").write_text("{}")
+    (assets / "model.safetensors").touch()
+    rows = ('{"text":"hello"}', '{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"}]}')
+    paths, expected = [], []
+    for i, row in enumerate(rows):
+        split = f"part-{i}"
+        (tmp_path / split).mkdir()
+        path = tmp_path / split / "source.jsonl"
+        path.write_text(row + "\n")
+        if bundled[i]:
+            dst = tmp_path / f"export-{i}.parquet"
+            convert(tmp_path, dst, stream_id=f"corpus-{i}", split=split)
+            path = dst.rename(tmp_path / f"renamed-{i}")
+        paths.append(str(path))
+        expected.append(defaults[i].model_copy(update={
+            "local": str(path), "stream_id": f"corpus-{i}" if bundled[i] else defaults[i].stream_id,
+            "split": split if bundled[i] else None,
+        }))
+    actual_model, actual_train, streams = module.build_config(*paths, model_dir=str(assets), output=str(output))
+    assert actual_model == model
+    assert actual_train == train.model_copy(update={"tokenizer_path": str(assets), "dump_folder": str(output)})
+    assert [s.stream_id for s in streams] == [None if bundled[i] else s.stream_id for i, s in enumerate(defaults)]
+    script = str(REPO_ROOT / "examples/api_tour.py")
+    monkeypatch.setattr(sys, "argv", [script, "--train", "--text", paths[0], "--messages", paths[1],
+                                      "--model-dir", str(assets), "--output", str(output)])
+
+    class AtBuild(Exception):
+        pass
+
+    with patch.object(TorchTitanTrainer, "__init__", side_effect=AtBuild) as build, pytest.raises(AtBuild):
+        runpy.run_path(script, run_name="__main__")
+    (cfg,) = build.call_args.args
+    assert cfg.hf_assets_path == str(assets)
+    assert Path(cfg.dump_folder) == Path(f"{output}_api-tour-cpt")
+    assert cfg.checkpointer.initial_load_path == str(assets) and cfg.checkpointer.initial_load_in_hf
+    assert list(cfg.dataloader.streams) == [
+        s.model_copy(update={"family": "qwen3", "tokenizer_name": "qwen3"}) for s in expected
+    ]
+    assert cfg.dataloader.pad_id == 151643
+
+
+def test_api_tour_duplicate_identity(tmp_path):
+    from titaninfra.data.grain_records import convert
+
+    text, chat = tmp_path / "text.jsonl", tmp_path / "chat.jsonl"
+    text.write_text('{"text":"hello"}\n')
+    chat.write_text('{"messages":[{"role":"assistant","content":"hello"}]}\n')
+    a, b = tmp_path / "a.parquet", tmp_path / "b.jsonl"
+    convert(text, a, stream_id="messages")
+    convert(chat, b, stream_id="messages")
+    for messages in (chat, b):
+        with pytest.raises(ValueError, match="duplicate Grain stream identity"):
+            _load_example("api_tour").train(text=str(a), messages=str(messages))
+
+
+def test_api_tour_record_conversion(tmp_path) -> None:
+    """Both optional bundles preserve ordered source content and identity."""
+    module = _load_example("api_tour")
+    assert hasattr(module, "convert_records")
+    pytest.importorskip("grain")
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from titaninfra.data.grain_records import read
+
+    text = tmp_path / "raw.jsonl"
+    text.write_text('{"text":"hello"}\n', encoding="utf-8")
+    chat = tmp_path / "raw.parquet"
+    pq.write_table(pa.Table.from_pylist([{"messages": [{"role": "assistant", "content": "hi"}]}]), chat)
+    reports = module.convert_records(text, chat, tmp_path)
+    assert len(reports) == 2
+    assert all(r.same_identity and r.same_content for r in reports)
+
+    for name, sid in (("text.parquet", "text"), ("messages.jsonl", "messages")):
+        assert read(tmp_path / name).stream_id == sid
+
+
+def test_api_tour_mixed_loader(tmp_path) -> None:
+    pytest.importorskip("grain")
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from titaninfra.engine import grain, pretrain
+
+    assets = tmp_path / "assets"
+    shutil.copytree(REPO_ROOT / "tests/fixtures/tokenizers/qwen3", assets)
+    (assets / "config.json").write_text("{}")
+    (assets / "model.safetensors").touch()
+    if not (assets / "tokenizer.json").is_file():
+        pytest.skip("requires the local Qwen3 tokenizer fixture")
+    module = _load_example("api_tour")
+    model, train, streams = module.build_config()
+    spec = pretrain._load_model_spec(
+        *model.parse_name(), parallelism=model.to_torchtitan_parallelism_config(),
+        seq_len=train.seq_len, attn_backend=model.attn_backend, enable_compile=model.compile,
+    )
+    text, chat = tmp_path / "text.jsonl", tmp_path / "chat.parquet"
+    text.write_text('{"text":"hello"}\n')
+    messages = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]
+    pq.write_table(pa.Table.from_pylist([{"messages": messages}]), chat)
+    module.convert_records(text, chat, tmp_path)
+
+    def open_pair(paths):
+        sources = [s.model_copy(update={"local": str(path)}) for s, path in zip(streams, paths, strict=True)]
+        cfg, _ = grain.loaders(sources, train, model, spec, assets)
+        assert cfg.pad_id == 151643 < cfg.label_vocab_size == 151936
+        return cfg
+
+    raw = open_pair((text, chat))
+    bundled = open_pair((tmp_path / "text.parquet", tmp_path / "messages.jsonl"))
+    assert raw.pinned == bundled.pinned and raw.pinned_logical == bundled.pinned_logical
+    tokenizer = bundled.processors[0]()
+    from torchtitan.components.tokenizer import HuggingFaceTokenizer
+
+    native = HuggingFaceTokenizer(tokenizer_path=str(assets))
+    assert native.bos_id is None and native.eos_id == 151645
+    for enabled in (False, True):
+        flags = dict(add_bos=enabled, add_eos=enabled)
+        expected = native.encode("hello", **flags)
+        assert expected == ([14990, 151645] if enabled else [14990])
+        assert tokenizer.encode("hello", **flags) == expected
+        assert grain.Processor(str(assets), False)().encode("hello", **flags) == expected
+
+
+def test_pretrain_qwen3_resume(tmp_path):
+    import json
+
+    from torchtitan.components.tokenizer import HuggingFaceTokenizer
+
+    from titaninfra.data.grain_plan import Planner
+    from titaninfra.data.grain_workers import processor_key, streams
+    from titaninfra.engine import grain, pretrain
+
+    assets = REPO_ROOT / "tests/fixtures/tokenizers/qwen3"
+    if not (assets / "tokenizer.json").is_file():
+        pytest.skip("requires the local Qwen3 tokenizer fixture")
+    model, train, sources = _load_example("pretrain").build_config()
+    spec = pretrain._load_model_spec(
+        *model.parse_name(), parallelism=model.to_torchtitan_parallelism_config(),
+        seq_len=train.seq_len, attn_backend=model.attn_backend, enable_compile=model.compile,
+    )
+    path = tmp_path / "long.jsonl"
+    text = "hello" + " hello" * 193
+    path.write_text(json.dumps({"text": text}) + "\n")
+    source = sources[0].model_copy(update=dict(local=str(path), proportion=None, choose=1))
+    train = train.model_copy(update=dict(val_streams=[source]))
+    cfg, val = grain.loaders([source], train, model, spec, assets)
+    stream, = streams(cfg).values()
+    assert processor_key(val.dataloader.processors[0]()) == processor_key(stream.tokenizer)
+    expected = HuggingFaceTokenizer(tokenizer_path=str(assets)).encode(text, add_bos=True, add_eos=True)
+    assert len(expected) == 195 and expected[-1] == 151645
+    snapshot = None
+    for start in range(0, len(expected), 65):
+        planner = Planner([stream], seq_len=64, target=64, shuffle=False, snapshot=snapshot)
+        step = planner.plan()
+        ref, = planner.refs
+        batch, labels = stream.materialize(ref, 64, pad_id=cfg.pad_id)
+        assert batch["input"].tolist() == expected[start:start + 64]
+        assert labels.tolist() == expected[start + 1:start + 65]
+        planner.ack(step)
+        snapshot = json.loads(json.dumps(planner.snapshot()))
+    assert planner.plan() is None
+
+
+def test_api_tour_rejects_wrong_baseline(tmp_path, monkeypatch) -> None:
+    pytest.importorskip("grain")
+    from titaninfra.data import grain_records
+
+    module = _load_example("api_tour")
+    text, chat = tmp_path / "raw.jsonl", tmp_path / "chat.jsonl"
+    text.write_text('{"text":"hello"}\n')
+    chat.write_text('{"messages":[]}\n')
+    convert = grain_records.convert
+
+    def wrong_source(src, dst, **kwargs):
+        return convert(text, dst, **kwargs)
+
+    monkeypatch.setattr(grain_records, "convert", wrong_source)
+    with pytest.raises(ValueError, match="messages"):
+        module.convert_records(text, chat, tmp_path)
+
 
 
 def test_message_conversion_apis_roundtrip_tool_and_thinking() -> None:

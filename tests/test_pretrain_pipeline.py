@@ -26,11 +26,6 @@ requires_torchtitan = pytest.mark.skipif(
     [
         ("qwen3/0.6B", {}, []),
         ("kimi_k2_7/debugmodel", {"use_torchtitan_npu": True}, []),
-        (
-            "qwen3/0.6B",
-            {"torchtitan_overrides": ["pkg.first", "pkg.second"]},
-            ["pkg.first", "pkg.second"],
-        ),
     ],
 )
 def test_torchtitan_overrides_are_recipe_driven(model_name, options, expected):
@@ -58,6 +53,14 @@ def test_torchtitan_overrides_are_recipe_driven(model_name, options, expected):
     assert cfg.override.imports is not train.torchtitan_overrides
 
 
+@requires_torchtitan
+def test_grain_rejects_arbitrary_torchtitan_overrides():
+    from tests.conftest import make_test_train_config
+
+    with pytest.raises(ValueError, match="RoPE override"):
+        make_test_train_config(torchtitan_overrides=["pkg.first", "pkg.second"])
+
+
 class TestTrainConfigValidation:
     """Tests for test train config validation."""
 
@@ -82,23 +85,15 @@ class TestTrainConfigValidation:
         )
         assert config.eval_steps == 10
 
-    def test_epoch_size_margin_on_stream_config(self):
-        """Verify epoch size margin on stream config."""
+    def test_retired_epoch_size_margin_rejected(self):
+        """Retired margin is absent from the schema and rejected when passed."""
         from pydantic import ValidationError
 
         from titaninfra.config.data import StreamConfig
 
-        s = StreamConfig(tokenizer_name="qwen3", local="/data/train")
-        assert s.epoch_size_margin == 0.05
-
-        s = StreamConfig(tokenizer_name="qwen3", local="/data/train", epoch_size_margin=3.0)
-        assert s.epoch_size_margin == 3.0
-
-        s = StreamConfig(tokenizer_name="qwen3", local="/data/train", epoch_size_margin=10.0)
-        assert s.epoch_size_margin == 10.0
-
-        with pytest.raises(ValidationError):
-            StreamConfig(tokenizer_name="qwen3", local="/data/train", epoch_size_margin=11.0)
+        assert "epoch_size_margin" not in StreamConfig.model_fields
+        with pytest.raises(ValidationError, match="epoch_size_margin"):
+            StreamConfig(tokenizer_name="qwen3", local="/data/train", epoch_size_margin=3.0)
 
 
 # =========================================================================
@@ -178,196 +173,28 @@ class TestStreamConfigValidation:
 # =========================================================================
 
 
-@requires_torchtitan
-class TestPackedStream:
-    """Tests for test packed stream."""
+def test_simple_epoch_residue():
+    from titaninfra.data.packer import PackedSample, PackMode, StreamingPacker
 
-    def _make_source(self, n_docs=5, doc_len=100):
-        """Make source."""
-        docs = []
-        for i in range(n_docs):
-            doc = [(i * doc_len + j, i * doc_len + j) for j in range(doc_len)]
-            docs.append(doc)
-        return iter(docs)
-
-    def test_iteration_produces_packed_samples(self):
-        """Verify iteration produces packed samples."""
-        from titaninfra.data.packer import PackedSample, PackMode, StreamingPacker
-        from titaninfra.data.streaming_dataset import PackedStream
-
-        source = self._make_source(n_docs=3, doc_len=50)
-        packer = StreamingPacker(seq_len=64, mode=PackMode.SIMPLE)
-        stream = PackedStream(source, packer, name="test")
-
-        samples = list(stream)
-        assert len(samples) > 0
-        for s in samples:
-            assert isinstance(s, PackedSample)
-            assert len(s.input_ids) <= 65
-            assert len(s.labels) == len(s.input_ids)
-
-    def test_state_dict_round_trip(self):
-        """Verify state dict round trip."""
-        from titaninfra.data.packer import PackMode, StreamingPacker
-        from titaninfra.data.streaming_dataset import PackedStream
-
-        source = self._make_source(n_docs=3, doc_len=50)
-        packer = StreamingPacker(seq_len=64, mode=PackMode.SIMPLE)
-        stream = PackedStream(source, packer, name="test")
-
-        state = stream.state_dict()
-        assert "packer" not in state
-
-        stream.load_state_dict(state)
-
-    def test_next_uses_lazy_iterator(self):
-        """Verify next uses lazy iterator."""
-        from titaninfra.data.packer import PackedSample, PackMode, StreamingPacker
-        from titaninfra.data.streaming_dataset import PackedStream
-
-        source = self._make_source(n_docs=3, doc_len=200)
-        packer = StreamingPacker(seq_len=64, mode=PackMode.SIMPLE)
-        stream = PackedStream(source, packer, name="test")
-
-        sample = next(stream)
-        assert isinstance(sample, PackedSample)
-
-    def test_epoch_end_residue_emitted_simple(self):
-        """Verify epoch end residue emitted simple."""
-        from titaninfra.data.packer import PackMode, StreamingPacker
-        from titaninfra.data.streaming_dataset import PackedStream
-
-        source = self._make_source(n_docs=3, doc_len=50)
-        packer = StreamingPacker(seq_len=64, mode=PackMode.SIMPLE)
-        stream = PackedStream(source, packer, name="test")
-
-        samples = list(stream)
-        assert len(samples) == 3, (
-            f"期望 3 个 PackedSample（2 full + 1 residual），实际 {len(samples)}。"
-            "若为 2，说明 flush_all() 未在 epoch 末调用。"
-        )
-        assert len(samples[0].input_ids) == 65
-        assert len(samples[1].input_ids) == 65
-        assert len(samples[2].input_ids) == 20
-
-    def test_epoch_end_residue_emitted_sft(self):
-        """Verify epoch end residue emitted sft."""
-        from titaninfra.data.packer import PackMode, StreamingPacker
-        from titaninfra.data.streaming_dataset import PackedStream
-
-        docs = [[(j, j) for j in range(200)] for _ in range(5)]
-        packer = StreamingPacker(seq_len=4096, mode=PackMode.SFT)
-        stream = PackedStream(source=iter(docs), packer=packer, name="test-sft")
-
-        samples = list(stream)
-        assert len(samples) == 1, (
-            f"期望 1 个 PackedSample（5 docs bin-packed），实际 {len(samples)}。"
-            "若为 0，说明 flush_all() 未在 epoch 末调用。"
-        )
-        assert len(samples[0].input_ids) == 1000
-        expected_positions = list(range(200)) * 5
-        assert samples[0].positions == expected_positions
+    packer = StreamingPacker(seq_len=64, mode=PackMode.SIMPLE)
+    ready = []
+    for start in range(0, 150, 50):
+        packer.add_document([(i, i) for i in range(start, start + 50)])
+        ready.extend(packer.flush_ready())
+    assert [len(row.input_ids) for row in ready] == [65, 65]
+    (tail,) = packer.flush_all()
+    assert len(tail.input_ids) == 20
+    assert all(isinstance(row, PackedSample) for row in [*ready, tail])
+    assert [i for row in [*ready, tail] for i in row.input_ids] == list(range(150))
+    assert all(row.labels == row.input_ids for row in [*ready, tail])
 
 
-# =========================================================================
-# =========================================================================
+def test_sft_epoch_residue():
+    from titaninfra.data.packer import PackMode, StreamingPacker
 
-
-@requires_torchtitan
-class TestStreamMixer:
-    """Tests for test stream mixer."""
-
-    def _make_finite_stream(self, n_samples, stream_id):
-        """Make finite stream."""
-        from titaninfra.data.packer import PackMode, StreamingPacker
-        from titaninfra.data.streaming_dataset import PackedStream
-
-        docs = []
-        for i in range(n_samples):
-            doc = [(stream_id * 1000 + i * 10 + j, stream_id * 1000 + i * 10 + j) for j in range(10)]
-            docs.append(doc)
-
-        packer = StreamingPacker(seq_len=8, mode=PackMode.SIMPLE)
-        return PackedStream(iter(docs), packer, name=f"stream-{stream_id}")
-
-    def test_weighted_mixing(self):
-        """Verify weighted mixing."""
-        from titaninfra.data.streaming_dataset import StreamMixer
-
-        stream_a = self._make_finite_stream(10, stream_id=0)
-        stream_b = self._make_finite_stream(10, stream_id=1)
-
-        mixer = StreamMixer(
-            streams=[stream_a, stream_b],
-            weights=[0.7, 0.3],
-            rng_seed=42,
-        )
-
-        samples = list(mixer)
-        assert len(samples) > 0
-
-    def test_exhaustion_terminates(self):
-        """Verify exhaustion terminates."""
-        from titaninfra.data.streaming_dataset import StreamMixer
-
-        stream_a = self._make_finite_stream(3, stream_id=0)
-        stream_b = self._make_finite_stream(3, stream_id=1)
-
-        mixer = StreamMixer(
-            streams=[stream_a, stream_b],
-            weights=[0.5, 0.5],
-            rng_seed=42,
-        )
-
-        samples = list(mixer)
-        assert len(samples) > 0
-
-    def test_rng_determinism(self):
-        """Verify rng determinism."""
-        from titaninfra.data.streaming_dataset import StreamMixer
-
-        def _run(seed):
-            stream_a = self._make_finite_stream(5, stream_id=0)
-            stream_b = self._make_finite_stream(5, stream_id=1)
-            mixer = StreamMixer(
-                streams=[stream_a, stream_b],
-                weights=[0.5, 0.5],
-                rng_seed=seed,
-            )
-            return [s.input_ids for s in mixer]
-
-        run1 = _run(42)
-        run2 = _run(42)
-        assert run1 == run2
-
-    def test_mismatched_lengths_raises(self):
-        """Verify mismatched lengths raises."""
-        from titaninfra.data.streaming_dataset import StreamMixer
-
-        stream_a = self._make_finite_stream(3, stream_id=0)
-
-        with pytest.raises(ValueError, match="长度不匹配"):
-            StreamMixer(
-                streams=[stream_a],
-                weights=[0.5, 0.5],
-            )
-
-    def test_state_dict_round_trip(self):
-        """Verify state dict round trip."""
-        from titaninfra.data.streaming_dataset import StreamMixer
-
-        stream_a = self._make_finite_stream(5, stream_id=0)
-        stream_b = self._make_finite_stream(5, stream_id=1)
-
-        mixer = StreamMixer(
-            streams=[stream_a, stream_b],
-            weights=[0.5, 0.5],
-            rng_seed=42,
-        )
-
-        state = mixer.state_dict()
-        assert "rng_state" in state
-        assert "stream_states" in state
-        assert len(state["stream_states"]) == 2
-
-        mixer.load_state_dict(state)
+    packer = StreamingPacker(seq_len=4096, mode=PackMode.SFT)
+    for _ in range(5):
+        packer.add_document([(i, i) for i in range(200)])
+    (row,) = packer.flush_all()
+    assert len(row.input_ids) == 1000
+    assert row.positions == list(range(200)) * 5

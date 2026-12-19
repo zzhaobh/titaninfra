@@ -6,9 +6,12 @@ must be explicit, and warmup_steps or warmup_ratio must be chosen explicitly."""
 import warnings
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
 
+from titaninfra.config.diagnostics import RL_OPTIONS, TRAIN_OPTIONS, BlockMetricsConfig, DiagnosticsConfig
 from titaninfra.monitoring.config import LoggingConfig
+
+RETIRED_DATA_OPTIONS = frozenset({"predownload", "shuffle_block_size", "shuffle_algo", "epoch_size_margin"})
 
 _MUON_REQUIRED_FIELDS = (
     "muon_lr",
@@ -58,11 +61,31 @@ class MoEBiasSchedule(BaseModel):
 from titaninfra.config.data import StreamConfig  # noqa: E402 — placed below MoEBiasSchedule to avoid circular import
 
 
-class TrainConfig(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-    """Model architecture and parallel-strategy configuration."""
+class _TrainLogging(LoggingConfig):
+    """Keep run identity editable, but update resource settings through diagnostics."""
 
-    logging: LoggingConfig = Field(default_factory=LoggingConfig)
+    def __setattr__(self, name, value):
+        if name == "resources":
+            raise AttributeError("update diagnostics.resources via TrainConfig.model_copy")
+        super().__setattr__(name, value)
+
+
+class TrainConfig(BaseModel):
+    """Training, input scheduling, validation and checkpoint configuration."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    diagnostics: DiagnosticsConfig = Field(default_factory=DiagnosticsConfig, frozen=True)
+    data_backend: Literal["grain"] = Field(
+        default="grain", description="数据后端：Grain（按真实输入 token 调度文本和对话）"
+    )
+    grain_budget_policy: Literal["exact", "cumulative"] = Field(
+        default="exact", description="Grain input budget: exact per step or nearest cumulative whole-row prefix"
+    )
+    grain_end_policy: Literal["strict", "drop_last", "infinite", "cycle"] = Field(
+        default="strict", description="Grain 全局尾批策略：严格对齐、丢弃有限尾批、按指定步数跨轮续读或逐流循环"
+    )
+    logging: LoggingConfig = Field(default_factory=LoggingConfig, frozen=True)
     use_torchtitan_npu: bool = Field(
         default=False, description="Enable the experimental TorchTitan-NPU runtime."
     )
@@ -73,7 +96,10 @@ class TrainConfig(BaseModel):
     local_batch_size: int = Field(..., ge=1, description="每个 GPU 的 micro batch size")
     global_batch_size: int = Field(
         ..., ge=-1,
-        description="全局 batch size（-1 表示自动计算，等于 local_batch_size × dp_world_size）",
+        description=(
+            "全局批量，-1 按初始数据并行度和每卡批量自动确定。"
+            "Grain 将解析后的批量乘以 seq_len 作为每步真实输入 token 预算，恢复时沿用保存的预算。"
+        ),
     )
     seq_len: int = Field(..., ge=1, description="训练序列长度")
     steps: int = Field(default=100, ge=1, description="总训练步数（proportion 模式必填，choose/repeat 自动推导）")
@@ -190,27 +216,6 @@ class TrainConfig(BaseModel):
             "超过 τ 时按 head 缩放 Q/K 权重。参考 Kimi K2 QK-Clip。\n"
             "推荐值：30-100。"
         ),
-    )
-
-    enable_sv_entropy_monitor: bool = Field(
-        default=False,
-        description=(
-            "启用奇异值熵监控。\n"
-            "低频采样 Muon 管理的 2D 权重矩阵，在 CPU 上计算 SVD 熵，\n"
-            "上报 sv_entropy/ namespace 指标到 WandB。\n"
-            "熵趋近 1.0 表示权重矩阵接近正交（Muon 目标），趋近 0 表示低秩塌缩。"
-        ),
-    )
-    sv_entropy_interval: int = Field(
-        default=100, ge=1,
-        description=(
-            "奇异值熵采样间隔（每 N 个训练步计算一次）。推荐 50-200。\n"
-            "必须能被 log_interval 整除（否则永远不会触发）。"
-        ),
-    )
-    sv_entropy_max_layers: int = Field(
-        default=4, ge=1,
-        description="每次采样的最大层数（从 Muon 参数中随机选取），控制 CPU 开销",
     )
 
     layer_lr_overrides: dict[str, float] | None = Field(
@@ -355,6 +360,20 @@ class TrainConfig(BaseModel):
         ),
     )
 
+    @property
+    def ascend_smoke(self) -> bool:
+        return (
+            self.data_backend == "grain"
+            and self.use_torchtitan_npu
+            and self.torchtitan_overrides == ["torchtitan_npu.override.common.rope.workaround"]
+            and self.freeze_params == ["vision_encoder"]
+            and (self.optimizer_name, self.optimizer_implementation) == ("AdamW", "for-loop")
+            and (self.steps, self.seq_len, self.local_batch_size, self.global_batch_size) == (2, 64, 1, 2)
+            and self.grain_budget_policy == "exact"
+            and self.grain_end_policy == "cycle"
+            and not (self.val_streams or self.chunked_loss or self.moe_bias_schedule or self.layer_lr_overrides)
+        )
+
     @field_validator("exclude_from_loading", mode="before")
     @classmethod
     def _parse_exclude_from_loading(cls, v):
@@ -421,8 +440,10 @@ class TrainConfig(BaseModel):
         ),
     )
 
-    shuffle: bool = Field(default=False, description="是否打乱数据顺序（MosaicML StreamingDataset shuffle）")
-    shuffle_seed: int = Field(default=9176, description="打乱种子")
+    shuffle: bool = Field(default=False, description="是否打乱各流内的记录顺序")
+    shuffle_seed: int = Field(
+        default=9176, description="数据种子；Grain 即使关闭 shuffle 也用它确定打包行的混流顺序"
+    )
     num_workers: int = Field(default=1, ge=0, description="DataLoader worker 进程数（0=主进程）")
     persistent_workers: bool = Field(
         default=False,
@@ -441,7 +462,7 @@ class TrainConfig(BaseModel):
         default=None,
         ge=1,
         description=(
-            "多模态 pretrain 专用：StreamingDataset 内部图 decode 线程池大小。\n"
+            "多模态 pretrain 专用：Grain 文档迭代器内部图 decode 线程池大小。\n"
             "None → min(8, cpu-2)。torchvision decode/resize 释 GIL，8 线程实测 7× 加速。\n"
             "不影响 DataLoader worker（num_workers 铁律仍为 1，避免多流 epoch barrier 死锁）。\n"
             "纯文本训练忽略此字段。"
@@ -454,25 +475,6 @@ class TrainConfig(BaseModel):
             "多模态 pretrain 专用：图 decode future 队列深度（背压上限）。\n"
             "None → 2×image_decode_workers。纯文本训练忽略。"
         ),
-    )
-    predownload: int | None = Field(
-        default=None,
-        ge=1,
-        description=(
-            "StreamingDataset 提前下载的 sample 数。None 时默认 8×batch_size。\n"
-            "本地数据集建议设为 total_samples（全量预加载）。"
-        ),
-    )
-    shuffle_block_size: int | None = Field(
-        default=None,
-        ge=1,
-        description="StreamingDataset shuffle block 大小。小数据集建议设小值（如 256）。",
-    )
-    shuffle_algo: str | None = Field(
-        default="py1br",
-        description="MosaicML shuffle 算法。默认 'py1br'：resume 时只重建当前 block，"
-        "epoch 重建快（num_canonical_nodes 大时 MosaicML 默认 py1s/py2s 会物化整个 epoch "
-        "样本数组 → resume fast-forward 卡几十分钟）。设 None 回退 MosaicML 默认。",
     )
     fsdp_gas_no_sync: bool = Field(
         default=False,
@@ -496,7 +498,7 @@ class TrainConfig(BaseModel):
 
     val_streams: list[StreamConfig] | None = Field(
         default=None,
-        description="验证集 MDS 数据流配置。格式同 streams，使用 StreamConfig 对象。",
+        description="验证集的 StreamConfig 列表，使用训练所选的数据后端和独立的验证游标。",
     )
     eval_freq: int = Field(default=500, ge=1, description="每隔多少步做一次 eval")
     eval_steps: int = Field(
@@ -522,24 +524,6 @@ class TrainConfig(BaseModel):
         description="WandB 模式：offline, dryrun, online",
     )
 
-    enable_moe_health_monitor: bool = Field(
-        default=False,
-        description=(
-            "启用 MoE 专家负载健康度监控。\n"
-            "开启后通过 forward hook 采集每层 tokens_per_expert 分布，\n"
-            "上报 moe/ namespace 指标到 WandB（负载 CV、死 expert 比例等）。\n"
-            "开销极低（每层每步 ~0.5μs），但默认关闭以避免非 MoE 模型的无效 hook。"
-        ),
-    )
-    moe_health_ep_reduce_interval: int = Field(
-        default=0,
-        description=(
-            "EP 全局统计频率（每 N 个训练步 reduce 一次到 rank-0 计算全局指标）。\n"
-            "必须能被 log_interval 整除（否则永远不会触发）。\n"
-            "0 = 禁用全局统计（方案C local-only）。推荐 50。\n"
-            "需要 enable_moe_health_monitor=True 且 EP > 1 才生效。"
-        ),
-    )
     moe_bias_schedule: MoEBiasSchedule | None = Field(
         default=None,
         description=(
@@ -550,52 +534,85 @@ class TrainConfig(BaseModel):
         ),
     )
 
-    enable_profiling: bool = Field(
-        default=False,
-        description="启用 torch.profiler 采集。生产训练关闭；开发调试打开。",
-    )
-    profile_freq: int = Field(
-        default=100,
-        ge=1,
-        description="每 N 步采集一次 trace cycle（cycle = wait + warmup + active）。",
-    )
-    profile_active: int = Field(
-        default=2,
-        ge=1,
-        description="连续采集步数。2 步可看 GAS 内 microbatch pipeline。",
-    )
-    profile_warmup: int = Field(
-        default=3,
-        ge=0,
-        description="预热步数。排除 torch.compile JIT 编译噪声。",
-    )
-    profile_skip_first: int = Field(
-        default=5,
-        ge=0,
-        description="跳过前 N 步。排除 NCCL init + DeepEP AllToAll startup。",
-    )
-    profile_export_dir: str = Field(
-        default="profile_traces",
-        description="trace 导出子目录（相对于 dump_folder）。",
-    )
-    profile_memory: bool = Field(
-        default=False,
-        description="启用 memory snapshot。重度 I/O，仅诊断 OOM 时使用。",
-    )
-    profile_with_stack: bool = Field(
-        default=False,
-        description="记录 Python callstack。+20% overhead，仅定位 Python 瓶颈时开。",
-    )
-    profile_with_flops: bool = Field(
-        default=True,
-        description="估算 FLOPS（GEMM + Conv）。零 overhead，可直接算 kernel 级 MFU。",
-    )
+    @property
+    def block_metrics(self):
+        value = self.diagnostics.block_metrics
+        return BlockMetricsConfig(enabled=value) if isinstance(value, bool) else value
+
+    def __getattr__(self, name):
+        if name in TRAIN_OPTIONS:
+            return getattr(self.diagnostics, name)
+        return super().__getattr__(name)
+
+    def model_copy(self, *, update=None, deep=False):
+        if not update or not (update.keys() & (TRAIN_OPTIONS | {"diagnostics", "block_metrics", "logging"})):
+            return super().model_copy(update=update, deep=deep)
+        data = {k: getattr(self,k) for k in self.model_fields_set}
+        data["diagnostics"] = self.diagnostics.model_dump(exclude_unset=True)
+        data["logging"] = self.logging.model_dump(exclude={"resources"})
+        if "diagnostics" not in update:
+            for key in update.keys() & (TRAIN_OPTIONS | {"block_metrics"}):
+                data.get("diagnostics", {}).pop(key, None)
+            if "logging" in update:
+                incoming = LoggingConfig.model_validate(update["logging"])
+                if "resources" in incoming.model_fields_set:
+                    data["diagnostics"].pop("resources", None)
+        copied = type(self).model_validate(data | update)
+        return copied.model_copy(deep=True) if deep else copied
+
+    @model_serializer(mode="wrap")
+    def _serialize_recipe(self, handler):
+        values = handler(self)
+        if "diagnostics" in values:
+            for field in RL_OPTIONS:
+                values["diagnostics"].pop(field, None)
+        if "logging" in values:
+            values["logging"].pop("resources", None)
+        sensitive = {"steps", "warmup_steps", "warmup_ratio"}
+        for key in sensitive - self.model_fields_set:
+            values.pop(key, None)
+        return values
+
+    @property
+    def grain_phased(self) -> bool:
+        return (
+            self.data_backend == "grain"
+            and self.grain_budget_policy == "cumulative"
+            and self.grain_end_policy == "strict"
+            and "steps" not in self.model_fields_set
+            and getattr(self.moe_bias_schedule, "calibration_steps", 0) > 0
+        )
 
     @model_validator(mode="before")
     @classmethod
     def _handle_legacy_fields(cls, values):
         """Handle legacy fields."""
         if isinstance(values, dict):
+            stale = values.keys() & RETIRED_DATA_OPTIONS
+            if stale:
+                raise ValueError(f"retired data options are not supported: {sorted(stale)}")
+            values = dict(values)
+            diagnostics = values.get("diagnostics", {})
+            if isinstance(diagnostics, DiagnosticsConfig):
+                diagnostics = diagnostics.model_dump(exclude_unset=True)
+            if not isinstance(diagnostics, dict):
+                raise ValueError("expected diagnostics configuration")
+            diagnostics = dict(diagnostics)
+            legacy = {k: values.pop(k) for k in values.keys() & (TRAIN_OPTIONS | {"block_metrics"})}
+            log = LoggingConfig.model_validate(values.get("logging", {}))
+            if "resources" in log.model_fields_set:
+                legacy["resources"] = log.resources
+            if "resources" in legacy and "resources" in diagnostics:
+                if DiagnosticsConfig(resources=diagnostics["resources"]).resources != legacy.pop("resources"):
+                    raise ValueError("conflicting diagnostics.resources and logging.resources")
+            if duplicate := legacy.keys() & diagnostics.keys():
+                raise ValueError(f"duplicate diagnostics: {sorted(duplicate)}")
+            diag = DiagnosticsConfig.model_validate(diagnostics | legacy)
+            defaults = DiagnosticsConfig()
+            if any(getattr(diag, k) != getattr(defaults, k) for k in RL_OPTIONS):
+                raise ValueError("RL diagnostics belong on RLConfig")
+            values["diagnostics"] = diag
+            values["logging"] = _TrainLogging(**log.model_dump(exclude={"resources"}), resources=diag.resources)
             # ckpt_dir → ckpt_subdir
             if "ckpt_dir" in values and "ckpt_subdir" not in values:
                 values["ckpt_subdir"] = values.pop("ckpt_dir")
@@ -606,6 +623,36 @@ class TrainConfig(BaseModel):
         """Validate the supplied configuration."""
         explicit = self.model_fields_set
 
+        if self.block_metrics.enabled and (
+            self.data_backend != "grain" or not (self.block_metrics.loss or self.block_metrics.token_counts)
+        ):
+            raise ValueError("block_metrics requires Grain and at least one metric")
+        if self.grain_end_policy == "cycle" and (
+            self.data_backend != "grain" or "steps" not in explicit or self.grain_budget_policy != "exact"
+        ):
+            raise ValueError("cycle requires data_backend='grain', explicit steps and exact budgets")
+        if self.grain_budget_policy == "cumulative":
+            if self.data_backend != "grain":
+                raise ValueError("grain_budget_policy='cumulative' requires data_backend='grain'")
+            if self.grain_end_policy == "drop_last":
+                raise ValueError("cumulative requires grain_end_policy='strict' or 'infinite'")
+            if self.moe_bias_schedule and self.moe_bias_schedule.calibration_steps and not self.grain_phased:
+                raise ValueError("cumulative requires zero calibration_steps")
+        if self.global_batch_size == 0:
+            raise ValueError("global_batch_size must be positive or -1")
+        if self.data_backend == "grain":
+            if self.optimizer_name not in ("AdamW", "MuonAdamW"):
+                raise ValueError("Grain requires AdamW or MuonAdamW")
+            if self.async_checkpoint != "disabled" or self.last_save_model_only or self.last_save_in_hf:
+                raise ValueError("Grain requires synchronous full checkpoints")
+            if self.chunked_loss and (self.local_batch_size * self.seq_len) % self.loss_num_chunks:
+                raise ValueError("Grain chunked_loss: local_batch_size * seq_len must be divisible by loss_num_chunks")
+            if self.exclude_from_loading or (self.torchtitan_overrides and not self.ascend_smoke):
+                raise ValueError("Grain requires full checkpoint state; only the Ascend smoke RoPE override is allowed")
+            if self.val_streams is not None and self.eval_steps <= 0:
+                raise ValueError("Grain requires positive eval_steps")
+        elif "grain_end_policy" in explicit and self.grain_end_policy != "strict":
+            raise ValueError("grain_end_policy requires data_backend='grain'")
         warmup_steps_set = "warmup_steps" in explicit
         warmup_ratio_set = "warmup_ratio" in explicit and self.warmup_ratio is not None
         if not warmup_steps_set and not warmup_ratio_set:
@@ -632,15 +679,6 @@ class TrainConfig(BaseModel):
                     f"  {', '.join(missing)}\n"
                     "请在 TrainConfig 中显式赋值，即使采用与默认相同的值。"
                 )
-
-        if self.global_batch_size > 0 and self.local_batch_size > 0:
-            warnings.warn(
-                f"同时指定了 global_batch_size={self.global_batch_size} 和 "
-                f"local_batch_size={self.local_batch_size}。\n"
-                "TorchTitan 会以 global_batch_size 为准计算 gradient_accumulation_steps。",
-                UserWarning,
-                stacklevel=2,
-            )
 
         if self.keep_latest_k == 1:
             raise ValueError(

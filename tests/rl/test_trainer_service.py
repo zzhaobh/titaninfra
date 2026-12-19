@@ -3258,6 +3258,7 @@ def test_optimizer_builder_calls_match_the_public_signature():
         "param_groups",
         "model_config",
         "model_spec",
+        "streams",
     )
     assert all(parameter.default is inspect.Parameter.empty for parameter in parameters[:2])
     assert all(parameter.default is None for parameter in parameters[2:])
@@ -3281,7 +3282,8 @@ def test_optimizer_builder_calls_match_the_public_signature():
                 assert len(node.args) == 3, (
                     f"{path}:{node.lineno} does not pass train_config/param_groups/model_config"
                 )
-                assert [keyword.arg for keyword in node.keywords] == ["model_spec"], (
+                keywords = [keyword.arg for keyword in node.keywords]
+                assert "model_spec" in keywords and set(keywords) <= {"model_spec", "streams"}, (
                     f"{path}:{node.lineno} does not pass model_spec to the optimizer builder"
                 )
                 calls += 1

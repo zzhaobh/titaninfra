@@ -26,6 +26,7 @@ from typing import Any, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from titaninfra.config.message_mask import MessageMaskConfig
 from titaninfra.data.schema import HistoryPolicy, ToolResultBlock, ToolUseBlock
 from titaninfra.data.sft.history import Summarizer, require_history, summary_style
 from titaninfra.monitoring.resources import observe_event, observed, phase
@@ -90,6 +91,7 @@ class EnvStep:
     messages: tuple[Message, ...] = ()
     done: bool = False
     status: RolloutStatus | str | None = None
+    user_query: bool | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "messages", tuple(self.messages))
@@ -104,7 +106,7 @@ class MessageEnv(Protocol):
 
     Optional score_session(session_id, policy_version) returns a private SessionScore before close.
     A non-terminal step must append environment observations and leave the
-    conversation ending in a user message. Invalid transitions are
+    conversation accepted by the renderer. Invalid transitions are
     infrastructure failures, not model-negative rewards.
     """
 
@@ -125,6 +127,7 @@ class MessageRolloutConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    message_mask: MessageMaskConfig | None = None
     require_session_score: bool = False
     max_turns: int = Field(default=2, strict=True, ge=1, le=8)
     timeout_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
@@ -135,6 +138,8 @@ class MessageRolloutConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_budget(self) -> MessageRolloutConfig:
+        if self.message_mask and (self.turn_ledger or self.compaction):
+            raise ValueError("message_mask requires a complete episode without ledger replay or compaction")
         if self.compaction is not None:
             self.compaction.check_budget(self.max_turns, self.max_context_tokens)
         return self
@@ -188,6 +193,12 @@ class LocalToolEnv:
         self._messages = messages
         self._step_count = index
 
+    tool_events: list[str] | None = None
+
+    def _event(self, outcome):
+        if self.tool_events is not None:
+            self.tool_events.append(outcome)
+
     async def step(self, assistant_message: Message) -> EnvStep:
         if self._closed:
             raise ValueError("environment is closed")
@@ -200,11 +211,16 @@ class LocalToolEnv:
         calls = [b for b in assistant_message.get('blocks', ()) if isinstance(b, ToolUseBlock)]
         if calls:
             if len({c.id for c in calls}) != len(calls) or any(not c.id for c in calls):
+                self._event("schema")
                 return EnvStep(done=True, status=RolloutStatus.ERROR_PARSE)
             results = await asyncio.gather(*(self._call(c) for c in calls), return_exceptions=True)
             messages = []
             failed = False
             for call, result in zip(calls, results, strict=True):
+                if call.name != self._tool_name or not isinstance(call.input, Mapping):
+                    self._event("schema")
+                else:
+                    self._event("failure" if isinstance(result, BaseException) or result.is_error else "success")
                 if isinstance(result, asyncio.CancelledError):
                     raise result
                 if isinstance(result, BaseException):
@@ -212,18 +228,23 @@ class LocalToolEnv:
                     result = ToolResultBlock(call.id, 'tool infrastructure error', is_error=True)
                     failed = True
                 messages.append({'role': 'tool', 'tool_call_id': call.id, 'blocks': [result]})
-            # RL prompt rendering requires a final user turn.
+            # Keep the user-role observation for renderers that require a user-ending prompt.
             messages.append({'role': 'user', 'content': self._observation_prefix})
-            return EnvStep(tuple(messages), done=failed, status=RolloutStatus.ERROR_INFRA if failed else None)
+            return EnvStep(
+                tuple(messages), user_query=False, done=failed, status=RolloutStatus.ERROR_INFRA if failed else None
+            )
 
         try:
             call = json.loads(assistant_message.get("content", ""))
         except (json.JSONDecodeError, TypeError):
+            self._event("parse")
             return EnvStep(done=True, status=RolloutStatus.ERROR_PARSE)
         if not isinstance(call, Mapping):
+            self._event("schema")
             return EnvStep(done=True, status=RolloutStatus.ERROR_PARSE)
         arguments = call.get("arguments")
         if call.get("name") != self._tool_name or not isinstance(arguments, Mapping):
+            self._event("schema")
             return EnvStep(done=True, status=RolloutStatus.ERROR_PARSE)
 
         try:
@@ -232,14 +253,19 @@ class LocalToolEnv:
                 if inspect.isawaitable(result):
                     result = await asyncio.wait_for(result, self._timeout)
         except ToolCallError:
+            self._event("failure")
             # The model's arguments were rejected by the tool: a model-negative
             # parse signal, not an infrastructure failure.
             return EnvStep(done=True, status=RolloutStatus.ERROR_PARSE)
+        except Exception:
+            self._event("failure")
+            raise
+        self._event("success")
         observation = {
             "role": "user",
             "content": f"{self._observation_prefix} {result}",
         }
-        return EnvStep(messages=(observation,))
+        return EnvStep(messages=(observation,), user_query=False)
 
     async def _call(self, call: ToolUseBlock) -> ToolResultBlock:
         async def invoke():
@@ -343,7 +369,10 @@ async def run_message_rollout(
                                       partial_rollout=config.partial_rollout)
             return cached
 
+    user_start = 0
+
     async def interact() -> Rollout:
+        nonlocal user_start
         if not isinstance(request_id_prefix, str) or not request_id_prefix:
             raise ValueError("request_id_prefix must be a nonempty string")
         if ledger and not boundary:
@@ -453,6 +482,7 @@ async def run_message_rollout(
             turns.append(
                 Turn(
                     completion=completion,
+                    query_start=user_start,
                     prompt_token_ids=prompt_ids,
                     prompt_prefix_len=prefix_len,
                     bridge_action=bridge_action,
@@ -497,6 +527,12 @@ async def run_message_rollout(
                 raise TypeError("environment.step must return EnvStep")
             if budget is not None:
                 starts.append(len(messages))
+            if step.user_query is True or (step.user_query is None and any(
+                m.get("role") == "user" and not any(isinstance(b, ToolResultBlock) or
+                isinstance(b, Mapping) and b.get("type") == "tool_result" for b in m.get("blocks", ()))
+                for m in step.messages
+            )):
+                user_start = len(turns)
             messages = (*messages, assistant_message, *step.messages)
             if step.done:
                 return _terminal_rollout(
@@ -666,6 +702,9 @@ async def run_message_rollout(
         with phase("reward"):
             reward = _coerce_reward(reward_fn(sample, rollout.turns[-1].completion))
         rollout = dataclasses.replace(rollout, reward=reward)
+    from titaninfra.rl.message_mask import apply_message_mask
+
+    rollout = apply_message_mask(rollout, renderer, config.message_mask)
     if ledger:
         ledger.commit(request_id_prefix, rollout.turns[-1], status=rollout.status, reward=rollout.reward)
     return rollout

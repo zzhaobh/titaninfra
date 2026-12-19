@@ -4,14 +4,7 @@ The parser detects "Speaker: text" sections, maps the first two distinct
 speakers to user/assistant, and merges consecutive messages with the same role.
 
 Example:
-    convert_messages_to_mds(
-        source="/data/dialogues.parquet",
-        output="/data/dialogues/mds/train",
-        tokenizer_path="/models/Qwen3-8B",
-        family="qwen3",
-        message_converter_fn=convert_freetext,
-        num_shards=16,
-    )
+    python scripts/data/prepare_sft.py --input raw.jsonl --output chat.parquet --format freetext
 """
 
 import re

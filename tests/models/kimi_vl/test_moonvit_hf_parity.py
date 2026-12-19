@@ -1,4 +1,6 @@
 """Unit tests for moonvit hf parity."""
+import os
+
 import pytest
 import torch
 
@@ -11,12 +13,15 @@ def _load_hf_vision():
     """Load hf vision."""
     from transformers import AutoModel
 
+    source = os.environ.get("KIMI_VL_HF_PATH", "moonshotai/Kimi-VL-A3B-Instruct")
     try:
         model = AutoModel.from_pretrained(
-            "moonshotai/Kimi-VL-A3B-Instruct", trust_remote_code=True, torch_dtype=torch.float32
+            source, trust_remote_code=True, torch_dtype=torch.float32
         )
     except ImportError as e:
         pytest.skip(f"Kimi-VL remote code 与当前 transformers 不兼容: {e}")
+    except OSError as e:
+        pytest.skip(f"Kimi-VL HF assets unavailable: {e}")
     return model.vision_tower
 
 

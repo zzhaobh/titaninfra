@@ -98,6 +98,8 @@ def estimate_image_tokens(
     """
     if family == "inkling2_loop":
         return math.ceil(height / 40) * math.ceil(width / 40)
+    if family == "kimi_vl":
+        patch_size, temporal_patch_size = 14, 1
     factor = patch_size * spatial_merge_size
     h_bar, w_bar = smart_resize(height, width, factor, min_pixels, max_pixels)
 
@@ -275,6 +277,8 @@ def preprocess_image(
 
     if family == "inkling2_loop":
         return _inkling2_patches(raw)
+    if family == "kimi_vl":
+        patch_size, temporal_patch_size = 14, 1
     img_chw = decode_image(raw)  # (C, H0, W0) uint8
     _, h0, w0 = img_chw.shape
 
@@ -291,7 +295,7 @@ def preprocess_image(
         img_thwc,
         patch_size=patch_size,
         temporal_patch_size=temporal_patch_size,
-        merge_size=spatial_merge_size,
+        merge_size=1 if family == "kimi_vl" else spatial_merge_size,
     )
 
     # Runtime grid token count must equal the offline estimate.

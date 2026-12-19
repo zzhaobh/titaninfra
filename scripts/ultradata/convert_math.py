@@ -1,25 +1,17 @@
-"""Convert mathematical dialogues from Parquet to TitanInfra messages.
+"""Prepare an UltraData math dialogue RecordV1 bundle.
 
-Input content contains "Speaker: text" sections. The module-level parser is
-picklable for multiprocessing and can also be used as message_converter_fn.
-
-Example:
-    convert_messages_to_mds(
-        source="/data/math.parquet",
-        output="/data/math/mds/train",
-        tokenizer_path="/models/Qwen3-8B",
-        family="qwen3",
-        message_converter_fn=parse_math_dialogue,
-        num_shards=256,
-        num_workers=32,
-    )
+Example: python scripts/ultradata/convert_math.py --input math.parquet
+--output dialogue.lance --stream-id math-dialogue
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
 import sys
+from collections import Counter
+from pathlib import Path
 
 # Detect one to four words followed by a colon and whitespace. Restrict
 # whitespace to non-newline characters so matches cannot cross paragraphs.
@@ -66,10 +58,12 @@ def _map_roles(turns: list[tuple[str, str]]) -> list[dict]:
         if messages and messages[-1]["role"] == role:
             messages[-1]["blocks"][0]["text"] += "\n\n" + text
         else:
-            messages.append({
-                "role": role,
-                "blocks": [{"type": "text", "text": text}],
-            })
+            messages.append(
+                {
+                    "role": role,
+                    "blocks": [{"type": "text", "text": text}],
+                }
+            )
     return messages
 
 
@@ -95,33 +89,46 @@ def parse_math_dialogue(record: dict) -> dict:
     return {"messages": messages}
 
 
-def _cli_convert(parquet_path: str, output_path: str) -> None:
-    """Convert a Parquet file with uid/content columns to JSONL."""
-    import pyarrow.parquet as pq
+def prepare(src: Path, dst: Path, stream_id: str = "math-dialogue") -> dict:
+    """Normalize in source order, reporting each excluded physical record."""
+    from scripts.data.normalized_records import prepare_records
 
-    table = pq.read_table(parquet_path, columns=["uid", "content"])
-    total = len(table)
-    converted = 0
-    skipped = 0
+    reasons = Counter()
 
-    with open(output_path, "w", encoding="utf-8") as f:
-        for i in range(total):
-            record = {
-                "uid": table.column("uid")[i].as_py(),
-                "content": table.column("content")[i].as_py(),
-            }
-            result = parse_math_dialogue(record)
-            if not result:
-                skipped += 1
-                continue
-            f.write(json.dumps(result, ensure_ascii=False) + "\n")
-            converted += 1
+    def normalize(row, counts):
+        if "messages" in row:
+            raise ValueError("existing messages field")
+        content = row.get("content")
+        if not isinstance(content, str):
+            raise ValueError("expected string content")
+        result = parse_math_dialogue(row)
+        if not result:
+            reason = "empty_content" if not content.strip() else "insufficient_dialogue"
+            reasons[reason] += 1
+            return None, reason
+        counts["messages"] += len(result["messages"])
+        return row | result
 
-    print(f"Done: {converted} converted, {skipped} skipped, {total} total")
+    report = prepare_records(src, dst, stream_id, "ultradata/math-dialogue-v1", normalize, indexed=True)
+    return dict(report, reasons=dict(reasons))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Replace positional paths with --input and --output. Output is a new bundle directory.",
+    )
+    parser.add_argument("--input", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--stream-id", default="math-dialogue")
+    args = parser.parse_args()
+    if __package__ in (None, ""):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    try:
+        print(json.dumps(prepare(args.input, args.output, args.stream_id)))
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
-        print(f"Usage: {sys.argv[0]} <input.parquet> <output.jsonl>")
-        sys.exit(1)
-    _cli_convert(sys.argv[1], sys.argv[2])
+    main()

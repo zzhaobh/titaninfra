@@ -1,21 +1,16 @@
-"""SFT message schemas, JSON decoding, and stream_stats models.
+"""SFT message schemas and JSON decoding.
 
 Msgspec block types define text, thinking, tools, images, and history summaries
-with cascading loss weights and history policies. Pydantic StreamStats and
-TokenizerStats models standardize stream_stats.json reads and writes.
+with cascading loss weights and history policies.
 """
 
 from __future__ import annotations
 
 import json
-import logging
-import os
-import shutil
 from pathlib import Path
 from typing import Literal
 
 import msgspec
-from pydantic import BaseModel, Field
 
 
 class InvalidSampleError(ValueError):
@@ -150,6 +145,12 @@ class Tool(msgspec.Struct):
 
 # Message.
 
+def is_user_query(role, user_query=msgspec.UNSET) -> bool:
+    if user_query is not msgspec.UNSET and (role != "user" or type(user_query) is not bool):
+        raise ValueError("user_query requires a boolean on a user message")
+    return role == "user" and user_query is not False
+
+
 class Message(msgspec.Struct):
     """One message with role, blocks, and optional weight/name/task."""
     role: str
@@ -158,6 +159,11 @@ class Message(msgspec.Struct):
     name: str | None = None
     task: str | None = None  # DSv4 action tag inserts task-transition tokens
     tool_call_id: str | None = None
+    # The legacy decoder is lax; validate the original JSON type before coercion.
+    user_query: object = msgspec.UNSET
+
+    def __post_init__(self):
+        is_user_query(self.role, self.user_query)
 
 
 # Family-agnostic ThinkingIntent.
@@ -212,130 +218,3 @@ def decode_json_array(path: str | Path) -> list[SFTSample]:
     with open(path, "rb") as f:
         raw_list = json.load(f)
     return [decode_sample(json.dumps(item).encode()) for item in raw_list]
-
-
-# stream_stats.json Pydantic models.
-
-_stats_logger = logging.getLogger(__name__)
-
-_STREAM_STATS_FILENAME = "stream_stats.json"
-_TOKENIZERS_DIR = "tokenizers"
-_CURRENT_STATS_VERSION = 3
-
-
-class TokenizerStats(BaseModel):
-    """Token statistics for one tokenizer."""
-    total_tokens: int
-    avg_tokens_per_sample: float
-    created_at: str = ""
-    max_token_length: int | None = None
-    min_token_length: int | None = None
-    token_length_dist: dict[str, int] | None = None
-    fine_token_length_dist: dict[str, int] | None = None
-
-
-class StreamStats(BaseModel):
-    """Versioned stream_stats.json read/write model.
-
-    Token metrics live under tokenizer_stats[name]; top-level fields provide
-    sample count and the default tokenizer key.
-    """
-    version: int = _CURRENT_STATS_VERSION
-    stream_id: str = ""
-    stream_type: str = "pretrain"
-    num_samples: int = 0
-    excluded: int = 0
-    created_at: str = ""
-
-    default_tokenizer: str = ""
-    tokenizer_stats: dict[str, TokenizerStats] = Field(default_factory=dict)
-
-    @classmethod
-    def load(cls, mds_dir: str) -> StreamStats | None:
-        """Load v3 stream_stats.json, returning None if absent or invalid."""
-        stats_path = os.path.join(mds_dir, _STREAM_STATS_FILENAME)
-        try:
-            with open(stats_path) as f:
-                raw = json.load(f)
-        except (FileNotFoundError, json.JSONDecodeError):
-            return None
-        if not isinstance(raw, dict) or raw.get("version") != _CURRENT_STATS_VERSION:
-            return None
-        if raw.get("num_samples", 0) <= 0:
-            return None
-        return cls(**raw)
-
-    def save(self, mds_dir: str) -> None:
-        """Write stream_stats.json in v3 format."""
-        stats_path = os.path.join(mds_dir, _STREAM_STATS_FILENAME)
-        with open(stats_path, "w") as f:
-            json.dump(self.model_dump(), f, indent=2)
-
-    def resolve_tokens(self, tokenizer_name: str | None = None) -> tuple[int, float]:
-        """Return (total_tokens, avg_tokens_per_sample) for a tokenizer.
-
-        Explicit names must exist in tokenizer_stats. None selects
-        default_tokenizer; a missing entry returns (0, 0.0).
-        """
-        if tokenizer_name is not None:
-            if tokenizer_name not in self.tokenizer_stats:
-                available = list(self.tokenizer_stats.keys())
-                raise ValueError(
-                    f"tokenizer_name='{tokenizer_name}' 在 stream_stats.json 中不存在。"
-                    f"可用的 tokenizer: {available}。"
-                    f"修复：使用可用名称之一，或检查数据转换时的 --name 参数。"
-                )
-            entry = self.tokenizer_stats[tokenizer_name]
-            return entry.total_tokens, entry.avg_tokens_per_sample
-        if self.default_tokenizer and self.default_tokenizer in self.tokenizer_stats:
-            entry = self.tokenizer_stats[self.default_tokenizer]
-            return entry.total_tokens, entry.avg_tokens_per_sample
-        return 0, 0.0
-
-    def add_tokenizer_stats(
-        self,
-        tokenizer_name: str,
-        total_tokens: int,
-        created_at: str = "",
-        *,
-        max_token_length: int | None = None,
-        min_token_length: int | None = None,
-        token_length_dist: dict[str, int] | None = None,
-        fine_token_length_dist: dict[str, int] | None = None,
-    ) -> None:
-        """Add or replace statistics for one tokenizer."""
-        avg = total_tokens / max(self.num_samples, 1)
-        self.tokenizer_stats[tokenizer_name] = TokenizerStats(
-            total_tokens=total_tokens,
-            avg_tokens_per_sample=avg,
-            created_at=created_at,
-            max_token_length=max_token_length,
-            min_token_length=min_token_length,
-            token_length_dist=token_length_dist,
-            fine_token_length_dist=fine_token_length_dist,
-        )
-
-
-_WEIGHT_EXTENSIONS = {".safetensors", ".bin", ".pt", ".pth", ".gguf"}
-
-
-def embed_tokenizer(tokenizer_path: str, mds_dir: str, tokenizer_name: str) -> None:
-    """Copy tokenizer assets into an MDS directory, excluding model weights."""
-    if not tokenizer_path or not os.path.isdir(tokenizer_path):
-        _stats_logger.warning(f"tokenizer_path 不存在或不是目录: {tokenizer_path}，跳过嵌入")
-        return
-    dest = os.path.join(mds_dir, _TOKENIZERS_DIR, tokenizer_name)
-    if os.path.exists(dest):
-        shutil.rmtree(dest)
-
-    def _ignore_weights(directory: str, contents: list[str]) -> set[str]:
-        ignored = set()
-        for name in contents:
-            full_path = os.path.join(directory, name)
-            if os.path.isfile(full_path):
-                _, ext = os.path.splitext(name)
-                if ext in _WEIGHT_EXTENSIONS:
-                    ignored.add(name)
-        return ignored
-
-    shutil.copytree(tokenizer_path, dest, dirs_exist_ok=True, ignore=_ignore_weights)

@@ -443,6 +443,9 @@ def _to_openai_tool_call_from_block(blk) -> dict:
 # ---------------------------------------------------------------------------
 # Encoder
 # ---------------------------------------------------------------------------
+SUPPORTED_TYPE_OVERRIDES = frozenset({"thinking"})
+
+
 @register("gemma4")
 class Gemma4Encoder:
     """Native Segment encoder for the Gemma4 family."""

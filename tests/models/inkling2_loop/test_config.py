@@ -165,48 +165,20 @@ def test_validate_before_compiled_loss(chunked):
     from types import SimpleNamespace
 
     from titaninfra.data.multimodal.mm_collate import MMCollator
-    from titaninfra.data.streaming_dataset import _FlatTokenCollator
-    from titaninfra.engine._pretrain_helpers import build_dataloader
+    from titaninfra.data.token_collators import _CheckedCollator, _FlatTokenCollator
 
-    stream = SimpleNamespace(data_type="text", proportion=None)
-    train = SimpleNamespace(
-        chunked_loss=chunked,
-        moe_bias_schedule=None,
-        shuffle=False,
-        shuffle_seed=1,
-        steps=2,
-        num_workers=0,
-        persistent_workers=False,
-        pin_memory=False,
-        prefetch_factor=None,
-        image_decode_workers=None,
-        image_decode_prefetch=None,
-        predownload=None,
-        shuffle_block_size=None,
-        shuffle_algo=None,
-        skip_corrupted_samples=True,
-        max_consecutive_errors=2,
-        val_streams=[stream],
-        eval_freq=1,
-        eval_steps=1,
-    )
-    spec = _load_model_spec("inkling2_loop", "Mini")
-    loader, validation = build_dataloader([stream], train, model_spec=spec)
     tokenizer = SimpleNamespace(
         get_vocab=lambda: {"<|image_pad|>": 1, "<|video_pad|>": 2, "<|vision_start|>": 3, "<|vision_end|>": 4}
     )
     kwargs = dict(num_tokens_per_microbatch=4, max_context_length=4, pad_id=0)
     inputs = {"input": torch.tensor([201023, 1, 2])}
-    for config in (loader, validation.dataloader):
-        for base in (_FlatTokenCollator(**kwargs), MMCollator(tokenizer, **kwargs)):
-            collate = config.checked_collator(base)
-            output = collate([(inputs, torch.tensor([0, 200057, -100]))])
-            assert output.labels.tolist() == [0, 200057, -100, -100]
-            for label in [-1, 200058, 201023]:
-                with pytest.raises(ValueError, match="200058"):
-                    collate([(inputs, torch.tensor([0, label, -100]))])
-    legacy, _ = build_dataloader([stream], train, model_spec=SimpleNamespace(vocab_size=123))
-    assert legacy.checked_collator(base) is base
+    for base in (_FlatTokenCollator(**kwargs), MMCollator(tokenizer, **kwargs)):
+        collate = _CheckedCollator(base, 200058)
+        output = collate([(inputs, torch.tensor([0, 200057, -100]))])
+        assert output.labels.tolist() == [0, 200057, -100, -100]
+        for label in [-1, 200058, 201023]:
+            with pytest.raises(ValueError, match="200058"):
+                collate([(inputs, torch.tensor([0, label, -100]))])
 
 
 @pytest.mark.parametrize("freeze", [True, False])

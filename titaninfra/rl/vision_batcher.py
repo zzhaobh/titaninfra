@@ -6,8 +6,8 @@ from functools import cached_property
 
 import torch
 from PIL import Image
-from torchtitan.rl.trainer.batcher import Batcher
 
+from titaninfra.rl.services.supervision import MessageBatcher as Batcher
 from titaninfra.rl.vision import SPECS
 
 

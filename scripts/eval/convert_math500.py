@@ -1,21 +1,14 @@
-"""Convert the MATH-500 fixture into HF JSONL and TitanInfra MDS formats.
-
-The problem field becomes the user prompt and solution becomes the assistant
-response. No synthetic thinking block is added.
-"""
+"""Prepare held-out MATH-500 evaluation conversations as a new Grain bundle."""
 
 import argparse
 import json
-import os
 import sys
+from pathlib import Path
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-MATH500_RAW = os.path.join(REPO_ROOT, "tests/fixtures/datasets/math500.jsonl")
-SFT_JSONL = os.path.join(REPO_ROOT, "data/math500/sft/math500_hf.jsonl")
-MDS_JSONL = os.path.join(REPO_ROOT, "data/math500/sft/math500_titaninfra.jsonl")
-MDS_OUTPUT = os.path.join(REPO_ROOT, "data/math500/mds_sft/train")
+REPO_ROOT = Path(__file__).resolve().parents[2]
+MATH500_RAW = REPO_ROOT / "tests/fixtures/datasets/math500.jsonl"
+if __package__ in (None, ""):
+    sys.path.insert(0, str(REPO_ROOT))
 
 
 def raw_to_hf_record(raw: dict) -> dict:
@@ -38,61 +31,35 @@ def raw_to_titaninfra_record(raw: dict) -> dict:
     }
 
 
-def convert_to_jsonl():
-    """Write HF and TitanInfra JSONL versions of the fixture."""
-    os.makedirs(os.path.dirname(SFT_JSONL), exist_ok=True)
+def prepare(src, dst, stream_id="math500", *, hf=False):
+    from scripts.data.normalized_records import prepare_records
 
-    count = 0
-    with open(MATH500_RAW) as fin, \
-         open(SFT_JSONL, "w") as f_hf, \
-         open(MDS_JSONL, "w") as f_titaninfra:
-        for line in fin:
-            raw = json.loads(line)
-            f_hf.write(json.dumps(raw_to_hf_record(raw), ensure_ascii=False) + "\n")
-            f_titaninfra.write(json.dumps(raw_to_titaninfra_record(raw), ensure_ascii=False) + "\n")
-            count += 1
+    convert = raw_to_hf_record if hf else raw_to_titaninfra_record
 
-    print(f"HF JSONL:      {SFT_JSONL} ({count} samples)")
-    print(f"TitanInfra JSONL: {MDS_JSONL} ({count} samples)")
-    return count
+    def normalize(raw, counts):
+        if "messages" in raw:
+            raise ValueError("existing messages would be overwritten")
+        for key in ("problem", "solution"):
+            if not isinstance(raw.get(key), str) or not raw[key].strip():
+                raise ValueError(f"expected nonempty string {key}")
+        counts["messages"] += 2
+        return raw | convert(raw)
 
-
-def convert_to_mds(tokenizer_path: str):
-    """Convert the TitanInfra JSONL fixture to MDS."""
-    from titaninfra.data.converter import convert_messages_to_mds
-
-    stats = convert_messages_to_mds(
-        source=MDS_JSONL,
-        output=MDS_OUTPUT,
-        tokenizer_path=tokenizer_path,
-        family="qwen3",
-        num_shards=8,
-        num_workers=4,
-        overwrite=True,
-        compression="zstd",
-    )
-    print(f"MDS: {MDS_OUTPUT}")
-    print(f"  samples: {stats['num_samples']}")
-    print(f"  avg tokens: {stats['avg_tokens_per_sample']:.0f}")
-    print(f"  total tokens: {stats['total_tokens']}")
+    mode = "hf" if hf else "blocks"
+    return prepare_records(src, dst, stream_id, f"math500/{mode}-v1", normalize)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Convert MATH-500 to SFT formats")
-    parser.add_argument(
-        "--tokenizer",
-        default=None,
-        help="Tokenizer path; when supplied, also generate MDS",
-    )
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--input", type=Path, default=MATH500_RAW)
+    parser.add_argument("--output", type=Path, required=True, help="new .jsonl, .parquet or .lance bundle directory")
+    parser.add_argument("--stream-id", default="math500")
+    parser.add_argument("--hf", action="store_true", help="use HF content strings instead of text blocks")
     args = parser.parse_args()
-
-    convert_to_jsonl()
-
-    if args.tokenizer:
-        convert_to_mds(args.tokenizer)
-    else:
-        print("\nNo --tokenizer supplied; skipping MDS conversion.")
-        print("Run with: python scripts/eval/convert_math500.py --tokenizer /models/Qwen3-8B")
+    try:
+        print(json.dumps(prepare(args.input, args.output, args.stream_id, hf=args.hf)))
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
 
 
 if __name__ == "__main__":

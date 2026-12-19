@@ -372,17 +372,83 @@ def test_native_rl_without_legacy_rl_api() -> None:
     assert not findings, f"VERL references remain: {findings}"
 
 
+def test_grain_training_dependencies() -> None:
+    """The shared collators require TorchData even without the data extra."""
+    project = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    train = project["optional-dependencies"]["train"]
+    assert {"grain==0.2.19", "torchdata>=0.11.0"} <= set(train)
+    assert not any(dep.startswith("mosaicml-streaming") for dep in train)
+
+
+def test_grain_install_metadata(tmp_path):
+    import os
+    import sys
+
+    def dist(name, version, requirements=""):
+        metadata = tmp_path / f"{name}-1.dist-info" / "METADATA"
+        metadata.parent.mkdir(exist_ok=True)
+        metadata.write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n{requirements}", encoding="utf-8")
+
+    dist("torchtitan", "0.2.2+titaninfra.grain019")
+    dist(
+        "titaninfra",
+        "1",
+        'Provides-Extra: train\nRequires-Dist: torch==2.16.0\n'
+        'Requires-Dist: transformers==5.25.1; extra == "train"\n'
+        'Requires-Dist: missing-train-lib>=1; extra == "train" and python_version >= "3"\n'
+        'Requires-Dist: ignored-lib; extra == "eval" or python_version < "3"\n',
+    )
+    dist("transformers", "5.20.2")
+    dist("torch", "2.15.0+cu132")
+
+    def verify():
+        result = subprocess.run(
+            ["bash", str(REPO_ROOT / "scripts/verify_install.sh"), "--quick"],
+            env=dict(os.environ, PYTHON_BIN=sys.executable, PYTHONPATH=str(tmp_path)),
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode != 0
+        return result.stderr
+
+    errors = verify()
+    assert "torch==2.16.0: installed 2.15.0+cu132" in errors
+    assert "transformers==5.25.1: installed 5.20.2" in errors
+    assert "missing-train-lib>=1: missing" in errors
+    assert "ignored-lib" not in errors
+    dist("torch", "2.16.0+cu132")
+    errors = verify()
+    assert "torch==" not in errors and "transformers==5.25.1" in errors
+
+
 def test_standard_docker_runtime() -> None:
     """The public Dockerfile reproduces the pinned CPU/GPU runtime."""
     text = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
-    assert "FROM nvidia/cuda:13.2.0-cudnn-devel-ubuntu24.04" in text
+    assert text.splitlines()[0] == (
+        "FROM nvidia/cuda:13.2.1-cudnn-devel-ubuntu24.04"
+        "@sha256:6435dc5a825b0095648d87a3c91240fd7788a85fafaf215739544d389ab74366"
+    )
+    assert "cuda-toolkit-13-2=13.2.2-1 " in text
+    assert 'cuda-toolkit-13-2)" = 13.2.2-1 && nvcc --version' in text
+    assert r"printf 'torch==2.16.0+cu132\ntransformers==5.25.1\n' > /opt/constraints.txt" in text
+    assert "PIP_CONSTRAINT=/opt/constraints.txt" in text
+    assert "ENV TORCH_VERSION=2.16.0" in text.splitlines()
+    assert '"torch==${TORCH_VERSION}+cu132"' in text
+    assert "python -m pip install 'cuda-toolkit[curand]==13.2.2'" in text
     assert "python3-venv" in text
     assert "3f967b109edc0c3653fd5a7c82152636a0cb6cdd" in text
-    assert 'pip install --no-deps -e ".[data]"' in text
+    assert "build_grain_engine.sh /opt/torchtitan" in text
+    assert 'RUN python -m pip install -r requirements.txt /opt/wheels/*.whl -e ".[train,data,eval]"' in text
+    assert "grain.__version__ == '0.2.19'" in text
+    assert "&& python -m pip check " in text
+    assert "version('transformers') == '5.25.1'" in text
+    assert "torch.__version__ == '${TORCH_VERSION}+cu132'" in text
+    assert "version('cuda-toolkit') == '13.2.2'" in text
     assert "requirements.txt" in text
-    assert "mosaicml/streaming.git" in text
-    assert "python -m pip install --no-build-isolation --no-deps ." in text
-    assert "1381ca1213fc95b6573efb44e5ec9f85c765ce1c" in text
+    assert "mosaicml/streaming.git" not in text
+    assert "python -m pip wheel --no-deps -w /opt/wheels ." not in text
+    assert "check_grain_runtime()" in text and "0.2.2+titaninfra.grain019" in text
     dockerfiles = [
         relative
         for relative in _public_view_files()
@@ -396,11 +462,11 @@ def test_full_gpu_environment_definition() -> None:
     """The complete upstream GPU environment is public without internal history."""
     text = (REPO_ROOT / "docker" / "titaninfra-full.Dockerfile").read_text(encoding="utf-8")
     assert "FROM nvidia/cuda:13.2.1-cudnn-devel-ubuntu24.04" in text
-    assert "TORCH_VERSION=2.15.0" in text
+    assert "ARG TORCH_VERSION=2.16.0" in text
     assert "FlashMLA" in text
     assert "DeepEP" in text
     assert "vllm" in text
-    assert "1381ca1213fc95b6573efb44e5ec9f85c765ce1c" in text
+    assert "mosaicml" not in text.lower()
     assert "docker.m.daocloud.io" not in text
     assert "verl" not in text.lower()
     assert not re.search(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]", text), "Dockerfile text must be English"
@@ -513,7 +579,7 @@ def test_message_system_spec_is_complete() -> None:
     """The dedicated Message specification covers schema, runtime, and limits."""
     for language in ("en", "zh-CN"):
         text = (REPO_ROOT / "docs" / language / "message-system.md").read_text(encoding="utf-8")
-        for section in ("Block", "Loss", "History", "Tool", "MDS", "tokenize_sample"):
+        for section in ("Block", "Loss", "History", "Tool", "Grain", "tokenize_sample"):
             assert section.lower() in text.lower(), f"{language} Message spec lacks {section}"
     for relative in ("README.md", "README.zh-CN.md"):
         assert "message-system.md" in (REPO_ROOT / relative).read_text(encoding="utf-8")
@@ -528,7 +594,7 @@ def test_readme_release_focus() -> None:
             "docs/en/architecture.md", "docs/en/research.md", data_guide, "LICENSE",
         ):
             assert target in text, f"{relative} does not link {target}"
-        for topic in ("proportion", "repeat", "choose", "pack", "stream_stats.json"):
+        for topic in ("proportion", "repeat", "choose", "pack", "RecordV1"):
             assert topic in text, f"{relative} lacks {topic}"
         if relative == "README.md":
             assert "from-scratch pretraining" in text

@@ -551,6 +551,8 @@ class RolloutServiceFactory:
                 config=environment_config,
                 max_concurrent_rollouts=self.config.resources.max_concurrent_rollouts,
                 max_prompt_tokens=self.config.rollout.max_prompt_tokens,
+                message_mask=self.config.rollout.message_mask,
+                block_metrics=self.config.diagnostics.block_metrics,
                 environment_factory=environment_factory,
                 group_reward_fn=group_reward_fn,
             )
@@ -567,6 +569,8 @@ class RolloutServiceFactory:
                 config=environment_config,
                 max_concurrent_rollouts=self.config.resources.max_concurrent_rollouts,
                 max_prompt_tokens=self.config.rollout.max_prompt_tokens,
+                message_mask=self.config.rollout.message_mask,
+                block_metrics=self.config.diagnostics.block_metrics,
                 environment_factory=environment_factory,
                 group_reward_fn=group_reward_fn,
             )
@@ -580,6 +584,8 @@ class RolloutServiceFactory:
             config=self.config.environment,
             max_concurrent_rollouts=self.config.resources.max_concurrent_rollouts,
             max_prompt_tokens=self.config.rollout.max_prompt_tokens,
+            message_mask=self.config.rollout.message_mask,
+                block_metrics=self.config.diagnostics.block_metrics,
             group_reward_fn=group_reward_fn,
         )
 
@@ -1174,7 +1180,7 @@ class MonarchRuntime:
     def run_step(self, samples: Sequence[Sample], *, force_checkpoint: bool = False) -> Any:
         """Run one synchronous controller step on the runtime's event loop.
 
-        When ``config.diagnostics.record_rollouts`` is set, the controller
+        When ``config.diagnostics.needs_rollout_groups`` is set, the controller
         also attaches the raw resolved rollout groups to the result; the
         lightweight metrics dict is filled either way once groups resolve.
         """
@@ -1192,7 +1198,7 @@ class MonarchRuntime:
     def submit_step(self, samples: Sequence[Sample]) -> int:
         controller = self._async_controller()
         return self._submit(
-            controller.submit_step(samples, include_groups=self._config.diagnostics.record_rollouts)
+            controller.submit_step(samples, include_groups=self._config.diagnostics.needs_rollout_groups)
         ).result()
 
     def commit_next(self, *, force_checkpoint: bool = False, timeout: float | None = None) -> Any:
@@ -1220,13 +1226,13 @@ class MonarchRuntime:
         only non-blocking bridge — the concurrency between this prepare and
         the previous commit's deferred save IS the pipeline — and it is
         refused on a synchronous schedule, where no such operation exists.
-        ``include_groups`` is bridged from ``config.diagnostics.record_rollouts``
+        ``include_groups`` is bridged from ``config.diagnostics.needs_rollout_groups``
         exactly like ``run_step``.
         """
         if self._closed:
             raise RuntimeError("MonarchRuntime is closed; prepare_step is refused")
         self._require_pipelined_schedule("prepare_step")
-        if self._config.diagnostics.record_rollouts:
+        if self._config.diagnostics.needs_rollout_groups:
             return self._submit(self._controller.prepare_step(samples, include_groups=True))
         # Legacy shape, mirroring ``_run_step_async``: no keyword is forwarded
         # so controller fakes without the opt-in parameter keep working.
@@ -1280,7 +1286,7 @@ class MonarchRuntime:
     async def _run_step_async(self, samples: Sequence[Sample], *, force_checkpoint: bool = False) -> Any:
         options = {"force_checkpoint": True} if force_checkpoint else {}
         async with self._step_lock:
-            if self._config.diagnostics.record_rollouts:
+            if self._config.diagnostics.needs_rollout_groups:
                 return await self._controller.run_step(samples, include_groups=True, **options)
             # Legacy shape: no keyword is forwarded so existing controller
             # fakes (and any custom controller without the opt-in parameter)

@@ -173,6 +173,8 @@ if _TorchTitanTrainingEngine is not None:
                 inputs=inputs, labels=labels, model_kwargs=model_kwargs, loss_kwargs=loss_kwargs,
             )
 
+        _apply_bias_schedule = None
+
         def forward_backward(
             self,
             *,
@@ -180,6 +182,9 @@ if _TorchTitanTrainingEngine is not None:
             global_loss_token_counts: int | torch.Tensor,
             global_routing_token_counts: torch.Tensor,
         ):
+            # TorchTitan registers its bias pre-hook before trainer setup.
+            if self._apply_bias_schedule is not None:
+                self._apply_bias_schedule(self.num_completed_steps + 1)
             aux_plugin = self._moe_aux_plugin
             if aux_plugin is not None:
                 gvt = torch.as_tensor(global_loss_token_counts)
@@ -225,5 +230,10 @@ if _TorchTitanTrainer is not None:
                     input_dict, labels = _microbatch_to_legacy_2d(
                         microbatch, local_batch_size=local_batch_size, seq_len=seq_len,
                     )
-                    validator(step, input_dict, labels)
+                    if hasattr(data_iterable, "prepare_step"):
+                        from functools import partial
+
+                        data_iterable.group.collect(partial(validator, step, input_dict, labels))
+                    else:
+                        validator(step, input_dict, labels)
                 yield microbatch

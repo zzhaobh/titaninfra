@@ -4,14 +4,7 @@ The standard form uses conversations with from/value entries. The alternate
 converter also accepts role/content aliases.
 
 Example:
-    convert_messages_to_mds(
-        source="/data/sharegpt.jsonl",
-        output="/data/sharegpt/mds/train",
-        tokenizer_path="/models/Qwen3-8B",
-        family="qwen3",
-        message_converter_fn=convert_sharegpt,
-        num_shards=16,
-    )
+    python scripts/data/prepare_sft.py --input raw.jsonl --output chat.parquet --format sharegpt
 """
 
 ROLE_MAP = {"system": "system", "human": "user", "gpt": "assistant"}

@@ -36,7 +36,7 @@ class Learnable2DInterpPosEmb(nn.Module):
 
 
 class PatchEmbed(nn.Module):
-    def __init__(self, out_dim: int, in_dim: int = 3, patch_size: int = 14, pos_emb_hw: int = 14):
+    def __init__(self, out_dim: int, in_dim: int = 3, patch_size: int = 14, pos_emb_hw: int = 64):
         super().__init__()
         self.proj = nn.Conv2d(in_dim, out_dim, kernel_size=patch_size, stride=patch_size)
         self.pos_emb = Learnable2DInterpPosEmb(pos_emb_hw, pos_emb_hw, out_dim)
@@ -62,14 +62,17 @@ def build_cu_seqlens(grid_hws: torch.Tensor) -> torch.Tensor:
     return torch.cat([zero, lengths]).cumsum(0).to(torch.int32)
 
 
-def get_vision_block_mask_mod(cu_seqlens: torch.Tensor) -> Callable:
+def get_vision_block_mask_mod(cu_seqlens: torch.Tensor, total_len: int | None = None) -> Callable:
     """Build a non-causal block-diagonal mask for patches within each image."""
-    boundaries = cu_seqlens[1:-1]
+    lengths = (cu_seqlens[1:] - cu_seqlens[:-1]).to(torch.int64)
+    doc_ids = torch.repeat_interleave(
+        torch.arange(len(lengths), device=cu_seqlens.device, dtype=torch.int32),
+        lengths,
+        output_size=total_len,
+    )
 
     def mask_mod(b, h, q_idx, kv_idx):
-        q_doc = torch.searchsorted(boundaries, q_idx, right=True)
-        kv_doc = torch.searchsorted(boundaries, kv_idx, right=True)
-        return q_doc == kv_doc
+        return doc_ids[q_idx] == doc_ids[kv_idx]
 
     return mask_mod
 
@@ -77,7 +80,7 @@ def get_vision_block_mask_mod(cu_seqlens: torch.Tensor) -> Callable:
 def _sdpa_block_attn(xq, xk, xv, cu_seqlens):
     """Eager SDPA fallback with a non-causal boolean block-diagonal mask."""
     L = xq.shape[0]
-    doc = torch.zeros(L, dtype=torch.long)
+    doc = torch.zeros(L, dtype=torch.long, device=xq.device)
     for i in range(len(cu_seqlens) - 1):
         doc[cu_seqlens[i] : cu_seqlens[i + 1]] = i
     mask = doc[:, None] == doc[None, :]  # (L,L)
@@ -150,7 +153,7 @@ class PatchMerger(nn.Module):
 
 class MoonViT(nn.Module):
     def __init__(self, hidden_dim, num_layers, num_heads, mlp_dim, patch_size=14,
-                 merge_kernel_size=(2, 2), init_pos_emb_hw=14, attn_impl="flex"):
+                 merge_kernel_size=(2, 2), init_pos_emb_hw=64, attn_impl="flex"):
         super().__init__()
         self.patch_embed = PatchEmbed(hidden_dim, 3, patch_size, init_pos_emb_hw)
         self.rope_2d = Rope2DPosEmb(Rope2DPosEmb.Config(dim=hidden_dim // num_heads))
@@ -170,7 +173,8 @@ class MoonViT(nn.Module):
             from torch.nn.attention.flex_attention import create_block_mask
             L = x.shape[0]
             block_mask = torch.compile(create_block_mask)(
-                get_vision_block_mask_mod(cu_seqlens), B=1, H=None, Q_LEN=L, KV_LEN=L
+                get_vision_block_mask_mod(cu_seqlens, L), B=1, H=None, Q_LEN=L, KV_LEN=L,
+                device=x.device,
             )
         for blk in self.blocks:
             x = blk(x, freqs_cis=freqs_cis, cu_seqlens=cu_seqlens, block_mask=block_mask)

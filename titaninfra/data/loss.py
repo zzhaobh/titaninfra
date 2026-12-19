@@ -89,8 +89,26 @@ class WeightedCELoss(_AuxLossMixin):
 
     def __init__(self, inner_loss_fn):
         self._inner = inner_loss_fn
+        from torchtitan.components.loss import ChunkedLossWrapper
 
-    def __call__(self, pred, labels, global_loss_token_counts=None, loss_weights=None, **loss_inputs):
+        self._chunked = isinstance(inner_loss_fn, ChunkedLossWrapper)
+        if self._chunked and not isinstance(inner_loss_fn.loss_fn, WeightedCELoss):
+            inner_loss_fn.loss_fn = WeightedCELoss(inner_loss_fn.loss_fn)
+
+    def __call__(
+        self, pred, labels, global_loss_token_counts=None, loss_weights=None, block_type_ids=None, **loss_inputs
+    ):
+        if self._chunked:
+            # Native inner backwards finish the head before the router graph joins decoder backward.
+            if loss_weights is not None:
+                loss_inputs["loss_weights"] = loss_weights
+            if block_type_ids is not None:
+                loss_inputs["block_type_ids"] = block_type_ids
+            ce, metrics = self._inner(pred, labels, global_loss_token_counts, **loss_inputs)
+            if self._aux_source is not None:
+                aux = self._aux_source.compute_microbatch_aux_loss()
+                ce = ce + _normalize_by_gvt(aux, global_loss_token_counts)
+            return ce, metrics
         if loss_weights is None:
             # Request the inner unnormalized sum so this wrapper can add aux
             # and perform normalization exactly once.
@@ -109,6 +127,10 @@ class WeightedCELoss(_AuxLossMixin):
         )
         valid_mask = (labels != -100).to(per_token.dtype)
         weighted = per_token * valid_mask * loss_weights
+        if block_type_ids is not None:
+            from titaninfra.data.block_metrics import observe
+
+            observe(block_type_ids,per_token,weighted,labels,loss_weights)
         loss_sum = self._add_aux(weighted.sum())
         return _normalize_by_gvt(loss_sum, global_loss_token_counts), {}
 

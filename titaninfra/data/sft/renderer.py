@@ -65,12 +65,15 @@ def render_prompt(
     """Render one RL rollout prompt as a ``RenderedPrompt``.
 
     Accepts the same SFTSample-shaped mapping as ``build_rl_prompt_ids``
-    (``messages`` plus optional ``system`` / ``tools``); the rollout case
-    (last message ``user``) is enforced loudly by the shared segment
-    builder. The returned ``token_ids`` are byte-identical to
+    (``messages`` plus optional ``system`` / ``tools``); the shared segment
+    builder accepts a user prompt or a single paired Qwen3 tool exchange
+    ending in a tool result. The returned ``token_ids`` are byte-identical to
     ``build_rl_prompt_ids(...)`` for the same inputs.
     """
-    segments, encoder_name, encoder = _rl_prompt_segments(sample_json, tokenizer, family, history=history)
+    options = {"max_length": max_length}
+    segments, encoder_name, encoder = _rl_prompt_segments(
+        sample_json, tokenizer, family, history=history, options=options
+    )
     stop_policy = _resolve_stop_policy(encoder, family)
 
     trailer = segments[-1].text if segments[-1].is_generation else None
@@ -90,7 +93,7 @@ def render_prompt(
         tokenizer_name=getattr(tokenizer, "name_or_path", None),
         tokenizer_revision=getattr(tokenizer, "revision", None),
         generation_trailer=trailer,
-        options={"max_length": max_length},
+        options={**options, "generation_start": len(encoded.input_ids)},
     )
     return RenderedPrompt(
         token_ids=encoded.input_ids,

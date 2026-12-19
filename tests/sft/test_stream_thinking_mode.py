@@ -7,9 +7,6 @@ thinking branch for a whole stream without editing the data.
 
 Priority (documented): StreamConfig > per-sample. None = fall through to
 per-sample / family default.
-
-streaming_dataset imports torchtitan, so this module skips on the macOS
-CPU box and runs on the GPU node.
 """
 
 from __future__ import annotations
@@ -18,10 +15,8 @@ import json
 
 import pytest
 
-pytest.importorskip("torchtitan", reason="streaming_dataset requires torchtitan")
-
-from titaninfra.config.data import StreamConfig  # noqa: E402
-from titaninfra.data.streaming_dataset import _make_messages_doc_iter  # noqa: E402
+from titaninfra.config.data import StreamConfig
+from titaninfra.data.native_documents import _make_messages_doc_iter
 
 # A sample with a thinking block so mode on/off changes the wire.
 _THINKING_SAMPLE = json.dumps(

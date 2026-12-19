@@ -60,7 +60,6 @@ class DataMetricsPlugin:
             per_stream_tokens[sid] = stream_tokens
             metrics[f"data/{sid}/tokens"] = float(stream_tokens)
 
-            # Compute epoch progress from stream_stats totals.
             total = self._stream_total_tokens.get(sid, 0)
             if total > 0:
                 metrics[f"data/{sid}/epoch_progress"] = stream_tokens / total

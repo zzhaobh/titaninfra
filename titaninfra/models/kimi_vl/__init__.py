@@ -19,8 +19,8 @@ MOONVIT_CONFIG = {
     "num_attention_heads": 16,  # head_dim=72, verified on GPU
     "intermediate_size": 4304,  # Verified on GPU
     "merge_kernel_size": (2, 2),
-    "init_pos_emb_height": 14,
-    "init_pos_emb_width": 14,
+    "init_pos_emb_height": 64,
+    "init_pos_emb_width": 64,
     "rope_max_height": 512,
     "rope_max_width": 512,
 }

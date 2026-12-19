@@ -237,6 +237,9 @@ def _render_tool_namespace(tools: tuple[dict, ...]) -> str:
 # Encoder
 # ---------------------------------------------------------------------------
 
+SUPPORTED_TYPE_OVERRIDES = frozenset({"thinking"})
+
+
 @register("gpt_oss")
 class GptOssEncoder:
     """Segment-first encoder for the OpenAI Harmony (GPT-OSS) chat format."""
@@ -431,7 +434,7 @@ def _promote_leading_system(sample: NormalizedSample) -> NormalizedSample:
             # Audit #10 (2026-06-06): only TextBlocks are promoted. Non-text
             # blocks in a leading system message would be silently dropped
             # here. The converter G1 validator (block x role matrix) already
-            # rejects them for MDS data, but guard the non-validated in-memory
+            # rejects them for validated data, but guard the non-validated in-memory
             # path (sft_utils etc.) with a warn so the drop is never silent.
             dropped = [
                 type(b).__name__ for b in nm.blocks

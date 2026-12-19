@@ -6,8 +6,10 @@
 规范表示，不仅承载文本，还承载推理、工具、图像、loss policy 和 history
 语义。
 
-本文完整描述当前公开的 Message IR、原生编码路径和 MDS 集成。函数签名也可
+本文完整描述当前公开的 Message IR、原生编码路径和 RecordV1 集成。函数签名也可
 在 API 参考文档中查阅。
+
+**Grain SFT/CPT**：完整文本对话使用 `data_type="messages"`、`family="qwen3"`、`tokenizer_name="qwen3"`、`pack_strategy="full_sample"`，保留聊天模板。要保留整条轨迹，请关闭分段截断。消息禁用 `hard_truncate` 和 `sentence_boundary`；未截断的 `no_pack` 轨迹超长会报错。适配器可读取图像，[Grain Trainer](training.md#grain-dcp) 不支持图像训练。
 
 ## 1. 范围与设计原则
 
@@ -18,7 +20,7 @@ Message 系统覆盖：
 - assistant loss mask，以及受支持的逐消息/逐 block 权重；
 - `thinking_intent`、history policy 和 turn 截断；
 - 原生 per-family 编码与能力检查；
-- MDS 转换、直接 tokenize、packing 和校验。
+- RecordV1 转换、直接 tokenize、packing 和校验。
 
 生产训练路径使用原生 Python encoder。Jinja 不作为训练渲染器，只在适用的
 测试路径中作为 oracle。原生 RL（GRPO/PPO）的 prompt 渲染——包括有界多轮
@@ -160,10 +162,7 @@ family。`compressed_turn_count` 记录摘要替代的历史轮数。
 
 ### Block weight 不是通用能力
 
-Block schema 中虽然存在 `weight`，但它不是原生训练路径的通用开关。只有
-目标 family 明确声明 per-block loss 支持时才能使用；否则 dispatch 会警告，
-encoder 可能忽略它。文档推荐的训练路径使用 message weight、
-`sft_mask_mode` 和受支持的 `type_overrides`。
+在 manual 模式下用 `message.weight` 控制整条消息。给助手设置 `block.weight` 前，请核对下方原生监督能力表。
 
 ## 4. Loss 与 mask 语义
 
@@ -190,14 +189,15 @@ message 契约要求权重位于 `[0, 1]`。
 
 ### `loss_config.type_overrides`
 
-Family encoder 可以应用 block 类型倍率，例如：
+Qwen3 的 `message_mask` 使用原生 `tokenize_sample` 校验思考参数、历史策略和编码能力。历史范围仅限制监督；样本的 `loss_config.type_overrides` 按键覆盖流级倍率，显式块权重优先。
+
+Qwen3 助手正文、思考正文及每个完整工具调用按生效消息权重乘块倍率。显式 `weight`（0–1）优先，否则使用 `type_overrides.text`、`.thinking` 或 `.tool_use`（默认 1，支持 3 等非负有限倍率）。`manual` 保留消息权重，`auto` 按角色解析。零权重屏蔽标签。思考协议标记与停符沿用消息权重；合并的同类正文块不能使用不同倍率。
+
+例如，Qwen3 的 `message.weight=0.5` 时，下例使工具调用的有效权重为 1.5。某个 `tool_use` 块显式设为 0 时，该次调用被屏蔽。工具结果始终屏蔽。
 
 ```json
-{"loss_config": {"type_overrides": {"thinking": 0.5, "tool_use": 0.0}}}
+{"loss_config": {"type_overrides": {"thinking": 0.5, "tool_use": 3.0}}}
 ```
-
-是否支持取决于 family。不能假设所有 block 类型或所有 family 都支持相同
-override。
 
 ### Labels 与 positions
 
@@ -215,7 +215,7 @@ BOS/EOS 作为文档边界。
 
 ## 5. Thinking intent
 
-```json
+```text
 {
   "thinking_intent": {"mode": "on", "effort": "high"},
   "messages": [...]
@@ -307,7 +307,7 @@ HF text、`reasoning_content`、`tool_calls` 和 `tool_call_id` 会转换为 ric
 blocks。反向转换保留普通 `thinking + text` 的顺序和内容，不会将其合并成
 单个 text block。
 
-这些函数只转换消息结构，不负责 tokenize 或写 MDS。
+这些函数只转换消息结构，不负责 tokenize 或写 RecordV1。
 
 ## 8. 原生 encoder family 与能力边界
 
@@ -323,7 +323,7 @@ blocks。反向转换保留普通 `thinking + text` 的顺序和内容，不会�
 | `deepseek_v4` | Y | — | Y | — | drop | `latest_reminder` | Y |
 | `gpt_oss` | Y | Y | Y | — | drop | — | Y |
 | `gemma4` | Y | Y | Y | — | drop | — | Y |
-| `kimi_vl` | — | — | — | — | drop | — | Y |
+| `kimi_vl` | — | — | — | — | drop | `system_prefix` | Y |
 | `inkling2_loop` | Y | Y | Y | Y | drop | — | — |
 
 [Inkling 2 Mini](training.md#inkling-2-mini) 在文本和图文 SFT 中使用原生消息编码。`mode="off"` 渲染 effort 0，默认值为 0.9。每个 assistant 轮次有一个受监督的 EOS，图片位置与填充不参与损失。网络固定循环三轮，与 effort 独立。
@@ -335,6 +335,30 @@ DeepSeek V4 和 Kimi-VL 均声明 `FEATURE_HISTORY_SUMMARY_BLOCK`，分别支持
 在 SFT dispatch 与 RL prompt 构造中归一化后校验策略能力。不支持的 block 产生结构化
 `capability_mismatch` 告警并裁剪；assistant 内容全部丢失时可抛 `EmptyAssistantError`。
 不支持的摘要操作会抛 `ValueError`。
+
+### 原生监督能力
+
+`titaninfra.data.sft.encoders` 中的 `supervision_types(family)` 返回两项声明。破折号表示没有可独立调整的类型。工具渲染与消息权重分别有自己的能力声明。
+
+| 原生编码器 | 类型默认倍率 | 助手显式 `block.weight` |
+|---|---|---|
+| `qwen3`, `inkling2_loop` | `text`, `thinking`, `tool_use` | `text`, `thinking`, `tool_use` |
+| `qwen3_5`, `gemma4`, `gpt_oss`, `deepseek_v4` | `thinking` | — |
+| `qwen2_5`, `llama3`, `deepseek_v3`, `kimi_vl` | — | — |
+
+`tokenize_sample` 对不支持的权重变更抛出 `ValueError`。建议省略不支持的键：中性倍率或与类型默认值相等的块权重可能只是冗余设置。倍率应为有限、非负的 float32 数值，显式权重范围为 [0, 1]。`MessageMaskConfig` 拒绝未知键和非有限值；`image`、`tool_result`、`history_summary` 只能设为零。
+
+Grain 的 Kimi 专用回复路径单独解析文本块，Thinking-2506 还可处理思考块。回复权重乘以显式块权重（包括零），未指定块权重时才乘类型默认倍率。表中 `kimi_vl` 一行适用于直接调用原生编码器。
+
+### 数据流与重放边界
+
+预训练使用文本目标，CPT 保留各流的训练目标。SFT 消息流由 `history_policy` 控制上下文。`message_mask.history_scope` 可选择监督全部助手回复（`all_assistant`）、最后一条用户消息之后的助手回复（`last_user_turn`）或最后一条助手回复（`last_assistant`）。单独改变监督范围会保留输入 token。
+
+`StreamConfig` 调用 `message_stream_options` 解析家族默认值。`tokenize_sample` 通过 `get_capabilities` 查询与 `get_encoder` 共用的注册表。上表列出编码器声明，使用时还需核对文档处理路径：
+
+- Grain 的 `kimi_vl_thinking_2506` 使用 manual 掩码。未指定 `message_mask` 和旧参数 `thinking_scale` 时，默认使用空的 `MessageMaskConfig`。显式 `auto` 或同时指定上述两种权重设置会被拒绝。仅接受一对用户与助手消息。助手按块提供 `text` 或依次提供 `thinking`、`text`，正文省略包裹标记。用 `message_mask.type_overrides.thinking` 调整思考倍率。
+- RL 的 `last_user_turn` 取最后一次采样的 `Turn.query_start`。以 `user` 角色包装纯文本观察时设 `EnvStep.user_query=False`，沿用查询边界并屏蔽观察本身。共享掩码定位最后一次查询时会跳过带 `user_query=False` 的用户消息。终止反馈不会改变此前监督。
+- `kimi_vl` 多轮纯文本掩码使用消息权重，文本类型倍率保持为 1。RL 可监督采样的助手 token，环境输入和工具结果保持屏蔽。解析出终止符仍需核实服务端是否保留了它。[严格回流 SFT](rl.md) 对照 Grain 核验行为策略原始 ID、实际保留的终止符、标签和有效权重。连续多轮要求 `EXTEND` 前缀精确匹配，初始历史助手显式设为零权重。回流拒绝 `length`、结构化工具块、媒体与压缩；Thinking-2506 仅支持单轮回流。
 
 ## 9. 运行时编码管线
 
@@ -377,7 +401,9 @@ segment 对齐截断，否则截断会明确失败。
 ### RL 提示与文档边界
 
 预训练文本绕过对话编码。CPT 的消息流沿用 SFT 规则。RL 复用归一化、路由、家族分段与组装，
-为以 user 结尾的提示设置生成边界。`titaninfra.data.sft.renderer.render_prompt` 返回
+为以 user 结尾的提示设置生成边界。Qwen3 也接受恰好三条消息的
+`user → assistant(tool_use) → tool(tool_result)`，要求唯一回执与调用 ID 匹配。
+`titaninfra.data.sft.renderer.render_prompt` 返回
 `RenderedPrompt`，包含 `token_ids`、`stop_policy`、`token_spans` 中的半开 `TokenSpan`
 区间，以及记录家族、encoder、renderer、可用 tokenizer 元数据、生成尾缀与选项的
 `RenderReceipt`。`FamilyMessageRenderer(tokenizer, family)` 提供 family-aware 渲染与 parser bridge；
@@ -397,6 +423,8 @@ channel framing 属 class-C formatting。仅 DeepSeek V4 接受
 分层；仅 Kimi 有真实 vLLM 0.33 stop-retention 证据，DeepSeek V4 的
 `retains_stop_token` 未知。
 
+`RenderReceipt.options` 记录 `max_length`、首个生成位置 `generation_start`、`prompt_end_role`（Qwen3 直接工具续写为 `tool`）和顶层系统指令存在标记 `has_system`。可选 `requested_thinking_intent` 记录归一化的 mode/effort 请求，实际效果由编码器决定。`history_window` 使用消息索引左闭右开区间，`history_policy` 记录保留数、摘要开关与各类型动作。复现时需配合原输入、系统指令和摘要模板。
+
 `EXTEND` 要求采到停止标记，且新提示精确以前一提示和采样结果开头。保留原始采样 IDs 和
 行为 logprobs，屏蔽环境增量。可选的消息压缩按 token 预算从最旧的完整交互开始删除。
 `HistoryWindow` 固定 `HistoryPolicy` 选中的交互区间，RL 检查摘要能力。`CompactionEvent` 记录替换区间与保留后缀。`FULL_RENDER` 开启新的轨迹 `Segment`，
@@ -412,47 +440,21 @@ channel framing 属 class-C formatting。仅 DeepSeek V4 接受
 - `TrajectoryTree` 在同一分支追加（`CLEAN`）、从父段分叉（`FORK`），或在显式 `max_realign_tokens` 预算内替换父段末次响应的后缀（`REALIGN`）。导出训练文档默认只监督一次共享前缀，独立采样得到的相同 token 仍分别计入。
 - 单轮 Kimi-VL 消息 GRPO 显式开启 `generator.image_inputs=True`（默认关闭；`max_turns=1`、`cp=1`、关闭专家回放）。RL 在文本编码前把 user 的 `ImageBlock` 转成带 SHA-256 的 RGB PNG 和网格占位符。vLLM 收到每图一个占位 token 和 `content_parts` 后展开；训练端 `KimiImageBatcher` 校验处理器网格与展开位置，视觉编码器和投影层冻结。该适配独立于 SFT encoder 的原生图像能力声明。
 
-## 10. MDS 转换
+## 10. RecordV1 导出
 
-`convert_messages_to_mds` 使用与运行时训练相同的原生 encoder 写入 rich
-messages，保证 token 统计与 loss mask 共用同一实现。
+Grain 直接读取原始 `messages`。如需校验消息结构并保存可移植副本，可导出到新目录：
 
-```python
-from titaninfra.data.converter import convert_messages_to_mds
-
-stats = convert_messages_to_mds(
-    source="/data/raw/sft.jsonl",
-    output="/data/mds/sft/train",
-    tokenizer_path="/models/Qwen3-8B",
-    tokenizer_name="qwen3",
-    family="qwen3",
-    messages_key="messages",
-    num_shards=16,
-    overwrite=True,
-)
+```bash
+python -m titaninfra.data.grain_cli convert chat.jsonl chat-bundle --dst-format parquet --check-messages --stream-id chat
+python -m titaninfra.data.grain_cli inspect chat-bundle --baseline chat.jsonl --baseline-stream-id chat
 ```
 
-必填参数为 `source`、`output`、`tokenizer_path` 和 `family`。
-`tokenizer_name` 应显式设置为与 `StreamConfig.tokenizer_name` 一致。
-
-MDS 列：
-
-| 列 | 内容 |
-|---|---|
-| `messages` | JSON 消息负载 |
-| `stream_id` | 数据流 ID |
-| `token_count` | 原生 token 数 |
-| `loss_config` | 序列化 loss 覆盖 |
-| `system` | 序列化 system prompt |
-| `tools` | 序列化工具声明 |
-
-返回字典包含 sample/token/shard 统计，同样的数据写入
-`stream_stats.json`，供调度使用。
+预检要求 `messages` 非空且结构兼容 Qwen3。训练时由原生编码器编码并生成损失掩码。详见 [RecordV1 API](api.md#grain-cli-and-recordv1-api)。
 
 ## 11. 直接 tokenize_sample API
 
 ```python
-tokenize_sample(
+def tokenize_sample(
     sample_json,
     tokenizer,
     family,
@@ -466,7 +468,7 @@ tokenize_sample(
     resolution_policy=None,
     spatial_merge_size=None,
     decoded_images=None,
-) -> EncodedSample
+) -> EncodedSample: ...
 ```
 
 `sample_json` 是原始字典，不是已解码的 `SFTSample` 对象。需要直接 tokenize
@@ -482,8 +484,7 @@ tokenize_sample(
 - 裁剪后所有 assistant 内容为空时抛出 `EmptyAssistantError`；
 - 非法 tool ID 配对会失败；
 - 未显式启用 segment 对齐截断时，超长 segment 会失败；
-- 首个 segment 超过 `max_length` 时抛出 `TruncatedToEmptyError`，由 streaming
-  调用方警告并跳过。
+- 首个 segment 超过 `max_length` 时抛出 `TruncatedToEmptyError`。
 
 不要通过在原生管线之外渲染字符串绕过这些检查。
 
@@ -550,7 +551,7 @@ tokenize_sample(
 - 新能力必须显式声明，并为每种行为添加测试。
 - 按 token position 保持 `input_ids`、`labels`、`positions` 和可选
   `loss_weights` 对齐。
-- 保证转换时统计与运行时原生编码一致。
+- 使用训练分词器核对原生编码与监督掩码。
 - 跨环境比较行为时，固定同一 TitanInfra 和 TorchTitan revision。
 
 更多使用说明见数据格式、API 参考和训练 recipe 文档。
@@ -558,3 +559,24 @@ tokenize_sample(
 ### Kimi-VL 图文会话
 
 `image_inputs=True` 支持 Kimi-VL-A3B GRPO 的 1–8 轮消息，要求 `cp=1`，关闭专家回放与压缩。每轮按序提交全部图片。EXTEND 核对原始采样前缀和历史图片身份，仅训练助手采样位置。可选异步 `score_session(session_id, policy_version)` 在关闭前返回模型不可见的 `SessionScore`。`require_session_score=True` 时缺失回执会排除轨迹；身份、轮数错配或分数非有限值也会排除轨迹。
+
+`user_query` 仅允许在 `user` 消息上填写 JSON 布尔值。省略或 `true` 开始新查询；`false` 表示观察，保留其上下文且不移动默认历史或 `last_user_turn` 的边界。观察本身屏蔽，前序动作和最终回答仍在监督范围内。结构化往返保留显式布尔值，缺省时省略该键。
+
+Qwen3 严格回流：`verified_sft_record` 支持单次用户提问、助手工具调用、配对工具结果、可选的 `Observation:` 环境观察、助手文本回复（可含显式思考）。使用 manual SFT 和相同的 `MessageMaskConfig`，仅允许覆盖 `tool_use` 倍率。LocalToolEnv 五消息形式要求两轮 `query_start=0` 且 EXTEND 提示逐 ID 一致；保存的 user 观察必须带 `user_query=false`，始终屏蔽。Grain 按四条或五条消息重新编码，屏蔽首次 stop 后的换行，去除末尾分隔换行，普通回答省去模板注入的空思考包络。两轮 `rl_replay` 证据须与原消息一起保留。
+
+## 共享提示的偏好编码
+
+传入包含共享 messages、system、tools 和 thinking_intent 的 SFTSample 或字典，再传入两组 Message 序列。Qwen3 与 Inkling Mini 支持文本和顺序配对的工具交互。返回的起点为未移位提示长度；两支 EncodedSample 使用 manual 权重，提示历史和工具回执均屏蔽。前缀漂移、两支输入或有效监督 token 序列相同（包括仅工具回执或屏蔽内容不同）、任一分支缺少正权重的助手内容或工具调用或超长时整对拒绝。
+
+```python
+from transformers import AutoTokenizer
+from titaninfra.data.sft.preference import tokenize_preference
+
+tok = AutoTokenizer.from_pretrained("tests/fixtures/tokenizers/qwen3", local_files_only=True)
+prompt = {"messages": [{"role": "user", "content": "2+2?"}]}
+start, chosen, rejected = tokenize_preference(
+    prompt, [{"role": "assistant", "content": "4", "weight": 0.5}],
+    [{"role": "assistant", "content": "3"}], tok, "qwen3", max_length=256,
+)
+assert chosen.input_ids[:start] == rejected.input_ids[:start]
+```

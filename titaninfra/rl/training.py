@@ -225,7 +225,84 @@ def rollout_to_training_sample(
     return _pack_training_sample(rollout, advantage, group_index, rollout_index)
 
 
+@dataclass(kw_only=True, slots=True)
+class WeightedTrainingSample(TrainingSample):
+    loss_weight: np.ndarray | None
+    block_ids: np.ndarray | None = None
+
+
+def _message_weight(completion: Completion, *, resolved=False) -> float:
+    from collections.abc import Mapping
+
+    from titaninfra.config.message_mask import block_multiplier
+
+    message = completion.message
+    if message.get("role", "assistant") != "assistant":
+        raise ValueError("only assistant actions can receive policy gradients")
+    weight = message.get("weight", 1.0)
+    if type(weight) not in (int, float) or not 0 <= weight <= 1:
+        raise ValueError("assistant message.weight must be a finite number in [0, 1]")
+    for source in (message, message.get("loss_config"), message.get("loss")):
+        if isinstance(source, Mapping) and (
+            source.get("thinking_scale", 1) != 1
+            or any(v != 1 for v in (source.get("type_overrides") or {}).values())
+        ):
+            raise ValueError("thinking/type weights require sampled token spans")
+    for key in ("blocks", "content"):
+        blocks = message.get(key)
+        if isinstance(blocks, (list, tuple)):
+            for block in blocks:
+                scale = block.get("weight") if isinstance(block, Mapping) else getattr(block, "weight", None)
+                tag = block.get("type") if isinstance(block, Mapping) else type(block).__name__
+                if tag in ("tool_result", "ToolResultBlock", "image", "ImageBlock",
+                           "history_summary", "HistorySummaryBlock"):
+                    raise ValueError("external blocks cannot receive policy gradients")
+                if block_multiplier(tag, scale) != 1 and not resolved:
+                    raise ValueError("block weight requires sampled token spans")
+    return float(weight)
+
+
+def _supervise(sample: TrainingSample, rollout: Rollout) -> TrainingSample:
+    weights = [_message_weight(turn.completion, resolved=bool(turn.token_scales)) for turn in rollout.turns]
+    ids = None
+    if any(t.block_spans for t in rollout.turns) and not isinstance(sample, ExpertReplayTrainingSample):
+        from titaninfra.rl.diagnostics.blocks import KINDS
+
+        ids = np.zeros(len(sample.token_ids), dtype=np.uint8)
+        for t in rollout.turns:
+            start = len(t.prompt_token_ids)
+            for lo, hi, tag in t.block_spans:
+                ids[start + lo:start + hi] = KINDS.index(tag)
+    if all(w == 1 for w in weights) and not any(turn.token_scales for turn in rollout.turns):
+        if ids is None:
+            return sample
+        from dataclasses import fields
+
+        return WeightedTrainingSample(**{f.name: getattr(sample, f.name) for f in fields(sample)},
+                                      loss_weight=None, block_ids=ids)
+    if isinstance(sample, ExpertReplayTrainingSample):
+        raise ValueError("message weights require the text policy batcher without expert replay")
+    from dataclasses import fields
+
+    scales = np.zeros_like(sample.advantage, dtype=np.float32)
+    for turn, weight in zip(rollout.turns, weights, strict=True):
+        start = len(turn.prompt_token_ids)
+        scales[start : start + len(turn.completion.token_ids)] = np.asarray(turn.token_scales or 1.0) * weight
+    scales[~sample.loss_mask] = 0
+    sample.loss_mask[:] &= scales > 0
+    return WeightedTrainingSample(
+        **{f.name: getattr(sample, f.name) for f in fields(sample)}, loss_weight=scales, block_ids=ids
+    )
+
+
 def _pack_training_sample(
+    rollout: Rollout, advantage: float, group_index: int, rollout_index: int
+) -> TrainingSample:
+    sample = _pack_unweighted_sample(rollout, advantage, group_index, rollout_index)
+    return _supervise(sample, rollout)
+
+
+def _pack_unweighted_sample(
     rollout: Rollout, advantage: float, group_index: int, rollout_index: int
 ) -> TrainingSample:
     """Pack a verified trajectory or one of its independent segments."""
@@ -610,6 +687,8 @@ def rollout_to_actor_critic_training_sample(
     pre-pass and training forward replay the identical routing rows, while a
     rollout without them keeps the plain :class:`ActorCriticTrainingSample`.
     """
+    if any(turn.token_scales or _message_weight(turn.completion) != 1 for turn in rollout.turns):
+        raise ValueError("GAE requires independent temporal and critic masks for message weights")
     base = rollout_to_training_sample(
         rollout, 0.0, group_index=group_index, rollout_index=rollout_index
     )

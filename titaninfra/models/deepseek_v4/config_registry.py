@@ -507,7 +507,7 @@ def _debugmodel(
         dim=256,
         n_layers=6,
         n_dense_layers=1,
-        # vocab matches the qwen3 tokenizer used for GPU test MDS (avoids embed
+        # vocab matches the qwen3 tokenizer used for GPU test data (avoids embed
         # OOB → SIGABRT when the debugmodel trains on real tokenized data; see
         # memory project_debugmodel_vocab_mismatch_sigabrt).
         vocab_size=151936,

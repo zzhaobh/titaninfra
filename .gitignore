@@ -57,8 +57,8 @@ tmp/
 temp/
 *.tmp
 
-# MDS 生成数据（在 GPU 节点用 gen_test_mds.py / convert_sft_to_mds.py 生成）
-# 根 data/ 整目录忽略（公开测试的 MDS scratch）；internal/data/ 同样整目录忽略：
+# 本地数据 scratch 与内部数据集目录：
+# 根 data/ 整目录忽略；internal/data/ 同样整目录忽略：
 # 已跟踪的源 JSONL 不受影响，但新增源文件必须显式 `git add -f internal/data/...`
 # 才会入库（这是刻意门槛，防止生成物误入库；不要放宽本规则）。
 data/**/mds/

@@ -1,6 +1,6 @@
 """Regression test for causal shift alignment between labels and loss_weights.
 
-Bug (2026-05-16): streaming_dataset.py used loss_weights[:-1] (input side)
+Bug (2026-05-16): the legacy loader used loss_weights[:-1] (input side)
 instead of loss_weights[1:] (target side). This caused loss_weights to be
 misaligned with labels by one token when thinking_scale was active. The bug
 was masked by WeightedCELoss's valid_mask but boundary tokens got wrong
@@ -8,7 +8,7 @@ gradient magnitude.
 
 This test constructs PackedSample with known loss_weights (simulating
 thinking_scale), applies the same causal shift logic as
-StreamingTextDataLoader, and verifies the invariant:
+GrainPacker.materialize, and verifies the invariant:
   wherever labels == IGNORE_INDEX in valid (non-padding) region,
   loss_weights must be 0.0.
 """
@@ -21,7 +21,7 @@ IGNORE_INDEX = -100
 
 
 def apply_causal_shift(packed_sample: PackedSample, seq_len: int, pad_id: int = 0):
-    """Replicate the causal shift logic from StreamingTextDataLoader._iter_single."""
+    """Replicate the causal shift logic from GrainPacker.materialize."""
     input_ids = packed_sample.input_ids[:-1]
     labels = packed_sample.labels[1:]
     pos = packed_sample.positions[:-1] if packed_sample.positions is not None else None

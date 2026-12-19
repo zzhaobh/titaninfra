@@ -765,6 +765,11 @@ def _build_training_sample_group(group: RolloutGroup, algorithm: Any, group_inde
             rollout, advantages[index], group_index=group_index, rollout_index=index
         )
     ]
+    from titaninfra.rl.training import WeightedTrainingSample
+
+    if any(isinstance(s, WeightedTrainingSample) and s.loss_weight is not None for s in samples):
+        if algorithm.name not in ("grpo", "ppo") or algorithm.expert_replay.enabled:
+            raise ValueError("message weights require GRPO or PPO batch_mean without expert replay")
     return TrainingSampleGroup(group_id=group_index, training_samples=samples, metrics=[])
 
 
@@ -799,7 +804,10 @@ def _default_loss_config(algorithm: Any, *, global_vocab_size: int) -> Any:
             global_vocab_size=global_vocab_size,
         )
     else:
-        loss = GRPOLoss.Config(
+        from titaninfra.rl.services.supervision import MessageGRPOLoss
+
+        policy = GRPOLoss if _gae_critic(algorithm) is not None else MessageGRPOLoss
+        loss = policy.Config(
             clip_eps=algorithm.clip_epsilon,
             global_vocab_size=global_vocab_size,
         )
@@ -1256,9 +1264,8 @@ def _default_batcher_factory(**kwargs: Any) -> Any:
     Both markers together (gae x R3, Task 5) construct the
     ``ActorCriticExpertReplayBatcher``, which packs the value fields AND the
     routing rows into one microbatch. Without either the config is the plain
-    upstream ``Batcher.Config`` with the exact legacy kwargs.
+    message-aware Batcher with the same construction arguments.
     """
-    from torchtitan.rl.trainer.batcher import Batcher
 
     kwargs = dict(kwargs)
     rdma_min_tensor_bytes = kwargs.pop("rdma_min_tensor_bytes")
@@ -1289,7 +1296,9 @@ def _default_batcher_factory(**kwargs: Any) -> Any:
         config = VisionBatcher.Config(rdma_min_tensor_bytes=None, hf_assets_path=hf_assets_path,
                                       family=kwargs.pop('image_family', 'kimi_vl'))
     elif expert_replay is None:
-        config = Batcher.Config(rdma_min_tensor_bytes=None)
+        from titaninfra.rl.services.supervision import MessageBatcher
+
+        config = MessageBatcher.Config(rdma_min_tensor_bytes=None)
     else:
         from titaninfra.rl.expert_replay.batcher import ExpertReplayBatcher
 
@@ -1746,6 +1755,14 @@ class TrainerService:
                 )
                 metrics.update(correction)
                 nonfinite.extend(key for key, value in correction.items() if value is None)
+            if self._config.diagnostics.block_metrics:
+                from titaninfra.rl.diagnostics.blocks import policy_counts
+
+                metrics.update(policy_counts(microbatch_groups))
+                metrics["block_dp_rank"] = dp_rank
+            counts = batch.global_loss_token_counts
+            if hasattr(counts, "numel") and counts.flatten()[0].item() == 0:
+                raise TrainerStateError("zero supervised tokens: refusing optimizer step; check rollout.message_mask")
             compute_start = time.monotonic()
             with phase("trainer.forward_backward", policy_version=expected_version,
                        microbatch_count=sum(map(len, microbatch_groups))):

@@ -277,10 +277,21 @@ class Turn:
     bridge_action: BridgeAction | str | None = None
     compaction_event: CompactionEvent | None = None
     images: tuple[RenderedImage, ...] = ()
+    message_mask_json: str | None = None
+    token_scales: tuple[float, ...] = ()
+    block_spans: tuple[tuple[int, int, str], ...] = ()
+    query_start: int | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.completion, Completion):
             raise ValueError(f"completion must be a Completion, got {type(self.completion).__name__}")
+        object.__setattr__(self, "token_scales", tuple(self.token_scales))
+        object.__setattr__(self, "block_spans", tuple(tuple(span) for span in self.block_spans))
+        if self.token_scales and (len(self.token_scales) != len(self.completion.token_ids)
+                                  or any(not math.isfinite(w) or w < 0 for w in self.token_scales)):
+            raise ValueError("token_scales must align with sampled ids and be finite and nonnegative")
+        if self.query_start is not None:
+            _require_nonnegative_int(self.query_start, "query_start")
         prompt_token_ids = tuple(self.prompt_token_ids)
         for token_id in prompt_token_ids:
             if isinstance(token_id, bool) or not isinstance(token_id, int):
@@ -409,6 +420,8 @@ class Rollout:
     turns: tuple[Turn, ...]
     reward: RubricOutput | None = None
     environment_score: SessionScore | None = field(default=None, kw_only=True)
+    block_observed: bool = field(default=False, kw_only=True)
+    tool_events: tuple[str, ...] | None = field(default=None, kw_only=True)
 
     @property
     def segments(self) -> tuple[Segment, ...]:

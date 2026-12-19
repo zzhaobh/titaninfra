@@ -5,9 +5,8 @@ re-renders each batch sample through HF ``apply_chat_template`` and asserts
 that titaninfra's encoded ``input_ids`` match token-for-token within the
 comparable prefix. Used to catch template / chat-template drift early.
 
-Lives in its own module (not ``_jinja_renderer``) so that ``streaming_dataset``
-can import it without coupling the runtime hot path to the legacy Jinja
-renderer that is slated for deletion in Phase 2.
+Lives in its own module so document iterators can import it without coupling
+the runtime hot path to the legacy Jinja renderer.
 """
 
 from __future__ import annotations
@@ -24,9 +23,8 @@ def validate_hf_alignment(
 ) -> None:
     """Verify titaninfra input_ids match HF apply_chat_template token-for-token.
 
-    Accepts raw messages (same format as streaming_dataset passes through
-    the encoder). Internally normalizes to HF format before calling
-    apply_chat_template.
+    Accepts raw messages (same format passed through the encoder).
+    Internally normalizes to HF format before calling apply_chat_template.
 
     Raises AssertionError on any token mismatch within the comparable prefix.
     Handles both list and BatchEncoding return types from apply_chat_template.

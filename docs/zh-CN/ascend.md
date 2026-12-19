@@ -3,7 +3,7 @@
 本指南使用一台 Linux x86_64 主机上的两张昇腾 NPU 卡，以 BF16 和 FSDP 训练
 `kimi_k2_7/debugmodel` 两步。[示例](../assets/ascend/smoke.py)在本地生成分词器和
 64 条合成文本，用随机初始化的 36,651,776 个参数进行训练，无需下载模型权重。
-本次只验证了已有环境中的单机纯文本预训练，尚未从空环境完整复装，也未验证完整 Kimi-VL-A3B、图像输入、跨机训练或性能。
+数据侧通过 Grain 直接读取本地 JSONL。尚未从空环境完整复装，也未验证完整 Kimi-VL-A3B、图像输入、跨机训练或性能。
 
 **先确认版本。** 本次验证使用以下组合。两个上游源码补丁都需要应用。
 TorchTitan-NPU 的[官方安装指南](https://github.com/cann-framework/torchtitan-npu/blob/2d82a1d7e5aca82f7b1bedbf835f685e3913bc7a/docs/user-guides/installation.md)
@@ -15,6 +15,10 @@ TorchTitan-NPU 的[官方安装指南](https://github.com/cann-framework/torchti
 | Python 包 | torch 2.15.0+cpu，torch-npu 2.15.0rc1，torchvision 0.29.2+cpu |
 | TorchTitan | `3f967b10` 加 [HCCL 指标归约补丁](../assets/ascend/torchtitan.patch) |
 | TorchTitan-NPU | `2d82a1d7` 加 [接口兼容补丁](../assets/ascend/torchtitan-npu.patch) |
+
+默认使用 Grain 读取 `data.jsonl` 和本地 2048 词的 WordLevel 分词器。仅此双卡 Kimi 调试布局允许该 RoPE override。CPU/Gloo 已验证两步输入提交和 TorchTitan 配置构造，Grain 的 NPU 训练与断点生成仍待硬件验收。
+
+纯文本 FULL 断点保留模型声明且已整体冻结的 `vision_encoder` 权重，优化器参数组必须排除这些参数。Grain 纯文本 AdamW 在 PP=TP=CP=EP=1 时可用 `freeze_params=["vision_encoder"]` 在构造优化器前冻结已声明的模块。CPU 测试覆盖此优化器接点。
 
 ## 1. 准备隔离环境
 
@@ -62,7 +66,6 @@ fetch_source cann-framework/torchtitan-npu 2d82a1d7e5aca82f7b1bedbf835f685e3913b
 fetch_source meta-pytorch/attention-gym 755691f3fe5da772a6e4023ea08bbb4db8173b49 gym
 fetch_source meta-pytorch/remat 6c05e8d8d6895a60dcc02674af0774b28155b5af remat
 fetch_source meta-pytorch/torch_checkpointing 5c45dc320441d62feb319ed752cdab982bef843c ckpt
-fetch_source mosaicml/streaming 1381ca1213fc95b6573efb44e5ec9f85c765ce1c streaming
 
 git -C "$ASCEND_WORK/tt" apply "$TI_ROOT/docs/assets/ascend/torchtitan.patch"
 git -C "$ASCEND_WORK/npu" apply "$TI_ROOT/docs/assets/ascend/torchtitan-npu.patch"
@@ -76,7 +79,7 @@ git -C "$ASCEND_WORK/npu" apply "$TI_ROOT/docs/assets/ascend/torchtitan-npu.patc
 
 ```bash
 source "$ASCEND_WORK/venv/bin/activate"
-export PYTHONPATH="$TI_ROOT:$ASCEND_WORK/tt:$ASCEND_WORK/npu:$ASCEND_WORK/gym:$ASCEND_WORK/remat:$ASCEND_WORK/ckpt:$ASCEND_WORK/streaming${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="$TI_ROOT:$ASCEND_WORK/tt:$ASCEND_WORK/npu:$ASCEND_WORK/gym:$ASCEND_WORK/remat:$ASCEND_WORK/ckpt${PYTHONPATH:+:$PYTHONPATH}"
 export ASCEND_RT_VISIBLE_DEVICES=0,1
 python - <<'PY'
 import torch, torch_npu, torchtitan, torchtitan_npu

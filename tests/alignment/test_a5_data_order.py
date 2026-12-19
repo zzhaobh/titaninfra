@@ -1,97 +1,59 @@
-"""Unit tests for a5 data order."""
+"""A5: check shuffled document order across independent Grain loaders."""
 
-import os
+import json
+from contextlib import closing
 
 import pytest
+import torch
 
-pytestmark = [
-    pytest.mark.skipif(
-        not os.environ.get("CUDA_VISIBLE_DEVICES") and not os.path.exists("/dev/nvidia0"),
-        reason="A5 需要 GPU 环境 + MDS 数据集",
-    ),
-    pytest.mark.xdist_group("a5_shared_mds_dataloader"),
-]
+from tests.test_grain_loader import config
+from titaninfra.config.data import StreamConfig
 
 
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-AIME_TRAIN = os.path.join(REPO_ROOT, "data/aime/mds/train")
-TOKENIZER_PATH = os.environ.get(
-    "TOKENIZER_PATH",
-    os.path.join(REPO_ROOT, "tests/fixtures/tokenizers/qwen3"),
-)
-
-
-def _has_mds_data():
-    return os.path.isdir(AIME_TRAIN) and os.path.exists(
-        os.path.join(AIME_TRAIN, "index.json")
+@pytest.fixture
+def stream(tmp_path):
+    path = tmp_path / "order.jsonl"
+    with path.open("w", encoding="utf-8") as out:
+        for i in range(20):
+            text = chr(65 + i) + "ab" * 256
+            print(json.dumps({"text": text}), file=out)
+    return StreamConfig(
+        local=str(path), stream_id="order", tokenizer_name="test", add_bos_eos=False, pack_strategy="hard_truncate"
     )
 
 
-@pytest.mark.skipif(not _has_mds_data(), reason="MDS 数据不存在")
+def _batches(stream, seed):
+    cfg = config(stream, seed=seed, shuffle=True, steps=10, global_batch_size=2)
+    batches = []
+    seen = []
+    with closing(
+        cfg.build(dp_world_size=1, dp_rank=0, tokenizer=None, max_context_length=512, num_tokens_per_microbatch=1024)
+    ) as loader:
+        it = iter(loader)
+        for step in range(10):
+            update = loader.prepare_step()
+            assert update.step == step and update.gas == 1
+            assert update.global_input_tokens == update.global_loss_tokens == 1024
+            batch = next(it)
+            assert not batch.padding_mask.any() and int(batch.loss_token_counts) == 1024
+            assert batch.positions.equal(torch.arange(512).repeat(2))
+            inputs = batch.input.view(2, 512).tolist()
+            labels = batch.labels.view(2, 512).tolist()
+            for x, y in zip(inputs, labels, strict=True):
+                seen.append(x[0])
+                assert x[1:] == y[:-1] and y == [97, 98] * 256
+            batches.append((inputs, labels))
+            loader.commit(step)
+            assert loader.index == step + 1
+    assert sorted(seen) == list(range(65, 85))
+    return batches
+
+
 class TestA5DataOrder:
-    """Tests for test a5 data order."""
+    def test_deterministic_with_same_seed(self, stream):
+        assert _batches(stream, 42) == _batches(stream, 42)
 
-    def _build_dataloader(self, seed: int = 42, num_batches: int = 10):
-        """Build dataloader."""
-        from torchtitan.components.tokenizer import HuggingFaceTokenizer
-
-        from titaninfra.config.data import StreamConfig
-        from titaninfra.data.streaming_dataset import StreamingTextDataLoader
-
-        stream = StreamConfig(
-            tokenizer_name="qwen3",
-            local=AIME_TRAIN,
-            data_type="text",
-            epoch_size_margin=2.0,
-        )
-
-        config = StreamingTextDataLoader.Config(
-            streams=[stream],
-            shuffle_seed=seed,
-            shuffle=True,
-            num_workers=0,
-            repeat=False,
-        )
-
-        tokenizer = HuggingFaceTokenizer(tokenizer_path=TOKENIZER_PATH)
-
-        loader = StreamingTextDataLoader(
-            config,
-            dp_world_size=1,
-            dp_rank=0,
-            tokenizer=tokenizer,
-            max_context_length=512,
-            num_tokens_per_microbatch=512 * 2,
-        )
-
-        batches = []
-        for i, batch in enumerate(loader):
-            if i >= num_batches:
-                break
-            # titaninfra/data/streaming_dataset.py::_FlatTokenCollator）。
-            batches.append((batch.input.tolist(), batch.labels.tolist()))
-        return batches
-
-    def test_deterministic_with_same_seed(self):
-        """Verify deterministic with same seed."""
-        batches_1 = self._build_dataloader(seed=42, num_batches=10)
-        batches_2 = self._build_dataloader(seed=42, num_batches=10)
-
-        assert len(batches_1) == len(batches_2) == 10
-
-        for i, (b1, b2) in enumerate(zip(batches_1, batches_2, strict=False)):
-            assert b1[0] == b2[0], f"batch {i} input_ids 不一致"
-            assert b1[1] == b2[1], f"batch {i} labels 不一致"
-
-    def test_different_seed_different_order(self):
-        """Verify different seed different order."""
-        batches_42 = self._build_dataloader(seed=42, num_batches=5)
-        batches_99 = self._build_dataloader(seed=99, num_batches=5)
-
-        any_different = False
-        for b42, b99 in zip(batches_42, batches_99, strict=False):
-            if b42[0] != b99[0]:
-                any_different = True
-                break
-
-        assert any_different, "不同 seed 应产生不同数据顺序"
+    def test_different_seed_different_order(self, stream):
+        first = _batches(stream, 42)
+        second = _batches(stream, 99)
+        assert any(a[0] != b[0] for a, b in zip(first[:5], second[:5], strict=True))

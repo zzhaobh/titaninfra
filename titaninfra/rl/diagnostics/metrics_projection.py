@@ -85,6 +85,9 @@ SYSTEM_AXIS = "system/sample_time"
 NAMESPACE_AXIS = {
     "train/": TRAINER_AXIS,
     "critic/": TRAINER_AXIS,
+    "rl_block_tokens/": TRAINER_AXIS,
+    "tools/": STEP_AXIS,
+    "agent/": STEP_AXIS,
     "reward/": STEP_AXIS,
     "admission/": STEP_AXIS,
     "rollout/": STEP_AXIS,
@@ -332,6 +335,26 @@ def train_scalars(training_metrics: Mapping[str, Any]) -> dict[str, Any]:
                 diagnostics["train/ulp_ratio_mean"] = diagnostics.pop("train/ratio_mean")
             scalars.update(diagnostics)
             continue
+        if key.startswith("rl_block_tokens/"):
+            if key in rank_local:
+                missing += 1
+            else:
+                values = value if isinstance(value, list) else [value]
+                if values and all(_finite_or_none(v) is not None for v in values):
+                    ranks = training_metrics.get("block_dp_rank")
+                    if isinstance(ranks, list):
+                        if len(ranks) != len(values) or "block_dp_rank" in rank_local:
+                            missing += 1
+                            continue
+                        by_dp = dict(zip(ranks, values, strict=True))
+                        if any(by_dp[r] != v for r, v in zip(ranks, values, strict=True)):
+                            missing += 1
+                            continue
+                        values = by_dp.values()
+                    scalars[key] = sum(values)
+                else:
+                    nonfinite += 1
+            continue
         exported = TRAIN_SCALAR_MAP.get(key)
         if exported is None and key.startswith(_LR_PREFIX):
             exported = _LR_EXPORT_PREFIX + key[len(_LR_PREFIX) :]
@@ -400,6 +423,7 @@ def rollout_scalars(
     than fabricating zeros. Empty token statistics (no turns) are omitted.
     """
     scalars: dict[str, int | float] = {}
+    scalars.update(rollout_metrics.get("block_metrics", {}))
     for source, exported in (("num_groups", "rollout/num_groups"), ("num_rollouts", "rollout/num_rollouts")):
         value = rollout_metrics.get(source)
         if value is not None:

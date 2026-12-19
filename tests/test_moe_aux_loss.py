@@ -1,4 +1,5 @@
 """Tests for MoE auxiliary-loss load balancing (spec 2026-06-09)."""
+
 from __future__ import annotations
 
 from tests.conftest import make_test_model_config
@@ -178,7 +179,72 @@ class TestLossFnAux:
         out, _ = loss_fn(pred, labels)
         assert torch.isclose(out, torch.tensor(5.0))
 
+
 class TestPlugin:
+    def test_chunked_aux(self):
+        import copy
+        from unittest.mock import patch
+
+        import torch
+        from torchtitan.components.loss import ChunkedLossWrapper, CrossEntropyLoss
+
+        from titaninfra.config.train import BlockMetricsConfig
+        from titaninfra.data.block_metrics import BlockWindow
+        from titaninfra.data.loss import WeightedCELoss
+        from titaninfra.monitoring.moe_aux_loss import MoEAuxLossPlugin
+
+        torch.manual_seed(23)
+        labels = torch.tensor([-100] * 8 + [0, 1, 2, 3, 1, 2, 3, 0])
+        weights = torch.tensor([0.0] * 8 + [1.0, 0.25, 2.0, 1.0] * 2)
+        denom = torch.tensor(37)
+        base = self._make_fake_model(1, 4, 4, 2)
+        head = torch.nn.Linear(4, 5, bias=False)
+        inputs = torch.randn(16, 4)
+
+        def execute(chunks, weighted):
+            router = copy.deepcopy(base)
+            projection = copy.deepcopy(head)
+            plugin = MoEAuxLossPlugin(model_parts=[router], coeff=0.13, aux_scope="global")
+            plugin.set_step_scale(gvt=37.0, gas=2)
+            plugin._f_global[0].copy_(torch.tensor([0.7, 0.1, 0.1, 0.1]))
+            x = inputs.clone().requires_grad_()
+            hidden = x.tanh()
+            router(hidden)
+            kwargs = dict(loss_weights=weights, block_type_ids=labels.ne(-100).byte()) if weighted else {}
+            window = BlockWindow(BlockMetricsConfig(enabled=True))
+            if chunks:
+                native = ChunkedLossWrapper.Config(num_chunks=chunks, loss_fn=CrossEntropyLoss.Config()).build()
+                native.set_lm_head(projection)
+                loss_fn = WeightedCELoss(native)
+                loss_fn.set_aux_loss_source(plugin)
+                with (
+                    patch.object(
+                        plugin, "compute_microbatch_aux_loss", wraps=plugin.compute_microbatch_aux_loss
+                    ) as compute,
+                    window.capture(),
+                ):
+                    value, _ = loss_fn(hidden, labels, denom, **kwargs)
+                    compute.assert_called_once_with()
+                assert x.grad is None and router.layers["0"].moe.gate.weight.grad is None
+            else:
+                ce = torch.nn.functional.cross_entropy(projection(hidden), labels, reduction="none")
+                value = ((ce * weights if weighted else ce).sum() + plugin.compute_microbatch_aux_loss()) / denom
+            value.backward()
+            gate = router.layers["0"].moe.gate.weight.grad
+            assert gate.abs().sum() > 0
+            plugin.remove_hooks()
+            if weighted and chunks:
+                stats = window.flush()
+                assert stats["tokens_block/text"] == 8
+                expected_ce = torch.nn.functional.cross_entropy(head(inputs.tanh()), labels, reduction="sum")
+                torch.testing.assert_close(torch.tensor(stats["loss_block/text"]), expected_ce.detach() / 8)
+            return value.detach(), x.grad, projection.weight.grad, gate
+
+        for weighted in (True, False):
+            expected = execute(0, weighted)
+            for chunks in (1, 2, 8):
+                torch.testing.assert_close(execute(chunks, weighted), expected)
+
     def _make_fake_model(self, n_layers, n_experts, dim, top_k, device="cpu"):
         import torch
         from torch import nn

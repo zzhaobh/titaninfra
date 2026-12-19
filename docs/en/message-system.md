@@ -7,8 +7,10 @@ for SFT and mixed Pretrain+SFT data, carrying not only text but also reasoning,
 tools, images, loss policy, and history semantics.
 
 This document is the complete public specification for the current Message IR,
-native encoding path, and MDS integration. Exact signatures are also listed in
+native encoding path, and RecordV1 integration. Exact signatures are also listed in
 the [API reference](api.md#message-format-conversion-apis).
+
+**Grain SFT/CPT.** Use `data_type="messages"`, `family="qwen3"`, `tokenizer_name="qwen3"` and `pack_strategy="full_sample"` for complete text conversations. Keep the chat template. Avoid segment truncation for whole trajectories. `hard_truncate` and `sentence_boundary` are unsafe for messages; oversized untruncated `no_pack` trajectories fail. Image support in adapters does not extend to [Grain Trainer](training.md#grain-dcp).
 
 ## 1. Scope and design principles
 
@@ -19,7 +21,7 @@ The system covers:
 - assistant loss masks and supported per-message/per-block weights;
 - `thinking_intent`, history policy, and turn truncation;
 - native per-family encoding and capability checks;
-- MDS conversion, direct tokenization, packing, and validation.
+- RecordV1 conversion, direct tokenization, packing, and validation.
 
 The production training path uses native Python encoders. Jinja is not a
 training renderer; it is retained only as a test-side oracle where applicable.
@@ -167,10 +169,7 @@ how many turns the summary replaces.
 
 ### Block weight is not universal
 
-`weight` exists on block schemas, but it is not a universal native-training
-switch. Use it only when the target family declares per-block loss support;
-otherwise dispatch warns and the encoder may ignore it. Use message weights,
-`sft_mask_mode`, and supported `type_overrides` for the documented training path.
+Use `message.weight` for a whole message in manual mode. Check the native supervision table below before assigning an assistant `block.weight`.
 
 ## 4. Loss and mask semantics
 
@@ -199,14 +198,15 @@ weight to 1, including prompts. `StreamConfig` does not expose this switch.
 
 ### `loss_config.type_overrides`
 
-A family encoder can apply block-type multipliers, for example:
+Qwen3 `message_mask` uses native `tokenize_sample` validation for thinking settings, history policy and encoder capabilities. History scope limits supervision. Sample `loss_config.type_overrides` replace stream multipliers by key; explicit block weights take precedence.
+
+Qwen3 multiplies the effective assistant weight by the multiplier for text, reasoning content and each complete tool call. Explicit block `weight` (0–1) wins over `type_overrides.text`, `.thinking` or `.tool_use` (default 1; finite nonnegative multipliers such as 3 are supported). `manual` respects message weights; `auto` resolves them by role. Zero masks labels. Reasoning markers and stops retain message weight. Merged same-type text blocks require equal multipliers.
+
+For example, on Qwen3 with `message.weight=0.5`, this gives tool calls weight 1.5. An explicit `tool_use` block weight of 0 masks that call. Tool results remain masked.
 
 ```json
-{"loss_config": {"type_overrides": {"thinking": 0.5, "tool_use": 0.0}}}
+{"loss_config": {"type_overrides": {"thinking": 0.5, "tool_use": 3.0}}}
 ```
-
-Support is family-specific. Do not assume every block type or every family
-honors the same override.
 
 ### Labels and positions
 
@@ -224,7 +224,7 @@ does not pad samples. FlexAttention document masks are derived downstream from
 
 ## 5. Thinking intent
 
-```json
+```text
 {
   "thinking_intent": {"mode": "on", "effort": "high"},
   "messages": [...]
@@ -322,7 +322,7 @@ The reverse conversion preserves ordinary `thinking + text` block order and
 content instead of collapsing them into one text block.
 
 These functions convert message structure only. They do not tokenize or write
-MDS.
+RecordV1.
 
 ## 8. Native encoder families and capability boundaries
 
@@ -338,7 +338,7 @@ All ten SFT encoders declare text, system, multi-turn, message weights and `FEAT
 | `deepseek_v4` | Y | — | Y | — | drop | `latest_reminder` | Y |
 | `gpt_oss` | Y | Y | Y | — | drop | — | Y |
 | `gemma4` | Y | Y | Y | — | drop | — | Y |
-| `kimi_vl` | — | — | — | — | drop | — | Y |
+| `kimi_vl` | — | — | — | — | drop | `system_prefix` | Y |
 | `inkling2_loop` | Y | Y | Y | Y | drop | — | — |
 
 [Inkling 2 Mini](training.md#inkling-2-mini) uses native message encoding for text and image SFT. `mode="off"` renders effort 0; the default is 0.9. Each assistant turn has one supervised EOS. Image positions and padding are masked. The fixed three-pass network runs independently of effort.
@@ -350,6 +350,30 @@ respectively. Other families reject summaries. All reject per-type `summarize` a
 both SFT dispatch and RL prompt construction. Unsupported blocks produce
 structured `capability_mismatch` warnings and are pruned; losing all assistant
 content can raise `EmptyAssistantError`. Unsupported summary operations raise `ValueError`.
+
+### Native supervision
+
+`supervision_types(family)` in `titaninfra.data.sft.encoders` returns two declarations. A dash means no independently adjustable types. Tool rendering and message weights have separate capabilities.
+
+| Native encoder | Type defaults | Explicit assistant `block.weight` |
+|---|---|---|
+| `qwen3`, `inkling2_loop` | `text`, `thinking`, `tool_use` | `text`, `thinking`, `tool_use` |
+| `qwen3_5`, `gemma4`, `gpt_oss`, `deepseek_v4` | `thinking` | — |
+| `qwen2_5`, `llama3`, `deepseek_v3`, `kimi_vl` | — | — |
+
+`tokenize_sample` rejects unsupported changes with `ValueError`. Omit unsupported keys: a neutral value or a block weight equal to the type default can be redundant. Use finite nonnegative float32 multipliers and explicit weights in [0, 1]. `MessageMaskConfig` rejects unknown keys and nonfinite values; `image`, `tool_result` and `history_summary` require zero.
+
+Grain's dedicated Kimi reply path resolves text blocks separately and also handles thinking blocks for Thinking-2506. It multiplies the reply weight by the explicit block weight (including zero) or the type default. The native `kimi_vl` row covers direct encoder dispatch.
+
+### Stream and replay boundaries
+
+Pretraining uses text targets. CPT keeps the objective of each stream. For SFT message streams, `history_policy` controls context. `message_mask.history_scope` selects all assistant replies (`all_assistant`), replies since the last user message (`last_user_turn`), or the last reply (`last_assistant`). Changing scope alone preserves input tokens.
+
+`StreamConfig` calls `message_stream_options` for family defaults. `tokenize_sample` queries `get_capabilities` from the same registry as `get_encoder`. The table describes encoder declarations; check the selected document path too:
+
+- Grain `kimi_vl_thinking_2506` uses manual masking. With neither `message_mask` nor legacy `thinking_scale`, it supplies an empty `MessageMaskConfig`. Explicit `auto` and combining both weight settings are rejected. Use one user/assistant pair. Supply assistant `text` or `thinking` followed by `text` as unwrapped blocks. Set `message_mask.type_overrides.thinking` to scale reasoning.
+- RL `last_user_turn` uses the final sampled `Turn.query_start`. Set `EnvStep.user_query=False` for a plain observation wrapped as `user`: it preserves the query boundary and stays masked. The shared mask skips user messages marked `user_query=False` when locating the last query. Terminal feedback cannot change earlier supervision.
+- For `kimi_vl` multi-turn masked text, use message weights and a unit text multiplier. RL can supervise sampled assistant tokens; environment inputs and tool results stay masked. Parsing a stop does not prove the server retained it. [Strict SFT replay](rl.md) checks original behavior IDs, retained stops, labels and effective weights against Grain. Continuous turns require exact `EXTEND` prefixes and explicitly zero-weighted prior assistant history. Replay rejects `length`, structured tool blocks, media and compaction; Thinking-2506 replay is single-turn.
 
 ## 9. Runtime encoding pipeline
 
@@ -396,7 +420,8 @@ segment-aligned truncation.
 
 Pretraining text bypasses chat encoding. CPT applies SFT rules to its message
 streams. RL shares normalization, routing, family segments and assembly, then
-adds a generation boundary for a prompt ending in a user message.
+adds a generation boundary after a user message. Qwen3 also accepts exactly
+`user → assistant(tool_use) → tool(tool_result)` when the single result matches the call ID.
 `titaninfra.data.sft.renderer.render_prompt` returns `RenderedPrompt` with
 `token_ids`, `stop_policy`, half-open `TokenSpan` ranges in `token_spans`, and a
 `RenderReceipt` identifying family, encoder, renderer, available tokenizer
@@ -425,6 +450,8 @@ sample raise `ValueError`. CPU protocol, tokenizer fixture and engine evidence
 remain distinct: only Kimi has real vLLM 0.33 stop-retention evidence; DeepSeek V4
 `retains_stop_token` is unknown.
 
+`RenderReceipt.options` records `max_length`, `generation_start` (first generated token offset), `prompt_end_role` (`tool` for a direct Qwen3 tool continuation), and `has_system` (top-level system supplied). Optional `requested_thinking_intent` records normalized mode/effort requests; the encoder determines their effect. `history_window` uses half-open message indices; `history_policy` records keep count, summary flag and per-type actions. Reuse the original input, system instruction and any summary templates when rendering again.
+
 `EXTEND` requires a sampled stop and an exact prompt-plus-completion prefix.
 Keep original sampled IDs and behavior logprobs; mask environment additions.
 Opt-in message compaction removes oldest complete interactions within a token
@@ -443,48 +470,21 @@ Audit counts do not authorize training on interrupted async rollouts.
 - `TrajectoryTree` appends within a branch (`CLEAN`), branches from a parent segment (`FORK`), or replaces a suffix of the parent’s last response within an explicit `max_realign_tokens` budget (`REALIGN`). Training documents supervise shared prefixes once by default and preserve independent draws with identical IDs.
 - Single-turn Kimi-VL message GRPO requires `generator.image_inputs=True` (default `False`), `max_turns=1`, `cp=1` and expert replay off. Before text encoding, RL converts user `ImageBlock` inputs to RGB PNGs with SHA-256 digests and grid placeholders. vLLM expands one placeholder per image using `content_parts`. `KimiImageBatcher` checks the processor grid against expanded positions for training with frozen vision encoder and projector. This adapter is separate from native SFT encoder image support.
 
-## 10. MDS conversion
+## 10. RecordV1 export
 
-`convert_messages_to_mds` writes rich messages with the same native encoder used
-by runtime training. This ensures token counts and loss masks share one
-implementation.
+Grain reads raw `messages` directly. To validate message structure and save a portable copy, use a new bundle directory:
 
-```python
-from titaninfra.data.converter import convert_messages_to_mds
-
-stats = convert_messages_to_mds(
-    source="/data/raw/sft.jsonl",
-    output="/data/mds/sft/train",
-    tokenizer_path="/models/Qwen3-8B",
-    tokenizer_name="qwen3",
-    family="qwen3",
-    messages_key="messages",
-    num_shards=16,
-    overwrite=True,
-)
+```bash
+python -m titaninfra.data.grain_cli convert chat.jsonl chat-bundle --dst-format parquet --check-messages --stream-id chat
+python -m titaninfra.data.grain_cli inspect chat-bundle --baseline chat.jsonl --baseline-stream-id chat
 ```
 
-Required arguments are `source`, `output`, `tokenizer_path`, and `family`.
-Set `tokenizer_name` explicitly to match `StreamConfig.tokenizer_name`.
-
-MDS columns are:
-
-| Column | Content |
-|---|---|
-| `messages` | JSON message payload |
-| `stream_id` | Stream identifier |
-| `token_count` | Native token count |
-| `loss_config` | Serialized loss overrides |
-| `system` | Serialized system prompt |
-| `tools` | Serialized tool declarations |
-
-The returned dictionary contains sample/token/shard statistics, and the same
-statistics are persisted to `stream_stats.json` for scheduling.
+The check validates nonempty Qwen3-compatible `messages`. Native encoding and loss masks are applied during training. See the [RecordV1 API](api.md#grain-cli-and-recordv1-api).
 
 ## 11. Direct tokenization API
 
 ```python
-tokenize_sample(
+def tokenize_sample(
     sample_json,
     tokenizer,
     family,
@@ -498,7 +498,7 @@ tokenize_sample(
     resolution_policy=None,
     spatial_merge_size=None,
     decoded_images=None,
-) -> EncodedSample
+) -> EncodedSample: ...
 ```
 
 `sample_json` is a raw dictionary, not an already-decoded `SFTSample` object.
@@ -515,8 +515,7 @@ zero-loss samples:
 - if pruning removes all assistant content, `EmptyAssistantError` is raised;
 - invalid tool ID pairing fails;
 - overlong segments fail unless segment-aligned truncation is explicitly enabled;
-- a first segment exceeding `max_length` raises `TruncatedToEmptyError` for the
-  streaming caller to warn and skip.
+- a first segment exceeding `max_length` raises `TruncatedToEmptyError`.
 
 Do not bypass these checks by rendering a string outside the native pipeline.
 
@@ -583,8 +582,7 @@ Do not bypass these checks by rendering a string outside the native pipeline.
 - Declare new capabilities explicitly and add tests for each behavior.
 - Preserve `input_ids`, `labels`, `positions`, and optional `loss_weights`
   alignment by token position.
-- Keep schema and runtime native encoding consistent with conversion-time
-  statistics.
+- Verify native encoding and supervision masks with the training tokenizer.
 - Use the same pinned TitanInfra and TorchTitan revisions when comparing
   behavior across environments.
 
@@ -594,3 +592,24 @@ For usage, continue with [Data formats](data.md), [API reference](api.md), and
 ### Kimi-VL image sessions
 
 `image_inputs=True` supports 1–8 message turns with Kimi-VL-A3B GRPO, `cp=1`, expert replay off and no compaction. Each request carries all images in order. EXTEND checks sampled tokens and prior image identity; only sampled assistant tokens train. An optional async `score_session(session_id, policy_version)` returns a private `SessionScore` before close. `require_session_score=True` excludes missing receipts. Invalid identity, turn count or non-finite scores exclude the rollout.
+
+`user_query` is optional and accepts a JSON boolean only on `user` messages. Omission or `true` starts a query. `false` keeps an observation in the prompt without moving the default history or `last_user_turn` boundary. The observation stays masked; the preceding action and final answer remain in scope. Schema round trips preserve explicit booleans and omit absent keys.
+
+Qwen3 strict replay: `verified_sft_record` supports a single user → assistant tool call → paired tool result → optional `Observation:` → assistant text (optionally explicit thinking). Use manual SFT and the same `MessageMaskConfig` on both sides; only `tool_use` may override the multiplier. For the five-message LocalToolEnv form, both turns require `query_start=0` and the exact EXTEND prompt. The saved user observation requires `user_query=false` and stays masked. Grain re-encodes either form, masks the separator after the first stop, excludes the final separator and omits the injected empty thinking envelope for plain replies. Keep both turns of `rl_replay` and the original messages together.
+
+## Shared-prompt preference encoding
+
+Pass an SFTSample or mapping with shared messages, system, tools and thinking_intent, then two Message sequences. Qwen3 and Inkling Mini support text and sequential paired tool exchanges. The returned offset is the unshifted prompt length. Both EncodedSample branches use manual weights; prompt history and tool receipts are masked. Prefix drift, identical input or supervised token sequences (including differences confined to tool receipts or masked content), branches without positively weighted assistant content or calls and overlength branches reject the pair.
+
+```python
+from transformers import AutoTokenizer
+from titaninfra.data.sft.preference import tokenize_preference
+
+tok = AutoTokenizer.from_pretrained("tests/fixtures/tokenizers/qwen3", local_files_only=True)
+prompt = {"messages": [{"role": "user", "content": "2+2?"}]}
+start, chosen, rejected = tokenize_preference(
+    prompt, [{"role": "assistant", "content": "4", "weight": 0.5}],
+    [{"role": "assistant", "content": "3"}], tok, "qwen3", max_length=256,
+)
+assert chosen.input_ids[:start] == rejected.input_ids[:start]
+```

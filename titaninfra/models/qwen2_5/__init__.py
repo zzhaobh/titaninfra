@@ -230,6 +230,12 @@ qwen2_5_configs = {
         parallelism=parallelism,
     ),
 
+    "32B-Instruct": lambda parallelism=None: _make_dense_model(
+        vocab_size=152064, dim=5120, n_layers=64, n_heads=40, n_kv_heads=8,
+        head_dim=128, hidden_dim=27648, max_seq_len=32768, theta=1000000.0,
+        parallelism=parallelism,
+    ),
+
     "7B-Instruct": lambda parallelism=None: _make_dense_model(
         vocab_size=152064, dim=3584, n_layers=28, n_heads=28, n_kv_heads=4,
         head_dim=128, hidden_dim=18944, max_seq_len=32768, theta=1000000.0,

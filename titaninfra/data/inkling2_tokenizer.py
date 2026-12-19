@@ -16,3 +16,27 @@ class Inkling2Tokenizer(HuggingFaceTokenizer):
 
         rendered, _ = render_jinja_template(conversations=[list(messages)], chat_template=self._chat_template, **kwargs)
         return rendered[0]
+
+
+def validate_mini_tokenizer(tokenizer):
+    vocab = tokenizer.get_vocab()
+    if tokenizer.bos_token_id is not None or tokenizer.eos_token_id != 200006 or tokenizer.pad_token_id != 199999:
+        raise ValueError("unexpected Inkling Mini special tokens")
+    if len(tokenizer) != 200058 or set(vocab.values()) != set(range(len(tokenizer))):
+        raise ValueError("invalid Inkling Mini tokenizer IDs")
+    if vocab.get("<|unused_200054|>") != 200054:
+        raise ValueError("invalid Inkling Mini image placeholder")
+
+
+class MiniText:
+    def __init__(self, path):
+        native = Inkling2Tokenizer.Config().build(tokenizer_path=path)
+        self.encoder = native.tokenizer
+        self.eos = native.eos_id
+        if native.bos_id is not None or self.eos != 200006:
+            raise ValueError("unexpected Mini special tokens")
+
+    def encode(self, text, *, add_bos, add_eos):
+        # Mini has no BOS; match the native tokenizer's optional-marker semantics.
+        ids = self.encoder.encode(text, add_special_tokens=False).ids
+        return ids + [self.eos] if add_eos else ids

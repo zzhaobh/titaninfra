@@ -1,7 +1,7 @@
 """Stream-level data-source, packing, and mixing configuration.
 
-Each StreamConfig declares one MDS stream. Text and message streams share the
-same loader and scheduling API, while family selects the native SFT encoder."""
+Each StreamConfig declares one text or message source. TrainConfig.data_backend
+selects the reader and scheduler, while family selects the native SFT encoder."""
 
 
 from enum import Enum
@@ -10,8 +10,10 @@ from typing import TYPE_CHECKING, Literal
 if TYPE_CHECKING:
     from titaninfra.config.train import TrainConfig
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, model_serializer, model_validator
 
+from titaninfra.config.message_mask import MessageMaskConfig
+from titaninfra.data.message_family import message_stream_options
 from titaninfra.data.schema import HistoryPolicy
 
 # ============================================================================
@@ -47,28 +49,21 @@ class PackStrategy(str, Enum):
 
 
 class StreamConfig(BaseModel):
-    """Declarative MDS stream configuration.
+    """One Grain source with its packing and sampling policy.
 
-local and tokenizer_name are required. data_type is text or messages; messages
-requires family. proportion, repeat, and choose are mutually exclusive and all
-streams in one run must use the same mode. SFT rejects hard truncation."""
+    Choose one mixing mode across training streams: proportion, repeat or choose.
+    Message streams default to full_sample and reject hard truncation.
+    """
 
     model_config = {"arbitrary_types_allowed": True}
 
-    local: str = Field(description="MDS 本地路径")
-    remote: str | None = Field(default=None, description="MDS 远程路径")
+    local: str = Field(description="Grain 本地数据源路径；指定 remote 时为独立可写缓存目录")
+    remote: str | None = Field(default=None, description="Grain 远程数据源路径")
     split: str | None = Field(default=None, description="数据集分片名称")
     cache_limit: str | None = Field(
         default=None,
         description=(
-            "本流 local 缓存盘的上限（per-stream，作用于该流独立的 StreamingDataset）。\n"
-            "remote+local 模式下，shard 流式下载到 local，超过此上限按 LRU 驱逐最久未用的\n"
-            "shard，使 local 当滑动缓存窗口而非被单调填满。\n"
-            "None（默认）= 禁用驱逐：shard 永久留 local，盘会单调增长直到装下所有访问过的\n"
-            "shard（小 大数据 → [Errno 28] 撑爆）。多流数据量差异大时应按各流体量分别设\n"
-            "（如 crawl-syn 设大、math_cc 设小）。\n"
-            "约束（MosaicML 强制）：必须 > 本流 index 大小，且 ≥ 4×max_shard_size（16MB shard\n"
-            "→ ≥64MB），否则启动 ValueError。支持 '100gb' / '10gb' / 整数字节。"
+            "Grain：每流远程源文件的 local 缓存上限，默认 1 GiB；不含训练输出目录下的元数据。"
         ),
     )
     resolution_policy: ResolutionPolicy | None = Field(
@@ -83,13 +78,13 @@ streams in one run must use the same mode. SFT rejects hard truncation."""
         default="text",
         description=(
             "数据类型。\n"
-            "- 'text': 纯文本，MDS 中读取 text_key 字段，encode 后 label=input\n"
-            "- 'messages': 对话格式，MDS 中读取 messages_key 字段（JSON 字符串），"
-            "原生 segment encoder 按角色设置 mask"
+            "- 'text': 从 text_key 读取纯文本，移位前 label=input。\n"
+            "- 'messages': 从 messages_key 读取对话，由原生编码器生成角色掩码。"
+            "Grain 支持 JSON 字符串和结构化消息列表。"
         ),
     )
-    text_key: str = Field(default="text", description="text 模式下的 MDS 字段名")
-    messages_key: str = Field(default="messages", description="messages 模式下的 MDS 字段名")
+    text_key: str = Field(default="text", description="text 模式下的文本字段名")
+    messages_key: str = Field(default="messages", description="messages 模式下的对话字段名")
 
     family: str | None = Field(
         default=None,
@@ -135,6 +130,7 @@ streams in one run must use the same mode. SFT rejects hard truncation."""
         ),
     )
 
+    message_mask: MessageMaskConfig | None = None
     sft_mask_mode: Literal["auto", "manual"] = Field(
         default="auto",
         description=(
@@ -169,19 +165,12 @@ streams in one run must use the same mode. SFT rejects hard truncation."""
         description=(
             "Runtime pretrain tokenize 时是否在每条样本首尾分别插入 BOS / EOS token（仅 data_type='text' 有效）。\n"
             "False：token 流为 [t1, ..., tN]，不注入任何特殊 token。\n"
-            "True（默认）：token 流为 [BOS, t1, ..., tN, EOS]，BOS / EOS 在 downstream 完全等同于普通 token。\n\n"
+            "True（默认）：词表定义 BOS 时在篇首加一次 BOS，篇末追加一次 EOS；超长语料中间截断不补标记。\n\n"
             "重要不变量（两种模式均成立）：\n"
             "  - 文档边界**始终**仅由 positions==0 信号传递给 FlexInnerAttention，与 BOS/EOS **无关**。\n"
             "  - Packer / mask / loss 不识别 BOS / EOS 作为任何特殊标记。\n"
-            "  - 超长样本被切分时（包括 [BOS, ..., EOS] 跨 window 被切成两段），\n"
-            "    按 packer 通用切分规则处理，BOS / EOS 不享有保护。\n\n"
-            "⚠ 启用后注意：\n"
-            "  1. 实际 token 数比 stream_stats.json 中的 avg_tokens_per_sample 多 2，\n"
-            "     epoch_size 估算偏低，可适当增大 epoch_size_margin（如 0.1）避免 NCCL hang。\n"
-            "  2. 该字段是 *runtime* 通道，与 DataConvertConfig.add_bos / add_eos\n"
-            "     （离线 MDS 转换时的 token_count 统计开关）相互独立。\n"
-            "  3. SFT (data_type='messages') 由 chat template / segment encoder 控制特殊 token，\n"
-            "     此字段对 messages 流无效，设置非 False 会 fail-loud。"
+            "  - SFT (data_type='messages') 由 chat template / segment encoder 控制特殊 token，\n"
+            "    此字段对 messages 流无效，设置非 False 会 fail-loud。"
         ),
     )
 
@@ -221,22 +210,11 @@ streams in one run must use the same mode. SFT rejects hard truncation."""
         default=None,
         description="数据流 ID（metrics/日志用）。None 时从 local 路径推断。",
     )
-    tokenizer_name: str = Field(
+    tokenizer_name: str | None = Field(
+        default=None,
         description=(
-            "tokenizer 短名（如 'qwen3'），必须与数据转换时 --name 参数一致。\n"
-            "用于从 stream_stats.json 中精确选取对应的 tokenizer_stats 条目。"
-        ),
-    )
-
-    epoch_size_margin: float = Field(
-        default=0.05,
-        ge=0.0,
-        le=10.0,
-        description=(
-            "epoch_size 冗余因子。实际 epoch_size = 估算值 × (1 + margin)。\n"
-            "覆盖 packing 尾部浪费、shard 分片波动、token 长度方差等。\n"
-            "有 max_turns 截断的流建议增大（如 3.0），因为 stats 中的 avg_tokens\n"
-            "是截断前的估算值，runtime 截断后实际 token 数更少。"
+            "分词器身份标签。Grain Trainer 省略时使用模型家族和本地 tokenizer_path；\n"
+            "显式设置时须与训练分词器一致。"
         ),
     )
 
@@ -253,11 +231,35 @@ streams in one run must use the same mode. SFT rejects hard truncation."""
         ),
     )
 
+    @model_serializer(mode="wrap")
+    def _serialize_recipe(self, handler):
+        values = handler(self)
+        if self.message_mask is None:
+            values.pop("message_mask", None)
+        if "add_bos_eos" not in self.model_fields_set:
+            values.pop("add_bos_eos", None)
+        return values
+
+    def replay_options(self, **kwargs):
+        """Include resolved defaults in Grain replay fingerprints."""
+        return self.model_copy(update={"add_bos_eos": self.add_bos_eos}).model_dump(**kwargs)
+
     @model_validator(mode="before")
     @classmethod
-    def _coerce_history_policy(cls, data):
-        """Coerce history policy."""
+    def _resolve_message_options(cls, data):
+        """Resolve family defaults before validating explicit message options."""
         if isinstance(data, dict):
+            if "epoch_size_margin" in data:
+                raise ValueError("retired data option is not supported: epoch_size_margin")
+            data = message_stream_options(data)
+            if data.get("message_mask") is not None:
+                if data.get("data_type") != "messages":
+                    raise ValueError("message_mask requires data_type='messages'")
+                if data.get("sft_mask_mode") == "auto":
+                    raise ValueError("message_mask conflicts with explicit sft_mask_mode='auto'")
+                if data.get("thinking_scale") is not None:
+                    raise ValueError("use message_mask.type_overrides.thinking instead of thinking_scale")
+                data = {"sft_mask_mode": "manual", **data}
             hp = data.get("history_policy")
             if isinstance(hp, dict):
                 import msgspec
@@ -367,15 +369,6 @@ streams in one run must use the same mode. SFT rejects hard truncation."""
             )
         return self
 
-    def to_mosaicml_kwargs(self) -> dict:
-        """To mosaicml kwargs."""
-        d: dict = {"local": self.local}
-        for key in ("remote", "split"):
-            val = getattr(self, key)
-            if val is not None:
-                d[key] = val
-        return d
-
     def resolve_stream_id(self) -> str:
         """Resolve stream id."""
         if self.stream_id:
@@ -416,6 +409,26 @@ def validate_scheduling_combination(
     train_config: "TrainConfig",
 ) -> None:
     """Validate the supplied configuration."""
+    if getattr(train_config, "data_backend", None) == "grain":
+        if getattr(train_config, "grain_end_policy", None) == "cycle" and any(
+            s.data_type != "text" or s.pack_strategy != PackStrategy.HARD_TRUNCATE
+            or s.resolution_policy is not None or s.choose is not None or s.repeat is not None for s in streams
+        ):
+            raise ValueError("cycle requires hard_truncate text streams without media or quotas")
+        if getattr(train_config, "grain_budget_policy", "exact") == "cumulative":
+            validate_streams_mixing_mode(streams)
+            if any(s.choose is not None or s.repeat is not None for s in streams):
+                if "steps" in train_config.model_fields_set:
+                    raise ValueError("cumulative choose/repeat requires automatic steps")
+                if train_config.grain_end_policy != "strict":
+                    raise ValueError("cumulative choose/repeat requires strict grain_end_policy")
+            if not streams or any(
+                s.data_type != "messages" or s.pack_strategy != PackStrategy.FULL_SAMPLE for s in streams
+            ):
+                raise ValueError("cumulative requires all training streams to use messages and full_sample")
+        for group in (streams, train_config.val_streams or []):
+            if len({s.resolve_stream_id() for s in group}) != len(group):
+                raise ValueError("duplicate Grain stream identity")
     modes = {_mode_of(s) for s in streams}
     mixing = modes.pop() if len(modes) == 1 else "none"
     if mixing == "none":

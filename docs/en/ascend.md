@@ -3,8 +3,7 @@
 Run two steps of BF16 pretraining with FSDP on two Ascend NPUs on a single Linux x86_64 host.
 The [example](../assets/ascend/smoke.py) initializes `kimi_k2_7/debugmodel` with
 36,651,776 random parameters and generates a tokenizer and 64 text records locally.
-It requires no model downloads. We verified text-only training in an existing
-environment. A clean installation, full Kimi-VL-A3B, image inputs, multi-node
+It requires no model downloads and reads a local JSONL stream through Grain. A clean installation, full Kimi-VL-A3B, image inputs, multi-node
 training and performance remain unverified.
 
 **Check the versions first.** The tested combination needs both source patches below.
@@ -18,6 +17,10 @@ TorchTitan revision used by TitanInfra.
 | Python packages | torch 2.15.0+cpu, torch-npu 2.15.0rc1, torchvision 0.29.2+cpu |
 | TorchTitan | `3f967b10` with the [HCCL metrics patch](../assets/ascend/torchtitan.patch) |
 | TorchTitan-NPU | `2d82a1d7` with the [compatibility patch](../assets/ascend/torchtitan-npu.patch) |
+
+The default Grain run reads `data.jsonl` with the local 2048-token WordLevel tokenizer. Only this two-rank Kimi debug layout accepts the RoPE override. CPU/Gloo tests cover two input updates and TorchTitan configuration; NPU execution and checkpoint creation with Grain still need hardware validation.
+
+For text-only FULL checkpoints, a model-declared, fully frozen `vision_encoder` stays in model state and must be excluded from optimizer groups. For Grain text-only AdamW with PP=TP=CP=EP=1, `freeze_params=["vision_encoder"]` freezes the declared module before optimizer construction. CPU tests cover this optimizer boundary.
 
 ## 1. Prepare an isolated environment
 
@@ -70,7 +73,6 @@ fetch_source cann-framework/torchtitan-npu 2d82a1d7e5aca82f7b1bedbf835f685e3913b
 fetch_source meta-pytorch/attention-gym 755691f3fe5da772a6e4023ea08bbb4db8173b49 gym
 fetch_source meta-pytorch/remat 6c05e8d8d6895a60dcc02674af0774b28155b5af remat
 fetch_source meta-pytorch/torch_checkpointing 5c45dc320441d62feb319ed752cdab982bef843c ckpt
-fetch_source mosaicml/streaming 1381ca1213fc95b6573efb44e5ec9f85c765ce1c streaming
 
 git -C "$ASCEND_WORK/tt" apply "$TI_ROOT/docs/assets/ascend/torchtitan.patch"
 git -C "$ASCEND_WORK/npu" apply "$TI_ROOT/docs/assets/ascend/torchtitan-npu.patch"
@@ -86,7 +88,7 @@ registers the NPU backend. In a new shell, load CANN, restore `TI_ROOT` and
 
 ```bash
 source "$ASCEND_WORK/venv/bin/activate"
-export PYTHONPATH="$TI_ROOT:$ASCEND_WORK/tt:$ASCEND_WORK/npu:$ASCEND_WORK/gym:$ASCEND_WORK/remat:$ASCEND_WORK/ckpt:$ASCEND_WORK/streaming${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="$TI_ROOT:$ASCEND_WORK/tt:$ASCEND_WORK/npu:$ASCEND_WORK/gym:$ASCEND_WORK/remat:$ASCEND_WORK/ckpt${PYTHONPATH:+:$PYTHONPATH}"
 export ASCEND_RT_VISIBLE_DEVICES=0,1
 python - <<'PY'
 import torch, torch_npu, torchtitan, torchtitan_npu

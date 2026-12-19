@@ -39,17 +39,8 @@ def test_stream_config_pack_strategy():
 
 def test_stream_config_resolve_stream_id():
     """Verify stream config resolve stream id."""
-    stream = StreamConfig(tokenizer_name="qwen3", local="/data/zh/mds/train")
+    stream = StreamConfig(tokenizer_name="qwen3", local="/data/zh/train")
     assert stream.resolve_stream_id() == "train"
 
     stream_with_id = StreamConfig(tokenizer_name="qwen3", local="/data/test", stream_id="custom_id")
     assert stream_with_id.resolve_stream_id() == "custom_id"
-
-
-def test_stream_config_to_mosaicml_kwargs():
-    """Verify stream config to mosaicml kwargs."""
-    stream = StreamConfig(tokenizer_name="qwen3", local="/data/test", remote="s3://bucket/test", split="train")
-    kwargs = stream.to_mosaicml_kwargs()
-    assert kwargs["local"] == "/data/test"
-    assert kwargs["remote"] == "s3://bucket/test"
-    assert kwargs["split"] == "train"
