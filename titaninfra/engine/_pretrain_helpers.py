@@ -377,7 +377,9 @@ def _build_optimizer_config(
     ``.*`` catch-all; the caller already builds ``param_groups`` in that
     order and this function only appends to the end).
     """
-    from torchtitan.components.optim import AdamW, OptimizersContainer
+    from torchtitan.components.optim import AdamW
+
+    from titaninfra.optimizers.resume import OptimizersContainer
 
     if getattr(train_config, "adamw_moment_cpu_offload_fraction", 0.0):
         if stage == "rl" or getattr(model_config, "cpu_offload", False):
@@ -561,7 +563,9 @@ def _build_optimizer_config(
 
 def _build_dist_muon_config(train_config, optimizers, model_config, model_spec):
     """Build DistMuon with architecture-specific compute layouts."""
-    from torchtitan.components.optim import AdamW, DistMuon, OptimizersContainer
+    from torchtitan.components.optim import AdamW, DistMuon
+
+    from titaninfra.optimizers.resume import OptimizersContainer
 
     if model_config.family != "kimi_k3":
         raise ValueError(
@@ -573,7 +577,6 @@ def _build_dist_muon_config(train_config, optimizers, model_config, model_spec):
             "kimi_k3 DistMuon requires tensor_parallel_degree=1 because TP "
             "produces unsupported _StridedShard parameter layouts."
         )
-    from torchtitan.distributed.process_group_options import NCCLProcessGroupOptions
 
     from titaninfra.optimizers.dist_muon import build_kimi_k3_dist_muon_layout
 
@@ -608,9 +611,8 @@ def _build_dist_muon_config(train_config, optimizers, model_config, model_spec):
         ns_steps=train_config.muon_ns_steps,
         adjust_lr_fn="match_rms_adamw",
         ns_device="accelerator",
-        redistribution_process_group_options=NCCLProcessGroupOptions(
-            max_ctas=8, split_share=False
-        ),
+        # TorchTitan 0.5 creates dedicated NCCL groups with split_share=0.
+        max_nccl_ctas_for_comms=8,
     )
 
     entries = [dist_muon] + other
@@ -636,7 +638,6 @@ def build_torchtitan_trainer_config(
     """Build and return the configured objects."""
     from torchtitan.components.loss import ChunkedLossWrapper, CrossEntropyLoss
     from torchtitan.components.optim import AdamW
-    from torchtitan.components.optim.lr_scheduler import LRSchedulersContainer
     from torchtitan.components.optim.optim import Optim
     from torchtitan.components.tokenizer import HuggingFaceTokenizer
     from torchtitan.config import OverrideConfig
@@ -645,6 +646,7 @@ def build_torchtitan_trainer_config(
 
     from titaninfra.checkpointing import TitanInfraCheckpointManager
     from titaninfra.config.train import resolve_warmup_steps
+    from titaninfra.optimizers.resume import LRSchedulersContainer
     from titaninfra.profiling import build_profiler_config
     from titaninfra.utils.wandb import build_metrics_config
 

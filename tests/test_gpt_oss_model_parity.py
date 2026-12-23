@@ -1,4 +1,4 @@
-"""Regression tests for GPT-OSS model parity with torchtitan 429b33b9.
+"""Regression tests for GPT-OSS model parity with torchtitan 0.5.0.
 
 The GPT-OSS model must match upstream behavior on three points that were
 broken in the pre-alignment TitanInfra fork:
@@ -10,9 +10,8 @@ broken in the pre-alignment TitanInfra fork:
 2. ``GptOssModel.parallelize`` rejects Ulysses context parallelism: GPT-OSS
    per-head attention sinks are not sharded over CP, so Ulysses CP would
    compute wrong outputs.
-3. The transformer block fuses the attention residual add and FFN norm with
-   ``residual_sum_and_norm``, and ``GptOssModel.Config.local_compile`` enables
-   the ``score_scale`` and ``residual_sum_and_norm`` regions.
+3. The block adds attention output before FFN normalization, saves the
+   trailing FFN residual and enables the release's local compile regions.
 
 Tests resolve the active implementation from ``GptOssModel.__module__`` so
 they cover both the in-tree fork (if present) and the upstream re-export.
@@ -53,9 +52,6 @@ from torchtitan.models.common.moe.token_dispatcher import (  # noqa: E402
     AllToAllTokenDispatcher,
 )
 from torchtitan.models.common.nn_modules import RMSNorm  # noqa: E402
-from torchtitan.models.common.norm import (  # noqa: E402
-    residual_sum_and_norm as upstream_residual_sum_and_norm,
-)
 from torchtitan.models.common.rope import (  # noqa: E402
     CosSinRoPE,
     Llama3ScalingConfig,
@@ -311,7 +307,7 @@ def test_non_ulysses_cp_inner_attention_is_allowed(monkeypatch):
     assert len(calls) == 1
 
 
-def test_default_local_compile_regions_cover_residual_and_score_scale():
+def test_default_local_compile_regions_match_release():
     config_cls = _MODEL_MODULE.GptOssModel.Config
     field = next(
         f for f in dataclasses.fields(config_cls) if f.name == "local_compile"
@@ -323,17 +319,17 @@ def test_default_local_compile_regions_cover_residual_and_score_scale():
         "fused_binary_activation",
         "rope",
         "fp32_to_bf16_split",
-        "score_scale",
-        "residual_sum_and_norm",
     }
-    assert expected <= set(regions)
+    assert expected == set(regions)
     assert len(regions) == len(set(regions))
     unknown = [name for name in regions if name not in _LOCAL_COMPILE_CALLBACKS]
     assert unknown == []
 
 
-def test_block_uses_upstream_residual_sum_and_norm_operator():
-    assert _MODEL_MODULE.residual_sum_and_norm is upstream_residual_sum_and_norm
+def test_block_uses_upstream_gpt_oss_implementation():
+    from torchtitan.models.gpt_oss.model import GptOssTransformerBlock
+
+    assert _GPTOSS_TRANSFORMER_BLOCK is GptOssTransformerBlock
 
 
 class _RecordingAttention(nn.Module):
@@ -358,7 +354,7 @@ class _RecordingFFN(nn.Module):
         return torch.full_like(x, self.out_value)
 
 
-def test_block_forward_fuses_residual_sum_and_norm(monkeypatch):
+def test_block_normalizes_attention_residual_and_preserves_ffn_add(monkeypatch):
     block = _make_block_config().build()
     attn = _RecordingAttention(0.5)
     ffn = _RecordingFFN(0.25)
@@ -369,22 +365,23 @@ def test_block_forward_fuses_residual_sum_and_norm(monkeypatch):
         block.ffn_norm.weight.fill_(1.0)
 
     calls = []
-    upstream = _MODEL_MODULE.residual_sum_and_norm
+    region = _MODEL_MODULE.remat.region
 
-    def spy(residual, delta, norm):
-        calls.append((residual, delta, norm))
-        return upstream(residual, delta, norm)
+    def spy(fn, name, **kwargs):
+        if name == block.remat_region_name("ffn_residual"):
+            calls.append((fn, kwargs["recompute"]))
+        return region(fn, name, **kwargs)
 
-    monkeypatch.setattr(_MODEL_MODULE, "residual_sum_and_norm", spy)
-
-    x = torch.randn(5, _DIM)
+    monkeypatch.setattr(_MODEL_MODULE.remat, "region", spy)
+    residuals = []
+    block.ffn_norm.register_forward_pre_hook(lambda _, args: residuals.append(args[0]))
+    x = torch.randn(5, _DIM, requires_grad=True)
     out = block(x, None)
 
-    assert len(calls) == 1
-    residual_in, delta_in, norm_arg = calls[0]
-    assert torch.equal(residual_in, x)
-    assert torch.equal(delta_in, torch.full_like(x, 0.5))
-    assert norm_arg is block.ffn_norm
+    assert calls == [(torch.add, False)]
+    assert len(residuals) == 1
+    assert torch.equal(residuals[0], x + 0.5)
+    assert torch.equal(torch.autograd.grad(out.sum(), x)[0], torch.ones_like(x))
     assert len(attn.inputs) == 1
     assert torch.allclose(attn.inputs[0], block.attention_norm(x))
     expected_residual = x + 0.5

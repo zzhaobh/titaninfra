@@ -36,6 +36,8 @@ from dataclasses import dataclass
 import torch
 from torchtitan.components.loss import Loss
 
+from titaninfra.rl.token_counts import single_objective_count
+
 __all__ = ["ActorCriticLossWrapper"]
 
 
@@ -47,11 +49,7 @@ def _token_mean(value: torch.Tensor, global_loss_token_counts: torch.Tensor | No
     """
     if global_loss_token_counts is None:
         return value
-    counts = (
-        global_loss_token_counts
-        if global_loss_token_counts.ndim == 0
-        else global_loss_token_counts[0]
-    )
+    counts = single_objective_count(global_loss_token_counts)
     # A device tensor is required because the count is a mutable CUDA graph
     # input; multiplication preserves the established scalar-division rounding.
     return value * counts.clamp_min(1).reciprocal()
@@ -137,6 +135,8 @@ class ActorCriticLossWrapper(Loss[torch.Tensor]):
                 f"{num_non_finite_values} non-finite value predictions"
             )
 
+        if global_loss_token_counts is not None:
+            single_objective_count(global_loss_token_counts)
         policy_loss, policy_metrics = self._policy_loss(
             logits,
             labels,

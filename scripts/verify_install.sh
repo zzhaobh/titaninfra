@@ -18,12 +18,14 @@ NC='\033[0m'
 pass() { echo -e "${GREEN}✓ $1${NC}"; }
 fail() { echo -e "${RED}✗ $1${NC}"; exit 1; }
 
+PYTHON=$("${PYTHON_BIN:-python3}" -c 'import sys; print(sys.executable)')
+"$PYTHON" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)' || fail "TitanInfra requires Python >=3.12"
+
 if [[ "${1:-}" != "--quick" ]]; then
     echo "=== Building wheel ==="
     cd "$PROJECT_DIR"
     TARGET=$(mktemp -d)
     trap 'rm -rf "$TARGET"' EXIT
-    PYTHON=$("${PYTHON_BIN:-python3}" -c 'import sys; print(sys.executable)')
     unset PYTHONPATH
     "$PYTHON" -m pip wheel --no-deps --quiet --wheel-dir "$TARGET" . || fail "pip wheel failed"
     pass "Wheel built"
@@ -63,7 +65,6 @@ print('Installed wheel:', path)
 PY
     pass "Wheel installed"
 else
-    PYTHON=$("${PYTHON_BIN:-python3}" -c 'import sys; print(sys.executable)')
     TARGET=$(mktemp -d)
     trap 'rm -rf "$TARGET"' EXIT
     cd "$TARGET"
@@ -76,7 +77,9 @@ try:
     engine = version("torchtitan")
 except PackageNotFoundError:
     engine = None
-if engine == "0.2.2+titaninfra.grain019":
+if engine is not None and engine != "0.5.0+titaninfra.grain019":
+    raise SystemExit(f"Expected TorchTitan 0.5.0+titaninfra.grain019, found {engine}")
+if engine is not None:
     from packaging.requirements import Requirement
 
     dist = distribution("titaninfra")

@@ -21,6 +21,7 @@ from titaninfra.rl.services.correction import (
     token_tis_keep,
 )
 from titaninfra.rl.services.trainer import TrainerStateError
+from titaninfra.rl.token_counts import single_objective_count
 
 
 def _validate(old: Tensor, mb: Any) -> None:
@@ -76,9 +77,10 @@ class OldPolicyMixin:
 
 def _recount(engine: Any, groups: list[list[Any]], batch: Any) -> Any:
     counts = torch.zeros_like(batch.global_loss_token_counts)
+    total = single_objective_count(counts)
     for group in groups:
         for mb in group:
-            counts.add_(mb.loss_token_counts)
+            total.add_(single_objective_count(mb.loss_token_counts, "loss_token_counts"))
     context = engine.parallelism_context
     if getattr(context, "dp_enabled", True):
         mesh = context.get_optional_mesh("dp")

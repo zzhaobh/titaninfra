@@ -128,13 +128,15 @@ def test_restore_rejects_wrong_backend_before_native_state_load(monkeypatch):
         opt.load_state_dict({"param_groups": [dict(group, inkling2_dist_muon_recipe=changed_tag)]})
 
     opt._ns_backend = "torchtitan"
-    opt._normalizer = None
     opt._recipe_tag = (backend._EP8_TAG + "_torchtitan_ns", "torch.bfloat16", *opt._recipe_tag[2:])
     group.update(inkling2_dist_muon_recipe=opt._recipe_tag, ns_coefficients=(3.4445, -4.7750, 2.0315), eps=1e-7)
     assert opt.load_state_dict({"param_groups": [group]}) == "loaded"
     for bad in ({"eps": 1e-4}, {"ns_coefficients": (1.0, 2.0, 3.0)}):
         with pytest.raises(ValueError, match="pinned default"):
             opt.load_state_dict({"param_groups": [{**group, **bad}]})
+    opt._normalizer = object()
+    with pytest.raises(ValueError, match="pinned default"):
+        opt.load_state_dict({"param_groups": [group]})
 
 
 def test_fqn_checkpoint_round_trip_retains_recipe_and_canonical_names(monkeypatch):

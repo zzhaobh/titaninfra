@@ -64,11 +64,11 @@ def apply_fsdp_to_kimi_vl(
             dp_mesh,
             param_dtype=TORCH_DTYPE_MAP[precision.param_dtype],
             reduce_dtype=TORCH_DTYPE_MAP[precision.reduce_dtype],
-            reshard_after_forward_policy=parallelism_context.storage_sharding.reshard_after_forward,
+            reshard_after_forward_policy=parallelism.fsdp_reshard_after_forward,
             pp_enabled=parallelism_context.pp_enabled,
-            cpu_offload=parallelism_context.storage_sharding.enable_cpu_offloading,
+            cpu_offload=parallelism.fsdp_enable_cpu_offloading,
             dp_mesh_dims=dp_mesh_dims,
-            unshard_in_current_stream=parallelism_context.storage_sharding.unshard_in_current_stream,
+            unshard_in_current_stream=parallelism.fsdp_unshard_in_current_stream,
         )
 
     # Decoder FSDP via the inherited chain (DeepSeekV3Model -> MTPDecoder ->

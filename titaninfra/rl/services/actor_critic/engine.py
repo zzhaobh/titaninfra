@@ -131,7 +131,7 @@ def _value_head_fsdp_config(
     dtypes as the decoder's own FSDP units (the head holds no
     preserve-dtype parameters, so the policy is built directly without the
     per-parameter override), the same ``CPUOffloadPolicy`` when
-    ``parallelism.storage_sharding.enable_cpu_offloading`` is set, and an explicit
+    ``parallelism.fsdp_enable_cpu_offloading`` is set, and an explicit
     ``reshard_after_forward=False``: the head runs twice per training step
     (the no-grad value pre-pass and the training forward) with its backward
     detached from the decoder's, so keeping the tiny unit unsharded avoids a
@@ -152,7 +152,7 @@ def _value_head_fsdp_config(
     }
     if dp_mesh_dims is not None:
         fsdp_config["dp_mesh_dims"] = dp_mesh_dims
-    if parallelism.storage_sharding.enable_cpu_offloading:
+    if parallelism.fsdp_enable_cpu_offloading:
         fsdp_config["offload_policy"] = CPUOffloadPolicy()
     return fsdp_config
 

@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-pytest.importorskip("torchtitan.rl.trainer.training_batch_builder")
+pytest.importorskip("torchtitan.rl.trainer.batcher")
 from tests.rl.test_message_env import _TOOL_CALL, _make_renderer, _sample
 from tests.rl.test_message_supervision import _run
 from titaninfra.rl.config import DiagnosticsConfig, GRPOConfig, MessageEnvironmentConfig

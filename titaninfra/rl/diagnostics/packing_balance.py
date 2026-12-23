@@ -2,16 +2,15 @@
 
 from math import prod
 
+from titaninfra.rl.token_counts import single_objective_count
+
 _PRESSURE = ("routing_tokens", "image_patches", "loss_tokens")
 _METRICS = ("rank_total_peak", "rank_total_tail", "replica_total_peak", "replica_total_tail", "row_replica_tail_sum")
 
 
 def _count(value):
-    if hasattr(value, "reshape"):
-        flat = value.reshape(-1)
-        if not len(flat):
-            raise ValueError("empty token-count vector")
-        value = flat[0].item()
+    if hasattr(value, "shape"):
+        value = single_objective_count(value, "packed token count").item()
     if type(value) is not int or value < 0:
         raise ValueError("expected nonnegative integer packed token counts")
     return value

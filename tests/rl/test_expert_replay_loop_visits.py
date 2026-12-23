@@ -285,8 +285,6 @@ def test_artifact_and_batcher_use_num_route_layers_not_physical_layers():
         dp_degree=1,
         pad_id=0,
         temperature=1.0,
-        num_topk_logprobs=0,
-        replays_kept_sets=False,
     )
 
     def sample_for(rows_array):

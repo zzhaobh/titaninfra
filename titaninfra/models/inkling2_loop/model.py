@@ -82,8 +82,7 @@ class Inkling2LMHead(Linear):
 
 @local_compile(
     "inkling2_block_mix",
-    is_batch_invariant=True,
-    is_bitwise=False,
+    batch_invariant=True,
     dynamic=True,
     recompile_limit=64,
 )

@@ -9,6 +9,7 @@ import importlib
 import importlib.util
 import json
 import logging
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -73,12 +74,9 @@ def _infer_stage(streams) -> str:
 
 
 def check_grain_runtime():
-    import sys
     from importlib import metadata
 
-    if sys.version_info < (3, 11):
-        raise RuntimeError("Grain training requires Python >=3.11; create a Python 3.12 environment")
-    for name, expected in (("grain", "0.2.19"), ("torchtitan", "0.2.2+titaninfra.grain019")):
+    for name, expected in (("grain", "0.2.19"), ("torchtitan", "0.5.0+titaninfra.grain019")):
         try:
             installed = metadata.version(name)
         except metadata.PackageNotFoundError:
@@ -122,14 +120,21 @@ def run_train(
 
 def _launch(model_config, train_config, streams, hf_ckpt_path=None, task_name=None,
             _batch_validator=None, *, mini_mode=None):
+    if sys.version_info < (3, 12):  # noqa: UP036 - source checkouts can bypass pip
+        raise RuntimeError("TitanInfra requires Python >=3.12")
     if getattr(getattr(train_config, "logging", None), "scheduled", False):
         from titaninfra.monitoring.schedule import validate_model_schedule
 
         validate_model_schedule(model_config, train_config)
     if mini_mode is not None:
         _validate_mini(model_config, train_config, streams, hf_ckpt_path, mini_mode)
-    if getattr(train_config, "data_backend", None) == "grain":
+    backend = train_config.data_backend
+    if backend == "grain":
+        if getattr(model_config, "name", None) == "kimi_k2_7/Kimi-VL-A3B":
+            raise ValueError("Kimi-VL-A3B requires data_backend='in_memory' for Pretrain, SFT and CPT")
         check_grain_runtime()
+    elif backend != "in_memory":
+        raise ValueError(f"unknown data_backend: {backend!r}")
     if train_config.use_torchtitan_npu:
         # Activate the optional plugin before importing the training engine.
         import torch_npu  # noqa: F401
@@ -273,7 +278,7 @@ def _run_train(
     bind_override(model_spec, family, hf_assets_path)
 
     stage = _infer_stage(streams)
-    if getattr(train_config, "data_backend", "grain") != "grain":
+    if train_config.data_backend == "in_memory":
         return _run_torchtitan_token_backend(
             model_config, train_config, streams, hf_ckpt_path, task_name, _batch_validator,
             _run_output, model_spec, hf_assets_path, stage,
@@ -374,14 +379,6 @@ def _run_train(
 
     if _batch_validator is not None:
         trainer._batch_validator = _batch_validator
-
-    if train_config.fsdp_gas_no_sync:
-        logger.warning(
-            "fsdp_gas_no_sync=True 但当前 torchtitan upstream-tip 升级阶段暂未"
-            "重新接回新 TrainingEngine（见 docs/torchtitan_upgrade_plan_2026-11.md "
-            "§42）——训练数值结果不受影响，只是缺少这项 GAS 跨机 all-reduce "
-            "skip 通信优化，仍会按『每 microbatch 都 all-reduce』的默认路径跑。"
-        )
 
     _wire_grain_loss(
         trainer, dataloader_cfg.weighted,

@@ -1,6 +1,7 @@
 """Project built-in MTP objective metrics into the ordinary trainer's scalar stream."""
 
 import math
+from copy import copy
 
 # TorchTitan sums /mean across GAS and the DP/CP loss mesh. The presence
 # witness is replicated across that mesh when global counts are available.
@@ -46,7 +47,27 @@ class _ObservedUpstreamMTP:
         import torch
         from torchtitan.components.loss import IGNORE_INDEX
 
-        loss, metrics = self.loss(pred, labels, global_loss_token_counts, **loss_inputs)
+        # TorchTitan 0.5 returns (loss, {}) and calls its CE once for the main
+        # output, then once per depth. Observe those calls on a private copy so
+        # nested calls and exceptions never replace the shared objective's CE.
+        objective = copy(self.loss)
+        cross_entropy = objective.cross_entropy_loss
+        metrics = {}
+        calls = 0
+
+        def record(*args, **kwargs):
+            nonlocal calls
+            term, details = cross_entropy(*args, **kwargs)
+            prefix = "mtp/main/" if calls == 0 else f"mtp/depth-{calls}/"
+            calls += 1
+            metrics[prefix + "loss/mean"] = term.detach()
+            metrics.update({prefix + name: value.detach() for name, value in details.items()})
+            return term, details
+
+        objective.cross_entropy_loss = record
+        loss, native_metrics = objective(pred, labels, global_loss_token_counts, **loss_inputs)
+        if calls != len(pred):
+            raise RuntimeError("Expected one native MTP cross-entropy call per prediction")
         num_depths = len(pred) - 1
         with torch.no_grad(), spmd.no_typecheck():
             # Mirror the native objective's scalar accumulation order and
@@ -59,7 +80,7 @@ class _ObservedUpstreamMTP:
                 supervised = torch.stack([target.ne(IGNORE_INDEX).any() for target in labels[1:]]).any()
             else:
                 supervised = global_loss_token_counts[1:].gt(0).any()
-        return loss, {**metrics, _LOSS: weighted, _ACTIVE: supervised.to(dtype=torch.int32)}
+        return loss, {**native_metrics, **metrics, _LOSS: weighted, _ACTIVE: supervised.to(dtype=torch.int32)}
 
 
 def bind_builtin_mtp_metrics(trainer) -> bool:
@@ -71,7 +92,7 @@ def bind_builtin_mtp_metrics(trainer) -> bool:
         return False
 
     from torchtitan.components.loss import ChunkedLossWrapper
-    from torchtitan.models.common.mtp import MTPLossWrapper
+    from torchtitan.models.common.mtp import MTPCrossEntropyLoss as UpstreamMTPLoss
 
     from titaninfra.models.deepseek_v3.mtp import MTPCrossEntropyLoss
 
@@ -80,9 +101,10 @@ def bind_builtin_mtp_metrics(trainer) -> bool:
     objective = loss.loss_fn if chunked else loss
     if isinstance(objective, MTPCrossEntropyLoss) and objective.mtp_scale:
         objective.monitor_builtin_mtp = True
-    elif chunked and type(objective) is MTPLossWrapper and objective.mtp_scale:
-        loss.loss_fn = _ObservedUpstreamMTP(objective)
-    elif not (chunked and isinstance(objective, _ObservedUpstreamMTP)):
+    elif type(objective) is UpstreamMTPLoss and objective.mtp_scale:
+        owner = loss if chunked else engine
+        owner.loss_fn = _ObservedUpstreamMTP(objective)
+    elif not isinstance(objective, _ObservedUpstreamMTP):
         return False
     loggers = trainer.metrics_processor.loggers
     if not any(isinstance(logger, BuiltinMTPMetrics) for logger in loggers):

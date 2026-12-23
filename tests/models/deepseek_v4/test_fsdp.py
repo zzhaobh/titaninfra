@@ -27,7 +27,9 @@ def test_mtp_blocks_receive_decoder_fsdp_and_restore_module_tree(monkeypatch):
     observed_layer_keys = []
 
     def capture_fsdp_call(model, *args, **kwargs):
-        del args, kwargs
+        assert kwargs["ep_degree"] == 4
+        assert kwargs["cpu_offload"] is True
+        assert kwargs["reshard_after_forward_policy"] == "never"
         observed_layer_keys.append(tuple(model.layers.keys()))
 
     monkeypatch.setattr(
@@ -40,17 +42,14 @@ def test_mtp_blocks_receive_decoder_fsdp_and_restore_module_tree(monkeypatch):
         "resolve_sparse_fsdp_mesh",
         lambda context: (object(), object()),
     )
-    # Decoder._apply_fsdp delegates to parallelism_context.storage_sharding
-    # .apply_to_decoder; capturing that call keeps the temporary-module
-    # registration lifecycle assertion on the real entry point.
-    storage_sharding = SimpleNamespace(apply_to_decoder=capture_fsdp_call)
+    monkeypatch.setattr(decoder_fsdp, "apply_fsdp_to_decoder", capture_fsdp_call)
 
     model._apply_fsdp(
-        parallelism_context=SimpleNamespace(
-            pp_enabled=False, ep=4, storage_sharding=storage_sharding
-        ),
+        parallelism_context=SimpleNamespace(pp_enabled=False, ep=4),
         precision=PrecisionConfig(param_dtype="float32", reduce_dtype="float32"),
-        parallelism=ParallelismConfig(),
+        parallelism=ParallelismConfig(
+            fsdp_enable_cpu_offloading=True, fsdp_reshard_after_forward="never"
+        ),
     )
 
     expected_during_fsdp = (*layer_keys_before, str(len(layer_keys_before)))

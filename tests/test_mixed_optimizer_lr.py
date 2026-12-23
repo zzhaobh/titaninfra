@@ -9,10 +9,10 @@ from torch import nn
 pytest.importorskip("torchtitan")
 
 from torchtitan.components.optim import AdamW
-from torchtitan.components.optim.lr_scheduler import LRSchedulersContainer
 
 from titaninfra.optimizers.mixed_optimizer import MixedOptimizersContainer
 from titaninfra.optimizers.muon import Muon
+from titaninfra.optimizers.resume import LRSchedulersContainer
 
 _CORE = r"^layers\.(?:[6-9]|1[0-7])\."
 _MUON_LR = 0.02

@@ -28,18 +28,10 @@ logger = logging.getLogger(__name__)
 _PARALLELISM_CONTEXTS: dict[tuple[Any, ...], Any] = {}
 
 
-def _share_parallelism_context(context):
-    """Reuse mesh objects when sequential trainers use the same topology and storage config."""
-    import dataclasses
-
-    storage = context.storage_sharding
-    storage_fields = (
-        tuple(sorted(dataclasses.asdict(storage).items())) if dataclasses.is_dataclass(storage) else repr(storage)
-    )
-    pg_options = tuple(
-        sorted((axis, repr(options)) for axis, options in context.process_group_options.items())
-    )
+def _share_parallelism_context(context, parallelism):
+    """Share meshes only within a process group, topology and FSDP policy."""
     key = (
+        torch.distributed.group.WORLD,
         context.dp_replicate,
         context.dp_shard,
         context.cp,
@@ -49,9 +41,11 @@ def _share_parallelism_context(context):
         context.world_size,
         context.enable_sequence_parallel,
         context._real_pp_group_for_fake_spmd,
-        type(storage),
-        storage_fields,
-        pg_options,
+        parallelism.fsdp_reshard_after_forward,
+        parallelism.fsdp_defer_gradient_reduction,
+        parallelism.fsdp_enable_cpu_offloading,
+        parallelism.fsdp_symm_mem_scope,
+        parallelism.fsdp_unshard_in_current_stream,
     )
     if key not in _PARALLELISM_CONTEXTS:
         _PARALLELISM_CONTEXTS[key] = context
@@ -155,7 +149,7 @@ if _TorchTitanTrainingEngine is not None:
         def _initialize_distributed_runtime(self) -> None:
             super()._initialize_distributed_runtime()
             self.parallelism_context = _share_parallelism_context(
-                self.parallelism_context
+                self.parallelism_context, self.config.parallelism
             )
             from torchtitan.distributed import utils as dist_utils
 

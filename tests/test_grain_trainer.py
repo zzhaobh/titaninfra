@@ -276,7 +276,7 @@ def test_grain_runtime_guard(monkeypatch, installed):
         run_train(None, recipe(), [])
 
 
-@pytest.mark.parametrize("installed", [None, "0.2.2"])
+@pytest.mark.parametrize("installed", [None, "0.5.0"])
 def test_stock_engine_rejected(monkeypatch, installed):
     from importlib import metadata
 
@@ -300,8 +300,8 @@ def test_python_floor(monkeypatch):
     from titaninfra.engine.pretrain import run_train
 
     cfg = recipe()
-    monkeypatch.setattr(sys, "version_info", (3, 10))
-    with pytest.raises(RuntimeError, match="Python >=3.11"):
+    monkeypatch.setattr(sys, "version_info", (3, 11))
+    with pytest.raises(RuntimeError, match=r"Python >=3\.12"):
         run_train(None, cfg, [])
 
 

@@ -208,7 +208,7 @@ class OffsetRMSNorm(Module):
         self.weight = nn.Parameter(torch.empty(config.dim))
 
     @local_compile(
-        "offset_rmsnorm", is_batch_invariant=False, is_bitwise=False, recompile_limit=16
+        "offset_rmsnorm", batch_invariant=False, recompile_limit=16
     )
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         # Upcast to float32 for numerical stability in pow/rsqrt
@@ -328,7 +328,7 @@ class Qwen35Attention(Attention):
         out_TD = out_THV.view(num_tokens, -1)
         return self.wo(out_TD)
 
-    @local_compile("partial_rope", is_batch_invariant=True, is_bitwise=False)
+    @local_compile("partial_rope", batch_invariant=True)
     def _partial_rope(
         self,
         xq_THK: torch.Tensor,

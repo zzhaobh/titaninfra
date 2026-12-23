@@ -21,8 +21,9 @@ def test_ep_combine_and_freeze():
         moe = cfg.layers[0].feed_forward
         assert moe.freeze_expert_bias and moe.load_balance_coeff == 1e-3
         assert isinstance(moe.routed_experts.token_dispatcher, AllToAllTokenDispatcher.Config)
-        # AllToAll combine uses the same FP32 _weighted_gather_sum as Local;
-        # exercise Local combine on CPU to verify FP32 multiply/sum before one cast.
+        # Local and AllToAll use the same 0.5 scatter. Verify the BF16
+        # per-route cast independently of the production implementation.
+        assert AllToAllTokenDispatcher._score_and_scatter_add is LocalTokenDispatcher._score_and_scatter_add
         local = LocalTokenDispatcher(
             LocalTokenDispatcher.Config(num_experts=2, top_k=2)
         )
@@ -33,7 +34,9 @@ def test_ep_combine_and_freeze():
         _, _, metadata = local.dispatch(x, scores_TK, ids_TK, routing_map_TE)
         outputs = torch.tensor([[1.0], [-1.0]], dtype=x.dtype)
         result = local.combine(outputs, metadata, x)
-        expected = (outputs.view(1, 2, 1) * scores_TK.view(1, 2, 1)).sum(dim=1).to(x.dtype)
+        products = outputs.view(1, 2, 1).float() * scores_TK.view(1, 2, 1)
+        expected = products.to(x.dtype).sum(dim=1)
+        assert not torch.equal(expected, products.sum(dim=1).to(x.dtype))
         assert result.dtype == torch.bfloat16 and result.shape == x.shape
         torch.testing.assert_close(result, expected, rtol=0, atol=0)
 

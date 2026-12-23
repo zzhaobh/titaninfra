@@ -3,10 +3,11 @@
 from dataclasses import dataclass, fields
 
 import torch
+from torchtitan.rl.trainer.batcher import Batcher, TrainingMicrobatch
 from torchtitan.rl.trainer.losses.grpo import GRPOLoss
-from torchtitan.rl.trainer.training_batch_builder import TrainingBatchBuilder, TrainingMicrobatch
 from torchtitan.tools.utils import round_up
 
+from titaninfra.rl.token_counts import single_objective_count
 from titaninfra.rl.training import WeightedTrainingSample
 
 
@@ -22,9 +23,9 @@ class MessageMicrobatch(TrainingMicrobatch):
         return inputs
 
 
-class MessageBatcher(TrainingBatchBuilder):
+class MessageBatcher(Batcher):
     @dataclass(kw_only=True, slots=True)
-    class Config(TrainingBatchBuilder.Config):
+    class Config(Batcher.Config):
         pass
 
     def _pack_training_samples(self, training_samples):
@@ -56,6 +57,8 @@ class MessageGRPOLoss(GRPOLoss):
         pass
 
     def __call__(self, logits, labels, global_loss_token_counts=None, *, advantages, loss_weight=None, **kwargs):
+        if global_loss_token_counts is not None:
+            single_objective_count(global_loss_token_counts)
         # For nonnegative w, min(w*r*A, w*clip(r)*A) = w*min(r*A, clip(r)*A).
         # Only form this product at the objective, after normalization and correction.
         return super().__call__(

@@ -10,7 +10,7 @@ This document is the complete public specification for the current Message IR,
 native encoding path, and RecordV1 integration. Exact signatures are also listed in
 the [API reference](api.md#message-format-conversion-apis).
 
-**Grain SFT/CPT.** Use `data_type="messages"`, `family="qwen3"`, `tokenizer_name="qwen3"` and `pack_strategy="full_sample"` for complete text conversations. Keep the chat template. Avoid segment truncation for whole trajectories. `hard_truncate` and `sentence_boundary` are unsafe for messages; oversized untruncated `no_pack` trajectories fail. Image support in adapters does not extend to [Grain Trainer](training.md#grain-dcp).
+**Kimi-VL-A3B (16B MoE).** For plain-text conversations set `data_type="messages"`, `family="kimi_vl"`, `sft_mask_mode="manual"` and `pack_strategy="full_sample"`. Use binary message weights for `in_memory` training. Keep complete turns and disable segment truncation. Avoid `hard_truncate` and `sentence_boundary` for messages. An oversized untruncated `no_pack` trajectory fails. Grain can check the data independently. See [Kimi-VL training and parallelism](kimi-vl-5d.md) for model execution.
 
 ## 1. Scope and design principles
 
@@ -249,9 +249,7 @@ only exception.
 
 ### `sft_mask_mode="manual"`
 
-Per-message weights pass through unchanged. Continuous values such as `0.5`
-can scale a message's contribution. The canonical normalized message contract
-requires weights in `[0, 1]`.
+The encoder preserves per-message weights in `[0, 1]`. For ordinary `in_memory` cross-entropy, use 0 to mask a reply and 1 to supervise it. After shifting, the loader rejects any label other than `-100` whose effective weight differs from 1. The [standalone encoder example](api.md#to_ir_messages) inspects fractional weights without training.
 
 ### `train_on_inputs=True`
 
@@ -264,10 +262,16 @@ Qwen3 `message_mask` uses native `tokenize_sample` validation for thinking setti
 
 Qwen3 multiplies the effective assistant weight by the multiplier for text, reasoning content and each complete tool call. Explicit block `weight` (0–1) wins over `type_overrides.text`, `.thinking` or `.tool_use` (default 1; finite nonnegative multipliers such as 3 are supported). `manual` respects message weights; `auto` resolves them by role. Zero masks labels. Reasoning markers and stops retain message weight. Merged same-type text blocks require equal multipliers.
 
-For example, on Qwen3 with `message.weight=0.5`, this gives tool calls weight 1.5. An explicit `tool_use` block weight of 0 masks that call. Tool results remain masked.
+**Grain data check only.** Keep this example out of `in_memory` training. For single-turn Grain `kimi_vl`, set `sft_mask_mode="manual"` and `message_mask={}` on the stream to enable sample overrides. In the record below, an assistant message weight of 0.5 and a text multiplier of 0.5 give the answer weight 0.25. The stop retains weight 0.5. This example uses Grain's dedicated reply handling. Direct `tokenize_sample` and multi-turn Kimi text require a unit text multiplier.
 
 ```json
-{"loss_config": {"type_overrides": {"thinking": 0.5, "tool_use": 3.0}}}
+{
+  "messages": [
+    {"role": "user", "blocks": [{"type": "text", "text": "2+2?"}]},
+    {"role": "assistant", "weight": 0.5, "blocks": [{"type": "text", "text": "4"}]}
+  ],
+  "loss_config": {"type_overrides": {"text": 0.5}}
+}
 ```
 
 ### Labels and positions
@@ -537,11 +541,11 @@ Audit counts do not authorize training on interrupted async rollouts.
 Grain reads raw `messages` directly. To validate message structure and save a portable copy, use a new bundle directory:
 
 ```bash
-python -m titaninfra.data.grain_cli convert chat.jsonl chat-bundle --dst-format parquet --check-messages --stream-id chat
+python -m titaninfra.data.grain_cli convert chat.jsonl chat-bundle --dst-format parquet --stream-id chat
 python -m titaninfra.data.grain_cli inspect chat-bundle --baseline chat.jsonl --baseline-stream-id chat
 ```
 
-The check validates nonempty Qwen3-compatible `messages`. Native encoding and loss masks are applied during training. See the [RecordV1 API](api.md#grain-cli-and-recordv1-api).
+For Kimi-VL, check the exported records with [native token counts](data.md#grain-document-token-counts). The optional `--check-messages` flag uses Qwen3 structural rules and cannot validate Kimi-VL labels. See the [RecordV1 API](api.md#grain-cli-and-recordv1-api).
 
 ## 11. Direct tokenization API
 
@@ -582,6 +586,14 @@ zero-loss samples:
 Do not bypass these checks by rendering a string outside the native pipeline.
 
 ## 13. Complete examples
+
+### Kimi-VL plain text
+
+Use this single-turn example with `family="kimi_vl"` and manual masking. Weight 1 keeps the answer supervised. The other examples in this section illustrate the shared schema for encoders that support those blocks.
+
+```json
+{"messages": [{"role": "user", "content": "2+2?"}, {"role": "assistant", "content": "4", "weight": 1.0}]}
+```
 
 ### Reasoning SFT
 
@@ -663,15 +675,4 @@ Qwen3 strict replay: `verified_sft_record` supports a single user → assistant 
 
 Pass an SFTSample or mapping with shared messages, system, tools and thinking_intent, then two Message sequences. Qwen3 and Inkling Mini support text and sequential paired tool exchanges. The returned offset is the unshifted prompt length. Both EncodedSample branches use manual weights; prompt history and tool receipts are masked. Prefix drift, identical input or supervised token sequences (including differences confined to tool receipts or masked content), branches without positively weighted assistant content or calls and overlength branches reject the pair.
 
-```python
-from transformers import AutoTokenizer
-from titaninfra.data.sft.preference import tokenize_preference
-
-tok = AutoTokenizer.from_pretrained("tests/fixtures/tokenizers/qwen3", local_files_only=True)
-prompt = {"messages": [{"role": "user", "content": "2+2?"}]}
-start, chosen, rejected = tokenize_preference(
-    prompt, [{"role": "assistant", "content": "4", "weight": 0.5}],
-    [{"role": "assistant", "content": "3"}], tok, "qwen3", max_length=256,
-)
-assert chosen.input_ids[:start] == rejected.input_ids[:start]
-```
+`tokenize_preference` accepts only the two families listed above. For Kimi-VL, check each plain-text reply with [direct tokenization](data.md#validation-and-direct-use). This checks the labels for one reply at a time and does not produce a preference pair.

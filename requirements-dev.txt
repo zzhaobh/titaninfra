@@ -1,4 +1,4 @@
-# Legacy environment. For Grain use a separate Python 3.11+ venv with .[train] and the README engine wheel.
+# Add the training wheel and .[train] from the README for engine-dependent tests.
 # TitanInfra development dependencies
 # Install with: pip install -r requirements-dev.txt
 
@@ -7,20 +7,17 @@
 # Test runner and coverage
 pytest>=7.0
 pytest-cov>=4.0
-pytest-xdist>=3.5
-
-# Multimodal data and dataset conversion
-lance
-datasets>=2.14.0
+pytest-xdist>=3.9.0
 
 # Deterministic language identification for the IF instruction verifier
 langdetect>=0.1.9
 
 # Optional SFT renderer and Harmony oracles (importorskip-guarded)
-# renderers 0.3.0 matches TorchTitan's runtime pin; the GPT-OSS 0.2.0 oracle
+# renderers 0.1.12 matches TorchTitan v0.5.0's runtime pin; the GPT-OSS 0.2.0 oracle
 # intentionally skips unless run in its own isolated environment.
 # oss-harmony exports the same import with different headers.
-renderers==0.3.0
+renderers==0.1.12
+httpx==0.28.1
 openai-harmony==0.0.8
 
 # Packaging, formatting, linting, typing, and pre-commit checks

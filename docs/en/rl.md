@@ -1,32 +1,74 @@
 # Native RL (GRPO and PPO)
 
-[简体中文](../zh-CN/rl.md) · [README](../../README.md) · [API reference](api.md) · [Training](training.md)
+[简体中文](../zh-CN/rl.md) · [README](../../README.md) · [API reference](api.md) · [Training](training.md) · [RL settings](rl-settings.md)
 
-**New in 1.4.0.** The RL module adds actor-critic PPO (a shared value head
-with token-level GAE) and synchronous multi-turn expert replay, including
-their combination — see the algorithm and expert-replay sections below.
+Use `Trainer` for pretraining, SFT and CPT. Choose `RLTrainer` when the
+policy must generate the replies used for learning. Both APIs share
+`ModelConfig` and `TrainConfig`. Import RL types from `titaninfra.rl`.
 
-**New in 1.3.0.** The native RL module under `titaninfra.rl` grows from the
-1.2.0 strictly synchronous single-turn GRPO trainer into a message-centric RL
-stack with bounded multi-turn environments, critic-free PPO, on-policy and
-overlap pipeline schedules, an instruction-following gym, a project-owned task
-gym, and an opt-in standalone CPU environment actor. It remains a standalone
-public API: it reuses the same `ModelConfig` and `TrainConfig` as
-Pretrain/SFT/CPT, the root `titaninfra` package does not re-export RL names,
-and there is no separate pip extra.
+## Follow one Kimi-VL rollout
+
+Start with the [complete GRPO example](../../README.md#grpo) for the 16B
+Kimi-VL MoE. These three sections of its `RLConfig` determine where a
+question comes from, who produces the answers and how the group is scored.
 
 ```python
-from titaninfra.rl import RLConfig, RLTrainer, RLResult, GRPOConfig, PPOConfig
+from titaninfra.rl import FunctionEnvConfig, FunctionRubricConfig, GRPOConfig, ExpertReplayConfig
+
+environment = FunctionEnvConfig(
+    dataset="titaninfra.rl.datasets.gsm8k:GSM8KDataset.Config",  # Import the trusted task builder.
+    dataset_kwargs={
+        "split": "train",  # Keep evaluation questions separate.
+        "seed": 0,  # Fix the subset independently of the generator seed.
+        "max_samples": 4,  # Increase this for more draws, including empty draws.
+        "max_prompt_chars": 4096,  # Filter source text before tokenization.
+    },
+    dataset_mode="stream",  # Consume the next question on each draw.
+    rollout_fn="examples.rl.math_env:rollout",  # Calls ctx.generate(sample.messages).
+    max_turns=1,  # Function environments allow one turn.
+    timeout_seconds=None,  # The rollout token budget still limits generation.
+)
+rubric = FunctionRubricConfig(fn="examples.rl.math_env:reward")  # Score the sampled answer.
+algorithm = GRPOConfig(
+    num_prompts_per_step=1,  # Number of questions per draw.
+    group_size=2,  # Sample two replies per question. Set train.global_batch_size to 1 × 2.
+    clip_epsilon=0.2, kl_coef=0.0,  # Use the supported zero-KL objective.
+    normalize_advantage=True, advantage_epsilon=1e-6,  # Normalize within each group.
+    loss_reduction="token_mean",  # Average over eligible action tokens.
+    expert_replay=ExpertReplayConfig(enabled=True),  # Preserve the sampled MoE routes.
+)
 ```
 
-This release is intentionally narrow. Dedicated guards reject invalid
-combinations, but a successfully constructed recipe is not evidence that an
-undocumented feature is supported — the validated matrix is stated explicitly
-below.
+1. **Read one task.** The [dataset builder](../../titaninfra/rl/datasets/gsm8k.py)
+   selects a seeded subset of a pinned GSM8K training split. A `Sample`
+   contains messages, an ID and metadata including the reference answer.
+2. **Generate two replies.** The [rollout function](../../examples/rl/math_env.py)
+   sends the messages to vLLM for each sibling. Each completion carries
+   its own sampled token IDs, behavior log probabilities and policy version.
+   The reference answer stays in metadata for scoring.
+3. **Build the update.** The rubric scores each completion. GRPO compares
+   eligible rewards within the group. With two completed answers and binary
+   scores, one correct and one incorrect gives a learning signal. Two equal
+   rewards yield an empty draw. The stream advances without an optimizer
+   update. The trainer packs admitted trajectories and masks prompt tokens.
+
+Omit `train.data_backend` for RL. `RLConfig` normalizes the shared training
+settings internally. The [controller](../../titaninfra/rl/trainer.py) reads
+`environment.dataset` and applies `dataset_kwargs` when constructing the
+task iterator. A path like `/data/math.jsonl` belongs in the task reader's
+arguments. The dataset field itself takes a trusted `module:attribute` path.
+
+The default `"stream"` mode skips the restored data cursor on resume. If
+the source runs out before the next complete draw, training stops with an
+error. With `"fixed_batch"`, the controller reuses the first
+`num_prompts_per_step` distinct prompts and generates fresh replies. When
+changing either group dimension, update `train.global_batch_size` to their
+product and check rollout concurrency. A fixed set of questions does not
+freeze the policy or its responses.
 
 ## RecordV1 RL
 
-Run in the Grain environment. Pass `dataset` and `dataset_kwargs` below to your math recipe’s `environment`, replacing the temporary path with persistent local JSONL, Parquet, Lance or a complete [RecordV1](data.md#recordv1) directory. Select `math_reward` in the recipe. Optional `reward_type` must be `math`. Original fields travel as metadata; decimal `ground_truth` supplies `expected` and `answer`. Instead of `prompt`, use text `messages` with only `role` and `content`, ending with a user message.
+The task reader uses Grain file-reading utilities. Install their dependencies and check one record on CPU. Pass the example’s `dataset` and `dataset_kwargs` to the `FunctionEnvConfig` above, replacing the temporary path with persistent local JSONL, Parquet, Lance or a complete [RecordV1](data.md#recordv1) directory. Select `math_reward` in the recipe. Optional `reward_type` must be `math`. Original fields travel as metadata; decimal `ground_truth` supplies `expected` and `answer`. Instead of `prompt`, use text `messages` with only `role` and `content`, ending with a user message.
 
 Required `max_samples` bounds the ordered prefix. Defaults are 32 rows and 256 MiB per window (`batch_size`, `max_bytes`). Opening still verifies the snapshot. Use consistent, unique `sample_id`, `task_id` or `id`; missing IDs use source identity and ordinal. Duplicate IDs fail when encountered. Supply enough tasks for complete batches; `fixed_batch` reuses the first batch. The controller manages policy versions and commits.
 
@@ -38,11 +80,15 @@ from titaninfra.rl.datasets.records import tasks
 from titaninfra.rl.rubrics.math import math_reward
 
 with TemporaryDirectory() as tmp:
+    # This one-row source exists only during the local check.
     path = Path(tmp) / "math.jsonl"
+    # Keep the reference in metadata so the model sees only the question.
     row = dict(id="q1", prompt="1+1?", ground_truth="2", reward_type="math")
     path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    # The controller imports this function and passes the reader arguments below.
     dataset = "titaninfra.rl.datasets.records:tasks"
     dataset_kwargs = dict(path=str(path), max_samples=1)
+    # Score a known answer without starting a model.
     sample = next(tasks(**dataset_kwargs))
     assert sample.sample_id == "q1" and math_reward(sample, "2").reward == 1
 ```
@@ -51,16 +97,12 @@ For converted tasks, point `path` at the complete bundle directory so the reader
 
 ## Quick Start
 
-Complete recipes live in the repository. All of them are import-safe: importing
-a recipe module or calling its factory performs no I/O, starts no servers, and
-touches no GPU; it only constructs and validates the frozen `RLConfig`. This is
-the supported CPU path — real training requires GPUs (see the support matrix
-and the runtime environment below).
+Run the complete [Kimi-VL GRPO](../../README.md#grpo) or [PPO](../../README.md#ppo) example from the repository root. Prepare a trusted local HF snapshot with its tokenizer, the task data and a fresh output directory. Make `examples.rl` importable on each worker. Start one controller with `python`. Monarch assigns GPUs from `resources`. The GRPO example uses two trainers and one generator. PPO uses two trainers and two generators. See the [mesh tutorial](kimi-vl-5d.md) for device assignments.
 
 | Recipe | What it demonstrates |
 |---|---|
 | [examples/rl/inkling2_mini_grpo.py](../../examples/rl/inkling2_mini_grpo.py) | Default RL debugging recipe. Eight GPUs run synchronous OpenMath GRPO with looped Transformer layers, MoE and colocated sleep and weight publication. |
-| [examples/rl/kimi_math.py](../../examples/rl/kimi_math.py) | Minimal single-turn GRPO: small groups from GSM8K-style math prompts, a frozen-policy preflight, and the full strict-native consistency configuration. |
+| [examples/rl/kimi_math.py](../../examples/rl/kimi_math.py) | Single-turn GRPO over GSM8K training questions. Two replies per prompt, strict native consistency, no preflight by default. |
 | [examples/rl/kimi_openmath16.py](../../examples/rl/kimi_openmath16.py) | Wider single-turn GRPO: larger sibling groups and concurrent rollout groups, chunked lm_head+loss, preflight and periodic frozen-policy evaluation, and opt-in diagnostics. |
 | [examples/rl/kimi_math16.py](../../examples/rl/kimi_math16.py) | Sixteen siblings per prompt over two single-GPU vLLM replicas (four-GPU topology). |
 | [examples/rl/kimi_qa.py](../../examples/rl/kimi_qa.py) | Single-turn extractive QA: pinned-revision SQuAD train rows with deterministic EM/F1 rewards. |
@@ -71,26 +113,7 @@ and the runtime environment below).
 | [examples/rl/kimi_ppo.py](../../examples/rl/kimi_ppo.py) | Critic-free PPO (`advantage_estimator="batch_mean"`): the tool-math recipe with only the algorithm arm swapped. |
 | [examples/rl/kimi_if.py](../../examples/rl/kimi_if.py) | Instruction-following PPO over the IF gym: single-turn or three-turn conversations with cumulative per-turn constraint scoring. |
 
-Prepare the original serving snapshot, converted training snapshot and OpenMath training data. Choose a fresh output directory. Use the Kimi-VL example below for the image GRPO regression.
-
-```python
-import os
-from examples.rl.inkling2_mini_grpo import build_config
-from titaninfra.rl import RLTrainer
-
-os.environ["TITANINFRA_INKLING2_RAW"] = "/models/Inkling-2-Mini-raw"
-config = build_config(root="/outputs/inkling-debug")
-trainer = RLTrainer(config=config, hf_ckpt_path="/models/Inkling-2-Mini-hf")
-result = trainer.run()
-```
-
-Constructing `RLTrainer` has no side effects; `run()` validates the recipe,
-provisions the Monarch runtime, runs the configured schedule, and returns an
-`RLResult` with `stage="rl"`, the checkpoint/run directories, the manifest
-path, the number of committed optimizer updates, and the final policy version.
-Each run also writes a resolved-config record and a manifest with per-step
-accepted/excluded/pending closure and failure accounting into the run
-directory.
+Build `RLConfig` on CPU to check the parameters. Calling `RLTrainer(config, hf_ckpt_path=hf).run()` starts the runtime. The returned `RLResult.steps` counts optimizer updates committed during this invocation. Check `manifest.json` for draw counts, failures, policy versions and the latest durable checkpoint. In logs-only mode, `ckpt_dir` is `None`.
 
 ### Geometry3K with Kimi-VL
 
@@ -133,15 +156,13 @@ step. A globally empty mask fails this check.
 
 ## Configuration shape
 
-`RLConfig` is the single root recipe. `RLConfig.model` and `RLConfig.train`
-are the exact same `ModelConfig`/`TrainConfig` classes used by Pretrain, SFT,
-and CPT — there are no RL-specific copies and no field translation. The
-remaining sections are small frozen Pydantic models (`extra="forbid"`), so a
-misspelled or unsupported field fails at construction time:
+Use [RL settings](rl-settings.md) to check every public constructor, its defaults and cross-field restrictions. For CISPO, IcePop and DPPO see the [objective comparison](rl-settings.md#3-objectives).
+
+`RLConfig` combines training, sampling and scoring settings. Inspect the assembled recipe, including `config.algorithm.expert_replay.enabled`, to check model-dependent defaults.
 
 | Section | Purpose |
 |---|---|
-| `algorithm` (`GRPOConfig` \| `PPOConfig`) | A typed union: group-relative GRPO or critic-free batch-mean PPO. Group size, prompts per update, clipping, `kl_coef`, advantage normalization, loss reduction, and optional decoupled `tis=TISConfig(...)`. |
+| `algorithm` | GRPO compares siblings. PPO uses a batch baseline or a shared critic. Set the group shape, clipping, reduction and optional TIS for the selected objective. |
 | `environment` (typed union) | `FunctionEnvConfig` (trusted dataset/rollout import paths, single-turn), `MessageEnvironmentConfig` (bounded N-turn message environment), `RLGymEnvironmentConfig` (project task gym), `IFEnvironmentConfig` (instruction-following gym), or `ActorEnvironmentConfig` (any message environment on a standalone CPU env actor). |
 | `rubric` (`FunctionRubricConfig` \| `CompositeRubricConfig`) | A trusted reward function import path, or a composed rubric with weighted per-sibling terms and an optional group scorer. |
 | `rollout` (`RolloutConfig`) | Sampling point, prompt/response token budgets, logprob mode, seed. |
@@ -166,23 +187,25 @@ Keep `rollout_test` unset. Fixed evaluation stays separate. For example, a
 two-update run with four prompts per step and four siblings can use this
 training-stream prefix.
 
+When adapting the opening GSM8K task, raise `dataset_kwargs["max_samples"]` to at least 128 and check that 128 candidates survive input filtering. Set `train.global_batch_size` to 4 × 4 = 16. Screening samples eight answers per prompt. Training draws four fresh ones.
+
 ```python
 from titaninfra.rl import PromptFilterConfig, PromptFilterResourcesConfig
 
 prompt_filter = PromptFilterConfig(
-    enabled=True,
-    sample_count=128,
-    prompts_per_batch=64,
-    samples_per_prompt=8,
-    min_pass_rate=0.0,
-    max_pass_rate=1.0,
-    min_valid_responses=2,
-    max_truncation_rate=1.0,
-    seed=1729,
-    resources=PromptFilterResourcesConfig(
-        gpu_memory_utilization=0.85,
-        max_num_seqs=16,
-        max_num_batched_tokens=4096,
+    enabled=True,  # Screen prompts before synchronous GRPO.
+    sample_count=128,  # Cover at least steps × num_prompts_per_step candidates.
+    prompts_per_batch=64,  # Screen this many questions together.
+    samples_per_prompt=8,  # Use a multiple of the training group size.
+    min_pass_rate=0.0,  # Exclude all-wrong prompts.
+    max_pass_rate=1.0,  # Exclude all-correct prompts.
+    min_valid_responses=2,  # Require enough valid replies to compare.
+    max_truncation_rate=1.0,  # Allow any truncation rate subject to the valid count.
+    seed=1729,  # Fix the screening seed.
+    resources=PromptFilterResourcesConfig(  # Tune the screening replicas independently.
+        gpu_memory_utilization=0.85,  # Reserve headroom for other GPU allocations.
+        max_num_seqs=16,  # Cap simultaneous sequences per replica.
+        max_num_batched_tokens=4096,  # Limit scheduled tokens per engine iteration.
     ),
 )
 ```
@@ -208,19 +231,18 @@ validation data when comparing policies.
 
 ## Algorithms: GRPO, DAPO, critic-free PPO, and actor-critic PPO
 
-`GRPOConfig` keeps the 1.2.0 semantics: group-relative advantages with
-`group_size >= 2`, `kl_coef=0`, and `loss_reduction="token_mean"`. Setting
+Both `GRPOConfig` and `PPOConfig` default to `loss_reduction="sequence_mean"` when constructed alone. Explicitly set `loss_reduction="token_mean"` for `RLConfig`. GRPO computes advantages within each prompt group and requires `group_size >= 2` and `kl_coef=0`. Setting
 `normalize_advantage=False` centers rewards within each group without dividing
 by the group standard deviation (the Dr. GRPO de-normalization ablation).
 
-`DAPOConfig(name="dapo", ratio_clip_low=0.20, ratio_clip_high=0.28)` is the
+`DAPOConfig(name="dapo", num_prompts_per_step=1, group_size=2, ratio_clip_low=0.20, ratio_clip_high=0.28)` is the
 Clip-Higher arm: it shares GRPO's per-group advantages and token-mean reduction
 while delegating to upstream TorchTitan `DAPOLoss` with an asymmetric PPO clip
 band (`0 < ratio_clip_low <= ratio_clip_high < 1`), giving positive-advantage
 low-probability tokens more room to increase. It composes with TIS (including
 R3) and TIS expert replay on the same schedules as GRPO.
 
-`PPOConfig(name="ppo", advantage_estimator="batch_mean")` is the second typed
+`PPOConfig(..., advantage_estimator="batch_mean")` is the second typed
 algorithm arm. It is explicitly **critic-free**: one population mean/std
 baseline over the whole pre-DP train batch (ddof=0, scale
 `max(std, advantage_epsilon)`), no value model, no GAE, no value loss, and no
@@ -230,7 +252,7 @@ flat batches stay admissible when the batch has variance. The loss is the same
 shared upstream ratio + symmetric PPO clip used by GRPO; `PPOConfig` admits
 `group_size >= 1`.
 
-`PPOConfig(advantage_estimator="gae", critic=CriticConfig(...))` is the
+`PPOConfig(..., advantage_estimator="gae", critic=CriticConfig(...))` is the
 actor-critic arm. A small shared-backbone value head (one bias-carrying
 linear projection over the same decoder hidden states the policy loss
 consumes, zero-initialized) is trained together with the policy: a no-grad
@@ -341,14 +363,14 @@ The [Dr.GRPO recipe](../../examples/rl/kimi_dr_grpo.py) uses `DrGRPOConfig` to c
       RLGymConfig,
   )
 
-  gym = RLGymConfig(size=8)  # size must equal algorithm.num_prompts_per_step
+  gym = RLGymConfig(size=8)  # Match algorithm.num_prompts_per_step.
   environment = ActorEnvironmentConfig(
-      dataset=RL_GYM_DATASET_PATH,
-      factory=RL_GYM_FACTORY_PATH,
-      dataset_mode="fixed_batch",  # reuse the fixed gym samples every update
-      dataset_kwargs=gym.model_dump(mode="json"),
-      max_context_tokens=1024,
-      workers=2,
+      dataset=RL_GYM_DATASET_PATH,  # Load the task prompts.
+      factory=RL_GYM_FACTORY_PATH,  # Construct a stateful environment.
+      dataset_mode="fixed_batch",  # Reuse prompts and resample replies.
+      dataset_kwargs=gym.model_dump(mode="json"),  # Pass JSON-compatible settings.
+      max_context_tokens=1024,  # Budget for the whole interaction.
+      workers=2,  # Run two environment workers.
   )
   ```
 
@@ -526,7 +548,7 @@ other combinations:
 | Model | `kimi_k2_7/Kimi-VL-A3B` in the 1.4.0 release. The development branch also uses `inkling2_loop/Mini` for text GRPO debugging as described below |
 | Parallelism | TP=PP=CP=1; EP=2 or EP=4 over FSDP |
 | Topology | Static disjoint trainer/generator GPUs by default; 4-trainer + 4-generator co-location is **opt-in** (`resources.colocate_generators=True`) |
-| Algorithms | Dr.GRPO; GSPO; GRPO; critic-free PPO (`batch_mean`); actor-critic PPO (`gae` + `CriticConfig`, shared value head, token-level GAE, synchronous-only); optional decoupled `tis=TISConfig(...)` on GRPO and critic-free PPO (real-machine validated on GRPO with synchronous fresh + DCP resume) |
+| Algorithms | DAPO, CISPO, IcePop, DPPO, Dr.GRPO; GSPO; GRPO; critic-free PPO (`batch_mean`); actor-critic PPO (`gae` + `CriticConfig`, shared value head, token-level GAE, synchronous-only); optional decoupled `tis=TISConfig(...)` on GRPO and critic-free PPO (real-machine validated on GRPO with synchronous fresh + DCP resume) |
 | Environments | Single-turn function env; bounded N-turn message env (`max_turns` 1–8) with the pinned two-turn tool recipes and IF-gym conversations; RLGym; IF gym; opt-in CPU environment actor; opt-in `SubprocessToolSandbox` (process/CPU/memory isolation only) |
 | Rubrics | Deterministic function/composed/group rubrics; opt-in `LLMJudgeReward` against an OpenAI-compatible `/v1/chat/completions` endpoint (CPU contract coverage) |
 | Schedules | `SyncConfig`; `PipelinedConfig` age 0 `dcp_save`; age 1 `train` with `off_policy_correction="ppo_clip"` (real-machine validated for PPO; GRPO age-1 is an offline contract only); `AsyncConfig` bounded FIFO async with `wait`/`drop`/`correct` (`correct` with `tis` on GRPO real-machine validated for `policy_age` 0–1, honest empty-step skip and DCP resume; `wait`/`drop` CPU contract coverage; no co-located sleep or PP>1) |
@@ -548,13 +570,16 @@ exercising the contract.
 
 ## Expert replay (experimental)
 
-`GRPOConfig.expert_replay` (also on `PPOConfig`) captures and replays the
-MoE routed-expert decisions vLLM returns, pinned to the
-`kimi_k2_7/Kimi-VL-A3B` architecture. `ExpertReplayConfig.enabled` defaults to
-`False` on the core config, while the Kimi MoE recipe factories
-(`make_kimi_openmath16_config`, `make_kimi_math16_config`,
-`make_kimi_tool_math_config`) enable it by default via `expert_replay=True`
-(pass `expert_replay=False` to opt out). Real-machine validation covers
+R3 lets the training forward reuse the experts selected by vLLM for each token.
+A standalone `ExpertReplayConfig()` has `enabled=False`. When you omit
+`enabled`, `RLConfig` enables R3 for `kimi_k2_7/Kimi-VL-A3B` and
+`inkling2_loop/Mini`. It also enables generator prefix caching when
+unspecified. Explicitly disabling the cache conflicts with R3.
+For Kimi image GRPO or objectives that reject R3 such as GSPO, set
+`expert_replay=ExpertReplayConfig(enabled=False)` on the algorithm.
+Check the other restrictions of the selected task separately.
+
+Real-machine validation covers
 single-turn synchronous GRPO, and PPO + R3 in synchronous multi-turn message
 environments (every turn's capture is stitched into one continuous routing
 array over the EXTEND-bridged stream) including the combined actor-critic arm,
@@ -577,9 +602,9 @@ Pass this as `diagnostics` when constructing `RLConfig`. Parquet defaults to off
 from titaninfra import DiagnosticsConfig
 
 diagnostics = DiagnosticsConfig(
-    rollout_parquet=True,
-    rollout_parquet_prompt_mode="delta",
-    rollout_parquet_queue_size=8,
+    rollout_parquet=True,  # Export resolved groups for inspection.
+    rollout_parquet_prompt_mode="delta",  # Avoid repeating shared prompt prefixes.
+    rollout_parquet_queue_size=8,  # Bound outstanding export work.
 )
 ```
 
@@ -594,8 +619,7 @@ It rejects compacted `EXTEND`. Direct writers use `RolloutParquetWriter(run_dir,
 capacity=8, prompt_mode="delta")`.
 
 After shutdown, set `RUN_DIR` to the attempt root containing `manifest.json`.
-Check `rollout-delivery-*.json` against independently known steps. For example,
-a run resumed at 40 and ending at 60 expects steps 41 through 60:
+Check `rollout-delivery-*.json` against draw numbers. Empty draws with recorded groups count even when the policy version stays unchanged. If `step_serial=40` at resume and the next 20 draws all produce groups, expect 41 through 60.
 
 ```bash
 python - "$RUN_DIR" <<'PY'
@@ -712,7 +736,7 @@ An isolated generator matched 128/128 greedy tokens against 0.33.1 and passed tw
 
 ## Runtime environment
 
-The [root Dockerfile](../../Dockerfile) pins TorchTitan `429b33b9fac14323c097771dfaa0ab11d246e1b7`
+The [root Dockerfile](../../Dockerfile) pins TorchTitan `cfd0d6e12a137fd36175b5fa3a69d240705894da`
 and vLLM `0.35.0` for the current RL target. Provision torchmonarch and
 the GPU dependencies for the selected recipe. Verify the running server,
 trainer and worker builds before launch. The [legacy full image definition](../../docker/titaninfra-full.Dockerfile)
@@ -789,6 +813,22 @@ On a 16B MoE, each synchronous DCP save wrote about 125 GB and each full CPU SHA
 
 ## Inkling 2 Mini (experimental)
 
+Prepare the original serving snapshot, the converted training snapshot and OpenMath data. Use a fresh output directory.
+
+```python
+import os
+from examples.rl.inkling2_mini_grpo import build_config
+from titaninfra.rl import RLTrainer
+
+# Point vLLM at the original serving snapshot.
+os.environ["TITANINFRA_INKLING2_RAW"] = "/models/Inkling-2-Mini-raw"
+config = build_config(root="/outputs/inkling-debug")
+if __name__ == "__main__":
+    # Give the trainer its converted snapshot and launch only one controller.
+    trainer = RLTrainer(config=config, hf_ckpt_path="/models/Inkling-2-Mini-hf")
+    result = trainer.run()
+```
+
 The [recipe](../../examples/rl/inkling2_mini_grpo.py) requires the [converted floating-point checkpoint](training.md#inkling-2-mini), `inkling2_loop/Mini`, the `inkling2_loop` renderer, synchronous GRPO, `tp=cp=pp=1`, standard EP, frozen vision and projector, NCCL and, by default, no expert replay. Loop-aware replay has a separate check. Sampling ends at `200006`; `<|end_message|>` separates blocks. The tested nightly expands marker `200005` into the marker and one `200054` per grid cell. Only cells are training placeholders. The optional BF16 plugin passed partial dense and expert NCCL updates. Image GRPO remains gated.
 
 `StreamConfig.image_budget` enables sizing in Grain SFT. Controlled single-turn
@@ -859,7 +899,12 @@ up to 11,264 response tokens.
 ```python
 from examples.rl.inkling2_mini_grpo import build_config
 
-cfg = build_config(gpus=8, context_tokens=12288, reasoning_effort="minimal", temperature=0.5)
+cfg = build_config(
+    gpus=8,  # Select the eight-GPU layout.
+    context_tokens=12288,  # Share the window between prompt and completion.
+    reasoning_effort="minimal",  # Request effort 0.1 for Mini.
+    temperature=0.5,  # Hold this fixed when comparing effort levels.
+)
 ```
 
 `rollout.max_prompt_tokens` and `rollout.max_response_tokens` are positive integers whose sum must fit both training and serving windows. Inkling accepts a finite `rollout.effort` in [0, 0.99] or a name below. If the legacy `renderer.reasoning_effort` is also set, the values must agree. Effort is a prompt instruction. Zero can still produce a thinking block. Omit this field for Kimi-VL. Exclude entire length-stopped responses before checking for mixed rewards.
@@ -879,17 +924,25 @@ In the original 1,024-token screening run, GSM8K at effort 0.1 yielded 64/72 cor
 
 ## Rollout supervision
 
+For the opening Kimi example, set `expert_replay=ExpertReplayConfig(enabled=False)` on the algorithm before passing `rollout_config` as `RLConfig(rollout=..., ...)`. Check both training and serving windows against the new combined budget of 2,560 tokens.
+
 ```python
 from titaninfra.rl.config import RolloutConfig
 
-rollout = RolloutConfig(
-    temperature=1.0, top_p=1.0, top_k=0, seed=42,
-    max_prompt_tokens=2048, max_response_tokens=512,
-    logprobs_mode="processed_logprobs",
-    message_mask={"history_scope": "last_user_turn",
-                  "type_overrides": {"thinking": 0.25, "text": 1.0, "tool_use": 2.0}},
+rollout_config = RolloutConfig(
+    temperature=1.0,  # Keep the original logit scale.
+    top_p=1.0,  # Keep the full probability mass.
+    top_k=0,  # Disable top-k filtering.
+    seed=42,  # Fix the sampling seed.
+    max_prompt_tokens=2048,  # Check both caps against the model window.
+    max_response_tokens=512,  # Include reasoning in the response budget.
+    logprobs_mode="processed_logprobs",  # Use probabilities after sampling transforms.
+    message_mask={
+        "history_scope": "last_user_turn",  # Select replies after the last user query.
+        "type_overrides": {"thinking": 0.25, "text": 1.0, "tool_use": 2.0},  # Scale block losses.
+    },
 )
-print(rollout.model_dump_json())
+print(rollout_config.model_dump_json())  # Inspect the resolved settings.
 ```
 
 Set `rollout.message_mask` on GRPO or PPO `batch_mean` recipes. Omit it for legacy behavior. `all_assistant` (default) keeps eligible sampled actions; `last_assistant` keeps the final response; `last_user_turn` keeps actions after the last user query, including tool calls. Set `EnvStep(user_query=False)` for observations represented as user messages. Prompts, tool results and environment input stay masked.
@@ -902,13 +955,18 @@ The trainer multiplies message weight by explicit block weight or the type overr
 
 ## Verify RL samples for SFT
 
-Keep the trusted in-memory rollout and full original messages including the final assistant. Use the target SFT `StreamConfig` and tokenizer:
+Keep the trusted in-memory rollout and full original messages including the final assistant. Use the target SFT `StreamConfig` and tokenizer.
+
+For `kimi_vl` text, the verifier rejects completions carrying expert routes. Set `algorithm.expert_replay.enabled=False` before sampling for strict SFT replay and retain the complete trajectory.
 
 ```python
 from titaninfra.rl.sft_replay import verified_sft_record
 
-row = {"sample_id": rollout.sample_id, "messages": messages}
-record = verified_sft_record(rollout, row, config, tokenizer, seq_len=8192)
+def verify_for_sft(rollout, messages, stream, tokenizer, *, seq_len=8192):
+    # Pair the original sampled trajectory with its complete conversation.
+    row = {"sample_id": rollout.sample_id, stream.messages_key: messages}
+    # Use the target StreamConfig, the original tokenizer and the SFT length limit.
+    return verified_sft_record(rollout, row, stream, tokenizer, seq_len=seq_len)
 ```
 
 JSONL and Parquet rollout diagnostics expose `query_start`, `bridge_action` and `prompt_prefix_len` when available. For `verified_sft_record`, keep the original `Turn.prompt_token_ids` and behavior `Completion.token_ids`. Require `finish_reason="stop"` and a single family stop ID at the end; a supplied `stop_reason` must match that ID. Exclude `length` even if rendering the visible text would append a stop.
@@ -919,10 +977,10 @@ For continuous `kimi_vl` text use `sft_mask_mode="manual"` and pass the same `Me
 
 For `last_user_turn`, check the result against the trusted rollout. Suppose each of three replies has two eligible targets including its stop. With `query_start=[0,1,1]`, the third prompt carries a user-role observation (`user_query=False`): keep four targets across replies 2 and 3. With `[0,1,2]`, identical tokens represent a new query: keep only the two targets in reply 3. For a continuing query, `verified_sft_record` writes `user_query=False` on the user message. Replay rejects a conflicting flag or a missing observation flag in a saved row. Recheck saved rows with `verified_sft_record` for matching token IDs, labels and effective weights at every position.
 
+Qwen3 strict replay: `verified_sft_record` supports a single user → assistant tool call → paired tool result → optional `Observation:` → assistant text (optionally explicit thinking). Use manual SFT and the same `MessageMaskConfig` on both sides; only `tool_use` may override the multiplier. For the five-message LocalToolEnv form, both turns require `query_start=0` and the exact EXTEND prompt. The saved user observation requires `user_query=false` and stays masked. Grain re-encodes either form, masks the separator after the first stop, excludes the final separator and omits the injected empty thinking envelope for plain replies. Keep both turns of `rl_replay` and the original messages together.
+
 ## Block monitoring
 
 Set `diagnostics=DiagnosticsConfig(block_metrics=True)` in `RLConfig` (default off). Existing JSONL, TensorBoard and W&B exports share their usual cadence. On `rl/step_serial`, `tools/calls_per_rollout` divides actual executions by `tools/observed_rollouts` (instrumented LocalToolEnv). `tools/execution_success_rate` and `tools/execution_failure_rate` divide by `tools/executions`; `tools/parse_error_rate` and `tools/schema_error_rate` divide by `tools/attempts` (executions plus rejected attempts). `agent/task_success_rate` uses explicit boolean `RubricOutput.breakdown["task_success"]` over `agent/scored_rollouts`. Undefined rates are omitted.
 
 On committed `trainer/step`, `rl_block_tokens/{text,thinking,tool_use,stop,unclassified}` counts finite, loss-enabled sampled positions after correction, once per DP column. Unknown or unsupported span paths contribute to unclassified. A plain JSON call in a text-only protocol retains its text classification.
-
-Qwen3 strict replay: `verified_sft_record` supports a single user → assistant tool call → paired tool result → optional `Observation:` → assistant text (optionally explicit thinking). Use manual SFT and the same `MessageMaskConfig` on both sides; only `tool_use` may override the multiplier. For the five-message LocalToolEnv form, both turns require `query_start=0` and the exact EXTEND prompt. The saved user observation requires `user_query=false` and stays masked. Grain re-encodes either form, masks the separator after the first stop, excludes the final separator and omits the injected empty thinking envelope for plain replies. Keep both turns of `rl_replay` and the original messages together.

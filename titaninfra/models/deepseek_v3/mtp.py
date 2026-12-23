@@ -267,10 +267,9 @@ class MTPDecoder(Decoder):
         from torchtitan.distributed.fsdp import get_fsdp_reshard_after_forward_policy
         from torchtitan.distributed.fsdp_lifecycle import complete_fsdp_grouped_forward
 
-        storage_sharding = parallelism_context.storage_sharding
         decoder_layers = cast(list[FSDPModule], list(self.layers.values()))
         explicit_prefetch = (
-            parallelism_context.ep > 1 or storage_sharding.unshard_in_current_stream
+            parallelism_context.ep > 1 or parallelism.fsdp_unshard_in_current_stream
         )
         if explicit_prefetch:
             decoder_layers[-1].set_modules_to_forward_prefetch(
@@ -288,7 +287,7 @@ class MTPDecoder(Decoder):
         cast(Module, self.norm).register_forward_hook(complete_head_forward)
 
         reshard_after_forward = get_fsdp_reshard_after_forward_policy(
-            storage_sharding.reshard_after_forward, parallelism_context.pp_enabled
+            parallelism.fsdp_reshard_after_forward, parallelism_context.pp_enabled
         )
         if self.enable_weight_tying or not reshard_after_forward:
             return

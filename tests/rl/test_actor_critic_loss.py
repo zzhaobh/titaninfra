@@ -295,7 +295,6 @@ def test_packed_microbatch_loss_kwargs_drive_the_wrapper():
         dp_degree=1,
         pad_id=0,
         temperature=1.0,
-        num_topk_logprobs=0, replays_kept_sets=False,
     )
     microbatch = batcher._pack_training_samples([sample])
     loss_kwargs = microbatch.as_input_dict()["loss_kwargs"]
@@ -326,3 +325,9 @@ def test_packed_microbatch_loss_kwargs_drive_the_wrapper():
         old_values=microbatch.old_values,
     )
     assert total.item() == manual.item()
+
+
+@pytest.mark.parametrize("counts", [[3.0, 0.0], [[3.0]], []])
+def test_critic_refuses_extra_or_missing_policy_denominators(counts):
+    with pytest.raises(ValueError, match="global_loss_token_counts has an unsupported shape"):
+        _call(_loss(), counts=counts)

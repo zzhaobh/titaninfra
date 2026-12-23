@@ -45,6 +45,7 @@ def test_k3_dist_muon_has_layout_for_every_selected_parameter():
 
     assert dist_muon.compute_sharding_by_fqn
     assert dist_muon.bucket_configs
+    assert dist_muon.max_nccl_ctas_for_comms == 8
     from titaninfra.engine.pretrain import _apply_attn_backend
 
     model_spec = _apply_attn_backend(model_spec, "flex")

@@ -305,3 +305,18 @@ def test_old_policy_restores_wrapped_observer():
     assert wrapper.loss_fn is observer
     observer.assert_not_called()
     assert actual.shape == (6,) and torch.isfinite(actual).all()
+
+
+@pytest.mark.parametrize("shape", [(), (1,)])
+def test_recount_keeps_the_batch_shape_across_scalar_and_singleton_leaves(shape):
+    from titaninfra.rl.services.old_policy import _recount
+
+    a, b = packed(), packed()
+    b.loss_token_counts = torch.tensor(2)
+    batch = Batch([[[a]], [[b]]], torch.tensor(9).reshape(shape), torch.tensor([10]))
+    engine = SimpleNamespace(parallelism_context=SimpleNamespace(dp_enabled=False))
+    result = _recount(engine, [[a], [b]], batch)
+    assert result.global_loss_token_counts.shape == shape
+    assert result.global_loss_token_counts.item() == 5
+    assert batch.global_loss_token_counts.item() == 9
+    assert result.global_routing_token_counts is batch.global_routing_token_counts

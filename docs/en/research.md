@@ -144,26 +144,48 @@ different loss normalization, and incompatible optimizer/checkpoint state.
 TitanInfra instead treats text and messages as two data types flowing through the
 same engine.
 
-This enables mixed Pretrain + SFT (CPT) without an intermediate format rewrite:
+For the 16B Kimi-VL MoE, start with the model and training settings in the
+[four-GPU tutorial](kimi-vl-5d.md). Keep `data_backend="in_memory"` and
+replace its single stream with these two inputs. Pass `streams=streams`
+to `Trainer`. Supply text-only conversations for the Kimi-VL message encoder.
 
 ```python
+from titaninfra import PackStrategy, StreamConfig
+
 streams = [
-    StreamConfig(local="/data/general.jsonl", tokenizer_name="qwen3",
-                 data_type="text", proportion=0.7),
-    StreamConfig(local="/data/sft.parquet", tokenizer_name="qwen3",
-                 data_type="messages", family="qwen3", proportion=0.3),
+    StreamConfig(
+        local="/data/general.jsonl",  # Read the text field in each JSON object.
+        family="kimi_vl", tokenizer_name="kimi_vl",  # Match the Kimi-VL tokenizer.
+        data_type="text",  # Use next-token targets across the text.
+        pack_strategy=PackStrategy.HARD_TRUNCATE,  # Split long documents across rows.
+        proportion=0.7,  # Weight packed rows, independent of source file size.
+    ),
+    StreamConfig(
+        local="/data/sft.parquet",  # Read the messages column.
+        family="kimi_vl", tokenizer_name="kimi_vl",  # Render the native conversation format.
+        data_type="messages",  # Apply role-aware supervision.
+        pack_strategy=PackStrategy.FULL_SAMPLE,  # Keep each conversation together.
+        proportion=0.3,  # Adjust both weights together to change the mix.
+    ),
 ]
 ```
 
-The training stage follows the data types, and the same model, distributed
-strategy, optimizer, and checkpoint infrastructure can be reused. This is a
-programming-model decision, not a claim that every model family supports every
-parallel or kernel combination.
+The in-memory loader builds separate packed pools and draws rows according
+to the stream weights. For example, 70 text rows and 30 conversation rows
+could yield a much smaller message share of the loss if most conversation
+tokens are masked. Compare the number of supervised targets per stream as
+well as the row mix. Neither a 70/30 file split nor a 70/30 count of source
+records determines that ratio.
+
+[Native RL](rl.md) changes where the targets come from. A math dataset
+supplies questions and reference answers. The policy samples replies and
+the rubric scores them. Changing a stream proportion cannot change the
+number of replies per prompt. Use `algorithm.group_size` for that.
 
 ### Token-aware scheduling
 
 File count and byte size are poor proxies for training work.
-Grain plans updates from packed rows. A row of `n` tokens contributes `n - 1`
+For models using the separate Grain backend, Grain plans updates from packed rows. A row of `n` tokens contributes `n - 1`
 real inputs after shifting. The default exact budget requires the sum to reach
 `global_batch_size × seq_len` at a row boundary. Physical placement across DP
 ranks follows selection, so the logical order is independent of placement.
@@ -176,11 +198,11 @@ MuonAdamW assigns eligible 2D matrices and named 3D expert tensors to Muon and
 other parameters to AdamW. The important recipe choice is how the Muon update is
 scaled.
 
-TitanInfra uses:
+For a matrix of shape `m × n`, the scaling part of the optimizer is:
 
-```python
-scale = muon_scale_factor * sqrt(max(m, n))
-p.add_(update, alpha=-lr * scale)
+```text
+scale = muon_scale_factor × sqrt(max(m, n))
+weight change = -muon_lr × scale × orthogonalized update
 ```
 
 Newton–Schulz orthogonalization gives an update matrix with approximately
@@ -261,7 +283,7 @@ keeps `grid_thw` aligned with placeholder order, and constructs MRoPE positions
 where supported. Text-only batches follow the same token/mask path without
 injecting image tensors.
 
-Qwen3.5 uses a hybrid GatedDeltaNet/full-attention decoder with a vision tower,
+One family-specific implementation, Qwen3.5, uses a hybrid GatedDeltaNet/full-attention decoder with a vision tower,
 patch merger, and MRoPE. Kimi-VL combines MoonViT, a projector, and a DeepSeek-V3
 language tower. These are family-specific paths, not generic multimodal claims
 for every model.

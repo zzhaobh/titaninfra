@@ -43,7 +43,7 @@ def _optimizer(decoder):
 
 def _oracle(decoder, config, clip, *, rank_zero_empty, counts_expected):
     from torchtitan.components.loss import IGNORE_INDEX
-    from torchtitan.models.common.mtp import MTPLossWrapper
+    from torchtitan.models.common.mtp import MTPCrossEntropyLoss
 
     samples = [tokens for rank in _TOKENS for tokens in rank]
     pairs = [(tokens, index) for tokens, anchors in zip(samples, _ANCHORS, strict=True) for index in anchors]
@@ -58,7 +58,15 @@ def _oracle(decoder, config, clip, *, rank_zero_empty, counts_expected):
     assert counts.tolist() == [0, *counts_expected]
     scores = decoder.scores[torch.tensor([tokens[i] for tokens, i in pairs])]
     predictions = (scores.new_zeros((len(pairs), 2)), *scores.unbind(dim=1))
-    loss, metrics = MTPLossWrapper.Config(mtp_scale=config.mtp_scale).build()(predictions, tuple(labels), counts)
+    objective = MTPCrossEntropyLoss.Config(mtp_scale=config.mtp_scale).build()
+    loss, _ = objective(predictions, tuple(labels), counts)
+    # Keep a per-depth oracle independent of the production reducer.
+    metrics = {
+        f"mtp/depth-{depth}/loss/mean": torch.nn.functional.cross_entropy(
+            predictions[depth].detach(), labels[depth], ignore_index=IGNORE_INDEX, reduction="sum"
+        ) / counts[depth].clamp_min(1)
+        for depth in range(1, 8)
+    }
     loss.backward()
     unclipped = decoder.scores.grad.detach().clone()
     norm = clip(decoder.parameters(), config.max_grad_norm)

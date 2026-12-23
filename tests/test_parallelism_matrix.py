@@ -161,7 +161,7 @@ def _build_context(combo: ParallelCombo, topo) -> ParallelismContext:
     )
     parallelism = model_config.to_torchtitan_parallelism_config()
     return ParallelismContext.from_config(
-        parallelism, topo, dump_folder="/tmp/fake_pg_matrix", process_group_options={}
+        parallelism, topo, dump_folder="/tmp/fake_pg_matrix"
     )
 
 

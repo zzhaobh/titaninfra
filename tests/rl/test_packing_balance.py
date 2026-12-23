@@ -14,8 +14,8 @@ def _leaf(routing, loss, patches=0):
     if patches:
         options.update(grid_thw=torch.tensor([[1, 1, patches]]), pixel_values=object())
     return SimpleNamespace(
-        routing_token_counts=torch.tensor([routing, 0]),
-        loss_token_counts=torch.tensor([loss, 0]),
+        routing_token_counts=torch.tensor([routing]),
+        loss_token_counts=torch.tensor([loss]),
         model_kwargs=options,
         behavior_logprobs=object(),
     )
@@ -76,3 +76,11 @@ def test_rejects_incomplete_rows_and_malformed_pressure():
         balance_rows([[_leaf(0, 3), _leaf(0, 0)]], dp_shard=1)
     empty, result = balance_rows([], dp_shard=2)
     assert empty == () and not result["changed"]
+
+
+@pytest.mark.parametrize("shape", [(2,), (1, 1), (0,)])
+def test_balancing_rejects_non_policy_count_shapes(shape):
+    invalid = _leaf(3, 2)
+    invalid.loss_token_counts = torch.zeros(shape, dtype=torch.long)
+    with pytest.raises(ValueError, match="unsupported shape"):
+        balance_rows([[invalid, _leaf(0, 0)]], dp_shard=1)

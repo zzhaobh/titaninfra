@@ -27,45 +27,18 @@ def weighted_situ(gate_up, scores):
     return (activated * scores.to(dtype).unsqueeze(-1)).to(gate_up.dtype)
 
 
-def _send_scores(dispatcher, scores, row_of_route, permutation, input_splits, output_splits, group):
+def _send_scores(dispatcher, sorted_scores, permutation, input_splits, output_splits, group):
     import spmd_types as spmd
     from torchtitan.distributed.spmd_types import maybe_set_sparse_mesh
-    from torchtitan.models.common.moe.token_dispatcher import _inverse_permutation, _PermuteRows
+    from torchtitan.models.common.moe.token_dispatcher import _PermuteRows
 
-    # The inverse of route->row maps each consecutive source send row back
-    # to exactly one token/slot; the receive permutation is already computed.
-    outgoing = _PermuteRows.apply(scores.reshape(-1, 1).float(), _inverse_permutation(row_of_route))
+    # TorchTitan sorts scores alongside the tokens before the EP exchange.
+    outgoing = sorted_scores.reshape(-1, 1).float()
     with maybe_set_sparse_mesh():
         if spmd.is_type_checking():
             outgoing = spmd.reinterpret_mesh(outgoing, spmd.current_mesh())
         received = dispatcher._dispatch_token_exchange(outgoing, group, output_splits, input_splits)
         return _PermuteRows.apply(received, permutation).squeeze(-1)
-
-
-def _combine_unweighted(
-    dispatcher,
-    down,
-    row_of_route,
-    permutation,
-    *,
-    input_shape,
-    input_splits,
-    output_splits,
-    score_shape,
-    output_dtype,
-    group,
-):
-    import spmd_types as spmd
-    from torchtitan.distributed.spmd_types import maybe_set_sparse_mesh
-    from torchtitan.models.common.moe.token_dispatcher import _PermuteRows
-
-    with maybe_set_sparse_mesh():
-        down = dispatcher._unpermute(down, input_shape, permutation)
-        returned = dispatcher._combine_token_exchange(down, group, input_splits, output_splits)
-    if spmd.is_type_checking():
-        returned = spmd.reinterpret_mesh(returned, spmd.current_mesh())
-    rows = _PermuteRows.apply(returned, row_of_route).unflatten(0, score_shape)
-    return rows.float().sum(dim=1).to(output_dtype)
 
 
 def _validate_route_inputs(x, scores, ids, route_map, padding):
@@ -127,18 +100,19 @@ def _expert_forward(expert, x_TD, topk_scores_TK, topk_expert_ids_TK, routing_ma
     if type(metadata) is not AllToAllDispatchMetadata:
         raise ValueError("expected standard AllToAll dispatch metadata")
     offsets = torch.cumsum(counts, dim=0, dtype=torch.int32)
-    remat.recompute_needs_tensor(metadata.row_of_route_N, metadata.permuted_indices)
+    sorted_scores = metadata.topk_scores_experts_sorted_N
+    remat.recompute_needs_tensor(sorted_scores, metadata.permuted_indices)
 
-    def send(scores, row_of_route, permutation):
+    def send(scores, permutation):
         return _send_scores(
-            dispatcher, scores, row_of_route, permutation, metadata.input_splits, metadata.output_splits, group
+            dispatcher, scores, permutation, metadata.input_splits, metadata.output_splits, group
         )
 
     owner_scores = remat.region(
         send,
         dispatcher.remat_region_name("pre_w2_scores"),
         recompute=dispatcher.remat_should_recompute("dispatch"),
-    )(topk_scores_TK, metadata.row_of_route_N, metadata.permuted_indices)
+    )(sorted_scores, metadata.permuted_indices)
     with maybe_set_sparse_mesh():
         remat.recompute_needs_tensor(routed)
         gate_up = expert.w13(routed.bfloat16(), offsets)
@@ -149,27 +123,10 @@ def _expert_forward(expert, x_TD, topk_scores_TK, topk_expert_ids_TK, routing_ma
             remat.recompute_needs_tensor(down)
             down = down.to(routed.dtype)
 
-    # The original collectives and permutation are retained. There is no
-    # score multiplication in the return path.
-    def combine(value, row_of_route, permutation):
-        return _combine_unweighted(
-            dispatcher,
-            value,
-            row_of_route,
-            permutation,
-            input_shape=metadata.input_shape,
-            input_splits=metadata.input_splits,
-            output_splits=metadata.output_splits,
-            score_shape=topk_scores_TK.shape,
-            output_dtype=x_TD.dtype,
-            group=group,
-        )
-
-    return remat.region(
-        combine,
-        dispatcher.remat_region_name("combine"),
-        recompute=dispatcher.remat_should_recompute("combine"),
-    )(down, metadata.row_of_route_N, metadata.permuted_indices)
+    # Scores have already been applied before W2. Preserve the release's
+    # native inverse exchange, deterministic scatter and recomputation policy.
+    unweighted = replace(metadata, topk_scores_experts_sorted_N=torch.ones_like(sorted_scores))
+    return dispatcher.combine(down, unweighted, x_TD)
 
 
 class Inkling2PreW2Experts(RoutedExperts):

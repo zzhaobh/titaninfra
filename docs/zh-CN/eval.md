@@ -12,24 +12,31 @@ vLLM token-in/token-out；评估生产路径不会调用 Jinja `apply_chat_templ
 
 ## 运行与多 Checkpoint 对比
 
+这里对生成的答案评分。要核对 `in_memory` 训练的二值损失掩码，请单独检查[编码标签](api.md#to_ir_messages)。
+
+用同一组纯文本问题对比 Kimi-VL-A3B Thinking（16B MoE）的两个检查点。两次评估使用同一套配套的本地分词器。允许执行本地 Python 代码前，请先审查 `tokenization_moonshot.py`。
+
+将 `--checkpoint` 指向两份完整的本地 HF 目录，随检查点一起修改 `--step` 和 `--output-dir`。两次运行保持任务、数据、渲染器和解码参数一致，便于 `compare` 对照两份报告。
+
 ```bash
 export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 
-# 评估已导出的 HF checkpoint
-python -m titaninfra.eval run --checkpoint /models/qwen3/step-100 --family qwen3 \
-  --task gsm8k --data /data/gsm8k.jsonl --output-dir /eval/q100 --step 100
+# Evaluate an exported HF checkpoint
+python -m titaninfra.eval run --checkpoint /models/kimi-vl/step-100 --family kimi_vl \
+  --tokenizer /models/Kimi-VL-A3B-Thinking --trust-remote-code \
+  --task gsm8k --data /data/gsm8k.jsonl --output-dir /eval/kimi-100 --step 100
 
-# 导出已完成的 DCP step-* 目录并评估
-python -m titaninfra.eval run --checkpoint /models/dcp/step-200 --checkpoint-format dcp \
-  --model-name qwen3/8B --hf-assets /models/Qwen3-8B --export-dir /models/export-200 \
-  --family qwen3 --task gsm8k --data /data/gsm8k.jsonl --output-dir /eval/q200 --step 200
+# Change checkpoint, output directory and step together. Keep the tokenizer fixed.
+python -m titaninfra.eval run --checkpoint /models/kimi-vl/step-200 --family kimi_vl \
+  --tokenizer /models/Kimi-VL-A3B-Thinking --trust-remote-code \
+  --task gsm8k --data /data/gsm8k.jsonl --output-dir /eval/kimi-200 --step 200
 
-# 在任务、数据、编码器与采样参数一致的前提下对比多个 checkpoint
-python -m titaninfra.eval compare /eval/q100/summary.json /eval/q200/summary.json \
+# Compare checkpoints on identical task, data, renderer, and sampling settings
+python -m titaninfra.eval compare /eval/kimi-100/summary.json /eval/kimi-200/summary.json \
   --output-dir /eval/trend
 
-# 脚本入口（复用同一套 CLI）
-python scripts/eval/run_offline_eval.py run --checkpoint /models/Kimi-VL-A3B --family kimi_vl \
+# Script entry point (same CLI)
+python scripts/eval/run_offline_eval.py run --checkpoint /models/Kimi-VL-A3B-Thinking --family kimi_vl \
   --task jsonl --data /data/questions.jsonl --output-dir /eval/kimi --trust-remote-code
 ```
 
@@ -38,6 +45,8 @@ python scripts/eval/run_offline_eval.py run --checkpoint /models/Kimi-VL-A3B --f
 tokenizer；目录名不是 `step-N` 时用 `--step` 显式记录步数。设置 `--max-model-len` 后，若提示词长度加上
 `--max-new-tokens`（默认 1024）超出上下文，会在推理前直接报错。默认每个提示词采样 1 次（`n=1`，
 `temperature=0`）。每次 `run` 结束会关闭内部创建的 vLLM 引擎以释放显存。
+
+直接评估 DCP 时，`--checkpoint-format dcp` 会先在 CPU 上导出。请同时指定 `--model-name kimi_k2_7/Kimi-VL-A3B`、配套的 `--hf-assets` 和新的 `--export-dir`。导出工具不会复制 `tiktoken.model` 和 `tokenization_moonshot.py`，所以 `--tokenizer` 仍应指向已审查的 Thinking 目录。若推理后端还需要模型代码，先备齐两份本地 HF 目录，再运行上面的命令。
 
 ## Python API（Jupyter）
 
@@ -48,7 +57,7 @@ tokenizer；目录名不是 `step-N` 时用 `--step` 显式记录步数。设置
 ```python
 from titaninfra.eval import Evaluator, compare
 
-ev = Evaluator("/models/Kimi-VL-A3B-Instruct", family="kimi_vl", max_model_len=8192, trust_remote_code=True)
+ev = Evaluator("/models/Kimi-VL-A3B-Thinking", family="kimi_vl", max_model_len=8192, trust_remote_code=True)
 try:
     display(ev.render("What is 6 * 7?"))
     display(ev.generate("What is 6 * 7?"))

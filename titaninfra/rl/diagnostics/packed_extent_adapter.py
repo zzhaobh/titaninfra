@@ -6,6 +6,7 @@ from dataclasses import fields, is_dataclass, replace
 import torch
 
 from titaninfra.rl.diagnostics.packed_extent import PackedExtentInput, PackedExtentPlan, plan_packed_extent
+from titaninfra.rl.token_counts import single_objective_count
 from titaninfra.rl.vision import SPECS
 
 _REQUIRED_FIELDS = (
@@ -92,7 +93,7 @@ def _adapt_leaf(leaf, *, expect_r3, model_family):
         value = getattr(leaf, name, None)
         if value is not None:
             _host(name, value, shape)
-    loss_count = _host("loss_token_counts", leaf.loss_token_counts, ())
+    loss_count = single_objective_count(_host("loss_token_counts", leaf.loss_token_counts), "loss_token_counts")
     routing_count = _host("routing_token_counts", leaf.routing_token_counts, (1,))
     if loss_count.dtype != torch.int64 or routing_count.dtype != torch.int64:
         raise ValueError("loss and routing token counts require int64 receipts")

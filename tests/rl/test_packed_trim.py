@@ -1,6 +1,6 @@
 """Tail trimming must preserve the complete packed policy and routing prefix."""
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 import pytest
 import torch
@@ -12,6 +12,14 @@ from titaninfra.rl.services.packed_trim import trim_rank_column
 from titaninfra.rl.services.supervision import MessageMicrobatch
 
 
+@dataclass(kw_only=True, slots=True)
+class _CompactMicrobatch(MessageMicrobatch):
+    # Optional compact payloads exercise the trim adapter independently of
+    # TorchTitan 0.5.0, whose native microbatch has neither of these fields.
+    generator_topk_token_ids: torch.Tensor
+    generator_topk_logprobs: torch.Tensor
+
+
 def _leaf(real):
     positions = torch.arange(8)
     padding = positions >= real
@@ -19,12 +27,12 @@ def _leaf(real):
     loss = ~padding & (positions > 0)
     values = torch.randn(8)
     routes = torch.where(padding, -1, 3)[:, None, None].expand(-1, 2, 2).contiguous()
-    return MessageMicrobatch(
+    return _CompactMicrobatch(
         input=torch.arange(8),
         labels=torch.arange(1, 9),
         positions=positions,
         padding_mask=padding,
-        loss_token_counts=loss.sum(),
+        loss_token_counts=loss.sum().reshape(1),
         routing_token_counts=(~padding).sum().reshape(1),
         generator_logprobs=values,
         temperature=torch.ones(8),
@@ -238,3 +246,35 @@ def test_failed_trim_does_not_publish_plans_to_shadow():
             global_routing_token_counts=torch.tensor([123]),
         )
     assert plans == []
+
+
+@pytest.mark.parametrize("shape", [(), (1,)])
+def test_trim_preserves_scalar_and_single_depth_loss_receipts(shape):
+    real, empty = _leaf(5), _leaf(0)
+    leaves = tuple(replace(m, loss_token_counts=m.loss_token_counts.reshape(shape)) for m in (real, empty))
+    column, _ = _trim([[leaves]], 0)
+    trimmed = column[0][0]
+    assert trimmed.loss_token_counts is leaves[0].loss_token_counts
+    assert trimmed.loss_token_counts.shape == shape
+    assert trimmed.loss_token_counts.item() == (trimmed.loss_mask & trimmed.generator_logprobs.isfinite()).sum().item()
+    assert trimmed.routing_token_counts.tolist() == [5]
+
+
+@pytest.mark.parametrize("field,total", [("loss", 2), ("routing", 3)])
+@pytest.mark.parametrize("layout", ["matrix", "multiple", "empty"])
+@pytest.mark.parametrize("global_count", [True, False])
+def test_trim_rejects_non_policy_counts_even_when_first_value_matches(field, total, layout, global_count):
+    invalid = {
+        "matrix": torch.tensor([[total]]),
+        "multiple": torch.tensor([total, 0]),
+        "empty": torch.empty(0, dtype=torch.int64),
+    }[layout]
+    real = _leaf(3)
+    key = f"{field}_token_counts"
+    options = {}
+    if global_count:
+        options[f"global_{key}"] = invalid
+    else:
+        real = replace(real, **{key: invalid})
+    with pytest.raises(ValueError, match=f"global {field}" if global_count else f"{key} has an unsupported shape"):
+        _trim([[(real, _leaf(0))]], 1, **options)

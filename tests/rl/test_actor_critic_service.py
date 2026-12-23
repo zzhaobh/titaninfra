@@ -391,13 +391,11 @@ def _make_service(
         elif actor_critic:
             config_cls = ActorCriticBatcher.Config
         else:
-            from torchtitan.rl.trainer.training_batch_builder import TrainingBatchBuilder
+            from torchtitan.rl.trainer.batcher import Batcher
 
-            config_cls = TrainingBatchBuilder.Config
+            config_cls = Batcher.Config
         inner = config_cls(rdma_min_tensor_bytes=None, **extra).build(
             pad_id=0 if pad_id is None else pad_id,
-            num_topk_logprobs=0,
-            replays_kept_sets=False,
             **kwargs,
         )
         recording = _RecordingBatcher(inner)
@@ -1121,7 +1119,6 @@ def _packed_microbatch(*, num_samples: int = 1, reward: float = 1.0):
         dp_degree=1,
         pad_id=0,
         temperature=1.0,
-        num_topk_logprobs=0, replays_kept_sets=False,
     )
     return batcher._pack_training_samples(samples)
 

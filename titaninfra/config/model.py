@@ -31,7 +31,7 @@ Required algorithm fields are dtype, param_dtype, attn_backend,
 attn_mask_type, ac_mode, and compile. Parallel degrees default to non-enabled
 except dp_shard=-1 for automatic FSDP sharding."""
 
-    name: str = Field(..., description="模型名称，格式 'family/flavor'，如 'qwen3/8B'")
+    name: str = Field(..., description="模型注册名 'family/flavor'，如 'kimi_k2_7/Kimi-VL-A3B'")
 
     dp_shard: int = Field(default=-1, description="FSDP sharding 度，-1 表示自动（全量 sharding）")
     dp_replicate: int = Field(default=1, description="HSDP/DDP 复制度，通常为 1")
@@ -523,8 +523,6 @@ except dp_shard=-1 for automatic FSDP sharding."""
         else:
             load_balancer = _load_balancer_map[self.context_parallel_load_balancer]()
 
-        from torchtitan.distributed.storage_sharding import FullyShardConfig
-
         return ParallelismConfig(
             data_parallel_replicate_degree=self.dp_replicate,
             data_parallel_shard_degree=self.dp_shard,
@@ -532,10 +530,8 @@ except dp_shard=-1 for automatic FSDP sharding."""
             pipeline_parallel_degree=self.pp,
             context_parallel_degree=self.cp,
             expert_parallel_degree=self.ep,
-            storage_sharding=FullyShardConfig(
-                reshard_after_forward=self.fsdp_reshard_after_forward,
-                enable_cpu_offloading=self.cpu_offload,
-            ),
+            fsdp_reshard_after_forward=self.fsdp_reshard_after_forward,
+            fsdp_enable_cpu_offloading=self.cpu_offload,
             pipeline_parallel_schedule=self.pipeline_parallel_schedule,
             context_parallel_load_balancer=load_balancer,
         )

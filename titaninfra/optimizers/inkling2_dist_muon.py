@@ -315,7 +315,7 @@ class Inkling2DistMuon(DistMuon):
         if self._ns_backend == "torchtitan" and (
             group.get("ns_coefficients") != (3.4445, -4.7750, 2.0315)
             or group.get("eps") != 1e-7
-            or self._normalizer is not None
+            or getattr(self, "_normalizer", None) is not None
         ):
             raise ValueError("native DistMuon reference requires the pinned default coefficients and normalization")
         if (

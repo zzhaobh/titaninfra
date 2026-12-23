@@ -19,7 +19,7 @@ ENV PATH=/opt/venv/bin:$PATH
 WORKDIR /opt
 RUN git init /opt/torchtitan \
     && git -C /opt/torchtitan remote add origin https://github.com/pytorch/torchtitan.git \
-    && git -C /opt/torchtitan -c http.version=HTTP/1.1 fetch --depth 1 origin 429b33b9fac14323c097771dfaa0ab11d246e1b7 \
+    && git -C /opt/torchtitan -c http.version=HTTP/1.1 fetch --depth 1 origin cfd0d6e12a137fd36175b5fa3a69d240705894da \
     && git -C /opt/torchtitan checkout FETCH_HEAD
 
 WORKDIR /workspace
@@ -43,8 +43,8 @@ RUN python -m pip install --index-url https://pypi.org/simple \
     && python -m pip install --no-deps https://download.pytorch.org/whl/nightly/cu132/flash_attn_3-3.0.1-cp310-abi3-manylinux_2_28_x86_64.whl
 
 COPY . .
-RUN python -m pip install -r requirements.txt /opt/wheels/*.whl -e ".[train,data,eval]" \
-    && cd /opt/wheels && python -c "from importlib.metadata import version; from titaninfra.engine.pretrain import check_grain_runtime; check_grain_runtime(); import grain, lance, pyarrow, torchtitan.trainer, titaninfra.engine.grain, titaninfra.data.grain_loader; assert grain.__version__ == '0.2.19' and version('torchtitan') == '0.2.2+titaninfra.grain019'; print(grain.__file__, torchtitan.__file__, titaninfra.engine.grain.__file__, titaninfra.data.grain_loader.__file__)"
+RUN python -m pip install -r requirements.txt /opt/wheels/*.whl -e ".[train,data,eval,rl]" \
+    && cd /opt/wheels && python -c "from importlib.metadata import version; from titaninfra.engine.pretrain import check_grain_runtime; check_grain_runtime(); import grain, lance, pyarrow, torchtitan.trainer, titaninfra.engine.grain, titaninfra.data.grain_loader; assert grain.__version__ == '0.2.19' and version('torchtitan') == '0.5.0+titaninfra.grain019'; print(grain.__file__, torchtitan.__file__, titaninfra.engine.grain.__file__, titaninfra.data.grain_loader.__file__)"
 
 # The vLLM wheel pins torch 2.14. Build CUDA extensions against the training wheel.
 ARG VLLM_VERSION=0.35.0
@@ -57,7 +57,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3-dev ffm
     && python -m pip install -r requirements/build/cuda.txt \
     && VLLM_USE_PRECOMPILED_RUST=1 python -m pip install --no-build-isolation . \
     && cd /workspace && python -m pip check \
-    && python -c "from importlib.metadata import version; import torch, vllm, math_verify; from titaninfra.eval import Evaluator; assert version('transformers') == '5.25.1' and torch.__version__ == '${TORCH_VERSION}+cu132' and version('cuda-toolkit') == '13.2.2' and version('vllm').split('+')[0] == '${VLLM_VERSION}'; x=torch.tensor(2.,requires_grad=True); x.square().backward(); assert x.grad.item()==4" \
+    && python -c "from importlib.metadata import version; import torch, vllm, math_verify; from monarch.actor import Actor, concurrent_endpoint; assert version('torchmonarch') == '0.8.1'; from titaninfra.eval import Evaluator; assert version('transformers') == '5.25.1' and torch.__version__ == '${TORCH_VERSION}+cu132' and version('cuda-toolkit') == '13.2.2' and version('vllm').split('+')[0] == '${VLLM_VERSION}'; x=torch.tensor(2.,requires_grad=True); x.square().backward(); assert x.grad.item()==4" \
     && python -m titaninfra.eval --help
 
 CMD ["python"]

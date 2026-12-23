@@ -1,38 +1,12 @@
-"""TitanInfra public API for Pretrain, SFT, and CPT.
+"""Public entry points for Pretrain, SFT, CPT and reinforcement learning.
 
-Typical usage:
+Trainer reads streams through the configured loader. For Kimi-VL-A3B,
+use the registry name "kimi_k2_7/Kimi-VL-A3B", the "kimi_vl" encoder and
+data_backend="in_memory". Trainer starts the job when called.
+titaninfra.rl.RLTrainer builds a controller whose run() method starts RL.
 
-    from titaninfra import ModelConfig, StreamConfig, TrainConfig, Trainer
-
-    result = Trainer(
-        model=ModelConfig(
-            name="qwen3/8B",
-            dtype="bf16",
-            param_dtype="fp32",
-            attn_backend="flex",
-            attn_mask_type="block_causal",
-            ac_mode="selective",
-            compile=False,
-        ),
-        train=TrainConfig(
-            local_batch_size=1,
-            global_batch_size=-1,
-            seq_len=4096,
-            steps=100,
-            optimizer_name="AdamW",
-            lr=1e-4,
-            beta1=0.9,
-            beta2=0.95,
-            eps=1e-8,
-            weight_decay=0.1,
-            optimizer_state_dtype="fp32",
-            warmup_steps=10,
-            min_lr_ratio=0.1,
-            lr_decay_type="cosine",
-            max_grad_norm=1.0,
-        ),
-        streams=[StreamConfig(local="/data/train", tokenizer_name="qwen3")],
-    )
+See docs/assets/kimi_vl/ for complete runnable recipes and docs/en/public-api.md
+for the roles, input formats and return values of the exported helpers.
 """
 
 from importlib import import_module

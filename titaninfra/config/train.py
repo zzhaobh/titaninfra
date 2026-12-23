@@ -84,9 +84,9 @@ class TrainConfig(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     diagnostics: DiagnosticsConfig = Field(default_factory=DiagnosticsConfig, frozen=True)
-    data_backend: Literal["grain", "torchtitan"] = Field(
+    data_backend: Literal["grain", "in_memory"] = Field(
         default="grain",
-        description="数据后端：grain（Grain 精确预算）或 torchtitan（通用 token 数据后端）",
+        description="Ordinary training input scheduling: Grain budgets or in-memory packed rows. Both use TorchTitan.",
     )
     grain_budget_policy: Literal["exact", "cumulative"] = Field(
         default="exact", description="Grain input budget: exact per step or nearest cumulative whole-row prefix"
@@ -168,13 +168,16 @@ class TrainConfig(BaseModel):
             "including any larger environment context, and be divisible by algorithm.num_loss_chunks."
         ),
     )
-    steps: int = Field(default=100, ge=1, description="总训练步数（proportion 模式必填，choose/repeat 自动推导）")
+    steps: int = Field(
+        default=100, ge=1,
+        description="Optimizer steps. Required for proportion. Grain derives choose/repeat, in_memory derives repeat.",
+    )
 
-    optimizer_name: Literal["Adam", "AdamW", "MuonAdamW", "DistMuon"] = Field(
+    optimizer_name: Literal["AdamW", "MuonAdamW", "DistMuon"] = Field(
         ...,
         description=(
             "优化器类型。\n"
-            "- 'Adam' / 'AdamW': 标准 Adam/AdamW\n"
+            "- 'AdamW': AdamW with decoupled weight decay\n"
             "- 'MuonAdamW': 混合优化器（Muon for 2D linear params + AdamW for rest）\n"
             "- 'DistMuon': 分布式 Muon（FlexShard 重分布 + Newton-Schulz；"
             "K3 with TP=1, or the explicit Mini Grain text SFT candidate on HSDP 2x4 and EP4)."
@@ -405,7 +408,9 @@ class TrainConfig(BaseModel):
             "推荐 CPT 场景使用 0.1~0.3，参考 https://arxiv.org/abs/2404.06395"
         ),
     )
-    max_grad_norm: float = Field(..., ge=0, description="梯度裁剪阈值（0 表示不裁剪）")
+    max_grad_norm: float = Field(
+        ..., ge=0, description="Global gradient clipping threshold. Zero clips gradients to zero on TorchTitan v0.5.0."
+    )
 
     chunked_loss: bool = Field(
         default=False,
@@ -669,11 +674,8 @@ class TrainConfig(BaseModel):
     fsdp_gas_no_sync: bool = Field(
         default=False,
         description=(
-            "GAS 梯度累积期间跳过 HSDP 跨机 all-reduce（仅最后一个 microbatch 同步）。\n"
-            "用 FSDP2 set_requires_all_reduce：保留机内 reduce-scatter（梯度 sharded，显存零增长），\n"
-            "只省跨机 all-reduce（IB，GAS 里最贵的通信）。省 (GAS-1)/GAS 跨机梯度通信。\n"
-            "默认 False（每 microbatch 都 all-reduce，现状）。仅非 PP + GAS>1 生效。\n"
-            "设计：docs/superpowers/specs/2026-06-30-fsdp2-fwd-bwd-overlap-design.md §3.2"
+            "兼容旧配置。TorchTitan 0.5 在启用 DP replica 时自动仅在最后一个梯度累积组"
+            "做跨 replica all-reduce。该字段不改变同步时机，也不关闭分片组内的 reduce-scatter。"
         ),
     )
     skip_corrupted_samples: bool = Field(
@@ -739,7 +741,7 @@ class TrainConfig(BaseModel):
         # optimizer ownership and the checkpoint recipe, including when a
         # dependent setting changes but the option itself stays fixed.
         validated_fields = TRAIN_OPTIONS | {
-            "diagnostics", "block_metrics", "logging", "deterministic_training",
+            "data_backend", "optimizer_name", "diagnostics", "block_metrics", "logging", "deterministic_training",
             "last_save_model_only", "last_save_in_hf",
             "vision_training", "muon_ns_inductor_deterministic", "dist_muon_compile_ns", "grain_trim_alignment",
             "adamw_moment_cpu_offload_fraction", "dist_muon_ns_backend",
@@ -840,6 +842,9 @@ class TrainConfig(BaseModel):
             if stale:
                 raise ValueError(f"retired data options are not supported: {sorted(stale)}")
             values = dict(values)
+            # Older recipes named the in-memory loader after the shared engine.
+            if values.get("data_backend") == "torchtitan":
+                values["data_backend"] = "in_memory"
             diagnostics = values.get("diagnostics", {})
             if isinstance(diagnostics, DiagnosticsConfig):
                 diagnostics = diagnostics.model_dump(exclude_unset=True)

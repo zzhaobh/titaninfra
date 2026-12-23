@@ -47,7 +47,8 @@ def _denominator(value, expected, name):
         type(value) is not torch.Tensor
         or value.device.type != "cpu"
         or value.dtype != torch.int64
-        or value.numel() != 1
+        or value.layout != torch.strided
+        or value.shape not in ((), (1,))
         or value.item() != expected
     ):
         raise ValueError(f"packed trim disagrees with the global {name} token count")

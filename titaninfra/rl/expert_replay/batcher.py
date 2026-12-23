@@ -1,6 +1,6 @@
 """R3 expert-replay batch builder: pack routing rows in upstream token order.
 
-``ExpertReplayBatcher`` subclasses upstream ``TrainingBatchBuilder`` and
+``ExpertReplayBatcher`` subclasses upstream ``Batcher`` and
 overrides only ``_pack_training_samples``: the token packing is the upstream
 ``super()`` call, then each sample's real routing rows (``token_ids[:-1]``,
 i.e. ``token_ids.size - 1`` rows) land in exactly the upstream order —
@@ -26,8 +26,8 @@ from typing import Any
 
 import numpy as np
 import torch
-from torchtitan.rl.trainer.training_batch_builder import (
-    TrainingBatchBuilder,
+from torchtitan.rl.trainer.batcher import (
+    Batcher,
     TrainingMicrobatch,
 )
 from torchtitan.rl.trainer.training_sample_builder import TrainingSample
@@ -46,8 +46,8 @@ class _ResponseOriginMicrobatch(TrainingMicrobatch):
     response_spans: tuple[PackedResponseSpan, ...]
 
 
-class ExpertReplayBatcher(TrainingBatchBuilder):
-    """Upstream ``TrainingBatchBuilder`` that also packs captured MoE routing rows.
+class ExpertReplayBatcher(Batcher):
+    """Upstream ``Batcher`` that also packs captured MoE routing rows.
 
     Selected by the trainer service only when expert replay is enabled; the
     disabled run keeps the plain upstream builder with the exact legacy
@@ -55,13 +55,13 @@ class ExpertReplayBatcher(TrainingBatchBuilder):
     """
 
     @dataclass(kw_only=True, slots=True)
-    class Config(TrainingBatchBuilder.Config):
+    class Config(Batcher.Config):
         expert_replay: ExpertReplayConfig
         """The pinned routing topology (route columns/top-k) and expert count."""
 
         def __post_init__(self) -> None:
             # Explicit base call: zero-argument super() fails in slots=True dataclasses.
-            TrainingBatchBuilder.Config.__post_init__(self)
+            Batcher.Config.__post_init__(self)
             if not isinstance(self.expert_replay, ExpertReplayConfig):
                 raise ValueError(
                     "expert_replay must be an ExpertReplayConfig, got "

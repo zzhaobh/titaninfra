@@ -301,7 +301,7 @@ class DAPOConfig(BaseModel):
 class CISPOConfig(_OnPolicyGroupConfig):
     """Truncated-importance-weight REINFORCE (CISPO, arXiv:2506.13585) with group advantages.
 
-    Inherits upstream ``CISPOLoss`` through the trainer's loss-config mapping.
+    The trainer builds TitanInfra's ``CISPOLoss`` with TorchTitan's token scorer.
     ``max_ratio`` caps the detached trainer/generator ratio ``p/q`` without
     zeroing the gradient. Unlike TIS (``tis: None`` pinned here), the ratio
     denominator is the generator behavior policy ``q``, not a separate
@@ -1152,7 +1152,7 @@ class EvaluationConfig(BaseModel):
         return value
 
 
-class ScheduleMode(str, Enum):
+class ScheduleMode(str, Enum):  # noqa: UP042 - Preserve the public str() representation.
     """Named schedule plans, independent of device placement.
 
     ``STATIC_DISJOINT`` and ``COLOCATED_SLEEP`` are the synchronous
@@ -1893,15 +1893,17 @@ class RLConfig(BaseModel):
         if not isinstance(value, dict) or "train" not in value:
             return value
         train = value["train"]
+        # Rollout supplies batches directly. Use the non-Grain optimizer path
+        # without requiring callers to configure a file reader for RL.
         if isinstance(train, TrainConfig):
-            if train.data_backend == "torchtitan":
+            if train.data_backend == "in_memory":
                 return value
             data = dict(value)
-            data["train"] = train.model_copy(update={"data_backend": "torchtitan"})
+            data["train"] = train.model_copy(update={"data_backend": "in_memory"})
             return data
-        if isinstance(train, dict) and train.get("data_backend") != "torchtitan":
+        if isinstance(train, dict) and train.get("data_backend", "grain") == "grain":
             data = dict(value)
-            data["train"] = {**train, "data_backend": "torchtitan"}
+            data["train"] = {**train, "data_backend": "in_memory"}
             return data
         return value
 

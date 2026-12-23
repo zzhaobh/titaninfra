@@ -13,24 +13,31 @@ stack for DCP conversion. Use `--trust-remote-code` only for reviewed local code
 
 ## Run and compare
 
+This comparison scores generated answers. To check the binary loss masks used by `in_memory` training, inspect the [encoded labels](api.md#to_ir_messages) separately.
+
+Compare two Kimi-VL-A3B Thinking checkpoints (16B MoE) on the same text questions. Use the matching local tokenizer for both steps. Review `tokenization_moonshot.py` before allowing local Python code to run.
+
+Point `--checkpoint` at each complete local HF directory. Change `--step` and `--output-dir` together. Keep the same task, data, renderer and decoding settings so that `compare` can match the two reports.
+
 ```bash
 export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 
 # Evaluate an exported HF checkpoint
-python -m titaninfra.eval run --checkpoint /models/qwen3/step-100 --family qwen3 \
-  --task gsm8k --data /data/gsm8k.jsonl --output-dir /eval/q100 --step 100
+python -m titaninfra.eval run --checkpoint /models/kimi-vl/step-100 --family kimi_vl \
+  --tokenizer /models/Kimi-VL-A3B-Thinking --trust-remote-code \
+  --task gsm8k --data /data/gsm8k.jsonl --output-dir /eval/kimi-100 --step 100
 
-# Export a completed DCP step-* directory and evaluate it
-python -m titaninfra.eval run --checkpoint /models/dcp/step-200 --checkpoint-format dcp \
-  --model-name qwen3/8B --hf-assets /models/Qwen3-8B --export-dir /models/export-200 \
-  --family qwen3 --task gsm8k --data /data/gsm8k.jsonl --output-dir /eval/q200 --step 200
+# Change checkpoint, output directory and step together. Keep the tokenizer fixed.
+python -m titaninfra.eval run --checkpoint /models/kimi-vl/step-200 --family kimi_vl \
+  --tokenizer /models/Kimi-VL-A3B-Thinking --trust-remote-code \
+  --task gsm8k --data /data/gsm8k.jsonl --output-dir /eval/kimi-200 --step 200
 
 # Compare checkpoints on identical task, data, renderer, and sampling settings
-python -m titaninfra.eval compare /eval/q100/summary.json /eval/q200/summary.json \
+python -m titaninfra.eval compare /eval/kimi-100/summary.json /eval/kimi-200/summary.json \
   --output-dir /eval/trend
 
 # Script entry point (same CLI)
-python scripts/eval/run_offline_eval.py run --checkpoint /models/Kimi-VL-A3B --family kimi_vl \
+python scripts/eval/run_offline_eval.py run --checkpoint /models/Kimi-VL-A3B-Thinking --family kimi_vl \
   --task jsonl --data /data/questions.jsonl --output-dir /eval/kimi --trust-remote-code
 ```
 
@@ -42,6 +49,8 @@ when prompt length plus `--max-new-tokens` (default 1024) exceeds the context wi
 gets one completion (`n=1`, temperature `0` by default). The offline vLLM engine is closed after
 each `run` to release GPU memory.
 
+For direct DCP evaluation, `--checkpoint-format dcp` triggers a CPU export. Supply `--model-name kimi_k2_7/Kimi-VL-A3B`, matching `--hf-assets` and a fresh `--export-dir`. Keep `--tokenizer` pointed at the audited Thinking directory. The exporter does not copy `tiktoken.model` or `tokenization_moonshot.py`. If your backend needs additional model code, prepare complete local HF directories before using the commands above.
+
 ## Python API (Jupyter)
 
 Each `Evaluator` loads the model once. `render` only encodes the prompt. Use `with Evaluator(...) as ev:` for automatic cleanup or call `ev.close()` as below. Results remain available after closing.
@@ -51,7 +60,7 @@ Each `Evaluator` loads the model once. `render` only encodes the prompt. Use `wi
 ```python
 from titaninfra.eval import Evaluator, compare
 
-ev = Evaluator("/models/Kimi-VL-A3B-Instruct", family="kimi_vl", max_model_len=8192, trust_remote_code=True)
+ev = Evaluator("/models/Kimi-VL-A3B-Thinking", family="kimi_vl", max_model_len=8192, trust_remote_code=True)
 try:
     display(ev.render("What is 6 * 7?"))
     display(ev.generate("What is 6 * 7?"))

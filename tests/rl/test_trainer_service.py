@@ -1758,7 +1758,7 @@ def test_train_with_metrics_records_batch_statistics_and_batch_metrics(monkeypat
             monkeypatch,
             tmp_path,
             batch_metrics=batch_metrics,
-            batch_token_counts=(torch.tensor([6, 2]), torch.tensor([10, 12])),
+            batch_token_counts=(torch.tensor([8]), torch.tensor([22])),
         )
     )
     result = _run(fakes.service.train_with_metrics(_admitted_groups(fakes), expected_version=0))
@@ -4208,3 +4208,13 @@ def test_logs_only_mirrors_update_and_empty_without_sidecar(monkeypatch, tmp_pat
     with pytest.raises(TrainerStateError, match="save_weights"):
         _run(service.save_checkpoint(empty, optimizer_updated=False, force=True))
     assert not any(c[0] == "save_checkpoint" for c in fakes.engine.calls)
+
+
+@pytest.mark.parametrize(
+    "counts", [(torch.tensor([8, 0]), torch.tensor([22])), (torch.tensor([8]), torch.tensor([[22]]))]
+)
+def test_rejects_extra_objectives_before_forward(monkeypatch, tmp_path, counts):
+    fakes = _initialize(_make_service(monkeypatch, tmp_path, batch_token_counts=counts))
+    with pytest.raises(ValueError, match="unsupported shape"):
+        _run(fakes.service.train_with_metrics(_admitted_groups(fakes), expected_version=0))
+    assert fakes.engine.num_completed_steps == 0

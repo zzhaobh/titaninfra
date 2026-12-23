@@ -94,7 +94,7 @@ def test_chunked_step_reuses_selected_targets_and_fixed_scale(monkeypatch):
 def test_mini_step_matches_torchtitan_mtp_loss_and_gradients(scale, chunk):
     """Compare the detached CE branch to upstream, including an empty seventh depth."""
     from torchtitan.components.loss import IGNORE_INDEX
-    from torchtitan.models.common.mtp import MTPLossWrapper
+    from torchtitan.models.common.mtp import MTPCrossEntropyLoss
 
     from titaninfra.rl import Inkling2MTPConfig
 
@@ -128,15 +128,20 @@ def test_mini_step_matches_torchtitan_mtp_loss_and_gradients(scale, chunk):
     counts = torch.stack([(label != IGNORE_INDEX).sum() for label in labels])
     assert counts.tolist() == [0, 8, 6, 4, 3, 2, 1, 0]
     predictions = (reference.new_zeros((n, 2)), *(score.expand(n, -1) for score in reference))
-    recipe = MTPLossWrapper.Config() if scale == 0.3 else MTPLossWrapper.Config(mtp_scale=scale)
-    expected, expected_metrics = recipe.build()(predictions, tuple(labels), counts)
+    recipe = MTPCrossEntropyLoss.Config() if scale == 0.3 else MTPCrossEntropyLoss.Config(mtp_scale=scale)
+    expected, _ = recipe.build()(predictions, tuple(labels), counts)
     expected.backward()
 
     actual = train_draft_step(decoder, optimizer, rows, **args)
     for depth in range(1, 8):
         key = f"mtp/depth-{depth}"
         assert actual[f"{key}/count"] == counts[depth].item()
-        assert actual[f"{key}/loss/mean"] == pytest.approx(expected_metrics[f"{key}/loss/mean"].item(), abs=1e-6)
+        # TorchTitan 0.5.0 reports only the combined objective.
+        depth_sum = F.cross_entropy(
+            predictions[depth].detach(), labels[depth], ignore_index=IGNORE_INDEX, reduction="sum"
+        )
+        mean = depth_sum / counts[depth].clamp_min(1)
+        assert actual[f"{key}/loss/mean"] == pytest.approx(mean.item(), abs=1e-6)
     assert actual["mtp/loss"] == pytest.approx(expected.item(), abs=1e-7)
     assert actual["mtp/clip_coefficient"] == 1
     torch.testing.assert_close(decoder.scores.grad, reference.grad, rtol=1e-6, atol=1e-8)

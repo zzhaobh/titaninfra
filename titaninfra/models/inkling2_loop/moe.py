@@ -4,7 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Inkling 2 routes and combines in FP32 around native BF16 expert computation."""
+"""Inkling 2 keeps the router gate in FP32 and delegates expert combination to TorchTitan."""
 
 from dataclasses import dataclass
 

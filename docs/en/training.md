@@ -4,6 +4,464 @@
 
 We use one TorchTitan-backed engine for Pretrain, SFT, and CPT. The data streams determine the training stage, so you can keep the same model and distributed configuration across recipes. See the [configuration reference](config.md) for all fields.
 
+These three **Kimi-VL-A3B (16B MoE)** recipes train on text. Each starts
+from the same local Thinking checkpoint and writes to a separate directory.
+Save each Python block in its own file and edit the paths before launching.
+The examples show the configuration for four GPUs. Verify memory use and
+checkpoint recovery on your hardware before a long run.
+
+The model uses the TorchTitan registry name `kimi_k2_7/Kimi-VL-A3B`.
+The stream encoder uses `kimi_vl`. Set `data_backend="in_memory"` explicitly.
+The default Grain training path does not support this model. The
+[Grain support matrix](#grain-cp-sft) and [Inkling 2 Mini](#inkling-2-mini)
+instructions cover separate training paths.
+
+<a id="1-prepare-grain-inputs"></a>
+
+## 1. Prepare Kimi-VL weights and data
+
+Install the [training dependencies](../../README.md#elastic-grain), including
+the pinned TorchTitan engine, and make `tiktoken` available. Every rank needs
+access to the complete HF checkpoint at `/models/Kimi-VL-A3B-Thinking` and
+its matching `tiktoken.model`, `tokenizer_config.json` and
+`tokenization_moonshot.py`. Use a trusted revision because the tokenizer
+loader can execute local Python code.
+
+The token loader accepts local JSONL, Parquet, Lance and complete
+[RecordV1 directories](data.md#recordv1). The same source formats work with
+both backends. For a bundle, point `local` at its directory and omit
+`stream_id` and `split` to inherit the manifest values. Keep distinct IDs
+for each stream.
+
+Each rank reads the full sources and builds packed rows in host memory
+before selecting its share. Start with a small representative split and
+check host memory per rank. Each stream needs at least one usable row.
+Even with `shuffle=False`, which preserves source order within each stream,
+the loader samples packed rows by `proportion` and starts another pass when
+a stream runs out. Set `steps` explicitly. The weights describe sampling
+probabilities, so individual batches and token counts can differ from the
+nominal mix.
+
+## 2. Complete Pretrain recipe
+
+Save as `train_pretrain.py`. Provide a plain `text` string per record in
+both sources. Supply unmarked text. The tokenizer handles document boundaries,
+and `HARD_TRUNCATE` can split a document across rows. General text and code
+have sampling weights of 70% and 30%. This run continues from HF weights.
+At the example width, a full update has room for 4 × 16,384 = 65,536
+input positions. Short rows can contain padding.
+
+```python
+from titaninfra import ModelConfig, PackStrategy, StreamConfig, TrainConfig, Trainer
+from titaninfra.monitoring.config import CheckpointSchedule, LoggingConfig, MetricsConfig
+
+hf = "/models/Kimi-VL-A3B-Thinking"
+model = ModelConfig(
+    name="kimi_k2_7/Kimi-VL-A3B",
+    dp_replicate=1,  # One copy of the sharded group.
+    dp_shard=4,  # Shard dense parameters across trainer ranks.
+    tp=1,  # Keep each attention projection on one rank.
+    pp=1,  # Each rank runs every decoder layer.
+    cp=1,  # Each rank processes the full sequence.
+    ep=4,  # Distribute routed experts over the same ranks.
+    ep_backend="standard",  # 64 routed experts / 4 ranks = 16 per rank.
+    dtype="bf16",  # FSDP casts parameters for mixed-precision computation.
+    param_dtype="fp32",  # Keep persistent weights in FP32 for small updates.
+    attn_backend="flex",
+    attn_mask_type="block_causal",  # Isolate packed documents and conversations.
+    ac_mode="selective",  # Recompute selected activations to save memory.
+    compile=False,  # Avoid the initial graph compilation cost.
+)
+# Proportions select packed rows. Token counts depend on the lengths of those rows.
+streams = [
+    StreamConfig(
+        family="kimi_vl",  # Use Kimi's native message and text conventions.
+        tokenizer_name="kimi_vl",
+        local="/data/general.jsonl",
+        stream_id="general-text",
+        data_type="text",
+        proportion=0.7,  # Sampling weight per packed row.
+        pack_strategy=PackStrategy.HARD_TRUNCATE,
+        add_bos_eos=True,
+    ),
+    StreamConfig(
+        family="kimi_vl",  # Use Kimi's native message and text conventions.
+        tokenizer_name="kimi_vl",
+        local="/data/code.parquet",
+        stream_id="code-text",
+        data_type="text",
+        proportion=0.3,  # Sampling weight per packed row.
+        pack_strategy=PackStrategy.HARD_TRUNCATE,
+        add_bos_eos=True,
+    ),
+]
+logging = LoggingConfig(
+    # Log scalars frequently and keep the three most recent checkpoints.
+    metrics=MetricsConfig(interval=10),
+    checkpoint=CheckpointSchedule(
+        interval=1_000,
+        keep_latest_k=3,
+        save_last=True,
+    ),
+)
+train = TrainConfig(
+    tokenizer_path=hf,
+    data_backend="in_memory",  # Materialize packed rows in host RAM on each rank.
+    num_workers=0,  # Packing runs in this process.
+    shuffle_seed=42,  # Fix the draw order for reproducible replay.
+    # One local row per rank gives four rows per optimizer update.
+    local_batch_size=1,  # Rows per data rank per microbatch.
+    global_batch_size=4,
+    seq_len=16_384,  # Maximum input positions per row, including padding.
+    steps=100_000,
+    optimizer_name="AdamW",
+    optimizer_state_dtype="fp32",  # Keep AdamW first and second moments in FP32.
+    lr=3e-4,  # Peak rate before per-group scaling.
+    beta1=0.9,
+    beta2=0.95,
+    eps=1e-8,
+    weight_decay=0.1,  # Decoupled AdamW weight decay.
+    warmup_steps=2_000,  # Ramp up the learning rate for this many updates.
+    lr_decay_type="cosine",
+    min_lr_ratio=0.1,  # Set the decay floor relative to each group's peak.
+    max_grad_norm=1.0,  # Clip the global gradient norm before the update.
+    seed=42,
+    dump_folder="/outputs/kimi-pretrain",
+    last_save_model_only=False,  # Keep optimizer and loader state for recovery.
+    logging=logging,
+)
+
+if __name__ == "__main__":
+    result = Trainer(model=model, train=train, streams=streams, hf_ckpt_path=hf)
+    print(result)
+```
+
+```bash
+torchrun --standalone --nproc-per-node=4 train_pretrain.py
+```
+
+**Choose precision by purpose.** `dtype` selects BF16 mixed-precision
+computation. `param_dtype` keeps the master weights in FP32 so small updates
+can accumulate. `optimizer_state_dtype` separately controls the two AdamW
+moment buffers. If memory is tight, first try a shorter sequence. Changing
+precision also changes numerical behavior, so compare loss and gradient
+norms on the same batches before a long run.
+
+**Try a short run first.** Set `steps=10`, `warmup_steps=2`, `MetricsConfig(interval=1)`
+and `CheckpointSchedule(interval=5)` in a fresh output directory. Check that the loss and
+gradient norm stay finite and that step 5 is saved. A shorter `seq_len`
+reduces activation memory but also reduces the input capacity of each update.
+Start the full run in another directory to avoid resuming the trial.
+
+## 3. Complete SFT recipe
+
+Save as `train_sft.py`. Use text-only conversations in `/data/sft.jsonl`.
+Use plain text for the user and assistant turns. Leave out images, tool
+calls and separate thinking blocks. The native encoder supplies the chat
+boundaries and assistant labels.
+With `FULL_SAMPLE` and `truncate_at_last_segment=True`, keep each encoded
+conversation within 8,192 tokens, including the final prediction target.
+The loader skips a conversation if it still exceeds `seq_len` after truncation.
+This run uses 1,000 updates regardless of dataset size.
+
+```json
+{"messages":[{"role":"user","content":"2+2?"},{"role":"assistant","content":"4"}]}
+```
+
+```python
+from titaninfra import ModelConfig, PackStrategy, StreamConfig, TrainConfig, Trainer
+from titaninfra.monitoring.config import CheckpointSchedule, LoggingConfig, MetricsConfig
+
+hf = "/models/Kimi-VL-A3B-Thinking"
+model = ModelConfig(
+    name="kimi_k2_7/Kimi-VL-A3B",
+    dp_replicate=1,  # One copy of the sharded group.
+    dp_shard=4,  # Shard dense parameters across trainer ranks.
+    tp=1,  # Keep each attention projection on one rank.
+    pp=1,  # Each rank runs every decoder layer.
+    cp=1,  # Each rank processes the full sequence.
+    ep=4,  # Distribute routed experts over the same ranks.
+    ep_backend="standard",  # 64 routed experts / 4 ranks = 16 per rank.
+    dtype="bf16",  # FSDP casts parameters for mixed-precision computation.
+    param_dtype="fp32",  # Keep persistent weights in FP32 for small updates.
+    attn_backend="flex",
+    attn_mask_type="block_causal",  # Isolate packed documents and conversations.
+    ac_mode="selective",  # Recompute selected activations to save memory.
+    compile=False,  # Avoid the initial graph compilation cost.
+)
+# The Kimi message encoder inserts role boundaries and the assistant stop marker.
+streams = [
+    StreamConfig(
+        family="kimi_vl",  # Use Kimi's native message and text conventions.
+        tokenizer_name="kimi_vl",
+        local="/data/sft.jsonl",
+        stream_id="instruction-messages",
+        data_type="messages",
+        proportion=1.0,  # Sampling weight per packed row.
+        pack_strategy=PackStrategy.FULL_SAMPLE,
+        add_bos_eos=False,
+        truncate_at_last_segment=True,  # Prefer a complete segment when truncating.
+    ),
+]
+logging = LoggingConfig(
+    # Log scalars frequently and keep the three most recent checkpoints.
+    metrics=MetricsConfig(interval=10),
+    checkpoint=CheckpointSchedule(
+        interval=500,
+        keep_latest_k=3,
+        save_last=True,
+    ),
+)
+train = TrainConfig(
+    tokenizer_path=hf,
+    data_backend="in_memory",  # Materialize packed rows in host RAM on each rank.
+    num_workers=0,  # Packing runs in this process.
+    shuffle_seed=42,  # Fix the draw order for reproducible replay.
+    # One local row per rank gives four rows per optimizer update.
+    local_batch_size=1,  # Rows per data rank per microbatch.
+    global_batch_size=4,
+    seq_len=8_192,  # Maximum input positions per row, including padding.
+    steps=1_000,
+    optimizer_name="AdamW",
+    optimizer_state_dtype="fp32",  # Keep AdamW first and second moments in FP32.
+    lr=1e-5,  # Peak rate before per-group scaling.
+    beta1=0.9,
+    beta2=0.95,
+    eps=1e-8,
+    weight_decay=0.1,  # Decoupled AdamW weight decay.
+    # AdamW matches parameter names in order. Unmatched weights keep the base LR.
+    layer_lr_overrides={
+        r"^layers\.[0-3]\.": 0.5,  # Blocks 0 to 3 peak at 5e-6.
+        r"^tok_embeddings\.": 0.1,  # Token embeddings peak at 1e-6.
+    },
+    warmup_steps=100,  # Ramp up the learning rate for this many updates.
+    lr_decay_type="cosine",
+    min_lr_ratio=0.1,  # Set the decay floor relative to each group's peak.
+    max_grad_norm=1.0,  # Clip the global gradient norm before the update.
+    seed=42,
+    dump_folder="/outputs/kimi-sft",
+    last_save_model_only=False,  # Keep optimizer and loader state for recovery.
+    logging=logging,
+)
+
+if __name__ == "__main__":
+    result = Trainer(model=model, train=train, streams=streams, hf_ckpt_path=hf)
+    print(result)
+```
+
+```bash
+torchrun --standalone --nproc-per-node=4 train_sft.py
+```
+
+**Tune the learning rate by layer.** AdamW matches regular expressions
+against registered parameter names in order. At a base rate of `1e-5`,
+layers 0–3 use `5e-6`, token embeddings use `1e-6` and unmatched parameters
+keep `1e-5` before schedule scaling. Changing `lr` scales all groups.
+For this model, the first matching group wins and rate overrides precede
+`freeze_params`. Keep the patterns disjoint. For a single rate, omit
+`layer_lr_overrides` when starting a new run.
+
+**Check the source before training.** This optional conversion compares exported rows with the source. Verify assistant labels separately using the [native tokenizer](api.md). Choose a
+new destination. To use it, change `local` to `/data/chat.parquet`. Token lengths
+and supervision still depend on the tokenizer. To fine-tune the result of
+section 2, export its checkpoint as in section 7. Change only the
+`hf_ckpt_path` argument in the SFT call to the exported directory.
+Keep `tokenizer_path=hf` pointing at the original trusted snapshot.
+
+```bash
+python -m titaninfra.data.grain_cli convert /data/sft.jsonl /data/chat.parquet --stream-id instruction-messages
+python -m titaninfra.data.grain_cli inspect /data/chat.parquet --baseline /data/sft.jsonl --baseline-stream-id instruction-messages --stats
+```
+
+## 4. CPT: mix text and messages
+
+Save as `train_cpt.py`. Use the text schema from section 2 and the conversation
+schema from section 3. With the same truncation setting, keep each
+conversation within 4,096 encoded tokens including the final prediction target.
+Each update accumulates two microbatches per rank. The eight rows provide up
+to 32,768 input positions. Padding and masked prompt tokens reduce the number
+of labels contributing to the loss.
+
+```python
+from titaninfra import ModelConfig, PackStrategy, StreamConfig, TrainConfig, Trainer
+from titaninfra.monitoring.config import CheckpointSchedule, LoggingConfig, MetricsConfig
+
+hf = "/models/Kimi-VL-A3B-Thinking"
+model = ModelConfig(
+    name="kimi_k2_7/Kimi-VL-A3B",
+    dp_replicate=1,  # One copy of the sharded group.
+    dp_shard=4,  # Shard dense parameters across trainer ranks.
+    tp=1,  # Keep each attention projection on one rank.
+    pp=1,  # Each rank runs every decoder layer.
+    cp=1,  # Each rank processes the full sequence.
+    ep=4,  # Distribute routed experts over the same ranks.
+    ep_backend="standard",  # 64 routed experts / 4 ranks = 16 per rank.
+    dtype="bf16",  # FSDP casts parameters for mixed-precision computation.
+    param_dtype="fp32",  # Keep persistent weights in FP32 for small updates.
+    attn_backend="flex",
+    attn_mask_type="block_causal",  # Isolate packed documents and conversations.
+    ac_mode="selective",  # Recompute selected activations to save memory.
+    compile=False,  # Avoid the initial graph compilation cost.
+)
+# Proportions select packed rows. Token counts depend on the lengths of those rows.
+streams = [
+    StreamConfig(
+        family="kimi_vl",  # Use Kimi's native message and text conventions.
+        tokenizer_name="kimi_vl",
+        local="/data/raw/pretrain.jsonl",
+        stream_id="text",
+        data_type="text",
+        proportion=0.7,  # Sampling weight per packed row.
+        pack_strategy=PackStrategy.HARD_TRUNCATE,
+        add_bos_eos=True,
+    ),
+    StreamConfig(
+        family="kimi_vl",  # Use Kimi's native message and text conventions.
+        tokenizer_name="kimi_vl",
+        local="/data/raw/sft.parquet",
+        stream_id="messages",
+        data_type="messages",
+        proportion=0.3,  # Sampling weight per packed row.
+        pack_strategy=PackStrategy.FULL_SAMPLE,
+        add_bos_eos=False,
+        truncate_at_last_segment=True,  # Prefer a complete segment when truncating.
+    ),
+]
+logging = LoggingConfig(
+    # Log scalars frequently and keep the three most recent checkpoints.
+    metrics=MetricsConfig(interval=10),
+    checkpoint=CheckpointSchedule(
+        interval=500,
+        keep_latest_k=3,
+        save_last=True,
+    ),
+)
+train = TrainConfig(
+    tokenizer_path=hf,
+    data_backend="in_memory",  # Materialize packed rows in host RAM on each rank.
+    num_workers=0,  # Packing runs in this process.
+    shuffle_seed=42,  # Fix the draw order for reproducible replay.
+    # Eight rows per update / (four ranks x one row) = two accumulation steps.
+    local_batch_size=1,  # Rows per data rank per microbatch.
+    global_batch_size=8,
+    seq_len=4_096,  # Maximum input positions per row, including padding.
+    steps=1_000,
+    optimizer_name="AdamW",
+    optimizer_state_dtype="fp32",  # Keep AdamW first and second moments in FP32.
+    lr=3e-4,  # Peak rate before per-group scaling.
+    beta1=0.9,
+    beta2=0.95,
+    eps=1e-8,
+    weight_decay=0.1,  # Decoupled AdamW weight decay.
+    warmup_steps=100,  # Ramp up the learning rate for this many updates.
+    lr_decay_type="cosine",
+    min_lr_ratio=0.1,  # Set the decay floor relative to each group's peak.
+    max_grad_norm=1.0,  # Clip the global gradient norm before the update.
+    dump_folder="/outputs/kimi-cpt",
+    last_save_model_only=False,  # Keep optimizer and loader state for recovery.
+    logging=logging,
+)
+
+if __name__ == "__main__":
+    result = Trainer(model=model, train=train, streams=streams, hf_ckpt_path=hf)
+    print(result)
+```
+
+```bash
+torchrun --standalone --nproc-per-node=4 train_cpt.py
+```
+
+## 5. Distributed strategies
+
+### 5D parallelism for Kimi-VL
+
+Read the five dimensions together. Changes to the dense mesh affect how
+many processes read different data. Expert parallelism partitions the MoE
+work across ranks in that mesh. See [Kimi-VL](kimi-vl-5d.md) for the layout.
+
+| Dimension | What it distributes | Four-GPU setting |
+|---|---|---|
+| DP | Different rows, with model state sharded within a group and replicated across groups | `dp_replicate=1`, `dp_shard=4` |
+| TP | Tensor operations within one layer | `tp=1` |
+| PP | Consecutive layers across pipeline stages | `pp=1` |
+| CP | Positions within a sequence | `cp=1` |
+| EP | Routed experts and their tokens | `ep=4`, `ep_backend="standard"` |
+
+The dense world size is `dp_replicate × dp_shard × cp × tp × pp`.
+Here `1 × 4 × 1 × 1 × 1 = 4`. EP reuses those four ranks. Only DP and EP
+span multiple GPUs. Keep TP at one because a two-way Kimi-VL TP trial
+failed at the first optimizer update during QK clipping. The examples
+do not establish PP or CP support for this model.
+
+**Adjust accumulation.** Divide `global_batch_size` by
+`dp_replicate × dp_shard × local_batch_size` and require a positive integer.
+At local batch one, Pretrain and SFT use one microbatch per rank per update
+and CPT uses two. Raising CPT's local batch to two would give one microbatch
+per rank at the same global batch. Recheck peak memory before that change.
+
+## 6. Checkpoint resume
+
+Restart the same script with the same output directory to resume from the
+latest complete DCP under `dump_folder/checkpoints`. Keep the full model,
+optimizer, scheduler and data loader states. The token loader restores its
+cursor by replaying previous microbatches. Keep the source contents, order,
+tokenizer, stream weights, shuffle seed, batch sizes and parallel layout
+fixed. Replay can take longer late in a run. For a new stage, use the exported
+weights and a fresh output directory.
+
+## 7. Export Hugging Face weights
+
+After CPT finishes, run the conversion once on a host with enough CPU memory
+for the model and export buffers. For a different run, change the input step
+and the destination together. Use the same tokenizer and configuration as
+the source run. Keep the DCP for training recovery.
+
+```python
+from titaninfra import to_hf
+
+to_hf(
+    dcp_path="/outputs/kimi-cpt/checkpoints/step-1000",
+    output_path="/exports/kimi-vl-cpt",
+    model_name="kimi_k2_7/Kimi-VL-A3B",
+    hf_assets_path="/models/Kimi-VL-A3B-Thinking",
+    export_dtype="bfloat16",
+    max_shard_size="5GB",
+)
+```
+
+**Keep the original tokenizer.** The export copies standard configuration
+files but omits the Kimi tokenizer files `tiktoken.model` and
+`tokenization_moonshot.py` from the snapshot root. Supply the original
+tokenizer directory separately when loading these weights.
+
+Use `from_hf` to import HF weights into DCP. See the [API reference](api.md).
+
+## 8. Native RL (GRPO and PPO)
+
+Native RL is a separate public API under `titaninfra.rl` (`from titaninfra.rl
+import RLConfig, RLTrainer, RLResult, GRPOConfig, PPOConfig`). It reuses
+`ModelConfig`/`TrainConfig` but runs its own message-centric rollout/update
+runtime: synchronous GRPO or critic-free PPO, single-turn or bounded
+multi-turn environments, an instruction-following gym, on-policy DCP-save and
+age-one pipeline schedules, and committed-barrier DCP resume, with a pinned
+support matrix (`kimi_k2_7/Kimi-VL-A3B`, TP=PP=CP=1, EP=2/4 over FSDP, AdamW,
+fp32 master/state, `kl_coef=0`, `token_mean`, controlled sampling).
+Actor-critic PPO, multi-turn expert replay, PD disaggregation, policy age
+beyond one, and other models/optimizers are not in this release.
+
+The recipes under [examples/rl/](../../examples/rl/) — from
+[kimi_math.py](../../examples/rl/kimi_math.py) to
+[kimi_ppo.py](../../examples/rl/kimi_ppo.py) and
+[kimi_if.py](../../examples/rl/kimi_if.py) — are import-safe and construct
+their frozen configuration on CPU; only configuration construction is
+supported on CPU. See the [RL guide](rl.md) for the full contract.
+
+## Grain compatibility notes
+
+These checks apply only to the specified Grain models and layouts. The
+Kimi-VL examples above use the TitanInfra in-memory token loader. They do not use
+Grain's exact input budgets, calibration phases or elastic checkpoint rules.
+
 ### Grain block metrics
 
 For Qwen3 Grain message training and fixed message validation, use the [DiagnosticsConfig example](config.md#diagnosticsconfig) with `TrainConfig.diagnostics`. CPT pretraining targets count as `text`.
@@ -12,17 +470,7 @@ Each train log window and validation pass sums across microbatches and DP ranks.
 
 ## Grain chunked CE
 
-From the repository root, reuse the [dense Qwen3 SFT recipe](../../examples/sft.py) with Flex and world DP. This offline example validates a copy with chunked CE enabled. The original recipe keeps its defaults. With `local_batch_size=1` and `seq_len=8192`, each of eight chunks has 1,024 positions.
-
-```python
-from examples.sft import build_config
-from titaninfra import TrainConfig
-
-model, base, streams = build_config()
-train = TrainConfig.model_validate(
-    base.model_dump() | {"chunked_loss": True, "loss_num_chunks": 8}
-)
-```
+The dense Grain SFT profile with Flex and world DP supports chunked CE. Eight chunks split an 8,192-position microbatch into groups of 1,024 positions.
 
 TorchTitan keeps the output head on `ChunkedLossWrapper`. For weighted streams the inner `WeightedCELoss` applies token weights. Training divides the summed CE by the global valid-label count for the update. Validation sums the CE numerator across batches and ranks before dividing by the total valid validation labels. Weights scale the numerator only.
 
@@ -38,7 +486,7 @@ Point one local `text` stream at raw JSONL or a complete RecordV1 bundle. Use `f
 
 The standard Grain path uses registered dense Qwen3 or Qwen2.5 models with Flex and world DP (`tp=pp=cp=ep=1`), with AdamW or MuonAdamW. Use `block_causal` for packing or explicit `no_pack` for causal. The table lists all experimental CP message SFT configurations. Small CPU/Gloo tests cover sharding, accounting and recovery. GPU training, DeepEP communication and distributed checkpoint recovery on 16 or 32 ranks still need validation.
 
-Launch with `Trainer(model=model, train=train, streams=[stream], hf_ckpt_path=weights)`. Point `StreamConfig.local` at one [complete RecordV1 bundle](data.md#recordv1) and set `data_type="messages"`, `pack_strategy="full_sample"`. Set `TrainConfig.data_backend="grain"`, `grain_budget_policy="cumulative"` and a local `tokenizer_path`. Use `ModelConfig` with `dp_shard=8`, `dp_replicate=1`, `tp=pp=1`, `attn_backend="flex"` and `attn_mask_type="block_causal"`. Omit media, validation streams, LoRA, MTP, expert bias schedules and chunked CE.
+The CP profiles below require a single local RecordV1 message bundle, full-sample packing, a cumulative budget, a local tokenizer and Flex block-causal attention. All use eight DP shards, one replica and TP=PP=1. They exclude media, validation streams, LoRA, MTP, expert bias schedules and chunked CE.
 
 | Model | CP / EP | Global / local batch | `seq_len` | Stream quota or steps | Optimizer |
 |---|---:|---:|---:|---|---|
@@ -55,9 +503,13 @@ For the first three rows set `grain_end_policy="strict"` and omit `steps` to der
 
 ### Two-phase Grain SFT (CP1)
 
-Use `qwen3/30B-A3B_titaninfra` on eight GPUs with `dp_shard=8`, `dp_replicate=tp=pp=cp=1`, `ep=8`, `ep_backend="deepep"`, `compile=False`, `ac_mode="selective"`, `dtype="bf16"`, `param_dtype="fp32"` and Flex `block_causal`. Keep the default top-8 router. Use AdamW, `chunked_loss=False`, `seq_len=36096`, `global_batch_size=32`, `local_batch_size=1`, and omit `steps` and validation streams.
-
-Set `data_backend="grain"`, `grain_budget_policy="cumulative"`, `grain_end_policy="strict"` and `MoEBiasSchedule(calibration_steps=100)`. Use one complete local `messages` bundle with `pack_strategy="full_sample"` and `repeat=3`. Both planners have zero internal calibration. The infinite prefix runs 100 updates at zero LR while AdamW moments advance. Qwen3 has no expert bias feedback. Update 101 starts the independent strict three-pass quota and its warmup. Resume from the same dump folder with a two-phase FULL checkpoint to restore both cursors and the shared optimizer and scheduler.
+The separate CP1 profile uses eight DP shards and DeepEP EP8 on
+`qwen3/30B-A3B_titaninfra`. Its AdamW schedule uses a global batch of 32,
+a local batch of one and a width of 36,096. During the first 100 updates,
+the learning rate stays at zero while AdamW moments advance. This model
+has no expert bias feedback. Update 101 begins the independent three-pass
+message quota and its warmup. Full resume restores both data cursors,
+the shared optimizer and the scheduler.
 
 ## Grain DCP
 
@@ -67,16 +519,15 @@ Full Grain resume preserves legacy `pad=0`. Other saved padding IDs must match t
 
 Local text and message GrainLoader state binds each ordered stream digest. Switch to a complete [RecordV1 bundle](data.md#recordv1) with the same origin, split, stream ID, processor and recipe. Legacy states without digests require original sources. Validation has its own cursor. Cross-format testing covers CPU loaders; full GPU DCP recovery needs separate verification.
 
-Use the [Grain install](../../README.md#elastic-grain) and [four-card example](data.md#elastic-grain-input-budgets). Outside the CP layouts above, registered dense Qwen3 and Qwen2.5 models use Flex and world DP (`tp=pp=cp=ep=1`). Use `block_causal` for packing or explicit `no_pack` for causal. MTP, images, custom TorchTitan overrides, and layer-specific learning rates are unsupported. See the [freeze_params restrictions](config.md#parameter-groups). Set `optimizer_name` to `"AdamW"` or `"MuonAdamW"`.
+The experimental Grain MoE text profiles for `qwen3/30B-A3B_titaninfra` cover
+two DP ranks with local experts or standard EP2, and eight DP ranks with
+local experts or DeepEP EP8. Both require complete hard-truncated text rows
+under the exact cycle policy. Their optimizer, attention and checkpoint
+requirements are specific to those layouts.
 
-**Experimental MoE text pretraining (P1): `qwen3/30B-A3B_titaninfra`.** Use two GPUs with `dp_shard=2`, `dp_replicate=1`, local experts (`ep=1`) or standard dispatch (`ep=2`), `tp=pp=cp=1` and Flex `block_causal`. Set positive `steps` explicitly, use `hard_truncate` text with `exact` and `cycle`, and set `global_batch_size = 2 * local_batch_size`. EP2 requires `local_batch_size=1` and `global_batch_size=2`. Keep the same `ep` on FULL resume. Each update uses one full wave without padding or masked labels. Use `MuonAdamW` with `muon_gather_mode=False`. Omit validation streams, compilation, LoRA, chunked loss, auxiliary balancing, expert bias schedules, bias freezing and top-k overrides.
-
-**Comparing MoE text runs with eight data-parallel ranks.** For `qwen3/30B-A3B_titaninfra`, set `dp_shard=8`, `dp_replicate=tp=pp=cp=1`, Flex `causal`, `dtype="bf16"`, `param_dtype="fp32"`, `ac_mode="selective"` and `compile=False`. Use `ep=1, ep_backend="standard"` for local experts or `ep=8, ep_backend="deepep"` for sharded experts. Use a separate `dump_folder` for each run. Keep the default top-8 router, AdamW and the same input settings:
-
-- Use one local `text` stream with `proportion=1.0`, `pack_strategy="hard_truncate"` and `add_bos_eos=True`. Add BOS and EOS only at the original document boundaries when the tokenizer supplies them. Splitting a document across rows adds no special tokens.
-- Set `data_backend="grain"`, `grain_budget_policy="exact"`, `grain_end_policy="cycle"`, `shuffle=False`, `shuffle_seed=42`, `seq_len=2048`, `local_batch_size=1`, `global_batch_size=8` and `steps=20`. Each update consumes 16,384 shifted inputs and 16,384 valid labels globally. EP partitions experts within those eight ranks, so the data budget is independent of the EP degree.
-
-Both training and `val_streams` bind the local Qwen3 fast tokenizer independently per stream: text uses the backend encoder with configured BOS/EOS, messages require a chat template. Set positive `eval_freq` and `eval_steps`. Validation restarts in source order and repeats to its bound, independently of training quotas and shuffle. Check the logged input, label and weight totals.
+On Grain profiles that support validation, training and validation bind
+tokenizers independently. Validation restarts in source order and repeats to
+its configured limit, independently of training quotas and shuffling.
 
 - Set `async_checkpoint="disabled"`, `last_save_model_only=False`, `last_save_in_hf=False`, leave `exclude_from_loading` empty. Use `enable_first_step_checkpoint=True` to test access and `ckpt_interval` for periodic saves. One job writes each shared POSIX destination. All ranks need read/traverse access and permission to create and rename there. Budget space for full model, optimizer, LR, RNG, train and loader state, staging copies and retained steps; hashing and synchronous publication add I/O.
 - For supported Qwen3 `hard_truncate` text recipes with eight data-parallel ranks, use the same position scheme on every rank and across restarts. `causal` counts positions across the entire row. EP8 also supports `block_causal`, which resets positions at document boundaries. Both the loader and FULL resume reject a mismatch before fetching a batch. Older checkpoints cannot distinguish the two schemes and are read as `block_causal`. If the old run used continuous positions, start a new `causal` run in a fresh directory and load only the weights.
@@ -104,87 +555,7 @@ check_checkpoint_dir("interrupted/checkpoints", checkpoint_format="grain", expec
 
 For a terminal checkpoint use a separate check: `check_checkpoint_dir("finished/checkpoints", checkpoint_format="grain")`.
 
-
-## 1. Prepare Grain inputs
-
-Use raw JSONL, Parquet or Lance, or point `local` at a complete RecordV1 bundle. Check the source and packing budget in the [data guide](data.md).
-
-## 2. Complete Pretrain recipe
-
-Pass paths to [examples/pretrain.py](../../examples/pretrain.py) on the command line. `--model-dir` supplies both initial HF weights and the tokenizer. `build_config()` returns `(model, train, streams)`.
-
-Key settings:
-
-- Model: `qwen3/8B`, `dp_shard=-1`, bf16 compute, fp32 master weights, flex + block-causal attention, selective activation recomputation.
-- Optimizer: AdamW, `lr=3e-4`, `beta1=0.9`, `beta2=0.95`, `eps=1e-8`, `weight_decay=0.1`, fp32 optimizer states.
-- Schedule: `steps=100_000`, `warmup_steps=2_000`, cosine decay, `min_lr_ratio=0.1`, `max_grad_norm=1.0`.
-- Data: `data_backend="grain"`, `HARD_TRUNCATE`, `seq_len=16_384`. Each rank reads `/data/general.jsonl` and `/data/code.parquet` directly. Each record needs a raw `text` string without boundary markers.
-
-Each input accepts local text records or a complete RecordV1 directory containing `manifest.json`. Raw inputs use `general-text` and `code-text`, respectively. Bundles inherit `stream_id` and `split` from their manifests. Use distinct IDs in the same group: two bundles with `default` conflict. To reproduce the shuffle order with the same seed and recipe, retain the original stream IDs when converting:
-
-```bash
-python -m titaninfra.data.grain_cli convert /data/general.jsonl /data/general.lance --stream-id general-text
-python -m titaninfra.data.grain_cli convert /data/code.parquet /data/code.lance --stream-id code-text
-```
-- Checkpoints: every 1,000 steps with the latest three retained.
-
-The file explicitly sets all required fields:
-
-```text
-Model: dtype, param_dtype, attn_backend, attn_mask_type, ac_mode, compile
-Train: local_batch_size, global_batch_size, seq_len, optimizer_name,
-       lr, beta1, beta2, eps, weight_decay, optimizer_state_dtype,
-       warmup_steps, min_lr_ratio, lr_decay_type, max_grad_norm
-```
-
-Set `TrainConfig.tokenizer_path` to a local Qwen3 fast tokenizer with `tokenizer.json` and `tokenizer_config.json`. `Trainer(hf_ckpt_path=...)` supplies initial HF weights when starting fresh; both paths point to `/models/Qwen3-8B` here. With `add_bos_eos=True`, each document gets a final EOS (required) and an initial BOS only if defined. Internal cuts add no markers. Set `add_bos_eos=False` to omit both.
-
-Run locally or through a distributed launcher:
-
-```bash
-python examples/pretrain.py
-# Example distributed launch; choose the count for your node:
-torchrun --standalone --nproc-per-node=8 examples/pretrain.py --data-a /data/general.jsonl --data-b /data/code.parquet --model-dir /models/Qwen3-8B --output /outputs/pretrain-qwen3-8b
-```
-
-`proportion=0.7/0.3` weights packed rows from `general-text` and `code-text`; it guarantees no exact token ratio. Set `steps` explicitly. With `global_batch_size=-1` and local batch 1, each update needs exactly `initial DP × 16,384` real inputs after shifting. Each target must coincide with a packed-row boundary; a short row can make the budget unreachable. For `hard_truncate` text, [cycle each stream](data.md#cycle-text-streams) to fill rows across passes. New runs need no common cuts: match the [training recipe](data.md) and keep cumulative real-token differences within the small limits agreed for the comparison window. Full Grain resume reuses the saved budget across permitted DP changes and requires matching stream identities, snapshot, tokenizer and recipe. See [Grain DCP](#grain-dcp).
-
-## 3. Complete SFT recipe
-
-Open [examples/sft.py](../../examples/sft.py). Set `local` to a JSONL file readable by every rank (`/data/sft.jsonl` here). Each line holds one complete conversation, for example:
-
-```json
-{"messages":[{"role":"user","content":"2+2?"},{"role":"assistant","content":"4"}]}
-```
-
-Optional: from the repository root, check nonempty `messages` structure and export the directly readable local JSONL to a new bundle. The second command verifies order, content and source identity. Then change only `local` in `examples/sft.py` to the complete `/data/chat.parquet` directory. The check reports zero-based ordinals and preserves original fields and message representations. Apply any filtering, splitting or normalization explicitly before export. Training handles template encoding and supervision checks.
-
-```bash
-python -m titaninfra.data.grain_cli convert /data/sft.jsonl /data/chat.parquet --check-messages --stream-id instruction-messages
-python -m titaninfra.data.grain_cli inspect /data/chat.parquet --baseline /data/sft.jsonl --baseline-stream-id instruction-messages
-```
-
-Use a local Qwen3 fast tokenizer with `tokenizer.json`, `tokenizer_config.json` and a chat template. The template controls boundaries; omit `add_bos_eos`. `TrainConfig.tokenizer_path` selects the tokenizer and `Trainer(hf_ckpt_path=...)` supplies initial HF weights. Both default to `/models/Qwen3-8B` in this example.
-
-Key settings:
-
-- Model and precision are the same as the Pretrain recipe.
-- AdamW uses `lr=1e-5` with fp32 master weights and optimizer states.
-- Sequence length is 8,192 with 200 warmup steps and cosine decay.
-- `data_backend="grain"` inherits Qwen3 from the model. Set `data_type="messages"`, `repeat=3.0` and `FULL_SAMPLE`. Omit `steps`: Grain plans all three passes from actual packed lengths.
-- Checkpoints are written every 500 steps.
-
-Keep `grain_budget_policy="exact"` (default) for this three-pass recipe. For `repeat`, `choose` or fixed steps with variable inputs per update, see the [cumulative budget examples](data.md#choose-a-budget-for-your-data). With `global_batch_size=-1` and local batch 1, `T = initial DP × 8192` real inputs per update. Sum `n - 1` per packed row of `n` tokens, including masked prompts and excluding padding. Under `exact`, each target `T, 2T, …` must fall between packed rows of complete conversations. `grain_end_policy="strict"` rejects an incomplete tail. Divisibility alone is insufficient. If planning fails, adjust the budget or sequence length and recheck all three passes. Inspect `grain.jsonl` for exclusions and counts. Token weights scale the loss numerator; the denominator counts valid labels (`!= -100`).
-
-```bash
-python examples/sft.py
-# Or:
-torchrun --nproc_per_node=8 examples/sft.py
-```
-
-`FULL_SAMPLE` protects chat-template and assistant-loss boundaries. Do not change an SFT stream to `HARD_TRUNCATE`; configuration validation rejects it.
-
-### Inkling 2 Mini
+## Inkling 2 Mini
 
 The maintained recipes derive `train.layer_lr_overrides` from the physical
 loop interval. Layers 6–17 receive 0.5 times their optimizer's scheduled
@@ -388,88 +759,3 @@ CUDA_VISIBLE_DEVICES='' HF_HUB_OFFLINE=1 torchrun --standalone --nproc-per-node=
 ```
 
 The `--check-data` run checks Grain input and budget accounting only. Use the [Grain DCP guide](#grain-dcp) for supported training layouts and resume requirements.
-
-## 4. CPT: mix text and messages
-
-Run `python examples/api_tour.py` from the repository root to preview the configuration. The [API tour](../../examples/api_tour.py) returns `(model, train, streams)` from `build_config()`. Only `--train` starts CPT. `--model-dir` supplies the initial HF weights and tokenizer.
-
-```bash
-torchrun --standalone --nproc-per-node=4 examples/api_tour.py --train --text /data/raw/pretrain.jsonl --messages /data/raw/sft.parquet --model-dir /models/Qwen3-8B --output /outputs/cpt-qwen3-8b
-```
-
-Use raw files or complete RecordV1 directories independently for `--text` and `--messages`. Raw stream IDs default to `text` and `messages`, respectively. Trainer inherits each bundle’s `stream_id` and `split` from its manifest, so you can rename the directory. IDs must be unique within the training group. To reproduce the raw shuffle order with the same seed and recipe, pass `--stream-id text` and `--stream-id messages` to the respective `grain_cli convert` calls.
-
-This Grain path uses dense Qwen3 Flex with world DP. CPT loads `qwen3/8B` HF weights from `/models/Qwen3-8B`. Set `tokenizer_path` to a compatible fast tokenizer with a valid EOS and a chat template. BOS is optional.
-
-The stream IDs are `text` and `messages`. Export fails on a content or identity mismatch against the original stream. To use the bundles, change only each `local` to the full `text.parquet` or `messages.jsonl` directory, respectively.
-
-JSONL `text` gets one final EOS and an optional initial BOS per document, with no markers at cuts. Parquet `messages` keeps whole conversations with native template boundaries, automatic masking and message weights. Weights scale the loss numerator; valid labels determine the denominator. `proportion=0.7/0.3` mixes packed rows with explicit `steps=1000`. Each update requires `8 × 4096 = 32768` real shifted inputs. Every cumulative target must hit a legal row boundary; short rows can prevent alignment. Resume with matching recipe, budget, tokenizer and data identity.
-
-When mixing streams with explicit `steps`, Grain probes on demand. If it draws a positive-weight stream and finds no usable records in the entire stream for that epoch, planning stops. Use the reported stream ID, epoch and exclusion counts by reason to check record format and encoded length. Individual exclusions, normal exhaustion after valid records, and streams not yet drawn do not trigger this error.
-
-On resume, Grain rejects a legacy replay anchor that disabled a positive-weight stream before it emitted any row in that epoch. Check the exclusion counts and the original data and tokenizer settings. Resume from a verified checkpoint before the exclusion, or start a new run if the recipe or data changed. Keep the original checkpoint intact. An epoch reset can erase this evidence; check earlier run logs too.
-
-For a separate finite variant, use `repeat=2.0` for text and `repeat=1.0` for conversations, remove both proportions and omit `steps` when constructing a new `TrainConfig`. Check cuts as in §3.
-
-Do not mix `proportion`, `repeat`, and `choose` in one run.
-
-## 5. Distributed strategies
-
-`ModelConfig` exposes:
-
-- `dp_replicate`: data replication for HSDP-style layouts.
-- `dp_shard`: FSDP sharding; `-1` derives the degree from the mesh.
-- `tp`: tensor parallelism.
-- `cp`: context parallelism for long sequences.
-- `ep`: expert parallelism for MoE models.
-
-Pipeline Parallelism is outside the current supported scope. A configuration field or model-family capability does not mean every combination has been verified on every GPU/model. Start with a small debug model and validate the exact topology, tokenizer, and checkpoint path.
-
-## 6. Checkpoint resume
-
-The trainer checks `dump_folder/ckpt_subdir` for the latest DCP checkpoint by default. To migrate from another checkpoint, set:
-
-```python
-train.resume_from = "/outputs/run/checkpoints/step-1000"
-```
-
-Model, optimizer, scheduler, and dataloader state can resume together. Use `exclude_from_loading` only for deliberate partial restoration.
-
-## 7. Export Hugging Face weights
-
-After training, convert DCP to safetensors:
-
-```python
-from titaninfra import to_hf
-
-to_hf(
-    dcp_path="/outputs/run/checkpoints/step-1000",
-    output_path="/exports/qwen3-8b",
-    model_name="qwen3/8B",
-    hf_assets_path="/models/Qwen3-8B",
-    export_dtype="bfloat16",
-    max_shard_size="5GB",
-)
-```
-
-Use `from_hf(...)` when a training run must start from HF weights in DCP form. See the [API reference](api.md).
-
-## 8. Native RL (GRPO and PPO)
-
-Native RL is a separate public API under `titaninfra.rl` (`from titaninfra.rl
-import RLConfig, RLTrainer, RLResult, GRPOConfig, PPOConfig`). It reuses
-`ModelConfig`/`TrainConfig` but runs its own message-centric rollout/update
-runtime: synchronous GRPO or critic-free PPO, single-turn or bounded
-multi-turn environments, an instruction-following gym, on-policy DCP-save and
-age-one pipeline schedules, and committed-barrier DCP resume, with a pinned
-support matrix (`kimi_k2_7/Kimi-VL-A3B`, TP=PP=CP=1, EP=2/4 over FSDP, AdamW,
-fp32 master/state, `kl_coef=0`, `token_mean`, controlled sampling).
-Actor-critic PPO, multi-turn expert replay, PD disaggregation, policy age
-beyond one, and other models/optimizers are not in this release.
-
-The recipes under [examples/rl/](../../examples/rl/) — from
-[kimi_math.py](../../examples/rl/kimi_math.py) to
-[kimi_ppo.py](../../examples/rl/kimi_ppo.py) and
-[kimi_if.py](../../examples/rl/kimi_if.py) — are import-safe and construct
-their frozen configuration on CPU; only configuration construction is
-supported on CPU. See the [RL guide](rl.md) for the full contract.

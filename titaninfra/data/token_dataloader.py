@@ -1,4 +1,4 @@
-"""General MDS-free token-budget data loader for the ``torchtitan`` data backend.
+"""In-memory token data loader for ordinary training.
 
 Reads JSONL, Parquet, Lance or RecordV1 bundle sources through
 ``IndexedSource`` and encodes documents via ``process_window`` (the same native
@@ -101,6 +101,13 @@ def pack_stream_pool(
     packed = list(packer.flush_ready()) + list(packer.flush_all())
     pool: list[tuple[dict[str, object], torch.Tensor]] = []
     for ps in packed:
+        # The ordinary CE path only reads labels. Never silently train a
+        # fractional-weight example as if every supervised token weighed one.
+        if ps.loss_weights is not None and any(
+            label != -100 and weight != 1.0
+            for label, weight in zip(ps.labels[1:], ps.loss_weights[1:], strict=True)
+        ):
+            raise ValueError("data_backend='in_memory' supports binary loss masks only")
         item = packed_sample_to_item(ps)
         if item is not None:
             pool.append(item)
@@ -215,7 +222,7 @@ def compute_repeat_plan(
 
 
 class TokenTextDataLoader(BaseDataLoader):
-    """Plain iterable + Stateful token data loader for ``data_backend='torchtitan'``."""
+    """Plain iterable + Stateful token data loader for ``data_backend='in_memory'``."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(BaseDataLoader.Config):
@@ -244,7 +251,7 @@ class TokenTextDataLoader(BaseDataLoader):
         max_context_length: int,
         num_tokens_per_microbatch: int,
         vision_processor=None,
-        build_mrope_positions: bool = False,
+        build_mrope_positions: bool | None = None,
         dp_ranks=None,
         **kwargs,
     ) -> None:
@@ -258,7 +265,9 @@ class TokenTextDataLoader(BaseDataLoader):
         self.max_num_documents = config.max_num_documents
         self.closed = False
         self._yielded = 0
-        self._mrope_flag = bool(build_mrope_positions)
+        # TorchTitan 0.5 no longer passes a model-derived flag. As in Grain,
+        # let MMCollator infer support from vision tokens unless overridden.
+        mrope_options = {} if build_mrope_positions is None else {"build_mrope_positions": build_mrope_positions}
 
         label_vocab = config.label_vocab_size
         eos_id = getattr(tokenizer, "eos_id", None)
@@ -324,7 +333,7 @@ class TokenTextDataLoader(BaseDataLoader):
                             num_tokens_per_microbatch=self.outer._num_tokens,
                             max_context_length=self.outer.size,
                             pad_id=self.outer._pad_id,
-                            build_mrope_positions=self.outer._mrope_flag,
+                            **mrope_options,
                         )
                     return self.outer._mm_collate(items)
                 return self.outer._text_collate(items)

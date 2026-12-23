@@ -23,7 +23,7 @@ _LOSS_META = [
     (
         CISPOConfig,
         "titaninfra.rl.config",
-        "torchtitan.rl.trainer.losses.cispo",
+        "titaninfra.rl.algorithms.policy_gradient",
         "CISPOLoss",
         {"max_ratio": 2.0},
         {"max_ratio": 1.0},
@@ -31,7 +31,7 @@ _LOSS_META = [
     (
         IcePopConfig,
         "titaninfra.rl.config",
-        "torchtitan.rl.trainer.losses.icepop",
+        "titaninfra.rl.algorithms.policy_gradient",
         "IcePopLoss",
         {"ratio_mask_low": 0.5, "ratio_mask_high": 5.0},
         {"ratio_mask_low": 0.4, "ratio_mask_high": 4.0},
@@ -39,7 +39,7 @@ _LOSS_META = [
     (
         DPPOConfig,
         "titaninfra.rl.config",
-        "torchtitan.rl.trainer.losses.dppo",
+        "titaninfra.rl.algorithms.policy_gradient",
         "DPPOLoss",
         {"divergence_threshold": 0.2, "max_ratio": 5.0},
         {"divergence_threshold": 0.15, "max_ratio": 4.0},
@@ -138,6 +138,7 @@ def test_loss_config_and_advantage_dispatch(cls, _, loss_mod, loss_name, default
     cfg = _make_config(cls, **custom)
     loss_cfg = _default_loss_config(cfg, global_vocab_size=128)
     assert isinstance(loss_cfg, loss_cls.Config)
+    assert type(loss_cfg.build()) is loss_cls
     assert loss_cfg.global_vocab_size == 128
     for k, v in custom.items():
         assert getattr(loss_cfg, k) == v
@@ -159,12 +160,7 @@ def test_loss_config_and_advantage_dispatch(cls, _, loss_mod, loss_name, default
 
 def _run_loss(algorithm, ratios, advantages, p_values, *, nan_indices=(), global_count=None):
     loss_cfg = _default_loss_config(algorithm, global_vocab_size=2)
-    cls = {CISPOConfig: "cispo", IcePopConfig: "icepop", DPPOConfig: "dppo"}[type(algorithm)]
-    loss_cls = _load_cls(
-        f"torchtitan.rl.trainer.losses.{cls}",
-        {"cispo": "CISPOLoss", "icepop": "IcePopLoss", "dppo": "DPPOLoss"}[cls],
-    )
-    fn = loss_cls(loss_cfg)
+    fn = loss_cfg.build()
 
     n = len(ratios)
     p = torch.tensor(p_values, dtype=torch.float32)
@@ -230,7 +226,7 @@ def test_icepop_masks_band_on_p_over_q_not_old_over_q():
     old_over_q = 0.35 / 0.4
     assert 0.5 <= old_over_q <= 5.0
     fn = _default_loss_config(_make_config(IcePopConfig), global_vocab_size=2)
-    icepop_loss = _load_cls("torchtitan.rl.trainer.losses.icepop", "IcePopLoss")(fn)
+    icepop_loss = _load_cls("titaninfra.rl.algorithms.policy_gradient", "IcePopLoss")(fn)
     lw = icepop_loss.log_token_weight(
         log_ratio=torch.tensor([math.log(0.25)]),
         advantages=torch.tensor([1.0]),
@@ -306,3 +302,39 @@ def test_rl_config_union_and_sync_schedule_gate(cls, _, loss_mod, loss_name, def
     with pytest.raises(ValidationError) as error:
         RLConfig(**bad_schedule)
     assert [(item["loc"], item["msg"]) for item in error.value.errors()] == [((), f"Value error, {reason}")]
+
+
+@pytest.mark.parametrize("cls", [CISPOConfig, IcePopConfig, DPPOConfig])
+def test_split_policy_losses_share_global_counts_and_ignore_invalid_tokens(cls):
+    """Both slices use the global token count, including an entirely masked slice."""
+    loss_fn = _default_loss_config(_make_config(cls), global_vocab_size=2).build()
+    logits = torch.tensor([[0.0, 0.0]] * 4, requires_grad=True)
+    inputs = {
+        "labels": torch.zeros(4, dtype=torch.long),
+        "temperature": torch.ones(4),
+        "generator_logprobs": torch.tensor([math.log(0.5), math.log(0.5), float("nan"), -100.0]),
+        "advantages": torch.tensor([1.0, -0.5, 2.0, 2.0]),
+        "loss_mask": torch.tensor([True, True, True, False]),
+    }
+    counts = torch.tensor([2], dtype=torch.long)
+
+    def call(indices):
+        return loss_fn(
+            logits[indices], global_loss_token_counts=counts,
+            **{key: value[indices] for key, value in inputs.items()},
+        )
+
+    full, metrics = call(slice(None))
+    pieces = [call(slice(0, 1)), call(slice(1, 2)), call(slice(2, 4))]
+    total = sum(part for part, _ in pieces)
+    assert full.item() == pytest.approx(math.log(2.0) / 4)
+    assert pieces[-1][0].item() == 0
+    torch.testing.assert_close(total, full)
+    for key, value in metrics.items():
+        observed = [chunk[key] for _, chunk in pieces]
+        combined = max(observed) if key.endswith("/max") else sum(observed)
+        torch.testing.assert_close(combined, value)
+    (split_grad,) = torch.autograd.grad(total, logits)
+    (full_grad,) = torch.autograd.grad(full, logits)
+    torch.testing.assert_close(split_grad, full_grad)
+    assert torch.count_nonzero(full_grad[2:]) == 0

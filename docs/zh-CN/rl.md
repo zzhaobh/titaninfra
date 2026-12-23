@@ -1,28 +1,51 @@
 # 原生 RL（GRPO 与 PPO）
 
-[English](../en/rl.md) · [README](../../README.zh-CN.md) · [API 参考](api.md) · [训练指南](training.md)
+[English](../en/rl.md) · [README](../../README.zh-CN.md) · [API 参考](api.md) · [训练指南](training.md) · [RL 参数指南](rl-settings.md)
 
-**1.4.0 新增。** RL 模块新增 actor-critic PPO（共享 value head + token 级
-GAE）与同步多轮 expert replay，以及二者的组合——见下文算法与 expert
-replay 章节。
+预训练、SFT 和 CPT 使用 `Trainer`。需要让策略在线生成回答、根据奖励学习时，使用 `RLTrainer`。两条路径共用 `ModelConfig` 和 `TrainConfig`，RL 类型从 `titaninfra.rl` 导入。
 
-**1.3.0 新增。** `titaninfra.rl` 下的原生 RL 模块从 1.2.0 的严格同步单轮
-GRPO trainer 扩展为一套以 message 为核心的 RL 栈：有界多轮环境、
-critic-free PPO、on-policy 与重叠流水线调度、指令遵循 gym、项目自有的任务
-gym，以及可选的独立 CPU 环境 actor。它仍是独立的公开 API：复用与
-Pretrain/SFT/CPT 相同的 `ModelConfig` 与 `TrainConfig`，根包
-`titaninfra` 不 re-export RL 名称，也没有单独的 pip extra。
+## 跟踪一次 Kimi-VL 采样
+
+从 16B Kimi-VL MoE 的[完整 GRPO 示例](../../README.zh-CN.md#grpo)开始。下面摘出 `RLConfig` 中的三部分，说明从哪里取题、谁生成回答，以及如何利用同一题的多份回答。
 
 ```python
-from titaninfra.rl import RLConfig, RLTrainer, RLResult, GRPOConfig, PPOConfig
+from titaninfra.rl import FunctionEnvConfig, FunctionRubricConfig, GRPOConfig, ExpertReplayConfig
+
+environment = FunctionEnvConfig(
+    dataset="titaninfra.rl.datasets.gsm8k:GSM8KDataset.Config",  # Import the trusted task builder.
+    dataset_kwargs={
+        "split": "train",  # Keep evaluation questions separate.
+        "seed": 0,  # Fix the subset independently of the generator seed.
+        "max_samples": 4,  # Increase this for more draws, including empty draws.
+        "max_prompt_chars": 4096,  # Filter source text before tokenization.
+    },
+    dataset_mode="stream",  # Consume the next question on each draw.
+    rollout_fn="examples.rl.math_env:rollout",  # Calls ctx.generate(sample.messages).
+    max_turns=1,  # Function environments allow one turn.
+    timeout_seconds=None,  # The rollout token budget still limits generation.
+)
+rubric = FunctionRubricConfig(fn="examples.rl.math_env:reward")  # Score the sampled answer.
+algorithm = GRPOConfig(
+    num_prompts_per_step=1,  # Number of questions per draw.
+    group_size=2,  # Sample two replies per question. Set train.global_batch_size to 1 × 2.
+    clip_epsilon=0.2, kl_coef=0.0,  # Use the supported zero-KL objective.
+    normalize_advantage=True, advantage_epsilon=1e-6,  # Normalize within each group.
+    loss_reduction="token_mean",  # Average over eligible action tokens.
+    expert_replay=ExpertReplayConfig(enabled=True),  # Preserve the sampled MoE routes.
+)
 ```
 
-本 release 的支持范围刻意保持较窄。专门的校验器会拒绝非法组合，但成功构造
-配置并不等于未文档化的特性受支持——经过验证的矩阵在下文明确列出。
+1. **读取一道题。** [数据集构造器](../../titaninfra/rl/datasets/gsm8k.py)使用固定种子，从指定版本的 GSM8K 训练集抽取子集。每条 `Sample` 包含消息、唯一 ID 和参考答案等元数据。
+2. **生成两份回答。** [采样函数](../../examples/rl/math_env.py)为同一题调用两次 vLLM。每份回答都携带实际采样的 token ID、行为策略的对数概率和策略版本。参考答案留在元数据中供评分使用。
+3. **组成训练批次。** 评分函数给每份回答打分，GRPO 在同题组内比较有效奖励。两份完整回答按对错计分，一对一错才有学习信号。如果两份得分相同，本次抽取为空步，数据游标前进，优化器不更新。训练器打包通过筛选的轨迹，屏蔽提示词位置的损失。
+
+RL 配方中省略 `train.data_backend`。`RLConfig` 会在内部统一处理共享训练配置。[控制器](../../titaninfra/rl/trainer.py)通过 `environment.dataset` 指定的可信 `模块:属性` 路径找到任务构造器，构造迭代器时传入 `dataset_kwargs`。例如，`/data/math.jsonl` 应传给读取器的路径参数。
+
+默认的 `"stream"` 模式按顺序消费题目，恢复时跳过已保存游标之前的样本。剩余题目不足以凑齐一次抽取时会报错。`"fixed_batch"` 模式重复使用开头的 `num_prompts_per_step` 道不同题目，每次用当前可用的策略重新生成回答。修改每次题数或每题采样数后，将 `train.global_batch_size` 更新为二者的乘积，并检查采样并发上限。
 
 ## RecordV1 RL
 
-在 Grain 环境中运行。将下例的 `dataset` 和 `dataset_kwargs` 传给已有数学配方的 `environment`，训练时把临时路径换成持久的本地 JSONL、Parquet、Lance 或完整 [RecordV1](data.md#recordv1) 目录。配方负责选择 `math_reward`，行内 `reward_type` 只支持 `math`（可省略）。原字段作为元数据传递，十进制 `ground_truth` 提供 `expected` 和 `answer`。也可用以 user 结尾的纯文本 `messages`（每项仅含 `role`、`content`）替代 `prompt`。
+这个任务读取器使用 Grain 的文件读取组件。安装相应依赖后，先在 CPU 上检查一条记录。将示例的 `dataset` 和 `dataset_kwargs` 传给上面的 `FunctionEnvConfig`，保留数学评分函数。训练时把临时路径换成持久的本地 JSONL、Parquet、Lance 或完整 [RecordV1](data.md#recordv1) 目录。配方负责选择 `math_reward`，行内 `reward_type` 只支持 `math`（可省略）。原字段作为元数据传递，十进制 `ground_truth` 提供 `expected` 和 `answer`。也可用以 user 结尾的纯文本 `messages`（每项仅含 `role`、`content`）替代 `prompt`。
 
 按原顺序最多读必填的 `max_samples` 条，默认每批 32 条、256 MiB（`batch_size`、`max_bytes`），打开时仍校验源快照。`sample_id`、`task_id` 或 `id` 须一致且唯一；缺失时用来源身份和序号。重复 ID 在读取时失败。确保任务数足够组成完整批次，`fixed_batch` 重用首批。控制器管理策略版本和提交。
 
@@ -34,11 +57,15 @@ from titaninfra.rl.datasets.records import tasks
 from titaninfra.rl.rubrics.math import math_reward
 
 with TemporaryDirectory() as tmp:
+    # This one-row source exists only during the local check.
     path = Path(tmp) / "math.jsonl"
+    # Keep the reference in metadata so the model sees only the question.
     row = dict(id="q1", prompt="1+1?", ground_truth="2", reward_type="math")
     path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    # The controller imports this function and passes the reader arguments below.
     dataset = "titaninfra.rl.datasets.records:tasks"
     dataset_kwargs = dict(path=str(path), max_samples=1)
+    # Score a known answer without starting a model.
     sample = next(tasks(**dataset_kwargs))
     assert sample.sample_id == "q1" and math_reward(sample, "2").reward == 1
 ```
@@ -47,14 +74,12 @@ with TemporaryDirectory() as tmp:
 
 ## 快速开始
 
-仓库中提供完整 recipe。它们都可安全导入：导入 recipe 模块或调用其工厂不
-做任何 I/O、不启动服务、不触碰 GPU，只构造并校验冻结的 `RLConfig`。这是
-CPU 上唯一支持的路径——真实训练需要 GPU（见支持矩阵与运行时环境）。
+从仓库根目录运行[完整的 Kimi-VL GRPO](../../README.zh-CN.md#grpo) 或 [PPO](../../README.zh-CN.md#ppo)。先准备可信的本地 HF 模型及分词器、题目数据和独立输出目录，让所有 worker 能导入 `examples.rl`。用 `python` 启动一个控制进程，Monarch 按 `resources` 分配训练卡和推理卡。GRPO 示例用 2 张卡训练、1 张卡生成，PPO 示例用 2 张卡训练、2 张卡生成。卡号和并行度见[五维并行教程](kimi-vl-5d.md)。
 
 | Recipe | 展示内容 |
 |---|---|
 | [examples/rl/inkling2_mini_grpo.py](../../examples/rl/inkling2_mini_grpo.py) | 默认的 RL 基础设施调试配方。8 张卡运行 OpenMath 同步 GRPO，覆盖循环 Transformer、MoE 和同卡休眠换权。 |
-| [examples/rl/kimi_math.py](../../examples/rl/kimi_math.py) | 最小单轮 GRPO：GSM8K 风格数学 prompt 的小组采样、冻结策略 preflight、完整 strict-native 一致性配置。 |
+| [examples/rl/kimi_math.py](../../examples/rl/kimi_math.py) | 单轮 GSM8K 训练集 GRPO，每题生成两份回答，使用严格原生一致性校验，默认不做预检。 |
 | [examples/rl/kimi_openmath16.py](../../examples/rl/kimi_openmath16.py) | 更宽的单轮 GRPO：更大的 sibling 组与并发 rollout 组、chunked lm_head+loss、preflight 与周期冻结策略评估、可选诊断。 |
 | [examples/rl/kimi_math16.py](../../examples/rl/kimi_math16.py) | 每个 prompt 十六个 sibling，两个单卡 vLLM 副本（四卡拓扑）。 |
 | [examples/rl/kimi_qa.py](../../examples/rl/kimi_qa.py) | 单轮抽取式 QA：固定 revision 的 SQuAD train 样本，确定性 EM/F1 奖励。 |
@@ -65,24 +90,7 @@ CPU 上唯一支持的路径——真实训练需要 GPU（见支持矩阵与运
 | [examples/rl/kimi_ppo.py](../../examples/rl/kimi_ppo.py) | critic-free PPO（`advantage_estimator="batch_mean"`）：只替换算法臂的 tool-math recipe。 |
 | [examples/rl/kimi_if.py](../../examples/rl/kimi_if.py) | IF gym 上的指令遵循 PPO：单轮或三轮对话，逐轮累计约束计分。 |
 
-运行下例前，先准备原始推理权重、转换后的训练权重和 OpenMath 训练数据。选择新的输出目录。图像 GRPO 回归暂时使用下文的 Kimi-VL 配方。
-
-```python
-import os
-from examples.rl.inkling2_mini_grpo import build_config
-from titaninfra.rl import RLTrainer
-
-os.environ["TITANINFRA_INKLING2_RAW"] = "/models/Inkling-2-Mini-raw"
-config = build_config(root="/outputs/inkling-debug")
-trainer = RLTrainer(config=config, hf_ckpt_path="/models/Inkling-2-Mini-hf")
-result = trainer.run()
-```
-
-构造 `RLTrainer` 无副作用；`run()` 校验 recipe、provision Monarch 运行时、
-执行配置的调度，并返回 `RLResult`（`stage="rl"`、checkpoint/run 目录、
-manifest 路径、已提交 optimizer update 数和最终 policy version）。每次运行
-还会在 run 目录写入 resolved-config 记录和带逐步
-accepted/excluded/pending 闭包与失败计数的 manifest。
+构造 `RLConfig` 可以在 CPU 上检查参数。调用 `RLTrainer(config, hf_ckpt_path=hf).run()` 才会启动运行时。返回的 `RLResult.steps` 统计本次调用提交的优化器更新。检查 `manifest.json` 中每次抽取的计数、失败记录、策略版本和最近的持久检查点。仅记录日志时，`ckpt_dir` 为 `None`。
 
 ### 用 Kimi-VL 跑 Geometry3K
 
@@ -115,11 +123,13 @@ Thinking 版本可能在得出答案后反复验算，直到用完生成预算�
 
 ## 配置形状
 
-`RLConfig` 是根配置，与 Pretrain、SFT、CPT 共用 `ModelConfig` 和 `TrainConfig`。其余配置采用冻结的 Pydantic 模型，构造时拒绝未知字段。
+[RL 参数指南](rl-settings.md)列出公开配置项、默认值和联动限制。CISPO、IcePop、DPPO 的比率裁剪和梯度差异见[目标函数对照](rl-settings.md#3-目标函数)。
+
+`RLConfig` 组装训练、采样和评分设置。请检查构造后的字段，例如 `config.algorithm.expert_replay.enabled`，了解模型相关的默认值。
 
 | Section | 作用 |
 |---|---|
-| `algorithm`（`GRPOConfig` \| `PPOConfig`） | 类型化 union：组相对 GRPO 或 critic-free batch-mean PPO。组大小、每次更新 prompt 数、clip、`kl_coef`、优势归一化、loss reduction，以及可选解耦 `tis=TISConfig(...)`。 |
+| `algorithm` | GRPO 比较同一题的回答，PPO 使用批内基线或共享价值头。根据目标配置组大小、裁剪、损失归约和可选的 TIS。 |
 | `environment`（类型化 union） | `FunctionEnvConfig`（可信数据集/rollout 导入路径，单轮）、`MessageEnvironmentConfig`（有界 N 轮消息环境）、`RLGymEnvironmentConfig`（项目任务 gym）、`IFEnvironmentConfig`（指令遵循 gym）或 `ActorEnvironmentConfig`（消息环境运行在独立 CPU 环境 actor 上）。 |
 | `rubric`（`FunctionRubricConfig` \| `CompositeRubricConfig`） | 可信奖励函数导入路径，或带加权逐 sibling 项与可选组评分器的组合 rubric。 |
 | `rollout`（`RolloutConfig`） | 采样点、prompt/response token 预算、logprob 模式、种子。 |
@@ -138,23 +148,25 @@ Thinking 版本可能在得出答案后反复验算，直到用完生成预算�
 
 同步 GRPO 使用单轮函数或消息数据流、带种子的生成器和二值奖励函数时，可以将下面的 `prompt_filter` 传给 `RLConfig`，同时保持 `rollout_test` 关闭。示例按每步 4 题、每题 4 个回答、共 2 步设置。
 
+沿用开头的 GSM8K 任务时，把 `dataset_kwargs["max_samples"]` 提高到至少 128，确保过滤后仍能提供 128 道候选题。将 `train.global_batch_size` 调到 4 × 4 = 16。筛题时每题采样 8 次，训练时重新采样 4 次。
+
 ```python
 from titaninfra.rl import PromptFilterConfig, PromptFilterResourcesConfig
 
 prompt_filter = PromptFilterConfig(
-    enabled=True,
-    sample_count=128,
-    prompts_per_batch=64,
-    samples_per_prompt=8,
-    min_pass_rate=0.0,
-    max_pass_rate=1.0,
-    min_valid_responses=2,
-    max_truncation_rate=1.0,
-    seed=1729,
-    resources=PromptFilterResourcesConfig(
-        gpu_memory_utilization=0.85,
-        max_num_seqs=16,
-        max_num_batched_tokens=4096,
+    enabled=True,  # Screen prompts before synchronous GRPO.
+    sample_count=128,  # Cover at least steps × num_prompts_per_step candidates.
+    prompts_per_batch=64,  # Screen this many questions together.
+    samples_per_prompt=8,  # Use a multiple of the training group size.
+    min_pass_rate=0.0,  # Exclude all-wrong prompts.
+    max_pass_rate=1.0,  # Exclude all-correct prompts.
+    min_valid_responses=2,  # Require enough valid replies to compare.
+    max_truncation_rate=1.0,  # Allow any truncation rate subject to the valid count.
+    seed=1729,  # Fix the screening seed.
+    resources=PromptFilterResourcesConfig(  # Tune the screening replicas independently.
+        gpu_memory_utilization=0.85,  # Reserve headroom for other GPU allocations.
+        max_num_seqs=16,  # Cap simultaneous sequences per replica.
+        max_num_batched_tokens=4096,  # Limit scheduled tokens per engine iteration.
     ),
 )
 ```
@@ -165,17 +177,16 @@ prompt_filter = PromptFilterConfig(
 
 ## 算法：GRPO、DAPO、critic-free PPO 与 actor-critic PPO
 
-`GRPOConfig` 保持 1.2.0 语义：组相对优势、`group_size >= 2`、
-`kl_coef=0`、`loss_reduction="token_mean"`。设置 `normalize_advantage=False`
+`GRPOConfig` 和 `PPOConfig` 单独构造时默认 `loss_reduction="sequence_mean"`，接入 `RLConfig` 要显式传入 `loss_reduction="token_mean"`。GRPO 要求 `group_size >= 2`、`kl_coef=0`，按题目分组计算优势。设置 `normalize_advantage=False`
 时仅在组内做奖励中心化、不除以组标准差（Dr. GRPO 去标准化消融）。
 
-`DAPOConfig(name="dapo", ratio_clip_low=0.20, ratio_clip_high=0.28)` 是
+`DAPOConfig(name="dapo", num_prompts_per_step=1, group_size=2, ratio_clip_low=0.20, ratio_clip_high=0.28)` 是
 Clip-Higher 算法臂：复用 GRPO 的逐组优势与 token-mean 归约，底层调用上游
 TorchTitan `DAPOLoss` 的非对称 PPO 裁剪区间
 （`0 < ratio_clip_low <= ratio_clip_high < 1`），为正优势的低概率 token
 留出更大的上行探索空间。它与 GRPO 一样支持 TIS（含双侧掩码）与 R3 组合。
 
-`PPOConfig(name="ppo", advantage_estimator="batch_mean")` 是第二个类型化
+`PPOConfig(..., advantage_estimator="batch_mean")` 是第二个类型化
 算法臂，显式 **critic-free**：在整个 pre-DP 训练批上计算一个总体均值/标准差
 基线（ddof=0，缩放 `max(std, advantage_epsilon)`），没有 value model、
 GAE、value loss 或 KL 参考策略字段。不可训练组在估计前即被排除，基础设施
@@ -183,7 +194,7 @@ GAE、value loss 或 KL 参考策略字段。不可训练组在估计前即被�
 GRPO 共用同一套上游 ratio + 对称 PPO clip；`PPOConfig` 允许
 `group_size >= 1`。
 
-`PPOConfig(advantage_estimator="gae", critic=CriticConfig(...))` 是
+`PPOConfig(..., advantage_estimator="gae", critic=CriticConfig(...))` 是
 actor-critic 臂。一个小型共享主干 value head（在策略 loss 消费的同一
 decoder hidden states 上做一个带 bias 的线性投影，零初始化）与策略一起
 训练：no-grad value pre-pass 在完全相同的训练输入上计算行为价值，token
@@ -275,14 +286,14 @@ policy age 超过 1 时必须搭配 `AsyncConfig(stale_policy="correct")`。
       RLGymConfig,
   )
 
-  gym = RLGymConfig(size=8)  # size 必须等于 algorithm.num_prompts_per_step
+  gym = RLGymConfig(size=8)  # Match algorithm.num_prompts_per_step.
   environment = ActorEnvironmentConfig(
-      dataset=RL_GYM_DATASET_PATH,
-      factory=RL_GYM_FACTORY_PATH,
-      dataset_mode="fixed_batch",  # 每个 update 复用固定 gym 样本
-      dataset_kwargs=gym.model_dump(mode="json"),
-      max_context_tokens=1024,
-      workers=2,
+      dataset=RL_GYM_DATASET_PATH,  # Load the task prompts.
+      factory=RL_GYM_FACTORY_PATH,  # Construct a stateful environment.
+      dataset_mode="fixed_batch",  # Reuse prompts and resample replies.
+      dataset_kwargs=gym.model_dump(mode="json"),  # Pass JSON-compatible settings.
+      max_context_tokens=1024,  # Budget for the whole interaction.
+      workers=2,  # Run two environment workers.
   )
   ```
 
@@ -425,7 +436,7 @@ loss mask 逐 token 对齐。
 | 模型 | `kimi_k2_7/Kimi-VL-A3B`。当前开发分支另用 `inkling2_loop/Mini` 调试纯文本 GRPO，见下文 |
 | 并行 | TP=PP=CP=1；FSDP 之上 EP=2 或 EP=4 |
 | 拓扑 | 默认 trainer/generator GPU 静态分离；4 trainer + 4 generator 同卡为 **opt-in**（`resources.colocate_generators=True`） |
-| 算法 | Dr.GRPO；GSPO；GRPO；critic-free PPO（`batch_mean`）；actor-critic PPO（`gae` + `CriticConfig`，共享 value head，token 级 GAE，仅同步）；GRPO 与 critic-free PPO 可选解耦 `tis=TISConfig(...)`（GRPO 同步 fresh + DCP resume 已真机验证） |
+| 算法 | DAPO、CISPO、IcePop、DPPO、Dr.GRPO；GSPO；GRPO；critic-free PPO（`batch_mean`）；actor-critic PPO（`gae` + `CriticConfig`，共享 value head，token 级 GAE，仅同步）；GRPO 与 critic-free PPO 可选解耦 `tis=TISConfig(...)`（GRPO 同步 fresh + DCP resume 已真机验证） |
 | 环境 | 单轮函数环境；有界 N 轮消息环境（`max_turns` 1–8），含固定两轮工具 recipe 与 IF gym 对话；RLGym；IF gym；可选 CPU 环境 actor；可选 `SubprocessToolSandbox`（仅进程/CPU/内存隔离） |
 | Rubric | 确定性函数/组合/组评分 rubric；可选 `LLMJudgeReward` 接入 OpenAI 兼容 `/v1/chat/completions` 端点（CPU 契约覆盖） |
 | 调度 | `SyncConfig`；`PipelinedConfig` age 0 `dcp_save`；age 1 `train` 需 `off_policy_correction="ppo_clip"`（PPO 已真机验证；GRPO age-1 仅为离线契约）；`AsyncConfig` 有界 FIFO 异步（`wait`/`drop`/`correct`；GRPO + `tis` 的 `correct` 在 `policy_age` 0–1、诚实空批次跳过与 DCP resume 上已真机验证，`wait`/`drop` 为 CPU 契约覆盖，拒绝同卡 sleep 与 PP>1） |
@@ -444,12 +455,14 @@ loss mask 逐 token 对齐。
 
 ## Expert replay（实验性）
 
-`GRPOConfig.expert_replay`（`PPOConfig` 同名字段）捕获并可重放 vLLM 返回的
-MoE 路由专家决策，固定于 `kimi_k2_7/Kimi-VL-A3B` 架构。核心配置
-`ExpertReplayConfig.enabled` 默认为 `False`，而 Kimi MoE 配方工厂
-（`make_kimi_openmath16_config`、`make_kimi_math16_config`、
-`make_kimi_tool_math_config`）通过 `expert_replay=True` 默认开启（显式传
-`expert_replay=False` 可关闭）。真机验证覆盖单轮同步 GRPO，以及 PPO + R3
+R3 将 vLLM 为每个 token 选中的专家交给训练端，训练前向复用这组路由。
+单独创建 `ExpertReplayConfig()` 时 `enabled` 为 `False`。组装 `RLConfig` 时，
+若未显式指定 `enabled`，`kimi_k2_7/Kimi-VL-A3B` 和 `inkling2_loop/Mini`
+会自动开启 R3，并在未指定时开启生成端前缀缓存。显式关闭缓存会与 R3 冲突。
+使用 Kimi 图像 GRPO 或 GSPO 等不接受 R3 的目标时，在算法配置中传入
+`expert_replay=ExpertReplayConfig(enabled=False)`。关闭 R3 后仍需满足相应任务的其他限制。
+
+真机验证覆盖单轮同步 GRPO，以及 PPO + R3
 在同步多轮消息环境（每一轮的捕获经拼接形成 EXTEND 桥接流上的一条连续路由
 数组）下的组合，含 actor-critic 组合臂（value pre-pass 与训练前向重放完全
 相同的路由专家，两个阶段的 replay 观测分开上报）；单轮 PPO + R3 与
@@ -468,9 +481,9 @@ prefix caching。同步、age-0/age-1 流水线以及异步调度（搭配
 from titaninfra import DiagnosticsConfig
 
 diagnostics = DiagnosticsConfig(
-    rollout_parquet=True,
-    rollout_parquet_prompt_mode="delta",
-    rollout_parquet_queue_size=8,
+    rollout_parquet=True,  # Export resolved groups for inspection.
+    rollout_parquet_prompt_mode="delta",  # Avoid repeating shared prompt prefixes.
+    rollout_parquet_queue_size=8,  # Bound outstanding export work.
 )
 ```
 
@@ -481,8 +494,7 @@ diagnostics = DiagnosticsConfig(
 写入器拒绝压缩后的 `EXTEND`。直接调用时使用 `RolloutParquetWriter(run_dir, capacity=8, prompt_mode="delta")`。
 
 退出后将 `RUN_DIR` 设为包含 `manifest.json` 的 attempt 根目录。
-用独立确定的预期步号核对 `rollout-delivery-*.json`。例如从第 40 步恢复，
-到第 60 步结束，预期交付第 41 至 60 步：
+按采样轮次核对 `rollout-delivery-*.json`。有分组记录的空步也占一个编号，策略版本保持不变。若恢复时 `step_serial=40`，随后又处理了 20 轮并记录分组，预期编号为 41 到 60。
 
 ```bash
 python - "$RUN_DIR" <<'PY'
@@ -575,7 +587,7 @@ PY
 
 ## 运行时环境
 
-[根目录 Dockerfile](../../Dockerfile) 固定使用 TorchTitan `429b33b9fac14323c097771dfaa0ab11d246e1b7`
+[根目录 Dockerfile](../../Dockerfile) 固定使用 TorchTitan `cfd0d6e12a137fd36175b5fa3a69d240705894da`
 和 vLLM `0.35.0`。请为所选配方准备 torchmonarch 和 GPU 依赖，启动前核对实际运行的
 推理服务、训练进程和各工作进程的版本。[旧版完整镜像定义](../../docker/titaninfra-full.Dockerfile)
 仍包含早期 vLLM 设置，需要单独验证兼容性。
@@ -637,6 +649,22 @@ Geometry3K、合成图格、GSM8K 计算器和 SQuAD 检索配方会在本次运
 
 ## Inkling 2 Mini（实验性）
 
+准备原始推理快照、转换后的训练快照和 OpenMath 数据，选择新输出目录。
+
+```python
+import os
+from examples.rl.inkling2_mini_grpo import build_config
+from titaninfra.rl import RLTrainer
+
+# Point vLLM at the original serving snapshot.
+os.environ["TITANINFRA_INKLING2_RAW"] = "/models/Inkling-2-Mini-raw"
+config = build_config(root="/outputs/inkling-debug")
+if __name__ == "__main__":
+    # Give the trainer its converted snapshot and launch only one controller.
+    trainer = RLTrainer(config=config, hf_ckpt_path="/models/Inkling-2-Mini-hf")
+    result = trainer.run()
+```
+
 [示例](../../examples/rl/inkling2_mini_grpo.py) 要求[转换后的浮点权重](../en/training.md#inkling-2-mini)、`inkling2_loop/Mini`、`inkling2_loop` 渲染器、同步 GRPO、`tp=cp=pp=1`、标准 EP、冻结视觉塔与投影层、NCCL。基础配方关闭专家回放，循环层回放单独验证。`<|end_message|>` 分隔内容块，`200006` 结束采样。已验证 nightly 将 `200005` 展开为标记和每格一个 `200054`；训练占位范围只含网格。可选 BF16 插件已通过稠密参数与专家参数的 NCCL 局部换权测试。图像 GRPO 仍未开放。
 
 `StreamConfig.image_budget` 可在 Grain SFT 中启用图像尺寸预算。受控单轮探针可用
@@ -691,7 +719,12 @@ rollout 指标提供
 ```python
 from examples.rl.inkling2_mini_grpo import build_config
 
-cfg = build_config(gpus=8, context_tokens=12288, reasoning_effort="minimal", temperature=0.5)
+cfg = build_config(
+    gpus=8,  # Select the eight-GPU layout.
+    context_tokens=12288,  # Share the window between prompt and completion.
+    reasoning_effort="minimal",  # Request effort 0.1 for Mini.
+    temperature=0.5,  # Hold this fixed when comparing effort levels.
+)
 ```
 
 `rollout.max_prompt_tokens` 和 `rollout.max_response_tokens` 均为正整数，两者之和必须同时满足训练和推理窗口。Inkling 的 `rollout.effort` 接受 [0, 0.99] 内的有限数值，或以下名称。旧字段 `renderer.reasoning_effort` 同时出现时，数值必须一致。强度通过提示词传递，设为 0 仍可能出现思考段。Kimi-VL 请省略该选项。先排除触及长度上限的整条回答，再统计组内奖励差异。
@@ -709,17 +742,25 @@ cfg = build_config(gpus=8, context_tokens=12288, reasoning_effort="minimal", tem
 
 ## Rollout 监督范围
 
+在开头的 Kimi 例子中，先在算法配置中传入 `expert_replay=ExpertReplayConfig(enabled=False)`，再将下方的 `rollout_config` 传给 `RLConfig(rollout=..., ...)`。新的提示和回答上限合计为 2,560 个 token，同时核对训练和推理窗口。
+
 ```python
 from titaninfra.rl.config import RolloutConfig
 
-rollout = RolloutConfig(
-    temperature=1.0, top_p=1.0, top_k=0, seed=42,
-    max_prompt_tokens=2048, max_response_tokens=512,
-    logprobs_mode="processed_logprobs",
-    message_mask={"history_scope": "last_user_turn",
-                  "type_overrides": {"thinking": 0.25, "text": 1.0, "tool_use": 2.0}},
+rollout_config = RolloutConfig(
+    temperature=1.0,  # Keep the original logit scale.
+    top_p=1.0,  # Keep the full probability mass.
+    top_k=0,  # Disable top-k filtering.
+    seed=42,  # Fix the sampling seed.
+    max_prompt_tokens=2048,  # Check both caps against the model window.
+    max_response_tokens=512,  # Include reasoning in the response budget.
+    logprobs_mode="processed_logprobs",  # Use probabilities after sampling transforms.
+    message_mask={
+        "history_scope": "last_user_turn",  # Select replies after the last user query.
+        "type_overrides": {"thinking": 0.25, "text": 1.0, "tool_use": 2.0},  # Scale block losses.
+    },
 )
-print(rollout.model_dump_json())
+print(rollout_config.model_dump_json())  # Inspect the resolved settings.
 ```
 
 在 GRPO 或 PPO `batch_mean` 配方中设置 `rollout.message_mask`，省略时沿用原行为。`all_assistant`（默认）保留可训练采样动作，`last_assistant` 仅保留最后一条回复，`last_user_turn` 保留最后一次真实用户提问后的所有动作及工具调用。用 user 角色包装工具观察时应设置 `EnvStep(user_query=False)`。初始提示、环境输入与工具返回始终屏蔽。
@@ -732,13 +773,18 @@ print(rollout.model_dump_json())
 
 ## 严格核验 RL 回流 SFT
 
-保留可信的内存 `rollout` 和完整原始对话（含最终 assistant）。传入训练时实际使用的消息流 `StreamConfig` 和 tokenizer：
+保留可信的内存 `rollout` 和完整原始对话（含最终 assistant）。传入训练时实际使用的消息流 `StreamConfig` 和 tokenizer。
+
+对于 `kimi_vl` 文本回流，校验器会拒绝带专家路由的回答。若计划严格回流，请在采样前设置 `algorithm.expert_replay.enabled=False`，保留完整轨迹供校验。
 
 ```python
 from titaninfra.rl.sft_replay import verified_sft_record
 
-row = {"sample_id": rollout.sample_id, "messages": messages}
-record = verified_sft_record(rollout, row, config, tokenizer, seq_len=8192)
+def verify_for_sft(rollout, messages, stream, tokenizer, *, seq_len=8192):
+    # Pair the original sampled trajectory with its complete conversation.
+    row = {"sample_id": rollout.sample_id, stream.messages_key: messages}
+    # Use the target StreamConfig, the original tokenizer and the SFT length limit.
+    return verified_sft_record(rollout, row, stream, tokenizer, seq_len=seq_len)
 ```
 
 JSONL 和 Parquet 轨迹诊断按可用证据记录 `query_start`、`bridge_action` 和 `prompt_prefix_len`。调用 `verified_sft_record` 需保留原始 `Turn.prompt_token_ids` 和行为采样的 `Completion.token_ids`。要求 `finish_reason="stop"`，且唯一的家族终止 ID 位于末尾；若提供 `stop_reason`，必须与该 ID 一致。`length` 截断即使经模板重编码补出终止符也须排除。
@@ -749,10 +795,10 @@ JSONL 和 Parquet 轨迹诊断按可用证据记录 `query_start`、`bridge_acti
 
 使用 `last_user_turn` 时，以可信原始 rollout 核对结果。假设三轮回复在范围筛选前各有两个有效目标（含 stop）。`query_start=[0,1,1]` 表示第三轮提示中包含 `user` 角色的观察（`user_query=False`），应保留第 2、3 轮共 4 个目标。相同 token 在 `[0,1,2]` 下对应新查询，仅保留第 3 轮的 2 个目标。查询延续时，`verified_sft_record` 在对应的用户消息上写入 `user_query=False`。标志与可信边界冲突或已保存行缺少该观察标志时，复核会拒绝。用 `verified_sft_record` 复核读回行，逐位置比对 token ID、标签和有效权重。
 
+Qwen3 严格回流：`verified_sft_record` 支持单次用户提问、助手工具调用、配对工具结果、可选的 `Observation:` 环境观察、助手文本回复（可含显式思考）。使用 manual SFT 和相同的 `MessageMaskConfig`，仅允许覆盖 `tool_use` 倍率。LocalToolEnv 五消息形式要求两轮 `query_start=0` 且 EXTEND 提示逐 ID 一致；保存的 user 观察必须带 `user_query=false`，始终屏蔽。Grain 按四条或五条消息重新编码，屏蔽首次 stop 后的换行，去除末尾分隔换行，普通回答省去模板注入的空思考包络。两轮 `rl_replay` 证据须与原消息一起保留。
+
 ## 分块监控
 
 在 `RLConfig` 设置 `diagnostics=DiagnosticsConfig(block_metrics=True)`（默认关闭），沿用 JSONL、TensorBoard、W&B 导出频率。`rl/step_serial` 轴上，`tools/calls_per_rollout` 为实际执行次数除以 `tools/observed_rollouts`（已采集的 LocalToolEnv）；`tools/execution_success_rate` 和 `tools/execution_failure_rate` 以 `tools/executions` 为分母，`tools/parse_error_rate` 和 `tools/schema_error_rate` 以 `tools/attempts`（执行加拒绝的尝试）为分母。`agent/task_success_rate` 只统计 `RubricOutput.breakdown["task_success"]` 明确为布尔值的 `agent/scored_rollouts`。分母为零时省略比率。
 
 已提交的 `trainer/step` 轴上，`rl_block_tokens/{text,thinking,tool_use,stop,unclassified}` 按 DP 列去重求和，仅计校正后掩码有效且日志概率有限的采样位置。无法验证的区间计入 unclassified。纯文本协议中以 JSON 表达的调用仍归入 text。
-
-Qwen3 严格回流：`verified_sft_record` 支持单次用户提问、助手工具调用、配对工具结果、可选的 `Observation:` 环境观察、助手文本回复（可含显式思考）。使用 manual SFT 和相同的 `MessageMaskConfig`，仅允许覆盖 `tool_use` 倍率。LocalToolEnv 五消息形式要求两轮 `query_start=0` 且 EXTEND 提示逐 ID 一致；保存的 user 观察必须带 `user_query=false`，始终屏蔽。Grain 按四条或五条消息重新编码，屏蔽首次 stop 后的换行，去除末尾分隔换行，普通回答省去模板注入的空思考包络。两轮 `rl_replay` 证据须与原消息一起保留。

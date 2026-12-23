@@ -2,7 +2,7 @@
 
 [English](../en/development.md) · [README](../../README.zh-CN.md)
 
-Grain 请使用[独立训练环境](../../README.zh-CN.md#elastic-grain)，再运行 `python -m pip install -e '.[dev]'` 和 `bash scripts/verify_install.sh`。旧版 `requirements-dev.txt` 固定了不同的 renderer 版本，请分开使用。完整 GPU 镜像使用不同运行时，仅固定 Grain 版本不能证明兼容。
+Grain 请使用[独立训练环境](../../README.zh-CN.md#elastic-grain)，再运行 `python -m pip install -e '.[dev]'` 和 `bash scripts/verify_install.sh`。开发依赖与 TorchTitan v0.5.0 均固定 `renderers==0.1.12`。完整 GPU 镜像使用不同运行时，仅固定 Grain 版本不能证明兼容。
 
 ## 环境
 
@@ -11,7 +11,7 @@ Grain 请使用[独立训练环境](../../README.zh-CN.md#elastic-grain)，再�
 ```bash
 git clone https://github.com/zzhaobh/titaninfra.git
 cd titaninfra
-git checkout open-source
+git checkout main
 # 先完成 README 的 Elastic Grain 安装。
 python -m pip install -e '.[dev]'
 bash scripts/verify_install.sh
@@ -40,7 +40,7 @@ pytest tests/ -v -n auto -k "not roundtrip" \
 开发时可先运行聚焦测试：
 
 ```bash
-pytest tests/test_public_snapshot.py tests/test_public_examples.py -v
+pytest tests/test_public_snapshot.py tests/test_public_examples.py tests/test_kimi_vl_tutorial.py -v
 pytest tests/test_basic.py tests/test_trainer.py tests/test_config.py -v
 python -m py_compile examples/pretrain.py examples/sft.py
 ```

@@ -13,10 +13,9 @@ import json
 import re
 import subprocess
 import tokenize
+import tomllib
 import xml.etree.ElementTree as ET
 from pathlib import Path
-
-import tomllib
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -376,7 +375,12 @@ def test_grain_training_dependencies() -> None:
     """The shared collators require TorchData even without the data extra."""
     project = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     train = project["optional-dependencies"]["train"]
-    assert {"grain==0.2.19", "torchdata>=0.11.0"} <= set(train)
+    assert project["requires-python"] == ">=3.12"
+    engine = "0.5.0+titaninfra.grain019"
+    assert {"grain==0.2.19", "torchdata==0.11.0", f"torchtitan=={engine}", "tiktoken==0.14.0"} <= set(train)
+    assert {f"torchtitan[rl]=={engine}", "torchmonarch==0.8.1"} <= set(project["optional-dependencies"]["rl"])
+    assert "pydantic>=2.12,<3" in project["dependencies"]
+    assert "torchvision==0.29.2" in train
     assert not any(dep.startswith("mosaicml-streaming") for dep in train)
 
 
@@ -389,7 +393,7 @@ def test_grain_install_metadata(tmp_path):
         metadata.parent.mkdir(exist_ok=True)
         metadata.write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n{requirements}", encoding="utf-8")
 
-    dist("torchtitan", "0.2.2+titaninfra.grain019")
+    dist("torchtitan", "0.5.0+titaninfra.grain019")
     dist(
         "titaninfra",
         "1",
@@ -437,10 +441,10 @@ def test_standard_docker_runtime() -> None:
     assert '"torch==${TORCH_VERSION}+cu132"' in text
     assert "python -m pip install 'cuda-toolkit[curand]==13.2.2'" in text
     assert "python3-venv" in text
-    assert "429b33b9fac14323c097771dfaa0ab11d246e1b7" in text
+    assert "cfd0d6e12a137fd36175b5fa3a69d240705894da" in text
     assert "build_grain_engine.sh /opt/torchtitan" in text
     assert "flash_attn_3-3.0.1-cp310-abi3-manylinux_2_28_x86_64.whl" in text
-    assert 'RUN python -m pip install -r requirements.txt /opt/wheels/*.whl -e ".[train,data,eval]"' in text
+    assert 'RUN python -m pip install -r requirements.txt /opt/wheels/*.whl -e ".[train,data,eval,rl]"' in text
     assert "grain.__version__ == '0.2.19'" in text
     assert "&& python -m pip check " in text
     assert "version('transformers') == '5.25.1'" in text
@@ -449,7 +453,7 @@ def test_standard_docker_runtime() -> None:
     assert "requirements.txt" in text
     assert "mosaicml/streaming.git" not in text
     assert "python -m pip wheel --no-deps -w /opt/wheels ." not in text
-    assert "check_grain_runtime()" in text and "0.2.2+titaninfra.grain019" in text
+    assert "check_grain_runtime()" in text and "0.5.0+titaninfra.grain019" in text
     dockerfiles = [
         relative
         for relative in _public_view_files()
@@ -513,15 +517,56 @@ def test_bilingual_doc_pairs_exist() -> None:
     english = {path.name for path in (REPO_ROOT / "docs" / "en").glob("*.md")}
     chinese = {path.name for path in (REPO_ROOT / "docs" / "zh-CN").glob("*.md")}
     required = {"api.md", "config.md", "data.md", "message-system.md", "training.md", "development.md"}
+    required.update({"kimi-vl-5d.md", "public-api.md", "training-settings.md", "rl.md", "rl-settings.md"})
     assert required <= english
     assert required <= chinese
     assert (REPO_ROOT / "README.md").is_file()
     assert (REPO_ROOT / "README.zh-CN.md").is_file()
 
 
+def test_bilingual_api_coverage() -> None:
+    """Catch missing public names in the API guides without importing training dependencies."""
+    source = REPO_ROOT / "titaninfra"
+    train_modules = [
+        *sorted((source / "config").glob("*.py")),
+        source / "data/multimodal/image_budget.py",
+        source / "monitoring/config.py",
+    ]
+    rl_modules = [
+        source / name for name in (
+            "rl/config.py", "rl/gym/config.py", "rl/backends/vllm/config.py",
+            "rl/environments/function.py", "rl/expert_replay/__init__.py", "config/diagnostics.py",
+        )
+    ]
+    for package, modules, guides in (
+        (source, train_modules, ("api", "public-api", "config", "training-settings")),
+        (source / "rl", rl_modules, ("rl", "rl-settings")),
+    ):
+        required = set(_literal_all_assignment(package / "__init__.py"))
+        for module in modules:
+            for cls in ast.parse(module.read_text(encoding="utf-8")).body:
+                if not isinstance(cls, ast.ClassDef) or not cls.name.endswith(("Config", "Policy", "Schedule")):
+                    continue
+                if package != source and cls.name not in required and cls.name != "_OnPolicyGroupConfig":
+                    continue
+                if not cls.name.startswith("_"):
+                    required.add(cls.name)
+                required.update(
+                    node.target.id for node in cls.body
+                    if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
+                    and not node.target.id.startswith("_") and "ClassVar" not in ast.unparse(node.annotation)
+                )
+        for language in ("en", "zh-CN"):
+            root = REPO_ROOT / "docs" / language
+            text = "\n".join((root / f"{page}.md").read_text(encoding="utf-8") for page in guides)
+            code = " ".join(re.findall(r"`([^`\n]+)`", text))
+            missing = required - set(re.findall(r"[a-zA-Z_][a-zA-Z_0-9]*", code))
+            assert not missing, f"{language} {package.name} guide lacks {sorted(missing)}"
+
+
 def _heading_slug(heading: str) -> str:
     """Approximate GitHub's heading anchors, including Chinese headings."""
-    text = re.sub(r"[`*_~]", "", heading.strip().lower())
+    text = re.sub(r"[`*~]", "", heading.strip().lower())
     text = re.sub(r"[^\w\- \u3400-\u9fff]", "", text)
     return text.replace(" ", "-")
 
@@ -593,11 +638,17 @@ def test_readme_release_focus() -> None:
     for relative, data_guide in (("README.md", "docs/en/data.md"), ("README.zh-CN.md", "docs/zh-CN/data.md")):
         text = (REPO_ROOT / relative).read_text(encoding="utf-8")
         for target in (
-            "examples/api_tour.py", "examples/pretrain.py", "examples/sft.py",
+            data_guide.replace("data.md", "kimi-vl-5d.md"),
             "docs/en/architecture.md", "docs/en/research.md", data_guide, "LICENSE",
         ):
             assert target in text, f"{relative} does not link {target}"
-        for topic in ("proportion", "repeat", "choose", "pack", "RecordV1"):
+        for stage in ("pretrain", "sft", "cpt", "grpo", "ppo"):
+            script = f"docs/assets/kimi_vl/train_{stage}.py"
+            assert script in text
+            code = (REPO_ROOT / script).read_text(encoding="utf-8").rstrip()
+            assert f"```python\n{code}\n```" in text
+            assert 'name="kimi_k2_7/Kimi-VL-A3B"' in code
+        for topic in ("proportion", "repeat", "choose", "pack", "RecordV1", "layer_lr_overrides", "param_dtype"):
             assert topic in text, f"{relative} lacks {topic}"
         if relative == "README.md":
             assert "from-scratch pretraining" in text

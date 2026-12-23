@@ -1,11 +1,13 @@
-from types import SimpleNamespace
+from dataclasses import replace
+
+import pytest
+from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.parallelism_context import ParallelismContext
 
 from titaninfra.engine import train_step
 
 
 def _context(**overrides):
-    from torchtitan.config.parallelism import ParallelismConfig
-
     values = {
         "dp_replicate": 1,
         "dp_shard": 2,
@@ -16,11 +18,9 @@ def _context(**overrides):
         "world_size": 2,
         "enable_sequence_parallel": False,
         "_real_pp_group_for_fake_spmd": None,
-        "storage_sharding": ParallelismConfig().storage_sharding,
-        "process_group_options": {},
     }
     values.update(overrides)
-    return SimpleNamespace(**values)
+    return ParallelismContext(**values)
 
 
 def _cache_and_share():
@@ -37,8 +37,8 @@ def test_same_topology_reuses_the_first_parallelism_context():
     first = _context()
     second = _context()
 
-    assert share(first) is first
-    assert share(second) is first
+    assert share(first, ParallelismConfig()) is first
+    assert share(second, ParallelismConfig()) is first
     assert len(cache) == 1
 
 
@@ -48,24 +48,26 @@ def test_different_topology_does_not_reuse_parallelism_context():
     different_tp = _context(dp_shard=1, tp=2)
     different_sp = _context(enable_sequence_parallel=True)
 
-    assert share(first) is first
-    assert share(different_tp) is different_tp
-    assert share(different_sp) is different_sp
+    assert share(first, ParallelismConfig()) is first
+    assert share(different_tp, ParallelismConfig()) is different_tp
+    assert share(different_sp, ParallelismConfig()) is different_sp
     assert len(cache) == 3
 
 
-def test_different_storage_sharding_does_not_reuse_parallelism_context():
-    import dataclasses
-
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [
+        ("fsdp_reshard_after_forward", "never"),
+        ("fsdp_defer_gradient_reduction", True),
+        ("fsdp_enable_cpu_offloading", True),
+        ("fsdp_unshard_in_current_stream", True),
+    ],
+)
+def test_different_fsdp_policy_does_not_reuse_parallelism_context(option, value):
     cache, share = _cache_and_share()
-    first = _context()
-    base_storage = first.storage_sharding
-    flipped = dataclasses.replace(
-        base_storage,
-        unshard_in_current_stream=not base_storage.unshard_in_current_stream,
-    )
-    different_storage = _context(storage_sharding=flipped)
+    first, second = _context(), _context()
+    base = ParallelismConfig()
 
-    assert share(first) is first
-    assert share(different_storage) is different_storage
+    assert share(first, base) is first
+    assert share(second, replace(base, **{option: value})) is second
     assert len(cache) == 2

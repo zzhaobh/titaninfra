@@ -2,28 +2,37 @@
 
 [README](../../README.md) · [API reference](api.md) · [Configuration reference](config.md) · [Research rationale](research.md)
 
-We built TitanInfra around one idea: **training behavior should be composed from
-data streams, not split into unrelated stage-specific systems**. Pretrain, SFT,
-and CPT share a model, distributed strategy, optimizer, checkpoint format, and
-training engine. Changing the data composition is enough to change the training
-stage.
-
-This guide explains how the pieces fit together. For exact fields and function
-signatures, use the linked API and configuration references.
+Pretraining, supervised fine-tuning (SFT) and mixed continued pretraining
+(CPT) share the `Trainer` entry point. Native RL uses `RLTrainer` to generate
+and score rollouts before the optimizer sees them. Both paths reuse model,
+optimizer and distributed settings.
 
 ## Data streams as the composition boundary
 
-A `StreamConfig` describes one source of training data. Text streams and message
-streams use the same scheduling and packing interfaces:
+For the 16B Kimi-VL MoE, start with the model and training settings in the
+[four-GPU tutorial](kimi-vl-5d.md). Keep `data_backend="in_memory"` and
+replace its single stream with these two inputs. Pass `streams=streams`
+to `Trainer`. Supply text-only conversations for the Kimi-VL message encoder.
 
 ```python
+from titaninfra import PackStrategy, StreamConfig
+
 streams = [
-    StreamConfig(local="/data/general.jsonl", tokenizer_name="qwen3",
-                 data_type="text", proportion=0.7),
-    StreamConfig(local="/data/sft.parquet", tokenizer_name="qwen3",
-                 data_type="messages", family="qwen3", proportion=0.3),
+    StreamConfig(
+        local="/data/general.jsonl",  # Read the text field in each JSON object.
+        family="kimi_vl", tokenizer_name="kimi_vl",  # Match the Kimi-VL tokenizer.
+        data_type="text",  # Use next-token targets across the text.
+        pack_strategy=PackStrategy.HARD_TRUNCATE,  # Split long documents across rows.
+        proportion=0.7,  # Weight packed rows, independent of source file size.
+    ),
+    StreamConfig(
+        local="/data/sft.parquet",  # Read the messages column.
+        family="kimi_vl", tokenizer_name="kimi_vl",  # Render the native conversation format.
+        data_type="messages",  # Apply role-aware supervision.
+        pack_strategy=PackStrategy.FULL_SAMPLE,  # Keep each conversation together.
+        proportion=0.3,  # Adjust both weights together to change the mix.
+    ),
 ]
-result = Trainer(model=model, train=train, streams=streams)
 ```
 
 The stage follows the stream types:
@@ -43,17 +52,26 @@ publishing, and committed-barrier checkpoints are described in the
 
 ## End-to-end path
 
-```text
-JSONL / Parquet / Lance → optional RecordV1 bundle → Grain indexed source
-  → per-stream Grain packing → elastic planner / mixer
-  → TorchTitan training engine → DCP checkpoint
-```
+Choose the input route by the work the job needs to do.
+
+| Entry point | Source and scheduling | Input to the training engine |
+|---|---|---|
+| `Trainer` with `data_backend="grain"` (default) | Indexed rows, per-stream packing and an elastic planner | Assigned rows reconstructed on each data-parallel rank |
+| `Trainer` with `data_backend="in_memory"` | Each rank reads the input and builds deterministic packed pools for the epoch | Each data-parallel rank takes its slice of the global microbatch |
+| `RLTrainer` | `environment.dataset` supplies tasks. Rollout workers sample responses from vLLM and apply the rubric. | Admitted trajectories with sampled token IDs, behavior log probabilities and advantages |
+
+The in-memory loader accepts the legacy spelling `"torchtitan"`. Size host
+memory for the input and packed pools on each process. Grain and the
+in-memory loader both use the native document encoders. Their scheduling
+and checkpoint cursors differ. For RL, omit `data_backend`. The [RL
+controller](../../titaninfra/rl/trainer.py) owns prompt traversal and policy
+versions, even when a task reader opens a RecordV1 bundle.
 
 ## Elastic data pipeline
 
 ### Indexed input and packing
 
-Grain indexes raw records or reads a complete [RecordV1 bundle](data.md#recordv1).
+For compatible Grain recipes, Grain indexes raw records or reads a complete [RecordV1 bundle](data.md#recordv1).
 The tokenizer and native message encoder turn source records into documents.
 Each stream packs its own rows, preserving document boundaries for masking.
 Continuous text can use `HARD_TRUNCATE`; messages default to `FULL_SAMPLE`.
@@ -153,7 +171,8 @@ and must be validated for the exact configuration.
 Pipeline Parallel fields exist for compatibility, but PP is outside the current
 supported scope.
 
-The device mesh constrains the degrees. Data parallelism for the loader is:
+The [Kimi-VL mesh tutorial](kimi-vl-5d.md) shows why EP reuses ranks.
+Only the two DP axes increase the number of independently loaded rows.
 
 ```text
 dp_world_size = dp_replicate × dp_shard
@@ -163,7 +182,7 @@ Grain distributes stripes of packed rows across DP ranks, balancing token and
 compute costs. Empty slots use dummy rows with zero real inputs and labels.
 In supported CP layouts, peers share a DP assignment.
 
-The target is `global_batch_size × seq_len` real inputs per update. With
+With Grain’s exact budget, the target is `global_batch_size × seq_len` real inputs per update. With
 `global_batch_size=-1`, the initial DP degree times `local_batch_size` sets
 the batch size. The number of microbatches depends on row placement.
 
@@ -205,7 +224,7 @@ not need to repeat HF cold-start calibration.
 
 ## Checkpoints, conversion, and observability
 
-DCP resume restores model, optimizer, LR scheduler, train state, and dataloader
+A full DCP resume restores model, optimizer, LR scheduler, train state, and dataloader
 state. `resume_from` selects a checkpoint for migration; the normal path uses the
 latest checkpoint under `dump_folder/ckpt_subdir`.
 

@@ -56,7 +56,6 @@ logging = LoggingConfig(
 )
 
 train = TrainConfig(
-    data_backend="torchtitan",
     steps=2,
     seq_len=8192,
     local_batch_size=1,

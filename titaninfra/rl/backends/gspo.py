@@ -8,6 +8,7 @@ from torchtitan.components.loss import Loss, compute_logprobs
 from torchtitan.distributed.spmd_types import spmd_mesh_group
 
 from titaninfra.rl.config import GSPOConfig
+from titaninfra.rl.token_counts import single_objective_count
 
 __all__ = ["GSPOConfig", "GSPOLoss", "GSPOPositionMixin"]
 
@@ -70,7 +71,9 @@ class GSPOLoss(Loss[torch.Tensor]):
         eps = self.config.clip_eps
         clipped = ratio.clamp(1 - eps, 1 + eps)
         scores = torch.zeros_like(delta).scatter_add_(0, ids, torch.where(mask, advantages, 0.0))
-        token_count = mask.sum() if global_loss_token_counts is None else global_loss_token_counts.reshape(-1)[0]
+        token_count = (
+            mask.sum() if global_loss_token_counts is None else single_objective_count(global_loss_token_counts)
+        )
         token_count = token_count.clamp_min(1)
         if self.config.reduction == "sequence_mean":
             weights = (lengths > 0).float() / global_sequences.clamp_min(1)

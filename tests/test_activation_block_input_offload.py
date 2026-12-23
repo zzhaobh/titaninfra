@@ -46,7 +46,7 @@ def test_offload_projection_keeps_existing_full_policy(dp_shard):
         enabled.to_torchtitan_activation_checkpoint_config()
     policy = enabled.to_torchtitan_activation_checkpoint_config(allow_block_input_offload=True)
     assert isinstance(policy, FullActivationRematConfig)
-    assert policy.offload_block_input and not policy.offload_regions and not policy.quantizes_activations
+    assert policy.offload_block_input and not policy.offload_regions and not hasattr(policy, "quantizes_activations")
 
 
 def test_rl_rejects_grain_only_offload_before_starting_screening(tmp_path):

@@ -4,7 +4,7 @@ from dataclasses import replace
 
 import pytest
 
-pytest.importorskip("torchtitan.rl.trainer.training_batch_builder")
+pytest.importorskip("torchtitan.rl.trainer.batcher")
 import torch
 from torchtitan.rl.trainer.training_sample_builder import TrainingSample, TrainingSampleGroup
 
@@ -43,6 +43,9 @@ def _run(kind, samples, vocab=5):
         training_sample_group=TrainingSampleGroup(group_id=0, training_samples=samples, metrics=[])
     )
     mb = batch.microbatch_groups[0][0][0]
+    assert mb.loss_token_counts.shape == mb.routing_token_counts.shape == (1,)
+    assert torch.equal(batch.global_loss_token_counts, mb.loss_token_counts)
+    assert torch.equal(batch.global_routing_token_counts, mb.routing_token_counts)
     logits = torch.zeros(*mb.labels.shape, vocab)
     if vocab > 1000:
         logits.scatter_(-1, mb.labels.long().unsqueeze(-1), 11.0)

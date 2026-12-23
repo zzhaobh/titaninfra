@@ -2,7 +2,9 @@
 
 [English](../en/data.md) · [README](../../README.zh-CN.md) · [Message 系统完整规范](message-system.md)
 
-`TrainConfig.data_backend` 默认为 `"grain"`，也是唯一支持的后端。可直接读取 JSONL、Parquet 或 Lance 记录，或导出 RecordV1 数据包以固定数据快照。
+两条数据通路都用 TorchTitan 训练。[Kimi-VL 教程](training.md)显式设置 `TrainConfig.data_backend="in_memory"`。每个 rank 都在主机内存中完成分词和打包，再抽取打包行。选择数据量时，要为本机所有 rank 预留内存。旧配置中的 `"torchtitan"` 也会选择这条通路。此时 `proportion` 和 `choose` 都是相对抽样权重，须显式指定 `steps`。如要按打包行数推导总步数，请用 `repeat`。
+
+默认的 `"grain"` 在[支持的训练布局](training.md#grain-dcp)上按 token 预算调度索引记录。下文的记录工具可以独立检查 Kimi-VL 输入。把数据转为 RecordV1 并不会为新模型开启 Grain 训练支持。
 
 ## 端到端流程
 
@@ -21,34 +23,38 @@ python -m titaninfra.data.grain_cli convert "$src" "$out/chat.parquet" --stream-
 python -m titaninfra.data.grain_cli inspect "$out/chat.parquet" --baseline "$src" --baseline-stream-id messages
 ```
 
-下面用训练集定义数据流。向 `Trainer` 传入 `[text]` 做预训练、`[chat]` 做 SFT、两者一起做 CPT。使用 `proportion` 时显式设置 `steps`。参见[完整 CPT 配方](../../examples/api_tour.py)。
+为 [Kimi-VL-A3B（16B MoE）](kimi-vl-5d.md) 准备两个小训练文件，预训练读取 `text` 列，SFT 读取 `messages` 列。上面的 AIME 夹具仅用于检查记录结构，其中的思考块需要其他编码器。本例只使用下文所示的用户和助手纯文本。
 
 ```python
 from titaninfra import StreamConfig
 
-root = "tests/fixtures/datasets/aime"
-text = StreamConfig(local=f"{root}/pretrain/train/aime.jsonl", stream_id="text",
-                    data_type="text", add_bos_eos=False, proportion=0.7)
-chat = StreamConfig(local=f"{root}/sft/train/aime.jsonl", stream_id="messages",
-                    data_type="messages", pack_strategy="full_sample", proportion=0.3)
+# For CPT, change both proportions together and set an explicit step count.
+text = StreamConfig(
+    local="/data/text.jsonl", stream_id="text", data_type="text",
+    family="kimi_vl", tokenizer_name="kimi_vl", add_bos_eos=False,
+    pack_strategy="hard_truncate", proportion=0.7,
+)
+chat = StreamConfig(
+    local="/data/chat.jsonl", stream_id="messages", data_type="messages",
+    family="kimi_vl", tokenizer_name="kimi_vl", sft_mask_mode="manual",
+    pack_strategy="full_sample", add_bos_eos=False, proportion=0.3,
+)
 streams = [text, chat]
 ```
 
-公开的 Grain `Trainer` 支持已注册的稠密 Qwen3 和 Qwen2.5、Flex 注意力和全局纯数据并行（PP=1，不启用 MTP），输入为文本或无图消息。将 `TrainConfig.tokenizer_path` 指向本地资产；省略流的 `family` 和 `tokenizer_name` 时继承模型家族。消息需要聊天模板。按完整对话及其监督掩码核算预算：`global_batch_size × seq_len` 统计移位后的输入，损失分母统计有效标签。训练前核对[打包与尾批](#elastic-grain尾批处理)。
+加载器以 0.7 和 0.3 的概率从两路抽取打包行。只用一路时将其比例改为 1.0。更换分词器或打包策略后，重新检查长度。损失分母统计有效标签，输入预算统计移位后的位置。
 
-Qwen3-30B-A3B 的双卡纯文本预训练使用 `hard_truncate`、显式正整数 `steps` 和 `exact` + `cycle`。[实验性 CP 消息微调](training.md#grain-cp-sft)要求单个本地完整 RecordV1 包，按整条对话规划；支持的模型、布局和预算组合见训练指南。
-
-Qwen2.5 使用 `qwen2_5/7B-Instruct_titaninfra` 或 `qwen2_5/32B-Instruct_titaninfra`，将 `tokenizer_path` 指向配套的本地 `qwen2_5` 分词器。读取单个文件时省略 `split`。开启 `add_bos_eos=True` 且词表无 BOS 时，`text` 仅在每篇文档末尾追加一次 EOS，切分处不补标记。`messages` 仅使用纯文本 ChatML 对话。
+这段代码仅定义输入。训练方法和五维并行见 [Kimi-VL 指南](kimi-vl-5d.md)。Grain 可在 CPU 上检查 Kimi 数据，其完整模型 `Trainer` 有独立的[模型与并行布局限制](training.md#grain-cp-sft)。已注册的稠密 Qwen3 和 Qwen2.5 支持 Flex、全局数据并行、PP=1、关闭 MTP 的文本和无图消息训练。实验性 CP 消息路径要求完整的本地 RecordV1 包。
 
 ## Pretrain 文本输入
 
-JSONL 文本记录默认包含 `text` 字段：
+将下列内容保存到 `/data/text.jsonl`。读取器默认使用 `text` 字段。
 
 ```json
 {"text": "Language models learn statistical structure from data."}
 ```
 
-此例用 `add_bos_eos=False` 省略两端标记。启用时，仓库的 Qwen3 分词器未定义 BOS，因此每篇只追加 EOS。
+使用 `add_bos_eos=False` 统计 Kimi 原文。开启该选项前，检查分词器是否定义了 BOS 和 EOS，开启后重新统计长度。
 
 ## SFT 消息输入
 
@@ -56,25 +62,10 @@ JSONL 文本记录默认包含 `text` 字段：
 mask、history policy、精确 token 统计和 packing 所需的信息，而不只是聊天界面
 中显示的文本。
 
-消息使用富 block，而不是把所有内容塞进单个字符串：
+将下列内容保存到 `/data/chat.jsonl`，每行放一条完整对话。
 
-```json
-{
-  "system": "You are a helpful assistant.",
-  "messages": [
-    {
-      "role": "user",
-      "blocks": [{"type": "text", "text": "Solve 2+2."}]
-    },
-    {
-      "role": "assistant",
-      "blocks": [
-        {"type": "thinking", "text": "I should add the numbers."},
-        {"type": "text", "text": "4"}
-      ]
-    }
-  ]
-}
+```jsonl
+{"messages":[{"role":"user","blocks":[{"type":"text","text":"2+2?"}]},{"role":"assistant","blocks":[{"type":"text","text":"4"}]}]}
 ```
 
 ### Message 系统 schema
@@ -126,24 +117,24 @@ mask、history policy、精确 token 统计和 packing 所需的信息，而不�
 
 ### Loss weight 与 history
 
-原生训练路径分两层应用 loss policy：
+`in_memory` 训练时，需要监督的助手回复权重设为 1，需要屏蔽的设为 0。普通交叉熵读取移位后的标签，屏蔽位置标为 `-100`。其余位置只要有效权重不为 1，加载器就会拒绝。流的抽样概率（如 0.7 和 0.3）与这些 token 权重相互独立。
+
+编码器在打包前应用所选策略。
 
 - **`sft_mask_mode="auto"`（默认）：** assistant 消息权重为 1，其他 role
   为 0；显式 `weight: 0` 始终生效。非零的自定义 assistant 权重会归一化为 1。
-- **`sft_mask_mode="manual"`：** 逐消息权重原样保留，因此 `0.5` 等连续值
-  可以缩放该消息的 loss 贡献。
+- **`sft_mask_mode="manual"`：** 编码器保留消息权重。分数权重的处理见[独立编码检查](api.md#to_ir_messages)。
 - **`loss_config.type_overrides`：** family encoder 可以缩放特定 block
   类型，例如 thinking 或 tool-call segment。是否支持取决于 family，不能把它
   当作适用于所有 block 的通用倍率。
 
-Grain `qwen3` 的 `assistant` 消息推荐使用 `blocks`。旧版 `content` 列表只接受 `text` 和 `thinking`，含思考块或显式块权重时按 `blocks` 解析。同一条消息不能同时提供 `content` 和 `blocks`。
-`loss_config.type_overrides.thinking=0.5` 只将思考内容的监督权重减半；块上显式设置 `weight=0` 可关闭该块监督。Qwen3 会合并同一回复中的多个 `text` 块，因此它们的有效权重必须一致。
+同一条消息只使用 `content` 或 `blocks` 之一。`kimi_vl` 只使用文本块。不同家族的处理规则有所区别，Qwen3 会合并同一回复的正文块，要求各块有效权重一致。
 
 Grain `kimi_vl` 多轮纯文本支持 `message_mask.history_scope` 的 `all_assistant`、`last_user_turn`
 和 `last_assistant`。上下文保留全部轮次，选中回答及其 `<|im_end|>` 继承助手消息权重（包括 0）。
 提示、范围外消息和零权重目标的标签为 `-100`。此路径要求正文块倍率为 1，拒绝工具和思考配置。
 
-`inkling2_loop` 和 Grain 单轮 Kimi 设置 `StreamConfig.message_mask` 后使用 manual 监督。
+在 Grain 数据处理中，`inkling2_loop` 和单轮 Kimi 设置 `StreamConfig.message_mask` 后使用 manual 监督。
 助手消息权重只乘一次倍率，依次取显式 `block.weight`（包括 0）、样本 `loss_config.type_overrides`、
 流 `message_mask.type_overrides`、默认 1。显式权重在 [0, 1] 内，类型倍率可大于 1，须在 float32 有限范围内。
 停符继承消息权重，输入和工具返回均屏蔽。Inkling 支持 `text`、`thinking`、`tool_use`，Kimi 支持 `text`，
@@ -165,19 +156,26 @@ thinking，其他原生 family 默认保留。Current-turn block 不受修改。
 
 ### 校验与直接使用
 
+加载本地 Kimi-VL-A3B-Thinking 分词器之前，请先审查 `tokenization_moonshot.py`，并将它和配套的 `tokenizer_config.json`、`tiktoken.model` 放在同一目录。从上文的文件里取一条纯文本对话，确认回答带有监督标签。
+
 ```python
 import json
 from titaninfra.data.schema import decode_sample
 from titaninfra.data.sft.dispatch import tokenize_sample
-from transformers import AutoTokenizer
+from titaninfra.data.sft_utils import load_tokenizer
 
-raw = open("/data/raw/one_sft_record.json").read()
-decode_sample(raw)  # schema 校验
-encoded = tokenize_sample(
-    json.loads(raw),
-    tokenizer=AutoTokenizer.from_pretrained("/models/Qwen3-8B"),
-    family="qwen3",
+with open("/data/chat.jsonl", encoding="utf-8") as source:
+    raw = next(source)
+decode_sample(raw)
+# Change the tokenizer and encoder family together when switching models.
+tokenizer = load_tokenizer(
+    "/models/Kimi-VL-A3B-Thinking", local_files_only=True, trust_remote_code=True,
 )
+encoded = tokenize_sample(json.loads(raw), tokenizer, family="kimi_vl", sft_mask_mode="manual")
+valid = [i for i, label in enumerate(encoded.labels) if label != -100]
+assert valid and len(valid) < len(encoded.labels)
+assert encoded.loss_weights is None  # This plain reply uses binary supervision.
+print(len(encoded.input_ids), len(valid))
 ```
 
 工具 ID 配对错误、不支持的 block 结构、空 assistant 内容都会明确失败，
@@ -185,7 +183,7 @@ encoded = tokenize_sample(
 推理分支；`effort` 仅 GPT-OSS 使用，其他 family 会警告并忽略。
 
 
-原生 family 包括 `qwen3`、`qwen2_5`、`llama3`、`deepseek_v3`、`deepseek_v4`、`gpt_oss` 和 `gemma4`。Encoder 决定协议标记、assistant loss、thinking/tool block 和家族专属渲染；生产训练不会回退到 Jinja 渲染。
+原生 family 包括 `kimi_vl`、`qwen3`、`qwen2_5`、`llama3`、`deepseek_v3`、`deepseek_v4`、`gpt_oss` 和 `gemma4`。Encoder 决定协议标记、assistant loss、thinking/tool block 和家族专属渲染；生产训练不会回退到 Jinja 渲染。
 
 工具调用样本把 `tools` 放在样本顶层，`tool_use.id` 与 `tool_result.tool_use_id` 配对。可选 `loss_config.type_overrides` 可以缩放或屏蔽某类 block 的 loss。
 
@@ -194,11 +192,11 @@ encoded = tokenize_sample(
 `grain_cli` 和 `grain_records` 统一读写 `.jsonl`、`.parquet`、`.lance` 和完整数据包。包内包含 `manifest.json` 和 `payload/data.{jsonl,parquet,lance}`。将 `local` 指向整个目录。以下示例将对话数据导出到新目录，并按顺序核对内容和来源身份：
 
 ```bash
-python -m titaninfra.data.grain_cli convert chat.jsonl chat-bundle --dst-format parquet --check-messages --stream-id chat
-python -m titaninfra.data.grain_cli inspect chat-bundle --stats --baseline chat.jsonl --baseline-stream-id chat
+python -m titaninfra.data.grain_cli convert /data/chat.jsonl chat-bundle --dst-format parquet --stream-id chat
+python -m titaninfra.data.grain_cli inspect chat-bundle --stats --baseline /data/chat.jsonl --baseline-stream-id chat
 ```
 
-可选的 `name` 和 `tokenization={"name": "qwen3"}` 仅作标签，不绑定严格的分词器指纹。训练使用本地分词器资产。
+可选的 `name` 和 `tokenization={"name": "kimi_vl"}` 仅作标签，不绑定严格的分词器指纹。训练使用本地分词器资产。
 
 ### 两层 packing
 
@@ -223,9 +221,11 @@ DCP resume 可以恢复模型、优化器、LR scheduler、训练状态和 datal
 
 ```bash
 python tests/fixtures/tokenizers/download_all.py
-# 或只下载指定家族：
-python tests/fixtures/tokenizers/download_all.py qwen3 qwen2_5
+# Or download just the Instruct tokenizer fixture:
+python tests/fixtures/tokenizers/download_all.py kimi_vl
 ```
+
+`kimi_vl` 测试夹具固定使用 **Instruct** 版本，[训练教程](training.md)使用 **Thinking** 检查点。即使两者都采用 `kimi_vl` 编码器，也要使用与训练或评测权重配套的分词器。
 
 `HF_ENDPOINT` 可以覆盖下载端点。部分上游仓库需要访问授权或可能不可用，这些外部 fixture 是集成测试前提，不是随仓库分发的模型权重。单元测试需要的小型合成数据集保留在 `tests/fixtures/`。
 
@@ -233,13 +233,13 @@ python tests/fixtures/tokenizers/download_all.py qwen3 qwen2_5
 
 Grain Trainer 的训练、验证和占位行使用本地分词器的 `pad_token_id`，未定义时回退到 0。
 
-下方 AIME 示例对 Qwen3 原文启用 `add_bos_eos=True`。分词器须有有效的 `eos_token_id`。每篇末尾追加一次 EOS，篇首仅在词表定义了 BOS 时添加一次 BOS。`hard_truncate` 和 `sentence_boundary` 都不会在长文切口补标记。设为 `False` 时两端都不加。
+Kimi 分词统计开启首尾标记时要求同时提供 BOS 和 EOS。上文的原文流关闭了标记，统计时请传 `--no-bos-eos`。文档内部的切分点不算新的文档边界。
 
 `shuffle_seed` 独立于训练用的 `seed`，即使 `shuffle=False`，也会控制打包后的行混合顺序。对于有限的 `choose` 和 `repeat` 配方，Grain Trainer 按快照和配方探测原始文本或消息。rank 0 在单写者 POSIX 文件系统上原子发布 `<实际 dump_folder>/grain-metadata/<key>.jsonl`。该私有目录需与数据源、媒体和远程文件缓存分开。文件包含出现实例和业务 ID、长度、标签计数、切点、摘要和排除原因，每条描述符上限为 16 MiB。
 
 启动和恢复仍需校验数据源完整性，完整重放选择和打包，并在内存中保留紧凑描述符。命中时跳过全量分词，各 rank 仍会对分配到的记录实际编码并核对计划。快照、分词器、处理代码、流配置、序列长度或打乱参数的变化可能导致未命中。文件缺失会自动重建；文件损坏时先停止任务、检查存储并移走对应 JSONL，再重试。I/O 错误会中止规划。该缓存可重建，独立于 DCP、DP 规模和工作进程数。显式步数的流式训练与验证各自有界读取，不生成此类文件。
 
-实验性调度器读取本地 JSONL、Parquet 和 Lance。JSONL 仅承载纯文本上下文；配置 `resolution_policy` 的多模态流必须使用 Parquet 或 Lance 的二进制列（`images` 为 binary 或 `media.media_bytes` 为 binary，`messages` 图片块用二进制 `source.type="bytes"`）。JSONL 中含多模态媒体的行会在解码前被直接拒绝并给出可读诊断。[Mini 只读预检](training.md#inkling-2-mini) 通过 Parquet 或 Lance 读取多模态消息。此例外不涵盖任意原始图像字节或多模态 Trainer 训练。使用 Python 3.11+ 和 `grain==0.2.19`。恢复训练时需要能访问同一份数据快照、分词器和媒体文件。读取远程数据时，另设可写缓存目录。
+实验性调度器读取本地 JSONL、Parquet 和 Lance。JSONL 仅承载纯文本上下文；配置 `resolution_policy` 的多模态流必须使用 Parquet 或 Lance 的二进制列（`images` 为 binary 或 `media.media_bytes` 为 binary，`messages` 图片块用二进制 `source.type="bytes"`）。JSONL 中含多模态媒体的行会在解码前被直接拒绝并给出可读诊断。[Mini 只读预检](training.md#inkling-2-mini) 通过 Parquet 或 Lance 读取多模态消息。此例外不涵盖任意原始图像字节或多模态 Trainer 训练。使用 Python 3.12+ 和 `grain==0.2.19`。恢复训练时需要能访问同一份数据快照、分词器和媒体文件。读取远程数据时，另设可写缓存目录。
 
 按[安装说明](../../README.zh-CN.md#elastic-grain)准备独立环境。`local` 指向单个 `.jsonl` 或 `.parquet` 文件、同格式平铺目录或 `.lance` 表；可选 `split` 为单层子目录。`text_key` 指向字符串，`messages_key` 指向 JSON 字符串或含 `role` 的结构体列表，可保留 `id`、`system`、`tools`。Lance 适配器可处理 `text_segments`、`image_positions` 和 `images` 或 `image_refs`；[Trainer](training.md#grain-dcp) 只支持无图文本与消息，禁止 `resolution_policy`。远程源用 `remote` 和环境凭据，`local` 改为独立可写缓存，`cache_limit` 默认 1 GiB。保留原始文件及 Lance 版本；快照漂移或读取错误需修复后重试。
 
@@ -247,7 +247,7 @@ Grain Trainer 的训练、验证和占位行使用本地分词器的 `pad_token_
 
 [Thinking-2506](https://huggingface.co/moonshotai/Kimi-VL-A3B-Thinking-2506/tree/aa1730989e7558695b44ee493623e03bd325a994) 单轮 Grain 消息显式设置 `family="kimi_vl_thinking_2506"`、`full_sample` 和 `manual`。助手 `thinking`（可选）与 `text` 分块提供。思考内容及 `◁think▷…◁/think▷` 使用 `thinking_scale`，正文与结束标记权重为 1。设为 0 时，思考内容和标记保留在输入中，标签设为 -100，不计入损失分母。纯文本省略 `resolution_policy`。
 
-单轮 `manual`：助手消息权重默认 1，乘以显式块权重；思考块与标记缺省取 `thinking_scale`，正文块缺省取 1。`<|im_end|>` 继承消息权重。权重须在 [0,1]，零权重、提示和图片不计入分母。不同权重之间须有稳定的 token 边界。
+以下 Thinking-2506 示例单独检查 Grain 数据处理，分数权重不适用于 `in_memory` 训练。单轮 `manual` 模式下，助手消息权重默认 1，乘以显式块权重；思考块与标记缺省取 `thinking_scale`，正文块缺省取 1。`<|im_end|>` 继承消息权重。权重须在 [0,1]，零权重、提示和图片不计入分母。不同权重之间须有稳定的 token 边界。
 
 仅在底层 Grain 的 Kimi-VL 纯文本对话流中，设置 `pack_strategy="full_sample"` 且 `truncate_at_last_segment=False` 时，完整对话编码后最多可有 `seq_len + 1` 个 token。最后一个只作预测目标。例如 `seq_len=4096` 时，4097 个 token 移位后得到 4096 个输入。
 
@@ -267,30 +267,26 @@ KIMI_VL_TOKENIZER_DIR=/path/to/Kimi-VL-A3B-Thinking-2506 HF_HUB_OFFLINE=1 CUDA_V
 
 ### Elastic Grain JSONL
 
-Qwen3 的训练流和验证流均可省略 `tokenizer_name` 和 `family`。模型家族决定短名，`tokenizer_path` 提供实际资产。新任务的四种写法使用同一身份。续训时，若逐流重算的指纹按原顺序完全匹配，也可恢复旧版省略 `family` 的计划。
-
-在仓库根目录用 Grain 环境运行以下代码，分别构造预训练和 SFT 数据流。默认字段 `text` 为字符串，`messages` 可直接使用带 `role` 的结构化消息列表，无需转成字符串。
+做有限配额的数据检查时，将两路的 `proportion` 一起改为 `repeat=1.0`。下面沿用前文的两个文件，显式指定 Kimi 分词器和消息家族，便于复核长度。
 
 ```python
 from titaninfra import StreamConfig
 
 pretrain = StreamConfig(
-    local="tests/fixtures/datasets/aime/pretrain/train/aime.jsonl",
-    stream_id="aime_text",
-    data_type="text",
-    add_bos_eos=True,
+    local="/data/text.jsonl", stream_id="text", family="kimi_vl", tokenizer_name="kimi_vl",
+    data_type="text", pack_strategy="hard_truncate", add_bos_eos=False,
     repeat=1.0,
 )
 sft = StreamConfig(
-    local="tests/fixtures/datasets/aime/sft/train/aime.jsonl",
-    stream_id="aime_sft",
-    data_type="messages",
+    local="/data/chat.jsonl", stream_id="messages",
+    family="kimi_vl", tokenizer_name="kimi_vl", sft_mask_mode="manual",
+    data_type="messages", add_bos_eos=False,
     pack_strategy="full_sample",
     repeat=1.0,
 )
 ```
 
-在下方 Qwen3 示例的 `TrainConfig` 中设置 `data_backend="grain"`（默认值）和本地 `tokenizer_path`，向 `Trainer` 传入 `[pretrain]` 或 `[sft]`。示例只构造数据流。`repeat=1.0` 时省略 `steps`，按实际分词长度和打包结果重新核算 `seq_len`、每步输入 token 预算和[尾批策略](#elastic-grain尾批处理)。默认 `strict` 要求尾批对齐，下方九条对话的预算不能直接套用到整个分片。
+在 Grain 支持的训练配方中，使用有限配额时省略 `steps`。按打包结果核对 `seq_len`、输入预算和[尾批策略](#elastic-grain尾批处理)。使用 `exact` 时，默认的 `strict` 要求尾批对齐。
 
 - **本地只读**：省略 `remote`。`local` 指向一个 `.jsonl` 文件或按文件名排序的同格式平铺目录。也可用 `local="tests/fixtures/datasets/aime/sft", split="train"`。远端缓存仅支持 Parquet 和 Lance。
 - **打开与恢复**：逐行校验并为每个文件重建绑定文件大小和 SHA-256 的内存索引（64 位字节偏移）。不在源目录写文件。读取前后检查快照漂移。每行须为一个 UTF-8 JSON 对象，含行尾最多 16 MiB。空行、任意层级重复键、非有限数和经 Python float 往返丢失精度的小数会报错。顶层字段名并集最多 65,536 个。
@@ -298,7 +294,7 @@ sft = StreamConfig(
 
 ### RecordV1
 
-[Grain CPT 示例](../../examples/api_tour.py) 直接读取 JSONL 和 Parquet。可选的 `convert_records(text, messages, output)` 用 `read`、`write`、`convert`、`inspect` 导出并核对两个 [RecordV1 包](#recordv1)。输出父目录须已存在，目标须为新目录。`name`、`tokenization.name` 可省略，摘要由库管理。流 ID 固定为 `text` 和 `messages`。导出时按原始流核对内容与身份，不一致立即报错。切换到导出包时只需将两路 `local` 分别指向完整的 `text.parquet` 和 `messages.jsonl` 目录。
+CPT 前用 `read`、`write`、`convert`、`inspect` 检查两路数据。保留各自的流 ID（`text` 和 `messages`），在现有目录下选择新的目标路径，同时比对内容与来源身份。转换后将 `local` 指向完整包目录。
 
 [静态数学任务](rl.md#recordv1-rl)
 
@@ -331,7 +327,7 @@ with TemporaryDirectory() as tmp:
 
 本地 Grain 文本与消息流将 `StreamConfig.local` 指向完整包目录时，训练、验证和恢复从 manifest 继承省略的 `stream_id` 和 `split`。显式值必须匹配。即使目录不同，组内 ID 也必须唯一。`convert` 默认 ID 为 `"default"`，转换多条流时请分别指定不同 ID。原始文件仍默认使用本地路径末段作为 ID。打开时逐批扫描并校验有序记录。
 
-`read`、`write`、`convert`、`inspect` 可选传 `name="demo"` 和 `tokenization={"name": "Qwen/Qwen3-8B"}`（CLI 用 `--name demo --tokenization Qwen/Qwen3-8B`）。名称须为非空白字符串，逐项覆盖，省略则继承。读取和检查只影响视图或报告，写入和转换会保存到新目录。原始输入和旧 bundle 可缺省两项，转换不会猜测分词器。可编辑 `manifest.json` 顶层的这两个标签后重新打开目录，无需更新散列。标签不影响身份、比较结果或样本中的同名字段。
+`read`、`write`、`convert`、`inspect` 可选传 `name="demo"` 和 `tokenization={"name": "moonshotai/Kimi-VL-A3B-Thinking"}`（CLI 用 `--name demo --tokenization moonshotai/Kimi-VL-A3B-Thinking`）。名称须为非空白字符串，逐项覆盖，省略则继承。读取和检查只影响视图或报告，写入和转换会保存到新目录。原始输入和旧 bundle 可缺省两项，转换不会猜测分词器。可编辑 `manifest.json` 顶层的这两个标签后重新打开目录，无需更新散列。标签不影响身份、比较结果或样本中的同名字段。
 
 #### SFT 格式适配
 
@@ -349,7 +345,7 @@ python -m titaninfra.data.grain_cli inspect "$work/chat.parquet" --stats
 - `qa`：问题取 `question`/`input`/`prompt`/`instruction`，答案取 `answer`/`response`/`output`/`solution`。`qa-system` 还可前置 `system`/`context`/`system_prompt`。
 - `sharegpt`：`conversations` 中使用 `from`/`value`（`human` → `user`，`gpt` → `assistant`）。`sharegpt-alt` 也接受成对的 `role`/`content`。
 - `freetext`：从 `content` 解析 `Speaker: text` 段落，合并相邻同角色轮次。
-- `openai-thinking`：`messages` 中使用 `role` 和字符串 `content`，原始轮次保存到 `source_messages`。助手若含思考标签，须以一段 `<think>…</think>` 开头并紧跟非空答案。适配器拆分思考块和回答块。已有 `loss_config.type_overrides` 按键优先于默认思考倍率 `0.5`。本例显式设零屏蔽思考，选用支持该倍率的编码器和 manual 模式以保留助手权重 `0.75`。
+- `openai-thinking`：`messages` 中使用 `role` 和字符串 `content`，原始轮次保存到 `source_messages`。助手若含思考标签，须以一段 `<think>…</think>` 开头并紧跟非空答案。适配器拆分思考块和回答块。已有 `loss_config.type_overrides` 按键优先于默认思考倍率 `0.5`。本例设零屏蔽思考。助手权重 `0.75` 仅演示格式转换保留字段，请勿把此记录放入普通 Kimi-VL 训练流。
 
 ShareGPT 和 OpenAI 均保留 [0, 1] 内的逐消息权重。顶层 `weight`、非法损失设置、轮次格式错误或字段冲突（OpenAI 已有 `source_messages`，其他格式已有 `messages`）会导致命令失败。已有目标不会被覆盖。
 
@@ -387,7 +383,7 @@ python -m titaninfra.data.grain_cli inspect /data/dialogue.lance --stats
 
 原始 JSONL 中的 `messages[].content` 为字符串时，使用下方的 `prepare_fsb.py`。如果消息已使用规范化的 `blocks`，直接运行 `python -m titaninfra.data.grain_cli convert /data/blocks.jsonl /data/fsb.parquet --stream-id fsb`。按输入格式二选一，输出到新包目录。
 
-Grain 严格读取原始 JSONL（含数值精度和行长检查）。规范化来源身份由原始快照和 `fsb-v1-think/normalize-v1` 派生，同源独立导出三种格式可核对身份。独立 `thinking` 块需要支持它的编码器（如原配方 Qwen3）。单轮 user/assistant FSB 可选 Grain 的 `family="kimi_vl_thinking_2506"`，保留思考块。
+Grain 会检查 JSONL 的数值精度和行长。规范化身份由原始快照和 `fsb-v1-think/normalize-v1` 共同决定。跨格式对照时使用同一来源。对于含有思考块的单轮用户和助手 FSB 对话，保留这些块，另用 `kimi_vl_thinking_2506` 和配套分词器。
 
 在仓库根目录将原始 UTF-8 JSONL 规范化为新包。每行 `messages` 中的消息只含 `role` 和字符串 `content`（system/user/assistant），须含用户提问且以助手正文结束。脚本清除已知异模型标记，将助手开头的 `<think>...</think>` 和后续正文拆成块，保留顶层字段。错误按流和零基行号报告。已分块数据直接使用下方无损转换。
 
@@ -396,33 +392,32 @@ python scripts/data/prepare_fsb.py --input /data/fsb_v1_think.jsonl --output /da
 python -m titaninfra.data.grain_cli inspect /data/fsb.parquet --stats
 ```
 
-预留临时规范化 JSONL 空间。将完整包目录（`.parquet`、`.jsonl` 或 `.lance`）传给稠密 Qwen3-8B SFT 示例。`Trainer` 从 manifest 继承 `stream_id` 和 `split`，显式冲突会报错。普通文件沿用 `instruction-messages`。使用本地 HF 权重和分词器以及新的输出目录。此配方与 30B-A3B MoE 任务（EP=8、CP=2）独立。
-
-```bash
-torchrun --standalone --nproc-per-node=8 examples/sft.py --data /data/fsb.parquet --model-dir /models/Qwen3-8B --output /outputs/fsb-8b
-```
-
-训练前核对打包结果：默认 `exact` 下，`repeat=3`、`full_sample` 和 `strict` 要求完整对话（按 `seq_len=8192` 检查分词长度），每步恰好有 `8192 × DP` 个移位后的真实输入 token（此处为 65536）。打包行跨越更新边界或尾批不足都会导致预检失败。准备成功的小包也可能无法对齐。
+给临时规范化 JSONL 预留空间。读取整个包目录，才能从清单中继承 `stream_id` 和 `split`。将下方 Thinking-2506 命令的输入换为 `/data/fsb.parquet`，核对接收和排除的数量。不含思考块的纯文本对话可跳过这一步。
 
 #### Grain 文档分词统计
 
 `inspect --stats` 只统计原始结构。以下命令使用本地分词器与原生 Grain 文档路径，只读扫描 JSONL、Parquet、Lance 或完整包。仅对已审查的 Kimi 分词器使用 `--trust-local-code`。
 
 ```bash
+# Keep the text marker policy aligned with add_bos_eos=False.
+tok=/models/Kimi-VL-A3B-Thinking
+python -m titaninfra.data.grain_token_stats /data/text.jsonl --family kimi_vl \
+  --tokenizer "$tok" --trust-local-code --seq-len 4096 --no-bos-eos
+# When changing seq_len, check the exclusion reasons for complete replies.
+python -m titaninfra.data.grain_token_stats /data/chat.jsonl --family kimi_vl \
+  --tokenizer "$tok" --trust-local-code --seq-len 4096 --data-type messages --sft-mask-mode manual
+# Optional reasoning and vision checks require their own assets.
 python -m titaninfra.data.grain_token_stats /data/chat.parquet --data-type messages --family kimi_vl_thinking_2506 --tokenizer /models/Kimi-VL-A3B-Thinking-2506 --trust-local-code --seq-len 4096 --message-mask '{"history_scope":"all_assistant","type_overrides":{}}'
-python -m titaninfra.data.grain_token_stats /data/text.jsonl --family qwen2_5 --tokenizer /models/Qwen2.5-Instruct --seq-len 32768
-python -m titaninfra.data.grain_token_stats /data/chat.jsonl --data-type messages --family qwen2_5 --tokenizer /models/Qwen2.5-Instruct --seq-len 32768
-python -m titaninfra.data.grain_token_stats /data/text.jsonl --family qwen3 --tokenizer /models/Qwen3-8B --seq-len 4096 --no-bos-eos
 python -m titaninfra.data.grain_token_stats /data/chat.jsonl --family inkling2_loop --tokenizer /models/Mini --seq-len 4096 --data-type messages --vision
 ```
 
-Qwen2.5 纯文本统计（默认或 `--data-type text`）仅在词表定义 BOS 时添加篇首标记，每篇追加一次 EOS，跨打包行不重复添加。`--no-bos-eos` 统计原文。此选项仅用于数据处理。`--data-type messages`（`full_sample`）仅支持纯文本 ChatML 系统、用户和助手消息，不支持结构化思考块、工具调用和媒体。
+Kimi-VL Thinking 的前两条命令共用分词器目录。修改 `--seq-len` 后，查看 `reasons` 中有多少完整对话因超长而被排除。最后两条可选命令使用不同的模型和输入。
 
 Mini（`--family inkling2_loop`）纯文本无 BOS，每篇追加一次 EOS（200006）；`--no-bos-eos` 统计原文。文本对话用 `--data-type messages`，图文混合对话再加 `--vision`，采用 `vision-sft` 分辨率策略，允许无图对话。仅此模式报告 `images` 和 `image_tokens`（图像占位符数）。移位前有效标签数与实际 batch 移位后的标签数、损失权重之和是不同口径。
 
 Thinking-2506 消息的 Grain 训练和统计共用 `StreamConfig` 默认值 `manual` 和 `message_mask={}`，只显式指定 `manual` 也适用。样本 `loss_config.type_overrides` 优先于流默认值。显式 `auto` 会报错。显式 `thinking_scale`（包括 0）选择无 mask 的旧 manual 路径，与显式 mask 互斥；此时非空 `loss_config` 的样本按 `invalid_messages` 排除。报告列出解析后的 `message_mask`、`sft_mask_mode` 和 `thinking_scale`。
 
-Qwen3 文本统计与训练一致：默认每篇追加一次有效 EOS，有 BOS 时在篇首添加一次。`--no-bos-eos` 省略两端标记。消息按 `full_sample` 准入。`count = accepted + excluded + pending`，`reasons` 按原因汇总排除数。`encoded_tokens`、`valid_labels`（标签非 -100）和 `max_length` 仅统计已接纳文档，在打包、移位和填充之前计算，不能用于推算实际训练步数。可用 `--batch-size` 和 `--max-bytes` 限制读取窗口。
+消息使用 `full_sample` 保留完整对话。核对 `count = accepted + excluded + pending`。`encoded_tokens`、`valid_labels`（标签非 -100）和 `max_length` 在打包、移位和填充前统计接收的文档。`--batch-size` 与 `--max-bytes` 限制读取窗口，不改变优化器批量。
 
 #### RecordV1 CLI
 
@@ -472,42 +467,24 @@ python -m titaninfra.data.grain_cli inspect "$work/b.lance" --baseline "$work/ra
 
 ### 运行四卡示例
 
-在仓库根目录使用 Grain 训练环境和上文准备的 Qwen3 分词器运行 [Qwen3 示例](../../examples/elastic_grain.py)。示例从头初始化 0.6B 模型。`prepare` 会将九条完整的 AIME 对话写入新的 Parquet 分区；如果 `train` 目录已存在，命令会停止以保护原数据。
+先在 CPU 上为四个数据并行 rank 分配打包行。以下数字仅用于演算。实际使用时，每一对数字应取自一个打包行移位后的真实输入数和有效标签数，不能直接填入 `grain_token_stats` 的移位前统计。16B MoE 模型的启动方法见 [Kimi-VL 指南](kimi-vl-5d.md)。
 
-```bash
-demo=$(mktemp -d)
-python examples/elastic_grain.py prepare "$demo/data"
-torchrun --standalone --nproc-per-node=4 examples/elastic_grain.py train "$demo/data" \
-    --tokenizer tests/fixtures/tokenizers/qwen3 --output "$demo/run"
+```python
+from titaninfra.data.elastic_plan import PackedRow, build_step_plan, place_rows
+
+counts = [(600, 150), (700, 220), (900, 650), (400, 230), (500, 200)]
+rows = [
+    PackedRow(i, "chat", f"row-{i}", inputs, labels, trajectories=1)
+    for i, (inputs, labels) in enumerate(counts)
+]
+# Keep the input target fixed while comparing DP layouts.
+plan = build_step_plan(rows, step=0, target=sum(n for n, _ in counts), finite=True)
+grid = place_rows(plan, dp=4, local_batch_size=1)
+slots = [slot for rank in grid for wave in rank for slot in wave]
+print(plan.global_input_tokens, plan.global_loss_tokens, len(grid[0]), slots.count(None))
 ```
 
-配方设置 `data_backend="grain"`、`grain_end_policy="strict"`、`seq_len=896`、`global_batch_size=3` 和 `local_batch_size=1`，用 `full_sample` 保留完整对话。设置 `repeat=2` 并关闭打乱后，调度器会推导出四次更新。这种有限配方省略 `steps`。
-
-在同一个终端读取本次运行的日志。五列依次是从零开始的步号、每卡微批轮数（`gas`）、完整对话数、真实输入数和有效标签数。
-
-```bash
-python - "$demo/run" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-log, = Path(sys.argv[1]).glob("logs/sft/*/attempt-*/grain.jsonl")
-with log.open(encoding="utf-8") as events:
-    for line in events:
-        event = json.loads(line)
-        print(event["step"], event["gas"], event["global_trajectories"],
-              event["global_input_tokens"], event["global_loss_tokens"])
-PY
-```
-
-```text
-0 1 4 2688 2281
-1 2 5 2688 2197
-2 1 4 2688 2281
-3 2 5 2688 2197
-```
-
-前四条对话分配给四张卡，一轮即可完成。接下来的五条对话需要两轮，第二轮含三个空行。两次更新各消费 2,688 个真实输入。九条对话各训练两遍，累计 10,752 个输入和 8,956 个有效标签。行边界取决于样本顺序和分词器。
+预期得到 3,100 个输入和 1,450 个有效标签。`dp=4`、本地批量为 1 时，五行需要两轮，八个位置中有三个空位。把 `dp` 改成 5，核对是否一轮即可完成，且两项 token 数均不变。即使张量、上下文或流水线并行增加了 GPU 总数，这里仍填数据并行度。
 
 ### 为自己的数据选择预算
 
@@ -547,7 +524,7 @@ for dp in (2, 3, 4):
 
 **在 `exact` 下检查每一步的边界。** `choose` 指定通过准入检查的样本次数；`repeat = r` 从 `N` 条合格记录中选取 `ceil(N × r)` 次。各流按顺序打包后再混合。顺序固定时，直到最后一次更新，每个 `T` 的整数倍都必须恰好落在某一行的末尾。
 
-例如，按 AIME SFT 训练样本的历史顺序，使用 Qwen3、`full_sample` 和 `S = 8192` 时，前两行分别提供 5,826 和 5,368 个输入。累计数从 5,826 跳到 11,194，跨过 `T = 8192`。遇到这种**边界冲突**，需要调整配方并重新预检。增加卡数或设置 `drop_last` 都无法让这一步恰好达到预算。
+假设两个完整行分别提供 5,826 和 5,368 个输入，累计数从 5,826 跳到 11,194。目标 8,192 落在第二行内部。调整预算后重新预检，增加 rank 或设置 `drop_last` 都不能移动该边界。
 
 **选择 `TrainConfig.grain_budget_policy`。** 默认 `exact` 要求每步恰好消费 `T` 个真实输入。若允许单步输入量变化，可在 Grain 中显式设为 `cumulative`。要求 `T >= S`、每个规划器内部校准步数为零（包括[双阶段配置](training.md#双阶段-grain-sftcp1)），且所有训练流均使用 `data_type="messages"` 和 `pack_strategy="full_sample"`。验证独立。恢复时沿用相同策略；旧检查点按 `exact` 恢复。
 
@@ -556,55 +533,26 @@ for dp in (2, 3, 4):
 - **固定步数。** 显式设置正整数 `steps`，使用 `proportion` 或不设配额。`grain_end_policy` 可选 `"strict"`（不足时报错）或 `"infinite"`（跨轮读取）。实际累计输入 `A` 满足 `-S <= 2 * (A - g*T) < S`。
 - **有限配额。** 所有训练流统一使用 `repeat` 或统一使用 `choose`。必须省略 `steps`，仅允许 `grain_end_policy="strict"`。打包后，设真实输入总数为 `N`，最长行的真实输入数为 `L`。在 `1 <= K <= floor(N/L)` 内取最接近 `N/T` 的整数步数 `K`，等距取小。各步满足 `-L <= 2 * (A - g*N/K) < L`。末步累计输入恰好为 `N`，所有入选轨迹均参与训练，零丢弃。
 
-**稠密 Qwen3 SFT（`T = 8192`）。** 下例构造配置。将 `local` 指向含 `train` 划分的数据集，`tokenizer_path` 指向本地 Qwen3 分词器。启动训练时，按四卡示例将 `model, config, [stream]` 传给 `titaninfra.Trainer`。
+**比较固定步数和有限配额。** 用同一个 Kimi-VL 纯文本对话文件定义两种备选流，每次只将一种交给数据规划器。以下设置仅用于理解 Grain 输入预算。
 
 ```python
-from titaninfra import ModelConfig, StreamConfig, TrainConfig
+from titaninfra import StreamConfig
 
-model = ModelConfig(
-    name="qwen3/0.6B", dtype="bf16", param_dtype="fp32", ac_mode="none",
-    compile=False, attn_backend="flex", attn_mask_type="block_causal",
+# Fixed steps need a proportion. Use an explicit step count in the plan.
+fixed = StreamConfig(
+    local="/data/chat.jsonl", stream_id="chat", family="kimi_vl", tokenizer_name="kimi_vl",
+    data_type="messages", pack_strategy="full_sample", sft_mask_mode="manual", add_bos_eos=False,
+    proportion=1.0,
 )
-stream = StreamConfig(
-    local="./grain-data", split="train", stream_id="sft", proportion=1.0,
-    data_type="messages", pack_strategy="full_sample",
-)
-config = TrainConfig(
-    data_backend="grain", grain_budget_policy="cumulative", grain_end_policy="infinite",
-    tokenizer_path="./tokenizer", dump_folder="./runs/grain-sft",
-    steps=4, global_batch_size=4, local_batch_size=1, seq_len=2048,
-    shuffle=True, shuffle_seed=42, num_workers=0,
-    optimizer_name="AdamW", optimizer_state_dtype="fp32", lr=1e-4,
-    beta1=0.9, beta2=0.95, eps=1e-8, weight_decay=0.01, max_grad_norm=1.0,
-    warmup_steps=1, min_lr_ratio=0.1, lr_decay_type="cosine",
-    log_interval=1, ckpt_interval=4,
+# For finite coverage, remove proportion and omit steps. Use repeat OR choose.
+finite = StreamConfig(
+    local="/data/chat.jsonl", stream_id="chat", family="kimi_vl", tokenizer_name="kimi_vl",
+    data_type="messages", pack_strategy="full_sample", sft_mask_mode="manual", add_bos_eos=False,
+    repeat=3.0,
 )
 ```
 
-**有限配额 Qwen3 SFT。** 新建配置并省略 `steps`。若要选取两条合格样本而非训练三轮，将 `repeat=3.0` 替换为 `choose=2`。
-
-```python
-from titaninfra import ModelConfig, StreamConfig, TrainConfig
-
-model = ModelConfig(
-    name="qwen3/0.6B", dtype="bf16", param_dtype="fp32", ac_mode="none",
-    compile=False, attn_backend="flex", attn_mask_type="block_causal",
-)
-stream = StreamConfig(
-    local="./grain-data", split="train", stream_id="sft", repeat=3.0,
-    data_type="messages", pack_strategy="full_sample",
-)
-config = TrainConfig(
-    data_backend="grain", grain_budget_policy="cumulative", grain_end_policy="strict",
-    tokenizer_path="./tokenizer", dump_folder="./runs/grain-finite",
-    global_batch_size=4, local_batch_size=1, seq_len=2048,
-    shuffle=True, shuffle_seed=42, num_workers=0,
-    optimizer_name="AdamW", optimizer_state_dtype="fp32", lr=1e-4,
-    beta1=0.9, beta2=0.95, eps=1e-8, weight_decay=0.01, max_grad_norm=1.0,
-    warmup_steps=0, min_lr_ratio=0.1, lr_decay_type="cosine",
-    log_interval=1, ckpt_interval=4,
-)
-```
+采用 `cumulative` 时，若 `S = 2048`、`T = 8192`，设置 `global_batch_size=4`。使用 `fixed` 时可指定四步，允许跨轮补齐时选 `infinite`。使用 `finite` 时选 `strict`，省略 `steps`。如果只需两个合格样本，把 `repeat=3.0` 换成 `choose=2`，再核对准入结果。样本过少仍可能无法组成更新。
 
 **从历史任务迁移到新的训练任务。** 单独保存历史结果。核对数据源、每流约定的覆盖范围和配额、分词策略（包括长文切分和 BOS/EOS）、完整对话、监督掩码与权重、有效标签分母、模型、优化器、学习率计划和验证规则，确保配方一致。张量、参数和损失数值的精确对照用于排查，跨后端迁移不要求逐项相等。
 
@@ -626,7 +574,7 @@ config = TrainConfig(
 
 单个 worker 的队列暂时为空时继续取数，只有确认全局读完才能丢尾。在 `exact` 下，下一整行会超出 `T` 时，调度器报告边界冲突。读取异常时保留上次已提交的游标。
 
-以 AIME 预训练样本为例，按源文件顺序使用 Qwen3、`hard_truncate` 和 `S = 256`，不额外添加 BOS/EOS，96 条训练记录会产生 804 行。设 `T = 768`，前 801 行恰好组成 267 次更新，共 205,056 个输入。最后 3 行只剩 621 个输入。`strict` 会在预检时拒绝该有限计划；`drop_last` 记录这 3 行，已训练输入数为 205,056。
+每步目标为 768 时，801 行各含 256 个输入，正好完成 267 次更新。若余下三行共含 621 个输入，`strict` 拒绝计划，`drop_last` 记录丢弃的三行，已训练输入数为 205,056。
 
 ### 逐流循环文本
 
@@ -634,35 +582,19 @@ config = TrainConfig(
 
 `cycle` 仅限 Grain，须显式设置正整数 `steps`，使用 `exact`，配合 `proportion` 或不设配额。所有训练流须为 `text` 和 `hard_truncate`，不支持多模态、SFT、`choose`、`repeat` 或 `cumulative`。
 
-稠密 Qwen3 示例需导出环境变量 `GRAIN_TEXT`（含 `text` 字段的本地 JSONL 文件或对应的 RecordV1 包目录）、`QWEN3_TOKENIZER`（本地分词器目录）和 `GRAIN_RUN`（新输出路径）。单文件或无分区的包省略 `split`；有分区时使用实际分区名。原始文件与包统一使用 `stream_id="corpus"`，因为流标识变化会影响打乱顺序。转包示例：`python -m titaninfra.data.grain_cli convert tiny.jsonl tiny.parquet --stream-id corpus`。
+对比同一文本的不同格式时保持 `stream_id` 一致，修改 ID 可能改变打乱顺序。从仓库根目录出发，使用同一套 Kimi-VL 分词器检查原始文件和新包。
 
-从原始文件切换到新包时，请启动新任务。跨格式恢复 DCP 要求使用同源的完整 JSONL、Parquet 或 Lance 包，且快照、流身份和配方一致。保存为 `cycle_text.py` 后运行 `torchrun --standalone --nproc-per-node=4 cycle_text.py`。
-
-```python
-import os
-from titaninfra import ModelConfig, StreamConfig, TrainConfig, Trainer
-
-model = ModelConfig(
-    name="qwen3/0.6B", dtype="bf16", param_dtype="fp32", ac_mode="none",
-    compile=False, attn_backend="flex", attn_mask_type="block_causal",
-)
-stream = StreamConfig(
-    local=os.environ["GRAIN_TEXT"], stream_id="corpus",
-    data_type="text", pack_strategy="hard_truncate", add_bos_eos=True, proportion=1.0,
-)
-config = TrainConfig(
-    data_backend="grain", grain_budget_policy="exact", grain_end_policy="cycle",
-    tokenizer_path=os.environ["QWEN3_TOKENIZER"], dump_folder=os.environ["GRAIN_RUN"],
-    steps=2, global_batch_size=4, local_batch_size=1, seq_len=256,
-    shuffle=True, shuffle_seed=42, num_workers=0,
-    optimizer_name="AdamW", optimizer_state_dtype="fp32", lr=1e-4,
-    beta1=0.9, beta2=0.95, eps=1e-8, weight_decay=0.01, max_grad_norm=1.0,
-    warmup_steps=1, min_lr_ratio=0.1, lr_decay_type="cosine",
-    log_interval=1, ckpt_interval=2,
-)
-if __name__ == "__main__":
-    Trainer(model, config, [stream])
+```bash
+out=$(mktemp -d)
+python -m titaninfra.data.grain_cli convert /data/text.jsonl "$out/text.parquet" --stream-id corpus
+python -m titaninfra.data.grain_cli inspect "$out/text.parquet" --baseline /data/text.jsonl --baseline-stream-id corpus
+for source in /data/text.jsonl "$out/text.parquet"; do
+  python -m titaninfra.data.grain_token_stats "$source" --stream-id corpus --family kimi_vl \
+    --tokenizer /models/Kimi-VL-A3B-Thinking --trust-local-code --no-bos-eos --seq-len 256
+done
 ```
+
+先确认 `same_content` 和 `same_identity`，再核对分词统计。从原始文件切换到包时启动新任务。跨格式 Grain DCP 恢复要求使用完整包，且快照、流身份和配方一致。
 
 ### 两步文本预训练
 
@@ -677,17 +609,11 @@ with open("grain-text.parquet", "xb") as out:
 PY
 ```
 
-复制 `examples/elastic_grain.py` 到同目录的 `examples/grain_text.py`，在 `train` 中替换 `stream` 定义：
-
-```python
-stream = StreamConfig(local=str(data.resolve()), stream_id="demo", data_type="text",
-                      tokenizer_name="qwen3", family="qwen3", add_bos_eos=False,
-                      pack_strategy="no_pack", proportion=1.0)
-```
-
-将 `TrainConfig` 改为 `steps=2, seq_len=256, global_batch_size=4, ckpt_interval=2`，保留其他参数。每条 257 个 token，移位后 256 个输入和标签，每步 1,024 个，共 2,048 个。
+规划两次更新前先核对实际分词长度。不同模型家族的分词器对重复文本可能采用不同切法。
 
 ```bash
-torchrun --standalone --nproc-per-node=4 examples/grain_text.py train grain-text.parquet \
-    --tokenizer tests/fixtures/tokenizers/qwen3 --output "$(mktemp -d)/run"
+python -m titaninfra.data.grain_token_stats grain-text.parquet --family kimi_vl \
+  --tokenizer /models/Kimi-VL-A3B-Thinking --trust-local-code --no-bos-eos --seq-len 256
 ```
+
+八篇相同文档全部通过后，将 `encoded_tokens` 除以八。若每篇恰好占满一行 257 个 token，移位后每行有 256 个输入。每步四行时，每步有 1,024 个输入，两步共 2,048 个。若长度不同，修改文本重复次数再检查。模型配置见 [Kimi-VL 训练](kimi-vl-5d.md)。

@@ -8,10 +8,10 @@ from dataclasses import asdict
 import pytest
 import torch
 from torchtitan.components.optim import AdamW
-from torchtitan.components.optim.lr_scheduler import LRSchedulersContainer
 
 from titaninfra.optimizers import inkling2_dist_muon_container as container
 from titaninfra.optimizers.inkling2_dist_muon_preflight import _language_inventory
+from titaninfra.optimizers.resume import LRSchedulersContainer
 
 _OUTSIDE = "layers.5.attention.wq.weight"
 _LOOP = "layers.6.attention.wq.weight"

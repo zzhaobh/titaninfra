@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from torchtitan.rl.trainer.losses.grpo import GRPOLoss
 
 from titaninfra.rl.config import DrGRPOConfig
+from titaninfra.rl.token_counts import single_objective_count
 
 __all__ = ["DrGRPOConfig", "DrGRPOLoss"]
 
@@ -19,9 +20,9 @@ class DrGRPOLoss(GRPOLoss):
         self.global_token_budget = config.global_token_budget
 
     def __call__(self, logits, labels, global_loss_token_counts=None, **kwargs):
+        count = None if global_loss_token_counts is None else single_objective_count(global_loss_token_counts)
         loss, metrics = super().__call__(logits, labels, global_loss_token_counts, **kwargs)
-        if global_loss_token_counts is not None:
-            count = global_loss_token_counts.reshape(-1)[0].clamp_min(1)
-            loss = loss * count
+        if count is not None:
+            loss = loss * count.clamp_min(1)
         loss = loss / self.global_token_budget
         return loss, {**metrics, "loss/mean": loss.detach()}

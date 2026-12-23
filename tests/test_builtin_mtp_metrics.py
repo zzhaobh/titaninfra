@@ -133,12 +133,12 @@ def test_zero_scale_does_not_register_despite_built_head():
 @pytest.mark.parametrize("supervised", [False, True])
 def test_pinned_chunked_upstream_mtp_keeps_objective_and_gradients(supervised):
     from torchtitan.components.loss import ChunkedLossWrapper
-    from torchtitan.models.common.mtp import MTPLossWrapper
+    from torchtitan.models.common.mtp import MTPCrossEntropyLoss as UpstreamMTPLoss
 
     model = torch.nn.Module()
     model.mtp_layers = torch.nn.ModuleList([torch.nn.Identity(), torch.nn.Identity()])
     head = torch.nn.Linear(2, 2, bias=False)
-    loss_fn = ChunkedLossWrapper(ChunkedLossWrapper.Config(num_chunks=2, loss_fn=MTPLossWrapper.Config(mtp_scale=0.4)))
+    loss_fn = ChunkedLossWrapper(ChunkedLossWrapper.Config(num_chunks=2, loss_fn=UpstreamMTPLoss.Config(mtp_scale=0.4)))
     loss_fn.set_lm_head(head)
     metrics_processor = SimpleNamespace(loggers=[])
     trainer = SimpleNamespace(
@@ -160,8 +160,26 @@ def test_pinned_chunked_upstream_mtp_keeps_objective_and_gradients(supervised):
         head.zero_grad(set_to_none=True)
         return float(loss.detach()), metrics, gradients
 
-    baseline, diagnostic, expected_grads = update()
     original_objective = loss_fn.loss_fn
+    native_ce = original_objective.cross_entropy_loss
+    terms = []
+
+    def counted_ce(*args, **kwargs):
+        assert original_objective.cross_entropy_loss is counted_ce
+        term, details = native_ce(*args, **kwargs)
+        terms.append(term.detach())
+        return term, details
+
+    original_objective.cross_entropy_loss = counted_ce
+    baseline, diagnostic, expected_grads = update()
+    assert diagnostic == {}
+    assert len(terms) == 6
+    expected_details = {
+        "mtp/main/loss/mean": terms[0] + terms[3],
+        "mtp/depth-1/loss/mean": terms[1] + terms[4],
+        "mtp/depth-2/loss/mean": terms[2] + terms[5],
+    }
+    terms.clear()
     assert bind_builtin_mtp_metrics(trainer)
     observer = loss_fn.loss_fn
     assert observer.loss is original_objective
@@ -171,8 +189,12 @@ def test_pinned_chunked_upstream_mtp_keeps_objective_and_gradients(supervised):
     actual, observed, actual_grads = update()
     assert actual == baseline
     assert all(torch.equal(x, y) for x, y in zip(expected_grads, actual_grads, strict=True))
-    assert all(torch.equal(value, observed[key]) for key, value in diagnostic.items())
-    expected = sum(float(diagnostic[f"mtp/depth-{depth}/loss/mean"]) * 0.2 for depth in (1, 2))
+    assert len(terms) == 6
+    assert original_objective.cross_entropy_loss is counted_ce
+    assert observed.keys() == expected_details.keys() | {_ACTIVE, _LOSS}
+    assert all(torch.equal(value, observed[key]) for key, value in expected_details.items())
+    assert all(not value.requires_grad for value in observed.values())
+    expected = sum(float(expected_details[f"mtp/depth-{depth}/loss/mean"]) * 0.2 for depth in (1, 2))
     exported = {key: value.item() for key, value in observed.items()}
     projector.log(exported, 1)
     assert exported == ({"mtp/loss": pytest.approx(expected)} if supervised else {})
@@ -180,14 +202,54 @@ def test_pinned_chunked_upstream_mtp_keeps_objective_and_gradients(supervised):
 
 def test_pinned_chunked_upstream_inactive_objective_remains_untouched():
     from torchtitan.components.loss import ChunkedLossWrapper
-    from torchtitan.models.common.mtp import MTPLossWrapper
+    from torchtitan.models.common.mtp import MTPCrossEntropyLoss as UpstreamMTPLoss
 
     model = torch.nn.Module()
     model.mtp_layers = torch.nn.ModuleList([torch.nn.Identity()])
-    loss_fn = ChunkedLossWrapper(ChunkedLossWrapper.Config(loss_fn=MTPLossWrapper.Config(mtp_scale=0.0)))
+    loss_fn = ChunkedLossWrapper(ChunkedLossWrapper.Config(loss_fn=UpstreamMTPLoss.Config(mtp_scale=0.0)))
     inner = loss_fn.loss_fn
     processor = SimpleNamespace(loggers=[])
     trainer = SimpleNamespace(engine=SimpleNamespace(model_parts=[model], loss_fn=loss_fn), metrics_processor=processor)
     assert not bind_builtin_mtp_metrics(trainer)
     assert loss_fn.loss_fn is inner
     assert not processor.loggers
+
+
+def test_native_mtp_without_counts_preserves_nested_metrics_after_interruption():
+    from torchtitan.models.common.mtp import MTPCrossEntropyLoss as UpstreamMTPLoss
+
+    model = torch.nn.Module()
+    model.mtp_layers = torch.nn.ModuleList([torch.nn.Identity()])
+    objective = UpstreamMTPLoss.Config(mtp_scale=0.25).build()
+    native_ce = objective.cross_entropy_loss
+    native_ce.z_loss_weight = 0.125
+    engine = SimpleNamespace(model_parts=[model], loss_fn=objective)
+    trainer = SimpleNamespace(engine=engine, metrics_processor=SimpleNamespace(loggers=[]))
+    assert bind_builtin_mtp_metrics(trainer)
+    assert bind_builtin_mtp_metrics(trainer)
+    assert len(trainer.metrics_processor.loggers) == 1
+
+    pred = tuple(torch.eye(2, requires_grad=True) * scale for scale in (1.0, 2.0))
+    labels = (torch.tensor([0, 1]), torch.tensor([1, IGNORE_INDEX]))
+    with pytest.raises(ValueError, match="one denominator"):
+        engine.loss_fn(pred, labels, torch.tensor([2]))
+    assert objective.cross_entropy_loss is native_ce
+
+    baseline, empty = objective(pred, labels)
+    assert empty == {}
+    loss, metrics = engine.loss_fn(pred, labels)
+    assert torch.equal(loss, baseline)
+    assert metrics[_ACTIVE].item() == 1
+    for i, prefix in enumerate(("mtp/main/", "mtp/depth-1/")):
+        term, details = native_ce(pred[i], labels[i])
+        assert torch.equal(metrics[prefix + "loss/mean"], term.detach())
+        assert details.keys() == {"ce_loss/mean", "z_loss/mean"}
+        for name, value in details.items():
+            assert torch.equal(metrics[prefix + name], value)
+    assert torch.equal(metrics[_LOSS], metrics["mtp/depth-1/loss/mean"] * 0.25)
+    assert all(not value.requires_grad for value in metrics.values())
+
+    _, masked = engine.loss_fn(pred, (labels[0], torch.full_like(labels[1], IGNORE_INDEX)))
+    assert masked[_ACTIVE].item() == 0
+    assert masked[_LOSS].item() == 0
+    assert objective.cross_entropy_loss is native_ce

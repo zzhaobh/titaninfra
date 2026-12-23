@@ -289,7 +289,7 @@ def _extend_rollout(**turn_overrides) -> Rollout:
 def test_latest_only_retains_stale_context_and_trains_current_tokens(explicit_spans):
     from dataclasses import replace
 
-    from torchtitan.rl.trainer.training_batch_builder import TrainingBatchBuilder
+    from torchtitan.rl.trainer.batcher import Batcher
     from torchtitan.rl.trainer.training_sample_builder import TrainingSampleGroup
 
     from titaninfra.rl.agent.config import PartialRolloutConfig
@@ -305,10 +305,9 @@ def test_latest_only_retains_stale_context_and_trains_current_tokens(explicit_sp
     sample, = rollout_to_training_documents(rollout, 2.0, group_index=0, rollout_index=0, partial_rollout=config)
     assert sample.token_ids.tolist() == list(range(10, 18))
     assert sample.loss_mask.tolist() == [False] * 6 + [True, True]
-    batcher = TrainingBatchBuilder.Config(rdma_min_tensor_bytes=None).build(
+    batcher = Batcher.Config(rdma_min_tensor_bytes=None).build(
         num_tokens_per_microbatch_per_dp_rank=16, max_context_length=16,
         num_prompts_per_train_step=1, dp_degree=1, pad_id=0, temperature=1.0,
-        num_topk_logprobs=0, replays_kept_sets=False,
     )
     batch, accepted = batcher.add_training_samples(
         training_sample_group=TrainingSampleGroup(group_id=0, training_samples=[sample], metrics=[])

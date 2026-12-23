@@ -4,6 +4,434 @@
 
 我们使用同一个 TorchTitan 引擎执行 Pretrain、SFT 和 CPT。训练阶段由数据流决定，因此你可以在不同 recipe 中共用模型与分布式配置。全部字段见[配置参考](config.md)。
 
+以下三份 **Kimi-VL-A3B（16B MoE）** 配方使用纯文本数据，分别从同一份
+Thinking 权重开始训练，写入独立目录。将每段 Python 代码单独保存为文件，
+修改路径后再启动。示例按四张 GPU 配置，长跑前请在实际设备上检查显存和断点恢复。
+
+TorchTitan 注册的模型名为 `kimi_k2_7/Kimi-VL-A3B`，数据流编码器使用
+`kimi_vl`。请显式设置 `data_backend="in_memory"`。默认 Grain 训练路径
+不支持这个模型。[Grain 支持范围](#grain-cp-sft)与 [Inkling 2 Mini](#inkling-2-mini)
+各自适用不同的训练路径。
+
+<a id="1-准备-grain-输入"></a>
+
+## 1. 准备 Kimi-VL 权重和数据
+
+按[训练依赖安装说明](../../README.zh-CN.md#elastic-grain)安装固定版本的
+TorchTitan 引擎，另确认环境中有 `tiktoken`。所有进程都要能读取
+`/models/Kimi-VL-A3B-Thinking` 下的完整 HF 检查点，以及与其配套的
+`tiktoken.model`、`tokenizer_config.json` 和 `tokenization_moonshot.py`。
+分词器加载时可能执行本地 Python 代码，请使用可信版本。
+
+两个后端都可读取本地 JSONL、Parquet、Lance 和完整的
+[RecordV1 目录](data.md#recordv1)。使用数据包时，`local` 指向整个目录，
+省略 `stream_id` 和 `split`，让训练器从清单继承。各流应使用不同的 ID。
+
+每个进程都会读取全部输入，在主机内存中构建打包行，再取出本进程的份额。
+请先用有代表性的小数据集检查各进程的内存占用。每条流至少需要一个可用的打包行。
+即使设置 `shuffle=False` 保留各流内部顺序，加载器仍按 `proportion` 加权抽取打包行，某条流耗尽后从下一轮继续读取。
+显式设置 `steps` 控制训练长度。比例表示抽样概率，单批组成和实际 token 占比都可能偏离该比例。
+
+## 2. 完整 Pretrain recipe
+
+保存为 `train_pretrain.py`。两路数据的每条记录都应含一个 `text` 字符串，
+原文中不预加首尾标记。分词器处理文档边界，`HARD_TRUNCATE` 允许长文档跨行。
+通用文本和代码的抽样权重分别为 70% 和 30%。本例从已有 HF 权重继续训练。
+按示例中的序列长度，一次更新最多容纳 4 × 16,384 = 65,536 个输入位置，短行可能有填充。
+
+```python
+from titaninfra import ModelConfig, PackStrategy, StreamConfig, TrainConfig, Trainer
+from titaninfra.monitoring.config import CheckpointSchedule, LoggingConfig, MetricsConfig
+
+hf = "/models/Kimi-VL-A3B-Thinking"
+model = ModelConfig(
+    name="kimi_k2_7/Kimi-VL-A3B",
+    dp_replicate=1,  # One copy of the sharded group.
+    dp_shard=4,  # Shard dense parameters across trainer ranks.
+    tp=1,  # Keep each attention projection on one rank.
+    pp=1,  # Each rank runs every decoder layer.
+    cp=1,  # Each rank processes the full sequence.
+    ep=4,  # Distribute routed experts over the same ranks.
+    ep_backend="standard",  # 64 routed experts / 4 ranks = 16 per rank.
+    dtype="bf16",  # FSDP casts parameters for mixed-precision computation.
+    param_dtype="fp32",  # Keep persistent weights in FP32 for small updates.
+    attn_backend="flex",
+    attn_mask_type="block_causal",  # Isolate packed documents and conversations.
+    ac_mode="selective",  # Recompute selected activations to save memory.
+    compile=False,  # Avoid the initial graph compilation cost.
+)
+# Proportions select packed rows. Token counts depend on the lengths of those rows.
+streams = [
+    StreamConfig(
+        family="kimi_vl",  # Use Kimi's native message and text conventions.
+        tokenizer_name="kimi_vl",
+        local="/data/general.jsonl",
+        stream_id="general-text",
+        data_type="text",
+        proportion=0.7,  # Sampling weight per packed row.
+        pack_strategy=PackStrategy.HARD_TRUNCATE,
+        add_bos_eos=True,
+    ),
+    StreamConfig(
+        family="kimi_vl",  # Use Kimi's native message and text conventions.
+        tokenizer_name="kimi_vl",
+        local="/data/code.parquet",
+        stream_id="code-text",
+        data_type="text",
+        proportion=0.3,  # Sampling weight per packed row.
+        pack_strategy=PackStrategy.HARD_TRUNCATE,
+        add_bos_eos=True,
+    ),
+]
+logging = LoggingConfig(
+    # Log scalars frequently and keep the three most recent checkpoints.
+    metrics=MetricsConfig(interval=10),
+    checkpoint=CheckpointSchedule(
+        interval=1_000,
+        keep_latest_k=3,
+        save_last=True,
+    ),
+)
+train = TrainConfig(
+    tokenizer_path=hf,
+    data_backend="in_memory",  # Materialize packed rows in host RAM on each rank.
+    num_workers=0,  # Packing runs in this process.
+    shuffle_seed=42,  # Fix the draw order for reproducible replay.
+    # One local row per rank gives four rows per optimizer update.
+    local_batch_size=1,  # Rows per data rank per microbatch.
+    global_batch_size=4,
+    seq_len=16_384,  # Maximum input positions per row, including padding.
+    steps=100_000,
+    optimizer_name="AdamW",
+    optimizer_state_dtype="fp32",  # Keep AdamW first and second moments in FP32.
+    lr=3e-4,  # Peak rate before per-group scaling.
+    beta1=0.9,
+    beta2=0.95,
+    eps=1e-8,
+    weight_decay=0.1,  # Decoupled AdamW weight decay.
+    warmup_steps=2_000,  # Ramp up the learning rate for this many updates.
+    lr_decay_type="cosine",
+    min_lr_ratio=0.1,  # Set the decay floor relative to each group's peak.
+    max_grad_norm=1.0,  # Clip the global gradient norm before the update.
+    seed=42,
+    dump_folder="/outputs/kimi-pretrain",
+    last_save_model_only=False,  # Keep optimizer and loader state for recovery.
+    logging=logging,
+)
+
+if __name__ == "__main__":
+    result = Trainer(model=model, train=train, streams=streams, hf_ckpt_path=hf)
+    print(result)
+```
+
+```bash
+torchrun --standalone --nproc-per-node=4 train_pretrain.py
+```
+
+**按用途选择精度。** `dtype` 控制混合精度计算，本例使用 BF16。
+`param_dtype` 控制主权重的存储精度，使用 FP32 有助于保留小幅更新。
+`optimizer_state_dtype` 单独控制 AdamW 一阶矩和二阶矩的存储精度，本例也用 FP32。
+显存紧张时可先缩短序列。若调整精度，先在相同批次上比较损失和梯度范数，再开始长跑。
+
+**先试跑 10 步。** 将 `steps`、`warmup_steps`、`MetricsConfig.interval` 和 `CheckpointSchedule.interval`
+分别改成 10、2、1 和 5，使用新的输出目录。检查损失和梯度范数是否为有限值，
+确认第 5 步已保存。缩短 `seq_len` 可以减少激活占用，也会降低每步的输入容量。
+正式训练另用新目录，避免自动续训试跑任务。
+
+## 3. 完整 SFT recipe
+
+保存为 `train_sft.py`。`/data/sft.jsonl` 每行放一段纯文本对话。
+用户和助手消息均使用普通文本，省略图片、工具调用和单独的思考块。
+原生编码器处理对话边界和助手标签。本例使用 `FULL_SAMPLE` 和
+`truncate_at_last_segment=True`。每段对话编码后应控制在 8,192 个 token 以内，
+包含最后一个预测目标。截断后仍超过 `seq_len` 的对话会被加载器跳过。
+本例固定训练 1,000 步，数据集大小只影响遍历次数。
+
+```json
+{"messages":[{"role":"user","content":"2+2?"},{"role":"assistant","content":"4"}]}
+```
+
+```python
+from titaninfra import ModelConfig, PackStrategy, StreamConfig, TrainConfig, Trainer
+from titaninfra.monitoring.config import CheckpointSchedule, LoggingConfig, MetricsConfig
+
+hf = "/models/Kimi-VL-A3B-Thinking"
+model = ModelConfig(
+    name="kimi_k2_7/Kimi-VL-A3B",
+    dp_replicate=1,  # One copy of the sharded group.
+    dp_shard=4,  # Shard dense parameters across trainer ranks.
+    tp=1,  # Keep each attention projection on one rank.
+    pp=1,  # Each rank runs every decoder layer.
+    cp=1,  # Each rank processes the full sequence.
+    ep=4,  # Distribute routed experts over the same ranks.
+    ep_backend="standard",  # 64 routed experts / 4 ranks = 16 per rank.
+    dtype="bf16",  # FSDP casts parameters for mixed-precision computation.
+    param_dtype="fp32",  # Keep persistent weights in FP32 for small updates.
+    attn_backend="flex",
+    attn_mask_type="block_causal",  # Isolate packed documents and conversations.
+    ac_mode="selective",  # Recompute selected activations to save memory.
+    compile=False,  # Avoid the initial graph compilation cost.
+)
+# The Kimi message encoder inserts role boundaries and the assistant stop marker.
+streams = [
+    StreamConfig(
+        family="kimi_vl",  # Use Kimi's native message and text conventions.
+        tokenizer_name="kimi_vl",
+        local="/data/sft.jsonl",
+        stream_id="instruction-messages",
+        data_type="messages",
+        proportion=1.0,  # Sampling weight per packed row.
+        pack_strategy=PackStrategy.FULL_SAMPLE,
+        add_bos_eos=False,
+        truncate_at_last_segment=True,  # Prefer a complete segment when truncating.
+    ),
+]
+logging = LoggingConfig(
+    # Log scalars frequently and keep the three most recent checkpoints.
+    metrics=MetricsConfig(interval=10),
+    checkpoint=CheckpointSchedule(
+        interval=500,
+        keep_latest_k=3,
+        save_last=True,
+    ),
+)
+train = TrainConfig(
+    tokenizer_path=hf,
+    data_backend="in_memory",  # Materialize packed rows in host RAM on each rank.
+    num_workers=0,  # Packing runs in this process.
+    shuffle_seed=42,  # Fix the draw order for reproducible replay.
+    # One local row per rank gives four rows per optimizer update.
+    local_batch_size=1,  # Rows per data rank per microbatch.
+    global_batch_size=4,
+    seq_len=8_192,  # Maximum input positions per row, including padding.
+    steps=1_000,
+    optimizer_name="AdamW",
+    optimizer_state_dtype="fp32",  # Keep AdamW first and second moments in FP32.
+    lr=1e-5,  # Peak rate before per-group scaling.
+    beta1=0.9,
+    beta2=0.95,
+    eps=1e-8,
+    weight_decay=0.1,  # Decoupled AdamW weight decay.
+    # AdamW matches parameter names in order. Unmatched weights keep the base LR.
+    layer_lr_overrides={
+        r"^layers\.[0-3]\.": 0.5,  # Blocks 0 to 3 peak at 5e-6.
+        r"^tok_embeddings\.": 0.1,  # Token embeddings peak at 1e-6.
+    },
+    warmup_steps=100,  # Ramp up the learning rate for this many updates.
+    lr_decay_type="cosine",
+    min_lr_ratio=0.1,  # Set the decay floor relative to each group's peak.
+    max_grad_norm=1.0,  # Clip the global gradient norm before the update.
+    seed=42,
+    dump_folder="/outputs/kimi-sft",
+    last_save_model_only=False,  # Keep optimizer and loader state for recovery.
+    logging=logging,
+)
+
+if __name__ == "__main__":
+    result = Trainer(model=model, train=train, streams=streams, hf_ckpt_path=hf)
+    print(result)
+```
+
+```bash
+torchrun --standalone --nproc-per-node=4 train_sft.py
+```
+
+**按层调整学习率。** AdamW 按顺序用正则表达式匹配模型注册的参数名。
+以 `1e-5` 为基础学习率，经过分组后，第 0 至 3 层使用 `5e-6`，
+词嵌入使用 `1e-6`，其他参数保留 `1e-5`。预热和衰减再按同一进度缩放各组。
+修改 `lr` 会同时改变各组学习率。该模型采用首个匹配的参数组，
+分层规则先于 `freeze_params` 生效，因此两者的匹配范围应当分开。
+若想统一学习率，在新任务中省略 `layer_lr_overrides`。
+
+**训练前检查数据。** 可选的转换命令先导出数据，再对照源数据检查记录。用[原生分词示例](api.md)核对助手标签。
+目标目录必须是新路径。使用导出包时，将 `local` 改为 `/data/chat.parquet`。
+编码长度和监督范围仍需用实际分词器核对。若要接续第 2 节的预训练结果，
+按第 7 节导出对应检查点，再将 SFT 的 `Trainer` 调用中的 `hf_ckpt_path`
+改为导出目录。`tokenizer_path=hf` 仍指向原始可信快照。
+
+```bash
+python -m titaninfra.data.grain_cli convert /data/sft.jsonl /data/chat.parquet --stream-id instruction-messages
+python -m titaninfra.data.grain_cli inspect /data/chat.parquet --baseline /data/sft.jsonl --baseline-stream-id instruction-messages --stats
+```
+
+## 4. CPT：混合文本和消息
+
+保存为 `train_cpt.py`。文本沿用第 2 节的格式，对话沿用第 3 节的格式，
+截断设置也与第 3 节相同。每段对话编码后应控制在 4,096 个 token 以内，包含最后一个预测目标。
+每次更新每个进程累积两个微批，八行合计最多容纳 32,768 个输入位置。
+填充和被掩蔽的提示词会减少参与损失计算的标签数。
+
+```python
+from titaninfra import ModelConfig, PackStrategy, StreamConfig, TrainConfig, Trainer
+from titaninfra.monitoring.config import CheckpointSchedule, LoggingConfig, MetricsConfig
+
+hf = "/models/Kimi-VL-A3B-Thinking"
+model = ModelConfig(
+    name="kimi_k2_7/Kimi-VL-A3B",
+    dp_replicate=1,  # One copy of the sharded group.
+    dp_shard=4,  # Shard dense parameters across trainer ranks.
+    tp=1,  # Keep each attention projection on one rank.
+    pp=1,  # Each rank runs every decoder layer.
+    cp=1,  # Each rank processes the full sequence.
+    ep=4,  # Distribute routed experts over the same ranks.
+    ep_backend="standard",  # 64 routed experts / 4 ranks = 16 per rank.
+    dtype="bf16",  # FSDP casts parameters for mixed-precision computation.
+    param_dtype="fp32",  # Keep persistent weights in FP32 for small updates.
+    attn_backend="flex",
+    attn_mask_type="block_causal",  # Isolate packed documents and conversations.
+    ac_mode="selective",  # Recompute selected activations to save memory.
+    compile=False,  # Avoid the initial graph compilation cost.
+)
+# Proportions select packed rows. Token counts depend on the lengths of those rows.
+streams = [
+    StreamConfig(
+        family="kimi_vl",  # Use Kimi's native message and text conventions.
+        tokenizer_name="kimi_vl",
+        local="/data/raw/pretrain.jsonl",
+        stream_id="text",
+        data_type="text",
+        proportion=0.7,  # Sampling weight per packed row.
+        pack_strategy=PackStrategy.HARD_TRUNCATE,
+        add_bos_eos=True,
+    ),
+    StreamConfig(
+        family="kimi_vl",  # Use Kimi's native message and text conventions.
+        tokenizer_name="kimi_vl",
+        local="/data/raw/sft.parquet",
+        stream_id="messages",
+        data_type="messages",
+        proportion=0.3,  # Sampling weight per packed row.
+        pack_strategy=PackStrategy.FULL_SAMPLE,
+        add_bos_eos=False,
+        truncate_at_last_segment=True,  # Prefer a complete segment when truncating.
+    ),
+]
+logging = LoggingConfig(
+    # Log scalars frequently and keep the three most recent checkpoints.
+    metrics=MetricsConfig(interval=10),
+    checkpoint=CheckpointSchedule(
+        interval=500,
+        keep_latest_k=3,
+        save_last=True,
+    ),
+)
+train = TrainConfig(
+    tokenizer_path=hf,
+    data_backend="in_memory",  # Materialize packed rows in host RAM on each rank.
+    num_workers=0,  # Packing runs in this process.
+    shuffle_seed=42,  # Fix the draw order for reproducible replay.
+    # Eight rows per update / (four ranks x one row) = two accumulation steps.
+    local_batch_size=1,  # Rows per data rank per microbatch.
+    global_batch_size=8,
+    seq_len=4_096,  # Maximum input positions per row, including padding.
+    steps=1_000,
+    optimizer_name="AdamW",
+    optimizer_state_dtype="fp32",  # Keep AdamW first and second moments in FP32.
+    lr=3e-4,  # Peak rate before per-group scaling.
+    beta1=0.9,
+    beta2=0.95,
+    eps=1e-8,
+    weight_decay=0.1,  # Decoupled AdamW weight decay.
+    warmup_steps=100,  # Ramp up the learning rate for this many updates.
+    lr_decay_type="cosine",
+    min_lr_ratio=0.1,  # Set the decay floor relative to each group's peak.
+    max_grad_norm=1.0,  # Clip the global gradient norm before the update.
+    dump_folder="/outputs/kimi-cpt",
+    last_save_model_only=False,  # Keep optimizer and loader state for recovery.
+    logging=logging,
+)
+
+if __name__ == "__main__":
+    result = Trainer(model=model, train=train, streams=streams, hf_ckpt_path=hf)
+    print(result)
+```
+
+```bash
+torchrun --standalone --nproc-per-node=4 train_cpt.py
+```
+
+## 5. 分布式策略
+
+### Kimi-VL 的 5D 并行
+
+先看稠密层的进程布局，再看路由专家如何使用这些进程。改变稠密层布局会影响
+能独立取数的进程数。专家并行在已有进程内分配 MoE 工作。详见 [Kimi-VL](kimi-vl-5d.md)。
+
+| 维度 | 切分或分配的对象 | 四卡配置 |
+|---|---|---|
+| DP 数据并行 | 各进程读取不同的行，组内切分模型状态，组间复制 | `dp_replicate=1`、`dp_shard=4` |
+| TP 张量并行 | 单层内部的张量运算 | `tp=1` |
+| PP 流水线并行 | 按层划分的流水线阶段 | `pp=1` |
+| CP 上下文并行 | 同一序列中的位置 | `cp=1` |
+| EP 专家并行 | 路由专家及发给专家的 token | `ep=4`、`ep_backend="standard"` |
+
+稠密层的进程数为 `dp_replicate × dp_shard × cp × tp × pp`，
+这里是 `1 × 4 × 1 × 1 × 1 = 4`。EP 复用这四个进程。只有 DP 和 EP 跨卡。
+此前 Kimi-VL 的双路 TP 试验在第一次优化器更新时因 QK 裁剪失败，因此保留
+`tp=1`。这些示例也没有验证该模型的 PP 或 CP 训练。
+
+**调整梯度累积。** 将 `global_batch_size` 除以
+`dp_replicate × dp_shard × local_batch_size`，结果必须是正整数。
+本地批量为 1 时，预训练和 SFT 每步每卡各用一个微批，CPT 用两个微批。
+如果将 CPT 本地批量增至 2，全局批量保持 8，每步每卡只需一个微批。
+调整前请重新评估峰值显存。
+
+## 6. Checkpoint 恢复
+
+用同一脚本和输出目录重启，从 `dump_folder/checkpoints` 下最近的完整 DCP
+继续训练。保留模型、优化器、调度器和加载器的完整状态。该加载器通过重放
+之前的微批恢复游标。请保持源数据内容及顺序、分词器、流权重、打乱种子、
+批量和并行布局一致。训练后期恢复时，重放耗时可能增加。
+切换训练阶段时，使用导出的权重和新的输出目录。
+
+## 7. 导出 Hugging Face 权重
+
+CPT 完成后，在能容纳模型及导出缓冲区的主机上单独执行一次转换。
+导出其他任务时，同时替换输入步目录和目标路径，分词器和模型配置应与原训练一致。
+请保留 DCP 供训练恢复。
+
+```python
+from titaninfra import to_hf
+
+to_hf(
+    dcp_path="/outputs/kimi-cpt/checkpoints/step-1000",
+    output_path="/exports/kimi-vl-cpt",
+    model_name="kimi_k2_7/Kimi-VL-A3B",
+    hf_assets_path="/models/Kimi-VL-A3B-Thinking",
+    export_dtype="bfloat16",
+    max_shard_size="5GB",
+)
+```
+
+**保留原始分词器。** 导出会复制常规配置文件，但不包含 Kimi 快照根目录的
+`tiktoken.model` 和 `tokenization_moonshot.py`。加载导出权重时，请单独指定
+原始分词器目录。
+
+用 `from_hf` 可以将 HF 权重导入 DCP。详见 [API 参考](api.md)。
+
+## 8. 原生 RL（GRPO 与 PPO）
+
+原生 RL 是 `titaninfra.rl` 下的独立公开 API（`from titaninfra.rl import
+RLConfig, RLTrainer, RLResult, GRPOConfig, PPOConfig`）。它复用
+`ModelConfig`/`TrainConfig`，但运行自己以 message 为核心的
+rollout/update 运行时：同步 GRPO 或 critic-free PPO、单轮或有界多轮环境、
+指令遵循 gym、on-policy DCP-save 与 age-one 流水线调度，以及
+committed-barrier DCP 恢复；支持矩阵固定（`kimi_k2_7/Kimi-VL-A3B`，
+TP=PP=CP=1，FSDP 之上 EP=2/4，AdamW，fp32 master/state，`kl_coef=0`，
+`token_mean`，受控采样）。actor-critic PPO、多轮 expert replay、PD 分离、
+超过 1 的 policy age，以及其他模型/优化器都不在本 release。
+
+[examples/rl/](../../examples/rl/) 下的 recipe——从
+[kimi_math.py](../../examples/rl/kimi_math.py) 到
+[kimi_ppo.py](../../examples/rl/kimi_ppo.py) 与
+[kimi_if.py](../../examples/rl/kimi_if.py)——都可安全导入并在 CPU 上构造
+冻结配置；CPU 上仅支持构造配置。完整契约见 [RL 指南](rl.md)。
+
+## Grain 兼容性说明
+
+下列检查只适用于明确列出的 Grain 模型和布局。上面的 Kimi-VL 示例使用
+TitanInfra 内存加载器，不采用 Grain 的精确输入预算、校准阶段或弹性恢复规则。
+
 ### Grain 分块指标
 
 Qwen3 Grain 消息训练及固定消息验证集通过 `TrainConfig.diagnostics` 启用分块指标，见 [DiagnosticsConfig 示例](config.md#diagnosticsconfig)。CPT 的预训练目标归入 `text`。
@@ -12,17 +440,7 @@ Qwen3 Grain 消息训练及固定消息验证集通过 `TrainConfig.diagnostics`
 
 ## Grain chunked CE
 
-在仓库根目录复用 [稠密 Qwen3 SFT 配方](../../examples/sft.py)（Flex、纯 DP）。此离线示例在配置副本上启用分块交叉熵并执行完整校验，原脚本保留默认配方。`local_batch_size=1`、`seq_len=8192` 时分为 8 块，每块 1,024 个位置。
-
-```python
-from examples.sft import build_config
-from titaninfra import TrainConfig
-
-model, base, streams = build_config()
-train = TrainConfig.model_validate(
-    base.model_dump() | {"chunked_loss": True, "loss_num_chunks": 8}
-)
-```
+稠密模型的 Grain SFT 在 Flex 和纯 DP 下支持分块交叉熵。一个微批含 8,192 个位置，分为 8 块时每块含 1,024 个位置。
 
 TorchTitan 的 `ChunkedLossWrapper` 保留输出头，加权流由内部 `WeightedCELoss` 应用逐 token 权重。训练以本次更新的全局有效标签数为分母。验证跨批次、跨 rank 汇总交叉熵分子后，除以验证集有效标签总数。权重只缩放分子。
 
@@ -38,7 +456,7 @@ DCP 恢复须保持 `chunked_loss` 开关一致，启用时还须保持 `loss_nu
 
 常规 Grain 训练使用已注册的稠密 Qwen3 或 Qwen2.5、Flex 和纯 DP（`tp=pp=cp=ep=1`），支持 AdamW 或 MuonAdamW。打包用 `block_causal`，causal 需显式 `no_pack`。下表列出实验性 CP 对话微调的全部组合。CPU/Gloo 已验证小样本分片、计数和恢复；16 或 32 进程的 GPU 训练、DeepEP 通信和分布式断点恢复仍待验收。
 
-用 `Trainer(model=model, train=train, streams=[stream], hf_ckpt_path=weights)` 启动。`StreamConfig.local` 指向一个[完整 RecordV1 包](data.md#recordv1)，设置 `data_type="messages"`、`pack_strategy="full_sample"`。`TrainConfig` 设置 `data_backend="grain"`、`grain_budget_policy="cumulative"` 和本地 `tokenizer_path`。`ModelConfig` 使用 `dp_shard=8`、`dp_replicate=1`、`tp=pp=1`、`attn_backend="flex"`、`attn_mask_type="block_causal"`。不使用媒体、验证流、LoRA、MTP、专家偏置调度或分块 CE。
+下表的 CP 布局要求单个本地 RecordV1 消息包、完整样本打包、累计预算、本地分词器和 Flex 分块因果注意力。各布局均使用八路 DP 分片、一个副本和 TP=PP=1，不包含媒体、验证流、LoRA、MTP、专家偏置调度或分块交叉熵。
 
 | 模型 | CP / EP | 全局 / 本地批量 | `seq_len` | 流配额或步数 | 优化器 |
 |---|---:|---:|---:|---|---|
@@ -55,9 +473,11 @@ DCP 恢复须保持 `chunked_loss` 开关一致，启用时还须保持 `loss_nu
 
 ### 双阶段 Grain SFT（CP1）
 
-八卡使用 `qwen3/30B-A3B_titaninfra`，设置 `dp_shard=8`、`dp_replicate=tp=pp=cp=1`、`ep=8`、`ep_backend="deepep"`、`compile=False`、`ac_mode="selective"`、`dtype="bf16"`、`param_dtype="fp32"` 和 Flex `block_causal`，保留默认 top-8 路由。使用 AdamW、`chunked_loss=False`、`seq_len=36096`、`global_batch_size=32`、`local_batch_size=1`，省略 `steps` 和验证流。
-
-设置 `data_backend="grain"`、`grain_budget_policy="cumulative"`、`grain_end_policy="strict"` 和 `MoEBiasSchedule(calibration_steps=100)`。使用一个完整本地 `messages` 包，设置 `pack_strategy="full_sample"` 和 `repeat=3`。两个规划器内部校准步数均为零。独立 infinite 前缀执行 100 次零学习率更新，AdamW 动量继续更新。Qwen3 不启用专家偏置反馈。第 101 步开始独立的 strict 三轮配额及主训练预热。复用同一输出目录的双阶段 FULL 断点恢复两个游标和共享的优化器、调度器。
+独立的 CP1 布局在 `qwen3/30B-A3B_titaninfra` 上使用八路 DP 分片和 DeepEP EP8。
+AdamW 训练的全局批量为 32，本地批量为 1，序列长度为 36,096。
+前 100 步学习率为零，AdamW 仍更新动量。该模型没有专家偏置反馈。
+从第 101 步开始，消息流独立计算三轮配额并预热学习率。
+完整恢复时同时还原两个数据游标、共享优化器和调度器。
 
 ## Grain DCP
 
@@ -67,16 +487,13 @@ DCP 恢复须保持 `chunked_loss` 开关一致，启用时还须保持 `loss_nu
 
 本地文本和消息的 GrainLoader 数据状态绑定逐流有序摘要。同源切换使用完整 [RecordV1 目录](data.md#recordv1)，保持分区、流名、处理器与配方一致。缺少摘要的旧状态须使用原始源。验证游标独立。跨格式验证范围为 CPU 加载器，完整 GPU DCP 恢复另行验收。
 
-先按[安装说明](../../README.zh-CN.md#elastic-grain)运行[四卡示例](data.md#elastic-grain输入预算)。除上述 CP 布局外，已注册的稠密 Qwen3 和 Qwen2.5 使用 Flex 和全局纯数据并行（`tp=pp=cp=ep=1`）。打包用 `block_causal`，causal 需显式 `no_pack`。不支持 MTP、图像、TorchTitan 自定义覆盖或分层学习率。冻结限制见[配置说明](config.md)。`optimizer_name` 可选 `"AdamW"` 或 `"MuonAdamW"`。
+`qwen3/30B-A3B_titaninfra` 的实验性 Grain MoE 文本布局包括双路 DP
+配合本地专家或标准 EP2，以及八路 DP 配合本地专家或 DeepEP EP8。
+两者都要求精确预算和逐流循环，使用硬切分的完整文本行。
+其优化器、注意力和检查点要求仅适用于各自布局。
 
-**实验性 MoE 文本预训练（P1）：`qwen3/30B-A3B_titaninfra`。** 双卡设置 `dp_shard=2`、`dp_replicate=1`，使用本地专家（`ep=1`）或标准分发（`ep=2`），使用 `tp=pp=cp=1` 和 Flex `block_causal`。显式设置正整数 `steps`，纯文本 `hard_truncate` 配合 `exact` 和 `cycle`，设置 `global_batch_size = 2 * local_batch_size`。EP2 要求 `local_batch_size=1` 和 `global_batch_size=2`。FULL 恢复时须保持 `ep` 不变。每步仅一轮满批微批，不填充、不掩蔽标签。使用 `MuonAdamW` 和 `muon_gather_mode=False`。不配置验证流、编译、LoRA、分块损失、辅助均衡、专家偏置调度或冻结，也不覆盖 top-k。
-
-**八路数据并行的 MoE 文本对照。** `qwen3/30B-A3B_titaninfra` 使用 `dp_shard=8`、`dp_replicate=tp=pp=cp=1`、Flex `causal`、`dtype="bf16"`、`param_dtype="fp32"`、`ac_mode="selective"` 和 `compile=False`。本地专家用 `ep=1, ep_backend="standard"`，跨卡专家用 `ep=8, ep_backend="deepep"`。用不同的 `dump_folder` 启动两组训练，保持默认 top-8 路由、AdamW 和相同的数据设置：
-
-- 使用单个本地 `text` 流，设置 `proportion=1.0`、`pack_strategy="hard_truncate"`、`add_bos_eos=True`。只在文档首尾添加词表提供的 BOS/EOS，切行时不重复添加。
-- 设置 `data_backend="grain"`、`grain_budget_policy="exact"`、`grain_end_policy="cycle"`、`shuffle=False`、`shuffle_seed=42`、`seq_len=2048`、`local_batch_size=1`、`global_batch_size=8` 和 `steps=20`。每步全局有 16,384 个移位后的输入和有效标签。EP 在这八个进程内划分专家，数据量不再乘以 EP 度数。
-
-训练和 `val_streams` 都按流独立绑定本地 Qwen3 快速分词器：文本使用底层编码器及配置的 BOS/EOS，消息需要聊天模板。设置正数 `eval_freq` 和 `eval_steps`。每次验证从头按源顺序重复读取至指定步数，不沿用训练配额或打乱顺序。检查日志中的输入、标签及权重总量。
+在支持验证的 Grain 布局中，训练和验证分别绑定分词器。验证从头按源顺序
+读取至指定上限，必要时重复读取，不沿用训练配额或打乱顺序。
 
 - 设置 `async_checkpoint="disabled"`、`last_save_model_only=False`、`last_save_in_hf=False`，保持 `exclude_from_loading` 为空。用 `enable_first_step_checkpoint=True` 检查权限，`ckpt_interval` 定期保存。共享 POSIX 目标仅允许一个作业写入，各进程需要读取、遍历、创建及重命名权限。为完整模型、优化器、学习率、RNG、训练与加载器状态、临时副本和历史步预留空间；哈希校验与同步发布增加 I/O。
 - 对支持 `hard_truncate` 的 Qwen3 八路数据并行文本配方，各进程和恢复前后必须使用相同的位置规则。`causal` 在整行内使用连续位置，EP8 还可用 `block_causal` 在文档边界归零。切换规则时，加载器和 FULL 恢复都会在取批前拒绝断点。旧断点无法区分这两种规则，按 `block_causal` 读取；若原作业使用连续位置，请在新目录中只加载权重，重新开始 `causal` 训练。
@@ -104,87 +521,7 @@ check_checkpoint_dir("interrupted/checkpoints", checkpoint_format="grain", expec
 
 终点单独检查： `check_checkpoint_dir("finished/checkpoints", checkpoint_format="grain")`.
 
-
-## 1. 准备 Grain 输入
-
-使用原始 JSONL、Parquet、Lance，或将 `local` 指向完整 RecordV1 包。按[数据指南](data.md)检查源记录和打包预算。
-
-## 2. 完整 Pretrain recipe
-
-通过命令行向 [examples/pretrain.py](../../examples/pretrain.py) 传入路径。`--model-dir` 同时提供 HF 初始权重和分词器。`build_config()` 返回 `(model, train, streams)`。
-
-关键设置：
-
-- 模型：`qwen3/8B`，`dp_shard=-1`，bf16 计算，fp32 master weight，flex + block-causal attention，选择性激活重计算。
-- 优化器：AdamW，`lr=3e-4`，`beta1=0.9`，`beta2=0.95`，`eps=1e-8`，`weight_decay=0.1`，fp32 optimizer state。
-- 调度：`steps=100_000`，`warmup_steps=2_000`，cosine decay，`min_lr_ratio=0.1`，`max_grad_norm=1.0`。
-- 数据：`data_backend="grain"`，`HARD_TRUNCATE`，`seq_len=16_384`。各 rank 直接读取 `/data/general.jsonl` 和 `/data/code.parquet`。每条记录的 `text` 字符串应为未加首尾标记的原文。
-
-两路输入均可分别使用本地原文记录或含 `manifest.json` 的完整 RecordV1 目录。原始输入依次使用 `general-text` 和 `code-text`；完整包沿用清单的 `stream_id` 和 `split`。同组流 ID 必须不同，两个 `default` 会冲突。相同种子和配方下要复现打乱顺序，转换时沿用原流 ID：
-
-```bash
-python -m titaninfra.data.grain_cli convert /data/general.jsonl /data/general.lance --stream-id general-text
-python -m titaninfra.data.grain_cli convert /data/code.parquet /data/code.lance --stream-id code-text
-```
-- Checkpoint：每 1,000 步保存一次，保留最近三份。
-
-文件显式设置了全部必填字段：
-
-```text
-Model: dtype, param_dtype, attn_backend, attn_mask_type, ac_mode, compile
-Train: local_batch_size, global_batch_size, seq_len, optimizer_name,
-       lr, beta1, beta2, eps, weight_decay, optimizer_state_dtype,
-       warmup_steps, min_lr_ratio, lr_decay_type, max_grad_norm
-```
-
-本地或分布式启动：
-
-```bash
-python examples/pretrain.py
-# 分布式示例；请按节点实际 GPU 数调整：
-torchrun --standalone --nproc-per-node=8 examples/pretrain.py --data-a /data/general.jsonl --data-b /data/code.parquet --model-dir /models/Qwen3-8B --output /outputs/pretrain-qwen3-8b
-```
-
-`TrainConfig.tokenizer_path` 指向含 `tokenizer.json` 和 `tokenizer_config.json` 的本地 Qwen3 快速分词器。新训练由 `Trainer(hf_ckpt_path=...)` 提供 HF 初始权重；示例中两者都指向 `/models/Qwen3-8B`。`add_bos_eos=True` 要求有效的 EOS，每篇末尾追加一次。分词器定义了 BOS 时在篇首添加一次，未定义时只加 EOS。长文切口不补标记。`add_bos_eos=False` 省略两端标记。
-
-`proportion=0.7/0.3` 是 `general-text` 和 `code-text` 打包后的行权重，不保证精确 token 比例，必须显式设置 `steps`。本例 `global_batch_size=-1`、本地批量为 1，每步移位后真实输入预算绑定为 `初始 DP × 16,384`。每步预算须恰好落在打包行边界上，短行可能导致无法精确命中。纯文本 `hard_truncate` 可用[逐流循环](data.md#逐流循环文本)跨轮补齐整行。新任务无需共同切点，须按[数据指南](data.md)保持训练配方一致，累计真实 token 差须在比较窗口事先约定的小幅范围内。完整 Grain 恢复在允许的 DP 变化后仍复用保存的预算，要求流身份、快照、分词器和配方匹配。详见上方 Grain DCP。
-
-## 3. 完整 SFT recipe
-
-打开 [examples/sft.py](../../examples/sft.py)。将 `local` 替换为各 rank 可读的 JSONL 文件（示例为 `/data/sft.jsonl`），每行一段完整对话，例如：
-
-```json
-{"messages":[{"role":"user","content":"2+2?"},{"role":"assistant","content":"4"}]}
-```
-
-可选：在仓库根目录用以下命令预检非空 `messages` 结构并导出。`/data/sft.jsonl` 是可直接读取的本地原始输入。第二条命令核对顺序、内容和来源身份。成功后只将 `examples/sft.py` 的 `local` 改为完整的 `/data/chat.parquet` 包目录。目标须为新路径。预检按零基 ordinal 报错，保留原始字段和消息表示；筛选、拆分或规范化应在导出前显式完成。训练时再按模型模板编码并检查监督。
-
-```bash
-python -m titaninfra.data.grain_cli convert /data/sft.jsonl /data/chat.parquet --check-messages --stream-id instruction-messages
-python -m titaninfra.data.grain_cli inspect /data/chat.parquet --baseline /data/sft.jsonl --baseline-stream-id instruction-messages
-```
-
-`TrainConfig.tokenizer_path` 指向含 `tokenizer.json`、`tokenizer_config.json` 和聊天模板的本地 Qwen3 快速分词器。模板控制首尾，省略 `add_bos_eos`。`Trainer(hf_ckpt_path=...)` 提供 HF 初始权重，示例中两处均指向 `/models/Qwen3-8B`。
-
-关键设置：
-
-- 模型和精度设置与 Pretrain 相同。
-- AdamW 使用 `lr=1e-5`，fp32 master weight 和 optimizer state。
-- 序列长度 8,192，200 warmup steps，cosine decay。
-- `data_backend="grain"` 从模型继承 Qwen3 家族。消息流设置 `data_type="messages"`、`repeat=3.0` 和 `FULL_SAMPLE`，省略 `steps`，由 Grain 按三轮实际打包长度规划步数。
-- 每 500 步保存 checkpoint。
-
-本三轮配方沿用默认的 `grain_budget_policy="exact"`。若允许单步输入量变化，参见[`repeat`、`choose` 或固定步数的累计预算示例](data.md#为自己的数据选择预算)。`global_batch_size=-1`、本地批量为 1 时，每步真实输入为 `T = 初始 DP × 8192`。每个含 `n` 个 token 的打包行计 `n - 1`，计入被遮蔽的提示词，排除填充。`exact` 要求每个目标 `T、2T、…` 都落在保留完整对话的打包行边界上。`grain_end_policy="strict"` 在数据耗尽时拒绝不足一步的尾批。仅总量整除不足以保证对齐。规划失败时调整预算或序长，重新核对全部三轮。在 `grain.jsonl` 核对排除项与计数。token 权重作用于损失分子，分母为有效标签数（`!= -100`）。
-
-```bash
-python examples/sft.py
-# 或：
-torchrun --nproc_per_node=8 examples/sft.py
-```
-
-`FULL_SAMPLE` 保护 chat template 和 assistant loss 边界。不要把 SFT 流改为 `HARD_TRUNCATE`，配置校验会拒绝该设置。
-
-### Inkling 2 Mini
+## Inkling 2 Mini
 
 维护中的配方根据物理循环区间生成 `train.layer_lr_overrides`。第 6–17 层按各自优化器当步学习率的 0.5 倍更新，三次访问共用一组参数。可选的 `--router-lr-multiplier 0.3` 让循环外的门控使用 0.3 倍，循环内使用 0.15 倍。两个倍率都必须是有限正数。`--freeze-router` 优先，仅从优化器移除 MoE 的门控参数。专家选择偏置单独控制。复现旧配方时可用 `--legacy-unscaled-loop`，恢复 checkpoint 须使用原先的分组和冻结设置。
 
@@ -331,86 +668,3 @@ CUDA_VISIBLE_DEVICES='' HF_HUB_OFFLINE=1 torchrun --standalone --nproc-per-node=
 ```
 
 `--check-data` 仅核验 Grain 输入与预算计数。训练布局与恢复条件见 [Grain DCP 指南](#grain-dcp)。
-
-## 4. CPT：混合文本和消息
-
-在仓库根目录运行 `python examples/api_tour.py` 默认预览配置。[API 示例](../../examples/api_tour.py) 的 `build_config()` 返回 `(model, train, streams)`。显式传入 `--train` 才启动 CPT。`--model-dir` 同时提供 HF 初始权重和分词器。
-
-```bash
-torchrun --standalone --nproc-per-node=4 examples/api_tour.py --train --text /data/raw/pretrain.jsonl --messages /data/raw/sft.parquet --model-dir /models/Qwen3-8B --output /outputs/cpt-qwen3-8b
-```
-
-`--text` 和 `--messages` 可分别使用原始文件或完整 RecordV1 目录，也可混用。原始流 ID 依次为 `text`、`messages`。Trainer 从各包清单继承 `stream_id` 和 `split`，包目录可更名。训练组内流 ID 须唯一。相同种子和配方下要复现原始打乱顺序，执行 `grain_cli convert` 时分别传入 `--stream-id text` 和 `--stream-id messages`。
-
-此 Grain 示例使用稠密 Qwen3、Flex 和纯 DP。CPT 使用 `qwen3/8B`，从 `/models/Qwen3-8B` 加载 HF 权重。`tokenizer_path` 指向带有效 EOS 和聊天模板的兼容快速分词器，BOS 可选。
-
-流 ID 固定为 `text` 和 `messages`。导出时按原始流核对内容与身份，不一致立即报错。切换到导出包时只需将两路 `local` 分别指向完整的 `text.parquet` 和 `messages.jsonl` 目录。
-
-JSONL 的 `text` 每篇追加一次 EOS，有 BOS 时仅在篇首加一次，切口不补标记。Parquet 的 `messages` 存完整对话，首尾由原生模板控制，保留自动监督和消息权重。权重乘损失分子，分母计有效标签。`proportion=0.7/0.3` 按打包行混合，显式 `steps=1000`。每步需 `8 × 4096 = 32768` 个移位后真实输入，每个累计预算都须恰好落在合法行边界，短行可能导致失败。恢复须匹配配方、预算、分词器和数据身份。
-
-显式设置 `steps` 混流时，Grain 按需探测。若实际抽中的正权重流在该 epoch 中经探测整流都没有可用记录，规划器会停止，并报告流名、epoch 和各原因的排除计数。可据此核对该流的样本格式和编码长度。个别记录被排除、曾产出有效记录的流正常耗尽或某流尚未被抽中，都不会触发此错误。
-
-恢复时，若旧检查点的回放锚点显示正权重流在该轮尚未产出任何行就被禁用，Grain 会拒绝恢复。请核对排除计数、原始数据和分词器设置，保留原检查点，从排除发生前已核实的检查点恢复；若配方或数据已变更，请新建任务。换轮后该状态可能已重置，还需核查先前的运行日志。
-
-另一个有限方案是文本 `repeat=2.0`、对话 `repeat=1.0`，两流均移除 `proportion`，构造新 `TrainConfig` 时省略 `steps`，按第 3 节复核切点。
-
-不要在一次训练中混用 `proportion`、`repeat` 和 `choose`。
-
-## 5. 分布式策略
-
-`ModelConfig` 提供：
-
-- `dp_replicate`：用于 HSDP 布局的数据复制。
-- `dp_shard`：FSDP 分片，`-1` 根据 mesh 自动推导。
-- `tp`：Tensor Parallelism。
-- `cp`：用于长序列的 Context Parallelism。
-- `ep`：用于 MoE 模型的 Expert Parallelism。
-
-Pipeline Parallelism 不在当前支持范围内。存在某个配置字段或模型能力，不代表所有 GPU/模型组合都已验证。请先用 debug 模型验证目标拓扑、tokenizer 和 checkpoint 路径。
-
-## 6. Checkpoint 恢复
-
-Trainer 默认在 `dump_folder/ckpt_subdir` 下查找最新 DCP checkpoint。若要从其他 checkpoint 迁移，设置：
-
-```python
-train.resume_from = "/outputs/run/checkpoints/step-1000"
-```
-
-模型、优化器、调度器和 dataloader 状态可以一起恢复。只有在明确需要部分恢复时，才使用 `exclude_from_loading`。
-
-## 7. 导出 Hugging Face 权重
-
-训练后可将 DCP 转成 safetensors：
-
-```python
-from titaninfra import to_hf
-
-to_hf(
-    dcp_path="/outputs/run/checkpoints/step-1000",
-    output_path="/exports/qwen3-8b",
-    model_name="qwen3/8B",
-    hf_assets_path="/models/Qwen3-8B",
-    export_dtype="bfloat16",
-    max_shard_size="5GB",
-)
-```
-
-如果需要从 HF 权重以 DCP 形式开始训练，使用 `from_hf(...)`。详见 [API 参考](api.md)。
-
-## 8. 原生 RL（GRPO 与 PPO）
-
-原生 RL 是 `titaninfra.rl` 下的独立公开 API（`from titaninfra.rl import
-RLConfig, RLTrainer, RLResult, GRPOConfig, PPOConfig`）。它复用
-`ModelConfig`/`TrainConfig`，但运行自己以 message 为核心的
-rollout/update 运行时：同步 GRPO 或 critic-free PPO、单轮或有界多轮环境、
-指令遵循 gym、on-policy DCP-save 与 age-one 流水线调度，以及
-committed-barrier DCP 恢复；支持矩阵固定（`kimi_k2_7/Kimi-VL-A3B`，
-TP=PP=CP=1，FSDP 之上 EP=2/4，AdamW，fp32 master/state，`kl_coef=0`，
-`token_mean`，受控采样）。actor-critic PPO、多轮 expert replay、PD 分离、
-超过 1 的 policy age，以及其他模型/优化器都不在本 release。
-
-[examples/rl/](../../examples/rl/) 下的 recipe——从
-[kimi_math.py](../../examples/rl/kimi_math.py) 到
-[kimi_ppo.py](../../examples/rl/kimi_ppo.py) 与
-[kimi_if.py](../../examples/rl/kimi_if.py)——都可安全导入并在 CPU 上构造
-冻结配置；CPU 上仅支持构造配置。完整契约见 [RL 指南](rl.md)。

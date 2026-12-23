@@ -28,7 +28,7 @@ def bind_trainable_clipping(optim):
 
 
 def vision_optimizer_config(train, model_config, model_spec, streams, optimizers):
-    from torchtitan.components.optim import OptimizersContainer
+    from titaninfra.optimizers.resume import OptimizersContainer
 
     layout = getattr(getattr(model_spec, "_owner", None), "vision_parameter_layout", None)
     if not (

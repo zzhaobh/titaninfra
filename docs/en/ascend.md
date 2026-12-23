@@ -1,5 +1,7 @@
 # Deployment on the Ascend NPU platform (experimental)
 
+> This page reproduces a separate historical Ascend smoke environment. Its engine and patch apply only to that run. The current [TorchTitan v0.5.0 training baseline](../../README.md#elastic-grain) has not been validated here.
+
 Run two steps of BF16 pretraining with FSDP on two Ascend NPUs on a single Linux x86_64 host.
 The [example](../assets/ascend/smoke.py) initializes `kimi_k2_7/debugmodel` with
 36,651,776 random parameters and generates a tokenizer and 64 text records locally.

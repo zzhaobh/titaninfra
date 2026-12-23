@@ -9,7 +9,7 @@
 本文完整描述当前公开的 Message IR、原生编码路径和 RecordV1 集成。函数签名也可
 在 API 参考文档中查阅。
 
-**Grain SFT/CPT**：完整文本对话使用 `data_type="messages"`、`family="qwen3"`、`tokenizer_name="qwen3"`、`pack_strategy="full_sample"`，保留聊天模板。要保留整条轨迹，请关闭分段截断。消息禁用 `hard_truncate` 和 `sentence_boundary`；未截断的 `no_pack` 轨迹超长会报错。适配器可读取图像，[Grain Trainer](training.md#grain-dcp) 不支持图像训练。
+**Kimi-VL-A3B（16B MoE）** 的纯文本对话采用 `data_type="messages"`、`family="kimi_vl"`、`sft_mask_mode="manual"` 和 `pack_strategy="full_sample"`。`in_memory` 训练只使用二值消息权重。保留完整轮次并关闭分段截断。消息不宜用 `hard_truncate` 和 `sentence_boundary`。未截断的 `no_pack` 轨迹超长会报错。Grain 可独立检查数据，模型执行见 [Kimi-VL 训练与并行](kimi-vl-5d.md)。
 
 ## 1. 范围与设计原则
 
@@ -39,10 +39,10 @@ Message 系统覆盖：
 
 ```python
 SFTSample(
-    messages=[...],                 # 必填，有序 Message 列表
-    system="You are helpful.",     # 可选顶层 system prompt
-    tools=[...],                    # 可选工具声明
-    loss_config=LossConfig(...),    # 可选 block 类型覆盖
+    messages=[...],                 # required, ordered Message list
+    system="You are helpful.",     # optional top-level system prompt
+    tools=[...],                    # optional tool declarations
+    loss_config=LossConfig(...),    # optional block-type overrides
     thinking_intent=ThinkingIntent(...),
 )
 ```
@@ -64,9 +64,9 @@ SFTSample(
 Message(
     role="assistant",
     blocks=[...],
-    weight=1.0,       # 可选
-    name=None,        # 可选兼容字段
-    task=None,        # DSv4 专用 action/task 转换标记
+    weight=1.0,       # optional
+    name=None,        # optional compatibility field
+    task=None,        # DSv4-specific action/task transition tag
 )
 ```
 
@@ -112,8 +112,12 @@ from titaninfra.recipes import ActionRecipe
 
 recipe = ActionRecipe(family="inkling2_loop", reserved_ids={"<|content_action|>": 200007})
 model = recipe.prepare("/models/mini-float", "/models/mini-action")
+# In each worker, use model = recipe.attach("/models/mini-action").
+# Merge model.train_options into a fresh TrainConfig and model.stream_options into StreamConfig.
+# For RL, use str(model.path) as the HF model path and model.rollout_options in RolloutConfig.
 center = model.message_center(reasoning_effort="none")
 prompt = center.render([{"role": "user", "content": "Move the gripper."}])
+# After training, run model.export(checkpoint, output, model_name="inkling2_loop/Mini").
 ```
 
 准备阶段只执行一次，输入是转换后的浮点 HF 模型。训练进程用
@@ -136,6 +140,7 @@ from encoding import load_encoder
 
 encoder = load_encoder(reasoning_effort="none")
 ids = encoder.encode_messages([{"role": "user", "content": "Move the gripper."}])
+# Only newly sampled IDs, including the actual stop token, belong in decode_completion.
 # result = encoder.decode_completion(new_ids, finish_reason="stop")
 ```
 
@@ -234,8 +239,7 @@ family。`compressed_turn_count` 记录摘要替代的历史轮数。
 
 ### `sft_mask_mode="manual"`
 
-逐消息权重原样保留。`0.5` 等连续值可以缩放消息贡献。规范 normalized
-message 契约要求权重位于 `[0, 1]`。
+编码器会保留 `[0, 1]` 范围内的逐消息权重。普通 `in_memory` 交叉熵用 0 屏蔽回复，用 1 监督回复。移位后，除了标为 `-100` 的位置，其余位置只要有效权重不为 1，加载器就会拒绝。[独立编码示例](api.md#to_ir_messages)可以在训练之外检查分数权重。
 
 ### `train_on_inputs=True`
 
@@ -248,10 +252,16 @@ Qwen3 的 `message_mask` 使用原生 `tokenize_sample` 校验思考参数、历
 
 Qwen3 助手正文、思考正文及每个完整工具调用按生效消息权重乘块倍率。显式 `weight`（0–1）优先，否则使用 `type_overrides.text`、`.thinking` 或 `.tool_use`（默认 1，支持 3 等非负有限倍率）。`manual` 保留消息权重，`auto` 按角色解析。零权重屏蔽标签。思考协议标记与停符沿用消息权重；合并的同类正文块不能使用不同倍率。
 
-例如，Qwen3 的 `message.weight=0.5` 时，下例使工具调用的有效权重为 1.5。某个 `tool_use` 块显式设为 0 时，该次调用被屏蔽。工具结果始终屏蔽。
+**仅用于检查 Grain 数据处理。** 请勿将此例用于 `in_memory` 训练。在 Grain 的 `kimi_vl` 单轮流上设置 `sft_mask_mode="manual"` 和 `message_mask={}`，使样本的倍率生效。下例中，助手消息权重 0.5 乘以文本倍率 0.5，得到正文权重 0.25，停止标记仍为 0.5。此例使用 Grain 专用回复处理。直接调用 `tokenize_sample` 和处理多轮 Kimi 文本时，文本倍率须为 1。
 
 ```json
-{"loss_config": {"type_overrides": {"thinking": 0.5, "tool_use": 3.0}}}
+{
+  "messages": [
+    {"role": "user", "blocks": [{"type": "text", "text": "2+2?"}]},
+    {"role": "assistant", "weight": 0.5, "blocks": [{"type": "text", "text": "4"}]}
+  ],
+  "loss_config": {"type_overrides": {"text": 0.5}}
+}
 ```
 
 ### Labels 与 positions
@@ -500,11 +510,11 @@ channel framing 属 class-C formatting。仅 DeepSeek V4 接受
 Grain 直接读取原始 `messages`。如需校验消息结构并保存可移植副本，可导出到新目录：
 
 ```bash
-python -m titaninfra.data.grain_cli convert chat.jsonl chat-bundle --dst-format parquet --check-messages --stream-id chat
+python -m titaninfra.data.grain_cli convert chat.jsonl chat-bundle --dst-format parquet --stream-id chat
 python -m titaninfra.data.grain_cli inspect chat-bundle --baseline chat.jsonl --baseline-stream-id chat
 ```
 
-预检要求 `messages` 非空且结构兼容 Qwen3。训练时由原生编码器编码并生成损失掩码。详见 [RecordV1 API](api.md#grain-cli-and-recordv1-api)。
+Kimi-VL 导出后可用[原生分词统计](data.md#grain-文档分词统计)检查数据。可选的 `--check-messages` 按 Qwen3 规则检查结构，无法校验 Kimi-VL 标签。详见 [RecordV1 API](api.md#grain-cli-and-recordv1-api)。
 
 ## 11. 直接 tokenize_sample API
 
@@ -544,6 +554,14 @@ def tokenize_sample(
 不要通过在原生管线之外渲染字符串绕过这些检查。
 
 ## 13. 完整示例
+
+### Kimi-VL 纯文本
+
+这条单轮对话使用 `family="kimi_vl"` 和手动掩码。助手消息权重 1 表示监督该回答。本节其余示例展示其他编码器支持的消息结构。
+
+```json
+{"messages": [{"role": "user", "content": "2+2?"}, {"role": "assistant", "content": "4", "weight": 1.0}]}
+```
 
 ### 推理 SFT
 
@@ -623,15 +641,4 @@ Qwen3 严格回流：`verified_sft_record` 支持单次用户提问、助手工�
 
 传入包含共享 messages、system、tools 和 thinking_intent 的 SFTSample 或字典，再传入两组 Message 序列。Qwen3 与 Inkling Mini 支持文本和顺序配对的工具交互。返回的起点为未移位提示长度；两支 EncodedSample 使用 manual 权重，提示历史和工具回执均屏蔽。前缀漂移、两支输入或有效监督 token 序列相同（包括仅工具回执或屏蔽内容不同）、任一分支缺少正权重的助手内容或工具调用或超长时整对拒绝。
 
-```python
-from transformers import AutoTokenizer
-from titaninfra.data.sft.preference import tokenize_preference
-
-tok = AutoTokenizer.from_pretrained("tests/fixtures/tokenizers/qwen3", local_files_only=True)
-prompt = {"messages": [{"role": "user", "content": "2+2?"}]}
-start, chosen, rejected = tokenize_preference(
-    prompt, [{"role": "assistant", "content": "4", "weight": 0.5}],
-    [{"role": "assistant", "content": "3"}], tok, "qwen3", max_length=256,
-)
-assert chosen.input_ids[:start] == rejected.input_ids[:start]
-```
+`tokenize_preference` 仅接受上述两个家族。Kimi-VL 可用[直接分词](data.md#校验与直接使用)逐条核对纯文本回复的标签。逐条检查不会生成偏好对。

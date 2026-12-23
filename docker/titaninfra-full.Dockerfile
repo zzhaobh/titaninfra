@@ -42,20 +42,7 @@
 #   The historical experiment tag titaninfra-env:2026-10-08-vllm31 must not be
 #   inferred to describe the defaults below. See image_tags.json for both receipts.
 #
-# 2026-11-18 dependency re-audit against the torchtitan tip that is mounted at
-# runtime. Authoritative source read at torchtitan HEAD 429b33b9 (upstream base
-# 361ae5df6): .ci/docker/requirements.txt. Because torchtitan and titaninfra are
-# both installed with `pip install --no-deps`, every import they make at runtime
-# must already exist in this image; a version that is merely "close" fails as a
-# ModuleNotFoundError/AttributeError on the GPU node, not at build time.
-# Changed by that audit (each with its evidence inline):
-#   spmd_types 0.2.5 -> 0.3.2     (0.2.5 has no spmd_types.rules submodule)
-#   renderers 0.1.11 -> 0.1.12    (upstream pin for the same source tree)
-#   attn-gym 0.0.17 -> 0.0.20     (attn_gym.mla exists only from 0.0.20)
-#   datasets 4.7.0 -> 5.2.0       (upstream floor; lifts the fsspec cap)
-#   torch_remat 0.2.2 -> git 6c05e8d8  (no release reports SavedTensorInfo.region)
-# Unchanged on purpose: torch_checkpointing 0.1.1, pyarrow<26,
-# torchdata 0.11.0, torchao 0.18.0, torchmonarch 0.7.0, tyro 1.0.17.
+# Runtime dependencies follow TorchTitan v0.5.0 and TitanInfra Grain 0.2.19.
 #
 # =====================================================================
 # Self-contained: all assets are inlined or downloaded from public upstreams.
@@ -208,11 +195,11 @@ RUN mkdir -p /root/.jupyter && \
 # ---- Pure Python development and utility dependencies (stable section) ----
 RUN --mount=type=cache,target=/root/.cache/pip \
     pip install \
-    'expecttest>=0.2.0' pytest==9.1.1 pytest-cov pytest-asyncio pytest-xdist==3.8.0 pre-commit \
+    'expecttest>=0.2.0' pytest==9.1.1 pytest-cov pytest-asyncio pytest-xdist==3.9.0 pre-commit \
     pyrefly==0.45.1 ruff==0.16.3 rich tqdm av \
     pybind11 nvidia-mathdx \
     codetiming mathruler pylatexenc cachetools \
-    nvtx matplotlib tensorboard wandb lancedb pylance \
+    nvtx matplotlib tensorboard wandb lancedb pylance==15.0.0 \
     hydra-core dill pyarrow fsspec tyro einops pillow requests
 
 # =====================================================================
@@ -255,11 +242,8 @@ grain==0.2.19
 # models/common/aux_loss.py: `spmd.rules.ignore` / `spmd.rules.output`), so 0.2.5
 # fails with "module 'spmd_types' has no attribute 'rules'" on the first import.
 # Verified against the published wheels: 0.2.5 has no rules.py, 0.3.1 and 0.3.2 do.
-# 0.3.2 is the newest release (upstream's floor is 0.3.1) and also carries
-# collective correctness fixes (inplace all_reduce contiguity, is_leaf handling,
-# reduce_scatter contiguous input) that a training stack wants. Measured working
-# on the shared GPU node with torch 2.15.0+cu132.
-spmd_types==0.3.2
+# Match the TorchTitan v0.5.0 release exactly.
+spmd_types==0.3.1
 titaninfra_CONSTRAINTS_EOF
 
 ARG TORCH_VERSION=2.16.0
@@ -761,7 +745,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     'protobuf>=5.29.6,!=6.30.*,!=6.31.*,!=6.32.*,!=6.33.0.*,!=6.33.1.*,!=6.33.2.*,!=6.33.3.*,!=6.33.4.*' \
     'fastapi[standard]>=0.133.0,<0.137.0' 'starlette>=1.0.1' 'aiohttp>=3.14.4' \
     'openai>=2.25.0' 'pydantic>=2.12.0' 'prometheus_client>=0.18.0' \
-    'prometheus-fastapi-instrumentator>=8.0.0' 'tiktoken>=0.6.0' \
+    'prometheus-fastapi-instrumentator>=8.0.0' 'tiktoken==0.14.0' \
     lm-format-enforcer==0.11.3 'llguidance>=1.7.0,<1.8.0' outlines_core==0.2.14 \
     lark==1.2.2 'xgrammar==0.2.8' 'filelock>=3.20.3' partial-json-parser \
     'jsonschema>=4.23.0' 'pyzmq>=25.0.0' msgspec 'mistral_common[image]>=1.11.6' \
@@ -796,7 +780,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 # ---- torch ecosystem (2026-12-18): TRL 1.17.1 / Accelerate 1.15.0 / PEFT
 # 0.21.2 / Liger 0.8.5 / TensorDict 0.15.5 / TorchFT 0.3.1 / Tyro 1.0.17.
 # TorchAO 0.18.0 and TorchData 0.11.0 remain the latest stable releases.
-# spmd_types is 0.3.2, not the 0.2.5 the old "three-way source/image gate" held:
+# spmd_types is 0.3.1, not the 0.2.5 the old "three-way source/image gate" held:
 # that gate pinned the image to a torchtitan revision that predates the
 # spmd_types.rules submodule. torchtitan tip imports `spmd.rules` at module import
 # time (models/common/linear/linear.py, models/common/aux_loss.py), so 0.2.5 now
@@ -804,7 +788,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 # wheel-level evidence. ----
 # Monarch 0.7 must move together with torchstore's StoreJob-based revision below;
 # installing it with the legacy torchstore pin would break initialize_spmd.
-ARG MONARCH_SPEC="torchmonarch==0.7.0"
+ARG MONARCH_SPEC="torchmonarch==0.8.1"
 RUN --mount=type=cache,target=/root/.cache/pip \
     pip install -c /opt/constraints.txt --no-deps trl==1.17.1 accelerate==1.15.0 peft==0.21.2 "${MONARCH_SPEC}" qwen_vl_utils && \
     pip install -c /opt/constraints.txt \
@@ -812,7 +796,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     liger_kernel==0.8.5 tensordict==0.15.5 torchao==0.18.0 torchft==0.3.1 \
     'torchdata==0.11.0' \
     'tokenizers>=0.23.2,<0.24' safetensors 'huggingface_hub>=1.31.0,<3.0' \
-    'spmd_types==0.3.2' 'tyro==1.0.17'
+    'spmd_types==0.3.1' 'tyro==1.0.17'
 
 # ---- spmd_types surface self-check -------------------------------------------
 # Turns the failure this audit started from into a build failure: every symbol
@@ -829,7 +813,7 @@ from spmd_types import rules
 from spmd_types.checker import typecheck  # noqa: F401
 
 version = md.version("spmd_types")
-assert version == "0.3.2", f"spmd_types {version} != 0.3.2"
+assert version == "0.3.1", f"spmd_types {version} != 0.3.1"
 for name in ("einsum", "ignore", "output", "NdimWithSpmdType"):
     assert hasattr(rules, name), f"spmd_types.rules has no {name}: {sorted(dir(rules))[:20]}"
 for name in (
@@ -895,7 +879,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 #  selects released 0.0.20 once, with [linear, cudnn, viz], and preserves the API checks.
 #
 # =====================================================================
-ARG TORCH_REMAT_SPEC="torch_remat @ git+https://github.com/meta-pytorch/remat.git@6c05e8d8d6895a60dcc02674af0774b28155b5af"
+ARG TORCH_REMAT_SPEC="torch_remat==0.2.3"
 # StoreJob was introduced in monarch 0.7 and is required by this torchstore revision.
 # Stable torchx supplies monarch.job.spmd's specs/Runner imports. It is installed
 # without nightly/dev extras and after all other pip installs in PART 8.5.
@@ -913,7 +897,7 @@ ARG MYPY_SPEC="mypy==2.4.0"
 # Caveat kept explicit: titaninfra's renderers oracle (tests/oracle/
 # *_renderers_oracle.py) was baselined on 0.1.11, so a renderers-sensitive diff
 # in that oracle is expected to be re-baselined once, not treated as a bug.
-ARG RENDERERS_SPEC="renderers==0.3.0"
+ARG RENDERERS_SPEC="renderers==0.1.12"
 # attn-gym 0.0.20 is upstream's pin and the minimum that works: torchtitan tip's
 # models/common/attn_gym.py imports `attn_gym.mla.paged_mla_decode`, and the
 # `attn_gym/mla` package does not exist in 0.0.17 (verified against both
@@ -926,12 +910,12 @@ ARG ATTN_GYM_SPEC="attn-gym[linear,viz]==0.0.21"
 ARG DIST_MOE_SPEC="dist-moe @ git+https://github.com/meta-pytorch/dist_moe.git@285763b5a0e01059a62c96b0990754a60a6ed94a"
 
 # ---- 8.0 [new] the rest of upstream's declared dependency set ------------------
-# Read at torchtitan HEAD 429b33b9, .ci/docker/requirements.txt:
+# Read at TorchTitan v0.5.0, .ci/docker/requirements.txt:
 #   grain: use the TitanInfra 0.2.19 override in PART 5
 #   datasets >= 5.2.0            -> here (was 4.7.0)
 #   pyarrow < 26                 -> global constraint, unchanged
-#   torch_checkpointing == 0.1.1 -> here, unchanged
-#   spmd_types == 0.3.1          -> image ships 0.3.2, see PART 2 (0.2.5 was the bug)
+#   torch_checkpointing == 0.1.2 -> here
+#   spmd_types == 0.3.1          -> image ships 0.3.1, see PART 2 (0.2.5 was the bug)
 # Why datasets moves: upstream raised the floor because "datasets caps fsspec in
 # every release; 5.2.0 is the first to allow fsspec 2026.9.0". 4.7.0 declares
 # fsspec<=2026.2.0, which caps a fleet-wide fsspec, and its huggingface-hub bound
@@ -1001,7 +985,7 @@ RUN mypy --version && python3 -m mypy --version
 # with --no-deps; the final sole-owner assertion remains mandatory.
 RUN python3 -m pip install --no-cache-dir -c /opt/constraints.txt \
     "radon==6.0.1" "grimp==3.17" jinja2 numpy \
-    'openai>=1.108.1' 'prime-pydantic-config>=0.3.0.dev83' tiktoken && \
+    'openai>=1.108.1' 'prime-pydantic-config>=0.3.0.dev83' 'httpx==0.28.1' tiktoken && \
     python3 -m pip install --no-cache-dir --no-deps -c /opt/constraints.txt "${RENDERERS_SPEC}"
 RUN python3 - <<'PY'
 import radon, grimp, renderers
@@ -1163,9 +1147,9 @@ RUN python3 -c "import transformers, tokenizers; assert transformers.__version__
     python3 -c "import importlib.metadata as m; assert m.version('apache-tvm-ffi')=='0.1.12', m.version('apache-tvm-ffi'); assert m.version('tilelang')=='0.1.16', m.version('tilelang'); print('  tvm-ffi 0.1.12 / tilelang 0.1.16 OK')" && \
     python3 -c "import importlib.metadata as m; names={d.metadata['Name'] for d in m.distributions()}; owners=[n for n in ('oss-harmony','openai-harmony') if n in names]; assert owners==['oss-harmony'], owners; print('  oss-harmony is the sole openai_harmony owner')" && \
     python3 -c "import importlib.util; assert importlib.util.find_spec('tokenspeed_mla') is None, 'tokenspeed-mla should be removed'; print('  tokenspeed-mla removed OK')" && \
-    python3 -c "import importlib.metadata as m; v=m.version('spmd_types'); assert v=='0.3.2', v; v=m.version('renderers'); assert v=='0.3.0', v; v=m.version('attn-gym'); assert v=='0.0.21', v; print('  torchtitan pins: spmd_types 0.3.2 / renderers 0.3.0 / attn-gym 0.0.21')" && \
+    python3 -c "import importlib.metadata as m; v=m.version('spmd_types'); assert v=='0.3.1', v; v=m.version('renderers'); assert v=='0.1.12', v; v=m.version('attn-gym'); assert v=='0.0.21', v; print('  torchtitan pins: spmd_types 0.3.1 / renderers 0.1.12 / attn-gym 0.0.21')" && \
     python3 -c "import importlib.metadata as m; v=m.version('datasets'); assert tuple(int(x) for x in v.split('.')[:2]) >= (5,2), v; print(f'  data stack: datasets {v} / grain 0.2.19')" && \
-    python3 -c "import importlib.metadata as m, json; d=json.loads(m.distribution('torch_remat').read_text('direct_url.json')); c=d['vcs_info']['commit_id']; assert c.startswith('6c05e8d8'), c; print('  torch_remat from git', c[:12])" && \
+    python3 -c "import importlib.metadata as m; from torch_remat import SavedTensorInfo; assert m.version('torch-remat')=='0.2.3' and 'region' in SavedTensorInfo.__annotations__" && \
     python3 -c "import torchstore; print('  torchstore OK', torchstore.__file__)" && \
     python3 -c "import reasoning_gym; print('  reasoning_gym OK', reasoning_gym.__version__)" && \
     echo "merged increment layers (PART 8) verified."
@@ -1261,12 +1245,12 @@ check "torchcodec 0.17.0" "import torchcodec; assert torchcodec.__version__.star
 check "transformers 5.25.1" "import transformers; assert transformers.__version__ == '5.25.1', transformers.__version__"
 check "tokenizers 0.23.3" "import tokenizers; assert tokenizers.__version__ == '0.23.3', tokenizers.__version__"
 check "attn-gym 0.0.21" "import importlib.metadata as m; assert m.version('attn-gym')=='0.0.21', m.version('attn-gym')"
-check "renderers 0.3.0 (torchtitan pin)" "import importlib.metadata as m; assert m.version('renderers')=='0.3.0', m.version('renderers')"
-check "spmd_types 0.3.2 + rules submodule" "import importlib.metadata as m, spmd_types; assert m.version('spmd_types')=='0.3.2', m.version('spmd_types'); assert hasattr(spmd_types, 'rules') and hasattr(spmd_types.rules, 'einsum'), 'spmd_types.rules missing'"
+check "renderers 0.1.12 (torchtitan pin)" "import importlib.metadata as m; assert m.version('renderers')=='0.1.12', m.version('renderers')"
+check "spmd_types 0.3.1 + rules submodule" "import importlib.metadata as m, spmd_types; assert m.version('spmd_types')=='0.3.1', m.version('spmd_types'); assert hasattr(spmd_types, 'rules') and hasattr(spmd_types.rules, 'einsum'), 'spmd_types.rules missing'"
 check "datasets 5.2.x (upstream floor)" "import importlib.metadata as m; v=m.version('datasets'); assert tuple(int(x) for x in v.split('.')[:2]) >= (5,2), v"
 check "torch_checkpointing 0.1.2" "import importlib.metadata as m; assert m.version('torch_checkpointing')=='0.1.2', m.version('torch_checkpointing')"
 check "dist-moe import (execution requires SM100+)" "import dist_moe, inspect; assert {'fuse_swiglu','weight_block_size'} <= set(inspect.signature(dist_moe.prepare_block_scaled_weight).parameters)"
-check "torchmonarch 0.7.0" "import importlib.metadata as m; assert m.version('torchmonarch')=='0.7.0', m.version('torchmonarch')"
+check "torchmonarch 0.8.1" "import importlib.metadata as m; assert m.version('torchmonarch')=='0.8.1', m.version('torchmonarch')"
 check "torchstore StoreJob API (stable torchx)" "import importlib.metadata as m; from monarch.job.spmd import StoreJob; import torchstore.spmd as spmd; assert spmd.StoreJob is StoreJob and hasattr(StoreJob, 'from_store'); assert m.packages_distributions()['torchx']==['torchx']"
 check "numpy 2.1.x" "import numpy; assert numpy.__version__.startswith('2.1'), numpy.__version__"
 

@@ -70,3 +70,13 @@ def test_no_silent_offload_in_rl_or_on_cpu_parameters():
         _build_optimizer_config(train, [], model, stage="rl")
     with pytest.raises(ValueError, match=_KEY):
         _build_optimizer_config(train, [], model.model_copy(update={"cpu_offload": True}))
+
+
+def test_torchtitan_05_offload_requires_cuda_not_rocm(monkeypatch):
+    import torch
+
+    model, train = _recipe(0.5)
+    monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda: torch.device("cuda"))
+    monkeypatch.setattr(torch.version, "hip", "simulated")
+    with pytest.raises(ValueError, match="CPU-offloaded Adam moments require CUDA"):
+        _build_optimizer_config(train, [], model)

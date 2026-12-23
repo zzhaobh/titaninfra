@@ -1,7 +1,7 @@
 """TitanInfra GPT-OSS family adapter over upstream torchtitan.models.gpt_oss.
 
 The model implementation, flavors, sharding declarations, and state-dict
-adapter live upstream in torchtitan (commit 429b33b9). TitanInfra keeps only
+adapter live upstream in torchtitan 0.5.0. TitanInfra keeps only
 the family entry point expected by titaninfra.models.load_model_spec and the
 supported parallelism contract for this family.
 

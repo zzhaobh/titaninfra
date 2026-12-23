@@ -83,7 +83,7 @@ import re
 from typing import TYPE_CHECKING, Any
 
 import torch
-from torch.distributed.checkpoint import HuggingFaceStorageReader
+from torchtitan.models.base.state_dict_adapter import StateDictAdapter
 
 if TYPE_CHECKING:
     from .model import DeepSeekV4Model
@@ -165,7 +165,7 @@ _GATE_UP_BY_HF_KEY.update({up: (gate, up, titan) for gate, up, titan in _GATE_UP
 _GATE_UP_BY_TITAN_KEY = {titan: (gate, up, titan) for gate, up, titan in _GATE_UP_SITES}
 
 
-class DeepSeekV4StateDictAdapter:
+class DeepSeekV4StateDictAdapter(StateDictAdapter):
     """Bidirectional HF ↔ titaninfra state_dict adapter for DeepSeek-V4.
 
     Unlike DeepSeek-V3, HF V4 stores routed experts as batched Parameters
@@ -180,8 +180,7 @@ class DeepSeekV4StateDictAdapter:
         model_config: "DeepSeekV4Model.Config",
         hf_assets_path: str | None = None,
     ):
-        self.model_config = model_config
-        self.hf_assets_path = hf_assets_path
+        super().__init__(model_config, hf_assets_path)
         self._to_hf_layer_map = {v: k for k, v in _FROM_HF_LAYER_MAP.items()}
         self._to_hf_global_map = {v: k for k, v in _FROM_HF_GLOBAL_MAP.items()}
         # Hash-routed MoE layers: HF registers e_score_correction_bias ONLY on
@@ -202,22 +201,6 @@ class DeepSeekV4StateDictAdapter:
                 self._hash_layer_ids.add(str(idx))
 
     # ---- from_hf: HF checkpoint → titaninfra state_dict --------------------
-    def get_hf_storage_reader(
-        self,
-        path: str,
-        from_quantized: bool = False,
-        *,
-        thread_count: int | None = None,
-    ):
-        """Storage reader for DCP-loading a HF safetensors checkpoint.
-
-        deepseek_v4 HF weights ship unquantized bf16 here (the make_hf_16b init
-        script), so a plain HuggingFaceStorageReader suffices. (DeepSeek-V3's
-        671B fp8 path uses QuantizedHuggingFaceStorageReader; not needed for the
-        16B-csa init-weight validation.)
-        """
-        return HuggingFaceStorageReader(path)
-
     def from_hf(
         self, hf_state_dict: dict[str, Any], *, is_quantized_layout: bool = False
     ) -> dict[str, Any]:

@@ -150,6 +150,7 @@ from titaninfra.rl.diagnostics.train_metrics import (
     combine_microbatch_scalars,
     sum_token_count,
 )
+from titaninfra.rl.token_counts import single_objective_count
 from titaninfra.rl.types import RolloutGroup
 
 __all__ = [
@@ -991,13 +992,13 @@ def _spread_sparse_row(row: Sequence[Any], *, dp_shard: int) -> Sequence[Any]:
         return row
     # The upstream cost model counts padding attention. Pure padding can
     # therefore occupy a whole replica before any short documents are placed.
-    counts = [int(leaf.loss_token_counts.reshape(-1)[0]) for leaf in row]
+    counts = [int(single_objective_count(leaf.loss_token_counts, "loss_token_counts")) for leaf in row]
     active = [i for i, count in enumerate(counts) if count]
     if len(active) < 2 or active[0] // dp_shard != active[-1] // dp_shard:
         return row
     offset = dp_shard if active[0] < dp_shard else -dp_shard
     empty = row[dp_shard:] if offset > 0 else row[:dp_shard]
-    if any(int(leaf.routing_token_counts.reshape(-1)[0]) for leaf in empty):
+    if any(int(single_objective_count(leaf.routing_token_counts, "routing_token_counts")) for leaf in empty):
         return row  # Unsupervised real inputs are not padding.
     placed = list(row)
     kept = moved = 0
@@ -1323,14 +1324,14 @@ def _default_loss_config(algorithm: Any, *, global_vocab_size: int) -> Any:
             global_vocab_size=global_vocab_size,
         )
     elif isinstance(algorithm, CISPOConfig):
-        from torchtitan.rl.trainer.losses.cispo import CISPOLoss
+        from titaninfra.rl.algorithms.policy_gradient import CISPOLoss
 
         loss = CISPOLoss.Config(
             max_ratio=algorithm.max_ratio,
             global_vocab_size=global_vocab_size,
         )
     elif isinstance(algorithm, IcePopConfig):
-        from torchtitan.rl.trainer.losses.icepop import IcePopLoss
+        from titaninfra.rl.algorithms.policy_gradient import IcePopLoss
 
         loss = IcePopLoss.Config(
             ratio_mask_low=algorithm.ratio_mask_low,
@@ -1338,7 +1339,7 @@ def _default_loss_config(algorithm: Any, *, global_vocab_size: int) -> Any:
             global_vocab_size=global_vocab_size,
         )
     elif isinstance(algorithm, DPPOConfig):
-        from torchtitan.rl.trainer.losses.dppo import DPPOLoss
+        from titaninfra.rl.algorithms.policy_gradient import DPPOLoss
 
         loss = DPPOLoss.Config(
             divergence_threshold=algorithm.divergence_threshold,
@@ -1584,7 +1585,6 @@ def _default_engine_factory(
     model-spec path (no root Trainer, no dataloader, no external RL
     framework/TorchStore)."""
     _validate_rl_vision_training(config.model, config.train)
-    from torchtitan.components.optim.lr_scheduler import LRSchedulersContainer
     from torchtitan.components.optim.optim import Optim
     from torchtitan.config.configs import CommConfig, DebugConfig, PrecisionConfig, TrainingConfig
     from torchtitan.config.validation import validate_model_training_config
@@ -1613,6 +1613,7 @@ def _default_engine_factory(
         install_torch_dist_set_timeout_compat,
     )
     from titaninfra.models.moe_balance import resolve_balance
+    from titaninfra.optimizers.resume import LRSchedulersContainer
     from titaninfra.profiling import build_profiler_config
     from titaninfra.utils.optim_load_compat import (
         install_preserve_state_dtype_on_load_compat,
@@ -1899,8 +1900,6 @@ def _default_batcher_factory(**kwargs: Any) -> Any:
         )
     return config.build(
         pad_id=pad_id,
-        num_topk_logprobs=kwargs.pop("num_topk_logprobs", 0),
-        replays_kept_sets=kwargs.pop("replays_kept_sets", False),
         **kwargs,
     )
 
@@ -2448,6 +2447,12 @@ class TrainerService:
                     "the in-process batcher was configured for exactly the "
                     "number of admitted non-degenerate groups"
                 )
+            # Check the replicated batch before reporting counters, old-policy
+            # scoring or any training collective. Keep the original shapes.
+            for name in ("global_loss_token_counts", "global_routing_token_counts"):
+                receipt = getattr(batch, name)
+                if hasattr(receipt, "shape"):
+                    single_objective_count(receipt, name)
             # The packed grid is [group][microbatch][dp_rank]
             # (upstream TrainerStepBatch.microbatch_groups). Each engine rank
             # consumes only its own dp column — the upstream controller slices
@@ -2616,7 +2621,7 @@ class TrainerService:
                 metrics.update(policy_counts(microbatch_groups, include_action=action_enabled))
                 metrics["block_dp_rank"] = dp_rank
             counts = batch.global_loss_token_counts
-            if hasattr(counts, "numel") and counts.flatten()[0].item() == 0:
+            if hasattr(counts, "numel") and counts.item() == 0:
                 raise TrainerStateError("zero supervised tokens: refusing optimizer step; check rollout.message_mask")
             compute_start = time.monotonic()
             capture = (

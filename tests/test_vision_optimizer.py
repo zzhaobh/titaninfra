@@ -99,7 +99,7 @@ def _dcp_view(model, optim):
 @pytest.mark.parametrize("freeze_backbone", [True, False])
 @pytest.mark.parametrize("freeze_connector", [True, False])
 def test_ownership_actual_scheduled_lr_freeze_and_grain_contract(nested, freeze_backbone, freeze_connector):
-    from torchtitan.components.optim import LRSchedulersContainer
+    from titaninfra.optimizers.resume import LRSchedulersContainer
 
     model, spec = _parts(nested)
     cfg = recipe(
@@ -200,7 +200,7 @@ def test_no_loop_overrides_still_records_per_parameter_rates():
 def test_vision_adamw_dcp_next_update_matches_and_changed_freeze_is_rejected(
     nested, freeze_backbone, freeze_connector, tmp_path
 ):
-    from torchtitan.components.optim import LRSchedulersContainer
+    from titaninfra.optimizers.resume import LRSchedulersContainer
 
     model, spec = _parts(nested)
     torch.manual_seed(700 + int(nested) * 10 + int(freeze_backbone) * 2 + int(freeze_connector))
@@ -280,9 +280,8 @@ def test_vision_adamw_dcp_next_update_matches_and_changed_freeze_is_rejected(
 
 @pytest.mark.parametrize("change", ["connector", "shared"])
 def test_full_rejects_lr_only_drift_before_load(tmp_path, monkeypatch, change):
-    from torchtitan.components.optim import LRSchedulersContainer
-
     from titaninfra.checkpointing import grain
+    from titaninfra.optimizers.resume import LRSchedulersContainer
 
     # Disk inventory and history are outside this schedule-only test.
     monkeypatch.setattr(grain.Selection, "verify", lambda *_: None)

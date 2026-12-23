@@ -1,5 +1,7 @@
 # 昇腾 NPU 平台部署指南（实验性）
 
+> 这是独立的 Ascend 历史验证环境，所用引擎和补丁只用于复现该次测试。当前通用训练基线为 [TorchTitan v0.5.0](../../README.zh-CN.md#elastic-grain)，尚未在这里验证。
+
 本指南使用一台 Linux x86_64 主机上的两张昇腾 NPU 卡，以 BF16 和 FSDP 训练
 `kimi_k2_7/debugmodel` 两步。[示例](../assets/ascend/smoke.py)在本地生成分词器和
 64 条合成文本，用随机初始化的 36,651,776 个参数进行训练，无需下载模型权重。

@@ -36,7 +36,7 @@ class ResolutionPolicy(BaseModel):
         return self
 
 
-class PackStrategy(str, Enum):
+class PackStrategy(str, Enum):  # noqa: UP042 - Preserve the public str() representation.
     """Pack strategy configuration and behavior."""
 
     NO_PACK = "no_pack"
@@ -58,7 +58,7 @@ class StreamConfig(BaseModel):
 
     model_config = {"arbitrary_types_allowed": True}
 
-    local: str = Field(description="Grain 本地数据源路径；指定 remote 时为独立可写缓存目录")
+    local: str = Field(description="Local data or a dedicated writable cache for a remote Grain source.")
     remote: str | None = Field(default=None, description="Grain 远程数据源路径")
     split: str | None = Field(default=None, description="数据集分片名称")
     cache_limit: str | None = Field(
@@ -95,7 +95,7 @@ class StreamConfig(BaseModel):
     family: str | None = Field(
         default=None,
         description=(
-            "模型家族名（如 'qwen3' / 'llama3' / 'gemma4'）。\n"
+            "数据编码家族名（如 Kimi-VL 的 'kimi_vl'），区别于模型注册名。\n"
             "决定 SFT pipeline 路由到哪一个 segment encoder（titaninfra/data/sft/encoders/）。\n"
             "None 时回退到 tokenizer_name。两者都为 None 时 fail-loud。"
         ),
@@ -209,7 +209,7 @@ class StreamConfig(BaseModel):
     )
     choose: int | None = Field(
         default=None, gt=0,
-        description="精确样本数（与 proportion/repeat 互斥）",
+        description="Grain record quota. For in_memory, a sampling weight requiring explicit steps.",
     )
 
     stream_id: str | None = Field(
@@ -471,6 +471,13 @@ def validate_scheduling_combination(
     if mixing == "none":
         mixing = "proportion"
 
+    if train_config.data_backend == "in_memory" and mixing != "repeat":
+        if "steps" not in train_config.model_fields_set:
+            raise ValueError(
+                "data_backend='in_memory' needs explicit steps for weighted draws "
+                "(proportion or choose). Use Grain on a supported model for exact record quotas."
+            )
+        return
     if mixing in ("choose", "repeat"):
         return
 

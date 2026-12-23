@@ -2,7 +2,9 @@
 
 [简体中文](../zh-CN/data.md) · [README](../../README.md) · [Message system specification](message-system.md)
 
-`TrainConfig.data_backend` defaults to `"grain"`, the only supported backend. Read JSONL, Parquet or Lance records directly, or export a RecordV1 bundle for repeatable snapshots.
+Both input paths use TorchTitan for training. For the [Kimi-VL tutorial](training.md), set `TrainConfig.data_backend="in_memory"`. Each rank tokenizes and packs the input in host memory before sampling rows. Size the dataset for the combined memory of all local ranks. Older configurations using `"torchtitan"` select this same path. In this mode `proportion` and `choose` are relative sampling weights and require explicit `steps`. Use `repeat` to derive the horizon from packed rows.
+
+The default `"grain"` schedules indexed records by token budget on [supported training layouts](training.md#grain-dcp). The record tools below can also inspect Kimi-VL inputs independently. Converting a dataset to RecordV1 does not enable Grain training for a new model.
 
 ## End-to-end flow
 
@@ -21,34 +23,38 @@ python -m titaninfra.data.grain_cli convert "$src" "$out/chat.parquet" --stream-
 python -m titaninfra.data.grain_cli inspect "$out/chat.parquet" --baseline "$src" --baseline-stream-id messages
 ```
 
-Use the training split for the streams below. Pass `[text]` for Pretrain, `[chat]` for SFT or both for CPT to `Trainer`. With `proportion`, set `steps` explicitly. See the [complete CPT recipe](../../examples/api_tour.py).
+For [Kimi-VL-A3B (16B MoE)](kimi-vl-5d.md), start with two small training files. Use a `text` column for pretraining and a `messages` column for SFT. The AIME fixture above checks record structure only. Its reasoning blocks require a different encoder. For this example use plain user and assistant text as shown below.
 
 ```python
 from titaninfra import StreamConfig
 
-root = "tests/fixtures/datasets/aime"
-text = StreamConfig(local=f"{root}/pretrain/train/aime.jsonl", stream_id="text",
-                    data_type="text", add_bos_eos=False, proportion=0.7)
-chat = StreamConfig(local=f"{root}/sft/train/aime.jsonl", stream_id="messages",
-                    data_type="messages", pack_strategy="full_sample", proportion=0.3)
+# For CPT, change both proportions together and set an explicit step count.
+text = StreamConfig(
+    local="/data/text.jsonl", stream_id="text", data_type="text",
+    family="kimi_vl", tokenizer_name="kimi_vl", add_bos_eos=False,
+    pack_strategy="hard_truncate", proportion=0.7,
+)
+chat = StreamConfig(
+    local="/data/chat.jsonl", stream_id="messages", data_type="messages",
+    family="kimi_vl", tokenizer_name="kimi_vl", sft_mask_mode="manual",
+    pack_strategy="full_sample", add_bos_eos=False, proportion=0.3,
+)
 streams = [text, chat]
 ```
 
-The public Grain `Trainer` supports registered dense Qwen3 and Qwen2.5 models with Flex attention and world data parallelism (PP=1, no MTP), for text and image-free messages. Set a local `TrainConfig.tokenizer_path`. Omit stream `family` and `tokenizer_name` to inherit the model family. Messages require a chat template. Budget for whole conversations with their supervision masks: `global_batch_size × seq_len` counts shifted inputs, while the loss denominator counts valid labels. Check [packing and final batches](#elastic-grain-final-batches) before training.
+The loader samples packed rows with probabilities 0.7 and 0.3. For one stream, set its proportion to 1.0. Check lengths after changing the tokenizer or packing strategy. The loss denominator counts valid labels, while the input budget counts shifted positions.
 
-Two-rank Qwen3-30B-A3B text pretraining uses `hard_truncate`, explicit positive `steps` and `exact` + `cycle`. For [experimental CP message SFT](training.md#grain-cp-sft), supply one complete local RecordV1 bundle. The training guide lists the supported model, layout and budget combinations.
-
-For Qwen2.5, use `qwen2_5/7B-Instruct_titaninfra` or `qwen2_5/32B-Instruct_titaninfra` and point `tokenizer_path` to the matching local `qwen2_5` tokenizer. Omit `split` for a single file. With `add_bos_eos=True` and no BOS, `text` adds EOS once per document, never at internal cuts. Limit `messages` to text-only ChatML conversations.
+These are input definitions. Use the [Kimi-VL guide](kimi-vl-5d.md) for training and the five parallel dimensions. Grain can check Kimi data on CPU. Its full-model `Trainer` has separate [model and mesh requirements](training.md#grain-cp-sft). Registered dense Qwen3 and Qwen2.5 models support text and image-free messages with Flex, world DP, PP=1 and no MTP. The experimental CP message path requires a complete local RecordV1 bundle.
 
 ## Pretrain text input
 
-A JSONL text record contains a `text` field by default:
+Save this line in `/data/text.jsonl`. The reader looks for `text` by default.
 
 ```json
 {"text": "Language models learn statistical structure from data."}
 ```
 
-This example uses `add_bos_eos=False` to omit both markers. When enabled, the Qwen3 fixture adds only EOS because it defines no BOS.
+Use `add_bos_eos=False` to count raw Kimi text. Before enabling the option, check that the tokenizer defines both markers and repeat the token count.
 
 ## SFT message input
 
@@ -56,25 +62,10 @@ This example uses `add_bos_eos=False` to omit both markers. When enabled, the Qw
 by native family encoders, loss masks, history policy, exact token statistics,
 and packing—not only the text displayed in a chat UI.
 
-Messages use rich blocks rather than forcing all content into a single string:
+Save the next line as `/data/chat.jsonl`. Each conversation occupies one line.
 
-```json
-{
-  "system": "You are a helpful assistant.",
-  "messages": [
-    {
-      "role": "user",
-      "blocks": [{"type": "text", "text": "Solve 2+2."}]
-    },
-    {
-      "role": "assistant",
-      "blocks": [
-        {"type": "thinking", "text": "I should add the numbers."},
-        {"type": "text", "text": "4"}
-      ]
-    }
-  ]
-}
+```jsonl
+{"messages":[{"role":"user","blocks":[{"type":"text","text":"2+2?"}]},{"role":"assistant","blocks":[{"type":"text","text":"4"}]}]}
 ```
 
 ### Message system schema
@@ -127,28 +118,26 @@ A complete tool-loop record therefore looks like:
 
 ### Loss weights and history
 
-The native training path applies loss policy in two stages:
+For `in_memory` training, keep the assistant weight at 1 for a supervised reply or 0 to mask it. The ordinary cross-entropy path reads shifted labels. Masked positions use `-100`. The loader rejects any remaining label whose effective weight differs from 1. Stream sampling probabilities such as 0.7 and 0.3 are independent of these token weights.
+
+The encoder applies the selected policy before packing.
 
 - **`sft_mask_mode="auto"` (default):** assistant messages have weight 1 and
   other roles have weight 0. An explicit message `weight: 0` is always
   respected. Non-zero custom assistant weights are normalized back to 1.
-- **`sft_mask_mode="manual"`:** per-message weights pass through unchanged, so
-  continuous values such as `0.5` can scale a message's contribution.
+- **`sft_mask_mode="manual"`:** the encoder preserves message weights. See the [encoder-only check](api.md#to_ir_messages) for fractional weights.
 - **`loss_config.type_overrides`:** family encoders can scale specific block
   types, such as thinking or tool-call segments. Support is family-specific;
   it is not a universal multiplier for every block.
 
-For Grain `qwen3` assistant messages, prefer `blocks`. Legacy `content` lists accept only `text` and `thinking`.
-Grain parses them as `blocks` if they contain thinking or explicit block weights. Supply only one of `content` and `blocks` per message.
-`loss_config.type_overrides.thinking=0.5` halves the loss weight of thinking content only. Set `weight=0` on a block to mask it.
-Qwen3 merges all `text` blocks in a reply, so their effective weights must match.
+Use either `content` or `blocks` on each message. For `kimi_vl` use only text blocks. Other families have their own constraints. Qwen3 merges the text blocks of a reply and requires equal effective text weights.
 
 For multi-turn plain text with Grain `kimi_vl`, set `message_mask.history_scope` to `all_assistant`,
 `last_user_turn` or `last_assistant`. All turns stay in context. Each selected answer and its `<|im_end|>`
 inherit the assistant message weight, including zero. Prompts and excluded turns have label `-100`.
 This path requires unit text block multipliers and rejects tools and thinking.
 
-For `inkling2_loop` and single-turn Grain Kimi, `StreamConfig.message_mask` selects manual supervision.
+For Grain data processing with `inkling2_loop` and single-turn Kimi, `StreamConfig.message_mask` selects manual supervision.
 Multiply the assistant message weight once by the first available value: explicit `block.weight` (including zero),
 sample `loss_config.type_overrides`, stream `message_mask.type_overrides`, or 1. Explicit weights are in [0, 1];
 type multipliers may exceed 1 within the finite float32 range. Stops inherit the message weight. Inputs and tool
@@ -173,19 +162,26 @@ block exists, the historical region is dropped.
 
 ### Validation and direct use
 
+Review `tokenization_moonshot.py` before loading the local Kimi-VL-A3B-Thinking tokenizer. Keep it together with its matching `tokenizer_config.json` and `tiktoken.model`. Read one plain conversation from the file above and check that the reply has labels.
+
 ```python
 import json
 from titaninfra.data.schema import decode_sample
 from titaninfra.data.sft.dispatch import tokenize_sample
-from transformers import AutoTokenizer
+from titaninfra.data.sft_utils import load_tokenizer
 
-raw = open("/data/raw/one_sft_record.json").read()
-decode_sample(raw)  # schema validation
-encoded = tokenize_sample(
-    json.loads(raw),
-    tokenizer=AutoTokenizer.from_pretrained("/models/Qwen3-8B"),
-    family="qwen3",
+with open("/data/chat.jsonl", encoding="utf-8") as source:
+    raw = next(source)
+decode_sample(raw)
+# Change the tokenizer and encoder family together when switching models.
+tokenizer = load_tokenizer(
+    "/models/Kimi-VL-A3B-Thinking", local_files_only=True, trust_remote_code=True,
 )
+encoded = tokenize_sample(json.loads(raw), tokenizer, family="kimi_vl", sft_mask_mode="manual")
+valid = [i for i, label in enumerate(encoded.labels) if label != -100]
+assert valid and len(valid) < len(encoded.labels)
+assert encoded.loss_weights is None  # This plain reply uses binary supervision.
+print(len(encoded.input_ids), len(valid))
 ```
 
 Invalid tool ID pairing, unsupported block shapes, and empty assistant content
@@ -194,7 +190,7 @@ is sample-wide: `mode` controls the reasoning branch; `effort` is honored by
 GPT-OSS, while other families warn and ignore it.
 
 
-Native families include `qwen3`, `qwen2_5`, `llama3`, `deepseek_v3`, `deepseek_v4`, `gpt_oss`, and `gemma4`. The encoder determines protocol markers, assistant loss, thinking/tool blocks, and family-specific rendering; production training does not render messages with a Jinja fallback.
+Native families include `kimi_vl`, `qwen3`, `qwen2_5`, `llama3`, `deepseek_v3`, `deepseek_v4`, `gpt_oss`, and `gemma4`. The encoder determines protocol markers, assistant loss, thinking/tool blocks, and family-specific rendering; production training does not render messages with a Jinja fallback.
 
 Tool samples place `tools` at the sample top level. `tool_use.id` pairs with `tool_result.tool_use_id`. Optional `loss_config.type_overrides` can rescale or suppress block-type losses.
 
@@ -203,11 +199,11 @@ Tool samples place `tools` at the sample top level. `tool_use.id` pairs with `to
 Use `grain_cli` or `grain_records` for `.jsonl`, `.parquet`, `.lance` and complete bundle directories. A bundle contains `manifest.json` and `payload/data.{jsonl,parquet,lance}`. Point `local` at the directory. For example, export a conversation dataset into a new directory and compare ordered content and source identity:
 
 ```bash
-python -m titaninfra.data.grain_cli convert chat.jsonl chat-bundle --dst-format parquet --check-messages --stream-id chat
-python -m titaninfra.data.grain_cli inspect chat-bundle --stats --baseline chat.jsonl --baseline-stream-id chat
+python -m titaninfra.data.grain_cli convert /data/chat.jsonl chat-bundle --dst-format parquet --stream-id chat
+python -m titaninfra.data.grain_cli inspect chat-bundle --stats --baseline /data/chat.jsonl --baseline-stream-id chat
 ```
 
-Optional `name` and `tokenization={"name": "qwen3"}` labels do not bind a tokenizer fingerprint. Training uses the local tokenizer assets.
+Optional `name` and `tokenization={"name": "kimi_vl"}` labels do not bind a tokenizer fingerprint. Training uses the local tokenizer assets.
 
 ### Two-layer packing
 
@@ -232,9 +228,11 @@ Downloadable tokenizer assets are not tracked in the public branch. Bootstrap th
 
 ```bash
 python tests/fixtures/tokenizers/download_all.py
-# Or selected families:
-python tests/fixtures/tokenizers/download_all.py qwen3 qwen2_5
+# Or download just the Instruct tokenizer fixture:
+python tests/fixtures/tokenizers/download_all.py kimi_vl
 ```
+
+The `kimi_vl` fixture pins **Instruct** for tests. The [training tutorial](training.md) uses the **Thinking** checkpoint. Use the tokenizer from the snapshot you train or evaluate, even when both use the `kimi_vl` encoder.
 
 `HF_ENDPOINT` can override the download endpoint. Some upstream repositories require access approval or may be unavailable; those external fixtures are an integration-test prerequisite, not bundled model weights. Small synthetic datasets needed by unit tests remain under `tests/fixtures/`.
 
@@ -242,13 +240,13 @@ python tests/fixtures/tokenizers/download_all.py qwen3 qwen2_5
 
 Grain Trainer uses the local tokenizer’s `pad_token_id` for training, validation and dummy rows, falling back to 0 when absent.
 
-The AIME example below enables `add_bos_eos=True` for Qwen3 text. Each document ends with one EOS (a valid `eos_token_id` is required) and starts with one BOS if the tokenizer defines it. Neither `hard_truncate` nor `sentence_boundary` adds markers at internal cuts. Set `add_bos_eos=False` to omit both.
+The Kimi token counter requires both BOS and EOS when markers are enabled. Use `--no-bos-eos` for the raw text stream above. A cut inside one document does not create another document boundary.
 
 `shuffle_seed` is independent of the training `seed` and controls packed-row mixing even with `shuffle=False`. For finite `choose` and `repeat`, the Grain Trainer probes the raw text or messages once per snapshot and recipe. Rank zero atomically publishes `<resolved dump_folder>/grain-metadata/<key>.jsonl` on a single-writer POSIX filesystem. Keep this private directory separate from sources, media and remote file caches. The transcript contains occurrence and business IDs, lengths, label counts, cuts, digests and exclusion reasons. Each descriptor is limited to 16 MiB.
 
 Startup and restore verify source integrity and replay selection and packing in full, retaining compact descriptors in memory. A hit skips corpus tokenization; each rank still encodes its assigned records and checks them against the plan. Snapshot, tokenizer, processing code, stream settings, sequence length or shuffle changes can cause a miss. A missing file rebuilds automatically. For a corrupt file, stop the job, check storage and move the affected JSONL aside before retrying. I/O failures stop planning. The cache is disposable and independent of DCP, DP size and workers. Explicit-step streaming and validation use independent bounded reads without sidecars.
 
-The experimental planner reads local JSONL, Parquet and Lance. JSONL is for plain-text contexts only; multimodal streams with `resolution_policy` must use Parquet or Lance binary columns (`images` as binary or `media.media_bytes` as binary, and binary `source.type="bytes"` image blocks in `messages`). JSONL rows containing multimodal media are rejected with a readable error before decoding. The [Mini read-only check](training.md#inkling-2-mini) accepts multimodal messages in Parquet or Lance. This exception covers neither arbitrary raw image bytes nor multimodal Trainer runs. Use Python 3.11+ with `grain==0.2.19`. For replay, keep the source snapshot, tokenizer and media available. For a remote source, use a separate writable cache.
+The experimental planner reads local JSONL, Parquet and Lance. JSONL is for plain-text contexts only; multimodal streams with `resolution_policy` must use Parquet or Lance binary columns (`images` as binary or `media.media_bytes` as binary, and binary `source.type="bytes"` image blocks in `messages`). JSONL rows containing multimodal media are rejected with a readable error before decoding. The [Mini read-only check](training.md#inkling-2-mini) accepts multimodal messages in Parquet or Lance. This exception covers neither arbitrary raw image bytes nor multimodal Trainer runs. Use Python 3.12+ with `grain==0.2.19`. For replay, keep the source snapshot, tokenizer and media available. For a remote source, use a separate writable cache.
 
 Follow the [separate installation](../../README.md#elastic-grain). Point `local` at one `.jsonl` or `.parquet` file, a flat directory of one such format or one `.lance` table; optional `split` names one child. `text_key` selects a string, `messages_key` a JSON string or list of structs with `role`; preserve optional `id`, `system` and `tools`. The Lance adapter handles `text_segments`, `image_positions` and `images` or `image_refs`; [Trainer](training.md#grain-dcp) is text and messages only, without images or `resolution_policy`. For remote input use `remote` with ambient credentials and a separate writable `local` cache (`cache_limit` defaults to 1 GiB). Retain files and Lance versions; fix snapshot drift or read errors before retrying.
 
@@ -256,7 +254,7 @@ Follow the [separate installation](../../README.md#elastic-grain). Point `local`
 
 [Thinking-2506](https://huggingface.co/moonshotai/Kimi-VL-A3B-Thinking-2506/tree/aa1730989e7558695b44ee493623e03bd325a994) Single-turn Grain messages use explicit `family="kimi_vl_thinking_2506"`, `full_sample` and `manual`. Supply optional assistant `thinking` then `text`. `thinking_scale` applies to reasoning including `◁think▷…◁/think▷`; answer and stop have weight 1. At zero scale the reasoning and markers stay in the input but are excluded from labels and the loss denominator. Omit `resolution_policy` for text.
 
-Single-turn `manual`: multiply assistant message weight (default 1) by each explicit block weight. Reasoning including markers defaults to `thinking_scale`, text to 1. `<|im_end|>` inherits the message weight. Use weights in [0,1] and stable token boundaries between different weights. Zero weights, prompts and images are excluded from the denominator.
+For the separate Thinking-2506 Grain data check, keep fractional weights out of `in_memory` training. In single-turn `manual` mode, multiply assistant message weight (default 1) by each explicit block weight. Reasoning including markers defaults to `thinking_scale`, text to 1. `<|im_end|>` inherits the message weight. Use weights in [0,1] and stable token boundaries between different weights. Zero weights, prompts and images are excluded from the denominator.
 
 For Kimi-VL text-only conversations in the lower-level Grain pipeline, `pack_strategy="full_sample"` with `truncate_at_last_segment=False` accepts up to `seq_len + 1` tokens per complete conversation. The last token serves only as a prediction target. With `seq_len=4096`, shifting 4097 tokens yields 4096 inputs.
 
@@ -276,30 +274,26 @@ KIMI_VL_TOKENIZER_DIR=/path/to/Kimi-VL-A3B-Thinking-2506 HF_HUB_OFFLINE=1 CUDA_V
 
 ### Elastic Grain JSONL
 
-Qwen3 training and validation streams can omit `tokenizer_name` and `family`. The model family supplies the short name; `tokenizer_path` supplies the assets. All four spellings share one identity for new runs. Resume also recognizes older plans with an omitted `family` when the recomputed stream fingerprints match in order.
-
-Run this in the Grain environment from the repository root to configure two alternative streams. The default `text` field holds a string. The default `messages` field accepts a structured list of messages with `role` directly.
+For a finite data check, replace the proportions with `repeat=1.0` on both streams. These definitions select the same two files as before. Use explicit Kimi identifiers for reproducible token counts.
 
 ```python
 from titaninfra import StreamConfig
 
 pretrain = StreamConfig(
-    local="tests/fixtures/datasets/aime/pretrain/train/aime.jsonl",
-    stream_id="aime_text",
-    data_type="text",
-    add_bos_eos=True,
+    local="/data/text.jsonl", stream_id="text", family="kimi_vl", tokenizer_name="kimi_vl",
+    data_type="text", pack_strategy="hard_truncate", add_bos_eos=False,
     repeat=1.0,
 )
 sft = StreamConfig(
-    local="tests/fixtures/datasets/aime/sft/train/aime.jsonl",
-    stream_id="aime_sft",
-    data_type="messages",
+    local="/data/chat.jsonl", stream_id="messages",
+    family="kimi_vl", tokenizer_name="kimi_vl", sft_mask_mode="manual",
+    data_type="messages", add_bos_eos=False,
     pack_strategy="full_sample",
     repeat=1.0,
 )
 ```
 
-In the Qwen3 example below, set `data_backend="grain"` (the default) and a local `tokenizer_path` in `TrainConfig`. Pass either `[pretrain]` or `[sft]` to `Trainer`. The snippet only constructs streams. With `repeat=1.0`, omit `steps`. Check `seq_len`, the per-step input token budget and [final batches](#elastic-grain-final-batches) against actual tokenization and packing. The default `strict` policy requires an aligned final batch. Recalculate the budget for the full split before reusing the nine-conversation recipe below.
+On a supported Grain training profile, omit `steps` for finite quotas. Check `seq_len`, the input budget and [final batches](#elastic-grain-final-batches) after packing. The default `strict` policy requires an aligned final batch under `exact`.
 
 - **Local, read-only input:** Omit `remote`. Use one `.jsonl` file or a flat directory containing only `.jsonl` files, read in filename order. For example, `local="tests/fixtures/datasets/aime/sft", split="train"` selects the training directory. Remote caching supports only Parquet and Lance.
 - **Open and restore:** Each scan validates every line and rebuilds an in-memory index of 64-bit byte offsets per file, bound to its size and SHA-256. Reads check for snapshot drift before and after I/O. Nothing is written beside the source. Each line must be one UTF-8 JSON object, at most 16 MiB including its line ending. Blank lines, duplicate keys at any depth, nonfinite numbers and decimals that cannot round-trip through Python float fail validation. The source allows up to 65,536 distinct top-level keys.
@@ -307,7 +301,7 @@ In the Qwen3 example below, set `data_backend="grain"` (the default) and a local
 
 ### RecordV1
 
-[Grain CPT](../../examples/api_tour.py) reads JSONL and Parquet directly. Optional `convert_records(text, messages, output)` uses `read`, `write`, `convert` and `inspect` to export and compare two [RecordV1 bundles](#recordv1). Use new destinations under an existing parent. `name` and `tokenization.name` are optional; the library manages digests. The stream IDs are `text` and `messages`. Export fails on a content or identity mismatch against the original stream. To use the bundles, change only each `local` to the full `text.parquet` or `messages.jsonl` directory, respectively.
+Use `read`, `write`, `convert` and `inspect` to check the two streams before CPT. Preserve their IDs (`text` and `messages`), choose new destinations under an existing directory and compare both content and identity. Point `local` at each complete bundle after conversion.
 
 [Static math tasks](rl.md#recordv1-rl)
 
@@ -340,7 +334,7 @@ For `m.encoding == "native"`, training-compatible fields are available via `Inde
 
 For local Grain text or messages, point `StreamConfig.local` at the entire bundle. Training, validation and resume inherit omitted `stream_id` and `split` from the manifest. Explicit values must match. IDs must be unique within each group, even for different directories. `convert` defaults to `"default"`; assign distinct IDs when converting multiple streams. Raw files still default to the local basename. Opening verifies ordered records in batches.
 
-`read`, `write`, `convert` and `inspect` accept optional `name="demo"` and `tokenization={"name": "Qwen/Qwen3-8B"}` (CLI: `--name demo --tokenization Qwen/Qwen3-8B`). Each nonblank label overrides just that field. Views and reports are temporary; writes inherit labels into the new bundle. Raw inputs and older bundles may omit both. Conversion never guesses a tokenizer. Edit these top-level `manifest.json` labels and reopen the directory; no hashes need updating. Labels leave identity, comparisons and same-named payload fields intact.
+`read`, `write`, `convert` and `inspect` accept optional `name="demo"` and `tokenization={"name": "moonshotai/Kimi-VL-A3B-Thinking"}` (CLI: `--name demo --tokenization moonshotai/Kimi-VL-A3B-Thinking`). Each nonblank label overrides just that field. Views and reports are temporary; writes inherit labels into the new bundle. Raw inputs and older bundles may omit both. Conversion never guesses a tokenizer. Edit these top-level `manifest.json` labels and reopen the directory; no hashes need updating. Labels leave identity, comparisons and same-named payload fields intact.
 
 #### SFT adapters
 
@@ -358,7 +352,7 @@ python -m titaninfra.data.grain_cli inspect "$work/chat.parquet" --stats
 - `qa`: `question`/`input`/`prompt`/`instruction` and `answer`/`response`/`output`/`solution`. `qa-system` can prepend `system`/`context`/`system_prompt`.
 - `sharegpt`: `conversations` with `from`/`value` (`human` → `user`, `gpt` → `assistant`). `sharegpt-alt` also accepts `role`/`content` pairs.
 - `freetext`: `Speaker: text` paragraphs in `content`. Adjacent turns of the same role merge.
-- `openai-thinking`: `messages` with `role` and string `content`. Original turns go to `source_messages`. If present, one leading `<think>…</think>` must precede a nonempty answer. The adapter splits reasoning and answer into blocks. Existing `loss_config.type_overrides` win by key over the default thinking multiplier of `0.5`. Here the explicit zero masks reasoning; use a compatible manual encoder to honor the assistant weight of `0.75`.
+- `openai-thinking`: `messages` with `role` and string `content`. Original turns go to `source_messages`. If present, one leading `<think>…</think>` must precede a nonempty answer. The adapter splits reasoning and answer into blocks. Existing `loss_config.type_overrides` win by key over the default thinking multiplier of `0.5`. The zero masks reasoning. The 0.75 weight illustrates format preservation only. Keep this record out of the ordinary Kimi-VL training stream.
 
 ShareGPT and OpenAI preserve turn weights in [0, 1]. Top-level `weight`, invalid loss settings, malformed turns and field conflicts (`source_messages` for OpenAI, `messages` otherwise) fail the command. Existing destinations are never overwritten.
 
@@ -396,7 +390,7 @@ The source snapshot and `ultradata/math-dialogue-v1` define the normalized origi
 
 Use `prepare_fsb.py` below for raw JSONL with string `messages[].content`. If the messages already contain normalized `blocks`, convert the JSONL directly with `python -m titaninfra.data.grain_cli convert /data/blocks.jsonl /data/fsb.parquet --stream-id fsb`. Choose one path and write to a new bundle directory.
 
-Grain checks raw JSONL precision and line length. The raw snapshot and `fsb-v1-think/normalize-v1` determine a distinct normalized identity shared across independent exports to all three formats. Keep `thinking` blocks and use a compatible encoder such as the original Qwen3 recipe. For single-turn user/assistant FSB, select `family="kimi_vl_thinking_2506"` in Grain and retain the thinking block.
+Grain validates JSONL number precision and line length. The source snapshot and `fsb-v1-think/normalize-v1` determine normalized identity. Use the same source for comparisons across formats. For single-turn user/assistant FSB with reasoning blocks, preserve the blocks and select the separate `kimi_vl_thinking_2506` processor with its own tokenizer.
 
 From the checkout root, normalize raw UTF-8 JSONL into a new bundle. Each message in `messages` needs only `role` and string `content` (system/user/assistant); include a user prompt and end with assistant answer text. The script strips known foreign markers, splits leading assistant `<think>...</think>` from the answer and retains top-level fields. Errors identify stream and zero-based row. Use lossless conversion below for existing blocks.
 
@@ -405,33 +399,32 @@ python scripts/data/prepare_fsb.py --input /data/fsb_v1_think.jsonl --output /da
 python -m titaninfra.data.grain_cli inspect /data/fsb.parquet --stats
 ```
 
-Pass the whole bundle directory (`.parquet`, `.jsonl` or `.lance`) to the dense Qwen3-8B SFT example. `Trainer` inherits `stream_id` and `split` from the manifest and rejects explicit conflicts. Plain files retain `instruction-messages`. Allow space for temporary normalized JSONL. Use local HF weights and tokenizer assets and a fresh output directory. This recipe is separate from the 30B-A3B MoE task (EP=8, CP=2).
-
-```bash
-torchrun --standalone --nproc-per-node=8 examples/sft.py --data /data/fsb.parquet --model-dir /models/Qwen3-8B --output /outputs/fsb-8b
-```
-
-Check packing before training: with the default `exact`, `repeat=3`, `full_sample` and `strict` require complete conversations (check tokenized lengths against `seq_len=8192`) and exactly `8192 × DP` real shifted inputs per update (65536 here). A packed row crossing an update boundary or an incomplete tail fails preflight. A small prepared bundle may not align.
+Allow room for temporary normalized JSONL. Read the whole bundle directory so the manifest supplies `stream_id` and `split`. Check the accepted and excluded counts with the Thinking-2506 command below, substituting `/data/fsb.parquet` for the input. Skip this path for plain text without reasoning blocks.
 
 #### Grain document token counts
 
 `inspect --stats` counts raw structure. These commands scan local JSONL, Parquet, Lance or complete bundles through native Grain document processing. Use `--trust-local-code` only with audited Kimi tokenizer files.
 
 ```bash
+# Keep the text marker policy aligned with add_bos_eos=False.
+tok=/models/Kimi-VL-A3B-Thinking
+python -m titaninfra.data.grain_token_stats /data/text.jsonl --family kimi_vl \
+  --tokenizer "$tok" --trust-local-code --seq-len 4096 --no-bos-eos
+# When changing seq_len, check the exclusion reasons for complete replies.
+python -m titaninfra.data.grain_token_stats /data/chat.jsonl --family kimi_vl \
+  --tokenizer "$tok" --trust-local-code --seq-len 4096 --data-type messages --sft-mask-mode manual
+# Optional reasoning and vision checks require their own assets.
 python -m titaninfra.data.grain_token_stats /data/chat.parquet --data-type messages --family kimi_vl_thinking_2506 --tokenizer /models/Kimi-VL-A3B-Thinking-2506 --trust-local-code --seq-len 4096 --message-mask '{"history_scope":"all_assistant","type_overrides":{}}'
-python -m titaninfra.data.grain_token_stats /data/text.jsonl --family qwen2_5 --tokenizer /models/Qwen2.5-Instruct --seq-len 32768
-python -m titaninfra.data.grain_token_stats /data/chat.jsonl --data-type messages --family qwen2_5 --tokenizer /models/Qwen2.5-Instruct --seq-len 32768
-python -m titaninfra.data.grain_token_stats /data/text.jsonl --family qwen3 --tokenizer /models/Qwen3-8B --seq-len 4096 --no-bos-eos
 python -m titaninfra.data.grain_token_stats /data/chat.jsonl --family inkling2_loop --tokenizer /models/Mini --seq-len 4096 --data-type messages --vision
 ```
 
-Qwen2.5 text statistics (default or `--data-type text`) add BOS only when defined and append one EOS per document, even across packed rows. `--no-bos-eos` counts raw text. This is a data-processing option. For `--data-type messages` (`full_sample`), use plain ChatML system, user and assistant text only. Structured thinking, tool calls and media are unsupported.
+For Kimi-VL Thinking, reuse the same tokenizer directory for both commands. After changing `--seq-len`, inspect `reasons` for conversations that no longer fit. The last two commands are optional and use different models and inputs.
 
 Mini (`--family inkling2_loop`) adds no BOS and one EOS (200006) per text document. `--no-bos-eos` counts raw text. For text chat use `--data-type messages`; add `--vision` for mixed image and text chats with the `vision-sft` resolution policy. Only this mode reports `images` and `image_tokens` (image placeholders). Pre-shift label counts differ from shifted batch counts and sums of loss weights.
 
 Grain training and token statistics use the same `StreamConfig` defaults for Thinking-2506 messages: `manual` and `message_mask={}`, including when only `manual` is explicit. Sample `loss_config.type_overrides` override stream defaults. Explicit `auto` is unsupported. `thinking_scale` (including zero) selects legacy manual handling without a mask: it conflicts with an explicit mask and rows with nonempty `loss_config` are excluded as `invalid_messages`. The report lists the resolved `message_mask`, `sft_mask_mode` and `thinking_scale`.
 
-Qwen3 text statistics follow training: each document gets the required EOS and, if defined, an initial BOS. `--no-bos-eos` omits both. Messages use `full_sample` admission. `count = accepted + excluded + pending`; `reasons` groups exclusions. `encoded_tokens`, `valid_labels` (labels other than -100) and `max_length` cover accepted documents before packing, shifting and padding. These counts do not measure optimizer steps. Bound read windows with `--batch-size` and `--max-bytes`.
+For messages, `full_sample` keeps complete conversations. Check `count = accepted + excluded + pending`. The fields `encoded_tokens`, `valid_labels` (labels other than -100) and `max_length` cover accepted documents before packing, shifting and padding. Use `--batch-size` and `--max-bytes` to bound read windows. These limits do not set the optimizer batch size.
 
 #### RecordV1 CLI
 
@@ -481,42 +474,24 @@ python -m titaninfra.data.grain_cli inspect "$work/b.lance" --baseline "$work/ra
 
 ### Run the four-GPU example
 
-From the repository root, run [the Qwen3 example](../../examples/elastic_grain.py) in the Grain training environment with the local Qwen3 tokenizer from the fixture setup above. The example initializes a 0.6B model from scratch. The `prepare` command copies nine complete AIME conversations into a new Parquet split and stops if the `train` directory already exists.
+Plan the rows for four data-parallel ranks on CPU. The following counts are illustrative. Replace each pair with the shifted input and valid label counts from one packed row. Do not substitute the pre-shift counts from `grain_token_stats`. To launch the 16B MoE model, use the [Kimi-VL guide](kimi-vl-5d.md).
 
-```bash
-demo=$(mktemp -d)
-python examples/elastic_grain.py prepare "$demo/data"
-torchrun --standalone --nproc-per-node=4 examples/elastic_grain.py train "$demo/data" \
-    --tokenizer tests/fixtures/tokenizers/qwen3 --output "$demo/run"
+```python
+from titaninfra.data.elastic_plan import PackedRow, build_step_plan, place_rows
+
+counts = [(600, 150), (700, 220), (900, 650), (400, 230), (500, 200)]
+rows = [
+    PackedRow(i, "chat", f"row-{i}", inputs, labels, trajectories=1)
+    for i, (inputs, labels) in enumerate(counts)
+]
+# Keep the input target fixed while comparing DP layouts.
+plan = build_step_plan(rows, step=0, target=sum(n for n, _ in counts), finite=True)
+grid = place_rows(plan, dp=4, local_batch_size=1)
+slots = [slot for rank in grid for wave in rank for slot in wave]
+print(plan.global_input_tokens, plan.global_loss_tokens, len(grid[0]), slots.count(None))
 ```
 
-The recipe sets `data_backend="grain"`, `grain_end_policy="strict"`, `seq_len=896`, `global_batch_size=3` and `local_batch_size=1`. The `full_sample` strategy keeps each conversation intact. With `repeat=2` and shuffling off, the planner derives four updates. Omit `steps` for this finite selection.
-
-In the same shell, read the log for the new run. The columns are zero-based step, microbatch waves per rank (`gas`), complete conversations, real inputs and valid labels.
-
-```bash
-python - "$demo/run" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-log, = Path(sys.argv[1]).glob("logs/sft/*/attempt-*/grain.jsonl")
-with log.open(encoding="utf-8") as events:
-    for line in events:
-        event = json.loads(line)
-        print(event["step"], event["gas"], event["global_trajectories"],
-              event["global_input_tokens"], event["global_loss_tokens"])
-PY
-```
-
-```text
-0 1 4 2688 2281
-1 2 5 2688 2197
-2 1 4 2688 2281
-3 2 5 2688 2197
-```
-
-Four conversations fit in one wave. The next five need two waves, with three dummy rows in the second wave. Both updates consume exactly 2,688 real inputs. Across both passes, 18 occurrences account for 10,752 inputs and 8,956 valid labels. The row boundaries depend on the fixture order and tokenizer.
+Expect 3,100 inputs and 1,450 valid labels. Five rows need two waves at `dp=4` and local batch size 1. Three of the eight slots are empty. Change `dp` to 5 and check that one wave suffices without changing either token count. Use the data-parallel degree here, even if tensor, context or pipeline parallelism increases the GPU count.
 
 ### Choose a budget for your data
 
@@ -556,7 +531,7 @@ With four GPUs, one rank runs a fully padded row. The 16,384 physical slots comp
 
 **Check every update boundary under `exact`.** `choose` counts admitted occurrences. `repeat = r` selects `ceil(N × r)` occurrences from `N` admitted records. Each stream packs in order before mixing. For a fixed order, every multiple of `T` through the last update must coincide with the end of a row.
 
-For example, the first two rows of the AIME SFT training fixture in historical order, with Qwen3, `full_sample` and `S = 8192`, contain 5,826 and 5,368 inputs. The cumulative count jumps from 5,826 to 11,194. At `T = 8192` this is a **crossing**. Adjust the recipe and run preflight again. Adding ranks or setting `drop_last` cannot move that boundary.
+Suppose two complete rows have 5,826 and 5,368 inputs. The cumulative count jumps from 5,826 to 11,194. A target of 8,192 falls inside the second row. Adjust the budget and rerun preflight. Changing rank count or setting `drop_last` cannot move that boundary.
 
 **Choose `TrainConfig.grain_budget_policy`.** The default `exact` requires exactly `T` real inputs per update. To allow variable update sizes, set `cumulative` on Grain with `T >= S`, zero calibration steps **inside each planner** (including the [two-phase setup](training.md#two-phase-grain-sft-cp1)) and `data_type="messages"`, `pack_strategy="full_sample"` on every training stream. Validation is independent. Resume with the same policy; older checkpoints use `exact`.
 
@@ -565,55 +540,26 @@ At update `g` (starting at 1), Grain takes the ordered whole-row prefix closest 
 - **Fixed steps.** Set positive `steps` explicitly, with `proportion` or no quota. Use `grain_end_policy="strict"` (fail on a shortfall) or `"infinite"` (continue across epochs). Actual cumulative inputs `A` satisfy `-S <= 2 * (A - g*T) < S`.
 - **Finite quotas.** Use `repeat` on all training streams or `choose` on all of them. Omit `steps` and use only `grain_end_policy="strict"`. After packing, let `N` be total real inputs and `L` the longest row in real inputs. Grain chooses the integer `K` closest to `N/T` in `1 <= K <= floor(N/L)`, breaking ties downward. Over these `K` updates, `-L <= 2 * (A - g*N/K) < L`. The last update brings `A` to exactly `N`, with no selected trajectories dropped.
 
-**Dense Qwen3 SFT (`T = 8192`).** This snippet builds the configuration. Point `local` to a dataset with a `train` split and `tokenizer_path` to a local Qwen3 tokenizer. To train, pass `model, config, [stream]` to `titaninfra.Trainer` as in the four-GPU example.
+**Compare fixed and finite input schedules.** For Kimi-VL plain text, construct two alternative streams from the same file. Pass one at a time to the data planner. The settings below describe Grain input budgeting only.
 
 ```python
-from titaninfra import ModelConfig, StreamConfig, TrainConfig
+from titaninfra import StreamConfig
 
-model = ModelConfig(
-    name="qwen3/0.6B", dtype="bf16", param_dtype="fp32", ac_mode="none",
-    compile=False, attn_backend="flex", attn_mask_type="block_causal",
+# Fixed steps need a proportion. Use an explicit step count in the plan.
+fixed = StreamConfig(
+    local="/data/chat.jsonl", stream_id="chat", family="kimi_vl", tokenizer_name="kimi_vl",
+    data_type="messages", pack_strategy="full_sample", sft_mask_mode="manual", add_bos_eos=False,
+    proportion=1.0,
 )
-stream = StreamConfig(
-    local="./grain-data", split="train", stream_id="sft", proportion=1.0,
-    data_type="messages", pack_strategy="full_sample",
-)
-config = TrainConfig(
-    data_backend="grain", grain_budget_policy="cumulative", grain_end_policy="infinite",
-    tokenizer_path="./tokenizer", dump_folder="./runs/grain-sft",
-    steps=4, global_batch_size=4, local_batch_size=1, seq_len=2048,
-    shuffle=True, shuffle_seed=42, num_workers=0,
-    optimizer_name="AdamW", optimizer_state_dtype="fp32", lr=1e-4,
-    beta1=0.9, beta2=0.95, eps=1e-8, weight_decay=0.01, max_grad_norm=1.0,
-    warmup_steps=1, min_lr_ratio=0.1, lr_decay_type="cosine",
-    log_interval=1, ckpt_interval=4,
+# For finite coverage, remove proportion and omit steps. Use repeat OR choose.
+finite = StreamConfig(
+    local="/data/chat.jsonl", stream_id="chat", family="kimi_vl", tokenizer_name="kimi_vl",
+    data_type="messages", pack_strategy="full_sample", sft_mask_mode="manual", add_bos_eos=False,
+    repeat=3.0,
 )
 ```
 
-**Finite Qwen3 SFT.** Build a fresh config without `steps`. For two admitted occurrences instead of three passes, replace `repeat=3.0` with `choose=2`.
-
-```python
-from titaninfra import ModelConfig, StreamConfig, TrainConfig
-
-model = ModelConfig(
-    name="qwen3/0.6B", dtype="bf16", param_dtype="fp32", ac_mode="none",
-    compile=False, attn_backend="flex", attn_mask_type="block_causal",
-)
-stream = StreamConfig(
-    local="./grain-data", split="train", stream_id="sft", repeat=3.0,
-    data_type="messages", pack_strategy="full_sample",
-)
-config = TrainConfig(
-    data_backend="grain", grain_budget_policy="cumulative", grain_end_policy="strict",
-    tokenizer_path="./tokenizer", dump_folder="./runs/grain-finite",
-    global_batch_size=4, local_batch_size=1, seq_len=2048,
-    shuffle=True, shuffle_seed=42, num_workers=0,
-    optimizer_name="AdamW", optimizer_state_dtype="fp32", lr=1e-4,
-    beta1=0.9, beta2=0.95, eps=1e-8, weight_decay=0.01, max_grad_norm=1.0,
-    warmup_steps=0, min_lr_ratio=0.1, lr_decay_type="cosine",
-    log_interval=1, ckpt_interval=4,
-)
-```
+For `cumulative` with `S = 2048` and `T = 8192`, use `global_batch_size=4`. With `fixed`, request four updates and use `infinite` if the input can wrap. With `finite`, select `strict` and omit `steps`. To select only two admitted occurrences, replace `repeat=3.0` with `choose=2` and recompute eligibility. An undersized selection can still fail.
 
 **Migrating a new run from a historical run.** Keep historical results separate. Match the source, agreed coverage and quotas per stream, tokenization (including long-document cuts and BOS/EOS), whole conversations, supervision masks and weights, valid-label denominator, model, optimizer, learning-rate schedule and validation rules. Exact tensor, parameter and loss comparisons help diagnose differences; they are not migration requirements.
 
@@ -635,7 +581,7 @@ With `grain_budget_policy="exact"`, `T=8` and packed row lengths `[3, 3, 2, 3]`,
 
 An empty worker queue calls for more input. Only verified global exhaustion permits a drop. Under `exact`, if the next whole row would exceed `T`, the scheduler reports the boundary conflict. A read error preserves the last committed cursor.
 
-For a real tail, take the 96 AIME pretraining records in source order with Qwen3, `hard_truncate`, `S = 256` and no added BOS/EOS. They produce 804 rows. At `T = 768`, the first 801 rows fill 267 updates (205,056 inputs). The last three rows contain 621 inputs. `strict` rejects the finite plan during preflight. `drop_last` records those three rows and leaves the trained count at 205,056.
+With a target of 768, 801 full rows of 256 inputs fill 267 updates. If three remaining rows contain 621 inputs in total, `strict` rejects the plan and `drop_last` records the three rows as dropped. The trained input count stays at 205,056.
 
 ### Cycle text streams
 
@@ -643,35 +589,19 @@ For a real tail, take the 96 AIME pretraining records in source order with Qwen3
 
 Use `cycle` only with Grain, explicit positive `steps`, `exact` and `proportion` or no quota. All training streams must use `text` and `hard_truncate`. This excludes media, SFT, `choose`, `repeat` and `cumulative`.
 
-For dense Qwen3, export `GRAIN_TEXT` (a local JSONL file with a `text` field or its RecordV1 bundle directory), `QWEN3_TOKENIZER` (local tokenizer directory) and `GRAIN_RUN` (fresh output path). Omit `split` for a single file or an unpartitioned bundle. For partitioned data, use the actual split. Keep `stream_id="corpus"` for both inputs because a different stream ID can change shuffle order. For example: `python -m titaninfra.data.grain_cli convert tiny.jsonl tiny.parquet --stream-id corpus`.
+Keep `stream_id` fixed when checking the same text across formats. A new ID can change shuffle order. From the repository root, compare a raw file with a new bundle and measure both using the same Kimi-VL tokenizer.
 
-Start a fresh run when switching from a raw file to a new bundle. Cross-format DCP resume requires complete JSONL, Parquet or Lance bundles from the same source with matching snapshot, stream identity and recipe. Save as `cycle_text.py` and run `torchrun --standalone --nproc-per-node=4 cycle_text.py`.
-
-```python
-import os
-from titaninfra import ModelConfig, StreamConfig, TrainConfig, Trainer
-
-model = ModelConfig(
-    name="qwen3/0.6B", dtype="bf16", param_dtype="fp32", ac_mode="none",
-    compile=False, attn_backend="flex", attn_mask_type="block_causal",
-)
-stream = StreamConfig(
-    local=os.environ["GRAIN_TEXT"], stream_id="corpus",
-    data_type="text", pack_strategy="hard_truncate", add_bos_eos=True, proportion=1.0,
-)
-config = TrainConfig(
-    data_backend="grain", grain_budget_policy="exact", grain_end_policy="cycle",
-    tokenizer_path=os.environ["QWEN3_TOKENIZER"], dump_folder=os.environ["GRAIN_RUN"],
-    steps=2, global_batch_size=4, local_batch_size=1, seq_len=256,
-    shuffle=True, shuffle_seed=42, num_workers=0,
-    optimizer_name="AdamW", optimizer_state_dtype="fp32", lr=1e-4,
-    beta1=0.9, beta2=0.95, eps=1e-8, weight_decay=0.01, max_grad_norm=1.0,
-    warmup_steps=1, min_lr_ratio=0.1, lr_decay_type="cosine",
-    log_interval=1, ckpt_interval=2,
-)
-if __name__ == "__main__":
-    Trainer(model, config, [stream])
+```bash
+out=$(mktemp -d)
+python -m titaninfra.data.grain_cli convert /data/text.jsonl "$out/text.parquet" --stream-id corpus
+python -m titaninfra.data.grain_cli inspect "$out/text.parquet" --baseline /data/text.jsonl --baseline-stream-id corpus
+for source in /data/text.jsonl "$out/text.parquet"; do
+  python -m titaninfra.data.grain_token_stats "$source" --stream-id corpus --family kimi_vl \
+    --tokenizer /models/Kimi-VL-A3B-Thinking --trust-local-code --no-bos-eos --seq-len 256
+done
 ```
+
+Compare `same_content` and `same_identity`, then check the token counts. Start a fresh run when switching from raw input to a bundle. Cross-format Grain DCP recovery requires complete bundles with matching snapshot, stream identity and recipe.
 
 ### Two-step text pretraining
 
@@ -686,17 +616,11 @@ with open("grain-text.parquet", "xb") as out:
 PY
 ```
 
-Copy `examples/elastic_grain.py` to `examples/grain_text.py`. In `train`, replace the `stream` definition:
-
-```python
-stream = StreamConfig(local=str(data.resolve()), stream_id="demo", data_type="text",
-                      tokenizer_name="qwen3", family="qwen3", add_bos_eos=False,
-                      pack_strategy="no_pack", proportion=1.0)
-```
-
-In `TrainConfig` set `steps=2, seq_len=256, global_batch_size=4, ckpt_interval=2`, keeping the other settings. Each 257-token record gives 256 inputs and labels after shifting: 1,024 per update, 2,048 total.
+Check the actual token count before planning two updates. The tokenizer can split repeated text differently across model families.
 
 ```bash
-torchrun --standalone --nproc-per-node=4 examples/grain_text.py train grain-text.parquet \
-    --tokenizer tests/fixtures/tokenizers/qwen3 --output "$(mktemp -d)/run"
+python -m titaninfra.data.grain_token_stats grain-text.parquet --family kimi_vl \
+  --tokenizer /models/Kimi-VL-A3B-Thinking --trust-local-code --no-bos-eos --seq-len 256
 ```
+
+With eight identical accepted documents, divide `encoded_tokens` by eight. If each document fills one row of 257 tokens, shifting yields 256 inputs per row. At four rows per update this gives 1,024 inputs per update and 2,048 over two updates. If the length differs, change the repetition count and run the check again. See [Kimi-VL training](kimi-vl-5d.md) for the model configuration.

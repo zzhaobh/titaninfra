@@ -95,7 +95,6 @@ def _batcher(spec: ExpertReplayConfig, *, num_tokens: int = 16, per_sample_pad_m
         dp_degree=1,
         pad_id=0,
         temperature=1.0,
-        num_topk_logprobs=0, replays_kept_sets=False,
     )
 
 
@@ -216,24 +215,22 @@ def test_routed_shape_inconsistent_with_spec_fails_loud():
 
 
 def test_disabled_batcher_keeps_legacy_microbatch_without_routed_experts():
-    from torchtitan.rl.trainer.training_batch_builder import TrainingBatchBuilder
+    from torchtitan.rl.trainer.batcher import Batcher
 
     routing = _routing(4, seed=10)
     samples = [_routed_sample(5, routing)]
 
-    batcher = TrainingBatchBuilder.Config(rdma_min_tensor_bytes=None).build(
+    batcher = Batcher.Config(rdma_min_tensor_bytes=None).build(
         num_tokens_per_microbatch_per_dp_rank=16,
         max_context_length=16,
         num_prompts_per_train_step=1,
         dp_degree=1,
         pad_id=0,
         temperature=1.0,
-        num_topk_logprobs=0,
-        replays_kept_sets=False,
     )
     microbatch = batcher._pack_training_samples(samples)
 
-    assert type(batcher) is TrainingBatchBuilder
+    assert type(batcher) is Batcher
     assert "routed_experts" not in microbatch.model_kwargs
 
 
@@ -245,14 +242,12 @@ def test_batcher_config_requires_the_expert_replay_spec():
 
 
 def test_real_batcher_factory_selects_subclass_only_when_replay_enabled():
-    from torchtitan.rl.trainer.training_batch_builder import TrainingBatchBuilder
+    from torchtitan.rl.trainer.batcher import Batcher
 
     from titaninfra.rl.services.trainer import _default_batcher_factory
 
     common = dict(
-        # Mirrors TrainerService._batcher_kwargs exactly; the production
-        # factory supplies num_topk_logprobs/replays_kept_sets defaults itself,
-        # so they must not appear here.
+        # Mirror TrainerService._batcher_kwargs.
         num_tokens_per_microbatch_per_dp_rank=16,
         max_context_length=16,
         num_prompts_per_train_step=1,
@@ -268,7 +263,7 @@ def test_real_batcher_factory_selects_subclass_only_when_replay_enabled():
 
     disabled = _default_batcher_factory(**common)
     assert type(disabled) is MessageBatcher
-    assert isinstance(disabled, TrainingBatchBuilder)
+    assert isinstance(disabled, Batcher)
 
     enabled = _default_batcher_factory(
         **{**common, "expert_replay": ExpertReplayConfig(enabled=True)}
@@ -368,7 +363,7 @@ def test_routed_experts_survive_the_real_microbatch_input_dict():
     """The container is a top-level model kwarg that upstream device moving
     leaves untouched (it is not a tensor) and the SPMD backend drives through
     the protocol."""
-    from torchtitan.rl.trainer.training_batch_builder import TrainingMicrobatch
+    from torchtitan.rl.trainer.batcher import TrainingMicrobatch
 
     spec = ExpertReplayConfig(enabled=True)
     samples = [_routed_sample(5, _routing(4, seed=11))]
@@ -417,13 +412,21 @@ def test_response_origins_follow_admitted_request_order_through_trim():
     # determines the positions of their different request IDs.
     leaf = batcher._pack_training_samples([second, first])
     empty = batcher._pack_training_samples([])
+    for packed in (leaf, empty):
+        assert packed.loss_token_counts.shape == packed.routing_token_counts.shape == (1,)
+        assert packed.loss_token_counts.dtype == packed.routing_token_counts.dtype == torch.int64
+    assert leaf.loss_token_counts.tolist() == [4]
+    assert leaf.routing_token_counts.tolist() == [6]
     groups, _ = trim_rank_column(
         [[(empty, leaf)]], dp_rank=1, dp_degree=2, alignment=4, width=16,
         expect_r3=True, model_family="inkling2_loop",
-        global_loss_token_counts=torch.tensor(4), global_routing_token_counts=torch.tensor(6),
+        global_loss_token_counts=leaf.loss_token_counts + empty.loss_token_counts,
+        global_routing_token_counts=leaf.routing_token_counts + empty.routing_token_counts,
     )
     trimmed = groups[0][0].preprocess_images()
     assert trimmed.input.numel() == 8
+    assert trimmed.loss_token_counts is leaf.loss_token_counts
+    assert trimmed.routing_token_counts is leaf.routing_token_counts
     assert trimmed.response_spans == (
         PackedResponseSpan(1, 3, "request-b"),
         PackedResponseSpan(5, 7, "request-a"),
