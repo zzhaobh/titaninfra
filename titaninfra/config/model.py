@@ -67,9 +67,8 @@ except dp_shard=-1 for automatic FSDP sharding."""
     fsdp_explicit_prefetch: bool = Field(
         default=False,
         description=(
-            "Chain forward and backward FSDP2 prefetches in deepseek_v3 when ep > 1 and pp = 1. This overlaps "
-            "communication with computation when host launches lag, at the cost of holding one additional layer "
-            "of full parameters. False uses implicit prefetching."
+            "Keep this disabled to use implicit FSDP prefetching. The current training engine does not "
+            "install explicit prefetch chains and rejects this option for deepseek_v3 with pp=1."
         ),
     )
 
@@ -97,7 +96,8 @@ except dp_shard=-1 for automatic FSDP sharding."""
     enable_async_tensor_parallel: bool = Field(
         default=False,
         description=(
-            "Enable asynchronous tensor parallelism. Requires compile=True."
+            "Request asynchronous tensor parallelism. This enables compilation during validation. "
+            "The current training path does not forward the request to the asynchronous TP helper."
         ),
     )
 
@@ -115,7 +115,7 @@ except dp_shard=-1 for automatic FSDP sharding."""
     param_dtype: Literal["fp32", "bf16"] = Field(
         ...,
         description=(
-            "Storage precision of the master weights updated by the optimizer. The default 'fp32' lets small "
+            "Storage precision of the master weights updated by the optimizer. Choosing 'fp32' lets small "
             "updates accumulate while FSDP2 casts weights to the compute dtype. With 'bf16' there is no FP32 "
             "copy, so rounding can erase small warmup updates and stall training. Prefer FP32 for long "
             "pretraining runs."
@@ -124,9 +124,9 @@ except dp_shard=-1 for automatic FSDP sharding."""
     ac_mode: Literal["none", "selective", "full", "memory_budget"] = Field(
         ...,
         description=(
-            "Required activation checkpointing mode. none retains activations, selective recomputes a subset, "
-            "full recomputes complete blocks and memory_budget uses ac_memory_budget in [0, 1] with compilation. "
-            "Full recomputation can also repeat expert communication."
+            "Use 'none' to retain activations, 'selective' for the upstream recomputation policy or 'full' "
+            "for full rematerialization, which can repeat expert communication. TorchTitan 0.5 rejects "
+            "the legacy 'memory_budget' mode when building the training configuration."
         ),
     )
     ac_offload_block_input: bool = Field(
@@ -144,13 +144,12 @@ except dp_shard=-1 for automatic FSDP sharding."""
         ge=0.0,
         le=1.0,
         description=(
-            "Activation checkpointing budget for ac_mode='memory_budget'. Zero minimizes memory through "
-            "recomputation, one favors speed and 0.5 balances both. Requires compile=True for the graph "
-            "partitioner."
+            "Legacy budget in [0, 1] for the removed graph partitioner. This value has no effect on "
+            "the supported activation checkpointing modes."
         ),
     )
     compile: bool = Field(..., description="Enable torch.compile.")
-    cpu_offload: bool = Field(default=False, description="Offload optimizer states to the CPU.")
+    cpu_offload: bool = Field(default=False, description="Offload FSDP parameters, gradients and optimizer states to the CPU.")
 
     kernel_impls: list[str] = Field(
         default_factory=list,
