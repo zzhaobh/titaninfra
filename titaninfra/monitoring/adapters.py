@@ -181,6 +181,7 @@ class RunWandBLogger(WandBLogger):
 
         self.wandb = wandb
         self.tag = tag
+        self._defined_train_metrics = set()
         os.makedirs(log_dir, exist_ok=True)
         tags = [item.strip() for item in os.getenv('WANDB_RUN_TAGS', '').split(',') if item.strip()] or None
         wandb.init(entity=os.getenv('WANDB_TEAM'), project=os.getenv('WANDB_PROJECT', 'torchtitan'),
@@ -196,7 +197,10 @@ class RunWandBLogger(WandBLogger):
     def log(self, metrics, step):
         for key in metrics:
             name = key if self.tag is None else f'{self.tag}/{key}'
+            if name in self._defined_train_metrics:
+                continue
             self.wandb.define_metric(name, step_metric='trainer/step', step_sync=False)
+            self._defined_train_metrics.add(name)
         super().log(metrics, step)
 
     def log_system(self, metrics, timestamp):

@@ -99,7 +99,10 @@ async def test_gym_rollout_and_expansion_check():
             choice = {'token_ids': [52], 'finish_reason': 'stop',
                       'logprobs': {'content': [{'token_id': 52, 'logprob': -0.1}]}}
             body = {'request_id': json_body['request_id'], 'prompt_token_ids': self.echo, 'choices': [choice],
-                    'mm_placeholders': {'image': [{'offset': prompt.token_ids.index(163605), 'length': 64}]}}
+                    # vLLM 0.35 serializes the placeholder range through a
+                    # Pydantic model that keeps the unset ``is_embed`` key.
+                    'mm_placeholders': {'image': [{'offset': prompt.token_ids.index(163605), 'length': 64,
+                                                   'is_embed': None}]}}
             return HttpResponse(200, {}, json.dumps(body).encode())
 
     transport = Transport()
@@ -114,6 +117,22 @@ async def test_gym_rollout_and_expansion_check():
     transport.echo = []
     with pytest.raises(ValueError, match='expanded image prompt'):
         await client.generate('req', prompt.token_ids, images=prompt.multimodal)
+
+
+def test_normalized_placeholders_drops_unset_is_embed_only():
+    from titaninfra.rl.backends.vllm.client import _normalized_placeholders
+
+    # An unset ``is_embed`` carries no information and is dropped.
+    assert _normalized_placeholders(
+        {'image': [{'offset': 15, 'length': 64, 'is_embed': None}]}
+    ) == {'image': [{'offset': 15, 'length': 64}]}
+    # A populated mask stays, so a real change in the embedding positions
+    # still fails the comparison.
+    masked = {'image': [{'offset': 14, 'length': 65, 'is_embed': [False] + [True] * 64}]}
+    assert _normalized_placeholders(masked) == masked
+    # A shape that is not a mapping is returned unchanged.
+    assert _normalized_placeholders(None) is None
+    assert _normalized_placeholders({'image': 'bad'}) == {'image': 'bad'}
 
 
 @pytest.mark.asyncio

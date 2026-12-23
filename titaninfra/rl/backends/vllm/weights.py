@@ -1,6 +1,6 @@
-"""Narrow async client for the native vLLM 0.33.1 dev-mode weight-update API.
+"""Narrow async client for the native vLLM 0.35 dev-mode weight-update API.
 
-Verified against vLLM 0.33.1 ``vllm/entrypoints/rl/online/api_router.py``:
+Based on vLLM 0.35 ``vllm/entrypoints/rl/online/api_router.py``:
 
 * ``POST /init_weight_transfer_engine``  body ``{"init_info": {...}}``
 * ``POST /start_weight_update``          body ``{}``
@@ -38,7 +38,17 @@ class VLLMWeightClient:
         self._transport = (
             transport
             if transport is not None
-            else UrllibTransport(config.base_url, config.request_timeout_seconds)
+            else UrllibTransport(config.base_url, config.control_timeout_seconds)
+        )
+        # The weight-management endpoints walk every parameter tensor, so they
+        # need a longer budget than a generation request.
+        self._weight_transport = (
+            self._transport
+            if transport is not None
+            else UrllibTransport(
+                config.base_url,
+                config.weight_request_timeout_seconds or config.control_timeout_seconds,
+            )
         )
 
     async def init_transfer_engine(self, init_info: Mapping[str, Any]) -> None:
@@ -84,6 +94,53 @@ class VLLMWeightClient:
         )
         raise_for_api_error(payload)
 
+    async def weight_channel(self) -> list[dict[str, Any]]:
+        """Read only the installed worker extension's dense channel coordinates."""
+        payload = await self._post(
+            "/collective_rpc",
+            {"method": "titaninfra_weight_channel", "timeout": min(30, self._config.control_timeout_seconds)},
+        )
+        raise_for_api_error(payload)
+        rows = payload.get("results") if isinstance(payload, dict) else None
+        if not isinstance(rows, list) or not rows or not all(isinstance(row, dict) for row in rows):
+            raise VLLMResponseError("Invalid weight channel worker readback")
+        return rows
+
+    async def inkling2_decode_split(self, *, install: bool = False) -> dict[str, Any]:
+        """Install once or inspect the opt-in TP1 planner through fixed worker methods."""
+        from .inkling2_decode_split import validate_split_evidence
+
+        if not self._config.inkling2_single_decode_split or type(install) is not bool:
+            raise ValueError("Single-split worker access requires an enabled Mini configuration")
+        method = "titaninfra_install_single_split" if install else "titaninfra_read_single_split"
+        payload = await self._post(
+            "/collective_rpc",
+            {"method": method, "timeout": min(30, self._config.control_timeout_seconds)},
+        )
+        raise_for_api_error(payload)
+        rows = payload.get("results") if isinstance(payload, dict) else None
+        if not isinstance(rows, list) or len(rows) != 1:
+            raise VLLMResponseError("Expected a single TP1 Mini decode planner receipt")
+        try:
+            validate_split_evidence(rows[0], restored=False, require_intervention=False)
+        except ValueError as exc:
+            raise VLLMResponseError(f"Invalid Mini decode planner receipt: {exc}") from exc
+        if type(rows[0].get("worker_pid")) is not int or rows[0]["worker_pid"] <= 0:
+            raise VLLMResponseError("Missing Mini decode planner worker PID")
+        return rows[0]
+
+    async def inkling2_dspark_identity(self) -> dict[str, Any]:
+        """Read the factory drafter and target-dependent fold from one TP1 worker."""
+        payload = await self._post(
+            "/collective_rpc",
+            {"method": "titaninfra_inkling2_dspark", "timeout": min(30, self._config.control_timeout_seconds)},
+        )
+        raise_for_api_error(payload)
+        rows = payload.get("results") if isinstance(payload, dict) else None
+        if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+            raise VLLMResponseError("Expected one TP1 Inkling Mini DSpark worker receipt")
+        return rows[0]
+
     async def current_version(self) -> str:
         """Return the server's current weight version label."""
         payload = await self._get("/weight_info")
@@ -119,10 +176,12 @@ class VLLMWeightClient:
             if not self._supports_tensor_names:
                 raise NotImplementedError(
                     "sampled verification requires /weight_checker supports_tensor_names=true; "
-                    "stock vLLM 0.33.1 only supports full checksums"
+                    "stock vLLM 0.35 only supports full checksums"
                 )
             body["tensor_names"] = list(tensor_names)
-        payload = await self._post("/weight_checker", body)
+        payload = await self._post(
+            "/weight_checker", body, transport=self._weight_transport
+        )
         raise_for_api_error(payload)
         checksums = payload.get("checksums") if isinstance(payload, dict) else None
         if (
@@ -146,7 +205,9 @@ class VLLMWeightClient:
         ):
             raise ValueError("baseline must map weight names to checksum strings")
         payload = await self._post(
-            "/weight_checker", {"action": "compare", "baseline": dict(baseline)}
+            "/weight_checker",
+            {"action": "compare", "baseline": dict(baseline)},
+            transport=self._weight_transport,
         )
         raise_for_api_error(payload)
         mismatches = payload.get("mismatches") if isinstance(payload, dict) else None
@@ -161,7 +222,9 @@ class VLLMWeightClient:
 
     async def reset_weights(self) -> None:
         """Reset weights to their pre-update values via the checker action."""
-        payload = await self._post("/weight_checker", {"action": "reset"})
+        payload = await self._post(
+            "/weight_checker", {"action": "reset"}, transport=self._weight_transport
+        )
         raise_for_api_error(payload)
 
     async def _post(
@@ -170,8 +233,10 @@ class VLLMWeightClient:
         json_body: Mapping[str, Any] | None,
         *,
         query: Mapping[str, str] | None = None,
+        transport: Transport | None = None,
     ) -> Any:
-        response = await self._transport.request(
+        active = transport if transport is not None else self._transport
+        response = await active.request(
             "POST", path, json_body=json_body, query=query
         )
         raise_for_status(response)

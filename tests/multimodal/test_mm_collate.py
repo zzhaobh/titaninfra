@@ -164,3 +164,21 @@ def test_mm_batch_patch_count_matches_grid_thw_sum_multi_sample():
     expected_total = sum(t * h * w for t, h, w in gthw_out.tolist())
     assert pv_out.shape[0] == expected_total == 10  # 2+4+4
     assert gthw_out.tolist() == [[1, 1, 2], [1, 1, 4], [1, 2, 2]]
+
+
+@pytest.mark.xdist_group("torchtitan_import")
+def test_mrope_positions_respects_disabled_flag_with_images():
+    """When build_mrope_positions=False, image batches omit mrope_positions."""
+    pytest.importorskip("torchtitan.components.data.multimodal.mm_collator")
+    ids = [248053, 248056, 248056, 248056, 248056, 248054, 7]
+    s = _sample(
+        ids,
+        pixel_values=torch.ones(4, 8),
+        grid_thw=[(1, 2, 2)],
+        positions=[0, 1, 2, 3, 4, 5, 6],
+    )
+    collate = _make_collator([s], build_mrope_positions=False)
+    assert collate.build_mrope_positions is False
+    result = collate([s])
+    assert "mrope_positions" not in result.model_kwargs
+    assert "pixel_values" in result.model_kwargs

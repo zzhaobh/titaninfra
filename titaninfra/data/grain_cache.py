@@ -211,13 +211,14 @@ class Remote:
             target = self.cache / key
             self._fill(path, target, set())
             with os.fdopen(os.open(target, os.O_RDONLY | os.O_NOFOLLOW), "rb") as handle:
-                stamp = target.stat()
+                stamp = _stamp(target)
                 for phase in ("before", "after"):
                     handle.seek(0)
+                    fstat = os.fstat(handle.fileno())
                     if (
                         file_digest(handle, "sha256").hexdigest() != self.hashes[path]
-                        or not os.path.samestat(stamp, os.fstat(handle.fileno()))
-                        or target.stat() != stamp
+                        or (fstat.st_dev, fstat.st_ino, fstat.st_size, fstat.st_mtime_ns, fstat.st_ctime_ns) != stamp
+                        or _stamp(target) != stamp
                     ):
                         raise ValueError("cached Parquet drift")
                     if phase == "before":

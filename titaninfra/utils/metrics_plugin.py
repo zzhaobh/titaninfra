@@ -1,7 +1,9 @@
 """Low-intrusion metrics plugins for training observability.
 
 MetricsPlugin defines the collection protocol. inject_metrics_plugins wraps
-metrics_processor.log once and merges plugin metrics into each log call.
+metrics_processor.log_async once and merges scalar plugin metrics into each
+log call's extra_metrics; non-scalar objects are routed to wandb.log so
+TensorBoard float conversion never sees rich objects.
 """
 
 import logging
@@ -53,7 +55,6 @@ class DataMetricsPlugin:
         metrics: dict[str, Any] = {}
         global_tokens = step * self._tokens_per_step
 
-        # Split global tokens across streams by proportion.
         per_stream_tokens: dict[str, float] = {}
         for sid, prop in self._stream_proportions.items():
             stream_tokens = global_tokens * prop
@@ -64,20 +65,17 @@ class DataMetricsPlugin:
             if total > 0:
                 metrics[f"data/{sid}/epoch_progress"] = stream_tokens / total
 
-        # Add a bar chart alongside per-stream line metrics.
         if per_stream_tokens:
             bar_chart = _try_wandb_bar(per_stream_tokens)
             if bar_chart is not None:
                 metrics["data/stream_tokens_dist"] = bar_chart
 
-        # Keep total_tokens_seen consistent with per-stream values.
         total_tokens = (
             sum(per_stream_tokens.values()) if per_stream_tokens
             else float(global_tokens)
         )
         metrics["data/total_tokens_seen"] = total_tokens
 
-        # Compute global epoch progress.
         if self._stream_total_tokens and per_stream_tokens:
             all_total = sum(self._stream_total_tokens.values())
             if all_total > 0:
@@ -100,31 +98,36 @@ class QKClipMetricsPlugin:
 
 
 def inject_metrics_plugins(trainer: Any, plugins: list[MetricsPlugin]) -> None:
-    """Wrap metrics_processor.log once to merge all plugin metrics."""
+    """Wrap metrics_processor.log_async (or log fallback) once to merge plugin metrics."""
     if not plugins:
         return
 
-    if not hasattr(trainer, "metrics_processor") or not hasattr(
-        trainer.metrics_processor, "log"
-    ):
-        logger.warning("trainer 不支持 metrics_processor.log，跳过插件注入")
+    if not hasattr(trainer, "metrics_processor"):
+        logger.warning("trainer 不支持 metrics_processor，跳过插件注入")
         return
 
-    original_log = trainer.metrics_processor.log
+    processor = trainer.metrics_processor
+    target = (
+        "log_async"
+        if hasattr(processor, "log_async")
+        else ("log" if hasattr(processor, "log") else None)
+    )
+    if target is None:
+        logger.warning("trainer 不支持 metrics_processor.log_async/log，跳过插件注入")
+        return
+
+    original_log = getattr(processor, target)
 
     def log_with_plugins(
         step: int,
-        global_avg_loss: float,
-        global_max_loss: float,
-        grad_norm: float,
-        extra_metrics: dict[str, float] | None = None,
+        global_avg_loss: Any,
+        global_max_loss: Any,
+        grad_norm: Any,
+        extra_metrics: dict[str, Any] | None = None,
         **kwargs: Any,
     ):
-        # Forward keyword arguments, including num_flops, without coupling this
-        # wrapper to upstream's exact signature.
-        merged_metrics: dict[str, float] = extra_metrics or {}
+        merged_metrics: dict[str, Any] = dict(extra_metrics or {})
 
-        # Collect metrics from every plugin.
         for plugin in plugins:
             try:
                 plugin_metrics = plugin.collect(step, trainer)
@@ -132,11 +135,10 @@ def inject_metrics_plugins(trainer: Any, plugins: list[MetricsPlugin]) -> None:
             except Exception as e:
                 logger.warning(f"Metrics 插件 {type(plugin).__name__} 失败：{e}")
 
-        # TensorBoard accepts scalars; rich objects go through wandb.log.
         scalar_metrics = {}
         rich_metrics = {}
         for k, v in merged_metrics.items():
-            if isinstance(v, (int, float)):
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
                 scalar_metrics[k] = v
             else:
                 rich_metrics[k] = v
@@ -148,10 +150,10 @@ def inject_metrics_plugins(trainer: Any, plugins: list[MetricsPlugin]) -> None:
                 import wandb
                 if wandb.run is not None:
                     wandb.log(rich_metrics, step=step)
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning("metrics 非标量插件指标写入 wandb 失败：%s", e)
 
-    trainer.metrics_processor.log = log_with_plugins
+    setattr(processor, target, log_with_plugins)
 
     plugin_names = ", ".join(type(p).__name__ for p in plugins)
     logger.info(f"已注入 {len(plugins)} 个 metrics 插件: {plugin_names}")

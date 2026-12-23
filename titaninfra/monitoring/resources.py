@@ -25,6 +25,8 @@ from pathlib import Path
 
 import psutil
 
+from titaninfra._vllm_version import is_supported_vllm_build
+
 
 @dataclass(frozen=True)
 class ProcessIdentity:
@@ -99,6 +101,20 @@ def host_snapshot(identity=None, *, collect_device=True):
         result["cpu"] = unavailable(error)
     result["device"] = device_snapshot() if collect_device else unavailable("sampled by host owner")
     return result
+
+
+def _filesystem_snapshot(path):
+    """Read capacity for the exact path, without substituting a parent mount."""
+    try:
+        stats = os.statvfs(path)
+        block_size = stats.f_frsize or stats.f_bsize
+        total = stats.f_blocks * block_size
+        available = stats.f_bavail * block_size
+        if block_size <= 0 or not 0 <= available <= total:
+            raise ValueError("invalid filesystem capacity")
+    except (AttributeError, OSError, ValueError) as error:
+        return {"path": str(path), **unavailable(error)}
+    return {"path": str(path), "available": True, "available_bytes": available, "total_bytes": total}
 
 
 def allocator_snapshot(role, *, cuda=None):
@@ -212,16 +228,26 @@ class HostSampler:
             self.thread.join(timeout=max(0, timeout))
 
 
-_VLLM_VERSIONS = frozenset({"0.33.1", "0.33.1.dev0+g4ba787ec9.d20261108.cu132"})
 _VLLM_FIELDS = frozenset({
     "kv_cache_usage_perc", "num_requests_running", "num_requests_waiting", "num_preemptions_total",
     "prompt_tokens_total", "generation_tokens_total", "time_to_first_token_seconds_sum",
-    "time_to_first_token_seconds_count", "time_per_output_token_seconds_sum",
-    "time_per_output_token_seconds_count", "e2e_request_latency_seconds_sum",
+    "time_to_first_token_seconds_count", "e2e_request_latency_seconds_sum",
     "e2e_request_latency_seconds_count", "inter_token_latency_seconds_sum", "inter_token_latency_seconds_count",
     "request_time_per_output_token_seconds_sum", "request_time_per_output_token_seconds_count",
     "request_queue_time_seconds_sum", "request_queue_time_seconds_count",
 })
+# Speculation is optional. Preserve labelled positions even on a partial
+# scrape, never merging proposals or accepted drafts into generation TPS.
+_VLLM_DRAFT_TOTALS = frozenset({
+    "spec_decode_num_drafts_total", "spec_decode_num_draft_tokens_total",
+    "spec_decode_num_verified_tokens_total", "spec_decode_num_accepted_tokens_total",
+})
+_VLLM_SCALARS = _VLLM_FIELDS | _VLLM_DRAFT_TOTALS
+_VLLM_RECOGNIZED = _VLLM_SCALARS | {
+    "spec_decode_num_verified_tokens_per_pos_total", "spec_decode_num_accepted_tokens_per_pos_total",
+}
+_BUSY_PROGRESS_FIELDS = ("generation_tokens_total", "num_requests_running", "num_requests_waiting")
+_BUSY_WITHOUT_GENERATION = "busy_without_generation_progress_seconds"
 _METRIC_LINE = re.compile(r'^vllm:([a-zA-Z0-9_]+)(\{[^\n]*\})?\s+([^\s]+)(?:\s+\d+)?$')
 
 
@@ -230,29 +256,64 @@ class VLLMMetrics:
         if not 0 < timeout <= 5 or not 1 <= max_bytes <= 1048576:
             raise ValueError("vLLM scrape must have bounded timeout and response size")
         self.url, self.engine_id, self.replica, self.version = url, engine_id, replica, version
+        # Match the image build check while retaining the full build ID in evidence.
+        self._supported_build = is_supported_vllm_build(version)
         self.timeout, self.max_bytes = timeout, max_bytes
         self.last = None
         self.counters = {}
+        self._busy_generation_window = None
         self.request_thread = None
         self.request_lock = threading.Lock()
 
     def unavailable(self, reason, *, now=None):
         now = time.time() if now is None else now
+        self._busy_generation_window = None
         result = {**(self.last or {}), **unavailable(reason), "observed_at": now,
                   "status": "stale" if self.last else "unavailable", "engine_id": self.engine_id,
-                  "replica": self.replica, "version": self.version}
+                  "replica": self.replica, "version": self.version, "generation_progress": "unknown",
+                  _BUSY_WITHOUT_GENERATION: None}
         if self.last is None:
             result["sample_time"] = None
         return result
 
-    def parse(self, body, *, now=None):
+    def _busy_generation_duration(self, metrics, labels, when):
+        # Two busy observations bound each counted interval. This is aggregate
+        # serving activity and does not identify an individual stalled request.
+        previous = self._busy_generation_window
+        self._busy_generation_window = None
+        if (
+            not self.engine_id
+            or not math.isfinite(when)
+            or any(name not in metrics or metrics[name] < 0 or not metrics[name].is_integer()
+                   for name in _BUSY_PROGRESS_FIELDS)
+            or len({labels[name] for name in _BUSY_PROGRESS_FIELDS}) != 1
+        ):
+            return None
+        generation, running, waiting = (metrics[name] for name in _BUSY_PROGRESS_FIELDS)
+        if not (running or waiting):
+            return None
+        identity = self.engine_id, self.replica, self.version, labels["generation_tokens_total"]
+        comparable = previous is not None and previous[0] == identity
+        if comparable and when <= previous[2]:
+            return None
+        started = when
+        duration = None
+        if comparable and generation >= previous[1]:
+            if generation == previous[1]:
+                started = previous[3]
+            duration = when - started
+        self._busy_generation_window = (identity, generation, when, started)
+        return duration
+
+    def parse(self, body, *, now=None, monotonic_now=None):
         now = time.time() if now is None else now
-        if self.version not in _VLLM_VERSIONS:
+        monotonic_now = time.monotonic() if monotonic_now is None else monotonic_now
+        if not self._supported_build:
             return self.unavailable(f"unsupported vLLM version: {self.version}", now=now)
         metrics, series = {}, []
         for line in body.splitlines():
             match = _METRIC_LINE.match(line)
-            if match is None or match[1] not in _VLLM_FIELDS:
+            if match is None or match[1] not in _VLLM_RECOGNIZED:
                 continue
             try:
                 value = float(match[3])
@@ -260,26 +321,36 @@ class VLLMMetrics:
                 continue
             if math.isfinite(value):
                 series.append({"field": match[1], "labels": match[2], "value": value})
+        if not series:
+            return self.unavailable("no recognized finite vLLM metric samples", now=now)
         # Multiple engines/label sets are not implicitly summed or arbitrarily selected.
-        for field in _VLLM_FIELDS:
-            values = [item["value"] for item in series if item["field"] == field]
-            if len(values) == 1:
-                metrics[field] = values[0]
+        labels = {}
+        for field in _VLLM_SCALARS:
+            samples = [item for item in series if item["field"] == field]
+            if len(samples) == 1:
+                metrics[field] = samples[0]["value"]
+                labels[field] = samples[0]["labels"]
         for field in ("prompt_tokens", "generation_tokens"):
             counter = field + "_total"
+            previous = self.counters.pop(counter, None)
             if counter in metrics:
-                previous = self.counters.get(counter)
                 value = metrics[counter]
-                if previous is not None and now > previous[0] and value >= previous[1]:
+                if (previous is not None and labels[counter] == previous[2]
+                        and now > previous[0] and value >= previous[1]):
                     metrics[field + "_per_second"] = (value - previous[1]) / (now - previous[0])
-                self.counters[counter] = (now, value)
+                self.counters[counter] = (now, value, labels[counter])
+        # Replica counters cannot prove that any particular request has stalled.
+        rate = metrics.get("generation_tokens_per_second")
+        progress = "unknown" if rate is None else ("advancing" if rate > 0 else "unchanged")
         self.last = {"available": True, "status": "fresh", "sample_time": now, "observed_at": now,
+                     "generation_progress": progress,
+                     _BUSY_WITHOUT_GENERATION: self._busy_generation_duration(metrics, labels, monotonic_now),
                      "engine_id": self.engine_id, "replica": self.replica, "version": self.version,
                      "metrics": metrics, "series": series, "missing_fields": sorted(_VLLM_FIELDS - metrics.keys())}
         return self.last
 
     def scrape(self):
-        if self.version not in _VLLM_VERSIONS:
+        if not self._supported_build:
             return self.unavailable(f"unsupported vLLM version: {self.version}")
         if not self.request_lock.acquire(blocking=False):
             return self.unavailable("scrape already in flight")
@@ -388,9 +459,12 @@ def _role_key(role, rank, replica):
 
 
 class ResourceJournal:
-    def __init__(self, root, *, role, rank, interval=5.0, capacity=32, identity=None, replica=None):
+    def __init__(
+        self, root, *, role, rank, interval=5.0, capacity=32, identity=None, replica=None, checkpoint_path=None,
+    ):
         _role_key(role, rank, replica)
-        self.root, self.role, self.rank = Path(root), role, rank
+        self.root, self.role, self.rank = Path(root).absolute(), role, rank
+        self.checkpoint_path = Path(checkpoint_path).absolute() if checkpoint_path is not None else None
         self.process = ProcessIdentity.local()
         self.identity = identity
         self.replica = replica
@@ -417,7 +491,14 @@ class ResourceJournal:
                 self.host_owner = True
             except BlockingIOError:
                 pass
-        return host_snapshot(self.process, collect_device=self.host_owner)
+        sample = host_snapshot(self.process, collect_device=self.host_owner)
+        paths = {"run_logs": self.root} if self.host_owner else {}
+        checkpoint = self.checkpoint_path
+        if checkpoint is not None and (self.host_owner or self.role == "driver"):
+            paths["checkpoint"] = checkpoint
+        if paths:
+            sample["filesystems"] = {label: _filesystem_snapshot(path) for label, path in paths.items()}
+        return sample
 
     def activate(self):
         self.emit({"snapshot": host_snapshot(self.process, collect_device=False), "reason": "startup CPU baseline"})
@@ -666,6 +747,13 @@ class ResourceEventReader:
             for key in ("rss_bytes", "available_bytes", "cpu_percent"):
                 if key in cpu:
                     result[f"{prefix}/{key}"] = cpu[key]
+        for scope in ("run_logs", "checkpoint"):
+            filesystem = host.get("filesystems", {}).get(scope, {})
+            if filesystem.get("available") is True:
+                host_index = self.hosts.setdefault(event["host"], len(self.hosts))
+                for key in ("available_bytes", "total_bytes"):
+                    if type(value := filesystem.get(key)) is int and value >= 0:
+                        result[f"resources/host_{host_index}/filesystem/{scope}/{key}"] = value
         allocator = snapshot.get("allocator", {})
         for key in ("allocated_bytes", "reserved_bytes", "peak_allocated_bytes", "peak_reserved_bytes",
                     "allocation_retries", "ooms"):
@@ -694,6 +782,9 @@ class ResourceEventReader:
                 self.engines[identity] = bucket
                 for key, value in serving.get("metrics", {}).items():
                     result[f"serving/replica_{serving['replica']}/{key}"] = value
+                duration = serving.get(_BUSY_WITHOUT_GENERATION)
+                if type(duration) in (int, float) and math.isfinite(duration) and duration >= 0:
+                    result[f"serving/replica_{serving['replica']}/{_BUSY_WITHOUT_GENERATION}"] = duration
         if event.get("stage") in {"returned", "failed"} and "elapsed_seconds" in event:
             name = event["phase"].replace(".", "_")
             result[f"timing/{role_key}/{name}_seconds"] = event["elapsed_seconds"]

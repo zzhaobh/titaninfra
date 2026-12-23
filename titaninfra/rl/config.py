@@ -9,20 +9,35 @@ from __future__ import annotations
 import json
 import re
 from enum import Enum
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_serializer, model_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    ValidationError,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from titaninfra.config.diagnostics import TRAIN_OPTIONS, BlockMetricsConfig, DiagnosticsConfig, RolloutParityConfig
 from titaninfra.config.message_mask import MessageMaskConfig
 from titaninfra.config.model import ModelConfig
 from titaninfra.config.train import TrainConfig
+from titaninfra.data.inkling2_effort import INKLING_EFFORTS, InklingEffortName
+from titaninfra.data.multimodal.image_budget import ImageBudgetConfig
 from titaninfra.rl.agent.config import CompactionConfig as BaseCompactionConfig
 from titaninfra.rl.agent.config import PartialRolloutConfig
 from titaninfra.rl.agent.policy_compactor import CompactionConfig
 from titaninfra.rl.backends.vllm.config import (
+    DEFAULT_ROLLOUT_TEMPERATURE,
     DEFAULT_SERVER_MAX_MODEL_LEN,
+    MAX_ROLLOUT_TEMPERATURE,
+    MIN_ROLLOUT_TEMPERATURE,
     VLLMConfig,
 )
 from titaninfra.rl.environments.function import FunctionEnvConfig
@@ -36,14 +51,19 @@ from titaninfra.rl.gym.config import (
     RLGymConfig,
     normalize_trusted_path,
 )
+from titaninfra.rl.repetition import RepetitionDetectionConfig
+from titaninfra.rl.task_pair import ToolTaskPair, uses_task_pair_binding, validate_task_pair
 
 __all__ = [
     "ActorEnvironmentConfig",
+    "CISPOConfig",
     "CompositeRubricConfig",
     "CriticConfig",
     "DAPOConfig",
+    "DPPOConfig",
     "DrGRPOConfig",
     "GSPOConfig",
+    "IcePopConfig",
     "DiagnosticsConfig",
     "RolloutParityConfig",
     "EvaluationConfig",
@@ -58,7 +78,10 @@ __all__ = [
     "RewardTermConfig",
     "RolloutConfig",
     "RolloutTestConfig",
+    "PromptFilterConfig",
+    "PromptFilterResourcesConfig",
     "MessageEnvironmentConfig",
+    "Inkling2MTPConfig",
     "MonarchConfig",
     "AsyncConfig",
     "PipelinedConfig",
@@ -97,6 +120,44 @@ class TISConfig(BaseModel):
         return self
 
 
+# All token-chunked objectives must share the same division of the training
+# sequence. The root validator checks it against the actual recipe width.
+_LOSS_CHUNK_HELP = (
+    "Positive integer chunks for the LM head and loss, default 1 (full logits). "
+    "Must divide train.seq_len exactly. More chunks reduce peak logits memory at the cost of extra launches. "
+    "They do not change the number of optimizer updates or the action denominator."
+)
+
+
+class LengthPenaltyConfig(BaseModel):
+    """Prefer concise correct completions for a binary GRPO rubric."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, allow_inf_nan=False)
+
+    free_tokens: int = Field(
+        default=256, ge=0,
+        description="Nonnegative generated token allowance. Never charge the shortest correct sibling.",
+    )
+    min_delta_tokens: int = Field(
+        default=64, ge=1,
+        description="Ignore gaps smaller than this positive token count. Must be at most ramp_tokens.",
+    )
+    ramp_tokens: int = Field(
+        default=2048, ge=1,
+        description="Positive gap above max(free_tokens, shortest correct length) where the penalty saturates.",
+    )
+    max_penalty: float = Field(
+        default=0.2, gt=0, lt=1,
+        description="Maximum deduction in (0, 1). A correct response always scores higher than a wrong response.",
+    )
+
+    @model_validator(mode="after")
+    def _check_gap(self) -> LengthPenaltyConfig:
+        if self.min_delta_tokens > self.ramp_tokens:
+            raise ValueError("min_delta_tokens must not exceed ramp_tokens")
+        return self
+
+
 class GRPOConfig(BaseModel):
     """Hyperparameters for GRPO training.
 
@@ -116,14 +177,30 @@ class GRPOConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     name: Literal["grpo"] = "grpo"
-    group_size: int = Field(strict=True, ge=2)
-    num_prompts_per_step: int = Field(strict=True, ge=1)
+    length_penalty: LengthPenaltyConfig | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+        description=(
+            "Optional training-only deduction on correct binary rewards. Raw filter and evaluation scores "
+            "stay unchanged. All-correct groups use mean centering without standard deviation scaling."
+        ),
+    )
+    group_size: int = Field(
+        strict=True, ge=2,
+        description="Required siblings per prompt, at least 2 for a GRPO group. Fixed before truncation filtering.",
+    )
+    num_prompts_per_step: int = Field(
+        strict=True, ge=1,
+        description=(
+            "Required prompt groups per draw, at least 1. Multiplied by group_size this must equal "
+            "train.global_batch_size. More groups supply a deeper queue and can increase accumulation."
+        ),
+    )
     clip_epsilon: float = Field(gt=0)
     kl_coef: float = Field(ge=0)
     normalize_advantage: bool
     advantage_epsilon: float = Field(gt=0)
     loss_reduction: Literal["token_mean", "sequence_mean"] = "sequence_mean"
-    num_loss_chunks: int = Field(default=1, strict=True, ge=1)
+    num_loss_chunks: int = Field(default=1, strict=True, ge=1, description=_LOSS_CHUNK_HELP)
     """Sequence chunks for lm_head + loss; 1 keeps unchunked full logits."""
     tis: TISConfig | None = None
     expert_replay: ExpertReplayConfig = Field(default_factory=ExpertReplayConfig)
@@ -172,7 +249,7 @@ class DrGRPOConfig(_OnPolicyGroupConfig):
     clip_epsilon: float = Field(default=0.2, gt=0, lt=1)
     normalize_advantage: Literal[False] = False
     loss_reduction: Literal["constant"] = "constant"
-    num_loss_chunks: int = Field(default=1, ge=1)
+    num_loss_chunks: int = Field(default=1, ge=1, description=_LOSS_CHUNK_HELP)
 
 
 class GSPOConfig(_OnPolicyGroupConfig):
@@ -183,7 +260,9 @@ class GSPOConfig(_OnPolicyGroupConfig):
     normalize_advantage: Literal[True] = True
     advantage_epsilon: float = Field(default=1e-6, gt=0)
     loss_reduction: Literal["sequence_mean", "token_mean"] = "sequence_mean"
-    num_loss_chunks: int = 1
+    num_loss_chunks: int = Field(
+        default=1, description="Only 1 is valid for GSPO. Sequence clipping requires a complete response."
+    )
 
     @field_validator("num_loss_chunks")
     @classmethod
@@ -201,7 +280,7 @@ class DAPOConfig(BaseModel):
     name: Literal["dapo"]
     group_size: int = Field(ge=2)
     num_prompts_per_step: int = Field(ge=1)
-    num_loss_chunks: int = Field(default=1, ge=1)
+    num_loss_chunks: int = Field(default=1, ge=1, description=_LOSS_CHUNK_HELP)
     ratio_clip_low: float = Field(default=0.20, gt=0, lt=1)
     ratio_clip_high: float = Field(default=0.28, gt=0, lt=1)
     normalize_advantage: bool = True
@@ -217,6 +296,74 @@ class DAPOConfig(BaseModel):
         if self.ratio_clip_low > self.ratio_clip_high:
             raise ValueError("ratio_clip_low must not exceed ratio_clip_high")
         return self
+
+
+class CISPOConfig(_OnPolicyGroupConfig):
+    """Truncated-importance-weight REINFORCE (CISPO, arXiv:2506.13585) with group advantages.
+
+    Inherits upstream ``CISPOLoss`` through the trainer's loss-config mapping.
+    ``max_ratio`` caps the detached trainer/generator ratio ``p/q`` without
+    zeroing the gradient. Unlike TIS (``tis: None`` pinned here), the ratio
+    denominator is the generator behavior policy ``q``, not a separate
+    frozen-old policy forward. Synchronous schedules only; R3 replay and
+    ``off_policy_correction`` are not admitted for this objective yet.
+    """
+
+    name: Literal["cispo"] = "cispo"
+    max_ratio: float = Field(default=2.0, ge=1)
+    normalize_advantage: bool = True
+    advantage_epsilon: float = Field(default=1e-6, gt=0)
+    loss_reduction: Literal["token_mean"] = "token_mean"
+    num_loss_chunks: int = Field(default=1, ge=1, description=_LOSS_CHUNK_HELP)
+
+
+class IcePopConfig(_OnPolicyGroupConfig):
+    """Masked-importance-weight REINFORCE (IcePop, arXiv:2510.18855) with group advantages.
+
+    Tokens whose trainer/generator ratio ``p/q`` falls outside
+    ``[ratio_mask_low, ratio_mask_high]`` receive zero gradient, while tokens
+    inside the band keep their unclipped ratio weight. This band is on
+    ``p/q`` (trainer over generator); it is distinct from TISConfig's
+    decoupled ``old/q`` mask, so ``tis`` is pinned to ``None``. Synchronous
+    schedules only.
+    """
+
+    name: Literal["icepop"] = "icepop"
+    ratio_mask_low: float = Field(default=0.5, gt=0, le=1)
+    ratio_mask_high: float = Field(default=5.0, ge=1)
+    normalize_advantage: bool = True
+    advantage_epsilon: float = Field(default=1e-6, gt=0)
+    loss_reduction: Literal["token_mean"] = "token_mean"
+    num_loss_chunks: int = Field(default=1, ge=1, description=_LOSS_CHUNK_HELP)
+
+    @model_validator(mode="after")
+    def _validate_band(self) -> IcePopConfig:
+        if not 0 < self.ratio_mask_low <= 1 <= self.ratio_mask_high:
+            raise ValueError(
+                "icepop requires 0 < ratio_mask_low <= 1 <= ratio_mask_high, got "
+                f"[{self.ratio_mask_low}, {self.ratio_mask_high}]"
+            )
+        return self
+
+
+class DPPOConfig(_OnPolicyGroupConfig):
+    """Divergence-trust-region policy gradient (DPPO, arXiv:2602.04879) with group advantages.
+
+    Drops tokens whose probability ``p`` moved further than
+    ``divergence_threshold`` from the generator's ``q`` in the direction
+    their advantage pushes them, and truncates the detached ratio ``p/q``
+    at ``max_ratio`` (kept tokens below the cap still receive gradient).
+    Synchronous schedules only; TIS, R3 replay and PPO-clip correction are
+    not admitted for this objective yet.
+    """
+
+    name: Literal["dppo"] = "dppo"
+    divergence_threshold: float = Field(default=0.2, gt=0)
+    max_ratio: float = Field(default=5.0, ge=1)
+    normalize_advantage: bool = True
+    advantage_epsilon: float = Field(default=1e-6, gt=0)
+    loss_reduction: Literal["token_mean"] = "token_mean"
+    num_loss_chunks: int = Field(default=1, ge=1, description=_LOSS_CHUNK_HELP)
 
 
 class CriticConfig(BaseModel):
@@ -305,7 +452,7 @@ class PPOConfig(BaseModel):
     normalize_advantage: bool
     advantage_epsilon: float = Field(gt=0)
     loss_reduction: Literal["token_mean", "sequence_mean"] = "sequence_mean"
-    num_loss_chunks: int = Field(default=1, strict=True, ge=1)
+    num_loss_chunks: int = Field(default=1, strict=True, ge=1, description=_LOSS_CHUNK_HELP)
     """Sequence chunks for lm_head + loss; 1 keeps unchunked full logits."""
     tis: TISConfig | None = None
     expert_replay: ExpertReplayConfig = Field(default_factory=ExpertReplayConfig)
@@ -348,20 +495,59 @@ class PPOConfig(BaseModel):
 class RolloutConfig(BaseModel):
     """Sampling parameters and token/turn budgets for behavior rollouts.
 
-    P2 only supports the controlled sampling point ``temperature=1``,
-    ``top_p=1``, ``top_k=0`` with ``processed_logprobs``; the root
-    :class:`RLConfig` enforces that exact point so processed behavior
-    logprobs stay synonymous with canonical raw logprobs.
+    The rollout sampling point is ``temperature=0.5``, ``top_p=1``,
+    ``top_k=0`` with ``processed_logprobs``.
+
+    ``temperature`` is not pinned to 1: vLLM's ``processed_logprobs`` are
+    computed from the **temperature-scaled** logits (``apply_temperature``
+    runs before the top-k/top-p mask, and the processed logits are what the
+    logprobs are taken from), so the trainer has to divide by the **same**
+    temperature to stay bitwise equal to the server. The requirement is
+    therefore that the rollout and the trainer agree, not that either is 1.
+    The root :class:`RLConfig` keeps them equal.
+
+    A reasoning model spends its budget before the answer appears and
+    easily re-derives the same result in a loop at a higher temperature,
+    which leaves its thinking block unclosed and the rollout unusable, so
+    the default sits below 1.
     """
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
 
+    repetition_detection: RepetitionDetectionConfig | None = Field(default=None, exclude_if=lambda value: value is None)
     message_mask: MessageMaskConfig | None = None
-    temperature: float = Field(ge=0, allow_inf_nan=False)
-    top_p: float = Field(gt=0, le=1, allow_inf_nan=False)
-    top_k: int = Field(strict=True, ge=0)
-    max_prompt_tokens: int = Field(strict=True, ge=1)
-    max_response_tokens: int = Field(strict=True, ge=1)
+    effort: Annotated[float, Field(strict=True, ge=0, le=0.99, allow_inf_nan=False)] | InklingEffortName | None = Field(
+        default=None,
+        validation_alias=AliasChoices("effort", "reasoning_effort"),
+        exclude_if=lambda value: value is None,
+        description=(
+            "Optional model-specific prompt control. Inkling-2 accepts finite numbers in [0, 0.99] or "
+            "none, minimal, low, medium, high, xhigh, max. Fresh Mini RLTrainer runs default to none (0.0) "
+            "when both effort controls are omitted. Zero does not guarantee no thinking. "
+            "Omit for Kimi-VL. Rendered into prompt tokens before generation."
+        ),
+    )
+    temperature: float = Field(
+        default=DEFAULT_ROLLOUT_TEMPERATURE, strict=True,
+        ge=MIN_ROLLOUT_TEMPERATURE, le=MAX_ROLLOUT_TEMPERATURE, allow_inf_nan=False,
+        description=(
+            "Finite temperature in [0.01, 2] (default 0.5). Shared by sampling and policy scoring. "
+            "vLLM 0.35 raises smaller positive values to 0.01. Zero selects greedy decoding."
+        ),
+    )
+    top_p: float = Field(default=1.0, gt=0, le=1, allow_inf_nan=False)
+    top_k: int = Field(default=0, strict=True, ge=0)
+    max_prompt_tokens: int = Field(
+        strict=True, ge=1,
+        description="Required positive input token budget. Reserve space for the full response in both contexts.",
+    )
+    max_response_tokens: int = Field(
+        strict=True, ge=1,
+        description=(
+            "Required positive output token budget per response, including reasoning. Prompt plus response "
+            "must fit train.seq_len and the effective generator.max_model_len. Message tasks also check context."
+        ),
+    )
     logprobs_mode: Literal["processed_logprobs"]
     seed: int = Field(strict=True, ge=0)
 
@@ -371,6 +557,37 @@ class RolloutConfig(BaseModel):
         if isinstance(value, bool):
             raise ValueError(f"value must be a number, not a boolean: {value!r}")
         return value
+
+    def sampling_params(self) -> dict[str, Any]:
+        """The sampling point, as the generator and the trainer both see it.
+
+        One source for the values that have to agree across the server and
+        the trainer: the temperature the server divides its logits by, the
+        nucleus the server masks with, the response budget the server stops
+        at and the seed the server samples from. The trainer divides the
+        logits by the same temperature so its logprobs stay bitwise equal
+        to the server's, so a divergence here is a silent correctness bug.
+        """
+        return {
+            "temperature": self.temperature,
+            "top_p": self.top_p,
+            "top_k": self.top_k,
+            "max_tokens": self.max_response_tokens,
+            "seed": self.seed,
+        }
+
+    def apply_to_generator(self, generator: VLLMConfig) -> VLLMConfig:
+        """Return the generator with this rollout's sampling point applied.
+
+        The generator's own sampling fields become a copy of the rollout's,
+        so the server samples exactly the distribution the trainer scores.
+        """
+        if generator.repetition_detection is not None and generator.repetition_detection != self.repetition_detection:
+            raise ValueError("generator.repetition_detection must match rollout.repetition_detection")
+        params = self.sampling_params()
+        if self.repetition_detection is not None:
+            params["repetition_detection"] = self.repetition_detection
+        return generator.model_copy(update=params)
 
 
 DEFAULT_COLOCATED_GPU_MEMORY_UTILIZATION = 0.40
@@ -387,26 +604,119 @@ class MonarchConfig(BaseModel):
 
     trainer_gpus: int = Field(strict=True, ge=1)
     generator_gpus: int = Field(strict=True, ge=1)
-    rollout_workers: int = Field(strict=True, ge=1)
-    max_concurrent_rollouts: int = Field(strict=True, ge=1)
-    colocate_generators: bool = Field(default=False, strict=True)
+    rollout_workers: int = Field(
+        strict=True, ge=1,
+        description="Required number of rollout workers, at least 1. Use exactly 1 with global_rollout_pool.",
+    )
+    max_concurrent_rollouts: int = Field(
+        strict=True, ge=1,
+        description=(
+            "Required positive request budget. The global pool caps in-flight requests across all TP1 engines. "
+            "Each replica can accept up to ceil(budget / generator_gpus). With independent concurrent groups, "
+            "provision at least group_size times max_concurrent_rollout_groups requests."
+        ),
+    )
+    global_rollout_pool: bool = Field(
+        default=False, strict=True, exclude_if=lambda value: not value,
+        description=(
+            "Default false. True shares request credits across all serving replicas with sticky sessions and "
+            "one rollout worker. Ready groups may outnumber active requests. DP splitting happens after admission."
+        ),
+    )
+    """Share one request budget across all generator replicas.
+
+    A single concurrent rollout worker owns session leases and admissions.
+    The controller can keep more groups ready than there are generation slots.
+    Only the training batcher partitions admitted samples among training ranks.
+    """
+    colocate_generators: bool = Field(
+        default=False, strict=True,
+        description="Default false. Share trainer cards with generators. Colocated sync requires level-1 sleep.",
+    )
     """Reuse trainer cards for single-GPU vLLM replicas with native sleep/wake."""
+    trainer_cache_release_free_fraction: float | None = Field(
+        default=None,
+        strict=True,
+        gt=0.0,
+        lt=1.0,
+        allow_inf_nan=False,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Optional free-device-memory fraction strictly between 0 and 1. Before each optimizer-warm "
+            "update (policy version > 0), each trainer below this fraction releases unused CUDA allocator "
+            "blocks once before image preprocessing. For example 0.06 means 6% free. This can reduce retries "
+            "but synchronizes the affected rank and cannot free live tensors. None skips the check."
+        ),
+    )
+    trainer_tail_cache_release_free_fraction: float | None = Field(
+        default=None,
+        strict=True,
+        gt=0.0,
+        lt=1.0,
+        allow_inf_nan=False,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Optional free-device-memory fraction strictly between 0 and 1. On synchronous GRPO updates "
+            "with policy version greater than zero and at least two microbatches, each trainer checks its "
+            "device free memory once before the final microbatch model forward. A rank below this fraction "
+            "releases unused CUDA allocator blocks, which can synchronize it. None skips the check."
+        ),
+    )
+    trainer_post_step_cache_release_free_fraction: float | None = Field(
+        default=None,
+        strict=True,
+        gt=0.0,
+        lt=1.0,
+        allow_inf_nan=False,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Optional free-device-memory fraction strictly between 0 and 1 for disjoint trainers. "
+            "After a warm optimizer update (input policy version > 0), each rank below this threshold "
+            "returns unused CUDA allocator blocks before publishing weights. For example 0.04 means "
+            "4% free. This can synchronize the rank. None skips the check. Colocated runs already "
+            "release training memory before waking generators."
+        ),
+    )
+    release_trainer_cache_before_generator_start: StrictBool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description=(
+            "Release unused trainer CUDA cache on every rank after initialization and policy-version validation "
+            "and before starting any vLLM replica. Requires colocate_generators=True."
+        ),
+    )
     colocated_gpu_memory_utilization: float = Field(
-        default=DEFAULT_COLOCATED_GPU_MEMORY_UTILIZATION, gt=0, lt=1, allow_inf_nan=False
+        default=DEFAULT_COLOCATED_GPU_MEMORY_UTILIZATION, gt=0, lt=1, allow_inf_nan=False,
+        description=(
+            "Finite fraction of each shared GPU targeted by vLLM, strictly between 0 and 1 (default 0.40). "
+            "Leave room for resident trainer state, collectives and wake-up. Exclusive GPUs use "
+            "generator.gpu_memory_utilization. This fraction cannot bound the trainer peak."
+        ),
     )
     """vLLM memory target only on cards shared with the resident trainer."""
-    max_concurrent_rollout_groups: int = Field(default=1, strict=True, ge=1)
+    max_concurrent_rollout_groups: int = Field(
+        default=1, strict=True, ge=1,
+        description=(
+            "Positive concurrent prompt groups, default 1. Bounds rendering and scoring work. "
+            "At most num_prompts_per_step, or the larger of that and evaluation.sample_count with a global pool."
+        ),
+    )
     """How many rollout groups of one step may run at once.
 
     The default ``1`` keeps the legacy strictly serial per-group rollout.
-    Above ``1`` the controller fans the step's groups out under a semaphore,
-    so ``max_concurrent_rollouts`` must cover ``group_size`` siblings per
-    inflight group; that bound is what keeps the vLLM ``max-num-seqs``
-    derivation (``max_concurrent_rollouts / generator_gpus`` per replica)
-    honest for the actual simultaneous sibling count. The root
-    :class:`RLConfig` enforces both the slot bound and
-    ``max_concurrent_rollout_groups <= algorithm.num_prompts_per_step``.
+    With independent workers all siblings of every concurrent group must
+    fit the generation budget. With a shared pool the group limit bounds
+    preparation and scoring concurrency, while individual requests wait
+    for a free generation slot. A fixed evaluation may use the full snapshot.
     """
+    checkpoint_hash_workers: int = Field(
+        default=4, strict=True, ge=1, le=16, exclude_if=lambda value: value == 4,
+        description=(
+            "Concurrent SHA-256 shard readers for committed task-pair or draft checkpoints. "
+            "Integer 1–16, default 4, capped by the number of shards. More readers increase CPU and I/O "
+            "pressure. This does not change DCP writers, file coverage or the commit barrier."
+        ),
+    )
     startup_timeout_seconds: float = Field(default=600.0, gt=0, allow_inf_nan=False)
     """Overall budget for one :class:`~titaninfra.rl.runtime.monarch.MonarchRuntime`
     construction (mesh spawns, elastic env, actor spawns, service bring-up).
@@ -429,6 +739,13 @@ class MonarchConfig(BaseModel):
     (the runtime assigns trainer GPUs first, then generator GPUs). ``None``
     (the default) keeps automatic device selection.
     """
+
+    @property
+    def allocated_gpu_count(self) -> int:
+        """Number of unique GPUs authorized by the trainer/generator topology."""
+        if self.colocate_generators:
+            return max(self.trainer_gpus, self.generator_gpus)
+        return self.trainer_gpus + self.generator_gpus
 
     @field_validator("device_ids", mode="before")
     @classmethod
@@ -473,14 +790,67 @@ class MonarchConfig(BaseModel):
         return value
 
 
+    @model_validator(mode="after")
+    def _validate_cache_release_placement(self):
+        if self.release_trainer_cache_before_generator_start and not self.colocate_generators:
+            raise ValueError("release_trainer_cache_before_generator_start requires colocate_generators=True")
+        if self.trainer_post_step_cache_release_free_fraction is not None and self.colocate_generators:
+            raise ValueError(
+                "trainer_post_step_cache_release_free_fraction requires colocate_generators=False"
+            )
+        return self
+
+
 class RendererConfig(BaseModel):
     """Pure-Python family template selection for SFT/RL rendering."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
 
     family: Literal["kimi_vl", "inkling2_loop"] = "kimi_vl"
-    reasoning_effort: float | None = Field(default=None, ge=0, le=0.99, exclude_if=lambda value: value is None)
+    reasoning_effort: float | None = Field(
+        default=None, strict=True, ge=0, le=0.99, allow_inf_nan=False, exclude_if=lambda value: value is None,
+        description="Legacy numeric Inkling control. Prefer rollout.effort. If both are set they must agree.",
+    )
     system_instruction: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    image_budget: ImageBudgetConfig | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Opt-in visual token and image dimension limits for a controlled renderer probe. "
+            "Public RL training does not currently admit this option."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _validate_image_budget(self) -> RendererConfig:
+        if self.image_budget is not None:
+            if self.family != "inkling2_loop":
+                raise ValueError("renderer.image_budget requires the verified Inkling image budget adapter")
+            from titaninfra.data.multimodal.inkling2_image_budget import Inkling2ImageBudgetConfig
+
+            Inkling2ImageBudgetConfig.model_validate(self.image_budget.model_dump())
+        return self
+
+    def image_prompt_limit(
+        self, *, max_prompt_tokens: int | None, max_response_tokens: int | None, max_context_tokens: int | None
+    ) -> int | None:
+        """Resolve the full rendered prompt limit after reserving the response."""
+        if self.image_budget is None:
+            return None
+        limits = (max_prompt_tokens, max_response_tokens, max_context_tokens)
+        if any(type(value) is not int or value < 1 for value in limits):
+            raise ValueError("image budgeting requires positive prompt, response and context token limits")
+        prompt_limit = min(max_prompt_tokens, max_context_tokens - max_response_tokens)
+        if prompt_limit < 1:
+            raise ValueError("no prompt space remains after reserving the response")
+        return prompt_limit
+
+
+def _reject_unverified_rl_image_budget(renderer: RendererConfig) -> None:
+    if getattr(renderer, "image_budget", None) is not None:
+        raise ValueError(
+            "renderer.image_budget is only supported in controlled renderer probes; Mini image GRPO is gated"
+        )
 
 
 class RolloutTestConfig(BaseModel):
@@ -515,6 +885,199 @@ class RolloutTestConfig(BaseModel):
         return value
 
 
+class PromptFilterResourcesConfig(BaseModel):
+    """Independent rollout-only resources used to screen prompt candidates.
+
+    Screening uses one TP1 vLLM replica per GPU in the already authorized RL
+    GPU union and a shared request pool with one rollout worker. It never
+    starts the trainer, critic, optimizer, or online MTP training. A configured
+    factory DSpark may serve its original static head for screening.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, allow_inf_nan=False)
+
+    gpu_memory_utilization: float = Field(
+        default=0.85,
+        gt=0.0,
+        lt=1.0,
+        description="vLLM memory target on each screening GPU, strictly between 0 and 1 (default 0.85).",
+    )
+    max_num_seqs: int = Field(
+        default=16,
+        ge=1,
+        description="Positive per-replica sequence limit for screening vLLM servers (default 16).",
+    )
+    max_num_batched_tokens: int = Field(
+        default=4096,
+        ge=1,
+        description="Positive per-replica batched-token budget, at least max_num_seqs (default 4096).",
+    )
+    max_concurrent_rollouts: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "Positive shared screening request-credit budget. None uses authorized screening GPU count times "
+            "max_num_seqs."
+        ),
+    )
+    max_concurrent_rollout_groups: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "Positive screening prompt-group concurrency. None uses the resolved screening batch width."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _validate_screening_budgets(self) -> PromptFilterResourcesConfig:
+        if self.max_num_batched_tokens < self.max_num_seqs:
+            raise ValueError("prompt_filter.resources.max_num_batched_tokens must be >= max_num_seqs")
+        return self
+
+    def resolve_max_concurrent_rollouts(self, authorized_gpu_count: int) -> int:
+        """Resolve the shared credit count against the already authorized GPU union."""
+        if type(authorized_gpu_count) is not int or authorized_gpu_count < 1:
+            raise ValueError("authorized_gpu_count must be a positive integer")
+        resolved = self.max_concurrent_rollouts or authorized_gpu_count * self.max_num_seqs
+        if resolved > authorized_gpu_count * self.max_num_seqs:
+            raise ValueError(
+                "prompt_filter.resources.max_concurrent_rollouts exceeds authorized screening GPU count "
+                "times max_num_seqs"
+            )
+        return resolved
+
+    def resolve_max_concurrent_rollout_groups(self, filter_batch_width: int) -> int:
+        """Resolve screening group concurrency against its own batch width."""
+        if type(filter_batch_width) is not int or filter_batch_width < 1:
+            raise ValueError("filter_batch_width must be a positive integer")
+        resolved = self.max_concurrent_rollout_groups or filter_batch_width
+        if resolved > filter_batch_width:
+            raise ValueError("prompt_filter rollout groups exceed screening batch width")
+        return resolved
+
+
+class PromptFilterConfig(BaseModel):
+    """Bounded pass-rate selection from the training stream before admission.
+
+    Filtering is opt-in. The seed is independent of evaluation and advances
+    once per sampling round, making selection replayable without touching
+    the dataset during configuration validation.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, allow_inf_nan=False)
+
+    enabled: bool = Field(
+        default=False,
+        description="Enable deterministic binary-reward prompt selection from the training stream.",
+    )
+    sample_count: int | None = Field(
+        default=None, ge=1,
+        description=(
+            "Number of candidate prompts read from the start of the training stream. Required when enabled; "
+            "must cover every training prompt slot."
+        ),
+    )
+    resources: PromptFilterResourcesConfig = Field(
+        default_factory=PromptFilterResourcesConfig,
+        description="Independent rollout-only vLLM pool settings for prompt screening.",
+    )
+    prompts_per_batch: int | None = Field(
+        default=None, ge=1,
+        description=(
+            "Candidate prompts evaluated together under the frozen policy. None uses a bounded window based "
+            "on screening request credits, native group size and candidate count. The last batch may be shorter. "
+            "Shared group and request limits still bound concurrency."
+        ),
+    )
+    streaming: bool = Field(
+        default=False,
+        exclude_if=lambda value: value is False,
+        description=(
+            "Share screening request and group credits across sampling rounds of each bounded "
+            "candidate batch under one frozen policy, without waiting for each round to drain."
+        ),
+    )
+    streaming_window_batches: int = Field(
+        default=1,
+        ge=1,
+        exclude_if=lambda value: value == 1,
+        description=(
+            "Maximum number of consecutive logical candidate batches dispatched together at frozen v0. "
+            "A positive integer, default 1. Values above 1 require streaming=true. A shorter final "
+            "window is allowed. Group IDs and round seeds retain their original batch boundaries. "
+            "Larger windows hold more returned trajectories on the host. Request, group and vLLM "
+            "sequence limits still apply."
+        ),
+    )
+    samples_per_prompt: int | None = Field(
+        default=None, ge=2,
+        description=(
+            "Responses sampled per candidate prompt for pass-rate estimation. None uses algorithm.group_size; "
+            "otherwise this must be a multiple of algorithm.group_size."
+        ),
+    )
+    min_pass_rate: float = Field(
+        default=0.0, ge=0.0, lt=1.0,
+        description="Lower pass-rate threshold; candidate must be strictly above this value.",
+    )
+    max_pass_rate: float = Field(
+        default=1.0, gt=0.0, le=1.0,
+        description="Upper pass-rate threshold; candidate must be strictly below this value.",
+    )
+    min_valid_responses: int = Field(
+        default=2, ge=2,
+        description="Minimum valid, non-truncated responses required to evaluate a candidate prompt.",
+    )
+    max_truncation_rate: float = Field(
+        default=1.0, ge=0.0, le=1.0,
+        description="Reject a candidate only when its measured truncation rate exceeds this bound.",
+    )
+    seed: int = Field(
+        default=1729, ge=0, le=2_147_483_647,
+        description=(
+            "Non-negative 32-bit signed sampling base seed, independent of evaluation.seed. "
+            "Each additional group-sized sampling round increments it once."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _validate_filter(self) -> PromptFilterConfig:
+        if not self.enabled:
+            for name, field in type(self).model_fields.items():
+                default = field.default_factory() if field.default_factory is not None else field.default
+                if getattr(self, name) != default:
+                    raise ValueError(f"disabled prompt_filter does not accept non-default {name}")
+            return self
+        if self.sample_count is None:
+            raise ValueError("enabled prompt_filter requires sample_count")
+        if self.prompts_per_batch is not None and self.prompts_per_batch > self.sample_count:
+            raise ValueError("prompt_filter.prompts_per_batch must not exceed sample_count")
+        if self.streaming_window_batches > 1 and not self.streaming:
+            raise ValueError("prompt_filter.streaming_window_batches above 1 requires streaming=True")
+        if self.min_pass_rate >= self.max_pass_rate:
+            raise ValueError("prompt_filter requires min_pass_rate < max_pass_rate")
+        if self.samples_per_prompt is not None and self.min_valid_responses > self.samples_per_prompt:
+            raise ValueError("min_valid_responses must not exceed samples_per_prompt")
+        return self
+
+    def resolve_prompts_per_batch(self, *, authorized_gpu_count: int, group_size: int) -> int:
+        """Resolve a screening window independently of the train batch width."""
+        if not self.enabled or self.sample_count is None:
+            raise ValueError("screening batch width requires an enabled prompt_filter with sample_count")
+        if type(group_size) is not int or group_size < 1:
+            raise ValueError("screening native group size must be a positive integer")
+        credits = self.resources.resolve_max_concurrent_rollouts(authorized_gpu_count)
+        if self.prompts_per_batch is not None:
+            width = self.prompts_per_batch
+        else:
+            # Keep up to four credit-sized waves ready so short requests
+            # can be refilled while long siblings are still generating.
+            one_wave = (credits + group_size - 1) // group_size
+            width = min(self.sample_count, max(4 * one_wave, self.resources.max_concurrent_rollout_groups or 1))
+        self.resources.resolve_max_concurrent_rollout_groups(width)
+        return width
+
+
 class EvaluationConfig(BaseModel):
     """Periodic fixed-sample evaluation under the frozen policy.
 
@@ -529,9 +1092,8 @@ class EvaluationConfig(BaseModel):
     training admission.
 
     Integer fields are strict (``True``/``False`` and floats are rejected
-    instead of lax-coerced); ``sample_count`` must additionally be divisible
-    by ``algorithm.num_prompts_per_step`` so every evaluation batch matches the
-    freeze_step runtime contract.
+    instead of lax-coerced). Independent workers evaluate in training-width
+    batches. With a global pool the whole fixed snapshot is one frozen step.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -552,7 +1114,7 @@ class EvaluationConfig(BaseModel):
     deterministic per-request sampling. None keeps legacy sampling.
     """
     sample_count: int = Field(default=16, strict=True, ge=1)
-    """Number of prompts; divisible by ``algorithm.num_prompts_per_step``."""
+    """Number of fixed prompts, independent of training width with a global pool."""
     interval: int = Field(default=8, strict=True, ge=1)
     """Committed optimizer updates between two frozen-policy evaluations."""
     before_training: bool = Field(default=True, strict=True)
@@ -646,7 +1208,13 @@ class AsyncConfig(BaseModel):
             return min(self.window_size, self.max_policy_age + 1)
         return self.window_size
 
-    def validate_algorithm(self, algorithm: GRPOConfig | PPOConfig | DAPOConfig | DrGRPOConfig | GSPOConfig) -> None:
+    def validate_algorithm(
+        self,
+        algorithm: (
+            GRPOConfig | PPOConfig | DAPOConfig | DrGRPOConfig | GSPOConfig
+            | CISPOConfig | IcePopConfig | DPPOConfig
+        ),
+    ) -> None:
         if (
             self.stale_policy == "correct"
             and algorithm.off_policy_correction is None
@@ -744,12 +1312,49 @@ class VLLMWeightConfig(BaseModel):
 
     backend: Literal["nccl", "sparse_nccl"] = "nccl"
     verification_mode: Literal["full", "sampled"] = "full"
+    full_checksum_mode: Literal["stock", "profile", "pinned"] = Field(
+        default="stock",
+        exclude_if=lambda value: value == "stock",
+        description=(
+            "Implementation of complete per-worker SHA-256 readback. Stock uses vLLM, profile times blocking "
+            "readback, and pinned pipelines the host copy and hash. Profile and pinned require full verification. "
+            "Joint Mini DSpark uses this same mode during warm initialization and online publication."
+        ),
+    )
+    full_checksum_buffer_mib: int | None = Field(
+        default=None,
+        strict=True,
+        ge=1,
+        le=64,
+        exclude_if=lambda value: value is None,
+        description="Size of each of two pinned host buffers per worker in MiB. Pinned mode defaults to 16 MiB each.",
+    )
     full_verify_interval: int = Field(default=20, ge=1)
     sparse_cpu_offload: bool = Field(default=True, strict=True)
     """Keep sparse BF16 snapshots on pinned CPU for CUDA masters, else on the master device when disabled."""
     transfer_dtype: Literal["bfloat16"] = "bfloat16"
+    match_inkling2_hf_export_dtypes: bool = Field(
+        default=False,
+        strict=True,
+        exclude_if=lambda value: value is False,
+        description=(
+            "Inkling-2 Mini dense NCCL publication only. Preserve FP32 tensors selected by the model's "
+            "HF export rules and transmit other weights in BF16. False retains all-BF16 publication."
+        ),
+    )
     nccl_base_port: int = Field(default=29500, ge=1, le=65535, strict=True)
     """Base rendezvous port; replica ``i`` uses ``nccl_base_port + i``."""
+
+
+    @model_validator(mode="after")
+    def _validate_full_checksum(self):
+        if self.match_inkling2_hf_export_dtypes and self.backend != "nccl":
+            raise ValueError("weights.match_inkling2_hf_export_dtypes requires dense NCCL")
+        if self.full_checksum_mode != "stock" and self.verification_mode != "full":
+            raise ValueError("weights.full_checksum_mode requires verification_mode='full'")
+        if self.full_checksum_buffer_mib is not None and self.full_checksum_mode != "pinned":
+            raise ValueError("weights.full_checksum_buffer_mib requires full_checksum_mode='pinned'")
+        return self
 
 
 class FunctionRubricConfig(BaseModel):
@@ -1018,6 +1623,119 @@ class IFEnvironmentConfig(MessageEnvironmentConfig):
         return data
 
 
+class Inkling2MTPConfig(BaseModel):
+    """Detached Mini DSpark training. Omit RLConfig.mtp to disable it.
+
+    The factory draft has three decoder layers and seven prediction depths.
+    Neither value is a tunable number of in-model TorchTitan MTP layers.
+    Training the draft does not enable speculative sampling on the servers.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    raw_model_path: str = Field(
+        strict=True, min_length=1, pattern=r"^/.*\S$",
+        description="Absolute path to the original Mini config.json and mtp.safetensors directory on all trainers.",
+    )
+    warm_start_path: str | None = Field(
+        default=None, strict=True, pattern=r"^/.*\S$", exclude_if=lambda value: value is None,
+        description=(
+            "Optional absolute directory of a verified Mini SFT draft. Only fresh RL trainers read it. "
+            "Import FP32 decoder weights and start private RL AdamW at step zero. Pair with the manifest SHA-256."
+        ),
+    )
+    warm_start_manifest_sha256: str | None = Field(
+        default=None, strict=True, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda value: value is None,
+        description=(
+            "Trusted lowercase 64-digit SHA-256 of the offline SFT manifest. Requires warm_start_path. "
+            "This identity stays bound to the draft recipe and RL checkpoints across path relocation."
+        ),
+    )
+    mtp_scale: float = Field(
+        default=0.3, strict=True, gt=0, allow_inf_nan=False,
+        description=(
+            "Finite positive multiplier shared equally by the seven auxiliary CE terms, as in TorchTitan. "
+            "Scales only the detached decoder gradients. Omit mtp to disable training."
+        ),
+    )
+    lr: float = Field(
+        default=1e-5, strict=True, gt=0, allow_inf_nan=False,
+        description="Positive, finite learning rate for the independent AdamW optimizer. No target LR coupling.",
+    )
+    # Keep the schema-1 recipe digest and DCP identity of the original AdamW
+    # defaults. Every nondefault value is included in the resolved config.
+    beta1: float = Field(
+        default=0.9, strict=True, ge=0, lt=1, allow_inf_nan=False, exclude_if=lambda value: value == 0.9,
+        description="Draft AdamW first moment decay in [0, 1). Defaults to 0.9.",
+    )
+    beta2: float = Field(
+        default=0.999, strict=True, ge=0, lt=1, allow_inf_nan=False, exclude_if=lambda value: value == 0.999,
+        description="Draft AdamW second moment decay in [0, 1). Defaults to 0.999.",
+    )
+    eps: float = Field(
+        default=1e-8, strict=True, gt=0, allow_inf_nan=False, exclude_if=lambda value: value == 1e-8,
+        description="Finite positive stability term in the draft AdamW denominator. Defaults to 1e-8.",
+    )
+    weight_decay: float = Field(
+        default=0.0, strict=True, ge=0, allow_inf_nan=False, exclude_if=lambda value: value == 0.0,
+        description="Finite nonnegative decoupled decay on every private draft parameter. Zero disables decay.",
+    )
+    max_grad_norm: float = Field(
+        default=1.0, strict=True, gt=0, allow_inf_nan=False,
+        description="Positive, finite global L2 clip bound on the averaged draft gradients only.",
+    )
+    anchors_per_microbatch: int = Field(
+        default=4, strict=True, ge=1, le=64,
+        description=(
+            "Maximum selected anchors per rank per microbatch, 1–64. A higher cap improves potential coverage "
+            "and may select different positions. It increases draft work without increasing anchor_chunk_size."
+        ),
+    )
+    anchors_per_document: int | None = Field(
+        default=None, strict=True, ge=1, le=32, exclude_if=lambda value: value is None,
+        description=(
+            "Optional 1–32 evenly spaced eligible anchors per packed document. None samples by microbatch. "
+            "Requires an explicit max_num_documents with the product bounded by anchors_per_microbatch. "
+            "The selector keeps each document's training positions stable when documents are repacked."
+        ),
+    )
+    anchor_chunk_size: int = Field(
+        default=1, strict=True, ge=1, le=32,
+        description=(
+            "Process 1–32 anchors per draft forward and backward, at most anchors_per_microbatch. This bounds "
+            "context and vocabulary memory. Chunking does not change which anchors or depth counts are selected."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _check_chunk(self) -> Inkling2MTPConfig:
+        if (self.warm_start_path is None) != (self.warm_start_manifest_sha256 is None):
+            raise ValueError("warm_start_path and warm_start_manifest_sha256 must be provided together")
+        if self.anchors_per_document is not None and self.anchors_per_document > self.anchors_per_microbatch:
+            raise ValueError("anchors_per_document must be <= anchors_per_microbatch")
+        if self.anchor_chunk_size > self.anchors_per_microbatch:
+            raise ValueError("anchor_chunk_size must be <= anchors_per_microbatch")
+        return self
+
+
+def _validate_rl_vision_training(model, train):
+    """Keep RL vision updates disabled until their weight publication is verified."""
+    options = getattr(train, "vision_training", None)
+    if options is None:
+        return
+    from titaninfra.config.vision_training import VisionTrainingConfig
+
+    if not isinstance(options, VisionTrainingConfig):
+        raise ValueError("train.vision_training must be a validated VisionTrainingConfig")
+    groups = (options.backbone, options.connector)
+    if not any(group is not None for group in groups):
+        raise ValueError("train.vision_training requires an explicit backbone or connector freeze")
+    if any(group is not None and group.freeze is not True for group in groups):
+        raise ValueError("RL vision training requires verified weight publication; only explicit freezes are supported")
+    if model.family not in ("inkling2_loop", "kimi_vl", "kimi_k2_7") or model.pp != 1:
+        raise ValueError("RL vision freezing requires a declared Inkling or Kimi-VL layout with pp=1")
+
+
 class RLConfig(BaseModel):
     """Root public recipe for P2 synchronous RL.
 
@@ -1064,8 +1782,68 @@ class RLConfig(BaseModel):
 
     model: ModelConfig
     train: TrainConfig
+    deterministic_training: bool = Field(
+        default=False, strict=True, exclude_if=lambda value: not value,
+        description=(
+            "Enable TorchTitan strict deterministic training and bind Mini projected FlexAttention to its "
+            "deterministic compiler options. Requires an explicit train.seed, synchronous Mini GRPO, "
+            "standard EP and model.compile=False. Default false. Does not control vLLM sampling or dispatch."
+        ),
+    )
+    deterministic_flex_dynamic: bool = Field(
+        default=False, strict=True, exclude_if=lambda value: not value,
+        description=(
+            "Opt in to dynamic-from-first-call compilation of Mini projected FlexAttention in deterministic "
+            "synchronous GRPO. Keeps the masks and deterministic kernel options. Sparse-mask and stride guards "
+            "can still trigger recompilation, and the first compile may take longer. Changes training replay "
+            "identity and must match the source checkpoint. Default false preserves the automatic shape policy."
+        ),
+    )
+    inkling2_pre_w2: bool = Field(
+        default=False, strict=True, exclude_if=lambda value: not value,
+        description=(
+            "Opt in to scaling Mini's FP32 SiTU-GLU activations by the actual router scores before the single "
+            "BF16 cast and W2. Changes training numerics and checkpoint identity; sends one additional "
+            "differentiable FP32 scalar per route. Restricted to ordinary synchronous single-turn EP8 AdamW "
+            "without R3, MTP or other unverified combinations. Default false retains the original expert math."
+        ),
+    )
+    max_num_documents: int | None = Field(
+        default=None, strict=True, gt=0, exclude_if=lambda value: value is None,
+        description=(
+            "Positive document cap per packed local microbatch. Default None lets the packer fill its token budget. "
+            "1 isolates documents. A higher cap can reduce padding and microbatch count without changing row width."
+        ),
+    )
+    """Maximum rollout documents packed per local microbatch. One disables co-packing."""
+    packed_trim_alignment: int | None = Field(
+        default=None, strict=True, ge=1, exclude_if=lambda value: value is None,
+        description=(
+            "Optional execution width alignment in tokens. None keeps the original packed width. "
+            "A positive multiple of algorithm.num_loss_chunks dividing train.seq_len trims only "
+            "the common right padding of a complete DP row. Try 128 or 256 for block-causal FlexAttention. "
+            "Requires standard EP and no Muon QK-Clip. Disables fixed training graphs. "
+            "Requires synchronous token-mean GRPO without TIS or MTP, TP=CP=PP=1 and local_batch_size=1."
+        ),
+    )
+    balance_packed_rows: bool = Field(
+        default=False, strict=True, exclude_if=lambda value: not value,
+        description=(
+            "Default false. Swap complete leaves between matching shards of two explicit HSDP replicas "
+            "for GRPO without TIS and PP=CP=1. Balance loss and routing token counts and image patches. "
+            "Fixed-width activations and the largest individual leaf are unchanged."
+        ),
+    )
+    """Balance complete packed rows across two HSDP replicas before rank selection.
+
+    The trainer preserves shard coordinates and admission order. Swaps must
+    improve a measured token or vision workload without regressing the others.
+    """
     renderer: RendererConfig = Field(default_factory=RendererConfig)
-    algorithm: GRPOConfig | PPOConfig | DAPOConfig | DrGRPOConfig | GSPOConfig
+    algorithm: (
+        GRPOConfig | PPOConfig | DAPOConfig | DrGRPOConfig | GSPOConfig
+        | CISPOConfig | IcePopConfig | DPPOConfig
+    )
     environment: (
         FunctionEnvConfig
         | RLGymEnvironmentConfig
@@ -1074,8 +1852,18 @@ class RLConfig(BaseModel):
         | ActorEnvironmentConfig
     )
     rubric: FunctionRubricConfig | CompositeRubricConfig
+    task_pair: ToolTaskPair | None = Field(default=None, exclude_if=lambda value: value is None)
     rollout: RolloutConfig
+    prompt_filter: PromptFilterConfig | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Optional deterministic pass-rate filter for a finite prefix of the training stream.",
+    )
     resources: MonarchConfig
+    mtp: Inkling2MTPConfig | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+        description="Optional detached online Mini DSpark training. Independent of vLLM speculation. None disables it.",
+    )
     generator: VLLMConfig
     weights: VLLMWeightConfig
     schedule: SyncConfig | PipelinedConfig | AsyncConfig
@@ -1099,17 +1887,58 @@ class RLConfig(BaseModel):
             return ScheduleMode.COLOCATED_SLEEP
         return ScheduleMode.STATIC_DISJOINT
 
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_train_backend(cls, value: Any) -> Any:
+        if not isinstance(value, dict) or "train" not in value:
+            return value
+        train = value["train"]
+        if isinstance(train, TrainConfig):
+            if train.data_backend == "torchtitan":
+                return value
+            data = dict(value)
+            data["train"] = train.model_copy(update={"data_backend": "torchtitan"})
+            return data
+        if isinstance(train, dict) and train.get("data_backend") != "torchtitan":
+            data = dict(value)
+            data["train"] = {**train, "data_backend": "torchtitan"}
+            return data
+        return value
+
     @model_serializer(mode="wrap")
     def _serialize_recipe(self, handler):
         values = handler(self)
         if "train" in values:
             values["train"].pop("diagnostics", None)
+        if self.rollout.effort is not None and "renderer" in values:
+            # The typed rollout keeps the original name or value. Reconstruct
+            # the resolved template control on load without a second input.
+            values["renderer"].pop("reasoning_effort", None)
         return values
 
     def model_copy(self, *, update=None, deep=False):
-        if not update or not (update.keys() & {"diagnostics", "train"}):
+        coupled = {"diagnostics", "train", "mtp", "rollout", "renderer", "generator", "model", "algorithm"}
+        flex_guard = {"deterministic_training", "model", "schedule", "algorithm", "train"}
+        if not update or (
+            self.mtp is None
+            and not (update.keys() & coupled)
+            and "deterministic_flex_dynamic" not in update
+            and "inkling2_pre_w2" not in update
+            and not self.inkling2_pre_w2
+            and not (self.deterministic_flex_dynamic and update.keys() & flex_guard)
+        ):
             return super().model_copy(update=update, deep=deep)
         values = {key: getattr(self, key) for key in self.model_fields_set}
+        if "rollout" in update:
+            # Pydantic copies are unvalidated by default. Rebuild the previous
+            # mirrors from the new rollout, but validate explicit overrides.
+            incoming_rollout = RolloutConfig.model_validate(update["rollout"])
+            update = {**update, "rollout": incoming_rollout}
+            if "generator" not in update:
+                mirrors = set(self.rollout.sampling_params()) | {"repetition_detection"}
+                values["generator"] = self.generator.model_dump(exclude=mirrors, exclude_unset=True)
+            if "renderer" not in update and (self.rollout.effort is not None or incoming_rollout.effort is not None):
+                values["renderer"] = self.renderer.model_dump(exclude={"reasoning_effort"})
         if "diagnostics" in update and "train" not in update:
             incoming = DiagnosticsConfig.model_validate(update["diagnostics"])
             if "resources" in incoming.model_fields_set:
@@ -1117,8 +1946,38 @@ class RLConfig(BaseModel):
         result = type(self).model_validate(values | update)
         return result.model_copy(deep=True) if deep else result
 
+    def _resolve_policy_replay(self) -> None:
+        """Resolve model-dependent defaults before checking any incompatible modes."""
+        original = self.algorithm.expert_replay
+        spec = original.resolve_policy(self.model)
+        if not spec.enabled:
+            return
+        if isinstance(self.algorithm, _OnPolicyGroupConfig):
+            raise ValueError("expert_replay (R3) is unverified for this objective")
+        if original is not spec:
+            object.__setattr__(self, "algorithm", self.algorithm.model_copy(update={"expert_replay": spec}))
+        changes = {}
+        explicit = self.generator.model_fields_set
+        if "enable_prefix_caching" not in explicit:
+            changes["enable_prefix_caching"] = True
+        if (
+            self.model.name == "inkling2_loop/Mini"
+            and "enabled" not in original.model_fields_set
+            and self.environment.max_turns == 1
+            and "inkling2_r3_cache_isolation" not in explicit
+            and self.generator.cache_salt is None
+        ):
+            changes["inkling2_r3_cache_isolation"] = True
+        if changes:
+            generator = VLLMConfig.model_validate({**self.generator.model_dump(exclude_unset=True), **changes})
+            object.__setattr__(self, "generator", generator)
+
     @model_validator(mode="after")
     def _validate_recipe(self) -> RLConfig:
+        self._resolve_policy_replay()
+        if self.model.ac_offload_block_input:
+            raise ValueError("ac_offload_block_input requires ordinary Grain training and is unsupported in RL")
+        _validate_rl_vision_training(self.model, self.train)
         inner = self.train.diagnostics
         outer = self.diagnostics
         defaults = DiagnosticsConfig()
@@ -1141,16 +2000,88 @@ class RLConfig(BaseModel):
             outer = outer.model_copy(update={"resources": self.train.logging.resources})
             self.__pydantic_fields_set__.add("diagnostics")
         object.__setattr__(self, "diagnostics", outer)
+        if self.prompt_filter is not None and self.prompt_filter.enabled:
+            prompt_filter = self.prompt_filter
+            if not isinstance(self.schedule, SyncConfig):
+                raise ValueError("prompt_filter requires a synchronous schedule")
+            if not isinstance(self.algorithm, GRPOConfig):
+                raise ValueError("prompt_filter supports standard GRPO only")
+            if type(self.environment) not in (FunctionEnvConfig, MessageEnvironmentConfig):
+                raise ValueError("prompt_filter supports function or message environments only")
+            if self.environment.dataset_mode != "stream" or self.environment.max_turns != 1:
+                raise ValueError("prompt_filter requires a single-turn stream environment")
+            if not isinstance(self.rubric, FunctionRubricConfig):
+                raise ValueError("prompt_filter requires a single function rubric with binary scoring")
+            if self.rollout_test is not None:
+                raise ValueError("prompt_filter cannot be combined with rollout_test")
+            per_prompt = prompt_filter.samples_per_prompt or self.algorithm.group_size
+            if per_prompt % self.algorithm.group_size:
+                raise ValueError("prompt_filter.samples_per_prompt must be a multiple of algorithm.group_size")
+            if prompt_filter.min_valid_responses > per_prompt:
+                raise ValueError("prompt_filter.min_valid_responses must not exceed effective samples_per_prompt")
+            authorized_gpus = self.resources.allocated_gpu_count
+            if self.resources.device_ids is not None and len(self.resources.device_ids) < authorized_gpus:
+                raise ValueError(
+                    "prompt_filter requires resources.device_ids to include at least the authorized screening GPU "
+                    f"count ({len(self.resources.device_ids)} < {authorized_gpus})"
+                )
+            prompt_filter.resolve_prompts_per_batch(
+                authorized_gpu_count=authorized_gpus, group_size=self.algorithm.group_size
+            )
+            filter_http_port = urlsplit(self.generator.base_url).port
+            if filter_http_port is None or filter_http_port + authorized_gpus - 1 > 65535:
+                raise ValueError(
+                    "prompt_filter requires an explicit generator.base_url port with a valid contiguous screening "
+                    f"range for {authorized_gpus} replicas"
+                )
+            required = self.train.steps * self.algorithm.num_prompts_per_step
+            if prompt_filter.sample_count < required:
+                raise ValueError(f"prompt_filter.sample_count must cover all training prompt slots ({required})")
+            if self.generator.seed is None:
+                raise ValueError("prompt_filter requires generator.seed for auditable request_seed values")
+            rounds = per_prompt // self.algorithm.group_size
+            filter_first = prompt_filter.seed
+            filter_last = filter_first + rounds - 1
+            if filter_last > 2_147_483_647:
+                raise ValueError("prompt_filter seed + sampling rounds must fit a signed 32-bit seed")
+            if self.evaluation is not None and self.evaluation.seed is not None:
+                evaluation_first = self.evaluation.seed
+                if filter_first <= evaluation_first <= filter_last:
+                    raise ValueError(
+                        "evaluation.seed overlaps prompt_filter seed + sampling rounds"
+                    )
+        effort = self.rollout.effort
+        if effort is not None or self.renderer.reasoning_effort is not None:
+            if self.model.family != "inkling2_loop" or self.renderer.family != "inkling2_loop":
+                raise ValueError(
+                    f"rollout.effort is unsupported for model {self.model.name} and {self.renderer.family}"
+                )
+            if effort is not None:
+                level = float(INKLING_EFFORTS[effort]) if isinstance(effort, str) else effort
+                if self.renderer.reasoning_effort is not None and self.renderer.reasoning_effort != level:
+                    raise ValueError("renderer.reasoning_effort must agree with rollout.effort")
+                object.__setattr__(self, "renderer", self.renderer.model_copy(update={"reasoning_effort": level}))
+        if self.weights.match_inkling2_hf_export_dtypes and self.model.name != "inkling2_loop/Mini":
+            raise ValueError("weights.match_inkling2_hf_export_dtypes requires inkling2_loop/Mini")
         if self.model.family == "inkling2_loop" or self.renderer.family == "inkling2_loop":
             if self.model.name != "inkling2_loop/Mini" or self.renderer.family != "inkling2_loop":
                 raise ValueError("inkling2_loop/Mini requires the inkling2_loop renderer")
             if (self.model.tp, self.model.cp, self.model.pp) != (1, 1, 1) or self.model.ep_backend != "standard":
                 raise ValueError("inkling2_loop requires tp=cp=pp=1 and standard EP")
             if (not isinstance(self.schedule, SyncConfig) or not isinstance(self.algorithm, GRPOConfig)
-                    or self.algorithm.expert_replay.enabled or self.weights.backend != "nccl"):
-                raise ValueError("inkling2_loop requires synchronous GRPO with NCCL and no expert replay")
+                    or self.weights.backend != "nccl"):
+                raise ValueError("inkling2_loop requires synchronous GRPO with NCCL")
             if self.generator.image_inputs:
                 raise ValueError("inkling2_loop image_inputs requires verified vLLM content_parts and weight sync")
+        _reject_unverified_rl_image_budget(self.renderer)
+        if self.resources.trainer_tail_cache_release_free_fraction is not None and (
+            not isinstance(self.schedule, SyncConfig)
+            or not isinstance(self.algorithm, GRPOConfig)
+            or self.model.pp != 1
+        ):
+            raise ValueError(
+                "resources.trainer_tail_cache_release_free_fraction requires synchronous GRPO with model.pp=1"
+            )
         if self.generator.image_inputs and (
             self.model.name != 'kimi_k2_7/Kimi-VL-A3B'
             or not isinstance(self.environment, MessageEnvironmentConfig)
@@ -1168,6 +2099,175 @@ class RLConfig(BaseModel):
             if self.model.pp > 1:
                 raise ValueError("AsyncConfig requires model.pp=1")
             self.schedule.validate_algorithm(self.algorithm)
+        if self.train.deterministic_training:
+            raise ValueError("Use RLConfig.deterministic_training for RL. The nested train option controls Grain only.")
+        if self.deterministic_training and (
+            self.train.seed is None
+            or self.model.name != "inkling2_loop/Mini"
+            or self.model.ep_backend != "standard" or self.model.compile
+            or not isinstance(self.schedule, SyncConfig) or not isinstance(self.algorithm, GRPOConfig)
+        ):
+            raise ValueError(
+                "deterministic_training requires an explicit train.seed, synchronous Mini GRPO, "
+                "standard EP and model.compile=False"
+            )
+        if self.deterministic_flex_dynamic and (
+            not self.deterministic_training
+            or self.model.attn_backend != "flex"
+            or (self.model.cp, self.model.pp) != (1, 1)
+        ):
+            raise ValueError(
+                "deterministic_flex_dynamic requires deterministic_training with Mini FlexAttention and CP=PP=1"
+            )
+        if self.inkling2_pre_w2 and (
+            self.model.name != "inkling2_loop/Mini"
+            or (self.model.dp_replicate, self.model.dp_shard, self.model.ep) != (1, 8, 8)
+            or (self.model.tp, self.model.cp, self.model.pp) != (1, 1, 1)
+            or self.resources.trainer_gpus != 8
+            or self.model.ep_backend != "standard"
+            or (self.model.dtype, self.model.param_dtype, self.model.ac_mode, self.model.attn_backend)
+            != ("bf16", "fp32", "full", "flex")
+            or self.model.compile or self.model.use_mxfp8 or self.model.lora_rank is not None
+            or self.model.cpu_offload or self.model.ac_offload_block_input
+            or self.model.moe_top_k is not None
+            or self.model.moe_aux_loss_coeff is not None or self.model.moe_load_balance_coeff is not None
+            or not self.model.freeze_expert_bias or self.model.freeze_router
+            or self.train.optimizer_name != "AdamW" or self.train.vision_training is not None
+            or not self.deterministic_training
+            or self.train.use_torchtitan_npu or self.train.torchtitan_overrides or self.train.moe_bias_schedule
+            or self.train.freeze_params not in (None, [], ["vision_encoder"])
+            or self.train.exclude_from_loading
+            or self.train.last_save_model_only or self.train.last_save_in_hf
+            or self.train.initial_load_model_only is False
+            or (self.train.initial_load_path is not None and not self.train.initial_load_in_hf)
+            or not isinstance(self.schedule, SyncConfig) or not isinstance(self.algorithm, GRPOConfig)
+            or self.algorithm.tis is not None or self.algorithm.expert_replay.enabled
+            or self.algorithm.length_penalty is not None
+            or type(self.environment) not in (FunctionEnvConfig, MessageEnvironmentConfig)
+            or self.environment.max_turns != 1
+            or self.rollout.message_mask or self.generator.image_inputs
+            or self.task_pair is not None or self.mtp is not None
+        ):
+            raise ValueError(
+                "inkling2_pre_w2 requires ordinary single-turn synchronous Mini GRPO with standard EP8 "
+                "(1x8 DP, TP=CP=PP=1), BF16/FP32 full-AC Flex, AdamW, frozen expert bias, native trainable router, "
+                "deterministic training and full committed checkpoint state. Replay, auxiliary and draft objectives "
+                "and public image training are outside this profile."
+            )
+        if self.diagnostics.inkling2_mtp_loss_probe and (
+            self.mtp is None or self.model.name != "inkling2_loop/Mini"
+        ):
+            raise ValueError("diagnostics.inkling2_mtp_loss_probe requires Mini MTP training")
+        if self.diagnostics.inkling2_muon_expert_probe and not (
+            self.diagnostics.inkling2_forward_probe
+            and self.deterministic_training
+            and self.model.name == "inkling2_loop/Mini"
+            and self.mtp is not None
+            and isinstance(self.algorithm, GRPOConfig)
+            and self.algorithm.expert_replay.enabled
+            and self.train.optimizer_name == "MuonAdamW"
+            and self.train.muon_ns_dtype == "bf16"
+            and not self.train.muon_gather_mode
+        ):
+            raise ValueError(
+                "diagnostics.inkling2_muon_expert_probe requires inkling2_forward_probe, deterministic "
+                "Mini GRPO with MTP and R3, and MuonAdamW with BF16 Newton-Schulz and gather mode disabled"
+            )
+        if self.diagnostics.inkling2_mix_probe and not self.diagnostics.inkling2_router_probe:
+            raise ValueError("diagnostics.inkling2_mix_probe requires diagnostics.inkling2_router_probe")
+        if self.diagnostics.inkling2_router_probe and not self.diagnostics.inkling2_forward_probe:
+            raise ValueError("diagnostics.inkling2_router_probe requires diagnostics.inkling2_forward_probe")
+        if self.diagnostics.inkling2_forward_probe and not (
+            self.deterministic_training and self.mtp is not None and self.algorithm.expert_replay.enabled
+        ):
+            raise ValueError("diagnostics.inkling2_forward_probe requires deterministic Mini MTP training with R3")
+        if (self.generator.inkling2_dspark is not None or self.generator.inkling2_single_decode_split) and (
+            self.model.name != "inkling2_loop/Mini"
+            or self.model.tp != 1
+            or not isinstance(self.algorithm, GRPOConfig)
+            or not isinstance(self.schedule, SyncConfig)
+            or not self.resources.colocate_generators
+            or self.physical_schedule is not ScheduleMode.COLOCATED_SLEEP
+            or self.weights.backend != "nccl"
+            or not self.algorithm.expert_replay.enabled
+        ):
+            raise ValueError(
+                f"generator.{'inkling2_dspark' if self.generator.inkling2_dspark else 'inkling2_single_decode_split'} "
+                "requires Inkling-2-Mini TP1, synchronous GRPO, "
+                "dense NCCL, expert replay (R3) and co-located level-1 sleep"
+            )
+        if self.generator.inkling2_dspark == "online" and (
+            self.mtp is None or self.weights.verification_mode != "full"
+        ):
+            raise ValueError("generator.inkling2_dspark='online' requires mtp training and full target verification")
+        warm_online = (
+            self.generator.inkling2_dspark == "online"
+            and self.mtp is not None
+            and self.mtp.warm_start_manifest_sha256 is not None
+        )
+        if warm_online != (self.generator.inkling2_warm_target_pair_sha256 is not None):
+            raise ValueError(
+                "generator.inkling2_warm_target_pair_sha256 is required and only allowed for online DSpark "
+                "with an SFT warm start"
+            )
+        if self.mtp is not None:
+            per_document = self.mtp.anchors_per_document
+            if per_document is not None and (
+                self.max_num_documents is None
+                or self.max_num_documents * per_document > self.mtp.anchors_per_microbatch
+            ):
+                raise ValueError(
+                    "mtp.anchors_per_document requires max_num_documents and "
+                    "max_num_documents * anchors_per_document <= anchors_per_microbatch"
+                )
+            if (
+                self.model.name != "inkling2_loop/Mini"
+                or self.model.dtype != "bf16"
+                or (self.model.tp, self.model.cp, self.model.pp) != (1, 1, 1)
+                or self.model.ep_backend != "standard" or self.model.compile
+                or getattr(self.model, "mtp_layers", None) or getattr(self.model, "num_mtp_layers", 0)
+                or self.train.local_batch_size != 1 or self.train.async_checkpoint != "disabled"
+                or not isinstance(self.schedule, SyncConfig)
+                or self.algorithm.name != "grpo" or self.algorithm.tis is not None
+                or self.algorithm.loss_reduction != "token_mean" or self.rollout.message_mask is not None
+                or self.environment.max_turns != 1 or self.packed_trim_alignment is not None
+            ):
+                raise ValueError(
+                    "mtp requires detached BF16 Inkling-2-Mini single-turn synchronous token-mean GRPO, "
+                    "standard EP, TP=CP=PP=1, local_batch_size=1, synchronous checkpoints, "
+                    "no model compile, embedded MTP, TIS, message weighting or packed trimming"
+                )
+        if self.packed_trim_alignment is not None:
+            alignment = self.packed_trim_alignment
+            # QK-Clip can aggregate query maxima over padded positions. A
+            # shorter input must not silently change its optimizer update.
+            if self.train.optimizer_name == "MuonAdamW" and self.train.muon_qk_clip_tau is not None:
+                raise ValueError("packed_trim_alignment cannot be combined with Muon QK-Clip")
+            if (
+                not isinstance(self.schedule, SyncConfig)
+                or self.algorithm.name != "grpo" or self.algorithm.tis is not None
+                or self.algorithm.loss_reduction != "token_mean"
+                or (self.model.tp, self.model.cp, self.model.pp) != (1, 1, 1)
+                or self.model.attn_backend != "flex" or self.model.attn_mask_type != "block_causal"
+                or getattr(self.model, "num_mtp_layers", 0) or getattr(self.model, "mtp_layers", None)
+                or self.train.local_batch_size != 1
+                or (self.model.ep > 1 and self.model.ep_backend != "standard")
+            ):
+                raise ValueError(
+                    "packed_trim_alignment requires synchronous token-mean GRPO without TIS or MTP, "
+                    "block-causal FlexAttention, standard EP, TP=CP=PP=1 and train.local_batch_size=1"
+                )
+            if self.train.seq_len % alignment or alignment % self.algorithm.num_loss_chunks:
+                raise ValueError(
+                    "packed_trim_alignment must divide train.seq_len and be a multiple of algorithm.num_loss_chunks"
+                )
+        if self.diagnostics.packed_extent_shadow and (
+            not isinstance(self.algorithm, GRPOConfig) or self.algorithm.tis is not None
+            or (self.model.tp, self.model.cp, self.model.pp) != (1, 1, 1)
+        ):
+            # A TIS pass rebinds masks in the local column while another thread
+            # would still be reading the full, pre-correction host grid.
+            raise ValueError("diagnostics.packed_extent_shadow requires GRPO without TIS and TP=CP=PP=1")
         if self.algorithm.tis is not None:
             if isinstance(self.algorithm, PPOConfig) and self.algorithm.advantage_estimator == "gae":
                 raise ValueError("algorithm.tis conflicts with algorithm.advantage_estimator='gae'")
@@ -1314,6 +2414,24 @@ class RLConfig(BaseModel):
                 "rollout.max_prompt_tokens + rollout.max_response_tokens must "
                 f"fit train.seq_len ({rollout_budget} > {self.train.seq_len})"
             )
+        if (
+            self.environment.timeout_seconds is not None
+            and self.generator.request_timeout_seconds is not None
+        ):
+            # The environment timeout wraps the whole rollout, and the HTTP
+            # request timeout bounds the transport underneath it. A request
+            # timeout below the environment timeout aborts the socket first,
+            # so the rollout never reaches its own deadline and the group
+            # ends up without a reward. A longer request timeout is fine:
+            # the environment deadline still applies. ``None`` on either
+            # side disables that deadline, and the token budget is the bound.
+            if self.generator.request_timeout_seconds < self.environment.timeout_seconds:
+                raise ValueError(
+                    "generator.request_timeout_seconds must not be below "
+                    "environment.timeout_seconds "
+                    f"({self.generator.request_timeout_seconds} < "
+                    f"{self.environment.timeout_seconds})"
+                )
         server_context = self.generator.max_model_len or DEFAULT_SERVER_MAX_MODEL_LEN
         if rollout_budget > server_context:
             raise ValueError(
@@ -1321,14 +2439,29 @@ class RLConfig(BaseModel):
                 "fit generator.max_model_len (or the runtime default "
                 f"{DEFAULT_SERVER_MAX_MODEL_LEN}) ({rollout_budget} > {server_context})"
             )
+        if self.balance_packed_rows and (
+            self.model.dp_replicate != 2 or self.model.dp_shard < 1
+            or self.resources.trainer_gpus != 2 * self.model.dp_shard
+            or self.model.pp != 1 or self.model.cp != 1
+            or self.algorithm.name != "grpo" or self.algorithm.tis is not None
+        ):
+            raise ValueError(
+                "balance_packed_rows requires GRPO without TIS, two explicit HSDP replicas "
+                "covering the trainer ranks, and PP=CP=1"
+            )
+        shared_pool = self.resources.global_rollout_pool
+        replicas = self.resources.generator_gpus
+        per_replica = (self.resources.max_concurrent_rollouts + replicas - 1) // replicas
+        effective_num_seqs = self.generator.max_num_seqs or per_replica
+        if shared_pool:
+            if self.resources.rollout_workers != 1:
+                raise ValueError("resources.global_rollout_pool requires exactly one concurrent rollout worker")
+            if effective_num_seqs < per_replica:
+                raise ValueError(
+                    "generator.max_num_seqs must cover the global pool's per-replica "
+                    f"capacity ({effective_num_seqs} < {per_replica})"
+                )
         if self.generator.max_num_batched_tokens is not None:
-            effective_num_seqs = self.generator.max_num_seqs
-            if effective_num_seqs is None:
-                effective_num_seqs = (
-                    self.resources.max_concurrent_rollouts
-                    + self.resources.generator_gpus
-                    - 1
-                ) // self.resources.generator_gpus
             if self.generator.max_num_batched_tokens < effective_num_seqs:
                 raise ValueError(
                     "generator.max_num_batched_tokens must cover the effective "
@@ -1346,6 +2479,7 @@ class RLConfig(BaseModel):
             )
         if (
             self.evaluation is not None
+            and not shared_pool
             and self.evaluation.sample_count % self.algorithm.num_prompts_per_step != 0
         ):
             raise ValueError(
@@ -1361,7 +2495,17 @@ class RLConfig(BaseModel):
                 f"{self.algorithm.group_size} * {self.algorithm.num_prompts_per_step})"
             )
         rollout_groups = self.resources.max_concurrent_rollout_groups
-        if rollout_groups > 1:
+        if shared_pool:
+            max_groups = max(
+                self.algorithm.num_prompts_per_step,
+                self.evaluation.sample_count if self.evaluation is not None else 0,
+            )
+            if rollout_groups > max_groups:
+                raise ValueError(
+                    "max_concurrent_rollout_groups must not exceed the largest "
+                    f"training or evaluation prompt count ({rollout_groups} > {max_groups})"
+                )
+        elif rollout_groups > 1:
             # Concurrent groups multiply the sibling fan-out on the rollout
             # pool: max_concurrent_rollouts must cover group_size siblings per
             # inflight group, otherwise the vLLM max-num-seqs derivation
@@ -1416,7 +2560,7 @@ class RLConfig(BaseModel):
                 "P2 production GRPOLoss has no KL term and requires algorithm.kl_coef=0; "
                 f"got {self.algorithm.kl_coef}"
             )
-        if isinstance(self.algorithm, (DrGRPOConfig, GSPOConfig)):
+        if isinstance(self.algorithm, (DrGRPOConfig, GSPOConfig, CISPOConfig, IcePopConfig, DPPOConfig)):
             if not isinstance(self.schedule, SyncConfig):
                 raise ValueError(f"{self.algorithm.name} requires a synchronous schedule")
             if isinstance(self.algorithm, GSPOConfig):
@@ -1430,22 +2574,66 @@ class RLConfig(BaseModel):
                 f"got {self.algorithm.loss_reduction!r}"
             )
         if not (
-            self.rollout.temperature == 1
-            and self.rollout.top_p == 1
+            self.rollout.top_p == 1
             and self.rollout.top_k == 0
         ):
             raise ValueError(
-                "P2 requires controlled sampling "
-                "(rollout.temperature=1, top_p=1, top_k=0); got "
-                f"temperature={self.rollout.temperature}, "
+                "RL requires an unmasked sampling point "
+                "(rollout.top_p=1, top_k=0) so the trainer can reproduce the "
+                f"server's nucleus; got "
                 f"top_p={self.rollout.top_p}, top_k={self.rollout.top_k}"
             )
+        if self.generator.inkling2_r3_cache_isolation and (
+            self.model.name != "inkling2_loop/Mini"
+            or not self.algorithm.expert_replay.enabled
+            or self.environment.max_turns != 1
+            or (isinstance(self.environment, MessageEnvironmentConfig) and self.environment.compaction is not None)
+        ):
+            raise ValueError("generator.inkling2_r3_cache_isolation requires single-turn Inkling-2-Mini R3")
         if self.algorithm.expert_replay.enabled:
-            if self.model.name != "kimi_k2_7/Kimi-VL-A3B":
+            mask = self.rollout.message_mask
+            if mask is not None and mask.supervise_only is not None:
                 raise ValueError(
-                    "algorithm.expert_replay currently supports only "
-                    "model.name='kimi_k2_7/Kimi-VL-A3B'; the routed-expert "
-                    f"artifact and router transform are pinned to that architecture, got {self.model.name!r}"
+                    "rollout.message_mask.supervise_only requires per-token supervision weights, "
+                    "which algorithm.expert_replay does not support"
+                )
+            spec = self.algorithm.expert_replay
+            if self.model.name == "kimi_k2_7/Kimi-VL-A3B":
+                if spec.loop_start is not None:
+                    raise ValueError("kimi_k2_7 expert replay is non-loop; loop bounds must be None")
+                if (spec.num_hidden_layers, spec.top_k, spec.num_experts) != (27, 6, 64):
+                    raise ValueError("expert_replay topology for Kimi-VL-A3B must be (27, 6, 64)")
+            elif self.model.family == "inkling2_loop":
+                from titaninfra.models.inkling2_loop.flavors import (
+                    MODEL_FLAVORS as INKLING2_LOOP_FLAVORS,
+                )
+
+                shape = INKLING2_LOOP_FLAVORS.get(self.model.flavor)
+                if shape is None:
+                    raise ValueError(
+                        f"algorithm.expert_replay inkling2_loop flavor {self.model.flavor!r} is unknown"
+                    )
+                expected_loop = (shape.loop.start, shape.loop.end, shape.loop.passes)
+                got_loop = (spec.loop_start, spec.loop_end, spec.loop_passes)
+                if got_loop != expected_loop:
+                    raise ValueError(
+                        f"expert_replay loop bounds {got_loop} do not match model "
+                        f"loop {expected_loop}; use ExpertReplayConfig.from_model_config(model_spec)"
+                    )
+                if (spec.num_hidden_layers, spec.top_k, spec.num_experts) != (
+                    shape.num_layers,
+                    shape.top_k,
+                    shape.num_experts,
+                ):
+                    raise ValueError(
+                        f"expert_replay topology ({spec.num_hidden_layers}, {spec.top_k}, {spec.num_experts}) "
+                        f"does not match {self.model.name} ({shape.num_layers}, {shape.top_k}, {shape.num_experts})"
+                    )
+            else:
+                raise ValueError(
+                    "algorithm.expert_replay supports only "
+                    "model.name='kimi_k2_7/Kimi-VL-A3B' or inkling2_loop flavors; got "
+                    f"{self.model.name!r}"
                 )
             if not self.generator.enable_prefix_caching:
                 raise ValueError(
@@ -1461,34 +2649,37 @@ class RLConfig(BaseModel):
                 "generator.structured_outputs is evaluation/client-only until trainer grammar-mask "
                 "replay and support receipts are implemented; it cannot be used for RL training"
             )
+        # The generator samples the distribution the trainer scores, so the
+        # sampling point has one source: the rollout. A generator that left
+        # a field at its default inherits it; a generator that set the field
+        # to something else is a recipe mistake and is reported, because
+        # silently picking one side would hide a divergence between what the
+        # server samples and what the trainer scores.
+        explicit = self.generator.model_fields_set
         sampling_mismatches = []
-        if self.generator.temperature != self.rollout.temperature:
-            sampling_mismatches.append(
-                f"temperature (generator={self.generator.temperature}, "
-                f"rollout={self.rollout.temperature})"
-            )
-        if self.generator.top_p != self.rollout.top_p:
-            sampling_mismatches.append(
-                f"top_p (generator={self.generator.top_p}, rollout={self.rollout.top_p})"
-            )
-        if self.generator.top_k != self.rollout.top_k:
-            sampling_mismatches.append(
-                f"top_k (generator={self.generator.top_k}, rollout={self.rollout.top_k})"
-            )
-        if self.generator.max_tokens != self.rollout.max_response_tokens:
-            sampling_mismatches.append(
-                f"max tokens (generator.max_tokens={self.generator.max_tokens}, "
-                f"rollout.max_response_tokens={self.rollout.max_response_tokens})"
-            )
-        if self.generator.seed != self.rollout.seed:
-            sampling_mismatches.append(
-                f"seed (generator.seed={self.generator.seed}, rollout.seed={self.rollout.seed})"
-            )
+        for field, rollout_value in (
+            ("temperature", self.rollout.temperature),
+            ("top_p", self.rollout.top_p),
+            ("top_k", self.rollout.top_k),
+            ("max_tokens", self.rollout.max_response_tokens),
+            ("seed", self.rollout.seed),
+        ):
+            generator_value = getattr(self.generator, field)
+            if generator_value == rollout_value:
+                continue
+            if field in explicit:
+                sampling_mismatches.append(
+                    f"{field} (generator={generator_value}, rollout={rollout_value})"
+                )
         if sampling_mismatches:
             raise ValueError(
                 "generator and rollout sampling/token budgets must agree: "
                 + ", ".join(sampling_mismatches)
+                + "; the rollout is the source of the sampling point"
             )
+        object.__setattr__(
+            self, "generator", self.rollout.apply_to_generator(self.generator)
+        )
         if self.generator.policy_version != 0 or self.generator.expected_weight_version != "default":
             raise ValueError(
                 "initial run must start at policy_version=0 with "
@@ -1498,6 +2689,9 @@ class RLConfig(BaseModel):
             )
         if not self.environment.dataset:
             raise ValueError("environment.dataset must be a nonempty trusted import path")
+        validate_task_pair(self)
+        if self.resources.checkpoint_hash_workers != 4 and self.mtp is None and not uses_task_pair_binding(self):
+            raise ValueError("resources.checkpoint_hash_workers requires a bound task pair or independent MTP")
         environment_factory = getattr(self.environment, "factory", None)
         if self.environment.dataset == RL_GYM_DATASET_PATH or environment_factory == RL_GYM_FACTORY_PATH:
             if self.environment.dataset_mode != "fixed_batch":
@@ -1586,11 +2780,16 @@ class RLConfig(BaseModel):
                 ):
                     raise ValueError("compaction does not support TIS or MTP")
             response_budget = self.rollout.max_response_tokens
-            context_floor = self.rollout.max_prompt_tokens + response_budget
+            # MessageRollout checks the rendered input before each generation.
+            # Only a subsequent turn must fit the previous reply into that input.
+            context_floor = self.rollout.max_prompt_tokens
+            required_input = "rollout.max_prompt_tokens"
+            if self.environment.max_turns > 1:
+                context_floor += response_budget
+                required_input += " + rollout.max_response_tokens"
             if self.environment.max_context_tokens < context_floor:
                 raise ValueError(
-                    "environment.max_context_tokens must cover "
-                    "rollout.max_prompt_tokens + rollout.max_response_tokens "
+                    f"environment.max_context_tokens must cover {required_input} "
                     f"({self.environment.max_context_tokens} < {context_floor})"
                 )
             total_context = self.environment.max_context_tokens + response_budget

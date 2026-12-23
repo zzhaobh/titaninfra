@@ -34,6 +34,16 @@ class TextBlock(msgspec.Struct, tag="text", tag_field="type"):
     weight: float | None = None
 
 
+class ActionBlock(msgspec.Struct, tag="action", tag_field="type"):
+    """Assistant action serialized as ordinary text, with its own loss weight."""
+    text: str
+    weight: float | None = None
+
+    def __post_init__(self):
+        if not isinstance(self.text, str) or not self.text.strip():
+            raise ValueError("action requires nonempty text")
+
+
 class ThinkingBlock(msgspec.Struct, tag="thinking", tag_field="type"):
     """Reasoning content (chain of thought)."""
     text: str
@@ -77,6 +87,7 @@ class HistorySummaryBlock(msgspec.Struct, tag="history_summary", tag_field="type
 
 Block = (
     TextBlock
+    | ActionBlock
     | ThinkingBlock
     | ToolUseBlock
     | ToolResultBlock

@@ -52,8 +52,10 @@ def _make_fake_model_spec(head_dims):
     class FakeModel:
         layers: list
 
+    from torchtitan.models.common import FlexInnerAttention
+
     layers = [
-        FakeLayer(attention=FakeAttention(head_dim=hd, inner_attention=object()))
+        FakeLayer(attention=FakeAttention(head_dim=hd, inner_attention=FlexInnerAttention.Config()))
         for hd in head_dims
     ]
     return FakeModel(layers=layers)
@@ -138,8 +140,10 @@ def test_layer_without_head_dim_attr_is_safe():
     class FakeModel:
         layers: list
 
+    from torchtitan.models.common import FlexInnerAttention
+
     spec = FakeModel(
-        layers=[FakeLayer(attention=NoHeadDimAttention(inner_attention=object()))]
+        layers=[FakeLayer(attention=NoHeadDimAttention(inner_attention=FlexInnerAttention.Config()))]
     )
     new_spec = _apply_attn_backend(spec, "flex")
     ko = new_spec.layers[0].attention.inner_attention.kernel_options

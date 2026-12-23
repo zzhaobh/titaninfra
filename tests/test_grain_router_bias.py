@@ -103,6 +103,7 @@ def _step(rank, frozen, fail, bad_norm=None):
         rank_losses=(2, 1),
         global_loss_tokens=3,
         global_input_tokens=6,
+        physical_slots=8,
         per_stream={"s": None},
     )
     dl = NS(
@@ -113,10 +114,11 @@ def _step(rank, frozen, fail, bad_norm=None):
         planner=NS(refs=[]),
         commit=Mock(),
     )
+    flush = Mock()
     trainer = NS(
         engine=engine,
         dataloader=dl,
-        metrics_processor=NS(should_log=lambda _: False, step_last_log=-1),
+        metrics_processor=NS(should_log=lambda _: False, step_last_log=-1, flush=flush),
         _local_num_flops_since_last_log=0,
     )
     with patch.object(grain, "record", return_value=None):
@@ -132,9 +134,11 @@ def _step(rank, frozen, fail, bad_norm=None):
             dl.commit.assert_not_called()
             schedule.step.assert_not_called()
             assert not calls and engine.num_completed_steps == 0 and trainer.grain_failed
+            flush.assert_called_once_with()
             return
         grain.update(trainer, grain.dense_step, iter(batches))
     dl.commit.assert_called_once_with(0)
+    flush.assert_called_once_with()
     schedule.step.assert_called_once()
     assert len(calls) == engine.num_completed_steps == 1
     expected = torch.zeros(4) if frozen else torch.tensor([-0.0015, 0.0005, 0.0005, 0.0005])

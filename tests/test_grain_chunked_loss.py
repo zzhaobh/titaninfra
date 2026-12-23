@@ -5,7 +5,7 @@ import pytest
 import torch
 from torchtitan.components.loss import ChunkedLossWrapper, CrossEntropyLoss
 
-from tests.test_grain_trainer import recipe
+from tests.grain_train_support import recipe
 from titaninfra import BlockMetricsConfig
 from titaninfra.data.block_metrics import BlockWindow
 from titaninfra.data.loss import WeightedCELoss

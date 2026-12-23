@@ -18,11 +18,12 @@ class Inkling2Tokenizer(HuggingFaceTokenizer):
         return rendered[0]
 
 
-def validate_mini_tokenizer(tokenizer):
+def validate_mini_tokenizer(tokenizer, *, override=None):
     vocab = tokenizer.get_vocab()
     if tokenizer.bos_token_id is not None or tokenizer.eos_token_id != 200006 or tokenizer.pad_token_id != 199999:
         raise ValueError("unexpected Inkling Mini special tokens")
-    if len(tokenizer) != 200058 or set(vocab.values()) != set(range(len(tokenizer))):
+    size = override["size"] if override else 200058
+    if size < 200058 or len(tokenizer) != size or set(vocab.values()) != set(range(size)):
         raise ValueError("invalid Inkling Mini tokenizer IDs")
     if vocab.get("<|unused_200054|>") != 200054:
         raise ValueError("invalid Inkling Mini image placeholder")

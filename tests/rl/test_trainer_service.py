@@ -238,6 +238,8 @@ def _algorithm(**overrides):
         normalize_advantage=True,
         advantage_epsilon=1e-6,
         loss_reduction="token_mean",
+        # The ordinary fake batches have no captured expert-route artifacts.
+        expert_replay=ExpertReplayConfig(enabled=False),
     )
     kwargs.update(overrides)
     return GRPOConfig(**kwargs)
@@ -252,6 +254,8 @@ def _ppo_algorithm(**overrides):
         normalize_advantage=True,
         advantage_epsilon=1e-6,
         loss_reduction="token_mean",
+        # The ordinary fake batches have no captured expert-route artifacts.
+        expert_replay=ExpertReplayConfig(enabled=False),
     )
     kwargs.update(overrides)
     return PPOConfig(**kwargs)
@@ -651,6 +655,8 @@ class _FakeMicrobatch:
         self.pred = pred
         self.labels = labels
         self.loss_kwargs = loss_kwargs
+        for field in ("temperature", "advantages", "loss_mask"):
+            setattr(self, field, (loss_kwargs or {}).get(field))
         self.generator_logprobs = (
             loss_kwargs.get("generator_logprobs") if loss_kwargs is not None else None
         )
@@ -1473,7 +1479,7 @@ def test_train_rejects_stale_or_future_expected_version(monkeypatch, tmp_path):
             monkeypatch,
             tmp_path,
             num_completed_steps=3,
-            restored_resume={"policy_version": 3},
+            restored_resume=_barrier_state(3, 6, 3),
         )
     )
     service, engine, batcher = fakes.service, fakes.engine, fakes.batcher
@@ -2584,6 +2590,19 @@ def _barrier_state(policy_version: int, data_cursor: int, step_serial: int) -> d
     }
 
 
+def _empty_barrier_after(previous: dict, algorithm) -> dict:
+    """Model the SyncController's next fully excluded draw without a policy update."""
+    prompts = algorithm.num_prompts_per_step
+    totals = dict(previous["totals"])
+    totals["excluded"] += prompts * algorithm.group_size
+    return dict(
+        previous,
+        data_cursor=previous["data_cursor"] + prompts,
+        step_serial=previous["step_serial"] + 1,
+        totals=totals,
+    )
+
+
 def _sidecar_path(ckpt_root: str, step: int) -> Path:
     return Path(ckpt_root) / f"step-{step}" / "rl_state.json"
 
@@ -2683,7 +2702,14 @@ def test_save_checkpoint_empty_step_updates_sidecar_without_rewriting_model(
     _run(fakes.service.save_checkpoint(_barrier_state(1, 2, 1), optimizer_updated=True))
     saves_before = [c for c in fakes.engine.calls if c[0] == "save_checkpoint"]
 
-    _run(fakes.service.save_checkpoint(_barrier_state(1, 4, 2), optimizer_updated=False))
+    invalid = _barrier_state(1, 4, 2)
+    before = _read_sidecar(fakes.ckpt_root, 1)
+    with pytest.raises(TrainerStateError, match="synchronous checkpoint cursor"):
+        _run(fakes.service.save_checkpoint(invalid, optimizer_updated=False))
+    assert _read_sidecar(fakes.ckpt_root, 1) == before
+    assert _run(fakes.service.resume_state()) == before
+    valid = dict(invalid, totals={"accepted": 4, "excluded": 4, "pending": 0})
+    _run(fakes.service.save_checkpoint(valid, optimizer_updated=False))
 
     saves_after = [c for c in fakes.engine.calls if c[0] == "save_checkpoint"]
     assert saves_after == saves_before  # the model was not rewritten
@@ -2735,6 +2761,7 @@ def test_initialize_restores_joint_state_from_committed_sidecar(monkeypatch, tmp
         "totals": {"accepted": 8, "excluded": 0, "pending": 0},
         "schema_version": 1,
     }
+    # A version-only artificial mirror cannot prove the committed cursor.
     fakes = _resumed_service(
         monkeypatch,
         tmp_path,
@@ -2742,6 +2769,9 @@ def test_initialize_restores_joint_state_from_committed_sidecar(monkeypatch, tmp
         sidecar=sidecar,
         restored_resume={"policy_version": 2},
     )
+    with pytest.raises(TrainerStateError, match="invalid synchronous checkpoint mirror"):
+        _initialize(fakes)
+    fakes = _resumed_service(monkeypatch, tmp_path, step=2, sidecar=sidecar, restored_resume=sidecar)
     _initialize(fakes)
 
     resumed = _run(fakes.service.resume_state())
@@ -2798,7 +2828,7 @@ def test_initialize_fresh_run_returns_zero_joint_state(monkeypatch, tmp_path):
     assert resumed["schema_version"] == 1
 
 
-def test_close_is_idempotent_and_never_tears_down_the_process_group(monkeypatch, tmp_path):
+def test_close_is_idempotent_and_never_tears_down_the_process_group(monkeypatch, tmp_path, caplog):
     destroyed: list[tuple] = []
 
     def _record_destroy(*args, **kwargs):
@@ -2811,9 +2841,15 @@ def test_close_is_idempotent_and_never_tears_down_the_process_group(monkeypatch,
     _run(service.train(_admitted_groups(fakes), expected_version=0))
     _run(service.publish_weights(1))
 
-    _run(service.close())
-    _run(service.close())  # idempotent: a second close is a no-op
-
+    service._mtp = object()
+    assert service._transfer_source is not None
+    with caplog.at_level("INFO"):
+        _run(service.close())
+        _run(service.close())  # idempotent: a second close is a no-op
+    assert service._engine is None and service._mtp is None and service._transfer_source is None
+    assert service._logprob_observer is None and service._batcher is None
+    assert caplog.text.count("RL trainer service close timing") == 1
+    assert "transfer_s=" in caplog.text and "engine_s=" in caplog.text and "release_s=" in caplog.text
     assert engine.closed == 1
     assert transfer.shutdown_calls == 1
     assert destroyed == []
@@ -3259,6 +3295,7 @@ def test_optimizer_builder_calls_match_the_public_signature():
         "model_config",
         "model_spec",
         "streams",
+        "stage",
     )
     assert all(parameter.default is inspect.Parameter.empty for parameter in parameters[:2])
     assert all(parameter.default is None for parameter in parameters[2:])
@@ -3267,6 +3304,7 @@ def test_optimizer_builder_calls_match_the_public_signature():
     model_config, model_spec = object(), object()
     signature.bind(train_config, param_groups)
     signature.bind(train_config, param_groups, model_config, model_spec=model_spec)
+    signature.bind(train_config, param_groups, model_config, model_spec=model_spec, stage="rl")
 
     paths = (
         _service_source_path(),
@@ -3283,9 +3321,12 @@ def test_optimizer_builder_calls_match_the_public_signature():
                     f"{path}:{node.lineno} does not pass train_config/param_groups/model_config"
                 )
                 keywords = [keyword.arg for keyword in node.keywords]
-                assert "model_spec" in keywords and set(keywords) <= {"model_spec", "streams"}, (
-                    f"{path}:{node.lineno} does not pass model_spec to the optimizer builder"
-                )
+                if path == _service_source_path():
+                    assert set(keywords) == {"model_spec", "stage"}
+                    stage = next(kw.value for kw in node.keywords if kw.arg == "stage")
+                    assert ast.literal_eval(stage) == "rl"
+                else:
+                    assert set(keywords) == {"model_spec", "streams"}
                 calls += 1
     assert calls == 2
 
@@ -3411,18 +3452,665 @@ def test_interval_barrier(monkeypatch, tmp_path):
         (root / f"step-{engine.num_completed_steps}" / ".metadata").touch()
 
     monkeypatch.setattr(engine, "save_checkpoint", gated_save)
+    state = _run(service.resume_state())
     for step in range(1, 7):
         engine.num_completed_steps = service._version = step
-        state = _barrier_state(step, 2 * step, step)
+        state = dict(
+            _empty_barrier_after(state, config.algorithm),
+            policy_version=step,
+            totals={
+                "accepted": state["totals"]["accepted"] + 4,
+                "excluded": state["totals"]["excluded"],
+                "pending": 0,
+            },
+        )
         saved = _run(service.save_checkpoint(state, force=step == 6))
         assert saved is (step in (4, 6))
         assert engine.checkpointer.interval == 4
         if step in (4, 5):
-            empty = _barrier_state(step, 2 * step + 2, step + 1)
-            assert _run(service.save_checkpoint(empty, optimizer_updated=False)) is (step == 4)
-            assert service._joint_state["data_cursor"] == 2 * step + 2
+            state = _empty_barrier_after(state, config.algorithm)
+            assert _run(service.save_checkpoint(state, optimizer_updated=False)) is (step == 4)
+            assert service._joint_state == state
         if not saved:
             assert not (root / f"step-{step}").exists()
     assert _read_sidecar(root, 4)["data_cursor"] == 10
-    assert _read_sidecar(root, 6)["policy_version"] == 6
+    assert _read_sidecar(root, 6) == state
+    assert state["data_cursor"] == 16
+    assert state["totals"] == {"accepted": 24, "excluded": 8, "pending": 0}
     assert len(engine.saved_resume_values) == 2
+    assert engine.saved_resume_values[-1] == state
+    restarted = _initialize(
+        _make_service(monkeypatch, tmp_path, config=config, num_completed_steps=6, restored_resume=state)
+    )
+    later = _empty_barrier_after(state, config.algorithm)
+    assert _run(restarted.service.save_checkpoint(later, optimizer_updated=False))
+    assert _run(restarted.service.resume_state()) == later
+    assert not restarted.engine.saved_resume_values
+    assert _read_sidecar(root, 6) == later
+
+
+def test_serving_preserve_globs_cover_the_frozen_export_scope():
+    """The server must keep exactly the weights the trainer does not resend.
+
+    The export scope and the server-side globs live in one module but answer
+    two different questions: one names the HF checkpoint subtree, the other
+    the vLLM module. A new visual family that adds one but not the other
+    would leave the server expecting a resend it never gets.
+    """
+    from titaninfra.rl.services.trainer import (
+        _export_prefixes,
+        serving_preserve_parameter_globs,
+    )
+
+    expected = {
+        "kimi_vl": (
+            ("vision_tower.", "mm_projector.", "multi_modal_projector."),
+            ["vision_tower.*", "multi_modal_projector.*"],
+        ),
+        # The native BF16 loader maps the HF vision_tower subtree to vLLM's visual module.
+        "inkling2_loop": (("model.vision_tower.",), ["visual.*"]),
+    }
+    for family, (hf_prefixes, server_globs) in expected.items():
+        assert _export_prefixes(family)[1] == hf_prefixes
+        assert serving_preserve_parameter_globs(family) == server_globs
+
+
+def test_serving_preserve_globs_are_glob_patterns():
+    from titaninfra.rl.services.trainer import serving_preserve_parameter_globs
+
+    globs = serving_preserve_parameter_globs("kimi_vl")
+    assert globs == ["vision_tower.*", "multi_modal_projector.*"]
+    # The Kimi model has no such module, so a glob naming it would make the
+    # server refuse the weight update.
+    assert not any(glob.startswith("mm_projector") for glob in globs)
+
+
+@pytest.mark.parametrize("arm", ["grpo", "batch_mean", "gae"])
+def test_length_trajectory_never_reaches_training_documents_or_token_count(arm):
+    from titaninfra.rl.config import CriticConfig
+    from titaninfra.rl.scheduling.controller import SyncController
+
+    options = dict(group_size=4, num_prompts_per_step=1)
+    if arm == "grpo":
+        algorithm = _algorithm(**options)
+    elif arm == "gae":
+        algorithm = _ppo_algorithm(
+            **options, advantage_estimator="gae",
+            critic=CriticConfig(gae_gamma=0.5, gae_lambda=0.5, value_coef=0.5),
+        )
+    else:
+        algorithm = _ppo_algorithm(**options)
+    group = _multi_turn_trainable_group("g0", rewards=(1.0, 99.0, 0.0, -1.0))
+    first, cut, middle, last = group.rollouts
+    start, end = cut.turns
+    end = dataclasses.replace(end, completion=dataclasses.replace(end.completion, finish_reason="length"))
+    # The wire finish reason is authoritative even if a custom environment
+    # labels the rollout COMPLETED. Exclude both turns, including the first stop.
+    cut = dataclasses.replace(cut, turns=(start, end))
+    raw = dataclasses.replace(group, rollouts=(first, cut, middle, last))
+    selection = SyncController(None, None, None, algorithm)._classify((raw,))
+    admitted, = selection.admitted
+    converted = _service_module()._build_training_sample_group(admitted, algorithm, group_index=7)
+    samples = converted.training_samples
+
+    assert [s.rollout_id.rollout_id for s in samples] == [0, 2, 3]
+    assert sum(int(s.loss_mask.sum()) for s in samples) == 12
+    assert (selection.accepted, selection.excluded) == (3, 1)
+    assert admitted.rollouts == raw.rollouts
+    if arm == "gae":
+        assert admitted.advantages is None
+        assert [s.rewards.sum() for s in samples] == [1.0, 0.0, -1.0]
+    else:
+        scale = (3 / 2) ** 0.5
+        assert admitted.advantages[1] is None
+        assert [s.advantage[2] for s in samples] == pytest.approx([scale, 0.0, -scale])
+        assert [s.advantage[5] for s in samples] == pytest.approx([scale, 0.0, -scale])
+
+
+def test_length_trajectory_cannot_use_unclassified_grpo_fallback():
+    raw = _trainable_group("g0", rewards=(1.0, 0.0))
+    keep, cut = raw.rollouts
+    turn, = cut.turns
+    turn = dataclasses.replace(turn, completion=dataclasses.replace(turn.completion, finish_reason="length"))
+    raw = dataclasses.replace(raw, rollouts=(keep, dataclasses.replace(cut, turns=(turn,))))
+    with pytest.raises(ValueError, match="controller"):
+        _service_module()._build_training_sample_group(raw, _algorithm(), group_index=7)
+
+
+def test_channel_plan_duplicate_replica_rejected_before_rendezvous(monkeypatch, tmp_path):
+    config = _config()
+    fakes = _real_source_service(
+        monkeypatch, tmp_path, config=config, generator_configs=[config.generator] * 2
+    )
+    service = _initialize(fakes).service
+    service._transfer_factory = _service_module()._default_transfer_factory
+    with pytest.raises(ValueError, match="replica"):
+        _run(service.publish_weights(0))
+    assert not fakes.client_factory_calls
+    assert not service._transfer_engines
+
+
+@pytest.mark.parametrize("fault", ["stale", "duplicate", "restart", "moved", None])
+def test_channel_plan_native_worker_evidence(monkeypatch, tmp_path, fault):
+    from unittest.mock import AsyncMock, Mock
+
+    config = _config(train=_train(ckpt_subdir=str(tmp_path / "rl-ckpt")))
+    generators = [
+        config.generator.model_copy(update={"base_url": f"http://127.0.0.1:{18090 + i}"})
+        for i in range(2)
+    ]
+    fakes = _real_source_service(monkeypatch, tmp_path, config=config, generator_configs=generators)
+    service = _initialize(fakes).service
+    service.monitoring_output = SimpleNamespace(state={}, persist=Mock())
+    clients = [Mock(), Mock()]
+    for i, client in enumerate(clients):
+        # Each server can see its own device as cuda:0.
+        row = dict(host="gpu", device="cuda:0", dp_index=0, model_world_size=1, rank=0,
+                   gpu_uuid=f"GPU-{0 if fault == 'duplicate' else i}", pid=501 + i)
+        live = row | dict(channel_rank=1, world_size=2, rank_offset=1)
+        client.weight_channel = AsyncMock(side_effect=[
+            [row | dict(channel_rank=None, world_size=None, rank_offset=None)],
+            [live | ({"pid": 999} if i and fault == "restart" else {})],
+            [live | ({"gpu_uuid": "GPU-other"} if i and fault == "moved" else {})],
+        ])
+        client.current_version = AsyncMock(return_value="stale" if i and fault == "stale" else "0")
+
+    def factory(*, source, client, **kwargs):
+        return SimpleNamespace(
+            rank=0, source=source, client=client, is_sender=True, packed=False,
+            packed_buffer_size_bytes=1024, packed_num_buffers=2,
+            model_update_group=SimpleNamespace(rank=0, world_size=2, device="cuda:0", broadcast=Mock()),
+            _sent_meta=None, _checked_iter=lambda src, meta: src.iter_full(), _post_send_sync=Mock(),
+        )
+
+    monkeypatch.setattr(_service_module(), "_default_transfer_factory", factory)
+    service._transfer_factory = factory
+    service._weight_client_factory = lambda g: VLLMWeightSyncClientAdapter(clients[generators.index(g)])
+    from dataclasses import make_dataclass
+
+    monkeypatch.setitem(
+        sys.modules, "vllm.distributed.weight_transfer.nccl_engine",
+        SimpleNamespace(NCCLWeightTransferUpdateInfo=make_dataclass("Info", ["names", "dtype_names", "shapes"])),
+    )
+    if fault:
+        with pytest.raises((RuntimeError, ValueError), match="stale|duplicate|identity"):
+            _run(service.publish_weights(0))
+        with pytest.raises(TrainerStateError, match="barrier"):
+            _run(service.publish_weights(0))
+        assert not service.monitoring_output.state
+        if fault in ("duplicate", "restart"):
+            for client in clients:
+                client.start_update.assert_not_called()
+            return
+    else:
+        receipt = _run(service.publish_weights(0))
+        rows = receipt.channel_workers
+        assert [(r["replica_index"], r["gpu_uuid"], r["pid"]) for r in rows] == [
+            (0, "GPU-0", 501), (1, "GPU-1", 502)
+        ]
+        assert service.monitoring_output.state["weight_publish"] == {
+            "policy_version": 0, "channel_workers": list(rows)
+        }
+        service.monitoring_output.persist.assert_called_once()
+    for client in clients:
+        client.finish_update.assert_called_once_with("0")
+        client.current_version.assert_awaited_once()
+
+
+def test_task_pair_resume_requires_driver_sidecar_and_dcp_agreement(monkeypatch, tmp_path):
+    digest = "1" * 64
+    payload = dict(_barrier_state(1, 2, 1), task_pair_digest=digest, **_bound_publication())
+    fakes = _resumed_service(monkeypatch, tmp_path, step=1, sidecar=payload, restored_resume=payload)
+    fakes.service._task_pair_digest = digest
+    _initialize(fakes)
+    assert _run(fakes.service.resume_state())["task_pair_digest"] == digest
+    for driver, disk, mirror in (("2" * 64, digest, digest), (digest, None, digest), (digest, digest, None)):
+        fakes = _resumed_service(
+            monkeypatch, tmp_path, step=1,
+            sidecar=dict(payload, task_pair_digest=disk),
+            restored_resume=dict(payload, task_pair_digest=mirror),
+        )
+        fakes.service._task_pair_digest = driver
+        with pytest.raises(_service_module().TrainerStateError, match="task pair"):
+            _initialize(fakes)
+
+
+def test_task_pair_written_to_checkpoint_and_sidecar(monkeypatch, tmp_path):
+    fakes = _initialize(_make_service(monkeypatch, tmp_path))
+    fakes.service._task_pair_digest = "a" * 64
+    original = fakes.engine.save_checkpoint
+
+    def save_shards(**kwargs):
+        original(**kwargs)
+        step = Path(fakes.ckpt_root) / "step-1"
+        (step / ".metadata").write_bytes(b"model metadata")
+        (step / "__0_0.distcp").write_bytes(b"model and optimizer")
+    monkeypatch.setattr(fakes.engine, "save_checkpoint", save_shards)
+    _run(fakes.service.train(_admitted_groups(fakes), expected_version=0))
+    publication = _bound_publication()
+    _run(fakes.service.save_checkpoint(dict(_barrier_state(1, 2, 1), **publication), optimizer_updated=True))
+    proof = _read_sidecar(fakes.ckpt_root, 1)["checkpoint_integrity"]
+    assert set(proof["files"]) == {".metadata", "__0_0.distcp"}
+    empty = dict(_barrier_state(1, 4, 2), totals={"accepted": 4, "excluded": 4, "pending": 0},
+                 weight_receipt=None, weight_verification=None)
+    _run(fakes.service.save_checkpoint(empty, optimizer_updated=False))
+    refreshed = _read_sidecar(fakes.ckpt_root, 1)
+    assert refreshed["checkpoint_integrity"] == proof
+    for key, value in publication.items():
+        assert refreshed[key] == json.loads(json.dumps(value))
+        assert _run(fakes.service.resume_state())[key] == value
+    assert _read_sidecar(fakes.ckpt_root, 1)["task_pair_digest"] == fakes.service._resume_state.value["task_pair_digest"]
+    assert fakes.service._resume_state.value["task_pair_digest"] == "a" * 64
+
+
+@pytest.mark.parametrize("bad_field", [None, "cursor", "totals", "serial", "pruned"])
+def test_bound_resume_allows_only_accounted_empty_steps(monkeypatch, tmp_path, bad_field):
+    digest = "a" * 64
+    saved = dict(_barrier_state(1, 2, 1), task_pair_digest=digest, **_bound_publication())
+    later = dict(saved, data_cursor=4, step_serial=2, totals={"accepted": 4, "excluded": 4, "pending": 0})
+    if bad_field == "cursor":
+        later["data_cursor"] += 1
+    elif bad_field == "totals":
+        later["totals"].update(accepted=5, excluded=3)
+    elif bad_field == "serial":
+        later["step_serial"] = 0
+    fakes = _resumed_service(monkeypatch, tmp_path, step=1, sidecar=later, restored_resume=saved)
+    fakes.service._task_pair_digest = digest
+    if bad_field == "pruned":
+        (_sidecar_path(fakes.ckpt_root, 1).parent / "PRUNED_NOT_RESUMABLE.json").write_text("{}")
+    if bad_field:
+        with pytest.raises(_service_module().TrainerStateError, match="task pair|pruned"):
+            _initialize(fakes)
+    else:
+        _initialize(fakes)
+        assert _run(fakes.service.resume_state())["data_cursor"] == 4
+
+
+def _bound_publication():
+    return {
+        "weight_receipt": {"policy_version": 1, "weight_version": "1", "channel_workers": ({"pid": 9},)},
+        "weight_verification": {"policy_version": 1, "weight_version": "1", "changed_keys": ("a",)},
+    }
+
+
+def test_plain_empty_draws_keep_publication_across_resume_and_replace_it_on_update(monkeypatch, tmp_path):
+    fakes = _initialize(_make_service(monkeypatch, tmp_path))
+    _run(fakes.service.train(_admitted_groups(fakes), expected_version=0))
+    issued = dict(_barrier_state(1, 2, 1), **_bound_publication())
+    assert _run(fakes.service.save_checkpoint(issued, optimizer_updated=True))
+    (mirror,) = fakes.engine.saved_resume_values
+    publication = json.loads(json.dumps(_bound_publication()))
+    for serial in (2, 3):
+        empty = dict(
+            _barrier_state(1, 2 * serial, serial),
+            totals={"accepted": 4, "excluded": 4 * (serial - 1), "pending": 0},
+            weight_receipt=None,
+            weight_verification=None,
+            async_state={"cursor": 2 * serial},
+        )
+        saves = len(fakes.engine.saved_resume_values)
+        assert _run(fakes.service.save_checkpoint(empty, optimizer_updated=False))
+        assert len(fakes.engine.saved_resume_values) == saves
+        assert empty["weight_receipt"] is empty["weight_verification"] is None
+        assert mirror == issued
+        later = _read_sidecar(fakes.ckpt_root, 1)
+        assert later == {**empty, **publication}
+        fakes = _initialize(_resumed_service(monkeypatch, tmp_path, step=1, sidecar=later, restored_resume=mirror))
+        assert _run(fakes.service.resume_state()) == later
+
+    _run(fakes.service.train(_admitted_groups(fakes), expected_version=1))
+    updated = {key: dict(value, policy_version=2, weight_version="2") for key, value in publication.items()}
+    next_state = dict(_barrier_state(2, 8, 4), **updated)
+    assert _run(fakes.service.save_checkpoint(next_state, optimizer_updated=True))
+    assert _read_sidecar(fakes.ckpt_root, 2) == next_state
+    assert _read_sidecar(fakes.ckpt_root, 1) == later
+
+
+@pytest.mark.parametrize("fault", ["uncommitted", "receipt", "verification"])
+def test_plain_empty_refresh_rejects_unrelated_publication_without_mutation(monkeypatch, tmp_path, fault):
+    fakes = _initialize(_make_service(monkeypatch, tmp_path))
+    _run(fakes.service.train(_admitted_groups(fakes), expected_version=0))
+    state = dict(_barrier_state(1, 2, 1), **_bound_publication())
+    empty = _barrier_state(1, 4, 2)
+    if fault != "uncommitted":
+        _run(fakes.service.save_checkpoint(state, optimizer_updated=True))
+        key = f"weight_{fault}"
+        empty[key] = dict(state[key], changed=True)
+    before = _run(fakes.service.resume_state())
+    mirror = fakes.service._resume_state.value
+    with pytest.raises(_service_module().TrainerStateError, match="same committed policy version|publication"):
+        _run(fakes.service.save_checkpoint(empty, optimizer_updated=False))
+    assert _run(fakes.service.resume_state()) == before
+    assert fakes.service._resume_state.value is mirror
+    if fault == "uncommitted":
+        assert not _sidecar_path(fakes.ckpt_root, 1).exists()
+    else:
+        assert _read_sidecar(fakes.ckpt_root, 1) == json.loads(json.dumps(state))
+
+
+def test_plain_missing_both_records_only_tolerated_after_legacy_refresh(monkeypatch, tmp_path):
+    mirror = dict(_barrier_state(1, 2, 1), **_bound_publication())
+    sidecar = dict(mirror, weight_receipt=None, weight_verification=None)
+    with pytest.raises(_service_module().TrainerStateError, match="publication"):
+        _initialize(_resumed_service(monkeypatch, tmp_path, step=1, sidecar=sidecar, restored_resume=mirror))
+    sidecar.update(step_serial=2, data_cursor=4)
+    # The legacy missing-publication allowance cannot license a missing
+    # accounting delta. The original artificial fixture omitted exclusions.
+    with pytest.raises(TrainerStateError, match="synchronous checkpoint cursor"):
+        _initialize(_resumed_service(monkeypatch, tmp_path, step=1, sidecar=sidecar, restored_resume=mirror))
+    sidecar["totals"] = {"accepted": 4, "excluded": 4, "pending": 0}
+    fakes = _initialize(_resumed_service(monkeypatch, tmp_path, step=1, sidecar=sidecar, restored_resume=mirror))
+    assert _run(fakes.service.resume_state()) == sidecar
+    next_empty = dict(_barrier_state(1, 6, 3), totals={"accepted": 4, "excluded": 8, "pending": 0})
+    _run(fakes.service.save_checkpoint(next_empty, optimizer_updated=False))
+    later = _read_sidecar(fakes.ckpt_root, 1)
+    assert later["weight_receipt"] is later["weight_verification"] is None
+    assert _run(_initialize(_resumed_service(
+        monkeypatch, tmp_path, step=1, sidecar=later, restored_resume=mirror
+    )).service.resume_state()) == later
+
+
+@pytest.mark.parametrize("key", ["weight_receipt", "weight_verification"])
+@pytest.mark.parametrize("fault", [None, "missing", "null", "payload", "version"])
+def test_plain_publication_must_match_dcp(monkeypatch, tmp_path, key, fault):
+    _assert_publication_matches_dcp(monkeypatch, tmp_path, key, fault, bound=False)
+
+
+@pytest.mark.parametrize("key", ["weight_receipt", "weight_verification"])
+@pytest.mark.parametrize("fault", [None, "missing", "null", "payload", "version"])
+def test_bound_publication_must_match_dcp(monkeypatch, tmp_path, key, fault):
+    _assert_publication_matches_dcp(monkeypatch, tmp_path, key, fault, bound=True)
+
+
+def _assert_publication_matches_dcp(monkeypatch, tmp_path, key, fault, *, bound):
+    saved = dict(_barrier_state(1, 2, 1), **_bound_publication())
+    if bound:
+        saved["task_pair_digest"] = "a" * 64
+    sidecar = json.loads(json.dumps(saved))
+    if fault == "missing":
+        del sidecar[key]
+    elif fault == "null":
+        sidecar[key] = None
+    elif fault == "payload":
+        sidecar[key]["unexpected"] = 99
+    elif fault == "version":
+        sidecar[key]["weight_version"] = saved[key]["weight_version"] = "0"
+    fakes = _resumed_service(monkeypatch, tmp_path, step=1, sidecar=sidecar, restored_resume=saved)
+    fakes.service._task_pair_digest = saved.get("task_pair_digest")
+    if fault:
+        with pytest.raises(_service_module().TrainerStateError, match="publication"):
+            _initialize(fakes)
+    else:
+        _initialize(fakes)
+        assert _run(fakes.service.resume_state())[key] == sidecar[key]
+
+
+@pytest.mark.parametrize("dp_rank", [0, 1])
+def test_balanced_grid_moves_the_whole_leaf_and_preserves_the_denominator(monkeypatch, tmp_path, dp_rank):
+    import torch
+
+    assert "balance_packed_rows" not in _config().model_dump()
+    with pytest.raises(ValueError, match="balance_packed_rows"):
+        _config(balance_packed_rows=True)
+    config = _config(model=_model(dp_replicate=2, dp_shard=1, ep=1), balance_packed_rows=True)
+    create = _FakeMicrobatch.__init__
+
+    def initialize(leaf, tag, **kwargs):
+        create(leaf, tag, **kwargs)
+        heavy = tag.endswith("-d0")
+        leaf.loss_token_counts = torch.tensor([6 if heavy else 1])
+        leaf.routing_token_counts = torch.tensor([9 if heavy else 2])
+        leaf.model_kwargs = {"routing_payload": object()}
+
+    monkeypatch.setattr(_FakeMicrobatch, "__init__", initialize)
+    fakes = _initialize(_make_service(monkeypatch, tmp_path, config=config, dp_size=2, dp_rank=dp_rank))
+    result = _run(fakes.service.train_with_metrics(_admitted_groups(fakes), expected_version=0))
+    assert result.metrics["packing/changed"] == 1
+    assert result.metrics["packing/after/loss_tokens/rank_total_tail"] == 0
+    call = next(c for c in fakes.engine.calls if c[0] == "forward_backward")
+    batch = fakes.batcher.last_batch
+    assert call[2] is batch.global_loss_token_counts and call[3] is batch.global_routing_token_counts
+    assert sorted(int(group[0].loss_token_counts[0]) for group in call[1]) == [1, 6]
+    for index, group in enumerate(call[1]):
+        original = batch.microbatch_groups[index][0]
+        assert any(group[0] is leaf for leaf in original)
+        assert sum(leaf.preprocessed for leaf in original) == 1
+    assert fakes.batcher.released == 1
+
+
+def test_unbound_mini_draft_commit_and_empty_cursor_keep_the_same_dcp(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    fakes = _initialize(_make_service(monkeypatch, tmp_path))
+    original = fakes.engine.save_checkpoint
+
+    def save_shards(**kwargs):
+        original(**kwargs)
+        step = Path(fakes.ckpt_root) / "step-1"
+        (step / ".metadata").write_bytes(b"model metadata")
+        (step / "__0_0.distcp").write_bytes(b"model, draft and both optimizers")
+
+    monkeypatch.setattr(fakes.engine, "save_checkpoint", save_shards)
+    _run(fakes.service.train(_admitted_groups(fakes), expected_version=0))
+    draft = {"policy_version": 1, "draft_version": 1, "asset_sha256": "a" * 64, "recipe_sha256": "b" * 64}
+    fakes.service._mtp = SimpleNamespace(receipt=lambda step: draft.copy())
+    state = dict(_barrier_state(1, 2, 1), **_bound_publication())
+    _run(fakes.service.save_checkpoint(state, optimizer_updated=True))
+    saved = _read_sidecar(fakes.ckpt_root, 1)
+    assert saved["inkling2_mtp"] == fakes.service._resume_state.value["inkling2_mtp"] == draft
+    assert set(saved["checkpoint_integrity"]["files"]) == {".metadata", "__0_0.distcp"}
+    assert "task_pair_digest" not in saved
+
+    empty = dict(_barrier_state(1, 4, 2), totals={"accepted": 4, "excluded": 4, "pending": 0})
+    _run(fakes.service.save_checkpoint(empty, optimizer_updated=False))
+    later = _read_sidecar(fakes.ckpt_root, 1)
+    for field in ("weight_receipt", "weight_verification", "checkpoint_integrity", "inkling2_mtp"):
+        assert later[field] == saved[field]
+    assert later["data_cursor"] == 4
+    fakes.service._mtp = SimpleNamespace(receipt=lambda step: dict(draft, draft_version=0))
+    with pytest.raises(_service_module().TrainerStateError, match="draft changed"):
+        _run(fakes.service.save_checkpoint(empty, optimizer_updated=False))
+    assert _read_sidecar(fakes.ckpt_root, 1) == later
+    assert fakes.service._joint_state["inkling2_mtp"] == draft
+    assert fakes.service._resume_state.value["inkling2_mtp"] == draft
+
+
+@pytest.mark.parametrize(
+    "free,threshold,expected", [(50, 0.06, True), (60, 0.06, False), (90, 0.06, False), (5, None, False)]
+)
+def test_warm_cache_release_is_local_and_opt_in(monkeypatch, tmp_path, free, threshold, expected):
+    import torch
+
+    payload = _config(train=_train(ckpt_subdir=str(tmp_path / "rl-ckpt"))).model_dump()
+    payload["resources"]["trainer_cache_release_free_fraction"] = threshold
+    fakes = _initialize(_make_service(monkeypatch, tmp_path, config=RLConfig.model_validate(payload)))
+    module = _service_module()
+    events = []
+
+    def memory(device):
+        assert device == "local-device"
+        events.append("sample")
+        return (free + 29 if "release" in events else free), 1000
+
+    def release():
+        events.append("release")
+        return _release_stats(reserved_before=110, reserved_after=77, released_reserved=33)
+
+    monkeypatch.setattr(module, "_get_local_device", lambda: "local-device")
+    monkeypatch.setattr(torch.cuda, "mem_get_info", memory)
+    monkeypatch.setattr(module, "_release_unused_cuda_memory", release)
+    first = _run(fakes.service.train_with_metrics(_admitted_groups(fakes), expected_version=0))
+    assert not events and not any(key.startswith("memory/cache_") for key in first.metrics)
+    second = _run(fakes.service.train_with_metrics(_admitted_groups(fakes), expected_version=1))
+    assert second.policy_version == 2
+    assert [call[0] for call in fakes.engine.calls].count("optim_step") == 2
+    if threshold is None:
+        assert not events and not any(key.startswith("memory/cache_") for key in second.metrics)
+    else:
+        assert events == (["sample", "release", "sample"] if expected else ["sample"])
+        if expected:
+            assert second.metrics["memory/cache_device_free_after_bytes"] == free + 29
+            assert second.metrics["memory/cache_reserved_before_bytes"] == 110
+            assert second.metrics["memory/cache_reserved_after_bytes"] == 77
+            assert second.metrics["memory/cache_allocated_before_bytes"] == 70
+            assert second.metrics["memory/cache_allocated_after_bytes"] == 70
+        else:
+            assert "memory/cache_device_free_after_bytes" not in second.metrics
+        assert second.metrics["memory/cache_device_free_bytes"] == free
+        assert second.metrics["memory/cache_device_total_bytes"] == 1000
+        assert second.metrics["memory/cache_release_triggered"] == int(expected)
+        assert second.metrics["memory/cache_released_reserved_bytes"] == (33 if expected else 0)
+        assert second.metrics["memory/cache_check_seconds"] >= 0
+
+
+def test_post_step_cache_guard_runs_after_the_warm_optimizer_commit(monkeypatch, tmp_path):
+    payload = _config(train=_train(ckpt_subdir=str(tmp_path / "rl-ckpt"))).model_dump()
+    payload["resources"].update(
+        trainer_cache_release_free_fraction=0.06, trainer_post_step_cache_release_free_fraction=0.04
+    )
+    fakes = _initialize(_make_service(monkeypatch, tmp_path, config=RLConfig.model_validate(payload)))
+    observed = []
+
+    def check(threshold):
+        observed.append((threshold, fakes.service._version, fakes.engine.num_completed_steps))
+        return {"memory/cache_release_triggered": int(threshold == 0.04)}
+
+    monkeypatch.setattr(_service_module(), "_check_trainer_cache", check)
+    first = _run(fakes.service.train_with_metrics(_admitted_groups(fakes), expected_version=0))
+    assert not observed and not any("post_step_cache" in key for key in first.metrics)
+    second = _run(fakes.service.train_with_metrics(_admitted_groups(fakes), expected_version=1))
+    assert observed == [(0.06, 1, 1), (0.04, 2, 2)]
+    assert second.policy_version == 2
+    assert second.metrics["memory/cache_release_triggered"] == 0
+    assert second.metrics["memory/post_step_cache_release_triggered"] == 1
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_tail_cache_only_before_last_warm_microbatch(monkeypatch, tmp_path, warm):
+    module = _service_module()
+    payload = _config(train=_train(ckpt_subdir=str(tmp_path / "rl-ckpt"))).model_dump()
+    payload["resources"]["trainer_tail_cache_release_free_fraction"] = 0.04
+    fakes = _initialize(_make_service(monkeypatch, tmp_path, config=RLConfig.model_validate(payload)))
+    model = torch.nn.Identity()
+    events = []
+    model.register_forward_pre_hook(lambda *_: events.append("model"))
+    fakes.engine.model_parts = [model]
+    original = fakes.engine.forward_backward
+
+    def forward(**kwargs):
+        for group in kwargs["microbatch_groups"]:
+            for _ in group:
+                model(torch.zeros(1))
+        return original(**kwargs)
+
+    def check(value):
+        assert value == 0.04
+        events.append("cache")
+        return {"memory/cache_release_triggered": 1, "memory/cache_released_reserved_bytes": 33}
+
+    monkeypatch.setattr(fakes.engine, "forward_backward", forward)
+    monkeypatch.setattr(module, "_check_trainer_cache", check)
+    if warm:
+        _run(fakes.service.train_with_metrics(_admitted_groups(fakes), expected_version=0))
+        events.clear()
+    result = _run(fakes.service.train_with_metrics(_admitted_groups(fakes), expected_version=int(warm)))
+    count = events.count("model")
+    assert count >= 2
+    if warm:
+        assert events == ["model"] * (count - 1) + ["cache", "model"]
+        assert result.metrics["memory/tail_cache_release_triggered"] == 1
+        assert result.metrics["memory/tail_cache_released_reserved_bytes"] == 33
+        assert result.metrics["memory/tail_cache_microbatch"] == count
+    else:
+        assert events == ["model"] * count
+        assert not any(key.startswith("memory/tail_cache_") for key in result.metrics)
+    assert not any(key.startswith("memory/cache_") for key in result.metrics)
+    assert len(model._forward_pre_hooks) == 1
+
+
+def test_tail_cache_disabled_single_microbatch_and_failure_cleanup(monkeypatch):
+    module = _service_module()
+    model = torch.nn.Identity()
+    engine = SimpleNamespace(model_parts=[model])
+    metrics = {}
+
+    def fail(_):
+        raise RuntimeError("tail cache sample failed")
+
+    monkeypatch.setattr(module, "_check_trainer_cache", fail)
+    for threshold, version, count in ((None, 1, 2), (0.04, 1, 1), (0.04, 0, 2)):
+        with module._tail_cache_guard(engine, threshold, version, count, metrics):
+            assert not model._forward_pre_hooks
+    with pytest.raises(RuntimeError, match="sample failed"):
+        with module._tail_cache_guard(engine, 0.04, 1, 2, metrics):
+            model(torch.zeros(1))
+            model(torch.zeros(1))
+    assert not model._forward_pre_hooks and not metrics
+    with pytest.raises(TrainerStateError, match="microbatch count"):
+        with module._tail_cache_guard(engine, 0.04, 1, 2, metrics):
+            model(torch.zeros(1))
+    assert not model._forward_pre_hooks
+
+
+@pytest.mark.parametrize("fault", [None, "cursor", "serial", "accepted", "excluded", "pending", "bool", "missing"])
+def test_plain_sync_resume_binds_cursor_and_totals_to_physical_mirror(monkeypatch, tmp_path, fault):
+    issued = dict(_barrier_state(1, 2, 1), **_bound_publication())
+    sidecar = json.loads(json.dumps(issued))
+    if fault == "cursor":
+        sidecar["data_cursor"] += 2
+    elif fault == "serial":
+        sidecar["step_serial"] += 1
+    elif fault in ("accepted", "excluded", "pending"):
+        sidecar["totals"][fault] += 1
+    elif fault == "bool":
+        sidecar["totals"]["pending"] = False
+    elif fault == "missing":
+        del issued["data_cursor"]
+    fakes = _resumed_service(monkeypatch, tmp_path, step=1, sidecar=sidecar, restored_resume=issued)
+    if fault is not None:
+        with pytest.raises(TrainerStateError, match="synchronous checkpoint"):
+            _initialize(fakes)
+    else:
+        _initialize(fakes)
+        assert _run(fakes.service.resume_state()) == sidecar
+
+
+def test_plain_sync_resume_preserves_private_exact_checkpoint_without_publication(monkeypatch, tmp_path):
+    # The private training diagnostic owns its own cursor origin and scope.
+    state = dict(_barrier_state(1, 1, 1), visual_replay_binding={"horizon": 2})
+    fakes = _initialize(_resumed_service(monkeypatch, tmp_path, step=1, sidecar=state, restored_resume=state))
+    assert _run(fakes.service.resume_state()) == state
+
+
+@pytest.mark.parametrize("fault", ["physical_version", "pending"])
+def test_plain_sync_resume_rejects_matching_invalid_barriers(monkeypatch, tmp_path, fault):
+    state = _barrier_state(1, 2, 1)
+    if fault == "physical_version":
+        state["policy_version"] = 2
+    else:
+        state["totals"]["pending"] = 1
+    with pytest.raises(TrainerStateError, match="synchronous checkpoint"):
+        _initialize(_resumed_service(monkeypatch, tmp_path, step=1, sidecar=state, restored_resume=state))
+
+
+@pytest.mark.parametrize("fault", ["stale_sidecar", "same_cursor_exclusions", "pending", "missing_sidecar"])
+def test_plain_sync_refresh_checks_physical_cursor_before_mutation(monkeypatch, tmp_path, fault):
+    issued = _barrier_state(1, 2, 1)
+    fakes = _initialize(_resumed_service(monkeypatch, tmp_path, step=1, sidecar=issued, restored_resume=issued))
+    path = _sidecar_path(fakes.ckpt_root, 1)
+    (path.parent / ".metadata").touch()
+    valid = dict(_barrier_state(1, 4, 2), totals={"accepted": 4, "excluded": 4, "pending": 0})
+    if fault == "stale_sidecar":
+        _write_sidecar(fakes.ckpt_root, 1, valid)
+    elif fault == "same_cursor_exclusions":
+        valid.update(data_cursor=2, step_serial=1)
+    elif fault == "pending":
+        valid["totals"]["pending"] = 1
+    elif fault == "missing_sidecar":
+        path.unlink()
+    disk_before = path.read_bytes() if path.exists() else None
+    with pytest.raises(TrainerStateError, match="synchronous checkpoint"):
+        _run(fakes.service.save_checkpoint(valid, optimizer_updated=False))
+    assert (path.read_bytes() if path.exists() else None) == disk_before
+    assert _run(fakes.service.resume_state()) == issued
+    assert fakes.service._resume_state.value == issued

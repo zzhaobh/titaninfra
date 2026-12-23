@@ -116,10 +116,12 @@ artifacts stay inside ``run_dir``; nothing touches the network.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import importlib
 import json
 import logging
 import math
+import time
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
@@ -133,7 +135,7 @@ from titaninfra.rl.diagnostics.rollouts import (
 from titaninfra.rl.gym.config import normalize_trusted_path
 from titaninfra.rl.scheduling.controller import RunState, StepResult
 from titaninfra.rl.scheduling.pipelined import PipelineCommit
-from titaninfra.rl.types import Completion, RolloutGroup, Sample
+from titaninfra.rl.types import Completion, RolloutGroup, RolloutStatus, Sample
 
 __all__ = ["RLResult", "RLTrainer"]
 
@@ -713,8 +715,9 @@ def _evaluation_snapshot(config: RLConfig) -> tuple[Sample, ...]:
 class _FixedEvaluator:
     """Fixed-sample evaluation state: the frozen-policy probe and baseline pairing.
 
-    The snapshot is immutable for the whole run; every evaluation rolls it
-    in controller-compatible batches through
+    The snapshot is immutable for the whole run. The shared pool evaluates
+    it in one frozen step. Independent workers use training-width batches.
+    Each evaluation calls
     ``runtime.run_rollout_test(samples, include_groups=True)`` and validates
     the result loudly (COMMITTED at exactly the evaluated version, count and
     group/rollout structure closure, raw rollout groups whose identities
@@ -734,7 +737,9 @@ class _FixedEvaluator:
     def __init__(self, config: RLConfig, runtime: Any, snapshot: tuple[Sample, ...]) -> None:
         self._evaluation = config.evaluation
         self._algorithm = config.algorithm
+        self._global_evaluation = getattr(getattr(config, "resources", None), "global_rollout_pool", False)
         self._record_artifacts = config.algorithm.expert_replay.record_artifacts
+        self._record_cache = config.generator.inkling2_r3_cache_isolation
         self._runtime = runtime
         self._snapshot = snapshot
         self._baseline: list[dict[str, Any]] | None = None
@@ -776,20 +781,22 @@ class _FixedEvaluator:
         evaluation = self._evaluation
         if evaluation is None:
             raise RuntimeError("evaluation requested without a config")
-        prompts_per_batch = self._algorithm.num_prompts_per_step
+        prompts_per_batch = len(self._snapshot) if self._global_evaluation else self._algorithm.num_prompts_per_step
+        options: dict[str, Any] = {"include_groups": True}
+        if self._global_evaluation:
+            options["global_evaluation"] = True
+        seed = evaluation.seed
+        if seed is not None:
+            from titaninfra.rl.services.rollout import evaluation_request_id
+
+            options["request_seed"] = seed
         group_size = self._algorithm.group_size
         expected_slots = group_size * prompts_per_batch
         scored_rewards = 0
         groups: list[RolloutGroup] = []
         for start in range(0, len(self._snapshot), prompts_per_batch):
             batch = self._snapshot[start : start + prompts_per_batch]
-            seed = self._evaluation.seed
-            if seed is None:
-                result = self._runtime.run_rollout_test(batch, include_groups=True)
-            else:
-                from titaninfra.rl.services.rollout import evaluation_request_id
-
-                result = self._runtime.run_rollout_test(batch, include_groups=True, request_seed=seed)
+            result = self._runtime.run_rollout_test(batch, **options)
             if not isinstance(result, StepResult):
                 raise TypeError(
                     "runtime.run_rollout_test must return StepResult, "
@@ -808,13 +815,15 @@ class _FixedEvaluator:
                     "must report exactly the evaluated version"
                 )
             resolved = result.accepted + result.excluded + result.pending
+            if self._global_evaluation and result.pending:
+                raise ValueError("global evaluation returned unresolved requests")
             if resolved != expected_slots:
                 raise ValueError(
                     f"RL evaluation at policy version {version} violated "
                     "count closure: accepted + excluded + pending = "
                     f"{result.accepted} + {result.excluded} + "
                     f"{result.pending} = {resolved}, expected {expected_slots} "
-                    "(algorithm.group_size * algorithm.num_prompts_per_step)"
+                    "(algorithm.group_size * evaluation batch length)"
                 )
             batch_groups = getattr(result, "rollout_groups", None)
             if batch_groups is None:
@@ -850,6 +859,16 @@ class _FixedEvaluator:
                         f"{len(group.rollouts)} rollouts, expected "
                         f"group_size={group_size}"
                     )
+                if self._global_evaluation:
+                    for rollout in group.rollouts:
+                        if rollout.status in (RolloutStatus.ERROR_INFRA, RolloutStatus.ERROR_TIMEOUT):
+                            raise RuntimeError(f"global evaluation {sample.sample_id!r} failed with {rollout.status}")
+                        if (
+                            rollout.sample_id != sample.sample_id
+                            or rollout.policy_version != version
+                            or any(turn.completion.policy_version != version for turn in rollout.turns)
+                        ):
+                            raise ValueError(f"global evaluation slot identity mismatch for {sample.sample_id!r}")
                 if seed is not None:
                     for sibling, rollout in enumerate(group.rollouts):
                         expected = evaluation_request_id(seed, sample.sample_id, sibling)
@@ -887,7 +906,9 @@ class _FixedEvaluator:
                 "evaluation evidence"
             )
         summary = summarize_rollout_groups(groups)
-        raw_records = rollout_json_records(groups, record_artifacts=self._record_artifacts)
+        raw_records = rollout_json_records(
+            groups, record_artifacts=self._record_artifacts, record_cache=self._record_cache
+        )
         record: dict[str, Any] = {
             "status": "ok",
             **self._manifest_fields(version),
@@ -900,6 +921,33 @@ class _FixedEvaluator:
             "expected_rewards": self._algorithm.group_size * len(self._snapshot),
             "summary": summary,
         }
+        if evaluation.seed is not None and evaluation.dataset == "titaninfra.rl.datasets.geometry3k:tasks":
+            # Preserve one compact receipt per original slot, including missing
+            # generations. Keep text, token arrays and images out of the manifest.
+            def digest(values):
+                payload = json.dumps(values, separators=(",", ":"), allow_nan=False)
+                return hashlib.sha256(payload.encode()).hexdigest()
+
+            slots = []
+            for group in groups:
+                for sibling, rollout in enumerate(group.rollouts):
+                    completion = rollout.turns[0].completion if len(rollout.turns) == 1 else None
+                    slots.append(
+                        {
+                            "sample_id": rollout.sample_id,
+                            "sibling": sibling,
+                            "status": rollout.status.value,
+                            "policy_version": rollout.policy_version,
+                            "completion_version": completion.policy_version if completion else None,
+                            "request_id": completion.request_id if completion else None,
+                            "sampling_seed": completion.sampling_seed if completion else None,
+                            "token_ids_sha256": digest(completion.token_ids) if completion else None,
+                            "logprobs_sha256": digest(completion.behavior_logprobs) if completion else None,
+                            "finish_reason": completion.finish_reason if completion else None,
+                            "reward": rollout.reward.reward if rollout.reward is not None else None,
+                        }
+                    )
+            record["validation_slots"] = slots
         if self._baseline is None:
             # The baseline raw records stay in memory only: they pair every
             # later evaluation but never bloat the manifest.
@@ -1010,7 +1058,7 @@ def _step_record(
 
 
 def _append_rollout_records(
-    run_dir: Path, groups: tuple[RolloutGroup, ...], *, record_artifacts: bool
+    run_dir: Path, groups: tuple[RolloutGroup, ...], *, record_artifacts: bool, record_cache: bool = False
 ) -> None:
     """Append one step's raw rollout records to ``run_dir/rollouts.jsonl``.
 
@@ -1023,8 +1071,69 @@ def _append_rollout_records(
     """
     path = run_dir / "rollouts.jsonl"
     with path.open("a", encoding="utf-8") as handle:
-        for record in rollout_json_records(groups, record_artifacts=record_artifacts):
+        for record in rollout_json_records(groups, record_artifacts=record_artifacts, record_cache=record_cache):
             handle.write(json.dumps(record, sort_keys=True) + "\n")
+
+
+def _filtered_stream(
+    config: RLConfig, hf_ckpt_path: str | None, record: dict[str, Any], state: Mapping[str, Any] | None = None,
+    *, screening_root: Path | None = None,
+) -> tuple[Sample, ...]:
+    from titaninfra.rl.prompt_filter_state import prepare_stream
+
+    try:
+        if state is not None and state.get("prompt_filter") is None:
+            raise ValueError("cannot reconstruct a missing prompt_filter on resume")
+        env = config.environment
+        source = _resolve_dataset_iterator(env.dataset, env.dataset_kwargs)
+        candidates = _take_samples(source, config.prompt_filter.sample_count, 0, env.dataset)
+        return prepare_stream(
+            config, hf_ckpt_path, candidates, state or _FRESH_INITIAL_STATE, record, screening_root=screening_root
+        )
+    except BaseException as error:
+        if record.get("status") != "insufficient":
+            record["status"] = "failed"
+        record["error"] = str(error)
+        raise
+
+
+def _resolve_run_effort(config: RLConfig) -> RLConfig:
+    """Default bare Mini recipes at launch, before hashing and screening.
+
+    Loading an archived config for replay must not change its serialized
+    identity. Older jobs without an effort used the native template default.
+    The trainer still verifies the committed sidecar and embedded DCP state.
+    """
+    if (
+        config.model.name != "inkling2_loop/Mini"
+        or config.rollout.effort is not None
+        or config.renderer.reasoning_effort is not None
+    ):
+        return config
+
+    from titaninfra.data.inkling2_effort import INKLING_EFFORTS
+    from titaninfra.rl.checkpoint_integrity import SIDECAR_NAME, bound_resume_location, latest_checkpoint_step
+
+    train = config.train
+    if train.resume_from:
+        root, step = bound_resume_location(Path(train.resume_from))
+    else:
+        root, step = Path(train.dump_folder) / train.ckpt_subdir, None
+    if step is None:
+        step = latest_checkpoint_step(root)
+    minimum = float(INKLING_EFFORTS["none"])
+    if step is not None:
+        path = root / f"step-{step}" / SIDECAR_NAME
+        if not path.is_file():
+            return config
+        state = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(state, dict):
+            raise ValueError(f"committed sidecar {path} must hold a JSON object")
+        binding = state.get("renderer_effort")
+        if not isinstance(binding, dict) or type(binding.get("effort")) is not float or binding["effort"] != minimum:
+            return config
+    rollout = config.rollout.model_copy(update={"effort": minimum})
+    return config.model_copy(update={"rollout": rollout})
 
 
 class RLTrainer:
@@ -1100,7 +1209,7 @@ class RLTrainer:
         import copy
 
         invocation = copy.copy(self)
-        invocation._config = self._config.model_copy(deep=True)
+        invocation._config = _resolve_run_effort(self._config.model_copy(deep=True))
         return invocation._run_with_output()
 
     def _run_with_output(self) -> RLResult:
@@ -1109,8 +1218,9 @@ class RLTrainer:
 
         from titaninfra.monitoring.output import RunOutput
         from titaninfra.rl.lineage import restore_logging_lineage
+        from titaninfra.rl.task_pair import uses_task_pair_binding
 
-        restore_logging_lineage(self._config.train)
+        restore_logging_lineage(self._config.train, bound=uses_task_pair_binding(self._config))
         exporter = None
         try:
             with RunOutput(self._config.train, self._config.model_dump, inferred_task="rl", role="driver",
@@ -1151,7 +1261,12 @@ class RLTrainer:
     def _run(self, output, exporter) -> RLResult:
         """Run the RL loop and return the run result.
 
-        Exactly one ``runtime_factory`` call; the runtime's ``initial_state``
+        Fresh runs with an enabled prompt filter first screen candidates on
+        a separate rollout-only runtime. A failed filter or unconfirmed
+        shutdown prevents trainer construction. Checkpoint restores skip
+        that runtime and use the committed selection.
+
+        The training runtime's ``initial_state``
         is validated as the resume record (loud on missing, negative or
         mistyped fields, or a version past ``train.steps``). The schedule
         config type then selects the loop. A ``SyncConfig`` schedule drives
@@ -1210,6 +1325,7 @@ class RLTrainer:
         parquet = None
         digest = output.state["resolved_config_sha256"]
         rollout_test_record: dict[str, Any] | None = None
+        prompt_filter_record: dict[str, Any] | None = None
         step_index = -1
         failure_recorded = False
         step_records: list[dict[str, Any]] = []
@@ -1221,6 +1337,21 @@ class RLTrainer:
         evaluator: _FixedEvaluator | None = None
         samples: tuple[Sample, ...] = ()
         try:
+            filter_enabled = config.prompt_filter is not None and config.prompt_filter.enabled
+            selected_stream = None
+            if filter_enabled:
+                from titaninfra.rl.prompt_filter_state import has_resume_checkpoint
+
+                if not has_resume_checkpoint(config):
+                    prompt_filter_record = {}
+                    selected_stream = _filtered_stream(
+                        config, self._hf_ckpt_path, prompt_filter_record, screening_root=run_dir
+                    )
+                    # Persist the screening receipt even if trainer provisioning subsequently fails.
+                    (run_dir / "prompt_filter.json").write_text(
+                        json.dumps(prompt_filter_record, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8"
+                    )
+                    prompt_filter_record["training_initializing_at_ns"] = time.time_ns()
             if self._uses_default_runtime:
                 runtime = self._runtime_factory(config, self._hf_ckpt_path, run_identity=output.identity)
             else:
@@ -1230,6 +1361,14 @@ class RLTrainer:
             output.persist()
             raw_state = getattr(runtime, "initial_state", None)
             initial_state = _validated_initial_state(raw_state, train.steps)
+            if not filter_enabled and "prompt_filter" in (raw_state or {}):
+                raise ValueError("checkpoint requires the original enabled prompt_filter")
+            if selected_stream is not None:
+                if "prompt_filter" in (raw_state or {}) or any(initial_state[k] for k in _FRESH_INITIAL_STATE):
+                    raise ValueError("cannot replace restored prompt_filter state with a fresh selection")
+                runtime.bind_prompt_filter(prompt_filter_record["binding"])
+            elif filter_enabled and (raw_state or {}).get("prompt_filter") is None:
+                raise ValueError("cannot reconstruct a missing prompt_filter on resume")
             if isinstance(config.schedule, AsyncConfig):
                 interrupted = (raw_state or {}).get("async_state", {}).get("in_flight", [])
             initial_version = initial_state["policy_version"]
@@ -1259,10 +1398,18 @@ class RLTrainer:
                 if config.environment.dataset_mode == "fixed_batch":
                     fixed_samples = _fixed_batch_samples(config)
                 else:
-                    iterator = _resolve_dataset_iterator(
-                        config.environment.dataset,
-                        config.environment.dataset_kwargs,
-                    )
+                    if filter_enabled:
+                        if selected_stream is None:
+                            prompt_filter_record = {}
+                            selected_stream = _filtered_stream(
+                                config, self._hf_ckpt_path, prompt_filter_record, {**raw_state, **initial_state}
+                            )
+                        iterator = iter(selected_stream)
+                    else:
+                        iterator = _resolve_dataset_iterator(
+                            config.environment.dataset,
+                            config.environment.dataset_kwargs,
+                        )
                     _skip_samples(
                         iterator, initial_data_cursor, config.environment.dataset
                     )
@@ -1406,6 +1553,7 @@ class RLTrainer:
                         run_dir,
                         tuple(rollout_groups),
                         record_artifacts=config.algorithm.expert_replay.record_artifacts,
+                        record_cache=config.generator.inkling2_r3_cache_isolation,
                     )
                 for key in totals:
                     totals[key] += getattr(step_result, key)
@@ -1865,6 +2013,7 @@ class RLTrainer:
                 evaluator.records if evaluator is not None else None,
                 interrupted,
                 parquet.counts if parquet is not None else None,
+                prompt_filter_record=prompt_filter_record,
             )
             logger.info(
                 "RL run finished: run_dir=%s updates=%d/%d final_policy_version=%d totals=%s",
@@ -1950,6 +2099,7 @@ class RLTrainer:
                         evaluator.records if evaluator is not None else None,
                         interrupted,
                         parquet.counts if parquet is not None else None,
+                        prompt_filter_record=prompt_filter_record,
                     )
                 except BaseException:
                     try:
@@ -1975,6 +2125,7 @@ def _write_manifest(
     evaluation_records: list[dict[str, Any]] | None = None,
     interrupted: list[dict[str, Any]] | None = None,
     parquet_counts: dict[str, int] | None = None,
+    prompt_filter_record: dict[str, Any] | None = None,
 ) -> Path:
     """Write the run manifest and return its path.
 
@@ -2009,6 +2160,8 @@ def _write_manifest(
         manifest["evaluations"] = list(evaluation_records)
     if rollout_test_record is not None:
         manifest["rollout_test"] = dict(rollout_test_record)
+    if prompt_filter_record is not None:
+        manifest["prompt_filter"] = prompt_filter_record
     if parquet_counts is not None:
         manifest["rollout_parquet"] = parquet_counts
     path = run_dir / "manifest.json"

@@ -4,7 +4,7 @@ from dataclasses import replace
 
 import pytest
 
-pytest.importorskip("torchtitan.rl.trainer.batcher")
+pytest.importorskip("torchtitan.rl.trainer.training_batch_builder")
 import torch
 from torchtitan.rl.trainer.training_sample_builder import TrainingSample, TrainingSampleGroup
 
@@ -207,7 +207,6 @@ def test_function_renderer_weights(explicit, expected):
     import asyncio
 
     from tests.rl.test_message_env import _make_renderer
-
     from titaninfra.config.message_mask import MessageMaskConfig
     from titaninfra.rl.services.rollout import RolloutService
     from titaninfra.rl.types import Sample
@@ -328,3 +327,141 @@ def test_inconsistent_stop():
     c = replace(r.turns[0].completion, stop_reason=3)
     with pytest.raises(ValueError, match="stop"):
         apply_message_mask(replace(r, turns=(Turn(c, (1, 2)),)), None, MessageMaskConfig())
+
+
+@pytest.mark.parametrize("kind", [GRPOConfig, PPOConfig])
+def test_length_trajectory_packed_gradient_matches_only_the_two_valid_siblings(kind):
+    from titaninfra.rl.scheduling.controller import SyncController
+    from titaninfra.rl.services.trainer import _build_training_sample_group
+    from titaninfra.rl.types import RolloutGroup
+
+    algorithm = kind(
+        group_size=3, num_prompts_per_step=1, clip_epsilon=0.2, kl_coef=0.0,
+        normalize_advantage=True, advantage_epsilon=1e-6, loss_reduction="token_mean",
+    )
+    win = _rollout()
+    turn, = win.turns
+    cut = replace(
+        win, status=RolloutStatus.TRUNCATED_MAX_LENGTH, reward=None,
+        turns=(replace(turn, completion=replace(
+            turn.completion, request_id="cut", finish_reason="length", stop_reason=None,
+        )),),
+    )
+    lose = replace(
+        win, reward=RubricOutput(0.0),
+        turns=(replace(turn, completion=replace(turn.completion, request_id="lose")),),
+    )
+    group = RolloutGroup("g", "s", (win, cut, lose))
+    selection = SyncController(None, None, None, algorithm)._classify((group,))
+    assert selection.accepted == 2
+    admitted, = selection.admitted
+    samples = _build_training_sample_group(admitted, algorithm, 0).training_samples
+    count, loss, grad, _ = _run(kind, samples)
+    expected = [
+        rollout_to_training_sample(win, 1.0, rollout_index=0),
+        rollout_to_training_sample(lose, -1.0, rollout_index=2),
+    ]
+    expected_count, expected_loss, expected_grad, _ = _run(kind, expected)
+    assert count == expected_count == 4
+    assert loss == pytest.approx(expected_loss)
+    assert expected_grad.any()
+    torch.testing.assert_close(grad, expected_grad)
+
+
+def test_length_does_not_parse_unclosed_thinking_for_supervision():
+    from titaninfra.config.message_mask import MessageMaskConfig
+    from titaninfra.rl.message_mask import apply_message_mask
+
+    r = _rollout()
+    c = replace(r.turns[0].completion, finish_reason="length", stop_reason=None,
+                message={"role": "assistant", "content": "◁think▷ unfinished"})
+    cut = replace(r, turns=(Turn(c, (1, 2)),), status=RolloutStatus.TRUNCATED_MAX_LENGTH)
+    config = MessageMaskConfig(type_overrides={"thinking": 0.25})
+    assert apply_message_mask(cut, None, config) is cut
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_sparse_hsdp_row_preserves_documents_and_gradients(replay):
+    from dataclasses import asdict
+
+    import numpy as np
+
+    from titaninfra.rl.expert_replay import ExpertReplayConfig
+    from titaninfra.rl.expert_replay.sample import ExpertReplayTrainingSample
+    from titaninfra.rl.services import trainer
+
+    kwargs = {}
+    if replay:
+        kwargs["expert_replay"] = ExpertReplayConfig(enabled=True, num_hidden_layers=2, num_experts=4, top_k=1)
+    batcher = _default_batcher_factory(
+        num_tokens_per_microbatch_per_dp_rank=32,
+        max_context_length=32,
+        num_prompts_per_train_step=1,
+        dp_degree=8,
+        pad_id=0,
+        temperature=1.0,
+        rdma_min_tensor_bytes=None,
+        hf_assets_path="",
+        max_num_documents=1,
+        **kwargs,
+    )
+    samples = []
+    for slot in range(4):
+        sample = rollout_to_training_sample(_rollout(), 1.0 if slot < 2 else -0.5, rollout_index=slot)
+        if replay:
+            sample = ExpertReplayTrainingSample(
+                **asdict(sample), routed_experts=np.full((len(sample.token_ids) - 1, 2, 1), slot, dtype=np.uint8)
+            )
+        samples.append(sample)
+    batch, _ = batcher.add_training_samples(
+        training_sample_group=TrainingSampleGroup(group_id=0, training_samples=samples, metrics=[])
+    )
+    ((row,),) = batch.microbatch_groups
+    original = tuple(row)
+    assert [int(m.loss_token_counts.item()) for m in row] == [0, 0, 0, 0, 2, 2, 2, 2]
+    placed = trainer._spread_sparse_row(row, dp_shard=4)
+    assert list(map(id, row)) == list(map(id, original))
+    assert sorted(map(id, placed)) == sorted(map(id, row))
+    assert all({id(placed[i]), id(placed[i+4])} == {id(row[i]), id(row[i+4])} for i in range(4))
+    assert [sum(int(m.loss_token_counts.item()) for m in group) for group in (placed[:4], placed[4:])] == [4, 4]
+    assert int(batch.global_loss_token_counts.item()) == 8
+    assert trainer._spread_sparse_row(placed, dp_shard=4) is placed
+    if replay:
+        for leaf in placed:
+            assert leaf.model_kwargs["routed_experts"] is not None
+
+    # Reordering the packed inputs must preserve the shared policy gradient.
+    algorithm = GRPOConfig(
+        group_size=4, num_prompts_per_step=1, clip_epsilon=0.2, kl_coef=0.0,
+        normalize_advantage=True, advantage_epsilon=1e-6, loss_reduction="token_mean",
+    )
+    fn = _default_loss_config(algorithm, global_vocab_size=5).build()
+
+    def reduced(leaves):
+        w = torch.zeros(5, requires_grad=True)
+        loss = sum(
+            fn(w.expand(*m.labels.shape, 5), m.labels, batch.global_loss_token_counts, **m.as_input_dict()["loss_kwargs"])[0]
+            for m in leaves
+        )
+        return loss.detach(), torch.autograd.grad(loss, w)[0]
+
+    reference = reduced(row)
+    assert reference[1].abs().sum() > 0
+    torch.testing.assert_close(reduced(placed), reference)
+
+
+def test_sparse_hsdp_row_only_moves_complete_leaves_to_pure_padding():
+    from types import SimpleNamespace
+
+    from titaninfra.rl.services.trainer import _spread_sparse_row
+
+    def leaf(loss, extra=0):
+        return SimpleNamespace(loss_token_counts=torch.tensor([loss]), routing_token_counts=torch.tensor([loss + extra]))
+
+    row = [leaf(n) for n in (126, 147, 148, 153, 0, 0, 0, 0)]
+    placed = _spread_sparse_row(row, dp_shard=4)
+    assert sorted(sum(int(m.loss_token_counts.item()) for m in half) for half in (placed[:4], placed[4:])) == [279, 295]
+    row[6] = leaf(0, extra=4)
+    assert _spread_sparse_row(row, dp_shard=4) is row
+    singleton = [leaf(1), leaf(0), leaf(0), leaf(0)]
+    assert _spread_sparse_row(singleton, dp_shard=2) is singleton

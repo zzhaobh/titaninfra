@@ -185,6 +185,9 @@ The [Mini recipe](training.md#inkling-2-mini) uses the family default `bias_gamm
 | `eval_steps` | `-1` | Must be positive when `val_streams` is used. |
 | `tokenizer_path` | `None` | Tokenizer path, usually the model asset directory. |
 | `num_workers` | `1` | DataLoader workers; multi-stream runs should not increase this casually. |
+| `prefetch_depth` | `2` | Grain worker prefetch depth (1–64); falls back to `prefetch_factor` when unset, otherwise `2`. |
+| `multimodal_worker_cpu_ratio` | `1.0` | Ratio of bound cores for multimodal image-decode tasks versus tokenization tasks. Scheduling is by CPU task kind, not by stream: tokenization work enters the tokenization pool and image/video decoding enters the multimodal pool; mixed ranks split their domain by this ratio and merge per-sample results in order. Unsplit multimodal paths (structured interleaved, `kimi_vl` `_kimi_chat`) keep the legacy whole-job multimodal pool behavior. |
+| `worker_cpu_cores` | `None` | Explicit per-rank (per-GPU) worker core count override; `None` derives it from usable CPUs ÷ local DP ranks/GPUs. |
 | `shuffle` | `False` | Shuffle Grain source records. |
 | `shuffle_seed` | `9176` | Data-shuffle seed, distinct from model `seed`. |
 | `persistent_workers` | `False` | Keep workers alive across epochs when workers > 0. |
@@ -271,7 +274,7 @@ Legacy top-level training diagnostic options and `logging.resources` are accepte
 | `text_key` | `"text"` | Source text field for `text`. |
 | `messages_key` | `"messages"` | Source conversation field for `messages`. |
 | `family` | `None` | Native encoder family; Grain resolves it from the model. |
-| `resolution_policy` | `None` | Optional multimodal image-resolution budget. |
+| `resolution_policy` | `None` | Optional multimodal image-resolution budget. Multimodal sources must use Parquet or Lance binary media columns (`images` or `media.media_bytes`); JSONL is text-only. |
 | `add_bos_eos` | `True` | Text-only BOS/EOS insertion; do not explicitly set it to `True` for messages. |
 | `validate_template_alignment` | `False` | Compare early samples with HF tokenization as a diagnostic. |
 

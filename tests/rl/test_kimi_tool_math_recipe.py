@@ -75,7 +75,11 @@ def test_tool_math_config_reuses_math16_model_optimizer_nccl_and_topology():
     assert config.resources.rollout_workers == 1
     assert config.resources.device_ids == ("0", "1", "2", "3")
     assert config.resources.max_concurrent_rollouts == 16
-    assert config.generator.request_timeout_seconds == 120.0
+    # The request timeout has to cover the environment deadline, otherwise the
+    # socket aborts before the rollout reaches its own timeout. ``None``
+    # disables the socket deadline.
+    request_timeout = config.generator.request_timeout_seconds
+    assert request_timeout is None or request_timeout >= config.environment.timeout_seconds
 
 
 def test_tool_math_config_uses_two_prompts_eight_siblings_fixed_batch_two_steps():
@@ -87,7 +91,7 @@ def test_tool_math_config_uses_two_prompts_eight_siblings_fixed_batch_two_steps(
     assert config.train.global_batch_size == 16
     assert config.train.local_batch_size == 1
     assert config.train.steps == 2
-    assert config.train.seq_len == 2048
+    assert config.train.seq_len == 8192
     assert config.environment.dataset == "examples.rl.kimi_tool_math:tool_math_dataset"
     assert config.environment.factory == "examples.rl.kimi_tool_math:make_environment"
     assert config.environment.dataset_mode == "fixed_batch"
@@ -107,7 +111,7 @@ def test_tool_math_config_two_turn_budgets_fit_train_and_server_context():
     context_floor = config.rollout.max_prompt_tokens + config.rollout.max_response_tokens
     assert config.environment.max_context_tokens >= context_floor
     total_context = config.environment.max_context_tokens + config.rollout.max_response_tokens
-    assert total_context <= config.train.seq_len == 2048
+    assert total_context <= config.train.seq_len == 8192
     assert config.generator.max_model_len == 2048
     assert config.generator.max_tokens == config.rollout.max_response_tokens
 
@@ -115,12 +119,12 @@ def test_tool_math_config_two_turn_budgets_fit_train_and_server_context():
 def test_tool_math_config_keeps_controlled_sampling_mirrored_on_the_generator():
     config = _make_config()
 
-    assert config.rollout.temperature == 1
+    assert config.rollout.temperature == 0.5
     assert config.rollout.top_p == 1
     assert config.rollout.top_k == 0
     assert config.rollout.logprobs_mode == "processed_logprobs"
     assert config.rollout.seed == 0
-    assert config.generator.temperature == 1
+    assert config.generator.temperature == 0.5
     assert config.generator.top_p == 1
     assert config.generator.top_k == 0
     assert config.generator.seed == 0
@@ -172,7 +176,7 @@ def test_tool_math_dataset_problems_sustain_reward_variance():
     # essentially perfectly, so every group is zero-variance and no second
     # optimizer update is mathematically reachable (observed: v0->v1 at
     # step 3, then 33 consecutive zero-variance empty steps). Both pinned problems therefore use exact
-    # non-terminating decimal division: at the pinned temperature-1.0
+    # non-terminating decimal division: at the pinned temperature-0.5
     # sampling point the model must copy a ~17-character decimal from the
     # Observation verbatim to score, which sustains a healthy wrong-answer
     # rate (single-GPU probe: 3/32 and 5/32 wrong) without ever
@@ -225,7 +229,7 @@ def test_tool_math_dataset_system_prompt_has_no_transcript_labels_to_echo():
     # the system text was imitated with trailing continuation (0-33%
     # compliance); with the JSON template removed and the format carried only
     # by the terminated dialog turns, turn-0 strict-JSON compliance measured
-    # 48/48 at the pinned temperature-1.0 sampling point.
+    # 48/48 at the pinned temperature-0.5 sampling point.
     assert '{"name"' not in system
     # The strict protocol and the hard stop rule stay.
     lowered = " ".join(system.lower().split())

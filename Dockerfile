@@ -19,7 +19,7 @@ ENV PATH=/opt/venv/bin:$PATH
 WORKDIR /opt
 RUN git init /opt/torchtitan \
     && git -C /opt/torchtitan remote add origin https://github.com/pytorch/torchtitan.git \
-    && git -C /opt/torchtitan -c http.version=HTTP/1.1 fetch --depth 1 origin 3f967b109edc0c3653fd5a7c82152636a0cb6cdd \
+    && git -C /opt/torchtitan -c http.version=HTTP/1.1 fetch --depth 1 origin 429b33b9fac14323c097771dfaa0ab11d246e1b7 \
     && git -C /opt/torchtitan checkout FETCH_HEAD
 
 WORKDIR /workspace
@@ -39,7 +39,8 @@ RUN python -m pip install setuptools wheel \
 ENV TORCH_VERSION=2.16.0
 RUN python -m pip install --index-url https://pypi.org/simple \
         "torch==${TORCH_VERSION}+cu132" torchvision==0.29.2+cu132 torchaudio==2.11.1+cu132 \
-    && python -m pip install 'cuda-toolkit[curand]==13.2.2'
+    && python -m pip install 'cuda-toolkit[curand]==13.2.2' \
+    && python -m pip install --no-deps https://download.pytorch.org/whl/nightly/cu132/flash_attn_3-3.0.1-cp310-abi3-manylinux_2_28_x86_64.whl
 
 COPY . .
 RUN python -m pip install -r requirements.txt /opt/wheels/*.whl -e ".[train,data,eval]" \

@@ -1,15 +1,16 @@
-"""Torch 2.15 compat for ``torch.optim.preserve_state_dtype_on_load``.
+"""Compatibility shim for ``torch.optim.preserve_state_dtype_on_load``.
 
 Upstream torchtitan calls ``torch.optim.preserve_state_dtype_on_load()`` on every
-optimizer checkpoint load (``torchtitan/components/optim/utils.py``), but the API
-only exists in PyTorch nightly >= 2026-10-30 ([pytorch/pytorch#201779]); the node
-torch 2.15.0 raises ``AttributeError`` on resume. Installing an empty context
-manager would silence the crash but NOT preserve state dtypes: on torch <= 2.15
-``Optimizer.load_state_dict`` unconditionally casts floating state tensors to the
-parameter dtype (the behavior documented in
-[pytorch/pytorch#201669](https://github.com/pytorch/pytorch/issues/201669)).
+optimizer checkpoint load (``torchtitan/components/optim/utils.py``). The native
+API landed via [pytorch/pytorch#201779] and IS present in the target torch
+``2.16.0+cu132`` (verified ``hasattr(torch.optim, 'preserve_state_dtype_on_load')``);
+on torch 2.16 this module is a pure no-op and torchtitan uses the native context
+manager directly.
 
-This module therefore installs, only when the native API is absent:
+On older torch builds (<= 2.15, or nightlies before #201779) the API is absent and
+``Optimizer.load_state_dict`` unconditionally casts floating state tensors to the
+parameter dtype (pytorch/pytorch#201669), so this module installs, only when the
+native API is absent:
 
 * a same-shaped context manager backed by a TitanInfra-owned ``ContextVar``
   (thread/task-local, set/reset token, nested restore), and

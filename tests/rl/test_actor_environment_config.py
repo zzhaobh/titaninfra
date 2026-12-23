@@ -192,12 +192,16 @@ def test_inline_and_actor_dumps_never_validate_as_the_other_arm():
 
 
 def test_actor_environment_inherits_the_context_budget_validation():
-    # Tool-math budgets: 512 prompt + 256 response; floor is 768, and
-    # context + response must fit train.seq_len (2048) and the server context.
+    # The server and trainer have independent upper bounds. Exercise each.
     with pytest.raises(ValueError, match="max_context_tokens"):
         RLConfig(**_actor_payload(max_context_tokens=767))
-    with pytest.raises(ValueError, match="train.seq_len"):
+    with pytest.raises(ValueError, match="generator.max_model_len"):
         RLConfig(**_actor_payload(max_context_tokens=1793))
+    payload = _actor_payload(max_context_tokens=1793)
+    payload["train"]["seq_len"] = 2048
+    payload["generator"]["max_model_len"] = 4096
+    with pytest.raises(ValueError, match="train.seq_len"):
+        RLConfig(**payload)
     config = RLConfig(**_actor_payload(max_context_tokens=768))
     assert config.environment.max_context_tokens == 768
 

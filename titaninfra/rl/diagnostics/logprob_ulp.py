@@ -333,10 +333,13 @@ def logprob_ulp_metrics(
         }
         reason = None if mean_finite and maximum_finite else "nonfinite_ratio"
 
+    p95, p99 = torch.quantile(abs_diff, abs_diff.new_tensor([0.95, 0.99])).tolist()
     return {
         "count": count,
-        "abs_diff": {"mean": float(abs_diff.mean()), "max": float(abs_diff.max()),
-                     "p95": float(torch.quantile(abs_diff, 0.95))},
+        "abs_diff": {
+            "mean": float(abs_diff.mean()), "max": float(abs_diff.max()),
+            "p95": p95, "p99": p99, "over_0_1_count": int((abs_diff > 0.1).sum()),
+        },
         "ulp": {
             "mean": float(ulp_distance.mean()),
             "p50": _quantile(sorted_distance, 0.5),

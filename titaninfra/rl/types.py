@@ -69,6 +69,7 @@ class RolloutStatus(str, Enum):
     COMPLETED = "completed"
     ERROR_PARSE = "error_parse"
     ERROR_POLICY = "error_policy"
+    REPETITION = "repetition"
     ERROR_TIMEOUT = "error_timeout"
     ERROR_INFRA = "error_infra"
     ERROR_UNKNOWN = "error_unknown"
@@ -79,11 +80,11 @@ class RolloutStatus(str, Enum):
 
     @property
     def is_trainable(self) -> bool:
-        """Whether the rollout may contribute to a training batch.
+        """Whether this status permits scoring and admission checks.
 
-        True only for completed rollouts, policy-side failures and
-        length/max-turn truncations. Infra failures, unknown errors and prompt
-        budget rejections/truncations are never trainable.
+        The controller separately excludes whole trajectories with a length
+        finish. Infra failures, unknown errors and prompt budget rejections
+        never qualify, regardless of the completion.
         """
         return self in _TRAINABLE_STATUSES
 
@@ -93,6 +94,7 @@ _TRAINABLE_STATUSES = frozenset(
         RolloutStatus.COMPLETED,
         RolloutStatus.ERROR_PARSE,
         RolloutStatus.ERROR_POLICY,
+        RolloutStatus.REPETITION,
         RolloutStatus.ERROR_TIMEOUT,
         RolloutStatus.TRUNCATED_MAX_LENGTH,
         RolloutStatus.TRUNCATED_MAX_TURNS,
@@ -168,6 +170,8 @@ class Completion:
     weight_version_spans: tuple[tuple[int, int, int], ...] = ()
     cache_salt: str | None = None
     cached_tokens: int | None = None
+    sampling_seed: int | None = None
+    """Seed sent in this request's sampling parameters, if supplied by the client."""
 
     def __post_init__(self) -> None:
         token_ids = tuple(self.token_ids)
@@ -187,6 +191,8 @@ class Completion:
         object.__setattr__(self, "weight_version_spans", spans)
         if self.cached_tokens is not None:
             _require_nonnegative_int(self.cached_tokens, "cached_tokens")
+        if self.sampling_seed is not None:
+            _require_nonnegative_int(self.sampling_seed, "sampling_seed")
         behavior_logprobs = tuple(self.behavior_logprobs)
         object.__setattr__(self, "token_ids", token_ids)
         object.__setattr__(self, "behavior_logprobs", behavior_logprobs)
@@ -361,6 +367,8 @@ class WeightVerification:
     get_version_rpc_seconds: float = 0.0
     checksum_rpc_seconds: float = 0.0
     resume_rpc_seconds: float = 0.0
+    inventory_sha256: str | None = None
+    """Canonical digest of a full server checksum map, absent for sampled reads."""
 
     def verification_metrics(self) -> dict:
         return {
@@ -422,10 +430,21 @@ class Rollout:
     environment_score: SessionScore | None = field(default=None, kw_only=True)
     block_observed: bool = field(default=False, kw_only=True)
     tool_events: tuple[str, ...] | None = field(default=None, kw_only=True)
+    # Safe worker diagnostic for ERROR_INFRA. It carries no raw exception, request, or response text.
+    infra_error: str | None = field(default=None, kw_only=True)
+    inkling2_thinking_counts: tuple[tuple[str, int], ...] | None = field(
+        default=None, kw_only=True, repr=False, compare=False
+    )
+    """In-memory protocol counts from the opt-in block diagnostic."""
 
     @property
     def segments(self) -> tuple[Segment, ...]:
         return segments(self.turns)
+
+    @property
+    def has_length_finish(self) -> bool:
+        """A partial turn excludes its entire trajectory from ranking and supervision."""
+        return any(turn.completion.finish_reason == "length" for turn in self.turns)
 
     def __post_init__(self) -> None:
         _require_nonempty_id(self.sample_id, "sample_id")
@@ -473,15 +492,17 @@ class RolloutGroup:
     """The group of rollouts sharing one prompt, used for GRPO advantages.
 
     ``advantages`` optionally carries the algorithm-dispatched per-rollout
-    advantages in original sibling order (for PPO they are attached once per
-    controller batch); the trailing default ``None`` keeps every legacy
-    construction site source-compatible.
+    advantages in original sibling order. A ``None`` entry denotes a length
+    exclusion, distinct from an eligible sibling with zero advantage.
+    ``candidate_indices`` preserves the original slots for both estimation
+    and packing. Status, reward and signal checks remain with the controller.
     """
 
     group_id: str
     sample_id: str
     rollouts: tuple[Rollout, ...]
-    advantages: tuple[float, ...] | None = None
+    advantages: tuple[float | None, ...] | None = None
+    candidate_indices: tuple[int, ...] = field(init=False, repr=False)
     environment_intervals: tuple[tuple[float, float], ...] = field(default=(), compare=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -494,6 +515,11 @@ class RolloutGroup:
             if not isinstance(rollout, Rollout):
                 raise ValueError(f"rollouts must contain Rollout records, got {type(rollout).__name__}")
         object.__setattr__(self, "rollouts", rollouts)
+        candidates = tuple(
+            index for index, rollout in enumerate(rollouts)
+            if not rollout.has_length_finish
+        )
+        object.__setattr__(self, "candidate_indices", candidates)
         if self.advantages is not None:
             advantages = tuple(self.advantages)
             if len(advantages) != len(rollouts):
@@ -501,7 +527,12 @@ class RolloutGroup:
                     "advantages must have exactly one entry per rollout "
                     f"({len(advantages)} advantages for {len(rollouts)} rollouts)"
                 )
-            for advantage in advantages:
+            eligible = set(candidates)
+            for index, advantage in enumerate(advantages):
+                if index not in eligible:
+                    if advantage is not None:
+                        raise ValueError("advantages must be None for length-excluded trajectories")
+                    continue
                 if (
                     isinstance(advantage, bool)
                     or not isinstance(advantage, (int, float))

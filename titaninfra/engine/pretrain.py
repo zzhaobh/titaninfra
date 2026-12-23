@@ -7,11 +7,14 @@ Text streams select Pretrain, messages select SFT, and mixed streams select CPT.
 import dataclasses
 import importlib
 import importlib.util
+import json
 import logging
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from titaninfra.engine._pretrain_helpers import (
+    apply_calibration_schedule,
+    build_and_inject_data_metrics,
     build_torchtitan_trainer_config,
     setup_training_hooks,
     validate_initial_checkpoint,
@@ -33,6 +36,30 @@ logger = logging.getLogger(__name__)
 # Gemma4 26B-A4B triggers this: full_attention layers use head_dim=512.
 _LARGE_HEAD_DIM_THRESHOLD = 256
 _LARGE_HEAD_DIM_KERNEL_OPTIONS = {"BLOCK_M": 32, "BLOCK_N": 32}
+
+
+def _log_worker_stats(trainer) -> None:
+    """Print the data pipeline efficiency snapshot once, at rank 0.
+
+    The snapshot carries the per-pool CPU domains and worker counts, the
+    in-flight peaks, the per-task timings and the budget consumption, so a run
+    can be checked for core oversubscription or an unbalanced pipeline.
+    """
+    loader = getattr(trainer, "dataloader", None)
+    stats = getattr(loader, "worker_stats", None)
+    if not callable(stats):
+        return
+    snapshot = stats()
+    if not snapshot:
+        return
+    import os
+
+    if os.environ.get("RANK", "0") != "0":
+        return
+    try:
+        logger.info("DATA_PIPELINE_STATS=%s", json.dumps(snapshot, sort_keys=True))
+    except TypeError:
+        logger.info("DATA_PIPELINE_STATS=%s", snapshot)
 
 
 def _infer_stage(streams) -> str:
@@ -224,8 +251,16 @@ def _run_train(
 
     tokenizer_path = train_config.tokenizer_path or hf_ckpt_path or ""
     hf_assets_path = tokenizer_path or "./assets"
+    from titaninfra.recipes.action.assets import bind_override
+
+    bind_override(model_spec, family, hf_assets_path)
 
     stage = _infer_stage(streams)
+    if getattr(train_config, "data_backend", "grain") != "grain":
+        return _run_torchtitan_token_backend(
+            model_config, train_config, streams, hf_ckpt_path, task_name, _batch_validator,
+            _run_output, model_spec, hf_assets_path, stage,
+        )
     ckpt_setup = resolve_checkpoint_config(
         resume_from=None,
         ckpt_subdir=train_config.ckpt_subdir,
@@ -336,6 +371,7 @@ def _run_train(
         )
 
     setup_training_hooks(trainer, train_config, model_config=model_config)
+    build_and_inject_data_metrics(trainer, train_config, streams, model_config=model_config)
     logger.info("Grain target=%s main_steps=%s", trainer.dataloader.target, trainer.dataloader.main_steps)
 
     if train_config.enable_wandb:
@@ -367,11 +403,191 @@ def _run_train(
 
     trainer.train()
     trainer.dataloader.group.agree(lambda: grain.check(trainer, finish=True))
+    _log_worker_stats(trainer)
 
+    from titaninfra.trainer import TrainResult
+    return TrainResult(
+        stage=stage,
+        ckpt_dir=ckpt_subdir,
+        steps=trainer.config.training.steps,
+        model_name=model_config.name,
+    )
+
+
+def _run_torchtitan_token_backend(
+    model_config,
+    train_config,
+    streams,
+    hf_ckpt_path,
+    task_name,
+    _batch_validator,
+    _run_output,
+    model_spec,
+    hf_assets_path,
+    stage,
+):
+    """Run general pipeline training through TitanInfraTrainer and TokenTextDataLoader."""
+    import os
+
+    from torchtitan.components.tokenizer import HuggingFaceTokenizer
+    from torchtitan.components.validator import Validator
+
+    from titaninfra.data.sft_utils import load_hf_tokenizer
+    from titaninfra.data.token_dataloader import (
+        TokenTextDataLoader,
+        compute_repeat_plan,
+        load_stream_rows,
+    )
+    from titaninfra.engine._pretrain_helpers import _loss_vocab_size
+    from titaninfra.engine.train_step import TitanInfraTrainer
+    from titaninfra.trainer import TrainResult
+
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    import torch.distributed as dist
+
+    if dist.is_available() and dist.is_initialized():
+        world_size = dist.get_world_size()
+    dp_degree = max(1, world_size // max(1, model_config.tp * model_config.cp * model_config.pp))
+    local_bs = train_config.local_batch_size
+    global_bs = train_config.global_batch_size if train_config.global_batch_size > 0 else local_bs * dp_degree
+    gas = max(1, global_bs // (local_bs * dp_degree))
+
+    if streams and all(s.repeat is not None for s in streams):
+        family = model_config.family
+        if family == "inkling2_loop":
+            from titaninfra.data.inkling2_tokenizer import Inkling2Tokenizer
+
+            text_tok = Inkling2Tokenizer.Config().build(tokenizer_path=hf_assets_path)
+        elif family in ("kimi_vl", "kimi_k2_7"):
+            from titaninfra.data.auto_fallback_tokenizer import AutoFallbackTokenizer
+
+            text_tok = AutoFallbackTokenizer.Config().build(tokenizer_path=hf_assets_path)
+        else:
+            text_tok = HuggingFaceTokenizer.Config().build(tokenizer_path=hf_assets_path)
+        rows_per_stream = [load_stream_rows(s) for s in streams]
+        has_msg = any(s.data_type == "messages" for s in streams)
+        msg_tok = load_hf_tokenizer(hf_assets_path) if has_msg else None
+        derived_steps, _ = compute_repeat_plan(
+            rows_per_stream,
+            streams,
+            text_tok,
+            msg_tok,
+            seq_len=train_config.seq_len,
+            local_batch_size=local_bs,
+            gas=gas,
+            dp_world_size=dp_degree,
+            shuffle=train_config.shuffle,
+            shuffle_seed=train_config.shuffle_seed,
+        )
+        if derived_steps > 0:
+            logger.info(f"repeat 配额推导 total_steps: {train_config.steps} -> {derived_steps}")
+            train_config = train_config.model_copy(update={"steps": derived_steps})
+
+    ckpt_setup = resolve_checkpoint_config(
+        resume_from=train_config.resume_from,
+        ckpt_subdir=train_config.ckpt_subdir,
+        dump_folder=train_config.dump_folder,
+        hf_ckpt_path=hf_ckpt_path,
+        task_name=task_name,
+        stage=stage,
+        is_hf_path_fn=_is_hf_path,
+        initial_load_path=train_config.initial_load_path,
+        initial_load_in_hf=train_config.initial_load_in_hf,
+    )
+    validate_initial_checkpoint(ckpt_setup)
+    ckpt_subdir = ckpt_setup.ckpt_subdir
+    dump_folder = ckpt_setup.dump_folder
+
+    is_resume = bool(train_config.resume_from) or (
+        ckpt_setup.initial_load_path is not None and not ckpt_setup.initial_load_in_hf
+    )
+    setup_wandb_env(
+        train_config,
+        dump_folder=dump_folder,
+        is_resume=is_resume,
+        resume_folders=tuple(
+            path
+            for path in (
+                ckpt_setup.initial_load_path,
+                ckpt_subdir,
+                train_config.resume_from,
+                str(Path(train_config.resume_from).parent) if train_config.resume_from else None,
+            )
+            if path
+        ) + tuple(getattr(_run_output, "resume_folders", ())),
+    )
+    if hasattr(_run_output, "checkpoint"):
+        _run_output.checkpoint(ckpt_setup)
+
+    label_vocab_size = _loss_vocab_size(model_spec)
+    dataloader_cfg = TokenTextDataLoader.Config(
+        streams=list(streams),
+        hf_tokenizer_path=hf_assets_path,
+        label_vocab_size=label_vocab_size,
+        repeat=True,
+        shuffle=train_config.shuffle,
+        shuffle_seed=train_config.shuffle_seed,
+        training_steps=train_config.steps,
+        gas=gas,
+        num_workers=train_config.num_workers,
+    )
+    validator_cfg = None
+    if train_config.val_streams:
+        val_dl_cfg = TokenTextDataLoader.Config(
+            streams=list(train_config.val_streams),
+            hf_tokenizer_path=hf_assets_path,
+            label_vocab_size=label_vocab_size,
+            repeat=False,
+            shuffle=False,
+            shuffle_seed=train_config.shuffle_seed,
+            training_steps=train_config.eval_steps,
+            gas=1,
+            num_workers=0,
+        )
+        validator_cfg = Validator.Config(
+            freq=train_config.eval_freq,
+            steps=train_config.eval_steps,
+            dataloader=val_dl_cfg,
+        )
+
+    trainer_cfg = build_torchtitan_trainer_config(
+        model_spec=model_spec,
+        hf_assets_path=hf_assets_path,
+        dump_folder=dump_folder,
+        dataloader_cfg=dataloader_cfg,
+        validator_cfg=validator_cfg,
+        train_config=train_config,
+        model_config=model_config,
+        ckpt_setup=ckpt_setup,
+        ckpt_dir=ckpt_subdir,
+        build_quantization_config_fn=_build_quantization_config,
+        run_paths=_run_output.paths,
+    )
+
+    trainer = TitanInfraTrainer(trainer_cfg)
+    _run_output.trainer = trainer
+    if hasattr(trainer.engine, "checkpointer") and hasattr(_run_output, "observe_checkpoint"):
+        trainer.engine.checkpointer.event_observer = _run_output.observe_checkpoint
+    if _batch_validator is not None:
+        trainer._batch_validator = _batch_validator
+    setup_training_hooks(trainer, train_config, model_config=model_config)
+    apply_calibration_schedule(trainer, train_config)
+    build_and_inject_data_metrics(trainer, train_config, streams, model_config=model_config)
+
+    from titaninfra.monitoring.mtp_builtin import bind_builtin_mtp_metrics
+
+    if bind_builtin_mtp_metrics(trainer) and hasattr(_run_output, "connect_metrics"):
+        _run_output.connect_metrics()
+
+    # Upstream Trainer.train() closes metrics processors and finishes the W&B run
+    # on return, so persist run identity BEFORE training (same as Grain branch).
     if train_config.enable_wandb:
         _run_output.record_wandb()
 
-    from titaninfra.trainer import TrainResult
+    # RunOutput.__exit__ closes _run_output.trainer (self.resource) exactly once
+    # on both success and failure; do not close it a second time here.
+    trainer.train()
+
     return TrainResult(
         stage=stage,
         ckpt_dir=ckpt_subdir,
@@ -428,13 +644,17 @@ def build_model_spec(model_config, train_config):
     from titaninfra.models.moe_balance import resolve_balance
 
     balance_spec = resolve_balance(family, model_config)
-    if balance_spec.bias_gamma is not None or model_config.moe_top_k is not None or model_config.freeze_expert_bias:
+    if (
+        balance_spec.bias_gamma is not None or model_config.moe_top_k is not None
+        or model_config.freeze_expert_bias or model_config.freeze_router
+    ):
         logger.info("MoE bias_gamma=%s freeze_expert_bias=%s", balance_spec.bias_gamma, model_config.freeze_expert_bias)
         model_spec = _apply_moe_config(
             model_spec,
             balance_spec.bias_gamma,
             model_config.moe_top_k,
             freeze_expert_bias=model_config.freeze_expert_bias,
+            freeze_router=model_config.freeze_router,
         )
 
     if model_config.ep > 1:
@@ -507,44 +727,53 @@ def _load_model_spec(
             f"model name 格式：'<family>/<flavor>'，如 'qwen3/8B'"
         )
 
-    try:
-        from titaninfra.models import is_supported, load_model_spec
+    import inspect
 
-        if is_supported(family):
-            logger.info(f"从 titaninfra.models.{family} 加载模型：{flavor}")
-            model_spec = load_model_spec(family, flavor, parallelism=parallelism)
-            validate = getattr(model_spec, "validate_training_config", None)
-            if validate is not None:
-                validate(seq_len=seq_len, attn_backend=attn_backend, enable_compile=enable_compile)
-            return model_spec
-    except ImportError:
-        pass
+    from titaninfra.models import is_supported, load_model_spec
 
-    try:
-        module = importlib.import_module(f"torchtitan.models.{family}")
-    except ImportError as e:
-        raise ImportError(
-            f"无法加载模型模块 torchtitan.models.{family}：{e}"
-        ) from e
+    if is_supported(family):
+        logger.info(f"从 titaninfra.models.{family} 加载模型：{flavor}")
+        model_spec = load_model_spec(
+            family, flavor, parallelism=parallelism, attn_backend=attn_backend
+        )
+        validate = getattr(model_spec, "validate_training_config", None)
+        if validate is not None:
+            validate(seq_len=seq_len, attn_backend=attn_backend, enable_compile=enable_compile)
+        return model_spec
+
+    module = importlib.import_module(f"torchtitan.models.{family}")
 
     try:
-        if hasattr(module, "model_registry"):
-            model_spec = module.model_registry(flavor)
-        elif hasattr(module, "build_model_config"):
+        if hasattr(module, "build_model_config"):
+            factory = module.build_model_config
             if parallelism is None:
                 from torchtitan.config.parallelism import ParallelismConfig
 
                 parallelism = ParallelismConfig()
-            model_spec = module.build_model_config(
-                flavor,
-                parallelism=parallelism,
-                seq_len=seq_len,
-                attn_backend=attn_backend,
+            requested = {
+                "parallelism": parallelism,
+                "seq_len": seq_len,
+                "attn_backend": attn_backend,
+            }
+            parameters = inspect.signature(factory).parameters
+            accepts_kwargs = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()
             )
+            factory_kwargs = {
+                k: v for k, v in requested.items() if accepts_kwargs or k in parameters
+            }
+            if "attn_backend" not in parameters and not accepts_kwargs and attn_backend != "flex":
+                raise ValueError(
+                    f"模型家族 {family} 的 build_model_config 不接受 attn_backend 参数，"
+                    f"不支持请求的 attn_backend={attn_backend!r}。"
+                )
+            model_spec = factory(flavor, **factory_kwargs)
+        elif hasattr(module, "model_registry"):
+            model_spec = module.model_registry(flavor)
         else:
             raise AttributeError(
-                f"torchtitan.models.{family} exposes neither model_registry "
-                "nor build_model_config"
+                f"torchtitan.models.{family} exposes neither build_model_config "
+                "nor model_registry"
             )
         logger.info(f"从 torchtitan.models.{family} 加载模型：{flavor}")
     except KeyError as e:
@@ -611,7 +840,20 @@ def _apply_attn_backend(model_spec, attn_backend: str):
         kernel_options hint so inductor can find a SRAM-fitting Triton kernel;
         others keep default autotune.
         """
-        if isinstance(current, FlexInnerAttention.Config) and type(current) is not FlexInnerAttention.Config:
+        from torchtitan.models.common.attention import VarlenInnerAttention
+
+        swappable_types = (
+            FlexInnerAttention.Config,
+            VarlenInnerAttention.Config,
+            SlidingWindowFlexInnerAttention.Config,
+            SlidingWindowVarlenInnerAttention.Config,
+        )
+        # Only plain full/sliding Flex or Varlen inner backends are swappable;
+        # architecture-specific inner kernels (InnerKDA, InnerGDN, etc.) and
+        # pre-configured Flex subclasses (e.g. QK-Clip) stay untouched.
+        if type(current) not in swappable_types:
+            return current
+        if isinstance(current, SlidingWindowFlexInnerAttention.Config):
             return current
         if isinstance(current, SlidingWindowVarlenInnerAttention.Config):
             return SlidingWindowFlexInnerAttention.Config(
@@ -666,34 +908,50 @@ def _apply_attn_backend(model_spec, attn_backend: str):
 
 
 def _apply_context_parallel_transform(model_spec):
-    """Apply the requested transformation."""
+    """Apply the upstream ContextParallelTransform to decoder inner attention configs."""
+    import copy
+
     from torchtitan.config.transform.context_parallel import ContextParallelTransform
-    from torchtitan.models.common.attention import FlexInnerAttention
+    from torchtitan.models.common.attention import (
+        FlexInnerAttention,
+        SlidingWindowFlexInnerAttention,
+    )
     from torchtitan.models.common.attention.cp_attention import (
         AllGatherKVFlexInnerAttention,
+        AllGatherKVSlidingWindowFlexInnerAttention,
     )
+    from torchtitan.models.common.attention.cp_gdn import ContextParallelInnerGDN
+    from torchtitan.models.common.attention.cp_kda import ContextParallelInnerKDA
     from torchtitan.models.common.attention.cp_mla import AllGatherKVMLAFlexAttention
+    from torchtitan.models.common.attention.gdn import InnerGDN
+    from torchtitan.models.common.attention.kda import InnerKDA
     from torchtitan.models.common.attention.mla import MLAAttention
 
     transform = ContextParallelTransform(
         inner_attention_map={
             MLAAttention: AllGatherKVMLAFlexAttention,
             FlexInnerAttention: AllGatherKVFlexInnerAttention,
+            SlidingWindowFlexInnerAttention: AllGatherKVSlidingWindowFlexInnerAttention,
+            InnerKDA: ContextParallelInnerKDA,
+            InnerGDN: ContextParallelInnerGDN,
         }
     )
-    return transform.transform(model_spec)
+    return transform.transform(copy.deepcopy(model_spec))
 
 
 def _apply_moe_config(
-    model_spec, load_balance_coeff: float | None, top_k: int | None, *, freeze_expert_bias: bool = False
+    model_spec, load_balance_coeff: float | None, top_k: int | None, *,
+    freeze_expert_bias: bool = False, freeze_router: bool = False,
 ):
     """Apply the requested transformation."""
 
     from torchtitan.models.common.moe import MoE
 
-    if load_balance_coeff is None and top_k is None and not freeze_expert_bias:
+    if load_balance_coeff is None and top_k is None and not (freeze_expert_bias or freeze_router):
         return model_spec
     if not any(isinstance(layer.feed_forward, MoE.Config) for layer in model_spec.layers):
+        if freeze_router:
+            raise ValueError("freeze_router requires a model with MoE layers")
         if freeze_expert_bias:
             raise ValueError("freeze_expert_bias requires a model with MoE layers")
         return model_spec
@@ -717,6 +975,14 @@ def _apply_moe_config(
             dispatcher = dataclasses.replace(experts.token_dispatcher, top_k=top_k)
             moe_kwargs["router"] = dataclasses.replace(original_moe.router, top_k=top_k)
             moe_kwargs["routed_experts"] = dataclasses.replace(experts, token_dispatcher=dispatcher)
+        if freeze_router:
+            from titaninfra.models.inkling2_loop.moe import Inkling2RouterGate
+
+            router = moe_kwargs.get("router", original_moe.router)
+            if not isinstance(router.gate, Inkling2RouterGate.Config):
+                raise ValueError("freeze_router requires an Inkling-2 MoE router gate")
+            frozen_gate = dataclasses.replace(router.gate, freeze_router=True)
+            moe_kwargs["router"] = dataclasses.replace(router, gate=frozen_gate)
 
         new_moe = dataclasses.replace(original_moe, **moe_kwargs)
         new_layers.append(dataclasses.replace(layer, feed_forward=new_moe))
@@ -766,6 +1032,15 @@ def _apply_moe_comm_backend(
     if not has_moe:
         return model_spec
 
+    from titaninfra.models.inkling2_loop.model import Inkling2Mini
+
+    if isinstance(model_spec, Inkling2Mini.Config):
+        if comm_backend != "standard":
+            raise ValueError(
+                f"inkling2_loop MoE requires standard EP (ep_backend='standard'), got {comm_backend!r}."
+            )
+        return model_spec
+
     num_max_tokens_per_rank = (local_batch_size * seq_len) // (cp * tp)
 
     new_layers = []
@@ -775,11 +1050,6 @@ def _apply_moe_comm_backend(
             continue
 
         old_dispatcher = layer.feed_forward.routed_experts.token_dispatcher
-        if getattr(old_dispatcher, "requires_standard_ep", False):
-            if comm_backend != "standard":
-                raise ValueError("Model dispatcher requires standard EP")
-            new_layers.append(layer)
-            continue
         new_dispatcher = make_token_dispatcher_config(
             num_experts=old_dispatcher.num_experts,
             top_k=old_dispatcher.top_k,

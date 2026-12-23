@@ -1,0 +1,347 @@
+import json
+from copy import deepcopy
+from types import SimpleNamespace
+
+import pytest
+import torch
+import torch.distributed.checkpoint as dcp
+from torch import nn
+
+from titaninfra.rl.config import Inkling2MTPConfig
+from titaninfra.rl.services.inkling2_mtp import (
+    MINI_CONFIG_SHA256,
+    MINI_DRAFT_SHA256,
+    Inkling2DSparkDecoder,
+    OnlineDraft,
+)
+
+_CPU = torch.device("cpu")
+
+
+class _MiniDecoder(nn.Module):
+    block_size = 3
+    hidden = 2
+
+    def __init__(self):
+        super().__init__()
+        # Consume the policy's ambient RNG during construction, then model a
+        # fixed factory asset by overwriting every randomly initialized weight.
+        self.projection = nn.Linear(2, 2)
+        with torch.no_grad():
+            self.projection.weight.copy_(torch.tensor([[0.125, 0.25], [-0.5, 0.75]]))
+            self.projection.bias.fill_(0.25)
+
+    def forward(self, batch, *, embed_weight, embed_norm_weight, lm_head_weight):
+        features = batch.context_taps[:, -1].mean(dim=1)
+        features = (features + embed_weight[batch.anchor_ids]) * embed_norm_weight
+        scores = self.projection(features) @ lm_head_weight.T
+        return scores[:, None].expand(-1, self.block_size - 1, -1)
+
+
+@pytest.fixture
+def make_draft(monkeypatch, tmp_path):
+    def from_raw(path, *, expected_sha256, expected_config_sha256, device):
+        assert path == tmp_path
+        assert device == _CPU
+        assert expected_sha256 == MINI_DRAFT_SHA256
+        assert expected_config_sha256 == MINI_CONFIG_SHA256
+        return _MiniDecoder()
+
+    monkeypatch.setattr(Inkling2DSparkDecoder, "from_raw", staticmethod(from_raw))
+
+    def make(*, probe_loss=False, **config):
+        draft = OnlineDraft(Inkling2MTPConfig(raw_model_path=str(tmp_path), **config), probe_loss=probe_loss)
+        draft.initialize(_CPU)
+        return draft
+
+    return make
+
+
+def _policy():
+    return SimpleNamespace(
+        tok_embeddings=SimpleNamespace(weight=nn.Parameter(torch.eye(2))),
+        embed_norm=SimpleNamespace(weight=nn.Parameter(torch.ones(2))),
+        lm_head=SimpleNamespace(weight=nn.Parameter(torch.eye(2))),
+    )
+
+
+def _update(draft, policy, *, expected_version, eligible=True):
+    labels = torch.tensor([0, 1, 0, 1, -100])
+    positions = torch.tensor([0, 1, 2, 0, 0])
+    padding = torch.tensor([False, False, False, False, True])
+    mask = torch.tensor([eligible, eligible, eligible, True, False])
+    batch = SimpleNamespace(
+        labels=labels,
+        positions=positions,
+        padding_mask=padding,
+        loss_mask=mask,
+        generator_logprobs=torch.full((5,), -0.5),
+    )
+    taps = [
+        SimpleNamespace(
+            positions=positions.clone(),
+            padding_mask=padding.clone(),
+            features=torch.arange(40, dtype=torch.float32).reshape(5, 4, 2) / 40,
+        )
+    ]
+    metrics = draft.update(policy, [[batch]], taps, expected_version)
+    assert not taps
+    return metrics
+
+
+def _assert_equal_state(actual, expected):
+    if isinstance(expected, torch.Tensor):
+        assert actual.dtype == expected.dtype
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    elif isinstance(expected, dict):
+        assert actual.keys() == expected.keys()
+        for key in expected:
+            _assert_equal_state(actual[key], expected[key])
+    elif isinstance(expected, (tuple, list)):
+        for actual_item, expected_item in zip(actual, expected, strict=True):
+            _assert_equal_state(actual_item, expected_item)
+    else:
+        assert actual == expected
+
+
+def test_committed_draft_dcp_restores_adamw_and_exact_next_step(make_draft, tmp_path):
+    continuous = make_draft(lr=0.02)
+    policy = _policy()
+
+    first = _update(continuous, policy, expected_version=0)
+    assert first["mtp/updated"] == 1
+    assert first["mtp/depth-1/count"] == 2
+    assert first["mtp/depth-2/count"] == 1
+    with pytest.raises(RuntimeError, match="committed"):
+        continuous.state_dict()
+    assert continuous.commit(1) == 1
+
+    # A legitimate policy-only step can make the two version counters differ.
+    assert _update(continuous, policy, expected_version=1, eligible=False)["mtp/updated"] == 0
+    assert continuous.commit(2) == 1
+    saved = deepcopy(continuous.state_dict())
+    assert all(slot["step"].item() == 1 for slot in saved["adamw"]["state"].values())
+    assert any(torch.count_nonzero(slot["exp_avg"]) for slot in saved["adamw"]["state"].values())
+
+    checkpoint = tmp_path / "draft-dcp"
+    dcp.save({"draft": continuous}, checkpoint_id=checkpoint)
+    resumed = make_draft(lr=0.02)
+    dcp.load({"draft": resumed}, checkpoint_id=checkpoint)
+
+    assert resumed.receipt(2) == continuous.receipt(2)
+    assert resumed.receipt(2)["draft_version"] == 1
+    _assert_equal_state(resumed.state_dict(), saved)
+    assert _update(resumed, policy, expected_version=2) == _update(continuous, policy, expected_version=2)
+    assert resumed.commit(3) == continuous.commit(3) == 2
+    _assert_equal_state(resumed.state_dict(), continuous.state_dict())
+
+
+def test_initializing_factory_drafter_preserves_cpu_rng(make_draft):
+    before = torch.get_rng_state().clone()
+
+    make_draft()
+
+    assert torch.equal(torch.get_rng_state(), before)
+
+
+def test_rejects_different_recipe(make_draft):
+    source = make_draft(lr=0.02)
+    destination = make_draft(lr=0.01)
+
+    with pytest.raises(ValueError, match="recipe"):
+        destination.load_state_dict(source.state_dict())
+
+
+@pytest.mark.parametrize("versions", [[0, 1], [-1, 0], [1, -1]])
+def test_rejects_invalid_version_pair(make_draft, versions):
+    draft = make_draft()
+    invalid = draft.state_dict()
+    invalid["versions"] = torch.tensor(versions, dtype=torch.int64)
+
+    with pytest.raises(ValueError, match="versions"):
+        draft.load_state_dict(invalid)
+
+
+@pytest.mark.parametrize("corruption", ["lr", "step", "shape"])
+def test_rejects_invalid_adamw_without_exposing_partial_restore(make_draft, corruption):
+    source = make_draft(lr=0.02)
+    _update(source, _policy(), expected_version=0)
+    source.commit(1)
+    invalid = deepcopy(source.state_dict())
+    if corruption == "lr":
+        invalid["adamw"]["param_groups"][0]["lr"] = 0.99
+    else:
+        slot = next(iter(invalid["adamw"]["state"].values()))
+        if corruption == "step":
+            slot["step"].fill_(0)
+        else:
+            slot["exp_avg"] = torch.zeros(3)
+
+    destination = make_draft(lr=0.02)
+    previous = deepcopy(destination.state_dict())
+    with pytest.raises(ValueError, match="optimizer"):
+        destination.load_state_dict(invalid)
+
+    # Prevalidation may preserve the old instance. A failed partial restore
+    # must make it unavailable for checkpointing or another update.
+    try:
+        retained = destination.state_dict()
+    except RuntimeError:
+        with pytest.raises(RuntimeError):
+            destination.receipt(0)
+    else:
+        _assert_equal_state(retained, previous)
+
+
+def test_failed_draft_update_cannot_commit_or_save(make_draft):
+    draft = make_draft()
+    with pytest.raises(ValueError):
+        draft.update(_policy(), [[object()]], [], expected_version=0)
+    with pytest.raises(RuntimeError):
+        draft.commit(1)
+    with pytest.raises(RuntimeError):
+        draft.state_dict()
+
+
+def test_draft_adamw_options_reach_optimizer_metrics_and_checkpoint(make_draft):
+    from titaninfra.rl.inkling2_draft import draft_recipe_sha256
+
+    baseline = make_draft()
+    # Preserve published factory and online receipts from before explicit AdamW tuning.
+    assert draft_recipe_sha256(baseline.config) == "2bdebbec399be4159ee18296013b841bae397c49c8fe71b054f4a68293903c0d"
+    options = dict(lr=3e-5, beta1=0.85, beta2=0.95, eps=1e-7, weight_decay=0.033)
+    draft = make_draft(**options, max_grad_norm=1e-6)
+    assert draft.identity != baseline.identity
+    metrics = _update(draft, _policy(), expected_version=0)
+    draft.commit(1)
+    for key, value in options.items():
+        assert metrics[f"mtp/optimizer/{key}"] == value
+    assert metrics["mtp/grad_norm"] > metrics["mtp/max_grad_norm"] == 1e-6
+    assert 0 < metrics["mtp/clip_coefficient"] < 1
+    state = draft.state_dict()
+    assert state["adamw"]["param_groups"][0]["betas"] == (0.85, 0.95)
+    resumed = make_draft(**options, max_grad_norm=1e-6)
+    resumed.load_state_dict(state)
+    _assert_equal_state(resumed.state_dict(), state)
+    with pytest.raises(ValueError, match="recipe"):
+        baseline.load_state_dict(state)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("betas", (0.9, 0.95)),
+        ("eps", 1e-6),
+        ("weight_decay", 0.1),
+        ("fused", True),
+        ("foreach", True),
+        ("maximize", True),
+        ("params", [1, 0]),
+    ],
+)
+def test_reject_changed_draft_optimizer_options_before_adamw_may_coerce_them(make_draft, field, value):
+    invalid = deepcopy(make_draft().state_dict())
+    invalid["adamw"]["param_groups"][0][field] = value
+    with pytest.raises(ValueError, match="optimizer"):
+        make_draft().load_state_dict(invalid)
+
+
+@pytest.mark.parametrize("audit", [False, True])
+def test_fresh_warm_start_then_dcp_owns_the_next_update(make_draft, tmp_path, monkeypatch, audit):
+    from titaninfra.rl import inkling2_draft_export as export
+    from titaninfra.rl.inkling2_sft_draft_artifact import WARM_START_READBACK_NAME, save_sft_draft
+
+    source = make_draft(lr=0.02)
+    # An offline AdamW step does not commit a policy or draft version.
+    source.decoder.projection(torch.ones(1, 2)).sum().backward()
+    source.optimizer.step()
+    folder = tmp_path / "sft"
+    evidence = {
+        "target_snapshot_sha256": "a" * 64,
+        "target_rank_state_sha256": {str(i): "b" * 64 for i in range(8)},
+        "rollouts_sha256": "c" * 64,
+        "verified_sft_record_sha256": "d" * 64,
+        "request_id": "v0-grain",
+    }
+    pin = save_sft_draft(folder, source, source=evidence, step=1)["manifest_sha256"]
+    monkeypatch.setattr(export, "hash_target_snapshot", lambda path: "a" * 64)
+    loader = SimpleNamespace(initial_load_in_hf=True, initial_load_model_only=True, initial_load_path=str(tmp_path))
+    engine = SimpleNamespace(num_completed_steps=0, checkpointer=loader)
+    worker = tmp_path / "trainer-worker"
+    worker.mkdir()
+    output = SimpleNamespace(
+        directory=worker,
+        identity=SimpleNamespace(run_id="test-run", attempt=1, config_digest="e" * 64),
+        state={"role": "trainer", "rank": 0},
+    )
+    args = dict(
+        loaded=True,
+        hf_path=tmp_path,
+        checkpoint_step=0,
+        restored_state=None,
+        resume_from=None,
+        monitoring_output=output,
+    )
+    fresh = make_draft(warm_start_path=str(folder), warm_start_manifest_sha256=pin, probe_loss=audit)
+    for invalid in ({"loaded": False}, {"restored_state": {}}, {"checkpoint_step": 1}, {"resume_from": "elsewhere"}):
+        with pytest.raises(ValueError, match="fresh HF policy"):
+            fresh.maybe_warm_start(engine, **(args | invalid))
+    fresh.maybe_warm_start(engine, **args)
+    _assert_equal_state(fresh.decoder.state_dict(), source.decoder.state_dict())
+    assert fresh.sft_warm_start_receipt["manifest_sha256"] == pin
+    readback_path = worker / WARM_START_READBACK_NAME
+    if audit:
+        witness = json.loads(readback_path.read_bytes())
+        assert witness["manifest_sha256"] == pin and witness["rank"] == 0
+        assert witness["optimizer_step"] == witness["policy_version"] == witness["draft_version"] == 0
+        assert len(witness["decoder"]) == 2 and len(witness["optimizer"]) == 6
+        assert witness["run_id"] == "test-run" and witness["config_digest"] == "e" * 64
+    else:
+        assert fresh.sft_warm_start_readback is None and not readback_path.exists()
+    assert fresh.policy_version == fresh.version == 0
+    assert all(slot["step"].item() == 0 for slot in fresh.optimizer.state.values())
+    _update(fresh, _policy(), expected_version=0)
+    assert fresh.commit(1) == 1
+    checkpoint = tmp_path / "rl-1"
+    dcp.save({"draft": fresh}, checkpoint_id=checkpoint, no_dist=True)
+    resumed = make_draft(warm_start_path="/no-longer-mounted", warm_start_manifest_sha256=pin, probe_loss=audit)
+    dcp.load({"draft": resumed}, checkpoint_id=checkpoint, no_dist=True)
+    engine.num_completed_steps = 1
+    resumed.maybe_warm_start(engine, **(args | {"checkpoint_step": 1, "restored_state": {}}))
+    assert resumed.sft_warm_start_receipt is None and resumed.sft_warm_start_readback is None
+    if audit:
+        assert json.loads(readback_path.read_bytes()) == witness
+    _assert_equal_state(resumed.state_dict(), fresh.state_dict())
+    assert _update(resumed, _policy(), expected_version=1) == _update(fresh, _policy(), expected_version=1)
+    assert resumed.commit(2) == fresh.commit(2) == 2
+    _assert_equal_state(resumed.state_dict(), fresh.state_dict())
+
+
+def test_strict_mtp_digests_bind_each_input_and_effective_loop_visit():
+    from titaninfra.rl.services.inkling2_mtp import DRAFT_FORWARD_KEYS, _forward_digests
+
+    batch = SimpleNamespace(
+        input=torch.arange(5),
+        labels=torch.arange(1, 6),
+        positions=torch.arange(5),
+        padding_mask=torch.zeros(5, dtype=torch.bool),
+        loss_mask=torch.ones(5, dtype=torch.bool),
+        advantages=torch.ones(5),
+        generator_logprobs=torch.full((5,), -0.25),
+    )
+    tap = SimpleNamespace(features=torch.arange(40, dtype=torch.bfloat16).reshape(5, 4, 2))
+    original = _forward_digests([batch], [tap])
+    assert tuple(original) == DRAFT_FORWARD_KEYS
+    assert all(len(value) == 64 for value in original.values())
+    assert original == _forward_digests([deepcopy(batch)], [deepcopy(tap)])
+    batch.advantages[2] = -1
+    tap.features[0, 1, 1] *= -1
+    actual = _forward_digests([batch], [tap])
+    assert [key for key in original if original[key] != actual[key]] == [
+        "mtp/input/advantages_sha256",
+        "mtp/tap/23_sha256",
+    ]
+    # The same bytes on either side of a microbatch split are a different layout.
+    parts = [SimpleNamespace(**{name: t[i:j] for name, t in vars(batch).items()}) for i, j in ((0, 1), (1, 5))]
+    split = _forward_digests(parts, [SimpleNamespace(features=t) for t in tap.features.split([1, 4])])
+    assert all(actual[key] != split[key] for key in actual)

@@ -608,18 +608,27 @@ def test_ordinary_training_memory_config_reaches_engine_observer(tmp_path, monke
     from tests.conftest import make_test_train_config
     from titaninfra.monitoring import evidence, memory
     from titaninfra.monitoring.ordinary import OrdinaryRunOutput
+    from titaninfra.utils.resume import resolve_checkpoint_config
 
-    train = make_test_train_config(dump_folder=str(tmp_path), logging={
-        'resources': {'enabled': True, 'training_memory': enabled},
-    })
+    checkpoint_dir = tmp_path / 'storage' / 'checkpoints'
+    train = make_test_train_config(
+        dump_folder=str(tmp_path / 'run'),
+        ckpt_subdir=str(checkpoint_dir),
+        logging={'resources': {'enabled': True, 'training_memory': enabled}},
+    )
+    setup = resolve_checkpoint_config(
+        dump_folder=train.dump_folder, ckpt_subdir=train.ckpt_subdir,
+        resume_from=None, hf_ckpt_path=None, task_name=None,
+    )
     model = SimpleNamespace(model_dump=lambda **kw: {})
     install = Mock()
     monkeypatch.setattr(memory, 'install_training_memory_observer', install)
     monkeypatch.setattr(evidence, 'model_snapshot', lambda *args, **kw: {})
 
     class Monitor:
-        def __init__(self, root, *, role, rank, identity, interval, capacity):
+        def __init__(self, root, *, role, rank, identity, interval, capacity, checkpoint_path):
             self.path = Path(root) / 'resources' / f'{role}-{rank}.jsonl'
+            self.checkpoint_path = checkpoint_path
             self.activated = False
 
         def activate(self):
@@ -634,9 +643,12 @@ def test_ordinary_training_memory_config_reaches_engine_observer(tmp_path, monke
     monkeypatch.setattr('titaninfra.monitoring.resources.ResourceJournal', Monitor)
     engine = SimpleNamespace(model_parts=[], checkpointer=SimpleNamespace())
     with OrdinaryRunOutput(model, train, [], stage='pretrain', hf_ckpt_path=None, task_name=None) as output:
+        assert output.monitor is not None and output.monitor.activated
+        assert output.monitor.checkpoint_path is None
+        output.checkpoint(setup)
         evidence.bind_engine_evidence(output, engine)
         assert output.monitor_config is train.logging.resources
-        assert output.monitor is not None and output.monitor.activated
+        assert output.monitor.checkpoint_path == checkpoint_dir
         assert output.state['resource_journal'] == str(output.monitor.path)
         assert output.monitor.path.is_relative_to(output.paths.resources)
         assert engine.checkpointer.event_observer == output.observe_checkpoint

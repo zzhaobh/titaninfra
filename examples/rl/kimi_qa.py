@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 
-from examples.rl.kimi_math import make_kimi_math_config
+from examples.rl.kimi_math import _ROLLOUT_TIMEOUT_SECONDS, make_kimi_math_config
 from titaninfra.rl import FunctionEnvConfig, FunctionRubricConfig, RLConfig
 from titaninfra.rl.datasets.squad import SQUAD_REVISION, SQuADDataset
 from titaninfra.rl.types import Sample
@@ -135,7 +135,9 @@ def make_kimi_qa_config(
         ),
         rollout_fn=ROLLOUT_FN_PATH,
         max_turns=1,
-        timeout_seconds=30.0,
+        # The QA recipe shares the math recipe's response budget, so it
+        # needs the same rollout timeout.
+        timeout_seconds=_ROLLOUT_TIMEOUT_SECONDS,
         dataset_kwargs=(
             dict(DATASET_KWARGS)
             if smoke_sample_id is None

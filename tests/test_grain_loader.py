@@ -90,7 +90,8 @@ def test_budgeted_grain_windows(stream, monkeypatch):
         assert tuple(p.occurrence for p in dl.group.probe("x", req, 5)) == req
         assert mapped[-1] == order
         assert reads.pop(0) == (tuple(range(8)), 256 << 20)
-        assert reads == [(w, 16384 - len(w) * 256 - 5 * 64) for w in mapped]
+        # The window budget is not divided by the prefetch depth.
+        assert reads == [(w, 65536 - len(w) * 256 - 5 * 64) for w in mapped]
         dl.local["x"].probe(req, 5)
         assert mapped[-1] == mapped[-2] == order and reads[-1] == (order, None)
     finally:
@@ -549,8 +550,15 @@ def test_media_admission(tmp_path, workers, layout, monkeypatch):
     dl = cfg.build(
         dp_world_size=1, dp_rank=0, tokenizer=GuardText(), max_context_length=512, num_tokens_per_microbatch=512
     )
-    with pytest.raises(ValueError, match="budget|unsupported encoded"):
-        list(dl)
+    # An unreadable medium is a per-sample rejection: the row is skipped and
+    # the decoder is never invoked. A budget that cannot take the row is
+    # fatal for the window. Both paths agree, whichever worker layout runs.
+    if layout == "binary":
+        with pytest.raises(ValueError, match="budget"):
+            list(dl)
+    else:
+        with pytest.raises(ValueError, match="empty validation pass"):
+            list(dl)
     assert dl.closed
 
 
@@ -610,7 +618,9 @@ def test_cumulative_resize():
 
     c = StreamConfig(local="fixture", tokenizer_name="qwen3_5", resolution_policy={"min_pixels": 1024})
     raw = jpeg_bytes()
-    budget = Admission(1 << 20, 4095)
+    # A 32x32 image is four 16px patches = 1024 decoded pixels; two images
+    # need 2048, so a 2047 pixel budget rejects the second one.
+    budget = Admission(1 << 20, 2047)
     with pytest.raises(ValueError, match="budget"):
         budget.check(dict(text_segments=["q"], images=[raw, raw]), c)
 

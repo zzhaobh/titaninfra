@@ -10,6 +10,8 @@ import logging
 import tempfile
 from pathlib import Path
 
+from titaninfra.recipes.action.assets import bind_override, copy_override, read_override
+
 logger = logging.getLogger(__name__)
 
 
@@ -50,9 +52,17 @@ def _verify_hf(path: Path, expected: dict) -> None:
 
 def _conversion_model(family: str, flavor: str, assets_path: str):
     import torch
+    from torchtitan.config.parallelism import ParallelismConfig
 
-    spec = _import_model_module(family).model_registry(flavor)
+    module = _import_model_module(family)
+    if hasattr(module, "model_registry"):
+        spec = module.model_registry(flavor)
+    elif hasattr(module, "build_model_config"):
+        spec = module.build_model_config(flavor, parallelism=ParallelismConfig())
+    else:
+        raise AttributeError(f"模型家族 {family} 模块既无 model_registry 也无 build_model_config。")
     config = getattr(spec, "model", spec)
+    bind_override(config, family, assets_path)
     adapter = getattr(getattr(config, "_owner", None), "state_dict_adapter_cls", None)
     if validate := getattr(adapter, "validate_hf_assets", None):
         validate(config, Path(assets_path))
@@ -74,7 +84,8 @@ def to_hf(
 ) -> str:
     """Convert a DCP checkpoint to Hugging Face safetensors on CPU.
 
-    hf_assets_path is required for tokenizer/config assets and index mapping.
+    A checkpoint with a vocabulary override carries its own tokenizer and config.
+    For other checkpoints hf_assets_path supplies those assets and index mapping.
     export_dtype and max_shard_size control output precision and sharding.
     Returns output_path."""
     import torch
@@ -84,6 +95,19 @@ def to_hf(
     from torchtitan.config import TORCH_DTYPE_MAP
 
     family, flavor = _parse_model_name(model_name)
+
+    # The committed tokenizer is authoritative even if the base model has the same size.
+    plan = read_override(dcp_path, family)
+    if plan is not None:
+        if (Path(dcp_path) / "READY").is_file():
+            from titaninfra.checkpointing.grain import verify
+
+            verify(Path(dcp_path))
+        if hf_assets_path and read_override(hf_assets_path, family) != plan:
+            raise ValueError("HF assets conflict with the checkpoint vocabulary override")
+        hf_assets_path = dcp_path
+    elif read_override(hf_assets_path, family):
+        raise ValueError("cannot attach a vocabulary override to an unversioned checkpoint")
 
     # Validate required HF assets before conversion.
     if hf_assets_path is None:
@@ -129,7 +153,12 @@ def to_hf(
                 exported[name] = state_dict[name]
         state_dict = exported
     hf_state_dict = sd_adapter.to_hf(state_dict)
-    fqn_mapping = sd_adapter.fqn_to_index_mapping_for_save(hf_state_dict.keys())
+    adapter_mapping = sd_adapter.fqn_to_index_mapping
+    fqn_mapping = None
+    if adapter_mapping and all(key in adapter_mapping for key in hf_state_dict):
+        used = sorted({int(adapter_mapping[key]) for key in hf_state_dict})
+        remap = {old: new for new, old in enumerate(used, start=1)}
+        fqn_mapping = {key: remap[int(adapter_mapping[key])] for key in hf_state_dict}
     if fqn_mapping is None and max_shard_size is not None:
         shard_bytes = _parse_size(max_shard_size)
         fqn_mapping = _auto_shard_mapping(hf_state_dict, max_shard_bytes=shard_bytes)
@@ -151,8 +180,15 @@ def to_hf(
         ready = Path(staging) / "model"
         ready.mkdir()
         for file in work.glob("*.safetensors*"):
-            file.rename(ready / file.name)
-        _copy_hf_assets(hf_assets_path_obj, ready)
+            if file.is_file():
+                file.rename(ready / file.name)
+        if plan is not None:
+            from titaninfra.recipes.action.portable import export_encoder
+
+            copy_override(hf_assets_path_obj, ready, plan)
+            export_encoder(ready, plan)
+        else:
+            _copy_hf_assets(hf_assets_path_obj, ready)
         _verify_hf(ready, hf_state_dict)
         ready.rename(dest)
 
@@ -194,6 +230,7 @@ def from_hf(
     with tempfile.TemporaryDirectory(dir=dest.parent) as staging:
         ready = Path(staging) / "model"
         dcp.save(state_dict, checkpoint_id=str(ready))
+        copy_override(hf_path, ready, read_override(hf_path, family))
         metadata = dcp.FileSystemReader(ready).read_metadata()
         stored_keys = {index.fqn for index in metadata.storage_data}
         if metadata.state_dict_metadata.keys() != state_dict.keys() or stored_keys != state_dict.keys():

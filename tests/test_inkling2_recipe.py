@@ -26,12 +26,61 @@ def test_mini_recipe(mode, expected_stage, ep, lr, steps, tmp_path):
     assert (train.initial_load_path, train.initial_load_in_hf) == (
         (None, False) if mode == "scratch" else ("mini", True)
     )
-    assert train.seq_len == 2048 and train.global_batch_size == 4
+    assert train.seq_len == 32_768 and train.global_batch_size == -1
     assert model.param_dtype == "fp32" and train.optimizer_state_dtype == "bf16"
     assert streams[0].family == streams[0].tokenizer_name == "inkling2_loop"
     assert (streams[0].resolution_policy is not None) == (mode == "vision-sft")
     assert streams[0].add_bos_eos == (expected_stage == "pretrain")
     assert streams[0].pack_strategy.value == ("full_sample" if expected_stage == "sft" else "hard_truncate")
+
+
+@pytest.mark.parametrize(
+    ("mode", "world", "overrides", "expected"),
+    [
+        ("pretrain", 1, {}, (1, 1, 1)),
+        ("pretrain", 4, {}, (4, 1, 2)),
+        ("sft", 4, {}, (4, 1, 4)),
+        ("sft", 6, {}, (6, 1, 2)),
+        ("sft", 8, {}, (8, 1, 8)),
+        ("vision-sft", 8, {"seq_len": 32768}, (8, 1, 8)),
+        ("vision-sft", 8, {"seq_len": 512}, (8, 1, 8)),
+        ("sft", 8, {"seq_len": 16384}, (8, 1, 8)),
+        ("sft", 8, {"dp_shard": 4}, (4, 2, 4)),
+        ("pretrain", 8, {}, (8, 1, 8)),
+        ("pretrain", 8, {"dp_shard": 4}, (4, 2, 4)),
+        ("scratch", 8, {}, (8, 1, 8)),
+        ("scratch", 8, {"dp_shard": 4}, (4, 2, 4)),
+        ("sft", 8, {"dp_shard": -1, "ep": 8}, (-1, 1, 8)),
+        ("sft", 8, {"dp_shard": 2}, (2, 4, 2)),
+    ],
+)
+def test_recipe_resolves_torchrun_mesh(mode, world, overrides, expected, monkeypatch):
+    from examples.inkling2_loop import build_config
+
+    monkeypatch.setenv("WORLD_SIZE", str(world))
+    model, train, _ = build_config(mode, hf_path="mini", data="data", output="run", **overrides)
+    assert (model.dp_shard, model.dp_replicate, model.ep) == expected
+    assert train.global_batch_size == -1
+
+
+def test_recipe_preserves_explicit_batch_and_rejects_incompatible_mesh(monkeypatch):
+    from examples.inkling2_loop import build_config
+
+    monkeypatch.setenv("WORLD_SIZE", "8")
+    opts = dict(hf_path="mini", data="data", output="run")
+    _, train, _ = build_config("sft", global_batch_size=4, **opts)
+    assert train.global_batch_size == 4
+    with pytest.raises(ValueError, match="dp_shard"):
+        build_config("sft", dp_shard=3, **opts)
+    with pytest.raises(ValueError, match="ep must divide"):
+        build_config("sft", dp_shard=2, ep=4, **opts)
+
+
+def test_auto_grain_target_scales_with_resolved_dp():
+    from titaninfra.data.grain_plan import bind_target
+
+    assert bind_target(64, -1, dp=1, local_batch_size=1) == 64
+    assert bind_target(64, -1, dp=4, local_batch_size=1) == 256
 
 
 def test_resume_from_exact_dcp_with_original_schedule(tmp_path):
@@ -48,11 +97,126 @@ def test_resume_from_exact_dcp_with_original_schedule(tmp_path):
     assert train.initial_load_in_hf is False and train.initial_load_model_only is False
     assert train.tokenizer_path == "mini" and train.steps == 20 and train.warmup_steps == 5
     assert train.exclude_from_loading == []
+    assert train.seq_len == 32_768
+    _, old_train, _ = build_config("pretrain", resume_step=str(step), seq_len=2048, **kwargs)
+    assert old_train.seq_len == 2048
     existing = tmp_path / "resumed" / "checkpoints" / "step-20"
     existing.mkdir(parents=True)
     (existing / ".metadata").touch()
     with pytest.raises(FileExistsError, match="output"):
         build_config("pretrain", resume_step=str(step), **kwargs)
+
+
+def test_resume_uses_sealed_grain_width(tmp_path, monkeypatch):
+    from examples.inkling2_loop import build_config
+    from titaninfra.checkpointing import grain
+
+    step = tmp_path / "step-10"
+    step.mkdir()
+    (step / ".metadata").touch()
+    (step / "READY").touch()
+    calls = []
+
+    def verify(path):
+        calls.append(("verify", path))
+
+    def header(path):
+        calls.append(("header", path))
+        return {"main": {"size": 2048}}, {}
+
+    monkeypatch.setattr(grain, "verify", verify)
+    monkeypatch.setattr(grain, "header", header)
+    _, train, _ = build_config("pretrain", hf_path="mini", data="dataset", output="out", resume_step=str(step))
+    assert train.seq_len == 2048
+    assert calls == [("verify", step), ("header", step)]
+
+
+@pytest.mark.parametrize(
+    ("source", "world", "options", "expected"),
+    [
+        ({"dp_shard": 8, "dp_replicate": 1, "ep": 2}, 8, {}, (8, 1, 2)),
+        ({"dp_shard": 8, "dp_replicate": 1, "ep": 2}, 8, {"dp_shard": -1}, (-1, 1, 2)),
+        ({"dp_shard": 8, "dp_replicate": 1, "ep": 8}, 8, {"ep": 4}, (8, 1, 4)),
+        ({"dp_shard": 8, "dp_replicate": 1, "ep": 8}, 8, {}, (8, 1, 8)),
+        ({"dp_shard": 4, "dp_replicate": 2, "ep": 4}, 8, {}, (4, 2, 4)),
+        ({"dp_shard": 8, "dp_replicate": 1, "ep": 2}, 8, {"dp_shard": 4, "ep": 4}, (4, 2, 4)),
+        ({"dp_shard": 8, "dp_replicate": 1, "ep": 2}, 4, {}, (4, 1, 4)),
+        ({"dp_shard": 4, "dp_replicate": 1, "ep": 2}, 8, {}, (8, 1, 8)),
+        ({"dp_shard": 4, "dp_replicate": 1, "ep": 2}, 8, {"ep": 2}, (8, 1, 2)),
+        (None, 8, {}, (4, 2, 4)),
+    ],
+)
+def test_grain_resume_inherits_only_same_size_placement(source, world, options, expected, tmp_path, monkeypatch):
+    from examples.inkling2_loop import build_config
+    from titaninfra.checkpointing import grain
+
+    monkeypatch.setenv("WORLD_SIZE", str(world))
+    step = tmp_path / "step-1"
+    step.mkdir()
+    (step / ".metadata").touch()
+    (step / "READY").touch()
+    info = {"dp": 8}
+    if source is not None:
+        info.update(dp=source["dp_shard"] * source["dp_replicate"], source_mesh=source)
+    monkeypatch.setattr(grain, "verify", lambda path: None)
+    monkeypatch.setattr(grain, "header", lambda path: ({"size": 32768}, info))
+    args = dict(hf_path="mini", data="dataset", output=str(tmp_path / "next"), resume_step=str(step))
+    model, train, _ = build_config("sft", **args, **options)
+    assert (model.dp_shard, model.dp_replicate, model.ep) == expected
+    assert train.seq_len == 32768
+    with pytest.raises(ValueError, match="saved Grain width"):
+        build_config("sft", **args, seq_len=2048)
+
+
+def test_explicit_shard_override_recomputes_ep_instead_of_inheriting_incompatible_source_ep(tmp_path, monkeypatch):
+    from examples.inkling2_loop import build_config
+    from titaninfra.checkpointing import grain
+
+    monkeypatch.setenv("WORLD_SIZE", "8")
+    step = tmp_path / "step-1"
+    step.mkdir()
+    (step / ".metadata").touch()
+    (step / "READY").touch()
+    monkeypatch.setattr(grain, "verify", lambda path: None)
+    monkeypatch.setattr(
+        grain,
+        "header",
+        lambda path: ({"size": 32768}, {"dp": 8, "source_mesh": {"dp_shard": 8, "dp_replicate": 1, "ep": 8}}),
+    )
+    model, _, _ = build_config(
+        "sft",
+        hf_path="mini",
+        data="dataset",
+        output=str(tmp_path / "next"),
+        resume_step=str(step),
+        dp_shard=4,
+    )
+    assert (model.dp_shard, model.dp_replicate, model.ep) == (4, 2, 4)
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [("sft", (4, 2, 4)), ("pretrain", (4, 2, 2))],
+)
+def test_metadata_free_eight_rank_resume_keeps_the_mode_specific_legacy_mesh(mode, expected, tmp_path, monkeypatch):
+    from examples.inkling2_loop import build_config
+    from titaninfra.checkpointing import grain
+
+    monkeypatch.setenv("WORLD_SIZE", "8")
+    step = tmp_path / "step-1"
+    step.mkdir()
+    (step / ".metadata").touch()
+    (step / "READY").touch()
+    monkeypatch.setattr(grain, "verify", lambda path: None)
+    monkeypatch.setattr(grain, "header", lambda path: ({"size": 32768}, {"dp": 8}))
+    model, _, _ = build_config(
+        mode,
+        hf_path="mini",
+        data="dataset",
+        output=str(tmp_path / "next"),
+        resume_step=str(step),
+    )
+    assert (model.dp_shard, model.dp_replicate, model.ep) == expected
 
 
 @pytest.mark.parametrize("fmt", ["jsonl", "parquet", "lance"])
@@ -110,8 +274,6 @@ def test_sft_conversion_cli(tmp_path, fmt):
     )
 
 
-
-
 @pytest.mark.parametrize("mode", ["scratch", "pretrain", "sft"])
 def test_grain_preview(mode):
     from types import SimpleNamespace
@@ -123,7 +285,7 @@ def test_grain_preview(mode):
     assert train.data_backend == "grain" and train.chunked_loss and train.loss_num_chunks == 8
     assert train.steps == (15 if mode == "sft" else 20)
     assert model.ep == (2 if mode == "pretrain" else 4)
-    with pytest.raises(ValueError, match="dense Qwen3"):
+    with pytest.raises(ValueError, match="requires a validated Inkling-2-Mini model spec"):
         loaders(streams, train, model, SimpleNamespace(layers=[]), "mini")
 
 
@@ -145,11 +307,13 @@ def test_vision_grain_preview():
     from examples.inkling2_loop import build_config
     from titaninfra.engine.grain import loaders
 
-    model, train, streams = build_config("vision-sft", hf_path="mini", data="x", output="unused", check_data=True)
-    assert (model.ep, train.steps, train.global_batch_size, train.seq_len) == (4, 15, 4, 2048)
+    model, train, streams = build_config(
+        "vision-sft", hf_path="mini", data="x", output="unused", check_data=True, seq_len=2048
+    )
+    assert (model.ep, train.steps, train.global_batch_size, train.seq_len) == (4, 15, -1, 2048)
     assert train.data_backend == "grain" and train.chunked_loss and train.loss_num_chunks == 8
     assert streams[0].data_type == "messages" and streams[0].resolution_policy.min_pixels == 1
-    with pytest.raises(ValueError, match="dense Qwen3"):
+    with pytest.raises(ValueError, match="requires a validated Inkling-2-Mini model spec"):
         loaders(streams, train, model, SimpleNamespace(layers=[]), "mini")
 
 
@@ -198,38 +362,53 @@ def test_preview_bundle_identity(tmp_path, identity):
             _open_stream(stream.model_copy(update=conflict))
 
 
-@pytest.mark.parametrize("mode", ["scratch", "vision-sft"])
-def test_mini_native_data(tmp_path, mode):
-    import base64
+@pytest.mark.parametrize("mode,trim", [("scratch", False), ("vision-sft", False), ("vision-sft", True)])
+def test_mini_native_data(tmp_path, mode, trim):
     import io
     import json
     import os
     from contextlib import closing
     from pathlib import Path
 
+    import pyarrow as pa
+    import pyarrow.parquet as pq
     from PIL import Image
 
     from examples.inkling2_loop import build_config, preview_config
     from titaninfra.engine.grain import bind_schedule
 
     root = os.getenv("INKLING2_TOKENIZER", str(Path(__file__).parent / "fixtures/tokenizers/inkling2_loop"))
-    src = tmp_path / "train.jsonl"
     visual = mode == "vision-sft"
     if visual:
         buf = io.BytesIO()
         Image.new("RGB", (80, 40), "red").save(buf, format="PNG")
-        image = dict(type="image", source=dict(type="base64", data=base64.b64encode(buf.getvalue()).decode()))
+        image = dict(type="image", source=dict(type="bytes", data=buf.getvalue()))
         row = dict(
             messages=[
                 dict(role="user", blocks=[image, dict(type="text", text="ask")]),
-                dict(role="assistant", content="a" + " b" * 39),
+                dict(role="assistant", content="a" + " b" * (295 if trim else 39)),
             ]
         )
+        src = tmp_path / "train.parquet"
+        source = pa.struct([("type", pa.string()), ("data", pa.binary())])
+        block = pa.struct([("type", pa.string()), ("text", pa.string()), ("source", source)])
+        message = pa.struct([("role", pa.string()), ("content", pa.string()), ("blocks", pa.list_(block))])
+        table = pa.table({"messages": pa.array([row["messages"]] * 60, type=pa.list_(message))})
+        pq.write_table(table, src)
     else:
         row = dict(text="a" + " b" * 63)
-    src.write_text((json.dumps(row) + "\n") * (60 if visual else 80))
+        src = tmp_path / "train.jsonl"
+        src.write_text((json.dumps(row) + "\n") * 80)
     model, train, streams = build_config(
-        mode, hf_path=root, data=str(src), output="unused", seq_len=64, check_data=True
+        mode,
+        hf_path=root,
+        data=str(src),
+        output="unused",
+        seq_len=512 if trim else 64,
+        global_batch_size=1 if trim else 4,
+        check_data=True,
+        grain_budget_policy="cumulative" if trim else "exact",
+        grain_trim_alignment=128 if trim else None,
     )
     candidate = preview_config(model, train, streams)
     cfg = candidate.dataloader
@@ -246,11 +425,31 @@ def test_mini_native_data(tmp_path, mode):
         )
     ) as dl:
         bind_schedule(candidate, train, dl)
-        assert candidate.training.steps == train.steps and dl.target == 256
+        assert candidate.training.steps == train.steps and dl.target == (512 if trim else 256)
         assert candidate.optim.lr_scheduler.warmup_steps == train.warmup_steps
         step = dl.prepare_step()
-        assert step.global_input_tokens == 256 and step.gas == 4
         it = iter(dl)
+        if trim:
+            from titaninfra.data.grain_trim import trim_microbatch_groups
+
+            assert (step.global_input_tokens, step.global_loss_tokens, step.gas) == (640, 600, 2)
+            full = [[next(it)] for _ in range(step.gas)]
+            shortened, stats = trim_microbatch_groups(full, loader=dl, update=step, alignment=128)
+            assert stats["widths"] == [384, 384]
+            for (original,), (batch,) in zip(full, shortened, strict=True):
+                assert original.input.numel() == 512
+                assert batch.input.numel() == 384 and batch.input.eq(200054).sum() == 2
+                assert batch.labels[319].item() == 200006
+                assert batch.labels.ne(-100).sum() == 300
+                for name in ("input", "labels", "positions", "padding_mask"):
+                    assert getattr(batch, name).equal(getattr(original, name)[:384])
+                for name in ("pixel_values", "grid_thw"):
+                    assert batch.model_kwargs[name] is original.model_kwargs[name]
+                weights = original.model_kwargs["loss_kwargs"]["loss_weights"]
+                assert batch.model_kwargs["loss_kwargs"]["loss_weights"].equal(weights[:384])
+            dl.commit(0)
+            return
+        assert step.global_input_tokens == 256 and step.gas == 4
         for _ in range(step.gas):
             batch = next(it)
             if visual:
@@ -361,13 +560,15 @@ def test_mini_vocab_contract(tmp_path):
 @pytest.mark.parametrize("mode", ["scratch", "pretrain", "sft", "vision-sft"])
 def test_preview_training_spec(mode, monkeypatch):
     import torch.distributed as dist
+    from torchtitan.models.common.moe.token_dispatcher import AllToAllTokenDispatcher as Inkling2TokenDispatcher
 
     from examples.inkling2_loop import build_config, check_streams
     from titaninfra.engine import grain
     from titaninfra.models.inkling2_loop.flavors import model_registry
-    from titaninfra.models.inkling2_loop.moe import Inkling2TokenDispatcher
 
-    model, train, streams = build_config(mode, hf_path="unused", data="x", output="unused", check_data=True)
+    model, train, streams = build_config(
+        mode, hf_path="unused", data="x", output="unused", check_data=True, seq_len=2048
+    )
     parallel = model.to_torchtitan_parallelism_config()
     assert parallel.expert_parallel_degree == (2 if mode == "pretrain" else 4)
     native = model_registry("Mini", parallelism=parallel)
@@ -408,11 +609,13 @@ def test_preview_trainer_config(tmp_path, mode):
     path = tmp_path / "source.jsonl"
     path.write_text('{"text":"hello","messages":[{"role":"assistant","content":"hi"}]}\n')
     out = tmp_path / "output"
-    model, train, streams = build_config(mode, hf_path=root, data=str(path), output=str(out), check_data=True)
+    model, train, streams = build_config(
+        mode, hf_path=root, data=str(path), output=str(out), check_data=True, seq_len=2048
+    )
     cfg = preview_config(model, train, streams)
     assert isinstance(cfg, Trainer.Config)
     assert cfg.dataloader.steps == cfg.training.steps == train.steps
-    assert cfg.dataloader.global_batch_size * cfg.model.max_context_length == 8192
+    assert cfg.dataloader.global_batch_size == -1
     assert cfg.training.num_tokens_per_microbatch_per_dp_rank == cfg.model.max_context_length == 2048
     assert cfg.training.num_tokens_per_train_step == -1 and cfg.training.disable_accelerator_graphs
     assert cfg.parallelism == model.to_torchtitan_parallelism_config()
@@ -424,12 +627,43 @@ def test_preview_trainer_config(tmp_path, mode):
     assert not out.exists()
 
 
-@pytest.mark.parametrize("mode,check", [("scratch", True), ("pretrain", True), ("sft", False), ("vision-sft", False)])
+@pytest.mark.parametrize("mode,check", [("scratch", True), ("pretrain", True), ("scratch", False), ("pretrain", False)])
 def test_cumulative_requires_grain_sft(mode, check):
     from examples.inkling2_loop import build_config
 
     with pytest.raises(ValueError, match="cumulative requires Grain"):
         build_config(mode, hf_path="mini", data="x", output="out", check_data=check, grain_budget_policy="cumulative")
+
+
+@pytest.mark.parametrize("mode", ["sft", "vision-sft"])
+def test_cumulative_sft_applies_the_same_policy_to_training_and_preflight(mode):
+    from examples.inkling2_loop import build_config
+
+    for check in (False, True):
+        _, train, _ = build_config(
+            mode, hf_path="mini", data="x.jsonl", output="out", check_data=check, grain_budget_policy="cumulative"
+        )
+        assert (train.grain_budget_policy, train.grain_end_policy, train.steps) == ("cumulative", "infinite", 15)
+
+
+def test_resume_inherits_the_sealed_grain_shape_and_budget(monkeypatch, tmp_path):
+    from examples.inkling2_loop import build_config
+    from titaninfra.checkpointing import grain
+
+    step = tmp_path / "step-1"
+    step.mkdir()
+    (step / ".metadata").touch()
+    (step / "READY").touch()
+    monkeypatch.setattr(grain, "verify", lambda path: None)
+    saved = ({"size": 2048, "budget_policy": "cumulative"}, {"schedule": {"grain_trim_alignment": 128}})
+    monkeypatch.setattr(grain, "header", lambda path: saved)
+    args = dict(hf_path="mini", data="dataset", output=str(tmp_path / "next"), resume_step=str(step))
+    _, train, _ = build_config("sft", **args)
+    assert (train.seq_len, train.grain_budget_policy, train.grain_trim_alignment) == (2048, "cumulative", 128)
+    with pytest.raises(ValueError, match="grain_trim_alignment conflicts"):
+        build_config("sft", grain_trim_alignment=256, **args)
+    with pytest.raises(ValueError, match="grain_budget_policy conflicts"):
+        build_config("sft", grain_budget_policy="exact", **args)
 
 
 def test_mini_input_budget():

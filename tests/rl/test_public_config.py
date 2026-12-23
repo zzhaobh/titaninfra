@@ -48,7 +48,7 @@ def _model():
 
 
 def _train(**overrides):
-    kwargs = dict(steps=2, global_batch_size=4, seq_len=2048, ckpt_interval=1)
+    kwargs = dict(steps=2, global_batch_size=4, seq_len=2048, ckpt_interval=1, data_backend="torchtitan")
     kwargs.update(overrides)
     return make_test_train_config(**kwargs)
 
@@ -230,7 +230,7 @@ def test_rl_config_reuses_shared_model_and_train_objects():
 
 
 def test_algorithm_type_and_identity_preserved():
-    algorithm = _algorithm()
+    algorithm = _algorithm(expert_replay=ExpertReplayConfig(enabled=False))
 
     config = _make_config(algorithm=algorithm)
 
@@ -288,14 +288,48 @@ def test_unknown_fields_rejected():
         _resources(unknown=True)
 
 
-def test_expert_replay_defaults_disabled_and_preserves_existing_recipe():
-    assert _algorithm().expert_replay == ExpertReplayConfig()
-    assert _algorithm().expert_replay.enabled is False
+def test_moe_rl_defaults_enable_expert_replay_and_prefix_caching():
+    algorithm = _algorithm()
+    # A standalone model-independent algorithm still has no topology decision.
+    assert algorithm.expert_replay == ExpertReplayConfig()
+    assert algorithm.expert_replay.enabled is False
 
-    config = _make_config()
-    assert config.algorithm.expert_replay == ExpertReplayConfig()
-    # The resolved recipe stays dump-able with the new nested field.
-    assert config.model_dump()["algorithm"]["expert_replay"] == ExpertReplayConfig().model_dump()
+    config = _make_config(algorithm=algorithm)
+    assert config.algorithm.expert_replay == ExpertReplayConfig(enabled=True)
+    assert config.generator.enable_prefix_caching is True
+    # Default resolution must not mutate an algorithm object reused elsewhere.
+    assert algorithm.expert_replay.enabled is False
+    dumped = config.model_dump()
+    assert dumped["algorithm"]["expert_replay"] == ExpertReplayConfig(enabled=True).model_dump()
+    assert RLConfig.model_validate(dumped).algorithm.expert_replay.enabled is True
+
+
+def test_moe_rl_defaults_respect_missing_nested_enabled_and_record_artifacts():
+    config = _make_config(algorithm=_algorithm(expert_replay=ExpertReplayConfig(record_artifacts=True)))
+    assert config.algorithm.expert_replay == ExpertReplayConfig(enabled=True, record_artifacts=True)
+    with pytest.raises(ValidationError, match="enable_prefix_caching"):
+        _make_config(generator=_generator(enable_prefix_caching=False))
+
+
+@pytest.mark.parametrize("options", [{}, {"record_artifacts": True}])
+def test_unresolved_algorithm_serialization_does_not_opt_out_of_r3(options):
+    template = _algorithm(expert_replay=ExpertReplayConfig(**options))
+    assert template.model_dump()["expert_replay"] == options
+    for algorithm in (template.model_dump(), GRPOConfig.model_validate_json(template.model_dump_json())):
+        recipe = _make_config(algorithm=algorithm)
+        assert recipe.algorithm.expert_replay.enabled
+        assert recipe.algorithm.expert_replay.record_artifacts is options.get("record_artifacts", False)
+        assert recipe.model_dump()["algorithm"]["expert_replay"]["num_experts"] == 64
+
+
+def test_archiving_routes_requires_a_live_replay_source():
+    with pytest.raises(ValidationError, match="record_artifacts"):
+        _make_config(algorithm=_algorithm(expert_replay={"enabled": False, "record_artifacts": True}))
+    with pytest.raises(ValidationError, match="record_artifacts"):
+        _make_config(
+            model=_model().model_copy(update={"name": "qwen3/8B", "ep": 1}),
+            algorithm=_algorithm(expert_replay={"record_artifacts": True}),
+        )
 
 
 def test_expert_replay_config_fields_and_identity_are_preserved():
@@ -318,7 +352,7 @@ def test_expert_replay_config_fields_and_identity_are_preserved():
 def test_expert_replay_enabled_requires_prefix_caching():
     enabled = ExpertReplayConfig(enabled=True)
     with pytest.raises(ValueError, match="enable_prefix_caching"):
-        _make_config(algorithm=_algorithm(expert_replay=enabled))
+        _make_config(algorithm=_algorithm(expert_replay=enabled), generator=_generator(enable_prefix_caching=False))
 
     config = _make_config(
         algorithm=_algorithm(expert_replay=enabled),
@@ -336,11 +370,29 @@ def test_expert_replay_rejects_an_unpinned_model_family():
         )
 
 
+def test_unsupported_moe_defaults_fail_closed_even_without_expert_parallelism():
+    with pytest.raises(ValueError, match="No verified R3 topology"):
+        _make_config(model=_model().model_copy(update={"name": "deepseek_v3/16B", "ep": 1}))
+
+
+def test_dense_policy_does_not_inherit_kimi_expert_capture():
+    config = _make_config(model=_model().model_copy(update={"name": "qwen3/8B", "ep": 1}))
+    assert not config.algorithm.expert_replay.enabled
+    assert not config.generator.enable_prefix_caching
+
+
+def test_kimi_r3_rejects_an_explicit_topology_mismatch():
+    with pytest.raises(ValueError, match="expert_replay topology"):
+        _make_config(algorithm=_algorithm(expert_replay=ExpertReplayConfig(top_k=8)))
+
+
 def test_expert_replay_disabled_keeps_legacy_prefix_caching_default():
     config = _make_config(algorithm=_algorithm(expert_replay=ExpertReplayConfig(enabled=False)))
     assert config.generator.enable_prefix_caching is False
-    config = _make_config()
     assert config.algorithm.expert_replay.enabled is False
+    restored = RLConfig.model_validate(config.model_dump())
+    assert restored.algorithm.expert_replay.enabled is False
+    assert restored.generator.enable_prefix_caching is False
 
 
 def test_weight_config_exposes_a_validated_nccl_base_port():
@@ -428,9 +480,28 @@ def test_batch_size_must_match_group_size_times_prompts():
         _make_config(train=train)
 
 
-def test_uncontrolled_p2_sampling_rejected():
+def test_a_below_unit_temperature_is_accepted():
+    # The temperature is not pinned to 1: a reasoning model re-derives the
+    # same result in a loop when the sampling is too wide. The generator
+    # inherits it from the rollout.
+    config = _make_config(rollout=_rollout(temperature=0.7))
+    assert config.rollout.temperature == 0.7
+    assert config.generator.temperature == 0.7
+
+
+def test_greedy_sampling_rejected():
+    # The trainer divides its logits by the temperature, so zero would
+    # divide by zero.
     with pytest.raises(ValidationError):
-        _make_config(rollout=_rollout(temperature=0.7))
+        _make_config(rollout=_rollout(temperature=0))
+    with pytest.raises(ValidationError):
+        _make_config(rollout=_rollout(temperature=0.0))
+
+
+def test_a_masked_nucleus_is_rejected():
+    # The trainer does not replay the server's sampling support, so a
+    # truncated nucleus would make the two sides score different
+    # distributions.
     with pytest.raises(ValidationError):
         _make_config(rollout=_rollout(top_p=0.9))
     with pytest.raises(ValidationError):
@@ -447,6 +518,8 @@ def test_pd_fields_do_not_exist_and_are_rejected():
 
 
 def test_generator_rollout_sampling_and_token_budget_mismatch_rejected():
+    # A generator that sets a sampling field to something the rollout does
+    # not have is a recipe mistake and is reported, not silently resolved.
     with pytest.raises(ValidationError):
         _make_config(generator=_generator(temperature=0.7))
     with pytest.raises(ValidationError):
@@ -455,6 +528,17 @@ def test_generator_rollout_sampling_and_token_budget_mismatch_rejected():
         _make_config(generator=_generator(top_k=5))
     with pytest.raises(ValidationError):
         _make_config(generator=_generator(max_tokens=128))
+
+
+def test_generator_inherits_the_rollout_sampling_point():
+    # The generator's sampling fields are the rollout's, so a recipe that
+    # changes one side cannot leave the other behind.
+    config = _make_config(rollout=_rollout(temperature=0.8))
+    assert config.generator.temperature == 0.8
+    assert config.generator.top_p == config.rollout.top_p
+    assert config.generator.top_k == config.rollout.top_k
+    assert config.generator.max_tokens == config.rollout.max_response_tokens
+    assert config.generator.seed == config.rollout.seed
 
 
 def test_initial_version_must_be_policy_zero_default():
@@ -1232,6 +1316,22 @@ def test_rl_config_message_environment_preserves_identity_and_dumps():
     assert json.loads(json.dumps(resolved["environment"])) == resolved["environment"]
 
 
+def test_single_message_turn_only_reserves_the_response_once():
+    # The environment checks the prompt before generation. A one-turn
+    # task has no previous completion to fit into that prompt.
+    config = _make_config(environment=_message_environment(max_turns=1, max_context_tokens=1024))
+    assert config.environment.max_context_tokens == config.rollout.max_prompt_tokens
+    with pytest.raises(ValueError, match="max_context_tokens"):
+        _make_config(environment=_message_environment(max_turns=1, max_context_tokens=1023))
+    with pytest.raises(ValueError, match="train.seq_len"):
+        _make_config(environment=_message_environment(max_turns=1, max_context_tokens=1793))
+    with pytest.raises(ValueError, match="generator.max_model_len"):
+        _make_config(
+            environment=_message_environment(max_turns=1, max_context_tokens=1400),
+            generator=_generator(max_model_len=1655),
+        )
+
+
 def test_message_context_budget_must_cover_rollout_prompt_plus_response():
     # Default recipe: max_prompt_tokens=1024 + max_response_tokens=256 = 1280.
     config = _make_config(environment=_message_environment(max_context_tokens=1280))
@@ -1378,7 +1478,7 @@ def test_ppo_config_is_a_public_lazy_export():
 def test_rl_config_accepts_ppo_and_preserves_identity():
     from titaninfra.rl import PPOConfig
 
-    algorithm = _ppo_algorithm()
+    algorithm = _ppo_algorithm(expert_replay=ExpertReplayConfig(enabled=False))
 
     config = _make_config(algorithm=algorithm)
 
@@ -1936,7 +2036,7 @@ def test_grpo_arm_carries_no_critic_fields():
 def test_rl_config_admits_a_sync_critic_recipe_and_preserves_identity():
     from titaninfra.rl import PPOConfig
 
-    algorithm = _gae_ppo_algorithm()
+    algorithm = _gae_ppo_algorithm(expert_replay=ExpertReplayConfig(enabled=False))
     config = _make_config(algorithm=algorithm)
 
     assert config.algorithm is algorithm

@@ -41,21 +41,19 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from pydantic import BaseModel
 
-from tests.conftest import make_test_model_config, make_test_train_config
-from titaninfra.rl import (
-    CriticConfig,
-    FunctionEnvConfig,
-    FunctionRubricConfig,
-    MonarchConfig,
-    PPOConfig,
-    RLConfig,
-    RolloutConfig,
-    StabilityConfig,
-    SyncConfig,
-    VLLMConfig,
-    VLLMWeightConfig,
+from tests.rl.actor_critic_fixtures import (
+    _GAMMA,
+    _LAM,
+    _config,
+    _critic,
+    _gae_algorithm,
+    _model,
+    _ppo_algorithm,
+    _train,
 )
+from titaninfra.rl import ExpertReplayConfig, RLConfig, VLLMConfig
 from titaninfra.rl.algorithms.gae import compute_gae
 from titaninfra.rl.services.trainer import (
     TrainerService,
@@ -74,14 +72,12 @@ from titaninfra.rl.types import (
     Turn,
 )
 
-_GROUP_SIZE = 2
-_NUM_PROMPTS = 2
-_GAMMA = 0.5
-_LAM = 0.5
 
-_DATASET_PATH = "titaninfra.rl.datasets.arithmetic:ArithmeticDataset.Config"
-_ROLLOUT_FN_PATH = "examples.rl.math_env:rollout"
-_REWARD_FN_PATH = "examples.rl.math_env:reward"
+def _native_config(**overrides) -> RLConfig:
+    """Build a baseline whose synthetic rollouts intentionally lack routing artifacts."""
+    algorithm = overrides.pop("algorithm", _gae_algorithm())
+    algorithm = algorithm.model_copy(update={"expert_replay": ExpertReplayConfig(enabled=False)})
+    return _config(algorithm=algorithm, **overrides)
 
 
 def _run(coro):
@@ -89,102 +85,6 @@ def _run(coro):
         return await asyncio.wait_for(coro, timeout=10)
 
     return asyncio.run(guarded())
-
-
-def _critic(**overrides) -> CriticConfig:
-    kwargs = dict(gae_gamma=_GAMMA, gae_lambda=_LAM, value_coef=0.5)
-    kwargs.update(overrides)
-    return CriticConfig(**kwargs)
-
-
-def _gae_algorithm(**overrides) -> PPOConfig:
-    kwargs = dict(
-        group_size=_GROUP_SIZE,
-        num_prompts_per_step=_NUM_PROMPTS,
-        clip_epsilon=0.2,
-        kl_coef=0.0,
-        normalize_advantage=False,
-        advantage_epsilon=1e-6,
-        loss_reduction="token_mean",
-        advantage_estimator="gae",
-        critic=_critic(),
-    )
-    kwargs.update(overrides)
-    return PPOConfig(**kwargs)
-
-
-def _ppo_algorithm(**overrides) -> PPOConfig:
-    kwargs = dict(
-        group_size=_GROUP_SIZE,
-        num_prompts_per_step=_NUM_PROMPTS,
-        clip_epsilon=0.2,
-        kl_coef=0.0,
-        normalize_advantage=True,
-        advantage_epsilon=1e-6,
-        loss_reduction="token_mean",
-    )
-    kwargs.update(overrides)
-    return PPOConfig(**kwargs)
-
-
-def _model(**overrides):
-    kwargs = {"name": "kimi_k2_7/Kimi-VL-A3B"}
-    kwargs.update(overrides)
-    return make_test_model_config(**kwargs)
-
-
-def _train(**overrides):
-    kwargs = dict(
-        steps=2,
-        global_batch_size=_GROUP_SIZE * _NUM_PROMPTS,
-        seq_len=2048,
-        freeze_params=("vision_tower", "projector"),
-        ckpt_interval=1,
-    )
-    kwargs.update(overrides)
-    return make_test_train_config(**kwargs)
-
-
-def _config(**overrides) -> RLConfig:
-    kwargs = dict(
-        model=_model(),
-        train=_train(),
-        algorithm=_gae_algorithm(),
-        environment=FunctionEnvConfig(
-            dataset=_DATASET_PATH,
-            rollout_fn=_ROLLOUT_FN_PATH,
-            max_turns=1,
-            timeout_seconds=30,
-        ),
-        rubric=FunctionRubricConfig(fn=_REWARD_FN_PATH),
-        rollout=RolloutConfig(
-            temperature=1,
-            top_p=1,
-            top_k=0,
-            max_prompt_tokens=1024,
-            max_response_tokens=256,
-            logprobs_mode="processed_logprobs",
-            seed=42,
-        ),
-        resources=MonarchConfig(
-            trainer_gpus=2,
-            generator_gpus=1,
-            rollout_workers=1,
-            max_concurrent_rollouts=8,
-        ),
-        generator=VLLMConfig(
-            base_url="http://127.0.0.1:18090",
-            stop_token_ids=(163586,),
-            policy_version=0,
-            expected_weight_version="default",
-            seed=42,
-        ),
-        weights=VLLMWeightConfig(backend="nccl", transfer_dtype="bfloat16"),
-        schedule=SyncConfig(),
-        stability=StabilityConfig(mode="strict_native", max_abs_logprob_diff=0.1, max_k3_kl=0.01),
-    )
-    kwargs.update(overrides)
-    return RLConfig(**kwargs)
 
 
 def _trainable_group(group_id: str, rewards=(1.0, 0.0), policy_version: int = 0) -> RolloutGroup:
@@ -454,7 +354,7 @@ def _make_service(
     """A TrainerService over the REAL actor-critic batcher/bridge + fake engine."""
     from titaninfra.rl.services.actor_critic.batcher import ActorCriticBatcher
 
-    config = config if config is not None else _config(train=_train(ckpt_subdir=str(tmp_path / "rl-ckpt")))
+    config = config if config is not None else _native_config(train=_train(ckpt_subdir=str(tmp_path / "rl-ckpt")))
     ckpt_dir = tmp_path / "hf-ckpt"
     ckpt_dir.mkdir(exist_ok=True)
     index = {
@@ -490,12 +390,13 @@ def _make_service(
         elif actor_critic:
             config_cls = ActorCriticBatcher.Config
         else:
-            from torchtitan.rl.trainer.batcher import Batcher
+            from torchtitan.rl.trainer.training_batch_builder import TrainingBatchBuilder
 
-            config_cls = Batcher.Config
+            config_cls = TrainingBatchBuilder.Config
         inner = config_cls(rdma_min_tensor_bytes=None, **extra).build(
             pad_id=0 if pad_id is None else pad_id,
-            register_rdma_microbatch=None,
+            num_topk_logprobs=0,
+            replays_kept_sets=False,
             **kwargs,
         )
         recording = _RecordingBatcher(inner)
@@ -589,7 +490,7 @@ def test_select_engine_base_returns_the_actor_critic_engine_for_gae():
     from titaninfra.rl.services.trainer import _select_engine_base
 
     engine_cls, extra_kwargs = _select_engine_base(
-        _config(), SimpleNamespace(mtp_layers=None)
+        _native_config(), SimpleNamespace(mtp_layers=None)
     )
     assert engine_cls is ActorCriticTrainingEngine
     assert extra_kwargs == {}
@@ -600,7 +501,7 @@ def test_select_engine_base_keeps_the_legacy_engine_for_batch_mean():
     from titaninfra.rl.services.trainer import _select_engine_base
 
     engine_cls, extra_kwargs = _select_engine_base(
-        _config(algorithm=_ppo_algorithm()), SimpleNamespace(mtp_layers=None)
+        _native_config(algorithm=_ppo_algorithm()), SimpleNamespace(mtp_layers=None)
     )
     assert engine_cls is TitanInfraTrainingEngine
     assert extra_kwargs == {}
@@ -608,10 +509,12 @@ def test_select_engine_base_keeps_the_legacy_engine_for_batch_mean():
 
 def test_select_engine_base_rejects_tensor_parallelism_for_gae():
     """Defense-in-depth behind the root gate: a forged critic config carrying
-    tp=2 (model_copy skips validation) fails loudly at the engine seam."""
+    tp=2 (bypassing RLConfig validation) fails loudly at the engine seam."""
     from titaninfra.rl.services.trainer import _select_engine_base
 
-    forged = _config().model_copy(update={"model": _model().model_copy(update={"tp": 2})})
+    forged = BaseModel.model_copy(
+        _native_config(), update={"model": _model().model_copy(update={"tp": 2})}
+    )
     with pytest.raises(ValueError, match="tp=1|tensor parallel"):
         _select_engine_base(forged, SimpleNamespace(mtp_layers=None))
 
@@ -627,19 +530,25 @@ def _replay_generator():
     )
 
 
-def test_select_engine_base_returns_the_combined_engine_for_gae_with_replay():
+@pytest.mark.parametrize("explicit_replay", [False, True], ids=["default", "explicit"])
+def test_select_engine_base_returns_the_combined_engine_for_gae_with_replay(explicit_replay):
     pytest.importorskip("torchtitan")
     from titaninfra.models.deepseek_v3 import model_registry
-    from titaninfra.rl import ExpertReplayConfig
     from titaninfra.rl.services.actor_critic.engine import (
         ActorCriticExpertReplayTrainingEngine,
     )
     from titaninfra.rl.services.trainer import _select_engine_base
 
-    config = _config(
-        algorithm=_gae_algorithm(expert_replay=ExpertReplayConfig(enabled=True)),
-        generator=_replay_generator(),
+    config = (
+        _config(
+            algorithm=_gae_algorithm(expert_replay=ExpertReplayConfig(enabled=True)),
+            generator=_replay_generator(),
+        )
+        if explicit_replay
+        else _config()
     )
+    assert config.algorithm.expert_replay.enabled is True
+    assert config.generator.enable_prefix_caching is True
     engine_cls, extra_kwargs = _select_engine_base(config, model_registry("kimi_vl_a3b"))
     assert engine_cls is ActorCriticExpertReplayTrainingEngine
     assert extra_kwargs["expert_replay_expected_layers"] == tuple(range(1, 27))
@@ -648,13 +557,12 @@ def test_select_engine_base_returns_the_combined_engine_for_gae_with_replay():
 def test_select_engine_base_keeps_single_arm_engines_for_gae_and_replay_alone():
     pytest.importorskip("torchtitan")
     from titaninfra.models.deepseek_v3 import model_registry
-    from titaninfra.rl import ExpertReplayConfig
     from titaninfra.rl.expert_replay.engine import ExpertReplayTrainingEngine
     from titaninfra.rl.services.actor_critic.engine import ActorCriticTrainingEngine
     from titaninfra.rl.services.trainer import _select_engine_base
 
     critic_cls, critic_kwargs = _select_engine_base(
-        _config(), model_registry("kimi_vl_a3b")
+        _native_config(), model_registry("kimi_vl_a3b")
     )
     assert critic_cls is ActorCriticTrainingEngine
     assert critic_kwargs == {}
@@ -680,7 +588,7 @@ def _trainable_replay_group(group_id: str, rewards=(1.0, 0.0), policy_version: i
     import base64
     import io
 
-    from titaninfra.rl.expert_replay import ExpertReplayConfig, decode_routed_experts
+    from titaninfra.rl.expert_replay import decode_routed_experts
 
     def artifact() -> object:
         payload = np.zeros((3, 27, 6), dtype=np.uint8)
@@ -729,7 +637,6 @@ def test_gae_with_replay_runs_the_combined_batcher_and_merges_separated_metrics(
     engine): both batcher markers, the pre-pass before the training forward,
     the GAE write-back on the combined microbatches, and the engine's
     separated value/train replay drain merged into the manifest."""
-    from titaninfra.rl import ExpertReplayConfig
     from titaninfra.rl.services.actor_critic.batcher import (
         ActorCriticExpertReplayBatcher,
     )
@@ -782,7 +689,6 @@ def test_gae_with_replay_mixed_artifact_presence_fails_before_the_version_advanc
     """Mixed per-turn artifact presence inside one rollout fails in the real
     bridge (all-or-none); a replay group mixed with a plain group fails in
     the combined batcher. Neither advances the version nor optim-steps."""
-    from titaninfra.rl import ExpertReplayConfig
 
     config = _config(
         train=_train(ckpt_subdir=str(tmp_path / "rl-ckpt")),
@@ -932,7 +838,7 @@ def test_initialize_routes_the_actor_critic_marker_to_the_batcher(monkeypatch, t
 
 def test_initialize_omits_the_actor_critic_marker_for_batch_mean(monkeypatch, tmp_path):
     fakes = _initialize(
-        _make_service(monkeypatch, tmp_path, config=_config(algorithm=_ppo_algorithm()))
+        _make_service(monkeypatch, tmp_path, config=_native_config(algorithm=_ppo_algorithm()))
     )
     assert "actor_critic" not in fakes.batcher_factory_calls[0]
 
@@ -1055,7 +961,7 @@ def test_gae_writeback_matches_the_hand_computed_oracle(monkeypatch, tmp_path):
 def test_gae_normalize_and_epsilon_come_from_the_ppo_config(monkeypatch, tmp_path):
     epsilon = 10.0  # far above any gae std: the floor must dominate
     algorithm = _gae_algorithm(normalize_advantage=True, advantage_epsilon=epsilon)
-    fakes = _initialize(_make_service(monkeypatch, tmp_path, config=_config(algorithm=algorithm)))
+    fakes = _initialize(_make_service(monkeypatch, tmp_path, config=_native_config(algorithm=algorithm)))
     groups = [_trainable_group("g0", rewards=(1.0, 0.0)), _trainable_group("g1", rewards=(1.0, 0.0))]
 
     _run(fakes.service.train_with_metrics(groups, expected_version=0))
@@ -1177,7 +1083,7 @@ def test_gae_requires_an_engine_exposing_forward_values(monkeypatch, tmp_path):
 def test_batch_mean_never_runs_the_value_prepass(monkeypatch, tmp_path):
     engine = _FakeActorCriticEngine()
     fakes = _initialize(
-        _make_service(monkeypatch, tmp_path, config=_config(algorithm=_ppo_algorithm()), engine=engine)
+        _make_service(monkeypatch, tmp_path, config=_native_config(algorithm=_ppo_algorithm()), engine=engine)
     )
     groups = [_trainable_group("g0"), _trainable_group("g1")]
 
@@ -1214,7 +1120,7 @@ def _packed_microbatch(*, num_samples: int = 1, reward: float = 1.0):
         dp_degree=1,
         pad_id=0,
         temperature=1.0,
-        register_rdma_microbatch=None,
+        num_topk_logprobs=0, replays_kept_sets=False,
     )
     return batcher._pack_training_samples(samples)
 
@@ -1284,7 +1190,7 @@ def test_writeback_rejects_gae_outputs_that_overflow_the_float32_packing(monkeyp
     cast, before any tensor is overwritten."""
     algorithm = _gae_algorithm(critic=_critic(gae_gamma=1.0, gae_lambda=1.0))
     fakes = _initialize(
-        _make_service(monkeypatch, tmp_path, config=_config(algorithm=algorithm))
+        _make_service(monkeypatch, tmp_path, config=_native_config(algorithm=algorithm))
     )
     service = fakes.service
     microbatch = _packed_microbatch()
@@ -1305,7 +1211,7 @@ def test_writeback_rejects_gae_outputs_that_overflow_the_float32_packing(monkeyp
 def test_explained_variance_is_none_when_returns_have_zero_variance(monkeypatch, tmp_path):
     algorithm = _gae_algorithm(critic=_critic(gae_gamma=0.0))
     fakes = _initialize(
-        _make_service(monkeypatch, tmp_path, config=_config(algorithm=algorithm))
+        _make_service(monkeypatch, tmp_path, config=_native_config(algorithm=algorithm))
     )
     # gamma=0 and zero rewards: every masked return is exactly 0.
     groups = [_trainable_group("g0", rewards=(0.0, 0.0)), _trainable_group("g1", rewards=(0.0, 0.0))]
@@ -1369,7 +1275,7 @@ def test_logprob_ulp_wraps_the_inner_loss_of_the_critic_chunked_wrapper(
     from titaninfra.rl.diagnostics.loss_observer import LogprobULPObserver
     from titaninfra.rl.services.actor_critic.engine import ActorCriticChunkedLossWrapper
 
-    config = _config(train=_train(ckpt_subdir=str(tmp_path / "rl-ckpt")))
+    config = _native_config(train=_train(ckpt_subdir=str(tmp_path / "rl-ckpt")))
     config = config.model_copy(
         update={"diagnostics": config.diagnostics.model_copy(update={"logprob_ulp": True})}
     )
@@ -1442,7 +1348,7 @@ def test_gae_step_persists_an_independently_readable_evidence_record(monkeypatch
         _make_service(
             monkeypatch,
             tmp_path,
-            config=_config(
+            config=_native_config(
                 train=_train(ckpt_subdir=str(tmp_path / "rl-ckpt")),
                 diagnostics=DiagnosticsConfig(record_gae_evidence=True),
             ),
@@ -1502,7 +1408,7 @@ def test_gae_evidence_is_absent_for_the_batch_mean_arm(monkeypatch, tmp_path):
     from pathlib import Path
 
     fakes = _initialize(
-        _make_service(monkeypatch, tmp_path, config=_config(algorithm=_ppo_algorithm()))
+        _make_service(monkeypatch, tmp_path, config=_native_config(algorithm=_ppo_algorithm()))
     )
     groups = [
         replace(group, advantages=(0.5, -0.5))
@@ -1540,7 +1446,7 @@ def test_gae_evidence_write_failure_is_loud_and_names_the_committed_version(monk
         _make_service(
             monkeypatch,
             tmp_path,
-            config=_config(diagnostics=DiagnosticsConfig(record_gae_evidence=True)),
+            config=_native_config(diagnostics=DiagnosticsConfig(record_gae_evidence=True)),
         )
     )
 
@@ -1569,7 +1475,7 @@ def test_gae_initialize_registers_the_rng_extra_state(monkeypatch, tmp_path):
 
 def test_batch_mean_initialize_keeps_the_legacy_extra_states(monkeypatch, tmp_path):
     fakes = _initialize(
-        _make_service(monkeypatch, tmp_path, config=_config(algorithm=_ppo_algorithm()))
+        _make_service(monkeypatch, tmp_path, config=_native_config(algorithm=_ppo_algorithm()))
     )
     assert set(fakes.engine.extra_states) == {"resume"}
 

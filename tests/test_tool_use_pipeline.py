@@ -600,7 +600,9 @@ class TestToolUseHFAlignmentQwen3:
         )
 
         hf_msgs, _ = normalize_to_hf_messages(messages, system=system)
-        hf_ids = self.tokenizer.apply_chat_template(
+        from tests.oracle._jinja_oracle._template_render import apply_chat_template_preserving_none
+        hf_ids = apply_chat_template_preserving_none(
+            self.tokenizer,
             hf_msgs,
             tools=tools,
             tokenize=True,
@@ -749,7 +751,9 @@ class TestToolUseHFAlignmentMultiTokenizer:
         # is the contract that bridges per-family tool_call argument conventions.
         adapter = get_adapter(template_name)
         hf_msgs, hf_tools = adapter.preprocess_messages(hf_msgs, tools)
-        hf_ids = self.tokenizer.apply_chat_template(
+        from tests.oracle._jinja_oracle._template_render import apply_chat_template_preserving_none
+        hf_ids = apply_chat_template_preserving_none(
+            self.tokenizer,
             hf_msgs,
             tools=hf_tools,
             tokenize=True,

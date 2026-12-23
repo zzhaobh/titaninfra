@@ -7,6 +7,7 @@ from pathlib import Path
 
 from titaninfra.config.data import ResolutionPolicy, StreamConfig
 from titaninfra.config.message_mask import MessageMaskConfig
+from titaninfra.data.budget import DEFAULT_RECORD_WINDOW_BYTES
 from titaninfra.data.grain_documents import process_window
 from titaninfra.data.grain_records import read
 from titaninfra.data.grain_sources import RawRow
@@ -24,7 +25,8 @@ def token_stats(
     stream_id=None,
     split=None,
     batch_size=32,
-    max_bytes=256 << 20,
+    max_bytes=DEFAULT_RECORD_WINDOW_BYTES,
+    image_budget_audit=None,
     **policy,
 ):
     """Use a native text processor or HF message tokenizer, as in GrainLoader."""
@@ -40,11 +42,22 @@ def token_stats(
         pack_strategy="full_sample" if data_type == "messages" else "hard_truncate",
         **policy,
     )
+    if image_budget_audit is not None and config.image_budget is None:
+        raise ValueError("image budget audit requires an explicit image budget")
     accepted = encoded = valid = longest = images = image_tokens = 0
     reasons = Counter()
     for batch in records.batches(batch_size, max_bytes=max_bytes):
-        rows = [RawRow(r.source_id, r.ordinal, r.payload, frozenset(r.payload)) for r in batch]
-        for outcome in process_window(rows, config, tokenizer, seq_len=seq_len, epoch=0, start_ordinal=rows[0].index):
+        source_format = records.format if records._manifest is None else None
+        rows = [RawRow(r.source_id, r.ordinal, r.payload, frozenset(r.payload), source_format) for r in batch]
+        for outcome in process_window(
+            rows,
+            config,
+            tokenizer,
+            seq_len=seq_len,
+            epoch=0,
+            start_ordinal=rows[0].index,
+            image_budget_audit=image_budget_audit,
+        ):
             if outcome.reason:
                 reasons[outcome.reason] += 1
                 continue
@@ -98,10 +111,12 @@ def main():
     parser.add_argument("--seq-len", required=True, type=int)
     parser.add_argument("--data-type", choices=["text", "messages"], default="text")
     parser.add_argument("--vision", action="store_true", help="use Mini vision-sft resolution for messages")
+    parser.add_argument("--image-budget", help="Mini image budget JSON object, requires --vision")
+    parser.add_argument("--image-budget-audit", type=Path, help="new JSONL of accepted image document decisions")
     parser.add_argument("--stream-id")
     parser.add_argument("--split")
     parser.add_argument("--batch-size", type=int, default=32)
-    parser.add_argument("--max-bytes", type=int, default=256 << 20)
+    parser.add_argument("--max-bytes", type=int, default=DEFAULT_RECORD_WINDOW_BYTES)
     parser.add_argument("--no-bos-eos", action="store_true")
     parser.add_argument("--sft-mask-mode", choices=["manual", "auto"])
     parser.add_argument("--thinking-scale", type=float)
@@ -122,6 +137,19 @@ def main():
         if not mini or not messages:
             parser.error("--vision requires --family inkling2_loop --data-type messages")
         args["resolution_policy"] = ResolutionPolicy(min_pixels=1)
+    raw_budget = args.pop("image_budget")
+    audit_path = args.pop("image_budget_audit")
+    if raw_budget is not None:
+        if "resolution_policy" not in args:
+            parser.error("--image-budget requires --vision")
+        from titaninfra.data.multimodal.inkling2_image_budget import Inkling2ImageBudgetConfig
+
+        try:
+            args["image_budget"] = Inkling2ImageBudgetConfig.model_validate_json(raw_budget)
+        except ValueError as exc:
+            parser.error(f"invalid --image-budget: {exc}")
+    elif audit_path is not None:
+        parser.error("--image-budget-audit requires --image-budget")
     raw_mask = args.pop("message_mask")
     if raw_mask is not None:
         if not messages:
@@ -154,7 +182,9 @@ def main():
                 parser.error(f"missing tokenizer asset {name}")
         try:
             processor = Processor(str(root), True, args["family"])()
-            validate_mini_tokenizer(processor)
+            from titaninfra.recipes.action.assets import read_override
+
+            validate_mini_tokenizer(processor, override=read_override(root, args["family"]))
             if not messages:
                 processor = MiniText(str(root))
         except ValueError as exc:
@@ -179,7 +209,16 @@ def main():
             processor = AutoFallbackTokenizer(tokenizer_path=str(root))
             if not no_markers and (processor.bos_id is None or processor.eos_id is None):
                 parser.error("requested missing BOS/EOS")
-    print(json.dumps(token_stats(tokenizer=processor, **args), allow_nan=False))
+    if audit_path is None:
+        report = token_stats(tokenizer=processor, **args)
+    else:
+        with audit_path.open("x", encoding="utf-8") as audit_file:
+
+            def record_image_budget(row):
+                audit_file.write(json.dumps(row, allow_nan=False) + "\n")
+
+            report = token_stats(tokenizer=processor, image_budget_audit=record_image_budget, **args)
+    print(json.dumps(report, allow_nan=False))
 
 
 if __name__ == "__main__":

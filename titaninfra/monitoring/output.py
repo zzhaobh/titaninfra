@@ -78,9 +78,10 @@ class RunOutput:
             if config.enabled:
                 from titaninfra.monitoring.resources import ResourceJournal
 
+                checkpoint_path = Path(train.dump_folder) / train.ckpt_subdir if inferred_task == "rl" else None
                 self.monitor = ResourceJournal(self.paths.attempt_root, role=role, rank=self.rank,
                                                identity=self.identity, interval=config.interval_seconds,
-                                               capacity=config.queue_capacity)
+                                               capacity=config.queue_capacity, checkpoint_path=checkpoint_path)
                 self.stack.callback(self.monitor.close)
                 self.monitor.activate()
         except BaseException as error:

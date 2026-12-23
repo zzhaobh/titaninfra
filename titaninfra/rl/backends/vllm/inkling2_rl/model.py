@@ -2,9 +2,11 @@
 # Adapted for BF16 full fine-tuning from erictang000/SkyRL@inkling2-support and vLLM #73629 / #73114.
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Iterable
 from contextlib import contextmanager
+from pathlib import Path
 
 import torch
 from torch import nn
@@ -21,6 +23,8 @@ from vllm.models.inkling2.nvidia.attention import Inkling2Attention
 from vllm.models.inkling2.nvidia.loop import Inkling2LoopModel
 from vllm.models.inkling2.nvidia.model import Inkling2ForConditionalGeneration
 from vllm.models.inkling2.nvidia.ops.sconv import shift_rel_proj
+
+from titaninfra.rl.weights.inkling_hf import SOURCE_ENV, InputAudit, adapt_startup
 
 from .ops import (
     combine,
@@ -218,6 +222,25 @@ class Inkling2ForRL(Inkling2ForConditionalGeneration):
     def __init__(self, *, vllm_config, prefix: str = "") -> None:
         with _rollout_experts():
             super().__init__(vllm_config=vllm_config, prefix=prefix)
+        source = os.environ.get(SOURCE_ENV)
+        self._startup_hf = Path(source).resolve(strict=True) if source else None
+        self.titaninfra_hf_startup = None
+        if self._startup_hf is not None:
+            from titaninfra.rl.backends.vllm.digest_extension import verify_action_tokenizer_assets
+
+            config = vllm_config.model_config
+            tokenizer = Path(config.tokenizer).resolve(strict=True)
+            hf_config_path = Path(config.hf_config_path).resolve(strict=True)
+            if (
+                Path(config.model).resolve(strict=True) != self._startup_hf
+                or tokenizer != hf_config_path
+                or tokenizer == self._startup_hf
+                or vllm_config.quant_config is not None
+                or self.visual is None
+                or get_tensor_model_parallel_world_size() != 1
+            ):
+                raise ValueError("Action SFT startup requires a complete unquantized TP1 Mini with a tokenizer sidecar")
+            verify_action_tokenizer_assets(self._startup_hf, tokenizer)
         for module in self.modules():
             if isinstance(module, Inkling2Attention):
                 _make_reloadable(module)
@@ -248,11 +271,16 @@ class Inkling2ForRL(Inkling2ForConditionalGeneration):
             raise ValueError(f"Packed expert weights without all their scales: {sorted(pending)}")
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        audit = None
+        if self._startup_hf is not None and self.titaninfra_hf_startup is None:
+            audit = InputAudit(self._startup_hf)
+            weights = adapt_startup(weights, audit)
         params = dict(self.named_parameters())
         num_layers = self.text_config.num_hidden_layers
         layer_limits = {"layers": num_layers, "attn_queries": num_layers - 1, "mlp_queries": num_layers}
         loaded: set[str] = set()
         visual_weights = []
+        loaded_shards = set()
         for name, weight in self._dequantized_experts(weights):
             if name.startswith("model.visual."):
                 if self.visual is not None:
@@ -273,7 +301,7 @@ class Inkling2ForRL(Inkling2ForConditionalGeneration):
                 m = _LAYER_INDEX_RE.search(name)
                 if m and int(m[2]) >= layer_limits[m[1]]:
                     continue
-                raise ValueError(f'Unexpected checkpoint tensor: {name}')
+                raise ValueError(f"Unexpected checkpoint tensor: {name}")
             param = params[name]
             if isinstance(weight, _LocalExperts):
                 param.data.copy_(weight.local)
@@ -294,9 +322,18 @@ class Inkling2ForRL(Inkling2ForConditionalGeneration):
                 loader(param, weight)
             else:
                 loader(param, weight, shard_id)
+                loaded_shards.add((name, shard_id))
             loaded.add(name)
         if self.visual is not None and visual_weights:
             loaded |= {f"visual.{n}" for n in self.visual.load_weights(visual_weights)}
+        if audit is not None:
+            if missing := params.keys() - loaded:
+                raise ValueError(f"Inkling Action SFT load is missing resident tensor: {min(missing)}")
+            for name, shard_id in loaded_shards:
+                expected = {index for prefix, index in self._shards.values() if prefix in name}
+                if any((name, index) not in loaded_shards for index in expected):
+                    raise ValueError(f"Inkling Action SFT load is missing a fused slice: {name}/{shard_id}")
+            self.titaninfra_hf_startup = {**audit.finish(), "resident_parameters": len(loaded)}
         self._zero_alignment_shards(loaded)
         self._refresh_derived(loaded)
         return loaded

@@ -27,7 +27,7 @@ from typing import Any, Protocol
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from titaninfra.config.message_mask import MessageMaskConfig
-from titaninfra.data.schema import HistoryPolicy, ToolResultBlock, ToolUseBlock
+from titaninfra.data.schema import ActionBlock, HistoryPolicy, ToolResultBlock, ToolUseBlock
 from titaninfra.data.sft.history import Summarizer, require_history, summary_style
 from titaninfra.monitoring.resources import observe_event, observed, phase
 from titaninfra.rl.agent.compaction import compact
@@ -37,9 +37,13 @@ from titaninfra.rl.agent.policy_compactor import CompactionConfig, compact_with_
 from titaninfra.rl.agent.trajectory import require_current_turn, validate_completion_versions, version_counts
 from titaninfra.rl.environments.function import (
     _coerce_reward,
+    _infra_error,
     _infra_failure,
+    _repetition_reward,
     _status_for_completion,
 )
+from titaninfra.rl.errors import RolloutPolicyError
+from titaninfra.rl.repetition import RepetitionDetectionConfig
 from titaninfra.rl.types import (
     BridgeAction,
     Completion,
@@ -65,7 +69,7 @@ logger = logging.getLogger(__name__)
 
 Message = Mapping[str, Any]
 GenerateIdsFn = Callable[..., Awaitable[Completion]]
-RewardFn = Callable[[Sample, Completion], float | RubricOutput]
+RewardFn = Callable[[Sample, Completion], float | RubricOutput | Awaitable[float | RubricOutput]]
 
 
 class ToolCallError(Exception):
@@ -92,12 +96,15 @@ class EnvStep:
     done: bool = False
     status: RolloutStatus | str | None = None
     user_query: bool | None = None
+    infra_error: str | None = dataclasses.field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "messages", tuple(self.messages))
         status = self.status
         if isinstance(status, str):
             status = RolloutStatus(status)
+        if status is RolloutStatus.REPETITION:
+            raise ValueError("only generation can report a repetition stop")
         object.__setattr__(self, "status", status)
 
 
@@ -127,6 +134,7 @@ class MessageRolloutConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    repetition_detection: RepetitionDetectionConfig | None = Field(default=None, exclude_if=lambda value: value is None)
     message_mask: MessageMaskConfig | None = None
     require_session_score: bool = False
     max_turns: int = Field(default=2, strict=True, ge=1, le=8)
@@ -215,7 +223,7 @@ class LocalToolEnv:
                 return EnvStep(done=True, status=RolloutStatus.ERROR_PARSE)
             results = await asyncio.gather(*(self._call(c) for c in calls), return_exceptions=True)
             messages = []
-            failed = False
+            failure = None
             for call, result in zip(calls, results, strict=True):
                 if call.name != self._tool_name or not isinstance(call.input, Mapping):
                     self._event("schema")
@@ -224,14 +232,19 @@ class LocalToolEnv:
                 if isinstance(result, asyncio.CancelledError):
                     raise result
                 if isinstance(result, BaseException):
-                    logger.error('tool infrastructure error: %s', call.id, exc_info=result)
+                    reason = _infra_error(result)
+                    logger.error("tool infrastructure failure (%s)", reason)
+                    failure = failure or reason
                     result = ToolResultBlock(call.id, 'tool infrastructure error', is_error=True)
-                    failed = True
                 messages.append({'role': 'tool', 'tool_call_id': call.id, 'blocks': [result]})
             # Keep the user-role observation for renderers that require a user-ending prompt.
             messages.append({'role': 'user', 'content': self._observation_prefix})
             return EnvStep(
-                tuple(messages), user_query=False, done=failed, status=RolloutStatus.ERROR_INFRA if failed else None
+                tuple(messages),
+                user_query=False,
+                done=failure is not None,
+                status=RolloutStatus.ERROR_INFRA if failure is not None else None,
+                infra_error=failure,
             )
 
         try:
@@ -315,12 +328,15 @@ def _terminal_rollout(
     policy_version: int,
     status: RolloutStatus,
     turns: Sequence[Turn],
+    *,
+    infra_error: str | None = None,
 ) -> Rollout:
     return Rollout(
         sample_id=sample.sample_id,
         policy_version=policy_version,
         status=status,
         turns=tuple(turns),
+        infra_error=infra_error,
     )
 
 
@@ -344,9 +360,8 @@ async def run_message_rollout(
     Generation and environment work share ``timeout_seconds``; reward evaluation
     follows the existing function-environment convention and runs outside that
     budget. Rubric exceptions and external cancellation propagate unchanged.
-    Every trainable policy outcome, including parse errors and truncations, is
-    scored by the supplied rubric. Infrastructure, unknown and prompt-budget
-    failures carry no reward.
+    Detector stops use their fixed reward without invoking task scorers.
+    Infrastructure, unknown and prompt-budget failures carry no reward.
     """
 
     ledger = None
@@ -363,7 +378,16 @@ async def run_message_rollout(
             await environment.close()
             if version != policy_version:
                 ledger.exclude(request_id_prefix, 'policy version changed')
-                return _infra_failure(sample, policy_version)
+                return _infra_failure(sample, policy_version, "turn ledger policy version changed")
+            if cached.status is RolloutStatus.REPETITION:
+                detector = config.repetition_detection
+                if (
+                    detector is None
+                    or not cached.turns
+                    or _status_for_completion(cached.turns[-1].completion, detector) is not RolloutStatus.REPETITION
+                    or cached.reward != _repetition_reward(detector)
+                ):
+                    raise ValueError("cached repetition evidence disagrees with rollout.repetition_detection")
             if config.partial_rollout.mixed_version_policy == 'latest_only' and cached.status.is_trainable:
                 return MessageRollout(cached.sample_id, version, cached.status, cached.turns, cached.reward,
                                       partial_rollout=config.partial_rollout)
@@ -381,7 +405,7 @@ async def run_message_rollout(
             resume = getattr(environment, 'resume_turn', None)
             if resume is None:
                 ledger.exclude(request_id_prefix, 'environment cannot restore without replay')
-                return _infra_failure(sample, policy_version)
+                return _infra_failure(sample, policy_version, "environment cannot restore without replay")
             messages = tuple(boundary['messages'])
             await resume(sample, messages, len(previous))
             prompt_ids = tuple(boundary['prompt_ids'])
@@ -468,14 +492,17 @@ async def run_message_rollout(
             if event and (completion.cached_tokens or completion.cache_salt not in (None, salt)):
                 raise ValueError('compaction cache boundary violated')
             if config.partial_rollout.mixed_version_policy == "latest_only":
-                validate_completion_versions(completion)
+                try:
+                    validate_completion_versions(completion)
+                except ValueError as exc:
+                    raise RolloutPolicyError(str(exc)) from exc
                 if completion.policy_version > policy_version:
-                    raise ValueError("completion exceeds rollout policy_version")
+                    raise RolloutPolicyError("completion exceeds rollout policy_version")
             elif completion.policy_version != policy_version:
                 if config.partial_rollout.mixed_version_policy == "audit":
                     counts = version_counts((*turns, Turn(completion)), config.partial_rollout)
                     logger.error("agent/1 request=%s sampled_tokens_by_version=%s", request_id_prefix, counts)
-                raise ValueError(
+                raise RolloutPolicyError(
                     "policy_version mismatch: requested "
                     f"{policy_version}, completion has {completion.policy_version}"
                 )
@@ -490,12 +517,13 @@ async def run_message_rollout(
                     images=prompt_images,
                 )
             )
-            if completion.finish_reason != "stop":
+            status = _status_for_completion(completion, config.repetition_detection)
+            if status is not RolloutStatus.COMPLETED:
                 return _terminal_rollout(
-                    sample,
-                    policy_version,
-                    _status_for_completion(completion),
-                    turns,
+                    sample, policy_version, status, turns,
+                    infra_error=(
+                        "invalid generation finish or stop reason" if status is RolloutStatus.ERROR_INFRA else None
+                    ),
                 )
 
             parsed = renderer.parse_completion(
@@ -507,21 +535,16 @@ async def run_message_rollout(
                 "content": parsed.content,
             }
             blocks = getattr(getattr(parsed, 'message', None), 'blocks', ())
-            if any(isinstance(b, ToolUseBlock) for b in blocks):
+            if any(isinstance(b, (ActionBlock, ToolUseBlock)) for b in blocks):
                 assistant_message['blocks'] = list(blocks)
             try:
                 with phase("env.step", turn_index=turn_index):
                     step = await environment.step(assistant_message)
-            except ValueError:
-                logger.exception(
-                    "environment transition failed (sample_id=%s)",
-                    sample.sample_id,
-                )
+            except ValueError as exc:
+                reason = f"environment transition failed ({_infra_error(exc)})"
+                logger.error("%s for sample %s", reason, sample.sample_id)
                 return _terminal_rollout(
-                    sample,
-                    policy_version,
-                    RolloutStatus.ERROR_INFRA,
-                    turns,
+                    sample, policy_version, RolloutStatus.ERROR_INFRA, turns, infra_error=reason,
                 )
             if not isinstance(step, EnvStep):
                 raise TypeError("environment.step must return EnvStep")
@@ -540,6 +563,7 @@ async def run_message_rollout(
                     policy_version,
                     step.status or RolloutStatus.COMPLETED,
                     turns,
+                    infra_error=step.infra_error,
                 )
             if turn_index + 1 >= config.max_turns:
                 return _terminal_rollout(
@@ -558,23 +582,16 @@ async def run_message_rollout(
                     **({"previous_images": prompt_images} if prompt_images else {}),
                     **({"history": history} if history else {}),
                 )
-            except ValueError:
-                logger.exception(
-                    "environment produced an invalid next-turn prompt (sample_id=%s)",
-                    sample.sample_id,
-                )
+            except ValueError as exc:
+                reason = f"invalid next-turn prompt ({_infra_error(exc)})"
+                logger.error("%s for sample %s", reason, sample.sample_id)
                 return _terminal_rollout(
-                    sample,
-                    policy_version,
-                    RolloutStatus.ERROR_INFRA,
-                    turns,
+                    sample, policy_version, RolloutStatus.ERROR_INFRA, turns, infra_error=reason,
                 )
             if bridged.action is not BridgeAction.EXTEND:
                 return _terminal_rollout(
-                    sample,
-                    policy_version,
-                    RolloutStatus.ERROR_INFRA,
-                    turns,
+                    sample, policy_version, RolloutStatus.ERROR_INFRA, turns,
+                    infra_error="next-turn prompt did not extend the previous prompt",
                 )
             if bridged.prompt is None:
                 raise RuntimeError("EXTEND bridge returned no prompt")
@@ -620,6 +637,9 @@ async def run_message_rollout(
     async def execute() -> Rollout:
         try:
             result = await interact()
+            if result.status is RolloutStatus.REPETITION:
+                assert config.repetition_detection is not None
+                return dataclasses.replace(result, reward=_repetition_reward(config.repetition_detection))
             if not result.status.is_trainable:
                 return result
             hook = getattr(environment, 'score_session', None)
@@ -631,7 +651,9 @@ async def run_message_rollout(
                     or receipt.turn_count != len(result.turns) or not receipt.state_digest
                     or not math.isfinite(receipt.score)):
                 logger.error('invalid session score for %s', request_id_prefix)
-                return dataclasses.replace(result, status=RolloutStatus.ERROR_INFRA)
+                return dataclasses.replace(
+                    result, status=RolloutStatus.ERROR_INFRA, infra_error="invalid session score receipt",
+                )
             return dataclasses.replace(result, environment_score=receipt, reward=RubricOutput(receipt.score))
         finally:
             with phase("env.close"):
@@ -662,28 +684,31 @@ async def run_message_rollout(
                       elapsed_seconds=time.monotonic() - started, status="timeout", unsynchronized=True)
         if ledger:
             ledger.exclude(request_id_prefix, 'timeout')
-        return _infra_failure(sample, policy_version)
+        scope = "inner operation" if inner_timeout else "message rollout budget"
+        return _infra_failure(sample, policy_version, f"TimeoutError ({scope})")
     except (ValueError, sqlite3.Error):
         raise
     except asyncio.CancelledError:
         raise
-    except Exception:
-        logger.exception(
-            "message rollout hit an infra error (sample_id=%s)",
-            sample.sample_id,
-        )
+    except Exception as exc:
+        reason = _infra_error(exc)
+        logger.error("message rollout infrastructure failure for sample %s (%s)", sample.sample_id, reason)
         if ledger:
-            ledger.exclude(request_id_prefix, 'infrastructure error')
-        return _infra_failure(sample, policy_version)
+            ledger.exclude(request_id_prefix, reason)
+        return _infra_failure(sample, policy_version, reason)
 
     if ledger and not rollout.status.is_trainable:
         ledger.exclude(request_id_prefix, rollout.status.value, rollout.status)
         return rollout
     if rollout.turns and config.partial_rollout.mixed_version_policy == "latest_only":
-        require_current_turn(rollout.turns[-1].completion, policy_version)
+        try:
+            require_current_turn(rollout.turns[-1].completion, policy_version)
+        except ValueError as exc:
+            raise RolloutPolicyError(str(exc)) from exc
         rollout = MessageRollout(
             rollout.sample_id, policy_version, rollout.status, rollout.turns, rollout.reward,
             environment_score=rollout.environment_score,
+            infra_error=rollout.infra_error,
             partial_rollout=config.partial_rollout,
         )
     if rollout.turns and (config.compaction or config.partial_rollout.mixed_version_policy == "audit"):
@@ -695,12 +720,14 @@ async def run_message_rollout(
                 raise ValueError("missing trajectory segments")
     if (
         reward_fn is not None
+        and rollout.status is not RolloutStatus.REPETITION
         and rollout.environment_score is None
         and rollout.turns
         and rollout.status.is_trainable
     ):
         with phase("reward"):
-            reward = _coerce_reward(reward_fn(sample, rollout.turns[-1].completion))
+            value = reward_fn(sample, rollout.turns[-1].completion)
+            reward = _coerce_reward(await value if inspect.isawaitable(value) else value)
         rollout = dataclasses.replace(rollout, reward=reward)
     from titaninfra.rl.message_mask import apply_message_mask
 

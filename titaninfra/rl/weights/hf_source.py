@@ -2,7 +2,7 @@
 
 ``KimiHFWeightSource`` adapts a sharded TitanInfra/TorchTitan training model
 into the trainer-side ``WeightSource`` shape consumed by the native vLLM
-0.33.1 dense ``nccl`` weight-transfer engine
+0.35 dense ``nccl`` weight-transfer engine
 (``WeightTransferTrainerFactory.trainer_init(..., source=...)``), without
 importing vLLM: the records duck-type ``ParamMeta`` and the iteration
 contract matches ``WeightSource.iter_full`` (metadata cached, identical on
@@ -113,8 +113,8 @@ class ExportReport:
 class HFWeightMeta:
     """One exported parameter: HF name, wire dtype, full HF shape, owners.
 
-    Attribute-compatible with vLLM 0.33.1 ``ParamMeta`` (``name``,
-    ``dtype``, ``shape``, ``owners``); the NCCL trainer engine only reads
+    Attribute-compatible with vLLM 0.35 ``ParamMeta`` (``name``,
+    ``dtype``, ``shape``, ``owners``); the supported TitanInfra fanout reads
     those attributes and requires ``owners`` to be ``None`` (every rank) or
     to start at rank 0 (single sender).
     """
@@ -140,7 +140,7 @@ class HFWeightMeta:
             owners = tuple(owners)
             if (
                 not owners
-                or any(not isinstance(rank, int) or rank < 0 for rank in owners)
+                or any(type(rank) is not int or rank < 0 for rank in owners)
                 or len(set(owners)) != len(owners)
             ):
                 raise ValueError(
@@ -160,6 +160,7 @@ class _Component:
     hf_keys: list[str] = field(default_factory=list)
     trainable_hf_keys: list[str] = field(default_factory=list)
     shapes: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    dtypes: dict[str, torch.dtype] = field(default_factory=dict)
     owners: tuple[int, ...] | None = None
 
 
@@ -195,6 +196,56 @@ def _materialize_full(value: Any) -> Any:
     return full_tensor() if callable(full_tensor) else value
 
 
+def _materialize_component(values: dict[str, Any]) -> dict[str, Any]:
+    """Gather a whole component's shards in one coalesced communication.
+
+    Every parameter of a component is gathered with its own collective, so
+    a model with thousands of parameters pays thousands of round trips. The
+    coalescing manager merges the collectives of one component into a single
+    transfer, which is the difference between a publish that takes seconds
+    and one that takes half an hour.
+    """
+    import torch.distributed as dist
+
+    if not values:
+        return {}
+    # The gather is a collective, so every rank has to make the same
+    # collectives in the same order. Under FSDP a parameter can be a plain
+    # tensor on the rank that owns it and a shard on the others, so gathering
+    # only the sharded ones gives the ranks different numbers of
+    # collectives and the publish hangs waiting for a transfer that one rank
+    # never starts. Gather every parameter of the component and let the
+    # plain ones pass through.
+    gathered: dict[str, Any] = {}
+    coalesced = dist.is_available() and dist.is_initialized()
+    if coalesced:
+        with dist._coalescing_manager():
+            for key, value in values.items():
+                full_tensor = getattr(value, "full_tensor", None)
+                gathered[key] = full_tensor() if callable(full_tensor) else value
+    else:
+        for key, value in values.items():
+            full_tensor = getattr(value, "full_tensor", None)
+            gathered[key] = full_tensor() if callable(full_tensor) else value
+    return gathered
+
+
+def hf_export_input_dtypes(state_dict, model_parts, transfer_dtype):
+    """Apply the cold HF export's dtype rule without allocating model weights."""
+    from torchtitan.components.checkpointer import export_state_dict
+    from torchtitan.components.checkpointer.utils import canonical_fqn
+
+    prototypes = {name: torch.empty((), device="meta", dtype=value.dtype) for name, value in state_dict.items()}
+    exported = export_state_dict(prototypes, dtype=transfer_dtype, model_parts=model_parts)
+    # convert.to_hf retains all persistent buffers after casting parameters.
+    for model_part in model_parts:
+        for name, _ in model_part.named_buffers():
+            canonical = canonical_fqn(name)
+            if canonical in prototypes:
+                exported[canonical] = prototypes[canonical]
+    return {name: value.dtype for name, value in exported.items()}
+
+
 class KimiHFWeightSource:
     """Streaming HF weight source over a sharded training model.
 
@@ -203,7 +254,10 @@ class KimiHFWeightSource:
             ``torch.Tensor`` or DTensor-like objects exposing ``shape``,
             ``dtype`` and ``full_tensor()``.
         adapter: TorchTitan ``StateDictAdapter`` (duck-typed ``to_hf``).
-        transfer_dtype: wire dtype every exported tensor is cast to.
+        transfer_dtype: default wire dtype.
+        export_input_dtypes: optional complete HF export dtype map before
+            adaptation. The adapter's output metadata determines which
+            components retain FP32 on the wire.
         scope: explicit :class:`ExportScope` (trainable/frozen/revision).
         expected_hf_keys: full HF key universe at the pinned revision.
         ulp_sample_size: per-tensor element budget for ULP publish monitoring
@@ -224,26 +278,27 @@ class KimiHFWeightSource:
         scope: ExportScope,
         expected_hf_keys: tuple[str, ...] | list[str],
         ulp_sample_size: int = 1024,
+        export_input_dtypes: Mapping[str, torch.dtype] | None = None,
     ) -> None:
         if not isinstance(transfer_dtype, torch.dtype):
-            raise ValueError(
-                f"transfer_dtype must be a torch.dtype, got {transfer_dtype!r}"
-            )
+            raise ValueError(f"transfer_dtype must be a torch.dtype, got {transfer_dtype!r}")
         if not isinstance(scope, ExportScope):
             raise ValueError(f"scope must be an ExportScope, got {scope!r}")
         self._state_dict = dict(state_dict)
         self._adapter = adapter
         self._transfer_dtype = transfer_dtype
+        if export_input_dtypes is not None and (
+            set(export_input_dtypes) != self._state_dict.keys()
+            or set(export_input_dtypes.values()) - {transfer_dtype, torch.float32}
+        ):
+            raise ValueError("HF export dtype plan must cover every source key with the wire dtype or FP32")
+        self._export_input_dtypes = None if export_input_dtypes is None else dict(export_input_dtypes)
         self.scope = scope
         self._expected = tuple(expected_hf_keys)
         if isinstance(ulp_sample_size, bool) or not isinstance(ulp_sample_size, int):
-            raise ValueError(
-                f"ulp_sample_size must be an integer, got {ulp_sample_size!r}"
-            )
+            raise ValueError(f"ulp_sample_size must be an integer, got {ulp_sample_size!r}")
         if ulp_sample_size <= 0:
-            raise ValueError(
-                f"ulp_sample_size must be strictly positive, got {ulp_sample_size!r}"
-            )
+            raise ValueError(f"ulp_sample_size must be strictly positive, got {ulp_sample_size!r}")
         # Bounded ULP monitoring of the bf16 publish (see ulp.py). Sampling
         # rides on the per-tensor publish pass; retained state between passes
         # is capped at ulp_sample_size master fp32 + served bf16 elements per
@@ -294,8 +349,9 @@ class KimiHFWeightSource:
             meta_inputs = {
                 key: torch.empty(
                     tuple(self._state_dict[key].shape),
-                    dtype=self._transfer_dtype,
+                    dtype=self._transfer_dtype if self._export_input_dtypes is None else self._export_input_dtypes[key],
                     device="meta",
+
                 )
                 for key in component.titan_keys
             }
@@ -303,15 +359,6 @@ class KimiHFWeightSource:
                 converted = self._convert(component_id, meta_inputs)
             finally:
                 meta_inputs.clear()
-
-            owners: list[int] = []
-            for key in component.titan_keys:
-                shard_owners = _owners_of(self._state_dict[key])
-                if shard_owners:
-                    for rank in shard_owners:
-                        if rank not in owners:
-                            owners.append(rank)
-            component.owners = tuple(owners) or None
 
             for hf_key, tensor in converted.items():
                 if not isinstance(hf_key, str) or not hf_key:
@@ -331,7 +378,12 @@ class KimiHFWeightSource:
                         f"{type(tensor).__name__}"
                     )
                 produced[hf_key] = component_id
-                if tensor.dtype != self._transfer_dtype:
+                valid_dtypes = (
+                    {self._transfer_dtype}
+                    if self._export_input_dtypes is None
+                    else {self._transfer_dtype, torch.float32}
+                )
+                if tensor.dtype not in valid_dtypes:
                     raise ValueError(
                         f"HF key {hf_key!r} has dtype {tensor.dtype} after "
                         f"conversion, expected transfer dtype "
@@ -339,11 +391,22 @@ class KimiHFWeightSource:
                     )
                 component.hf_keys.append(hf_key)
                 component.shapes[hf_key] = tuple(tensor.shape)
+                component.dtypes[hf_key] = tensor.dtype
             component.trainable_hf_keys = [
-                key
-                for key in component.hf_keys
-                if key.startswith(self.scope.trainable_prefixes)
+                key for key in component.hf_keys if key.startswith(self.scope.trainable_prefixes)
             ]
+            if component.trainable_hf_keys:
+                owners: list[int] = []
+                for key in component.titan_keys:
+                    shard_owners = _owners_of(self._state_dict[key])
+                    if shard_owners:
+                        if shard_owners[0] != 0:
+                            raise ValueError(f"{key!r} owners {shard_owners} do not start at rank 0")
+                        for rank in shard_owners:
+                            if rank not in owners:
+                                owners.append(rank)
+                component.owners = tuple(owners) or None
+
             plan.append(component)
         return plan
 
@@ -421,25 +484,34 @@ class KimiHFWeightSource:
                 "KimiHFWeightSource export scope does not close over the model "
                 "(- " + "; ".join(details)
             )
-        metas = [
+        return [
             HFWeightMeta(
                 name=key,
-                dtype=self._transfer_dtype,
+                dtype=component.dtypes[key],
                 shape=component.shapes[key],
                 owners=component.owners,
             )
             for component in self._plan
             for key in component.trainable_hf_keys
         ]
-        for meta in metas:
-            if meta.owners is not None and meta.owners[0] != 0:
-                raise ValueError(
-                    f"parameter {meta.name!r} owners {meta.owners} do not start "
-                    "at rank 0; the vLLM 0.33.1 nccl transfer has a single "
-                    "sender (rank 0), so every parameter's owners must start "
-                    "at rank 0 (or be unset)"
-                )
-        return metas
+
+    @cached_property
+    def collective_plan(self) -> tuple:
+        """Ordered component inputs, placements and output boundaries, without gathering."""
+        def describe(key: str) -> tuple:
+            value = self._state_dict[key]
+            mesh = getattr(value, "device_mesh", None)
+            return (
+                key, tuple(value.shape), str(value.dtype), _owners_of(value),
+                tuple(str(p) for p in getattr(value, "placements", ())),
+                tuple(mesh.mesh.shape) if mesh is not None else None,
+                callable(getattr(value, "full_tensor", None)),
+            )
+
+        return tuple(
+            (c.component_id, tuple(map(describe, c.titan_keys)), tuple(c.trainable_hf_keys))
+            for c in self._plan if c.trainable_hf_keys
+        )
 
     def owned_names(self, rank: int) -> list[str]:
         """Names ``rank`` owns, in metadata order (vLLM ``WeightSource``
@@ -451,7 +523,7 @@ class KimiHFWeightSource:
         ]
 
     def implements_iter_full(self) -> bool:
-        """vLLM 0.33.1 ``WeightSource`` protocol: full-tensor iteration mode.
+        """vLLM 0.35 ``WeightSource`` protocol: full-tensor iteration mode.
 
         Every engine checks at ``trainer_init`` that the source implements the
         mode it needs (``implements_iter_full`` / ``implements_iter_local`` in
@@ -461,7 +533,7 @@ class KimiHFWeightSource:
         return True
 
     def implements_iter_local(self) -> bool:
-        """vLLM 0.33.1 ``WeightSource`` protocol: this source never yields
+        """vLLM 0.35 ``WeightSource`` protocol: this source never yields
         rank-local shards (``iter_local`` is for sharded-RDT/M2N layouts)."""
         return False
 
@@ -516,10 +588,11 @@ class KimiHFWeightSource:
                     continue  # fully frozen component: not exported, no gather
                 gathered: dict[str, Any] = {}
                 try:
-                    for titan_key in component.titan_keys:
-                        gathered[titan_key] = _materialize_full(
-                            self._state_dict[titan_key]
-                        )
+                    sharded = {
+                        titan_key: self._state_dict[titan_key]
+                        for titan_key in component.titan_keys
+                    }
+                    gathered = _materialize_component(sharded)
                     converted = self._convert(component.component_id, gathered)
                 finally:
                     gathered.clear()
@@ -561,6 +634,14 @@ class KimiHFWeightSource:
                                 f"{meta.shape}"
                             )
                         master = tensor
+                        if (
+                            self._export_input_dtypes is not None
+                            and meta.dtype == torch.float32
+                            and tensor.dtype != meta.dtype
+                        ):
+                            raise ValueError(
+                                f"HF key {hf_key!r}: cannot recover FP32 export precision from {tensor.dtype}"
+                            )
                         if tensor.dtype != meta.dtype:
                             tensor = tensor.to(meta.dtype)
                         if observe:

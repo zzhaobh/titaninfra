@@ -32,7 +32,10 @@ class _Source:
             yield item.name, item.name.encode()
 
 
-def _engine(source, *, sender=True, packed=True):
+def _engine(source, *, sender=True, packed=True, device="cuda:0"):
+    group = None
+    if sender:
+        group = SimpleNamespace(broadcast=Mock(), device=device)
     return SimpleNamespace(
         source=source,
         client=Mock(),
@@ -40,7 +43,7 @@ def _engine(source, *, sender=True, packed=True):
         packed=packed,
         packed_buffer_size_bytes=2,
         packed_num_buffers=3,
-        model_update_group=Mock() if sender else None,
+        model_update_group=group,
         _sent_meta=None,
         _checked_iter=Mock(side_effect=lambda src, meta: src.iter_full()),
         _post_send_sync=Mock(),
@@ -99,14 +102,22 @@ def test_four_receivers_share_one_pass_and_version(producer, packed):
         engine.client = VLLMWeightSyncClientAdapter(client)
         engine.client.pending_weight_version = "17"
     send_weights_fanout(engines, source)
+    # The gather is a collective between the trainer ranks, so the receivers
+    # share one pass over the source.
     assert source.passes == 1
-    assert producer.call_count == int(packed)
+    # The packed producer allocates its buffers on the group's device. Every
+    # replica's trainer-side group lives on the trainer's own card, so one
+    # producer over the fan-out view packs once and broadcasts the same
+    # chunks to every group; the unpacked path sends every tensor to every
+    # group with one broadcast each and needs no packed producer at all.
+    assert producer.call_count == (1 if packed else 0)
     engines[0]._checked_iter.assert_called_once_with(source, source.metadata)
     chunks = [b"ca", b"bd"] if packed else [b"c", b"a", b"b", b"d"]
+    # The fan-out view forwards the stream argument to every group; the
+    # packed producer leaves it unset and relies on the current stream.
+    sends = [call(chunk, src=0, stream=None) for chunk in chunks]
     for i, (engine, client) in enumerate(zip(engines, clients, strict=True)):
-        assert engine.model_update_group.broadcast.call_args_list == [
-            call(chunk, src=0, stream=None) for chunk in chunks
-        ]
+        assert engine.model_update_group.broadcast.call_args_list == sends
         client.start_update.assert_called_once_with()
         client.update_weights.assert_called_once_with(
             {"names": list("cabd"), "dtype_names": ["uint8"] * 4, "shapes": [[1]] * 4}
@@ -114,6 +125,26 @@ def test_four_receivers_share_one_pass_and_version(producer, packed):
         client.finish_update.assert_called_once_with("17")
         assert engine.client.pending_weight_version is None
         assert engine._post_send_sync.call_count == int(i == 0)
+
+
+def test_packed_fallback_when_replica_groups_differ_in_device(producer):
+    """Groups on different cards cannot share one packed buffer."""
+    source = _Source()
+    engines = [
+        _engine(source, device="cuda:0"),
+        _engine(source, device="cuda:1"),
+    ]
+    send_weights_fanout(engines, source)
+    # One producer per replica group, and the source is still walked once.
+    assert producer.call_count == len(engines)
+    assert source.passes == 1
+    for engine in engines:
+        # The fallback hands the real group to the producer, so the stream
+        # argument is left unset.
+        assert engine.model_update_group.broadcast.call_args_list == [
+            call(b"ca", src=0),
+            call(b"bd", src=0),
+        ]
 
 
 def test_non_sender_only_gathers_and_syncs():
@@ -297,3 +328,109 @@ def test_direct_gathered_experts(producer):
         tensor = engine.model_update_group.broadcast.call_args.args[0]
         assert tensor.shape == meta.shape
         assert torch.equal(tensor.view(torch.uint8), original.flatten(1, 2).view(torch.uint8))
+
+
+def test_channel_plan_wrong_sender_does_not_contact_receivers(producer):
+    source = _Source()
+    engines = [_engine(source), _engine(source)]
+    for engine in engines:
+        engine.rank = 1
+    with pytest.raises(ValueError, match="sender"):
+        send_weights_fanout(engines, source)
+    assert source.passes == 0
+    for engine in engines:
+        assert not engine.client.mock_calls
+
+
+def test_channel_plan_second_finish_failure_invalidates_both_caches(producer):
+    source = _Source()
+    engines = [_engine(source), _engine(source)]
+    send_weights_fanout(engines, source)
+    finished = []
+
+    def fail_second_finish():
+        assert finished == [0]
+        raise RuntimeError("receiver two")
+
+    engines[0].client.finish_weight_update.side_effect = lambda: finished.append(0)
+    engines[1].client.finish_weight_update.side_effect = fail_second_finish
+    with pytest.raises(RuntimeError, match="receiver two"):
+        send_weights_fanout(engines, source)
+    assert all(engine._sent_meta is None for engine in engines)
+    assert engines[0]._post_send_sync.call_count == 1
+
+
+def test_channel_plan_unpacked_transfer_sends_contiguous_values(producer):
+    import torch
+
+    tensor = torch.arange(12).reshape(3, 4).T
+    meta = SimpleNamespace(name="transpose", dtype=tensor.dtype, shape=tensor.shape)
+    source = SimpleNamespace(metadata=[meta], iter_full=lambda: iter([(meta.name, tensor)]))
+    engines = [_engine(source, packed=False) for _ in range(2)]
+    send_weights_fanout(engines, source)
+    for engine in engines:
+        sent = engine.model_update_group.broadcast.call_args.args[0]
+        assert sent.is_contiguous()
+        assert torch.equal(sent, tensor)
+
+
+@pytest.mark.parametrize("count", [1, 2])
+@pytest.mark.parametrize("sender", [False, True])
+@pytest.mark.parametrize("failure", ["start", "early_update", "finish", None])
+def test_channel_failure_order(monkeypatch, producer, count, sender, failure):
+    """Both roles must agree before gathering and again before synchronizing."""
+    from concurrent.futures import Future
+
+    import torch.distributed as dist
+
+    from titaninfra.rl.weights import nccl_fanout
+
+    events = []
+    source = _Source()
+    original = source.iter_full
+
+    def gather():
+        events.append("gather")
+        yield from original()
+
+    source.iter_full = gather
+    engines = [_engine(source, sender=sender, packed=False) for _ in range(count)]
+    engines[0]._post_send_sync.side_effect = lambda: events.append("sync")
+    if sender:
+        if failure == "start":
+            engines[-1].client.start_weight_update.side_effect = RuntimeError("start")
+        elif failure == "early_update":
+            executor = Mock()
+            futures = [Future() for _ in engines]
+            futures[-1].set_exception(RuntimeError("early_update"))
+            executor.submit.side_effect = futures
+            monkeypatch.setattr(nccl_fanout, "ThreadPoolExecutor", Mock(return_value=executor))
+        elif failure == "finish":
+            engines[-1].client.finish_weight_update.side_effect = RuntimeError("finish")
+
+    def agreement(output, local_error):
+        events.append("agreement")
+        at_failure = (failure in ("start", "early_update") and source.passes == 0) or (
+            failure == "finish" and source.passes == 1
+        )
+        if sender:
+            assert bool(local_error) == at_failure
+        else:
+            assert local_error is None
+        output[:] = [f"RuntimeError: {failure}" if at_failure else None, None]
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 2)
+    monkeypatch.setattr(dist, "all_gather_object", agreement)
+    if failure:
+        with pytest.raises(RuntimeError, match=failure):
+            send_weights_fanout(engines, source)
+        assert all(e._sent_meta is None for e in engines)
+    else:
+        send_weights_fanout(engines, source)
+    expected = ["agreement"]
+    if failure not in ("start", "early_update"):
+        expected += ["gather", "agreement"]
+    if not failure:
+        expected.append("sync")
+    assert events == expected

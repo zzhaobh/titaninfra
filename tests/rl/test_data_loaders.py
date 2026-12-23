@@ -208,6 +208,34 @@ def test_squad_rejects_test_split():
         squad.SQuADDataset.Config(split="test")
 
 
+@pytest.mark.parametrize(
+    ("split", "rows"),
+    [("train", _SQUAD_TRAIN_ROWS), ("validation", _SQUAD_VALIDATION_ROWS)],
+)
+def test_squad_loads_requested_split_from_pinned_offline_snapshot(tmp_path, monkeypatch, split, rows):
+    datasets = pytest.importorskip("datasets")
+    hub_constants = pytest.importorskip("huggingface_hub.constants")
+    arrow = pytest.importorskip("pyarrow")
+    parquet = pytest.importorskip("pyarrow.parquet")
+    monkeypatch.setattr(hub_constants, "HF_HUB_CACHE", str(tmp_path))
+    monkeypatch.setattr(hub_constants, "HF_HUB_OFFLINE", True)
+    monkeypatch.setattr(datasets.config, "HF_DATASETS_OFFLINE", True)
+    monkeypatch.setattr(datasets.config, "HF_DATASETS_CACHE", tmp_path / "datasets")
+
+    data_dir = tmp_path / "datasets--rajpurkar--squad" / "snapshots" / SQUAD_MAIN_SHA / "plain_text"
+    data_dir.mkdir(parents=True)
+    for index, row in reversed(list(enumerate(rows))):
+        shard = data_dir / f"{split}-{index:05d}-of-{len(rows):05d}.parquet"
+        parquet.write_table(arrow.Table.from_pylist([row]), shard)
+
+    samples = list(squad.SQuADDataset.Config(split=split).build())
+    assert [sample.sample_id for sample in samples] == [row["id"] for row in rows]
+    assert [sample.metadata["references"] for sample in samples] == [row["answers"]["text"] for row in rows]
+    assert all(
+        sample.metadata["split"] == split and sample.metadata["revision"] == SQUAD_MAIN_SHA for sample in samples
+    )
+
+
 def test_squad_sample_builds_multi_reference_extractive_qa():
     row = _squad_row("Paris is the capital of France.", "What is the capital?", ["Paris", "City of Paris"], "sq-9")
     sample = squad.squad_sample(row)

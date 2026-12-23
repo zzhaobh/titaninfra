@@ -25,7 +25,10 @@ def append_segment(kind, length, scale):
     if ids is not None:
         from titaninfra.data.sft.segment import SegKind
 
-        mapping = {SegKind.CONTENT: 1, SegKind.THINKING: 2, SegKind.TOOL_CALL: 3, SegKind.STOP_MARKER: 4}
+        # Action payloads are text; keep the existing packed metric IDs stable.
+        mapping = {
+            SegKind.CONTENT: 1, SegKind.ACTION: 1, SegKind.THINKING: 2, SegKind.TOOL_CALL: 3, SegKind.STOP_MARKER: 4,
+        }
         code = mapping[kind] if scale else 0
         ids.extend(bytes([code]) * length)
 

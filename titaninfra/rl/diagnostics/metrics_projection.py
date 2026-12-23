@@ -10,7 +10,7 @@ W&B, TensorBoard or the filesystem.
 Documented mapping contract (stable metric keys, original names preserved
 through the explicit tables below):
 
-* ``train/*`` + ``critic/*`` (axis ``trainer/step``): the rank-combined
+* ``train/*``, ``critic/*`` and ``mtp/loss`` (axis ``trainer/step``): the rank-combined
   training manifest's known keys via :data:`TRAIN_SCALAR_MAP`;
   ``lr/<opt>[/<group>]`` keys map to ``train/lr/<opt>[/<group>]``.
   Prenormalized loss keys keep the combiner's existing cross-rank reduction;
@@ -27,7 +27,8 @@ through the explicit tables below):
   verbatim, and the raw rank arrays are preserved there faithfully. The
   sampled trainer-minus-generator logprob difference keeps its original
   estimator semantics (``train/logprob_diff_*``); it is not a reference KL
-  or a KL penalty.
+  or a KL penalty. The draft loss uses the already reduced training value
+  and requires observed draft supervision.
 * Complete ``diagnostics/logprob_ulp`` rank lists use a separate bounded
   ``train/*`` projection: summed counts, token-weighted means (including
   rank-local Kish ESS), maxima of extrema and rank p99s, and a pooled
@@ -36,8 +37,9 @@ through the explicit tables below):
   the diagnostic mean uses ``train/ulp_ratio_mean``.
 * ``reward/*``, ``admission/*``, ``rollout/*`` (axis ``rl/step_serial``):
   reward mean/std/scored/missing/zero-variance, admission closure, rollout
-  token/finish/truncation/policy-version evidence from the rollout summary,
-  plus the per-status histogram when the raw groups are attached.
+  token/finish/truncation/policy-version evidence and explicit rollout signal
+  denominators from the summary. Raw groups can also supply the per-status
+  histogram for earlier summaries.
 * ``eval/*`` (axis ``eval/policy_version``): evaluation summary, paired
   reward delta and bootstrap CI.
 
@@ -85,8 +87,10 @@ SYSTEM_AXIS = "system/sample_time"
 NAMESPACE_AXIS = {
     "train/": TRAINER_AXIS,
     "critic/": TRAINER_AXIS,
+    "mtp/": TRAINER_AXIS,
     "rl_block_tokens/": TRAINER_AXIS,
     "tools/": STEP_AXIS,
+    "thinking/": STEP_AXIS,
     "agent/": STEP_AXIS,
     "reward/": STEP_AXIS,
     "admission/": STEP_AXIS,
@@ -232,11 +236,38 @@ def _observation_count(rank: Mapping[str, Any]) -> int:
     return count
 
 
+def _pooled_ess_fraction(active, total):
+    """Combine rank weight moments without gathering actions or averaging local ESS.
+
+    For each rank S = count * mean(r), Q = S**2 / ESS. Rescale all
+    S by a common factor before squaring. Reject incomplete observations.
+    """
+    moments = []
+    for rank in active:
+        ratio = rank.get("importance_ratio") or {}
+        local = rank.get("ess") or {}
+        mean = _finite_or_none(ratio.get("mean"))
+        ess = _finite_or_none(local.get("ess"))
+        if (
+            ratio.get("nonfinite_count") != 0 or local.get("finite_only")
+            or mean is None or mean <= 0 or ess is None or not 1 <= ess <= rank["count"]
+        ):
+            return None
+        moments.append((rank["count"], mean, ess))
+    if not moments:
+        return None
+    scale = max(mean for _, mean, _ in moments)
+    masses = [(n * (mean / scale), ess) for n, mean, ess in moments]
+    weight = math.fsum(mass for mass, _ in masses)
+    squares = math.fsum(mass * mass / ess for mass, ess in masses)
+    return min(1.0, weight * weight / (total * squares))
+
+
 def logprob_ulp_scalars(ulp_manifests: list[Mapping[str, Any]]) -> dict[str, Any]:
     """Project complete rank lists, ignoring empty ranks in means and tails.
 
-    ``ess_mean`` weights rank-local ESS by token count. Global Kish ESS
-    requires weight sums and squared-weight sums absent from the manifest.
+    ``ess_mean`` is the legacy token-weighted mean of rank-local ESS.
+    Use ``logprob_ess_fraction`` for the pooled raw importance ratios.
     ``p99_max`` is the largest rank p99, never a pooled quantile.
 
     Absolute logprob differences around 1e-2 are normal across BF16 kernel graphs
@@ -278,18 +309,28 @@ def logprob_ulp_scalars(ulp_manifests: list[Mapping[str, Any]]) -> dict[str, Any
     project(active, "kl_k3_mean", "kl", "mean", "mean")
     project(active, "kl_k3_max", "kl", "max", "max")
     project(active, "logprob_abs_diff_mean", "abs_diff", "mean", "mean")
+    project(active, "logprob_abs_diff_max", "abs_diff", "max", "max")
+    project(active, "logprob_abs_diff_p99_max", "abs_diff", "p99", "max")
+    if active:
+        project(active, "logprob_over_0_1_count", "abs_diff", "over_0_1_count", "sum")
+        if "train/logprob_over_0_1_count" in out:
+            out["train/logprob_over_0_1_fraction"] = out["train/logprob_over_0_1_count"] / total
+    pooled = _pooled_ess_fraction(active, total)
+    if pooled is not None:
+        out["train/logprob_ess_fraction"] = pooled
     project(active, "ratio_mean", "importance_ratio", "mean", "mean")
     project(active, "ess_mean", "ess", "ess", "mean")
-    project(active, "tis_mean_weight", "tis_shadow", "mean_weight", "mean")
-    project(active, "tis_clip_fraction", "tis_shadow", "clip_fraction", "mean")
+    project(active, "tis_shadow_mean_weight", "tis_shadow", "mean_weight", "mean")
+    project(active, "tis_shadow_clip_fraction", "tis_shadow", "clip_fraction", "mean")
     project(active, "ulp_max", "ulp", "max", "max")
     project(active, "ulp_p99_max", "ulp", "p99", "max")
     project(active, "ratio_max", "importance_ratio", "max", "max")
     project(active, "ratio_p99_max", "importance_ratio", "p99", "max")
 
-    if any("sequence_skip_reason" in rank or not isinstance(rank.get("sequence"), Mapping) for rank in ulp_manifests):
+    sequence_ranks = active or ulp_manifests
+    if any("sequence_skip_reason" in rank or not isinstance(rank.get("sequence"), Mapping) for rank in sequence_ranks):
         return out
-    sequences = [rank["sequence"] for rank in ulp_manifests]
+    sequences = [rank["sequence"] for rank in sequence_ranks]
     n = sum(_observation_count(seq) for seq in sequences)
     out["train/seq_count"] = n
     project(sequences, "seq_geometric_rejected_count", "geometric_mask_shadow", "rejected_count", "sum")
@@ -303,7 +344,7 @@ def logprob_ulp_scalars(ulp_manifests: list[Mapping[str, Any]]) -> dict[str, Any
 
 
 def train_scalars(training_metrics: Mapping[str, Any]) -> dict[str, Any]:
-    """Project the rank-combined training manifest to ``train/*``/``critic/*``.
+    """Project rank-combined training, critic and supervised draft metrics.
 
     Nested ULP diagnostics use :func:`logprob_ulp_scalars`; flat keys use
     the documented scalar and scheduler mappings.
@@ -368,6 +409,12 @@ def train_scalars(training_metrics: Mapping[str, Any]) -> dict[str, Any]:
             nonfinite += 1
             continue
         scalars[exported] = aggregated
+    if "mtp/loss" in training_metrics:
+        from titaninfra.monitoring.mtp_loss import draft_loss_scalar
+
+        draft_loss = draft_loss_scalar(training_metrics)
+        if draft_loss is not None:
+            scalars["mtp/loss"] = draft_loss
     scalars[MISSING_COUNT_KEY] = missing
     scalars[NONFINITE_COUNT_KEY] = nonfinite
     return scalars
@@ -389,41 +436,121 @@ def reward_scalars(rollout_metrics: Mapping[str, Any]) -> dict[str, Any]:
     """
     rewards = rollout_metrics.get("rewards") or {}
     scalars: dict[str, Any] = {}
+    length = rollout_metrics.get("length_penalty") or {}
+    for name in (
+        "eligible_groups", "eligible_responses", "length_only_groups", "penalized_responses",
+        "raw_reward_mean", "training_reward_mean", "penalty_mean",
+    ):
+        if _finite_or_none(length.get(name)) is not None:
+            scalars[f"reward/length_penalty/{name}"] = length[name]
     if _finite_or_none(rewards.get("mean")) is not None:
         scalars["reward/mean"] = rewards["mean"]
     if _finite_or_none(rewards.get("std")) is not None:
         scalars["reward/std"] = rewards["std"]
     if rewards.get("zero_variance_groups") is not None:
         scalars["reward/zero_variance_groups"] = rewards["zero_variance_groups"]
-    per_group = rewards.get("per_group") or []
-    scored = sum(group.get("num_rewards", 0) for group in per_group)
-    scalars["reward/scored"] = scored
-    num_rollouts = rollout_metrics.get("num_rollouts")
-    if num_rollouts is not None:
-        scalars["reward/missing"] = num_rollouts - scored
+    group_evidence = rewards.get("per_group")
+    per_group = group_evidence or []
+    if group_evidence is not None:
+        scored = sum(group.get("num_rewards", 0) for group in per_group)
+        scalars["reward/scored"] = scored
+        num_rollouts = rollout_metrics.get("num_rollouts")
+        if num_rollouts is not None:
+            scalars["reward/missing"] = num_rollouts - scored
+            if num_rollouts:
+                scalars["reward/missing_ratio"] = (num_rollouts - scored) / num_rollouts
+    num_groups = rollout_metrics.get("num_groups")
+    zero_variance_groups = rewards.get("zero_variance_groups")
+    if zero_variance_groups is not None and num_groups:
+        scalars["reward/zero_variance_ratio"] = zero_variance_groups / num_groups
+    # Where the zero-variance groups sit: a group stuck at 0 is a reward that
+    # never fired (truncation, unclosed thinking, wrong answer), a group
+    # saturated at the top is a task that is already solved.
+    stuck = [
+        group["mean"]
+        for group in per_group
+        if group.get("num_rewards") and group.get("std") == 0.0
+        and _finite_or_none(group.get("mean")) is not None
+    ]
+    if stuck:
+        scalars["reward/zero_variance_mean_reward"] = sum(stuck) / len(stuck)
+    zero_reward_groups = sum(
+        1
+        for group in per_group
+        if group.get("num_rewards")
+        and group.get("rewards")
+        and all(value == 0.0 for value in group["rewards"])
+    )
+    if group_evidence is not None and num_groups:
+        scalars["reward/zero_reward_group_ratio"] = zero_reward_groups / num_groups
+    values = [value for group in per_group for value in (group.get("rewards") or [])]
+    if values:
+        scalars["reward/pass_rate"] = sum(1 for value in values if value > 0.0) / len(values)
+    signals = rollout_metrics.get("signals")
+    if signals is not None:
+        for field in (
+            "positive",
+            "score_eligible",
+            "scored_eligible",
+            "positive_eligible",
+            "multi_scored_groups",
+            "multi_scored_zero_variance_groups",
+            "answer_extraction_observed",
+            "answer_extracted",
+        ):
+            scalars[f"reward/{field}"] = signals[field]
+        scalars["reward/missing_eligible"] = signals["score_eligible"] - signals["scored_eligible"]
+        for numerator, denominator, ratio in (
+            ("scored_eligible", "score_eligible", "scored_eligible_ratio"),
+            ("positive_eligible", "scored_eligible", "positive_eligible_ratio"),
+            ("multi_scored_zero_variance_groups", "multi_scored_groups", "multi_scored_zero_variance_ratio"),
+            ("answer_extracted", "answer_extraction_observed", "answer_extracted_ratio"),
+        ):
+            if population := signals[denominator]:
+                scalars[f"reward/{ratio}"] = signals[numerator] / population
     return scalars
 
 
-def admission_scalars(*, accepted: int, excluded: int, pending: int) -> dict[str, int]:
-    """The step's admission closure (accepted/excluded/pending)."""
-    return {
+def admission_scalars(*, accepted: int, excluded: int, pending: int) -> dict[str, int | float]:
+    """The step's admission closure (accepted/excluded/pending) and ratios."""
+    scalars: dict[str, int | float] = {
         "admission/accepted": accepted,
         "admission/excluded": excluded,
         "admission/pending": pending,
     }
+    total = accepted + excluded + pending
+    if total:
+        scalars["admission/accepted_ratio"] = accepted / total
+        scalars["admission/excluded_ratio"] = excluded / total
+    return scalars
 
 
 def rollout_scalars(
-    rollout_metrics: Mapping[str, Any], *, status_counts: Mapping[str, int] | None
+    rollout_metrics: Mapping[str, Any],
+    *,
+    status_counts: Mapping[str, int] | None,
+    optimizer_updated: bool | None = None,
+    phase_seconds: Mapping[str, float] | None = None,
+    policy_age: int | None = None,
 ) -> dict[str, int | float]:
     """Rollout token/finish/truncation/policy-version evidence.
 
-    ``status_counts`` (the per-``RolloutStatus`` histogram) is available only
-    when the raw groups were attached; ``None`` omits the histogram rather
-    than fabricating zeros. Empty token statistics (no turns) are omitted.
+    Statuses come from the summary when raw groups were not attached.
+    Earlier summaries may lack that histogram. Empty token statistics are
+    omitted. Turn lengths and trajectory lengths use their respective
+    observation counts.
     """
     scalars: dict[str, int | float] = {}
-    scalars.update(rollout_metrics.get("block_metrics", {}))
+    scalars.update(
+        {
+            key: value
+            for key, value in (rollout_metrics.get("block_metrics") or {}).items()
+            if _finite_or_none(value) is not None
+        }
+    )
+    num_rollouts = rollout_metrics.get("num_rollouts")
+    for reason, count in rollout_metrics.get("excluded_by_reason", {}).items():
+        scalars[f"admission/excluded_{reason}"] = count
     for source, exported in (("num_groups", "rollout/num_groups"), ("num_rollouts", "rollout/num_rollouts")):
         value = rollout_metrics.get(source)
         if value is not None:
@@ -433,10 +560,21 @@ def rollout_scalars(
         ("min", "rollout/response_tokens_min"),
         ("max", "rollout/response_tokens_max"),
         ("mean", "rollout/response_tokens_mean"),
+        ("p50", "rollout/response_tokens_p50"),
+        ("p90", "rollout/response_tokens_p90"),
+        ("p99", "rollout/response_tokens_p99"),
     ):
         value = tokens.get(source)
         if value is not None:
             scalars[exported] = value
+    duplicates = rollout_metrics.get("duplicate_rollouts") or {}
+    if duplicates.get("count") is not None:
+        scalars["rollout/duplicate_rollouts_count"] = duplicates["count"]
+    if duplicates.get("ratio") is not None:
+        scalars["rollout/duplicate_rollouts_ratio"] = duplicates["ratio"]
+    for k, value in (rollout_metrics.get("pass_at_k") or {}).items():
+        if _finite_or_none(value) is not None:
+            scalars[f"rollout/pass_at_{k}"] = value
     for section, count_key, ratio_key in (
         ("truncated", "rollout/truncated_count", "rollout/truncated_ratio"),
         ("empty_text", "rollout/empty_text_count", "rollout/empty_text_ratio"),
@@ -446,16 +584,53 @@ def rollout_scalars(
             scalars[count_key] = block["count"]
         if block.get("ratio") is not None:
             scalars[ratio_key] = block["ratio"]
-    for reason, count in (rollout_metrics.get("finish_reasons") or {}).items():
+    finish_reasons = rollout_metrics.get("finish_reasons") or {}
+    turns = sum(finish_reasons.values())
+    for reason, count in finish_reasons.items():
         scalars[f"rollout/finish_{reason}"] = count
+        if turns:
+            scalars[f"rollout/finish_{reason}_ratio"] = count / turns
     versions = rollout_metrics.get("policy_versions") or {}
     for source, exported in (("min", "rollout/policy_version_min"), ("max", "rollout/policy_version_max")):
         value = versions.get(source)
         if value is not None:
             scalars[exported] = value
+    signals = rollout_metrics.get("signals")
+    if signals is not None:
+        for field in (
+            "num_turns",
+            "sampled_trajectories",
+            "length_excluded",
+            "completed_eligible",
+            "duplicate_sampled_trajectories",
+        ):
+            scalars[f"rollout/{field}"] = signals[field]
+        for percentile, value in signals["trajectory_tokens"].items():
+            if value is not None:
+                scalars[f"rollout/trajectory_tokens_{percentile}"] = value
+        for k, count in signals["pass_at_k_groups"].items():
+            scalars[f"rollout/pass_at_{k}_groups"] = count
+        if signals["score_eligible"]:
+            scalars["rollout/completed_eligible_ratio"] = signals["completed_eligible"] / signals["score_eligible"]
+        if signals["sampled_trajectories"]:
+            scalars["rollout/duplicate_sampled_trajectory_ratio"] = (
+                signals["duplicate_sampled_trajectories"] / signals["sampled_trajectories"]
+            )
+        if status_counts is None:
+            status_counts = signals["statuses"]
     if status_counts is not None:
         for status, count in status_counts.items():
             scalars[f"rollout/status_{status}"] = count
+            if num_rollouts:
+                scalars[f"rollout/status_{status}_ratio"] = count / num_rollouts
+    if optimizer_updated is not None:
+        # 0 is an empty step; the controller keeps the streak.
+        scalars["rollout/optimizer_updated"] = 1.0 if optimizer_updated else 0.0
+    if policy_age is not None:
+        scalars["rollout/policy_age"] = policy_age
+    for phase, seconds in (phase_seconds or {}).items():
+        if _finite_or_none(seconds) is not None:
+            scalars[f"rollout/phase_{phase}_seconds"] = seconds
     return scalars
 
 

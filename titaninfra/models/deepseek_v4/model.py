@@ -250,25 +250,6 @@ class DeepSeekV4Attention(Attention):
                     **inner_kwargs, aux_loss=None
                 )
 
-        def flops_per_token(self, seq_len: int) -> int:
-            """Estimate attention FLOPs per token for MFU reporting.
-
-Match upstream DeepSeekV4Attention semantics: every sliding/CSA/HCA layer
-uses the sliding-window approximation instead of compress_rate/index_topk-
-specific attended-token counts. Trainer requires this estimator during model
-initialization.
-"""
-            from torchtitan.models.common.flops import (
-                quadratic_attention_flops_per_token,
-            )
-
-            return quadratic_attention_flops_per_token(
-                num_heads=self.n_heads,
-                qk_head_dim=self.head_dim,
-                v_head_dim=self.head_dim,
-                seq_len=seq_len,
-                sliding_window_size=self.sliding_window,
-            )
 
     def __init__(self, config: Config):
         super().__init__()
@@ -814,27 +795,19 @@ class DeepSeekV4Model(Decoder):
     def _apply_fsdp(self, *, parallelism_context, precision, parallelism) -> None:
         """Apply per-layer MoE-aware FSDP to the structural-only MTP blocks.
 
-        Upstream #6289 removed ``apply_fsdp_to_mtp_decoder`` and moved its
-        behavior into ``MTPDecoder._apply_fsdp``. TitanInfra intentionally
-        inherits ``Decoder`` for its structural-only MTP implementation, so it
-        mirrors that small lifecycle adapter locally: temporarily append the
-        blocks to ``model.layers``, call the real Decoder FSDP path, and
-        restore the module tree in ``finally``. The read-only ``mtp_layers``
-        property avoids registering a second module path, so checkpoint
-        parameter FQNs remain unchanged.
+        Temporarily append the structural MTP blocks to ``model.layers``,
+        call ``Decoder._apply_fsdp``, and restore the module tree in
+        ``finally``. Unlike upstream ``MTPDecoder._apply_fsdp`` these blocks
+        never execute in ``forward``, so upstream's MTP forward-prefetch and
+        ``tok_embeddings`` reshard hooks are intentionally not installed.
+        The read-only ``mtp_layers`` property avoids registering a second
+        module path, so checkpoint parameter FQNs remain unchanged.
         """
         if not self.mtp_layers:
             return super()._apply_fsdp(
                 parallelism_context=parallelism_context,
                 precision=precision,
                 parallelism=parallelism,
-            )
-        if parallelism.fsdp_unshard_in_current_stream:
-            # Match upstream MTPDecoder: tok_embeddings runs once per MTP
-            # depth, which the explicit decoder prefetch chain cannot model.
-            raise ValueError(
-                "parallelism.fsdp_unshard_in_current_stream is not supported "
-                "for models with MTP layers."
             )
         mtp_layer_keys = []
         try:

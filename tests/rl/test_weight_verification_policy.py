@@ -88,4 +88,10 @@ def test_stock_server_refused_before_sample_rpc():
     asyncio.run(client.checksum())
     with pytest.raises(NotImplementedError, match="supports_tensor_names"):
         asyncio.run(client.checksum(tensor_names=["a"]))
-    client._post.assert_awaited_once_with("/weight_checker", {"action": "checksum"})
+    # The weight endpoints use their own transport so the full-model
+    # checksum can outlast the generation request timeout.
+    client._post.assert_awaited_once_with(
+        "/weight_checker",
+        {"action": "checksum"},
+        transport=client._weight_transport,
+    )

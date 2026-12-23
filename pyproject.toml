@@ -57,7 +57,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-eval = ["math-verify[antlr4_13_2]"]
+eval = ["math-verify[antlr4_13_2]==0.9.0"]
 # Grain itself requires Python >=3.11; do not silently skip it on older Python.
 train = [
     "grain==0.2.19",
@@ -109,7 +109,8 @@ dev = [
     "build>=1.2",
     "pytest>=7.0",
     "pytest-cov>=4.0",
-    "pytest-xdist>=3.5",
+    # pytest 9.2 uses structured node IDs. Earlier xdist silently loses loadgroup assignments.
+    "pytest-xdist>=3.9.0",
     "black>=23.0",
     "isort>=5.0",
     "ruff>=0.1.0",
@@ -189,6 +190,7 @@ python_files = ["test_*.py"]
 python_functions = ["test_*"]
 addopts = "-v --tb=short -n 2 --dist=loadgroup"
 markers = [
+    "cuda: requires a CUDA device (tests may also require NCCL or a minimum SM version)",
     "roundtrip: HF <-> DCP checkpoint roundtrip tests (requires torch + torchtitan)",
     "xdist_group: pin tests sharing the same group name to one xdist worker (serialized)",
 ]

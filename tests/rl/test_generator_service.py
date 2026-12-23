@@ -168,6 +168,7 @@ import pytest
 
 from titaninfra.rl import ExpertReplayConfig, VLLMConfig
 from titaninfra.rl.backends.vllm.errors import VLLMVersionMismatchError
+from titaninfra.rl.errors import RolloutPolicyError
 from titaninfra.rl.services.generator import (
     GeneratorQuarantinedError,
     GeneratorService,
@@ -566,8 +567,18 @@ def test_realias_rebuilds_the_owned_client_with_both_message_callables(monkeypat
     _run(service.verify_and_resume(1, _receipt(1)))
 
     assert constructions == [
-        {"detokenize": None, "parse_completion": _parse_completion, "expert_replay": None},
-        {"detokenize": None, "parse_completion": _parse_completion, "expert_replay": None},
+        {
+            "detokenize": None,
+            "parse_completion": _parse_completion,
+            "expert_replay": None,
+            "request_namespace": None,
+        },
+        {
+            "detokenize": None,
+            "parse_completion": _parse_completion,
+            "expert_replay": None,
+            "request_namespace": None,
+        },
     ]
 
 
@@ -598,8 +609,18 @@ def test_realias_preserves_the_expert_replay_spec(monkeypatch):
 
     # Both the born client and the re-aliased one carry the same spec object.
     assert constructions == [
-        {"detokenize": None, "parse_completion": _parse_completion, "expert_replay": spec},
-        {"detokenize": None, "parse_completion": _parse_completion, "expert_replay": spec},
+        {
+            "detokenize": None,
+            "parse_completion": _parse_completion,
+            "expert_replay": spec,
+            "request_namespace": None,
+        },
+        {
+            "detokenize": None,
+            "parse_completion": _parse_completion,
+            "expert_replay": spec,
+            "request_namespace": None,
+        },
     ]
 
 
@@ -705,8 +726,9 @@ def test_generate_rejects_a_stale_policy_completion_and_quarantines():
     fakes = _started(_make_service())
     fakes.generate.completion = _completion("req-stale", 1)  # committed version is still 0
 
-    with pytest.raises(GeneratorVerificationError, match="policy_version"):
+    with pytest.raises(GeneratorVerificationError, match="policy_version") as caught:
         _run(fakes.service.generate("req-stale", [1]))
+    assert isinstance(caught.value, RolloutPolicyError)
 
     # Version drift latches quarantine: generation can never continue.
     with pytest.raises(GeneratorQuarantinedError):
@@ -721,8 +743,9 @@ def test_generate_version_span_failure_quarantines_generator():
         "mixed weight versions", expected="1", actual="default"
     )
 
-    with pytest.raises(GeneratorVerificationError, match="mixed weight versions"):
+    with pytest.raises(GeneratorVerificationError, match="mixed weight versions") as caught:
         _run(fakes.service.generate("req-drift", [1]))
+    assert isinstance(caught.value, RolloutPolicyError)
     with pytest.raises(GeneratorQuarantinedError):
         _run(fakes.service.generate("req-after-drift", [1]))
 
@@ -790,7 +813,13 @@ def test_verify_and_resume_commits_each_version_in_strict_call_order():
     receipt1 = _receipt(1)
     receipt2 = _receipt(2)
 
-    assert _run(fakes.service.verify_and_resume(1, receipt1)).policy_version == 1
+    verified = _run(fakes.service.verify_and_resume(1, receipt1))
+    assert verified.policy_version == 1
+    import hashlib
+    import json
+
+    expected = json.dumps(fakes.weight.checksums, sort_keys=True, separators=(",", ":"))
+    assert verified.inventory_sha256 == hashlib.sha256(expected.encode()).hexdigest()
     # Committed: generation and probe now run under version 1.
     fakes.generate.completion = _completion("roll-1", 1)
     assert _run(fakes.service.generate("roll-1", [7])).policy_version == 1

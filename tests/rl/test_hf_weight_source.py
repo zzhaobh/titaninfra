@@ -1,7 +1,7 @@
 """Tests for ``titaninfra.rl.weights.hf_source.KimiHFWeightSource``.
 
 Executable contract for the FSDP/EP -> canonical HF weight source that feeds
-the native vLLM 0.33.1 ``nccl`` weight-transfer engine
+the native vLLM 0.35 ``nccl`` weight-transfer engine
 (``WeightTransferTrainerFactory.trainer_init(..., source=...)``). The source
 lives in ``titaninfra/rl/weights/hf_source.py``; these tests pin its wire
 protocol (metadata cached and gather-free, iteration in metadata order),
@@ -9,16 +9,14 @@ component-wise gather/release, frozen-scope accounting, and fail-loud
 validation.
 
 Protocol facts pinned here were verified read-only against the installed
-vLLM 0.33.1 build on the dev node (``vllm/distributed/weight_transfer/``):
+vLLM 0.35 build on the dev node (``vllm/distributed/weight_transfer/``):
 
 * ``WeightSource.metadata`` must be a ``functools.cached_property`` and must
   be identical on every trainer rank, ownership included
   (``base.py::__init_subclass__`` raises otherwise).
-* The dense NCCL backend has a single sender: rank 0 broadcasts, and
-  ``trainer_init`` rejects any ``ParamMeta`` whose ``owners`` do not start at
-  rank 0 (``nccl_engine.py``). Non-sender ranks still run ``iter_full()`` so
-  FSDP all-gathers stay aligned; the source itself must therefore be
-  rank-agnostic (no rank/is_sender input) and must not skip gathers.
+* TitanInfra supports the single-sender subset of vLLM 0.35. Every
+  component input must be replicated or have global rank zero as its first
+  owner. Non-senders still run the full gather sequence.
 * The sender's ``iter_full()`` output is checked against ``metadata``
   name-by-name, dtype-by-dtype, shape-by-shape, in order
   (``nccl_engine.py::_checked_iter``); the source validates the same way
@@ -57,6 +55,7 @@ from titaninfra.rl.weights.hf_source import (
     ExportScope,
     HFWeightMeta,
     KimiHFWeightSource,
+    hf_export_input_dtypes,
 )
 
 # ---------------------------------------------------------------------------
@@ -372,9 +371,11 @@ def test_constructor_has_exactly_the_minimal_keyword_surface():
         "scope",
         "expected_hf_keys",
         "ulp_sample_size",
+        "export_input_dtypes",
     }
     assert all(p.kind is inspect.Parameter.KEYWORD_ONLY for p in params.values())
     assert params["ulp_sample_size"].default == 1024
+    assert params["export_input_dtypes"].default is None
 
 
 def test_ulp_sample_size_must_be_a_strictly_positive_int():
@@ -393,7 +394,7 @@ def test_metadata_is_cached_property_like_vllm_weight_source():
 
 
 def test_declares_iter_full_mode_and_not_iter_local():
-    """vLLM 0.33.1 engines probe ``implements_iter_full()``/``implements_iter_local()``
+    """vLLM 0.35 engines probe ``implements_iter_full()``/``implements_iter_local()``
     at ``trainer_init`` (``base.py``); the dense nccl backend requires
     ``iter_full`` and never touches ``iter_local``. Duck-typed declaration —
     no vllm import anywhere in this module."""
@@ -709,6 +710,69 @@ def test_iter_full_is_lazy_and_gathers_one_component_at_a_time():
     for call in adapter.calls:
         layer_indices = {_match_layer(key) for key in call}
         assert len(layer_indices) <= 1, f"call mixes components: {sorted(call)}"
+
+
+def test_materialize_component_keeps_the_collective_count_equal_across_ranks():
+    """Every parameter of a component has to take the same collective path.
+
+    Under FSDP a parameter is a plain tensor on the rank that owns it and a
+    shard on the others. Gathering only the sharded ones gives the ranks
+    different numbers of collectives, so the sender can enter the broadcast
+    while another rank is still gathering, and the publish hangs.
+    """
+    from titaninfra.rl.weights.hf_source import _materialize_component
+
+    calls: list[str] = []
+
+    class Shard:
+        def __init__(self, name):
+            self.name = name
+
+        def full_tensor(self):
+            calls.append(self.name)
+            return torch.zeros(2)
+
+    # A component that holds both a shard and a plain parameter, the way a
+    # rank that owns part of the model sees it.
+    plain = torch.zeros(2)
+    values = {"a": Shard("a"), "b": plain, "c": Shard("c")}
+    gathered = _materialize_component(values)
+
+    assert set(gathered) == {"a", "b", "c"}
+    # The sharded parameters were gathered; the plain one passed through
+    # unchanged, but it still took a slot in the same sequence.
+    assert calls == ["a", "c"]
+    assert torch.equal(gathered["b"], plain)
+
+
+def test_materialize_component_gathers_the_same_parameters_on_every_rank():
+    """The ranks have to gather the same parameter names.
+
+    One rank can see a parameter as a plain tensor while another sees it as
+    a shard. Both have to walk the same parameters in the same order, or
+    the collectives do not line up.
+    """
+    from titaninfra.rl.weights.hf_source import _materialize_component
+
+    class Shard:
+        def __init__(self, name):
+            self.name = name
+            self.shape = (2,)
+            self.dtype = torch.float32
+
+        def full_tensor(self):
+            return torch.zeros(2)
+
+    # Rank 0 owns "a", so it sees a plain tensor there; rank 1 sees a shard.
+    rank0 = {"a": torch.zeros(2), "b": Shard("b")}
+    rank1 = {"a": Shard("a"), "b": Shard("b")}
+
+    gathered0 = _materialize_component(rank0)
+    gathered1 = _materialize_component(rank1)
+
+    assert list(gathered0) == list(gathered1) == ["a", "b"]
+    for name in ("a", "b"):
+        assert torch.equal(gathered0[name], gathered1[name])
 
 
 def test_iter_full_starts_a_fresh_pass_on_each_call():
@@ -1147,3 +1211,94 @@ def test_real_kimi_hf_weight_source_parity_remote_case():
       weights actually switched.
     """
     raise AssertionError("reserved remote case must be implemented and run on the node")
+
+
+def test_channel_plan_records_input_placements_and_order_without_gather():
+    state = _train_state_dict()
+    token = state["tok_embeddings.weight"]
+    token.placements = ("Shard(0)",)
+    source = _make_source(state_dict=state)
+    evidence = source.collective_plan
+    assert "Shard(0)" in repr(evidence)
+    assert "tok_embeddings.weight" in repr(evidence)
+    assert "vision_encoder.patch_embed.weight" not in repr(evidence)
+    assert token.full_tensor_calls == 0
+
+
+def test_channel_plan_rejects_nonzero_owner_hidden_within_component():
+    state = _train_state_dict()
+    state["layers.0.feed_forward.routed_experts.w2_EHD"].owners = (1, 0)
+    with pytest.raises(ValueError, match="owners"):
+        _ = _make_source(state_dict=state).metadata
+
+
+def test_channel_plan_replicated_sharded_mesh_keeps_global_order():
+    from types import SimpleNamespace
+
+    state = _train_state_dict()
+    for value in state.values():
+        if isinstance(value, FakeDTensor):
+            del value.owners
+            value.placements = ("Replicate()", "Shard(0)")
+            value.device_mesh = SimpleNamespace(mesh=torch.tensor([[0, 1], [2, 3]]))
+    source = _make_source(state_dict=state)
+    assert {m.owners for m in source.metadata} == {None, (0, 1, 2, 3)}
+    assert "Replicate()" in repr(source.collective_plan)
+    assert [name for name, _ in source.iter_full()] == [m.name for m in source.metadata]
+    for value in state.values():
+        if isinstance(value, FakeDTensor):
+            assert value.full_tensor_calls == 1
+
+
+@pytest.mark.parametrize("match_cold", [False, True])
+def test_inkling_wire_fp32_query_and_bias_match_cold_export_only_when_requested(match_cold):
+    from torchtitan.components.checkpointer import export_state_dict
+
+    from titaninfra.models import load_model_spec
+    from titaninfra.rl.weights.inkling import ServingAdapter
+
+    config = load_model_spec("inkling2_loop", "debugmodel")
+    with torch.device("meta"):
+        model = config.build()
+    originals = model.state_dict()
+    train_keys = ("layers.1.attn_query", "layers.1.feed_forward.expert_bias_E", "norm.weight")
+    state = {key: torch.full(originals[key].shape, 1.001, dtype=torch.float32) for key in train_keys}
+    adapter = ServingAdapter(model.state_dict_adapter_cls(config, None))
+    cold = export_state_dict(state, dtype=torch.bfloat16, model_parts=[model])
+    cold["layers.1.feed_forward.expert_bias_E"] = state["layers.1.feed_forward.expert_bias_E"]
+    cold_wire = adapter.to_hf(cold)
+    query = "model.llm.attn_res.attn_queries.0"
+    bias = "model.llm.layers.1.mlp.gate.bias"
+    norm = "model.llm.norm.weight"
+    assert {key: value.dtype for key, value in cold_wire.items()} == {
+        query: torch.float32,
+        bias: torch.float32,
+        norm: torch.bfloat16,
+    }
+    dtype_plan = hf_export_input_dtypes(state, [model], torch.bfloat16) if match_cold else None
+    source = KimiHFWeightSource(
+        state_dict=state,
+        adapter=adapter,
+        transfer_dtype=torch.bfloat16,
+        scope=ExportScope(trainable_prefixes=("model.llm.",), frozen_prefixes=("model.vision_tower.",), revision="test"),
+        expected_hf_keys=tuple(cold_wire),
+        export_input_dtypes=dtype_plan,
+    )
+    live = dict(source.iter_full())
+    assert {item.name: item.dtype for item in source.metadata} == {key: value.dtype for key, value in live.items()}
+    for key in (query, bias, norm):
+        expected = cold_wire[key] if match_cold else cold_wire[key].bfloat16()
+        torch.testing.assert_close(live[key], expected, atol=0, rtol=0)
+    assert torch.equal(live[query].float(), cold_wire[query]) is match_cold
+
+
+def test_mixed_export_dtype_plan_requires_complete_source_coverage():
+    with pytest.raises(ValueError, match="must cover every source key"):
+        KimiHFWeightSource(
+            state_dict=_train_state_dict(),
+            adapter=FakeKimiAdapter(),
+            transfer_dtype=torch.bfloat16,
+            scope=_SCOPE,
+            expected_hf_keys=_expected_hf_keys(),
+            export_input_dtypes={"norm.weight": torch.float32},
+        )

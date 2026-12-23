@@ -1,3 +1,4 @@
+import os
 from concurrent.futures import ThreadPoolExecutor
 
 import lance
@@ -7,6 +8,26 @@ import pytest
 
 from titaninfra.config.data import StreamConfig
 from titaninfra.data.grain_sources import IndexedSource
+
+
+def test_atime_change_is_not_drift(tmp_path):
+    root = tmp_path / "origin"
+    root.mkdir(parents=True)
+    pq.write_table(pa.table({"text": ["q"]}), root / "a.parquet")
+    cache = tmp_path / "cache"
+    src = IndexedSource.from_stream(
+        StreamConfig(local=str(cache), remote=root.as_uri(), text_key="text", tokenizer_name="qwen3")
+    )
+    assert src[0].data == {"text": "q"}
+    cached = next(p for p in cache.rglob("*") if p.is_file())
+    orig_bytes = cached.read_bytes()
+    before = cached.stat()
+    os.utime(cached, ns=(before.st_atime_ns + 10_000_000_000, before.st_mtime_ns))
+    assert cached.stat().st_atime_ns != before.st_atime_ns
+    assert src[0].data == {"text": "q"}
+    cached.write_bytes(bytes([orig_bytes[0] ^ 1]) + orig_bytes[1:])
+    assert src[0].data == {"text": "q"}
+    assert cached.read_bytes() == orig_bytes
 
 
 def test_cache(tmp_path):

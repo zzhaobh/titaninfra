@@ -12,6 +12,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from titaninfra.models.vision_training import VisionParameterLayout
+
 logger = logging.getLogger(__name__)
 
 
@@ -170,6 +172,7 @@ configs, which is why protocol validation explicitly excludes them.
         # Place vision_tower and projector with tok_embeddings on the first PP
         # stage through BaseModel's declarative first-stage module list.
         pipeline_first_stage_module_fqns = ("vision_tower", "projector")
+        vision_parameter_layout = VisionParameterLayout("vision_tower", "projector")
 
         # Kimi-VL checkpoints contain vision_tower, language_model, and
         # multi_modal_projector sections, so use the three-part adapter.

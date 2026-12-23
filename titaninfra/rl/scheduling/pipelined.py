@@ -319,7 +319,12 @@ class PipelinedController(SyncController):
         raise ControllerStateError(_SYNC_API_REFUSAL)
 
     async def freeze_step(
-        self, samples: Sequence[Sample], *, include_groups: bool = False, request_seed: int | None = None
+        self,
+        samples: Sequence[Sample],
+        *,
+        include_groups: bool = False,
+        request_seed: int | None = None,
+        evaluation_prompts: int | None = None,
     ) -> StepResult:
         self._ensure_open()
         if any(
@@ -334,7 +339,9 @@ class PipelinedController(SyncController):
             raise ControllerStateError(
                 "freeze_step requires no prepared, in-flight, committing, or pending-save batch"
             )
-        return await super().freeze_step(samples, include_groups=include_groups, request_seed=request_seed)
+        return await super().freeze_step(
+            samples, include_groups=include_groups, request_seed=request_seed, evaluation_prompts=evaluation_prompts
+        )
 
     def commit_saved_groups(self, groups: Sequence[RolloutGroup]) -> StepResult:
         raise ControllerStateError(_SYNC_API_REFUSAL)

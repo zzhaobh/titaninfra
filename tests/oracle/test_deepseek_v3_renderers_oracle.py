@@ -354,7 +354,10 @@ def test_deepseek_v3_single_tool_close_is_native_official_bug_parity(
         {"role": "tool", "content": "sunny", "tool_call_id": "call_0"},
         {"role": "assistant", "content": "It is sunny."},
     ]
-    official_text = deepseek_v3_tokenizer.apply_chat_template(
+    from tests.oracle._jinja_oracle._template_render import apply_chat_template_preserving_none
+
+    official_text = apply_chat_template_preserving_none(
+        deepseek_v3_tokenizer,
         official_messages,
         tokenize=False,
         add_generation_prompt=False,
@@ -396,7 +399,10 @@ def test_deepseek_v3_renderers_missing_inter_call_newline_is_renderers_bug(
             ],
         },
     ]
-    official_text = deepseek_v3_tokenizer.apply_chat_template(
+    from tests.oracle._jinja_oracle._template_render import apply_chat_template_preserving_none
+
+    official_text = apply_chat_template_preserving_none(
+        deepseek_v3_tokenizer,
         official_messages,
         tokenize=False,
         add_generation_prompt=False,

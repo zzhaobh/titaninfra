@@ -27,9 +27,9 @@ class TestModelConfig:
 
     def test_family_and_flavor_properties(self):
         """Verify family and flavor properties."""
-        m = make_test_model_config(name="qwen3/30B-A3B", attn_backend="flex")
-        assert m.family == "qwen3"
-        assert m.flavor == "30B-A3B"
+        m = make_test_model_config(name="kimi_k2_7/Kimi-VL-A3B", attn_backend="flex")
+        assert m.family == "kimi_k2_7"
+        assert m.flavor == "Kimi-VL-A3B"
 
     def test_invalid_name_no_slash(self):
         """Verify invalid name no slash."""
@@ -85,7 +85,7 @@ class TestModelConfig:
 
     def test_moe_detection(self):
         """Verify moe detection."""
-        assert make_test_model_config(name="qwen3/30B-A3B", attn_backend="flex").is_moe_model() is True
+        assert make_test_model_config(name="kimi_k2_7/Kimi-VL-A3B", attn_backend="flex").is_moe_model() is True
         assert make_test_model_config(name="DeepSeek-V3/8B", attn_backend="flex").is_moe_model() is True
         assert make_test_model_config(name="mixtral/8x7B", attn_backend="flex").is_moe_model() is True
 
@@ -530,7 +530,7 @@ class TestModelConfigMoEDetection:
     def test_is_moe_a3b_pattern(self):
         """Verify is moe a3b pattern."""
 
-        assert make_test_model_config(name="qwen3/30B-A3B").is_moe_model() is True
+        assert make_test_model_config(name="kimi_k2_7/Kimi-VL-A3B").is_moe_model() is True
 
     def test_is_moe_deepseek_v3(self):
         """Verify is moe deepseek v3."""
@@ -613,7 +613,7 @@ class TestModelConfigEPWarning:
 
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter("always")
-            make_test_model_config(name="qwen3/30B-A3B", ep=8, attn_backend="flex")
+            make_test_model_config(name="kimi_k2_7/Kimi-VL-A3B", ep=8, attn_backend="flex")
 
             ep_warnings = [
                 x for x in w

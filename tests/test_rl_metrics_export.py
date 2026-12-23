@@ -32,8 +32,6 @@ import dataclasses
 import glob
 import json
 import os
-import struct
-import zlib
 from pathlib import Path
 
 import pytest
@@ -50,6 +48,7 @@ from tests.rl.test_rl_trainer import (
     _pipeline_config,
     _train,
 )
+from tests.wandb_history import _read_wandb_history
 from titaninfra.rl import DiagnosticsConfig, RLTrainer
 from titaninfra.rl.scheduling.controller import RunState, StepResult
 from titaninfra.rl.types import Rollout, RolloutGroup, RolloutStatus
@@ -160,76 +159,6 @@ def _assert_tb_series(scalars, tag, expected):
     actual = scalars[tag]
     assert [step for step, _ in actual] == [step for step, _ in expected]
     assert [value for _, value in actual] == pytest.approx([value for _, value in expected])
-
-
-def _scan_wandb_records(path: str) -> list[bytes]:
-    """Decode the leveldb-log framing of a ``.wandb`` transaction log."""
-    block_len = 32768
-    header_len = 7
-    crc_table = [0] * 5
-    for record_type in range(1, 5):
-        crc_table[record_type] = zlib.crc32(bytes([record_type])) & 0xFFFFFFFF
-    records: list[bytes] = []
-    with open(path, "rb") as handle:
-        header = handle.read(header_len)
-        ident, magic, version = struct.unpack("<4sHB", header)
-        assert ident == b":W&B" and magic == 0xBEE1 and version == 0
-        index = header_len
-
-        def read_record():
-            nonlocal index
-            space_left = block_len - (index % block_len)
-            if space_left < header_len:
-                pad = handle.read(space_left)
-                assert pad == b"\x00" * space_left
-                index += space_left
-            record_header = handle.read(header_len)
-            if not record_header:
-                return None
-            assert len(record_header) == header_len
-            checksum, length, record_type = struct.unpack("<IHB", record_header)
-            index += header_len
-            data = handle.read(length)
-            assert zlib.crc32(data, crc_table[record_type]) & 0xFFFFFFFF == checksum
-            index += length
-            return record_type, data
-
-        while True:
-            record = read_record()
-            if record is None:
-                break
-            record_type, data = record
-            if record_type == 1:  # FULL
-                records.append(data)
-                continue
-            assert record_type == 2  # FIRST
-            parts = [data]
-            while True:
-                record = read_record()
-                assert record is not None
-                record_type, data = record
-                parts.append(data)
-                if record_type == 4:  # LAST
-                    break
-                assert record_type == 3  # MIDDLE
-            records.append(b"".join(parts))
-    return records
-
-
-def _read_wandb_history(attempt_dir: Path) -> list[dict]:
-    """Read persisted offline W&B history rows (internal test oracle only)."""
-    from wandb.proto import wandb_internal_pb2
-
-    candidates = glob.glob(str(Path(attempt_dir) / "wandb" / "offline-run-*" / "run-*.wandb"))
-    assert candidates, f"no offline .wandb transaction log under {attempt_dir}"
-    path = max(candidates, key=os.path.getmtime)
-    rows = []
-    for data in _scan_wandb_records(path):
-        record = wandb_internal_pb2.Record()
-        record.ParseFromString(data)
-        if record.WhichOneof("record_type") == "history":
-            rows.append({"/".join(item.nested_key): json.loads(item.value_json) for item in record.history.item})
-    return rows
 
 
 @pytest.fixture(autouse=True)
@@ -377,7 +306,39 @@ def test_reward_scalars_report_scored_missing_and_zero_variance():
         "reward/zero_variance_groups": 1,
         "reward/scored": 3,
         "reward/missing": 1,
+        "reward/missing_ratio": 0.25,
+        "reward/zero_variance_ratio": 0.5,
+        "reward/zero_reward_group_ratio": 0.0,
     }
+
+
+def test_reward_scalars_omit_counts_when_group_evidence_is_unavailable():
+    from titaninfra.rl.diagnostics.metrics_projection import reward_scalars
+
+    assert reward_scalars({"num_rollouts": 4, "num_groups": 2}) == {}
+    assert reward_scalars({"num_rollouts": 4, "num_groups": 2, "rewards": {"mean": 0.5}}) == {
+        "reward/mean": 0.5,
+    }
+
+
+def test_thinking_scalars_keep_measured_zero_and_omit_nonfinite_values():
+    from titaninfra.rl.diagnostics.metrics_projection import rollout_scalars
+
+    summary = {
+        "block_metrics": {
+            "thinking/observed_turns": 4,
+            "thinking/final_visible_turns": 0,
+            "thinking/final_visible_rate": 0.0,
+            "thinking/followed_by_action_rate": None,
+            "thinking/closure_rate": float("nan"),
+        },
+    }
+    assert rollout_scalars(summary, status_counts=None) == {
+        "thinking/observed_turns": 4,
+        "thinking/final_visible_turns": 0,
+        "thinking/final_visible_rate": 0.0,
+    }
+    assert rollout_scalars({"block_metrics": None}, status_counts=None) == {}
 
 
 def test_reward_scalars_omit_undefined_mean_but_keep_explicit_counts():
@@ -397,6 +358,9 @@ def test_reward_scalars_omit_undefined_mean_but_keep_explicit_counts():
         "reward/zero_variance_groups": 0,
         "reward/scored": 0,
         "reward/missing": 4,
+        "reward/missing_ratio": 1.0,
+        "reward/zero_variance_ratio": 0.0,
+        "reward/zero_reward_group_ratio": 0.0,
     }
 
 
@@ -407,6 +371,8 @@ def test_admission_scalars_close_the_step_counts():
         "admission/accepted": 3,
         "admission/excluded": 1,
         "admission/pending": 0,
+        "admission/accepted_ratio": 0.75,
+        "admission/excluded_ratio": 0.25,
     }
 
 
@@ -434,10 +400,14 @@ def test_rollout_scalars_cover_tokens_finish_truncation_and_status():
         "rollout/empty_text_ratio": 0.0,
         "rollout/finish_stop": 3,
         "rollout/finish_length": 1,
+        "rollout/finish_stop_ratio": 0.75,
+        "rollout/finish_length_ratio": 0.25,
         "rollout/policy_version_min": 0,
         "rollout/policy_version_max": 0,
         "rollout/status_completed": 3,
         "rollout/status_error_parse": 1,
+        "rollout/status_completed_ratio": 0.75,
+        "rollout/status_error_parse_ratio": 0.25,
     }
     # Without raw groups the status histogram is unavailable: omitted, not zero.
     without_status = rollout_scalars(rollout_metrics, status_counts=None)
@@ -562,7 +532,21 @@ def test_committed_steps_export_same_event_to_jsonl_tb_and_offline_wandb(tmp_pat
         train=_train(tmp_path, steps=2, enable_wandb=True),
         diagnostics=DiagnosticsConfig(record_rollouts=True),
     )
-    runtime = _FakeRuntime([_trained(1), _trained(2)], record_rollouts=True)
+    thinking = {"thinking/observed_turns": _SLOTS, "thinking/closure_rate": 0.5}
+
+    class RuntimeWithThinking(_FakeRuntime):
+        def run_step(self, samples, *, include_groups=False):
+            result = super().run_step(samples, include_groups=include_groups)
+            if result.committed_version == 1:
+                summary = {**result.rollout_metrics, "block_metrics": thinking, "excluded_by_reason": {"length": 0}}
+                result = dataclasses.replace(result, rollout_metrics=summary, phase_seconds={"rollout": 2.25}, policy_age=0)
+            return result
+
+    draft = {"mtp/loss": 0.25, "mtp/updated": 1, "mtp/depth-1/count": 8}
+    first = _combined_training_metrics(
+        (draft, {**draft, "loss": 0.52, "loss/mean": 0.52, "grad_norm": 12.2, "critic/explained_variance": 0.82})
+    )
+    runtime = RuntimeWithThinking([_trained(1, metrics=first), _trained(2)], record_rollouts=True)
 
     result = _run(config, runtime)
     attempt = _attempt_dir(config)
@@ -587,9 +571,18 @@ def test_committed_steps_export_same_event_to_jsonl_tb_and_offline_wandb(tmp_pat
         # competing writer (a second LocalLoggingSink would fail its lock).
         assert event["run_id"] and event["attempt"] == 1 and event["task"] == "rl"
 
+    assert step_events[0]["mtp/loss"] == 0.25
+    assert step_events[0]["training_metrics"]["mtp/loss"] == [0.25, 0.25]
+    assert "mtp/loss" not in step_events[1]
+    assert step_events[0]["rollout_metrics"]["block_metrics"] == thinking
+    assert step_events[0]["phase_seconds"] == {"rollout": 2.25}
+    assert step_events[0]["policy_age"] == 0
+    assert "phase_seconds" not in step_events[1] and "policy_age" not in step_events[1]
+
     # --- TensorBoard: durable scalars on trainer/step, rollout on serial. ---
     scalars = _read_tb_scalars(attempt)
     _assert_tb_series(scalars, "train/loss", [(1, 0.51), (2, 0.51)])  # rank-mean
+    _assert_tb_series(scalars, "mtp/loss", [(1, 0.25)])
     _assert_tb_series(scalars, "train/grad_norm", [(1, 12.2), (2, 12.2)])  # rank-max
     _assert_tb_series(scalars, "train/lr/adamw", [(1, 1e-5), (2, 1e-5)])
     _assert_tb_series(scalars, "critic/explained_variance", [(1, 0.81), (2, 0.81)])  # rank-mean
@@ -602,11 +595,17 @@ def test_committed_steps_export_same_event_to_jsonl_tb_and_offline_wandb(tmp_pat
     _assert_tb_series(scalars, "rollout/status_completed", [(0, _SLOTS), (1, _SLOTS)])
     _assert_tb_series(scalars, "rollout/finish_stop", [(0, _SLOTS), (1, _SLOTS)])
 
+    _assert_tb_series(scalars, "thinking/closure_rate", [(0, 0.5)])
+    _assert_tb_series(scalars, "rollout/phase_rollout_seconds", [(0, 2.25)])
+    _assert_tb_series(scalars, "rollout/policy_age", [(0, 0)])
+    _assert_tb_series(scalars, "admission/excluded_length", [(0, 0)])
+
     # --- Offline W&B: persisted history rows carry exactly one true axis. ---
     rows = _read_wandb_history(attempt)
     train_rows = [row for row in rows if "train/loss" in row]
     serial_rows = [row for row in rows if "reward/mean" in row]
     assert [row["trainer/step"] for row in train_rows] == [1, 2]
+    assert [(row["trainer/step"], row["mtp/loss"]) for row in rows if "mtp/loss" in row] == [(1, 0.25)]
     assert [row["rl/step_serial"] for row in serial_rows] == [0, 1]
     # A serial-axis row never carries a fabricated trainer/step commit.
     for row in serial_rows:
@@ -616,6 +615,12 @@ def test_committed_steps_export_same_event_to_jsonl_tb_and_offline_wandb(tmp_pat
     assert [row["train/loss"] for row in train_rows] == [0.51, 0.51]
     assert [row["critic/explained_variance"] for row in train_rows] == [0.81, 0.81]
     assert [row["reward/mean"] for row in serial_rows] == [0.5, 0.5]
+
+    assert serial_rows[0]["thinking/closure_rate"] == 0.5
+    assert serial_rows[0]["rollout/phase_rollout_seconds"] == 2.25
+    assert serial_rows[0]["rollout/policy_age"] == serial_rows[0]["admission/excluded_length"] == 0
+    assert "admission/excluded_length" not in serial_rows[1]
+    assert "thinking/closure_rate" not in serial_rows[1]
 
     # The driver state records the real exporter, not the Task2 placeholder.
     state = json.loads((attempt / "run.json").read_text())
@@ -632,7 +637,9 @@ def test_empty_step_exports_serial_evidence_without_fabricated_commit(tmp_path):
         train=_train(tmp_path, steps=2, enable_wandb=True),
         diagnostics=DiagnosticsConfig(record_rollouts=True),
     )
-    runtime = _FakeRuntime([_empty_step(0), _trained(1), _trained(2)], record_rollouts=True)
+    draft = {"mtp/loss": 0.25, "mtp/updated": 1, "mtp/depth-1/count": 8}
+    empty = dataclasses.replace(_empty_step(0), training_metrics=_combined_training_metrics((draft, draft)))
+    runtime = _FakeRuntime([empty, _trained(1), _trained(2)], record_rollouts=True)
 
     _run(config, runtime)
     attempt = _attempt_dir(config)
@@ -642,6 +649,8 @@ def test_empty_step_exports_serial_evidence_without_fabricated_commit(tmp_path):
     empty, committed = events[0], events[1:]
     assert empty["state"] == "committed" and empty["optimizer_updated"] is False
     assert "trainer/step" not in empty  # no fabricated training commit
+    assert "mtp/loss" not in empty
+    assert empty["training_metrics"]["mtp/loss"] == [0.25, 0.25]
     assert empty["admission"] == {"accepted": 0, "excluded": _SLOTS, "pending": 0}
     assert empty["rollout_metrics"]["num_rollouts"] == _SLOTS
     for event in committed:
@@ -675,7 +684,12 @@ def test_failed_but_trained_step_keeps_metrics_available_but_not_durable(tmp_pat
         optimizer_updated=False,
         error="publish died after the optimizer step",
         rewards={},
-        training_metrics=dict(_TRAINING_METRICS),
+        training_metrics={
+            **_TRAINING_METRICS,
+            "mtp/loss": [0.25, 0.25],
+            "mtp/updated": [1, 1],
+            "mtp/depth-1/count": [8, 8],
+        },
     )
     runtime = _FakeRuntime([_trained(1), failed], record_rollouts=True)
 
@@ -692,6 +706,8 @@ def test_failed_but_trained_step_keeps_metrics_available_but_not_durable(tmp_pat
     assert failed_event["state"] == "failed"
     assert failed_event["optimizer_updated"] is False
     assert "trainer/step" not in failed_event
+    assert "mtp/loss" not in failed_event
+    assert failed_event["training_metrics"]["mtp/loss"] == [0.25, 0.25]
     # The rank arrays stay available verbatim in the journal.
     assert failed_event["training_metrics"]["loss"] == [0.5, 0.52]
     assert failed_event["error"] == "publish died after the optimizer step"
@@ -699,6 +715,7 @@ def test_failed_but_trained_step_keeps_metrics_available_but_not_durable(tmp_pat
 
     scalars = _read_tb_scalars(attempt)
     # The failed step's training metrics never enter the durable train series.
+    assert "mtp/loss" not in scalars
     _assert_tb_series(scalars, "train/loss", [(1, 0.51)])
     # Its resolved rollout/admission facts still land on the serial axis.
     _assert_tb_series(scalars, "admission/accepted", [(0, _SLOTS), (1, _SLOTS)])
@@ -1233,24 +1250,27 @@ def test_default_run_id_resume_uses_only_checkpoint_lineage(tmp_path, monkeypatc
         "totals": {"accepted": _SLOTS, "excluded": 0, "pending": 0},
     }
     checkpoint = tmp_path / "source" / "step-1"
-    checkpoint.mkdir(parents=True)
-    (checkpoint / ".metadata").touch()
     # Exercise the production sidecar writer, not a fabricated lineage payload.
     import asyncio
     from types import SimpleNamespace
     from unittest.mock import patch
 
-    service = object.__new__(TrainerService)
-    service._config = captured[0].model_copy(deep=True)
+    # This is the first durable commit. An empty refresh requires an
+    # existing committed version and cannot initialize its lineage.
+    def save_first_step(*, last_step):
+        assert last_step is False
+        checkpoint.mkdir(parents=True)
+        (checkpoint / ".metadata").touch()
+
+    service = TrainerService(captured[0].model_copy(deep=True), str(tmp_path / "base-model"))
     service._config.train.ckpt_subdir = str(checkpoint.parent)
     service._version = 1
-    service._engine = SimpleNamespace(num_completed_steps=1)
-    service._resume_state = SimpleNamespace(value=None)
+    service._engine = SimpleNamespace(num_completed_steps=1, save_checkpoint=save_first_step)
     with (
         patch.object(TrainerService, "_ensure_initialized"),
         patch("titaninfra.rl.services.trainer._trainer_rank", return_value=0),
     ):
-        asyncio.run(service.save_checkpoint(state, optimizer_updated=False))
+        assert asyncio.run(service.save_checkpoint(state, optimizer_updated=True, force=True))
     payload = json.loads((checkpoint / "rl_state.json").read_text())
     assert payload["logging_lineage"] == lineage
     if not lineage_present:
@@ -1321,8 +1341,9 @@ def test_ulp_rank_projection():
             "train/logprob_abs_diff_mean": 0.25,
             "train/ratio_mean": 2.5,
             "train/ess_mean": 2.5,
-            "train/tis_mean_weight": 1.25,
-            "train/tis_clip_fraction": 0.625,
+            "train/logprob_ess_fraction": 20**2 / (8 * (2**2 / 1 + 18**2 / 3)),
+            "train/tis_shadow_mean_weight": 1.25,
+            "train/tis_shadow_clip_fraction": 0.625,
             "train/ulp_max": 11,
             "train/ulp_p99_max": 8,
             "train/ratio_max": 7,
@@ -1334,6 +1355,27 @@ def test_ulp_rank_projection():
             "train/seq_max_abs_log_ratio": 4,
         }
     )
+
+
+def test_raw_ess_and_shadow_do_not_overwrite_correction():
+    from titaninfra.rl.diagnostics.metrics_projection import train_scalars
+
+    # Local weights [1] and [3, 3, 3]. Each local ESS/N is one.
+    a, b = _ulp_rank(1, 1), _ulp_rank(3, 3)
+    a["abs_diff"].update(p99=0.12, max=0.12, over_0_1_count=1)
+    b["abs_diff"].update(p99=0.07, max=0.08, over_0_1_count=0)
+    raw = {"diagnostics/logprob_ulp": [a, {"count": 0}, b]}
+    applied = {"correction/tis_clip_fraction": 0.25, "correction/tis_mean_weight": 0.8}
+    for metrics in ({**raw, **applied}, {**applied, **raw}):
+        result = train_scalars(metrics)
+        assert result["train/logprob_ess_fraction"] == pytest.approx(100 / (4 * 28))
+        assert result["train/logprob_over_0_1_fraction"] == 0.25
+        assert result["train/logprob_abs_diff_p99_max"] == 0.12
+        assert result["train/tis_clip_fraction"] == 0.25
+        assert result["train/tis_mean_weight"] == 0.8
+        assert result["train/tis_shadow_clip_fraction"] == 0.625
+    b["importance_ratio"]["nonfinite_count"] = 1
+    assert "train/logprob_ess_fraction" not in train_scalars(raw)
 
 
 def test_ulp_reference_and_k3_projection():
@@ -1431,3 +1473,53 @@ def test_tis_and_async_correction_projection():
     poisoned = train_scalars({"correction/ess_fraction": [0.5, float("nan")]})
     assert "train/ess_fraction" not in poisoned
     assert poisoned["train/nonfinite_count"] == 1
+
+
+@pytest.mark.parametrize(
+    ("right", "expected"),
+    [
+        ({"mtp/loss": 0.0}, 0.0),
+        ({"mtp/loss": 0.5}, None),
+        ({"mtp/updated": 0}, None),
+        ({"mtp/depth-1/count": 0}, None),
+        ({"mtp/loss": float("nan")}, None),
+    ],
+)
+def test_mtp_projection_requires_one_consistent_supervised_rank_value(right, expected):
+    from titaninfra.rl.diagnostics.metrics_projection import TRAINER_AXIS, axis_for_metrics, train_scalars
+
+    left = {"mtp/loss": 0.0, "mtp/updated": 1, "mtp/depth-1/count": 8}
+    combined = _combined_training_metrics((left, {**left, **right}))
+    scalars = train_scalars(combined)
+    assert scalars.get("mtp/loss") == expected
+    assert "mtp/depth-1/count" not in scalars
+    assert "mtp/loss" not in train_scalars(_combined_training_metrics((left, {})))
+    assert axis_for_metrics({"mtp/loss": 0.0}) == TRAINER_AXIS
+    with pytest.raises(ValueError, match="exactly one axis"):
+        axis_for_metrics({"mtp/loss": 0.0, "reward/mean": 1.0})
+
+
+def test_wandb_defines_mtp_metric_at_the_first_point_only(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from titaninfra.rl.metrics_export import RLWandBLogger, RunWandBLogger
+
+    definitions, rows = [], []
+
+    def initialize(logger, *_args, **_kwargs):
+        logger.tag = None
+        logger.wandb = SimpleNamespace(
+            define_metric=lambda name, **options: definitions.append((name, options)),
+            log=rows.append,
+        )
+
+    monkeypatch.setattr(RunWandBLogger, "__init__", initialize)
+    logger = RLWandBLogger(None, log_dir=str(tmp_path))
+    logger.log({"train/loss": 1.0}, 1)
+    assert not any(name.startswith("mtp/") for name, _ in definitions)
+    logger.log({"mtp/loss": 0.0}, 2)
+    logger.log({"mtp/loss": 0.25}, 3)
+    assert [(name, spec) for name, spec in definitions if name.startswith("mtp/")] == [
+        ("mtp/loss", {"step_metric": "trainer/step"})
+    ]
+    assert rows[1:] == [{"mtp/loss": 0.0, "trainer/step": 2}, {"mtp/loss": 0.25, "trainer/step": 3}]

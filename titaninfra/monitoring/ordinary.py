@@ -1,7 +1,36 @@
 import dataclasses
 import logging
+from pathlib import Path
 
 from titaninfra.monitoring.output import RunOutput
+
+
+class GrainThroughput:
+    """Publish job-wide rates from the same device window as TorchTitan TPS."""
+
+    def __init__(self, identity, sink):
+        self.identity = identity
+        self.sink = sink
+
+    def log(self, metrics, step):
+        if "grain/window_steps" not in metrics:
+            return
+        seconds = metrics["time_metrics/end_to_end(s)"] * metrics["grain/window_steps"]
+        metrics["grain/window_seconds"] = seconds
+        for name in ("inputs", "labels", "slots"):
+            metrics[f"grain/{name}_per_second"] = metrics[f"grain/window_{name}"] / seconds
+        self.sink.emit({
+            "event": "grain_throughput",
+            "task": self.identity.task,
+            "run_id": self.identity.run_id,
+            "attempt": self.identity.attempt,
+            "step": step,
+            "scalars": {key: value for key, value in metrics.items() if key.startswith("grain/")},
+        })
+
+    def close(self):
+        # The enclosing RunOutput owns the shared local sink.
+        pass
 
 
 class OrdinaryRunOutput(RunOutput):
@@ -23,6 +52,8 @@ class OrdinaryRunOutput(RunOutput):
 
     def checkpoint(self, setup):
         self.state["checkpoint"] = dataclasses.asdict(setup)
+        if self.monitor is not None:
+            self.monitor.checkpoint_path = (Path(setup.dump_folder) / setup.ckpt_subdir).absolute()
         self.persist()
 
     def record_wandb(self):
@@ -70,6 +101,8 @@ class OrdinaryRunOutput(RunOutput):
     def connect_metrics(self):
         if self.rank != 0 or self.system_exporter is not None:
             return
+        from titaninfra.monitoring.mtp_builtin import BuiltinMTPMetrics
+        from titaninfra.monitoring.mtp_loss import MTPJournal
         from titaninfra.monitoring.resources import ResourceEventReader
         from titaninfra.rl.metrics_export import RLMetricsExporter
 
@@ -83,18 +116,24 @@ class OrdinaryRunOutput(RunOutput):
                 owners[0].log_system(metrics, step)
 
         identity = self.identity
+        # The processor hands the same completed window to each logger in order.
+        # Enrich it before TensorBoard/W&B without waiting on another GPU event.
+        processor.loggers.insert(0, GrainThroughput(identity, self.metrics_sink))
+        for item in processor.loggers:
+            if isinstance(item, BuiltinMTPMetrics):
+                item.journal = MTPJournal(identity, self.metrics_sink)
         self.system_exporter = RLMetricsExporter(sink=self.metrics_sink,
                                                 loggers=[BorrowedSystemLogger()] if owners else [],
                                                 task=identity.task, run_id=identity.run_id, attempt=identity.attempt)
         self.system_exporter.resource_reader = ResourceEventReader(self.paths.resources)
         self.stack.callback(self.system_exporter.resource_reader.close)
-        original = processor.log
+        original = processor.log_async
 
-        def log_with_resources(*args, **kwargs):
+        def log_async_with_resources(*args, **kwargs):
             self.system_exporter.drain_resources(force=False)
             return original(*args, **kwargs)
 
-        processor.log = log_with_resources
+        processor.log_async = log_async_with_resources
         self.system_exporter.drain_resources()
 
     def __exit__(self, exc_type, exc, tb):

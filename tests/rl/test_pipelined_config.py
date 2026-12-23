@@ -77,7 +77,7 @@ def _model():
 
 
 def _train(**overrides):
-    kwargs = dict(steps=2, global_batch_size=4, seq_len=2048, ckpt_interval=1)
+    kwargs = dict(steps=2, global_batch_size=4, seq_len=2048, ckpt_interval=1, data_backend="torchtitan")
     kwargs.update(overrides)
     return make_test_train_config(**kwargs)
 
@@ -325,6 +325,12 @@ def test_colocated_pipeline_rejects_critic():
         _colocated(algorithm=algorithm)
 
 
+def test_pipelined_moe_recipe_enables_expert_replay_by_default():
+    config = _make_config()
+    assert config.algorithm.expert_replay.enabled is True
+    assert config.generator.enable_prefix_caching is True
+
+
 def test_pipelined_schedule_accepts_r3_expert_replay():
     config = _make_config(
         algorithm=_algorithm(expert_replay=ExpertReplayConfig(enabled=True)),
@@ -379,11 +385,14 @@ def test_pipelined_schedule_allows_non_unit_checkpoint_interval():
 
 
 def test_pipelined_schedule_keeps_controlled_sampling_and_loss_invariants():
-    with pytest.raises(ValidationError, match="controlled sampling"):
-        _make_config(
-            rollout=_rollout(temperature=0.7),
-            generator=_generator(temperature=0.7),
-        )
+    # A below-unit temperature is accepted; the masked nucleus is not.
+    config = _make_config(
+        rollout=_rollout(temperature=0.7),
+        generator=_generator(temperature=0.7),
+    )
+    assert config.rollout.temperature == 0.7
+    with pytest.raises(ValidationError, match="unmasked sampling"):
+        _make_config(rollout=_rollout(top_p=0.9))
     with pytest.raises(ValidationError, match="kl_coef"):
         _make_config(algorithm=_algorithm(kl_coef=0.1))
     with pytest.raises(ValidationError, match="loss_reduction"):

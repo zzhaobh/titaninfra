@@ -65,10 +65,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 from collections.abc import Sequence
 from dataclasses import replace
 from typing import Any
 
+from titaninfra.rl.errors import RolloutPolicyError, RolloutPolicyFailure
 from titaninfra.rl.services.worker_logging import configure_worker_logging
 from titaninfra.rl.types import Completion, PoolWeightVerification, WeightVerification
 
@@ -140,13 +142,16 @@ class _RankZeroGenerator:
         cache_salt: str | None = None,
         images: tuple = (),
     ) -> Completion:
-        return await self._rank0.generate.call_one(
+        result = await self._rank0.generate.call_one(
             request_id,
             token_ids,
             max_tokens=max_tokens,
             **({"cache_salt": cache_salt} if cache_salt is not None else {}),
             **({"images": images} if images else {}),
         )
+        if isinstance(result, RolloutPolicyFailure):
+            raise RolloutPolicyError(result.reason)
+        return result
 
     async def pause(self, mode: str = "abort", *, clear_cache: bool = True) -> None:
         await self._rank0.pause.call_one(mode, clear_cache=clear_cache)
@@ -177,25 +182,40 @@ class GeneratorPool:
     """Sticky per-session lease pool over the controller's generator replicas.
 
     ``generate`` routes by sticky session lease: the first request of a
-    session acquires the next replica in round-robin order, later turns of
-    the same session reuse it, and replica errors propagate without failover.
+    session acquires a replica, later turns reuse it, and replica errors
+    propagate without failover. Without a capacity limit, new sessions use
+    round-robin order. A capacity-limited pool shares request credits across
+    its callers on one event loop.
     Callers driving the pool directly must ``release_session`` every session
     they acquire; the lease is local routing state only, never vLLM KV.
     """
 
-    def __init__(self, generators: Sequence[Any]) -> None:
+    def __init__(
+        self, generators: Sequence[Any], *, first_replica: int = 0, max_inflight: int | None = None
+    ) -> None:
         generators = tuple(generators)
         if not generators:
             raise ValueError(
                 "GeneratorPool requires at least one generator replica, got an "
                 "empty sequence"
             )
+        if type(first_replica) is not int or not 0 <= first_replica < len(generators):
+            raise ValueError(f"first_replica must index a generator, got {first_replica!r}")
+        if max_inflight is not None and (type(max_inflight) is not int or max_inflight < 1):
+            raise ValueError(f"max_inflight must be a positive integer or None, got {max_inflight!r}")
         self._generators = generators
-        self._next_index = 0
+        self._next_index = first_replica
         self._session_replicas: dict[str, int] = {}
+        self._max_inflight = max_inflight
+        if max_inflight is not None:
+            self._replica_limit = (max_inflight + len(generators) - 1) // len(generators)
+            self._inflight = [0] * len(generators)
+            self._capacity_changed = asyncio.Event()
 
     @classmethod
-    def from_actors(cls, actors: Any) -> GeneratorPool:
+    def from_actors(
+        cls, actors: Any, *, first_replica: int = 0, max_inflight: int | None = None
+    ) -> GeneratorPool:
         """Build a pool from one actor handle or a sequence of actor handles.
 
         Each actor is wrapped behind its deterministic rank-0 slice so every
@@ -206,12 +226,42 @@ class GeneratorPool:
             actor_list = list(actors)
         else:
             actor_list = [actors]
-        return cls([_RankZeroGenerator(actor) for actor in actor_list])
+        return cls(
+            [_RankZeroGenerator(actor) for actor in actor_list], first_replica=first_replica, max_inflight=max_inflight
+        )
 
     @property
     def num_generators(self) -> int:
         """Number of generator replicas behind the pool."""
         return len(self._generators)
+
+    async def _reserve(self, session: str, limit: int) -> int:
+        """Wait until this request can reserve its replica and global credit."""
+        while True:
+            # Re-read the lease after each wait. A sibling turn may have
+            # acquired it while this request was waiting for global capacity.
+            replica = self._session_replicas.get(session)
+            if sum(self._inflight) < limit:
+                if replica is None:
+                    replica = min(
+                        range(self.num_generators),
+                        key=lambda index: (self._inflight[index], (index - self._next_index) % self.num_generators),
+                    )
+                if self._inflight[replica] < self._replica_limit:
+                    self._inflight[replica] += 1
+                    return replica
+            # Each waiter checks its own pinned replica. A blocked sticky turn
+            # does not prevent a new session from using a different replica.
+            self._capacity_changed.clear()
+            await self._capacity_changed.wait()
+
+    def _log_credit(self, action: str, request_id: str, replica: int, new_session: bool) -> None:
+        logger.info(
+            "rl_request %s monotonic_ns=%d request=%s replica=%d inflight=%d replica_inflight=%d "
+            "limit=%d replica_limit=%d new_session=%d",
+            action, time.monotonic_ns(), request_id, replica, sum(self._inflight), self._inflight[replica],
+            self._max_inflight, self._replica_limit, new_session,
+        )
 
     async def generate(
         self,
@@ -224,32 +274,38 @@ class GeneratorPool:
     ) -> Completion:
         """Sample one completion from the replica holding this session's lease.
 
-        The first request of a session acquires the next replica in
-        round-robin order; every later turn of that session reuses the same
-        replica. The lease is looked up or assigned before the replica call
-        with no intervening await, so concurrent turns of one session cannot
-        split across replicas. The replica's completion object is returned
-        unchanged (same identity), so pooled generation never rebuilds or
-        re-stamps behavior evidence, and a replica failure propagates
-        unchanged — the session is never reassigned or failed over.
+        New sessions use the least-loaded replica when credits are enabled.
+        The credit reservation and lease assignment have no intervening await.
+        The replica's completion and errors propagate unchanged.
         """
         session = session_key_for_request_id(request_id)
+        limit = self._max_inflight
+        if limit is None:
+            index = self._session_replicas.get(session, self._next_index)
+        else:
+            index = await self._reserve(session, limit)
         if session in self._session_replicas:
-            index = self._session_replicas[session]
             event = "reused"
         else:
-            index = self._next_index
-            self._next_index = (index + 1) % len(self._generators)
+            self._next_index = (index + 1) % self.num_generators
             self._session_replicas[session] = index
             event = "acquired"
-        logger.info("rl_session %s session=%s request=%s replica=%d", event, session, request_id, index)
-        return await self._generators[index].generate(
-            request_id,
-            token_ids,
-            max_tokens=max_tokens,
-            **({"cache_salt": cache_salt} if cache_salt is not None else {}),
-            **({"images": images} if images else {}),
-        )
+        try:
+            logger.info("rl_session %s session=%s request=%s replica=%d", event, session, request_id, index)
+            if limit is not None:
+                self._log_credit("admitted", request_id, index, event == "acquired")
+            return await self._generators[index].generate(
+                request_id,
+                token_ids,
+                max_tokens=max_tokens,
+                **({"cache_salt": cache_salt} if cache_salt is not None else {}),
+                **({"images": images} if images else {}),
+            )
+        finally:
+            if limit is not None:
+                self._inflight[index] -= 1
+                self._capacity_changed.set()
+                self._log_credit("returned", request_id, index, event == "acquired")
 
     @property
     def active_session_leases(self) -> tuple[str, ...]:
@@ -268,6 +324,8 @@ class GeneratorPool:
         index = self._session_replicas.pop(session, None)
         if index is not None:
             logger.info("rl_session released session=%s request=%s replica=%d", session, request_id, index)
+            if self._max_inflight is not None:
+                self._capacity_changed.set()
 
     async def pause(self, mode: str = "abort", *, clear_cache: bool = True) -> None:
         """Quiesce every replica before a weight move; loud on any failure."""
@@ -373,11 +431,18 @@ class GeneratorPool:
                 )
         first = verifications[0]
         for index, current in enumerate(verifications):
-            if current.verification_mode != first.verification_mode or (
-                current.verification_mode == "sampled" and (
-                    not current.sampled_digests or current.sampled_digests != first.sampled_digests
-                    or current.policy_version != first.policy_version or current.weight_version != first.weight_version
-                    or current.total_tensor_count != first.total_tensor_count
+            if (
+                current.verification_mode != first.verification_mode
+                or current.policy_version != first.policy_version
+                or current.weight_version != first.weight_version
+                or current.inventory_sha256 != first.inventory_sha256
+                or getattr(current, "draft_pair", None) != getattr(first, "draft_pair", None)
+                or getattr(current, "draft_resident_sha256", None) != getattr(first, "draft_resident_sha256", None)
+                or (
+                    current.verification_mode == "sampled" and (
+                        not current.sampled_digests or current.sampled_digests != first.sampled_digests
+                        or current.total_tensor_count != first.total_tensor_count
+                    )
                 )
             ):
                 raise RuntimeError(f"generator-{index} verification mismatch across replicas")
@@ -400,6 +465,7 @@ class GeneratorPool:
             previous_policy_version=verifications[0].previous_policy_version,
             weight_version=verifications[0].weight_version,
             verification_mode=first.verification_mode,
+            inventory_sha256=first.inventory_sha256,
             total_tensor_count=sum(v.total_tensor_count for v in verifications),
             last_full_verified_version=min(v.last_full_verified_version for v in verifications),
             get_version_rpc_seconds=max(v.get_version_rpc_seconds for v in verifications),

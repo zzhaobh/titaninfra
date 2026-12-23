@@ -4,10 +4,9 @@ from types import SimpleNamespace
 
 import pytest
 
-pytest.importorskip("torchtitan.rl.trainer.batcher")
+pytest.importorskip("torchtitan.rl.trainer.training_batch_builder")
 from tests.rl.test_message_env import _TOOL_CALL, _make_renderer, _sample
 from tests.rl.test_message_supervision import _run
-
 from titaninfra.rl.config import DiagnosticsConfig, GRPOConfig, MessageEnvironmentConfig
 from titaninfra.rl.environments.message import LocalToolEnv
 from titaninfra.rl.services.rollout import RolloutService
@@ -30,7 +29,8 @@ def test_block_metrics(tmp_path):
             text = _TOOL_CALL if request_id.endswith("turn-0") else "4"
             tokens = (*tok.encode(text), 163586)
             return Completion(
-                tokens, (-0.5,) * len(tokens), "stop", 0, dict(role="assistant", content=text), "r", stop_reason=163586
+                tokens, (-0.5,) * len(tokens), "stop", 0, dict(role="assistant", content=text), request_id,
+                stop_reason=163586,
             )
 
     svc = RolloutService(
@@ -57,6 +57,7 @@ def test_block_metrics(tmp_path):
     _, _, _, mb = _run(GRPOConfig, [sample], vocab=163600)
     metrics = policy_counts([[mb]])
     assert metrics["rl_block_tokens/text"] == metrics["rl_block_tokens/stop"] == 1
+    assert "rl_block_tokens/action" not in metrics
     mb.loss_mask[1] = False
     assert policy_counts([[mb]])["rl_block_tokens/text"] == 0
     rows = []
@@ -101,3 +102,72 @@ def test_denominators_and_rank_replicas():
     key = "rl_block_tokens/tool_use"
     assert train_scalars({key: [3, 3, 4, 4], "block_dp_rank": [0, 0, 1, 1]})[key] == 7
     assert key not in train_scalars({key: [3, 4], "block_dp_rank": [0, 0]})
+
+
+def test_action_block_counts_use_the_original_mask_and_shifted_ids():
+    import torch
+    from torchtitan.rl.trainer.training_sample_builder import TrainingSampleGroup
+
+    from titaninfra.recipes.action.parsing import parse_inkling_action
+    from titaninfra.rl.diagnostics.blocks import KINDS, classify, policy_counts
+    from titaninfra.rl.diagnostics.metrics_projection import train_scalars
+    from titaninfra.rl.diagnostics.train_metrics import combine_rank_metrics
+    from titaninfra.rl.services.trainer import _default_batcher_factory
+    from titaninfra.rl.types import Rollout, RolloutStatus, Turn
+
+    class Tokenizer:
+        def get_added_vocab(self):
+            return {"<|content_action|>": 200007}
+
+        def decode(self, ids):
+            assert ids == [18, 11, 19]
+            return "3,4"
+
+    renderer = SimpleNamespace(parse_completion=lambda tokens, finish: parse_inkling_action(Tokenizer(), tokens, finish))
+    ids = (200001, 200007, 18, 11, 19, 200010, 200006)
+    completion = Completion(ids, (-0.5,) * len(ids), "stop", 0, {"role": "assistant", "content": "3,4"}, "action")
+    weights = (0.0, 0.5, 0.5, 0.5, 0.5, 0.0, 0.0)
+    rollout = Rollout("sample", 0, RolloutStatus.COMPLETED, (Turn(completion, (1, 2), token_scales=weights),))
+    classified = classify(rollout, renderer)
+    assert classified.turns[0].token_scales == weights
+    assert classified.turns[0].block_spans == (
+        (0, 1, "unclassified"),
+        (1, 5, "action"),
+        (5, 6, "unclassified"),
+        (6, 7, "stop"),
+    )
+    assert KINDS[:5] == ("unclassified", "text", "thinking", "tool_use", "stop")
+    original = rollout_to_training_sample(rollout, 1.0)
+    sample = rollout_to_training_sample(classified, 1.0)
+    assert sample.loss_mask.tolist() == original.loss_mask.tolist()
+    assert sample.loss_weight.tolist() == original.loss_weight.tolist()
+    assert sample.block_ids.tolist() == [0, 0, 0, 5, 5, 5, 5, 0, 4]
+
+    batcher = _default_batcher_factory(
+        num_tokens_per_microbatch_per_dp_rank=32,
+        max_context_length=32,
+        num_prompts_per_train_step=1,
+        dp_degree=1,
+        pad_id=0,
+        temperature=1.0,
+        rdma_min_tensor_bytes=None,
+        hf_assets_path="",
+    )
+    batch, _ = batcher.add_training_samples(
+        training_sample_group=TrainingSampleGroup(group_id=0, training_samples=[sample], metrics=[])
+    )
+    (mb,) = batch.microbatch_groups[0][0]
+    key = "rl_block_tokens/action"
+    counts = policy_counts([[mb]], include_action=True)
+    assert counts[key] == batch.global_loss_token_counts.item() == 4
+    assert sum(counts.values()) == counts[key]
+    mb.generator_logprobs[2] = float("nan")
+    counts = policy_counts([[mb]], include_action=True)
+    assert counts[key] == 3 and sum(counts.values()) == 3
+
+    empty = SimpleNamespace(loss_mask=torch.zeros_like(mb.loss_mask), generator_logprobs=mb.generator_logprobs)
+    assert key not in policy_counts([[empty]])
+    zero = policy_counts([[empty]], include_action=True)
+    assert zero[key] == 0
+    combined = combine_rank_metrics([dict(counts, block_dp_rank=0)] * 2 + [dict(zero, block_dp_rank=1)] * 2)
+    assert train_scalars(combined)[key] == 3

@@ -1,10 +1,14 @@
-"""Four-GPU Inkling 2 Mini training with MDS or a read-only four-rank Grain data check."""
+"""Train Inkling 2 Mini or run a read-only Grain data check under torchrun."""
 
 import argparse
+import json
+import os
 from pathlib import Path
 
 from titaninfra import ModelConfig, StreamConfig, TrainConfig, Trainer
 from titaninfra.config.data import ResolutionPolicy
+from titaninfra.models.inkling2_loop.sharding import resolve_data_parallel
+from titaninfra.models.inkling2_loop.training import MINI_CONTEXT_TOKENS, layer_lr_overrides
 
 
 def build_config(
@@ -13,37 +17,103 @@ def build_config(
     hf_path: str,
     data: str,
     output: str,
-    seq_len: int = 2048,
+    seq_len: int | None = None,
+    dp_shard: int | None = None,
+    ep: int | None = None,
+    global_batch_size: int = -1,
     resume_step: str | None = None,
     check_data: bool = False,
-    grain_budget_policy: str = "exact",
+    grain_budget_policy: str | None = None,
+    grain_trim_alignment: int | None = None,
+    adamw_moment_cpu_offload_fraction: float = 0.0,
+    loop_lr_multiplier: float | None = 0.5,
+    router_lr_multiplier: float | None = None,
+    freeze_router: bool = False,
+    freeze_vision_encoder: bool = False,
+    vision_training: dict | None = None,
 ) -> tuple[ModelConfig, TrainConfig, list[StreamConfig]]:
     if mode not in ("scratch", "pretrain", "sft", "vision-sft"):
         raise ValueError(f"Unknown Inkling 2 Mini training mode: {mode}")
     if check_data and resume_step is not None:
         raise ValueError("--resume-step is unavailable for --check-data")
-    if resume_step is not None:
-        if not (Path(resume_step) / ".metadata").is_file():
+    step_path = Path(resume_step) if resume_step is not None else None
+    if step_path is not None:
+        if not (step_path / ".metadata").is_file():
             raise ValueError(f"Expected a complete DCP step with .metadata: {resume_step}")
         if (Path(output) / "checkpoints").exists():
             raise FileExistsError(f"Use a fresh output directory for --resume-step: {output}")
+    world_size = int(os.environ.get("WORLD_SIZE", "4"))
+    legacy_resume_without_mesh = step_path is not None
+    if step_path is not None and (step_path / "READY").exists():
+        from titaninfra.checkpointing.grain import header, verify
+
+        verify(step_path)
+        data_plan, info = header(step_path)
+        main = data_plan.get("main", data_plan)
+        saved_width = main["size"]
+        if seq_len is not None and seq_len != saved_width:
+            raise ValueError(f"seq_len must match the saved Grain width ({saved_width})")
+        seq_len = saved_width
+        saved_budget = main.get("budget_policy", "exact")
+        if grain_budget_policy is not None and grain_budget_policy != saved_budget:
+            raise ValueError("grain_budget_policy conflicts with the sealed data plan")
+        grain_budget_policy = saved_budget
+        saved_trim = info.get("schedule", {}).get("grain_trim_alignment")
+        if grain_trim_alignment is not None and grain_trim_alignment != saved_trim:
+            raise ValueError("grain_trim_alignment conflicts with the sealed training schedule")
+        grain_trim_alignment = saved_trim
+        # The data cursor can be consumed at a different DP size. Only infer
+        # the physical placement when the source and launch have equal DP.
+        mesh = info.get("source_mesh")
+        legacy_resume_without_mesh = mesh is None
+        if mesh is not None and info["dp"] == world_size:
+            legacy_resume_without_mesh = False
+            requested_shard = world_size if dp_shard == -1 else dp_shard
+            if dp_shard is None:
+                dp_shard = mesh["dp_shard"]
+            if ep is None and (requested_shard is None or requested_shard == mesh["dp_shard"]):
+                ep = mesh["ep"]
+    if seq_len is None:
+        seq_len = MINI_CONTEXT_TOKENS
     scratch = mode == "scratch"
     sft = mode in ("sft", "vision-sft")
+    if freeze_vision_encoder and not sft:
+        raise ValueError("freeze_vision_encoder is only supported for sft and vision-sft")
+    if vision_training is not None and mode != "vision-sft":
+        raise ValueError("independent vision_training groups require vision-sft")
+    if grain_budget_policy is None:
+        grain_budget_policy = "exact"
     cumulative = grain_budget_policy == "cumulative"
-    if cumulative and not (check_data and sft):
-        raise ValueError("cumulative requires Grain sft or vision-sft (--check-data in the public recipe)")
+    if cumulative and not sft:
+        raise ValueError("cumulative requires Grain sft or vision-sft")
+    if grain_trim_alignment is not None and not sft:
+        raise ValueError("grain_trim_alignment requires Grain sft or vision-sft")
+    new_eight_rank_mesh = world_size == 8 and not legacy_resume_without_mesh
+    if dp_shard is None:
+        # Fresh supported 8-rank Mini jobs use one EP8 shard group. Existing
+        # metadata-free checkpoints retain their historical recipe topology.
+        dp_shard = 8 if new_eight_rank_mesh else (4 if world_size == 8 else world_size)
+    shard_degree = world_size if dp_shard == -1 else dp_shard
+    if world_size < 1 or shard_degree < 1 or world_size % shard_degree:
+        raise ValueError("dp_shard must be -1 or a positive divisor of the torchrun world size")
+    if ep is None:
+        candidates = (8, 4, 2, 1) if new_eight_rank_mesh else (2, 1) if mode == "pretrain" else (4, 2, 1)
+        ep = next(degree for degree in candidates if shard_degree % degree == 0)
+    if ep < 1 or shard_degree % ep or 128 % ep:
+        raise ValueError("ep must divide both the data parallel shard degree and the 128 Mini experts")
     model = ModelConfig(
         name="inkling2_loop/Mini",
         dtype="bf16",
         param_dtype="fp32",
-        dp_shard=4,
-        dp_replicate=1,
+        dp_shard=dp_shard,
+        dp_replicate=world_size // shard_degree,
         tp=1,
         cp=1,
         pp=1,
-        ep=2 if mode == "pretrain" else 4,
+        ep=ep,
         ep_backend="standard",
         freeze_expert_bias=not scratch,
+        freeze_router=freeze_router,
         attn_backend="flex",
         attn_mask_type="block_causal",
         ac_mode="full",
@@ -52,18 +122,28 @@ def build_config(
     train = TrainConfig(
         data_backend="grain",
         grain_budget_policy=grain_budget_policy,
+        grain_trim_alignment=grain_trim_alignment,
         grain_end_policy="infinite" if cumulative else "strict",
         local_batch_size=1,
-        global_batch_size=4,
+        global_batch_size=global_batch_size,
         seq_len=seq_len,
         steps=15 if sft else 20,
         optimizer_name="AdamW",
         lr=5e-6 if sft else (1e-4 if scratch else 1e-5),
+        layer_lr_overrides=layer_lr_overrides(
+            model.flavor,
+            loop_lr_multiplier=loop_lr_multiplier,
+            router_lr_multiplier=router_lr_multiplier,
+            freeze_router=model.freeze_router,
+        ),
+        freeze_params=["vision_encoder"] if freeze_vision_encoder else None,
+        vision_training=vision_training,
         beta1=0.9,
         beta2=0.95,
         eps=1e-8,
         weight_decay=0.1,
         optimizer_state_dtype="bf16",
+        adamw_moment_cpu_offload_fraction=adamw_moment_cpu_offload_fraction,
         max_grad_norm=1.0,
         warmup_steps=3 if sft else 5,
         min_lr_ratio=0.1,
@@ -168,14 +248,7 @@ def check_streams(model, train, streams):
 
     from titaninfra.engine.grain import bind_schedule, coordinates
 
-    size = dist.get_world_size()
-    if (
-        size != model.dp_shard * model.dp_replicate
-        or size != 4
-        or max(model.tp, model.cp, model.pp) != 1
-        or model.ep not in (2, 4)
-    ):
-        raise ValueError("expected four world DP ranks with EP=2 or EP=4")
+    size, shard = resolve_data_parallel(model, world_size=dist.get_world_size())
     cfg = preview_config(model, train, streams)
     tok = cfg.tokenizer.build(tokenizer_path=cfg.hf_assets_path)
     vision = streams[0].resolution_policy is not None
@@ -184,6 +257,7 @@ def check_streams(model, train, streams):
         markers = vocab["<|content_image|>"], vocab["<|end_message|>"]
     images = image_tokens = 0
     inputs = labels = 0
+    planned_slots = executed_slots = 0
     weight = 0.0
     with closing(
         cfg.dataloader.build(
@@ -205,8 +279,22 @@ def check_streams(model, train, streams):
             n = y = 0
             visual_batches = []
             w = 0.0
-            for _ in range(u.gas):
-                b = next(it)
+            groups = [[next(it)] for _ in range(u.gas)]
+            if train.grain_trim_alignment is not None:
+                from titaninfra.data.grain_trim import trim_microbatch_groups
+                from titaninfra.engine.grain import local
+
+                groups, stats = local(
+                    dl.group,
+                    trim_microbatch_groups,
+                    groups,
+                    loader=dl,
+                    update=u,
+                    alignment=train.grain_trim_alignment,
+                )
+                planned_slots += u.physical_slots
+                executed_slots += stats["executed_slots_per_rank"] * size
+            for (b,) in groups:
                 if vision:
                     visual_batches.append(b)
                 n += int((~b.padding_mask).sum())
@@ -247,11 +335,13 @@ def check_streams(model, train, streams):
                         budget_policy=dl.cfg.budget_policy,
                         end_policy=dl.cfg.mode,
                         dp=size,
+                        dp_shard=shard,
                         ep=model.ep,
                         steps=cfg.training.steps,
                         inputs=inputs,
                         labels=labels,
                         weight=weight,
+                        **(dict(planned_slots=planned_slots, executed_slots=executed_slots) if planned_slots else {}),
                         **(dict(images=images, image_tokens=image_tokens) if vision else {}),
                     )
                 )
@@ -262,12 +352,72 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("scratch", "pretrain", "sft", "vision-sft"))
     parser.add_argument("--hf-path", required=True, help="Floating-point HF directory from convert_inkling2_loop.py")
-    parser.add_argument("--data", required=True, help="MDS for training, local Grain source for --check-data")
+    parser.add_argument("--data", required=True, help="Local Grain source for training or --check-data")
     parser.add_argument("--output")
-    parser.add_argument("--check-data", action="store_true", help="Check local Grain data with four CPU ranks")
+    parser.add_argument("--check-data", action="store_true", help="Check local Grain data with the torchrun CPU ranks")
     parser.add_argument("--resume-step", help="Exact DCP step directory; resume the original schedule in a new output")
-    parser.add_argument("--seq-len", type=int, default=2048)
-    parser.add_argument("--grain-budget-policy", choices=("exact", "cumulative"), default="exact")
+    parser.add_argument(
+        "--seq-len",
+        type=int,
+        help=(
+            f"Sequence length (default: {MINI_CONTEXT_TOKENS}; sealed Grain resume uses the saved length). "
+            "For an older 2048-token run without a Grain seal, pass --seq-len 2048."
+        ),
+    )
+    parser.add_argument(
+        "--dp-shard",
+        type=int,
+        help="FSDP shard degree (-1 for full world). A same-size Grain resume inherits the saved mesh by default.",
+    )
+    parser.add_argument(
+        "--ep",
+        type=int,
+        help="Expert degree within each shard group. Fresh eight-rank jobs use EP8 with full sharding.",
+    )
+    parser.add_argument(
+        "--global-batch-size",
+        type=int,
+        default=-1,
+        help="Global batch in rows (-1 uses the initial DP width or the saved Grain input budget on resume)",
+    )
+    loop = parser.add_mutually_exclusive_group()
+    loop.add_argument("--loop-lr-multiplier", type=float, default=0.5, help="Positive shared-layer LR scale")
+    loop.add_argument(
+        "--legacy-unscaled-loop",
+        dest="loop_lr_multiplier",
+        action="store_const",
+        const=None,
+        help="Reproduce an old checkpoint without a separate shared-layer group",
+    )
+    parser.add_argument("--freeze-router", action="store_true", help="Freeze only MoE router weights")
+    parser.add_argument(
+        "--vision-training",
+        type=json.loads,
+        help="JSON controls for vision-sft backbone and connector. Each accepts freeze and a positive lr_multiplier.",
+    )
+    parser.add_argument(
+        "--freeze-vision-encoder",
+        action="store_true",
+        help="Freeze the complete Mini vision encoder, including its merger, during Grain SFT",
+    )
+    parser.add_argument("--router-lr-multiplier", type=float, help="Positive router LR scale, composed with loop LR")
+    parser.add_argument(
+        "--grain-budget-policy",
+        choices=("exact", "cumulative"),
+        help="Exact by default. Cumulative SFT admits whole rows across epochs under a fixed step horizon.",
+    )
+    parser.add_argument(
+        "--grain-trim-alignment",
+        type=int,
+        help="Opt into SFT tail trimming, rounded up per wave. Use a multiple of 128 dividing the sequence length.",
+    )
+    parser.add_argument(
+        "--adamw-moment-cpu-offload-fraction",
+        type=float,
+        default=0.0,
+        help="Fraction of local AdamW moment bytes in pinned host memory, from 0 (default) to 1 (all). "
+        "For large moments append pinned_max_round_threshold_mb:1 to PYTORCH_ALLOC_CONF before launch.",
+    )
     args = parser.parse_args()
     if not args.output and not args.check_data:
         parser.error("training requires --output")

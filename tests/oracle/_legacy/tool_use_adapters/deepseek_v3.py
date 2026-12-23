@@ -87,7 +87,13 @@ class DeepSeekV3Adapter(ToolUseAdapter):
         if tools:
             template_kwargs["tools"] = tools
 
-        full_text = tokenizer.apply_chat_template(hf_messages, **template_kwargs)
+        from tests.oracle._jinja_oracle._template_render import (
+            apply_chat_template_preserving_none,
+        )
+
+        full_text = apply_chat_template_preserving_none(
+            tokenizer, hf_messages, **template_kwargs
+        )
         encoded = tokenizer(full_text, return_offsets_mapping=True, add_special_tokens=False)
         full_ids = encoded["input_ids"]
         token_starts = [off[0] for off in encoded["offset_mapping"]]

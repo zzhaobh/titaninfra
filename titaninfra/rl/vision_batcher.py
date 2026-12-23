@@ -7,13 +7,14 @@ from functools import cached_property
 import torch
 from PIL import Image
 
-from titaninfra.rl.services.supervision import MessageBatcher as Batcher
+from titaninfra.rl.expert_replay.batcher import ExpertReplayBatcher
+from titaninfra.rl.services.supervision import MessageBatcher
 from titaninfra.rl.vision import SPECS
 
 
-class VisionBatcher(Batcher):
+class VisionBatcher(MessageBatcher):
     @dataclass(kw_only=True, slots=True)
-    class Config(Batcher.Config):
+    class Config(MessageBatcher.Config):
         hf_assets_path: str
         family: str = "kimi_vl"
 
@@ -30,10 +31,15 @@ class VisionBatcher(Batcher):
         return AutoProcessor.from_pretrained(self._assets, trust_remote_code=True).image_processor
 
     def _pack_training_samples(self, training_samples):
+        special_tokens = {"image_id": self.spec.token, "video_id": self.spec.token}
         images = [image for sample in training_samples for image in sample.images]
         if not images:
-            return super()._pack_training_samples(training_samples)
-        # The upstream bank deduplicates images; Kimi needs one grid per run.
+            batch = super()._pack_training_samples(training_samples)
+            if self.family == "inkling2_loop":
+                # Inkling runs a dummy vision forward on ranks without images.
+                batch = replace(batch, model_kwargs={**batch.model_kwargs, "special_tokens": special_tokens})
+            return batch
+        # The upstream bank deduplicates images; contiguous scatter needs one grid per run.
         text = [replace(sample, images=(), image_placeholders=()) for sample in training_samples]
         batch = super()._pack_training_samples(text)
         grid = torch.tensor([image.grid_thw for image in images], dtype=torch.long)
@@ -57,8 +63,23 @@ class VisionBatcher(Batcher):
             **batch.model_kwargs,
             'pixel_values': values,
             'grid_thw': grid,
-            'special_tokens': {'image_id': self.spec.token, 'video_id': self.spec.token},
+            'special_tokens': special_tokens,
         })
+
+
+class InklingVisionExpertReplayBatcher(VisionBatcher, ExpertReplayBatcher):
+    """Pack Inkling vision inputs and replay routes on the same token layout."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(ExpertReplayBatcher.Config):
+        # Both parent configs add slots. Keep a single layout and inherit replay validation.
+        hf_assets_path: str
+        family: str = "inkling2_loop"
+
+        def __post_init__(self):
+            ExpertReplayBatcher.Config.__post_init__(self)
+            if self.family != "inkling2_loop":
+                raise ValueError("vision expert replay packing requires inkling2_loop")
 
 
 KimiImageBatcher = VisionBatcher

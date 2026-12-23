@@ -31,6 +31,7 @@ from typing import Any
 import msgspec
 
 from titaninfra.data.schema import (
+    ActionBlock,
     Block,
     HistoryPolicy,
     HistorySummaryBlock,
@@ -269,6 +270,12 @@ def _normalize_one_message(raw: dict, *, turn_role: str = "current") -> Normaliz
     # share the same string view.
     content_field: Any = raw.get("content")
     blocks_field: Any = raw.get("blocks")
+    if isinstance(content_field, list) and any(
+        isinstance(b, dict) and b.get("type") == "action" for b in content_field
+    ):
+        if blocks_field is not None:
+            raise ValueError("ambiguous action content and blocks")
+        blocks_field = content_field
 
     weight = _resolve_weight(raw, role)
     # tool_call_id: prefer the message-level field; fall back to the
@@ -289,6 +296,8 @@ def _normalize_one_message(raw: dict, *, turn_role: str = "current") -> Normaliz
                     break
     task = raw.get("task")
     structured_blocks = _coerce_blocks(role, content_field, blocks_field, tool_call_id)
+    if role != "assistant" and any(isinstance(b, ActionBlock) for b in structured_blocks):
+        raise ValueError("action requires assistant role")
 
     return NormalizedMessage(
         role=role,
@@ -353,6 +362,9 @@ def _coerce_blocks(
 def _decode_block_dict(blk: dict) -> Block | None:
     """Map a raw dict to the matching Block subclass via the ``type`` tag."""
     btype = blk.get("type", "text")
+    if btype == "action":
+        # A malformed target must never silently disappear during normalization.
+        return ActionBlock(text=blk.get("text", ""), weight=blk.get("weight"))
     try:
         if btype == "text":
             return TextBlock(text=blk.get("text", ""), weight=blk.get("weight"))
@@ -449,6 +461,8 @@ def _collect_history_summary_blocks(
 
 
 def _block_tag(blk: Block) -> str:
+    if isinstance(blk, ActionBlock):
+        return "action"
     if isinstance(blk, TextBlock):
         return "text"
     if isinstance(blk, ThinkingBlock):
@@ -465,6 +479,8 @@ def _block_tag(blk: Block) -> str:
 
 
 def _block_to_dict(blk: Block) -> dict:
+    if isinstance(blk, ActionBlock):
+        return {"type": "action", "text": blk.text, "weight": blk.weight}
     if isinstance(blk, TextBlock):
         return {"type": "text", "text": blk.text}
     if isinstance(blk, ThinkingBlock):
@@ -486,7 +502,7 @@ def _render_summary(template: str, blk: Block) -> str:
     template string — a stray ``{`` won't blow up production.
     """
     fields: dict[str, str] = {}
-    if isinstance(blk, (TextBlock, ThinkingBlock, ToolResultBlock, HistorySummaryBlock)):
+    if isinstance(blk, (TextBlock, ActionBlock, ThinkingBlock, ToolResultBlock, HistorySummaryBlock)):
         fields["content"] = getattr(blk, "text", "")
     if isinstance(blk, ToolUseBlock):
         fields["content"] = json.dumps(blk.input, ensure_ascii=False)

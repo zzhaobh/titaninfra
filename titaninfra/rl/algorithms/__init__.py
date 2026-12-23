@@ -14,22 +14,38 @@ falling through to a default estimator.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 
-from titaninfra.rl.algorithms.grpo import group_advantages
+from titaninfra.rl.algorithms.grpo import GRPOGroupScore, group_advantages, score_grpo_group
 from titaninfra.rl.algorithms.ppo import batch_advantages
-from titaninfra.rl.config import DAPOConfig, DrGRPOConfig, GRPOConfig, GSPOConfig, PPOConfig
+from titaninfra.rl.config import (
+    CISPOConfig,
+    DAPOConfig,
+    DPPOConfig,
+    DrGRPOConfig,
+    GRPOConfig,
+    GSPOConfig,
+    IcePopConfig,
+    PPOConfig,
+)
 from titaninfra.rl.types import RolloutGroup
 
 __all__ = ["advantages_for_groups"]
 
+_GroupAlgorithm = (
+    GRPOConfig | PPOConfig | DAPOConfig | DrGRPOConfig | GSPOConfig
+    | CISPOConfig | IcePopConfig | DPPOConfig
+)
+
 
 def advantages_for_groups(
-    groups: Sequence[RolloutGroup], algorithm: GRPOConfig | PPOConfig | DAPOConfig | DrGRPOConfig | GSPOConfig
+    groups: Sequence[RolloutGroup], algorithm: _GroupAlgorithm, *,
+    length_metrics: dict[str, int | float] | None = None,
 ) -> tuple[tuple[float, ...] | None, ...]:
     """One advantage entry per group, in input order.
 
-    For GRPO, Dr. GRPO, GSPO and DAPO, each group's rewards
+    For GRPO, Dr. GRPO, GSPO, DAPO, CISPO, IcePop and DPPO, each group's rewards
     go through :func:`group_advantages` independently, and a group with a
     missing reward or zero group variance maps to ``None`` (fail-closed
     exclusion); an empty input yields an empty result, matching the
@@ -51,7 +67,36 @@ def advantages_for_groups(
                 "batch_mean baseline for an unwired estimator"
             )
         return batch_advantages(groups, algorithm)
-    if isinstance(algorithm, (GRPOConfig, DAPOConfig, DrGRPOConfig, GSPOConfig)):
+    if isinstance(algorithm, GRPOConfig) and algorithm.length_penalty is not None:
+        scores: list[GRPOGroupScore | None] = []
+        for group in groups:
+            if len(group.candidate_indices) != len(group.rollouts):
+                raise ValueError("GRPO length scoring requires compact groups after truncation filtering")
+            rewards = _group_rewards(group)
+            if rewards is None:
+                scores.append(None)
+                continue
+            lengths = [sum(len(t.completion.token_ids) for t in r.turns) for r in group.rollouts]
+            scores.append(score_grpo_group(rewards, lengths, algorithm))
+        if length_metrics is not None:
+            # Include flat groups in both means. Excluding them would change
+            # the population when the deduction is enabled.
+            scored = [s for s in scores if s is not None]
+            count = sum(len(s.lengths) for s in scored)
+            length_metrics.update(
+                eligible_groups=len(scored),
+                eligible_responses=count,
+                length_only_groups=sum(s.length_only for s in scored),
+                penalized_responses=sum(p > 0 for s in scored for p in s.penalties),
+            )
+            if count:
+                length_metrics.update(
+                    raw_reward_mean=math.fsum(r for s in scored for r in s.raw_rewards) / count,
+                    training_reward_mean=math.fsum(r for s in scored for r in s.training_rewards) / count,
+                    penalty_mean=math.fsum(p for s in scored for p in s.penalties) / count,
+                )
+        return tuple(s.advantages if s is not None else None for s in scores)
+    if isinstance(algorithm, (GRPOConfig, DAPOConfig, DrGRPOConfig, GSPOConfig, CISPOConfig, IcePopConfig, DPPOConfig)):
         advantages: list[tuple[float, ...] | None] = []
         for group in groups:
             rewards = _group_rewards(group)

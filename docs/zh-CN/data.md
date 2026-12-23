@@ -99,7 +99,7 @@ mask、history policy、精确 token 统计和 packing 所需的信息，而不�
 | `thinking` | `text` | 推理内容，使用同一套 weight 瀑布。 |
 | `tool_use` | `id`、`name`、`input` 对象 | 与后续 `tool_result.tool_use_id` 配对。 |
 | `tool_result` | `tool_use_id`、`text`，可选 `is_error` | 工具输出默认不参与 loss。 |
-| `image` | `source`，例如 `{type: base64, data: ...}` | 图像 token 不参与 loss。 |
+| `image` | `source`，例如 Parquet/Lance 中的 `{type: bytes, data: ...}` | 图像 token 不参与 loss。 |
 | `history_summary` | `text`，可选 `compressed_turn_count`、`style` | 上游提供的压缩历史；normalize 不会自行生成摘要。 |
 
 完整 tool-loop 示例：
@@ -239,11 +239,11 @@ Grain Trainer 的训练、验证和占位行使用本地分词器的 `pad_token_
 
 启动和恢复仍需校验数据源完整性，完整重放选择和打包，并在内存中保留紧凑描述符。命中时跳过全量分词，各 rank 仍会对分配到的记录实际编码并核对计划。快照、分词器、处理代码、流配置、序列长度或打乱参数的变化可能导致未命中。文件缺失会自动重建；文件损坏时先停止任务、检查存储并移走对应 JSONL，再重试。I/O 错误会中止规划。该缓存可重建，独立于 DCP、DP 规模和工作进程数。显式步数的流式训练与验证各自有界读取，不生成此类文件。
 
-实验性调度器读取本地 JSONL、Parquet 和 Lance。配置 `resolution_policy` 时，原始 JSONL 仅允许 `inkling2_loop` 消息流。[Mini 只读预检](training.md#inkling-2-mini) 可在这三种格式中读取含内嵌 Base64 图像块的 `messages`。此例外不涵盖任意原始图像字节或多模态 Trainer 训练。使用 Python 3.11+ 和 `grain==0.2.19`。恢复训练时需要能访问同一份数据快照、分词器和媒体文件。读取远程数据时，另设可写缓存目录。
+实验性调度器读取本地 JSONL、Parquet 和 Lance。JSONL 仅承载纯文本上下文；配置 `resolution_policy` 的多模态流必须使用 Parquet 或 Lance 的二进制列（`images` 为 binary 或 `media.media_bytes` 为 binary，`messages` 图片块用二进制 `source.type="bytes"`）。JSONL 中含多模态媒体的行会在解码前被直接拒绝并给出可读诊断。[Mini 只读预检](training.md#inkling-2-mini) 通过 Parquet 或 Lance 读取多模态消息。此例外不涵盖任意原始图像字节或多模态 Trainer 训练。使用 Python 3.11+ 和 `grain==0.2.19`。恢复训练时需要能访问同一份数据快照、分词器和媒体文件。读取远程数据时，另设可写缓存目录。
 
 按[安装说明](../../README.zh-CN.md#elastic-grain)准备独立环境。`local` 指向单个 `.jsonl` 或 `.parquet` 文件、同格式平铺目录或 `.lance` 表；可选 `split` 为单层子目录。`text_key` 指向字符串，`messages_key` 指向 JSON 字符串或含 `role` 的结构体列表，可保留 `id`、`system`、`tools`。Lance 适配器可处理 `text_segments`、`image_positions` 和 `images` 或 `image_refs`；[Trainer](training.md#grain-dcp) 只支持无图文本与消息，禁止 `resolution_policy`。远程源用 `remote` 和环境凭据，`local` 改为独立可写缓存，`cache_limit` 默认 1 GiB。保留原始文件及 Lance 版本；快照漂移或读取错误需修复后重试。
 
-**Kimi-VL-A3B-Thinking-2506 CPU 数据验证。** 在 Grain 测试环境的仓库根目录执行下方命令，替换为包含 `tiktoken.model`、`tokenizer_config.json` 和 `tokenization_moonshot.py` 的受信本地目录（会执行其中的 Python 代码）。测试覆盖 JSONL、Parquet、Lance 转换、纯文本消息，以及底层 GrainLoader 的纯文本和交错 PNG 图文预训练跨格式恢复（外部 `image_refs` 包）。Grain 消息入口支持一轮用户内联 Base64 PNG 多图与助手纯文本回复；独立 Kimi 编码器仍只接受文本。官方像素处理等价性与 Kimi 模型训练需独立验证。
+**Kimi-VL-A3B-Thinking-2506 CPU 数据验证。** 在 Grain 测试环境的仓库根目录执行下方命令，替换为包含 `tiktoken.model`、`tokenizer_config.json` 和 `tokenization_moonshot.py` 的受信本地目录（会执行其中的 Python 代码）。测试覆盖 JSONL、Parquet、Lance 转换、纯文本消息，以及底层 GrainLoader 的纯文本和交错 PNG 图文预训练跨格式恢复（外部 `image_refs` 包）。Grain 消息入口支持一轮用户 PNG 图像块（Parquet/Lance 中使用二进制 `source.type="bytes"`）与助手纯文本回复；独立 Kimi 编码器仍只接受文本。官方像素处理等价性与 Kimi 模型训练需独立验证。
 
 [Thinking-2506](https://huggingface.co/moonshotai/Kimi-VL-A3B-Thinking-2506/tree/aa1730989e7558695b44ee493623e03bd325a994) 单轮 Grain 消息显式设置 `family="kimi_vl_thinking_2506"`、`full_sample` 和 `manual`。助手 `thinking`（可选）与 `text` 分块提供。思考内容及 `◁think▷…◁/think▷` 使用 `thinking_scale`，正文与结束标记权重为 1。设为 0 时，思考内容和标记保留在输入中，标签设为 -100，不计入损失分母。纯文本省略 `resolution_policy`。
 
@@ -251,7 +251,7 @@ Grain Trainer 的训练、验证和占位行使用本地分词器的 `pad_token_
 
 仅在底层 Grain 的 Kimi-VL 纯文本对话流中，设置 `pack_strategy="full_sample"` 且 `truncate_at_last_segment=False` 时，完整对话编码后最多可有 `seq_len + 1` 个 token。最后一个只作预测目标。例如 `seq_len=4096` 时，4097 个 token 移位后得到 4096 个输入。
 
-使用 `messages` 中的 `user` 和 `assistant` 两条消息，均用 `blocks`。用户的 `text` 块可与 `{"type":"image","source":{"type":"base64","data":"..."}}` 交错，`data` 为 PNG 的纯 Base64。助手使用一个 `text` 块，可在前面添加一个 `thinking` 块。底层配置示例：
+使用 `messages` 中的 `user` 和 `assistant` 两条消息，均用 `blocks`。用户的 `text` 块可与二进制 `image` 块（`{"type":"image","source":{"type":"bytes","data":...}}`）交错；JSONL 仅承载纯文本，不能携带多模态行。助手使用一个 `text` 块，可在前面添加一个 `thinking` 块。底层配置示例：
 
 ```python
 from titaninfra.config.data import ResolutionPolicy, StreamConfig

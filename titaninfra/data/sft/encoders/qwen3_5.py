@@ -8,7 +8,7 @@ are expanded by the Assembler and carry label=-100 (SegKind.IMAGE base_mask=0).
 
 from __future__ import annotations
 
-from titaninfra.data.schema import ImageBlock
+from titaninfra.data.schema import ActionBlock, ImageBlock
 from titaninfra.data.sft.capabilities import FEATURE_IMAGE
 from titaninfra.data.sft.encoders import register
 from titaninfra.data.sft.encoders.qwen3 import (
@@ -22,7 +22,7 @@ from titaninfra.data.sft.encoders.qwen3 import SUPPORTED_FEATURES as _Q3_FEATURE
 from titaninfra.data.sft.segment import SegKind, Segment, TokenClass
 from titaninfra.data.sft.types import NormalizedMessage
 
-SUPPORTED_BLOCKS = _Q3_BLOCKS | frozenset({ImageBlock})
+SUPPORTED_BLOCKS = (_Q3_BLOCKS - {ActionBlock}) | frozenset({ImageBlock})
 SUPPORTED_FEATURES = _Q3_FEATURES | frozenset({FEATURE_IMAGE})
 
 

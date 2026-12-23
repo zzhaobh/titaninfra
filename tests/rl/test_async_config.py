@@ -1,7 +1,7 @@
 import pytest
 from pydantic import ValidationError
 
-from tests.rl.test_actor_critic_service import _config, _ppo_algorithm
+from tests.rl.actor_critic_fixtures import _config, _ppo_algorithm
 from titaninfra.rl import AsyncConfig, RLConfig, ScheduleMode
 
 

@@ -135,7 +135,15 @@ def _assemble_group16_config(
             device_ids=_DEVICE_IDS,
         ),
         generator=generator.model_copy(
-            update={"request_timeout_seconds": _REQUEST_TIMEOUT_SECONDS, "enable_prefix_caching": expert_replay}
+            update={
+                # The request timeout has to cover the environment deadline,
+                # otherwise the socket aborts first and the group ends
+                # without a reward.
+                "request_timeout_seconds": max(
+                    _REQUEST_TIMEOUT_SECONDS, environment.timeout_seconds or 0.0
+                ),
+                "enable_prefix_caching": expert_replay,
+            }
         ),
         weights=VLLMWeightConfig(
             backend="nccl",
@@ -188,6 +196,7 @@ def make_kimi_math16_config(
         ckpt_subdir=ckpt_subdir,
         base_url=base_url,
         smoke_sample_id=smoke_sample_id,
+        expert_replay=expert_replay,
     )
     return _assemble_group16_config(
         base=base,
@@ -240,6 +249,7 @@ def make_kimi_math16_convergence_config(
         dump_folder=dump_folder,
         ckpt_subdir=ckpt_subdir,
         base_url=base_url,
+        expert_replay=expert_replay,
     )
     environment = FunctionEnvConfig(
         dataset=ARITHMETIC_DATASET_PATH,

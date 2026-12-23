@@ -1,6 +1,6 @@
 import pytest
 
-from tests.test_grain_trainer import recipe
+from tests.grain_train_support import recipe
 from titaninfra.config.data import StreamConfig, validate_scheduling_combination
 from titaninfra.config.train import TrainConfig, resolve_warmup_steps
 

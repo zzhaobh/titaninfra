@@ -33,7 +33,15 @@ from __future__ import annotations
 
 import json
 
-from titaninfra.data.schema import Message, TextBlock, ThinkingBlock, ToolResultBlock, ToolUseBlock
+from titaninfra.data.schema import (
+    ActionBlock,
+    InvalidSampleError,
+    Message,
+    TextBlock,
+    ThinkingBlock,
+    ToolResultBlock,
+    ToolUseBlock,
+)
 from titaninfra.data.sft.capabilities import (
     FEATURE_HISTORY_POLICY_DROP,
     FEATURE_LOSS_WEIGHT_PER_MESSAGE,
@@ -49,6 +57,7 @@ from titaninfra.data.sft.capabilities import (
     FEATURE_TYPE_OVERRIDES,
 )
 from titaninfra.data.sft.encoders import _blocks, register
+from titaninfra.data.sft.loss_policy import training_segments
 from titaninfra.data.sft.segment import SegKind, Segment, TokenClass
 from titaninfra.data.sft.types import (
     EncodedSample,
@@ -174,6 +183,14 @@ class ChatMLCompletion:
         markers = [_IM_START, '<tool_call>', '</tool_call>']
         if self.supports_thinking:
             markers.extend((_THINK_OPEN, _THINK_CLOSE))
+        action = None
+        if self.name == "qwen3":
+            from titaninfra.recipes.action.protocol import PROTOCOLS, action_enabled
+
+            profile = PROTOCOLS[self.name]
+            if action_enabled(self.tokenizer):
+                action = profile
+                markers.extend(action.special_tokens)
         cur = CompletionCursor(self, token_ids, finish_reason, context, markers)
         thinking = self.supports_thinking and (cur.ctx.thinking_open or cur.at(_THINK_OPEN))
         if thinking:
@@ -190,6 +207,10 @@ class ChatMLCompletion:
         body = cur.ordinary()
         if thinking:
             body = body.removeprefix('\n\n')
+        if action and cur.at(action.opening):
+            from titaninfra.recipes.action.parsing import parse_qwen_action
+
+            return parse_qwen_action(cur, body, action, self.stop_policy().stop_token_ids)
         cur.text(body.removesuffix('\n') if cur.at('<tool_call>') else body)
         if cur.partial:
             return cur.finish(SegKind.TOOL_CALL if cur.at('<tool_call>') else SegKind.CONTENT)
@@ -213,7 +234,7 @@ class ChatMLCompletion:
             cur.mark(SegKind.TOOL_CALL)
         return cur.finish()
 
-SUPPORTED_BLOCKS = frozenset({TextBlock, ThinkingBlock, ToolUseBlock, ToolResultBlock})
+SUPPORTED_BLOCKS = frozenset({ActionBlock, TextBlock, ThinkingBlock, ToolUseBlock, ToolResultBlock})
 SUPPORTED_FEATURES = frozenset({
     FEATURE_SYSTEM,
     FEATURE_HISTORY_POLICY_DROP,
@@ -245,7 +266,7 @@ _TOOLS_HEADER_SUFFIX = (
 )
 
 
-SUPPORTED_TYPE_OVERRIDES = frozenset({"text", "thinking", "tool_use"})
+SUPPORTED_TYPE_OVERRIDES = frozenset({"text", "action", "thinking", "tool_use"})
 SUPPORTED_BLOCK_WEIGHTS = SUPPORTED_TYPE_OVERRIDES
 
 
@@ -272,10 +293,7 @@ class Qwen3Encoder(ChatMLCompletion):
     ) -> EncodedSample:
         from titaninfra.data.sft.assembler import assemble
 
-        type_overrides = None
-        if isinstance(loss_config, dict):
-            type_overrides = loss_config.get("type_overrides")
-        segments = self.encode_segments(sample, type_overrides=type_overrides)
+        segments = training_segments(self, sample, loss_config)
         return assemble(
             segments, self.tokenizer, mode="sft", max_length=max_length,
             truncate_at_last_segment=truncate_at_last_segment,
@@ -294,7 +312,7 @@ class Qwen3Encoder(ChatMLCompletion):
         if self.name == "qwen3":
             scales = {} if type_overrides is None else type_overrides
             for tag in scales:
-                if tag not in {"thinking", "text", "tool_use"} and not (
+                if tag not in SUPPORTED_TYPE_OVERRIDES and not (
                     tag in {"tool_result", "image", "history_summary"} and scales[tag] == 0
                 ):
                     raise ValueError(f"Qwen3 unsupported type override: {tag}")
@@ -687,6 +705,17 @@ def _assistant_segments(
             is_generation=after_query,
             token_class=TokenClass.DECODED,
             msg_index=msg_index,
+        ))
+
+    actions = [b for b in msg.blocks if isinstance(b, ActionBlock)]
+    if actions:
+        if tool_calls or list(msg.blocks[-len(actions):]) != actions:
+            raise InvalidSampleError("Qwen3 actions require a terminal action run without tool calls")
+        from titaninfra.recipes.action.segments import action_segments
+
+        out.extend(action_segments(
+            actions, family="qwen3", index=msg_index, generation=after_query,
+            weight=msg_weight, overrides=scales,
         ))
 
     # Tool calls. Body's trailing \n (above) handles the body→first-call

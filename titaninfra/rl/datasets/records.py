@@ -2,6 +2,7 @@
 
 from collections.abc import Iterator
 
+from titaninfra.data.budget import DEFAULT_RECORD_WINDOW_BYTES
 from titaninfra.rl.types import Sample
 
 
@@ -54,7 +55,14 @@ def _sample(record) -> Sample:
 
 
 def tasks(
-    *, path: str, max_samples: int, split=None, stream_id=None, format=None, batch_size=32, max_bytes=256 << 20
+    *,
+    path: str,
+    max_samples: int,
+    split=None,
+    stream_id=None,
+    format=None,
+    batch_size=32,
+    max_bytes=DEFAULT_RECORD_WINDOW_BYTES,
 ) -> Iterator[Sample]:
     """Yield a bounded prefix in source order. The controller owns rollout and commit state."""
     from titaninfra.data.grain_records import read

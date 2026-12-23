@@ -25,17 +25,30 @@ def validate_logging_lineage(lineage):
         raise ValueError("logging_lineage.wandb_run_id must be a nonempty string or null")
 
 
-def restore_logging_lineage(train):
-    if not train.resume_from:
-        return
-    from titaninfra.utils.resume import _find_latest_step, _list_checkpoints, _resolve_resume_parent
+def restore_logging_lineage(train, *, bound: bool = False):
+    if bound:
+        from titaninfra.rl.checkpoint_integrity import SIDECAR_NAME, bound_resume_location, latest_checkpoint_step
 
-    parent = Path(_resolve_resume_parent(train.resume_from))
-    steps = _list_checkpoints(str(parent))
-    if not steps:
-        logger.debug("RL resume has no checkpoint logging lineage at %s", parent)
-        return
-    path = parent / _find_latest_step(steps) / "rl_state.json"
+        if train.resume_from:
+            parent, step = bound_resume_location(Path(train.resume_from))
+        else:
+            parent, step = Path(train.dump_folder) / train.ckpt_subdir, None
+        if step is None:
+            step = latest_checkpoint_step(parent)
+        if step is None:
+            return
+        path = parent / f"step-{step}" / SIDECAR_NAME
+    else:
+        if not train.resume_from:
+            return
+        from titaninfra.utils.resume import _find_latest_step, _list_checkpoints, _resolve_resume_parent
+
+        parent = Path(_resolve_resume_parent(train.resume_from))
+        steps = _list_checkpoints(str(parent))
+        if not steps:
+            logger.debug("RL resume has no checkpoint logging lineage at %s", parent)
+            return
+        path = parent / _find_latest_step(steps) / "rl_state.json"
     try:
         state = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:

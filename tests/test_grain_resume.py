@@ -9,7 +9,7 @@ import pytest
 import torch
 import torch.distributed.checkpoint as dcp
 
-from tests.test_grain_trainer import recipe
+from tests.grain_train_support import recipe
 from titaninfra.checkpointing import grain as ck
 from titaninfra.utils.resume import CheckpointSetup
 
@@ -496,6 +496,19 @@ def peer(rank, root):
         tx.contract = group.agree(lambda: ck.live(tx.trainer, 1))
         prepared = group.agree(lambda: tx.prepare(1))
         assert prepared["step"] == 1 and prepared["params"] == {"weight", "bias"}
+        tx.trainer.dataloader.dp_size = 2
+        parallelism = NS(
+            data_parallel_shard_degree=2 if rank == 0 else 1,
+            data_parallel_replicate_degree=1 if rank == 0 else 2,
+            expert_parallel_degree=1,
+        )
+        tx.trainer.config = NS(parallelism=parallelism)
+        with pytest.raises(ValueError, match="DP disagreement"):
+            tx.save(1)
+        parallelism.data_parallel_replicate_degree = 1
+        with pytest.raises(ValueError, match="rank 1: ValueError: inconsistent Grain FULL checkpoint or lineage"):
+            tx.save(1)
+        parallelism.data_parallel_shard_degree = 2
         tx.trainer.grain_failed = bool(rank)
         with pytest.raises(ValueError, match="rank 1: ValueError: inconsistent Grain FULL checkpoint or lineage"):
             tx.save(1)

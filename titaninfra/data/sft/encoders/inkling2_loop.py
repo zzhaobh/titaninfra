@@ -1,7 +1,9 @@
 import json
 
 from titaninfra.config.message_mask import block_multiplier
+from titaninfra.data.inkling2_effort import INKLING_EFFORTS
 from titaninfra.data.schema import (
+    ActionBlock,
     ImageBlock,
     InvalidSampleError,
     Message,
@@ -12,13 +14,15 @@ from titaninfra.data.schema import (
 )
 from titaninfra.data.sft.assembler import assemble
 from titaninfra.data.sft.encoders import register
+from titaninfra.data.sft.loss_policy import training_segments
 from titaninfra.data.sft.message_converter import to_ir_messages
 from titaninfra.data.sft.normalize import from_sft_sample
 from titaninfra.data.sft.segment import SegKind, Segment, TokenClass
 from titaninfra.data.sft.types import NormalizedSample, ParsedCompletion, StopPolicy
 from titaninfra.data.templates.definition import _INKLING2
+from titaninfra.recipes.action.protocol import action_enabled
 
-SUPPORTED_BLOCKS = frozenset({ImageBlock, TextBlock, ThinkingBlock, ToolResultBlock, ToolUseBlock})
+SUPPORTED_BLOCKS = frozenset({ActionBlock, ImageBlock, TextBlock, ThinkingBlock, ToolResultBlock, ToolUseBlock})
 SUPPORTED_FEATURES = frozenset(
     {
         "system",
@@ -38,7 +42,6 @@ SUPPORTED_FEATURES = frozenset(
         "type_overrides",
     }
 )
-_EFFORT = {"none": 0, "minimal": 0.1, "low": 0.2, "medium": 0.7, "high": 0.9, "xhigh": 0.99, "max": 0.99}
 _ROLE = {
     "user": "<|message_user|>",
     "assistant": "<|message_model|>",
@@ -53,7 +56,7 @@ def _effort(intent):
     if value is None:
         value = 0.9
     if isinstance(value, str):
-        value = _EFFORT.get(value.strip())
+        value = INKLING_EFFORTS.get(value.strip())
     if type(value) not in (int, float) or not 0 <= value <= 0.99:
         raise InvalidSampleError("reasoning_effort must be a known name or in [0, 0.99]")
     return 0 if intent and intent.mode == "off" else value or 0
@@ -84,7 +87,7 @@ def _system(content, kind=SegKind.SYSTEM):
     return Segment(_ROLE["system"] + content + _END, None, kind, "system", False, TokenClass.METADATA)
 
 
-SUPPORTED_TYPE_OVERRIDES = frozenset({"text", "thinking", "tool_use"})
+SUPPORTED_TYPE_OVERRIDES = frozenset({"text", "action", "thinking", "tool_use"})
 SUPPORTED_BLOCK_WEIGHTS = SUPPORTED_TYPE_OVERRIDES
 
 
@@ -106,6 +109,10 @@ class Inkling2Encoder:
         return StopPolicy(self.name, ids, eos)
 
     def parse_completion(self, token_ids, *, finish_reason, context=None):
+        if action_enabled(self.tokenizer):
+            from titaninfra.recipes.action.parsing import parse_inkling_action
+
+            return parse_inkling_action(self.tokenizer, token_ids, finish_reason)
         stop = 200006 if token_ids and token_ids[-1] == 200006 else None
         text = self.tokenizer.decode(list(token_ids[:-1] if stop else token_ids))
         blocks = []
@@ -141,7 +148,22 @@ class Inkling2Encoder:
             blocks = sorted(
                 msg.blocks, key=lambda b: -1 if isinstance(b, ThinkingBlock) else int(isinstance(b, ToolUseBlock))
             )
-            for block in blocks:
+            for j, block in enumerate(blocks):
+                if isinstance(block, ActionBlock):
+                    if not assistant:
+                        raise InvalidSampleError("action requires assistant role")
+                    if j and isinstance(blocks[j - 1], ActionBlock):
+                        continue
+                    end = j + 1
+                    while end < len(blocks) and isinstance(blocks[end], ActionBlock):
+                        end += 1
+                    from titaninfra.recipes.action.segments import action_segments
+
+                    segments.extend(action_segments(
+                        blocks[j:end], family=self.name, index=i, generation=True,
+                        weight=msg.weight, overrides=type_overrides, header=header,
+                    ))
+                    continue
                 if role == "tool":
                     ref = block.tool_use_id if isinstance(block, ToolResultBlock) else msg.tool_call_id
                     header = _ROLE[role] + (msg.name or calls.get(ref, ""))
@@ -221,9 +243,7 @@ class Inkling2Encoder:
         decoded_images=None,
         spatial_merge_size=None,
     ):
-        segments = self.encode_segments(sample, type_overrides=(loss_config or {}).get("type_overrides"))
-        if not any(s.has_target and s.loss_scale > 0 for s in segments):
-            raise InvalidSampleError("inkling2_loop: no supervised target")
+        segments = training_segments(self, sample, loss_config)
         return assemble(
             segments,
             self.tokenizer,

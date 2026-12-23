@@ -37,9 +37,11 @@ Three entry points:
 from __future__ import annotations
 
 import base64
+import hashlib
 import math
 import random
 import re
+from collections import Counter
 from collections.abc import Mapping
 from typing import Any
 
@@ -86,6 +88,15 @@ def _population_std(values: Any) -> float | None:
     return math.sqrt(variance)
 
 
+def _token_percentiles(counts: list[int]) -> dict[str, int | None]:
+    """Nearest-rank length percentiles over the observed samples."""
+    ordered = sorted(counts)
+    return {
+        key: ordered[math.ceil(q * len(ordered)) - 1] if ordered else None
+        for key, q in (("p50", 0.50), ("p90", 0.90), ("p99", 0.99))
+    }
+
+
 def _json_safe(value: Any) -> Any:
     """Recursively convert ``value`` to JSON-safe data without dropping fields."""
     if value is None or isinstance(value, (bool, int, str)):
@@ -109,6 +120,18 @@ def summarize_rollout_groups(groups: Any) -> dict:
     See the module docstring for field definitions. Population std (ddof=0)
     matches GRPO advantage normalization. Empty input returns explicit
     zeros/``None`` and never divides by zero.
+
+    For resolved groups, ``signals`` records the denominators for rollout and
+    reward coverage. Sampled trajectories have at least one turn. Score
+    eligibility requires a sampled trajectory, trainable status and no
+    length finish in any turn. Admission additionally applies group-level
+    requirements and algorithm-specific signal checks.
+
+    Generated token totals include every retained completion, regardless of
+    reward, admission or truncation. Stop tokens count completions whose
+    recorded finish reason is "stop". Request latency covers the measured
+    wall clock of individual retained completions. Failed requests without
+    a retained completion are outside this population.
     """
     checked = _checked_groups(groups)
 
@@ -119,10 +142,26 @@ def summarize_rollout_groups(groups: Any) -> dict:
     truncated = 0
     empty_text = 0
     token_counts: list[int] = []
+    stop_generated_tokens = 0
+    request_wall_times_ms: list[float] = []
+    trajectory_token_counts: list[int] = []
+    statuses: Counter[str] = Counter()
+    length_excluded = 0
+    score_eligible = 0
+    scored_eligible = 0
+    positive_eligible = 0
+    completed_eligible = 0
+    answer_extraction_observed = 0
+    answer_extracted = 0
     per_group: list[dict] = []
     all_rewards: list[float] = []
     zero_variance_groups = 0
     policy_versions: list[int] = []
+    duplicate_rollouts = 0
+    duplicate_sampled_trajectories = 0
+    multi_scored_groups = 0
+    multi_scored_zero_variance_groups = 0
+    group_success_counts: list[tuple[int, int]] = []
 
     for group in checked:
         identities.append(
@@ -133,32 +172,80 @@ def summarize_rollout_groups(groups: Any) -> dict:
             }
         )
         group_rewards: list[float] = []
+        group_keys: list[tuple] = []
         for rollout in group.rollouts:
             if rollout.block_observed and not block_metrics:
                 from titaninfra.rl.diagnostics.blocks import rollout_counts
 
                 block_metrics = rollout_counts(checked)
             num_rollouts += 1
+            statuses[rollout.status.value] += 1
+            length_finish = rollout.has_length_finish
+            length_excluded += length_finish
+            eligible = bool(rollout.turns) and rollout.status.is_trainable and not length_finish
+            if eligible:
+                score_eligible += 1
+                completed_eligible += rollout.status is RolloutStatus.COMPLETED
             policy_versions.append(rollout.policy_version)
             if rollout.status in _TRUNCATED_STATUSES:
                 truncated += 1
+            trajectory_tokens = 0
             for turn in rollout.turns:
                 completion = turn.completion
                 finish_reasons[completion.finish_reason] = (
                     finish_reasons.get(completion.finish_reason, 0) + 1
                 )
-                token_counts.append(len(completion.token_ids))
+                num_tokens = len(completion.token_ids)
+                token_counts.append(num_tokens)
+                if completion.finish_reason == "stop":
+                    stop_generated_tokens += num_tokens
+                wall_ms = completion.wall_time_ms
+                if (
+                    type(wall_ms) in (int, float)
+                    and math.isfinite(wall_ms)
+                    and wall_ms >= 0
+                    and completion.num_behavior_calls in (None, 1)
+                    and len(completion.behavior_request_ids or ()) <= 1
+                ):
+                    request_wall_times_ms.append(wall_ms)
+                trajectory_tokens += num_tokens
             if rollout.turns:
+                trajectory_token_counts.append(trajectory_tokens)
                 content = rollout.turns[-1].completion.message.get("content", "")
                 if isinstance(content, str) and content.strip() == "":
                     empty_text += 1
+            group_keys.append(
+                tuple(tuple(turn.completion.token_ids) for turn in rollout.turns)
+            )
             if rollout.reward is not None:
                 reward = rollout.reward.reward
                 group_rewards.append(reward)
                 all_rewards.append(reward)
+                if eligible:
+                    scored_eligible += 1
+                    positive_eligible += reward > 0.0
+                    breakdown = rollout.reward.breakdown
+                    if isinstance(breakdown, Mapping) and isinstance(breakdown.get("expected"), str):
+                        # Missing extraction evidence and a reported failed extraction are distinct.
+                        extracted = breakdown.get("extracted", ...)
+                        if extracted is None or isinstance(extracted, str):
+                            answer_extraction_observed += 1
+                            answer_extracted += isinstance(extracted, str) and bool(extracted.strip())
+        # Rollouts of one group that sampled the very same token stream: the
+        # sampling has collapsed onto one answer.
+        seen_keys = Counter(group_keys)
+        sampled_duplicates = sum(count - 1 for key, count in seen_keys.items() if key)
+        duplicate_rollouts += sampled_duplicates + max(0, seen_keys[()] - 1)
+        duplicate_sampled_trajectories += sampled_duplicates
+        successes = sum(1 for reward in group_rewards if reward > 0.0)
+        if group_rewards:
+            group_success_counts.append((len(group_rewards), successes))
         group_std = _population_std(group_rewards)
         if group_rewards and group_std == 0.0:
             zero_variance_groups += 1
+        if len(group_rewards) >= 2:
+            multi_scored_groups += 1
+            multi_scored_zero_variance_groups += group_std == 0.0
         per_group.append(
             {
                 "group_id": group.group_id,
@@ -174,19 +261,74 @@ def summarize_rollout_groups(groups: Any) -> dict:
     def ratio(count: int) -> float:
         return count / num_rollouts if num_rollouts else 0.0
 
+    # Unbiased pass@k: the chance that at least one of k draws from the group
+    # succeeds, 1 - C(n - c, k) / C(n, k), averaged over the groups that can
+    # supply k draws.
+    pass_at_k: dict[str, float] = {}
+    pass_at_k_groups: dict[str, int] = {}
+    for k in (1, 2, 4, 8):
+        values = [
+            1.0 - (math.comb(n - c, k) / math.comb(n, k))
+            if n >= k and n - c >= k
+            else (1.0 if c > 0 and n >= k else None)
+            for n, c in group_success_counts
+        ]
+        usable = [value for value in values if value is not None]
+        if usable:
+            pass_at_k[str(k)] = sum(usable) / len(usable)
+            pass_at_k_groups[str(k)] = len(usable)
+
+    signals = {}
+    if num_rollouts:
+        signals["signals"] = {
+            "num_turns": len(token_counts),
+            "sampled_trajectories": len(trajectory_token_counts),
+            "trajectory_tokens": _token_percentiles(trajectory_token_counts),
+            "statuses": dict(statuses),
+            "length_excluded": length_excluded,
+            "completed_eligible": completed_eligible,
+            "duplicate_sampled_trajectories": duplicate_sampled_trajectories,
+            "pass_at_k_groups": pass_at_k_groups,
+            "score_eligible": score_eligible,
+            "scored_eligible": scored_eligible,
+            "positive": sum(c for _, c in group_success_counts),
+            "positive_eligible": positive_eligible,
+            "multi_scored_groups": multi_scored_groups,
+            "multi_scored_zero_variance_groups": multi_scored_zero_variance_groups,
+            "answer_extraction_observed": answer_extraction_observed,
+            "answer_extracted": answer_extracted,
+        }
+
+    # A percentile over only the timed siblings would hide missing tail evidence.
+    full_latency_coverage = bool(token_counts) and len(request_wall_times_ms) == len(token_counts)
+    if full_latency_coverage:
+        request_wall_times_ms.sort()
+
     return {
+        **signals,
         **block_metrics,
         "num_groups": len(checked),
         "num_rollouts": num_rollouts,
         "groups": identities,
         "finish_reasons": finish_reasons,
+        "generated_tokens": sum(token_counts),
+        "stop_generated_tokens": stop_generated_tokens,
+        "request_latency_ms": {
+            "expected_count": len(token_counts),
+            "observed_count": len(request_wall_times_ms),
+            "p99": request_wall_times_ms[math.ceil(0.99 * len(token_counts)) - 1] if full_latency_coverage else None,
+            "max": request_wall_times_ms[-1] if full_latency_coverage else None,
+        },
         "truncated": {"count": truncated, "ratio": ratio(truncated)},
         "empty_text": {"count": empty_text, "ratio": ratio(empty_text)},
         "response_tokens": {
             "min": min(token_counts) if token_counts else None,
             "max": max(token_counts) if token_counts else None,
             "mean": _mean(token_counts),
+            **_token_percentiles(token_counts),
         },
+        "duplicate_rollouts": {"count": duplicate_rollouts, "ratio": ratio(duplicate_rollouts)},
+        "pass_at_k": pass_at_k,
         "rewards": {
             "per_group": per_group,
             "mean": _mean(all_rewards),
@@ -200,7 +342,7 @@ def summarize_rollout_groups(groups: Any) -> dict:
     }
 
 
-def rollout_json_records(groups: Any, *, record_artifacts: bool = False) -> list[dict]:
+def rollout_json_records(groups: Any, *, record_artifacts: bool = False, record_cache: bool = False) -> list[dict]:
     """One JSON-safe record per (rollout, turn), in original order.
 
     Token ids, behavior logprobs, finish/stop reasons, message and reward
@@ -213,12 +355,17 @@ def rollout_json_records(groups: Any, *, record_artifacts: bool = False) -> list
     bytes of the completion's captured routing (``None`` when the completion
     carries no artifact), decoding back to the immutable ``.npy`` payload;
     when ``False`` (the default) the field is absent entirely and the raw
-    array never enters the records.
+    array never enters the records. Salted R3 records include a digest
+    of the cache namespace and the observed prompt hit count. A null
+    count means that the backend did not report it. Set ``record_cache``
+    to keep just these two fields without serializing the R3 arrays.
     """
-    return _records(groups, record_artifacts=record_artifacts, include_prompts=True)
+    return _records(groups, record_artifacts=record_artifacts, include_prompts=True, record_cache=record_cache)
 
 
-def _records(groups, *, record_artifacts, include_prompts):
+def _records(groups, *, record_artifacts, include_prompts, record_cache=False):
+    if not isinstance(record_cache, bool):
+        raise ValueError(f"record_cache must be a bool, got {record_cache!r}")
     if not isinstance(record_artifacts, bool):
         raise ValueError(f"record_artifacts must be a bool, got {record_artifacts!r}")
     checked = _checked_groups(groups)
@@ -274,6 +421,8 @@ def _records(groups, *, record_artifacts, include_prompts):
                     "stop_reason": completion.stop_reason,
                     "message": _json_safe(completion.message),
                 }
+                if completion.sampling_seed is not None:
+                    record["sampling_seed"] = completion.sampling_seed
                 if turn.query_start is not None or turn.bridge_action is not None:
                     record.update(
                         query_start=turn.query_start,
@@ -287,8 +436,14 @@ def _records(groups, *, record_artifacts, include_prompts):
                     record["token_scales"] = list(turn.token_scales)
                 if turn.images:
                     record['image_sha256'] = [image.digest for image in turn.images]
-                if record_artifacts:
+                if record_artifacts or record_cache:
                     artifact = completion.routed_experts
+                    if artifact is not None and completion.cache_salt is not None:
+                        record["prefix_cache"] = {
+                            "salt_sha256": hashlib.sha256(completion.cache_salt.encode("utf-8")).hexdigest(),
+                            "cached_tokens": completion.cached_tokens,
+                        }
+                if record_artifacts:
                     record["routed_experts"] = (
                         None
                         if artifact is None

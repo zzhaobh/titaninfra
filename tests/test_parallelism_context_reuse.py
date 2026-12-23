@@ -4,6 +4,8 @@ from titaninfra.engine import train_step
 
 
 def _context(**overrides):
+    from torchtitan.config.parallelism import ParallelismConfig
+
     values = {
         "dp_replicate": 1,
         "dp_shard": 2,
@@ -14,6 +16,8 @@ def _context(**overrides):
         "world_size": 2,
         "enable_sequence_parallel": False,
         "_real_pp_group_for_fake_spmd": None,
+        "storage_sharding": ParallelismConfig().storage_sharding,
+        "process_group_options": {},
     }
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -48,3 +52,20 @@ def test_different_topology_does_not_reuse_parallelism_context():
     assert share(different_tp) is different_tp
     assert share(different_sp) is different_sp
     assert len(cache) == 3
+
+
+def test_different_storage_sharding_does_not_reuse_parallelism_context():
+    import dataclasses
+
+    cache, share = _cache_and_share()
+    first = _context()
+    base_storage = first.storage_sharding
+    flipped = dataclasses.replace(
+        base_storage,
+        unshard_in_current_stream=not base_storage.unshard_in_current_stream,
+    )
+    different_storage = _context(storage_sharding=flipped)
+
+    assert share(first) is first
+    assert share(different_storage) is different_storage
+    assert len(cache) == 2

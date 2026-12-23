@@ -16,7 +16,9 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from titaninfra.rl.errors import RolloutPolicyError
 from titaninfra.rl.gym.config import normalize_trusted_path
+from titaninfra.rl.repetition import RepetitionDetectionConfig, valid_finish
 from titaninfra.rl.types import Completion, Rollout, RolloutStatus, RubricOutput, Turn
 
 logger = logging.getLogger(__name__)
@@ -118,22 +120,33 @@ class GenerateContext:
                 f"generate_fn must return Completion, got {type(completion).__name__}"
             )
         if completion.policy_version != self.policy_version:
-            raise ValueError(
+            raise RolloutPolicyError(
                 "policy_version mismatch: requested "
                 f"{self.policy_version}, completion has {completion.policy_version}"
             )
         return completion
 
 
-def _status_for_completion(completion: Completion) -> RolloutStatus:
+def _status_for_completion(
+    completion: Completion, detector: RepetitionDetectionConfig | None = None
+) -> RolloutStatus:
     finish_reason = completion.finish_reason
+    if finish_reason in _PARSE_FAILURE_FINISH_REASONS and completion.stop_reason is None:
+        return RolloutStatus.ERROR_PARSE
+    if not valid_finish(finish_reason, completion.stop_reason, detector):
+        return RolloutStatus.ERROR_INFRA
     if finish_reason == _FINISHED:
         return RolloutStatus.COMPLETED
     if finish_reason == _LENGTH_TRUNCATED:
         return RolloutStatus.TRUNCATED_MAX_LENGTH
-    if finish_reason in _PARSE_FAILURE_FINISH_REASONS:
-        return RolloutStatus.ERROR_PARSE
-    return RolloutStatus.ERROR_POLICY
+    return RolloutStatus.REPETITION
+
+
+def _repetition_reward(detector: RepetitionDetectionConfig) -> RubricOutput:
+    return RubricOutput(
+        detector.reward,
+        breakdown={"stop_reason": "repetition_detected", "repetition_detection": detector.sampling_params()},
+    )
 
 
 def _coerce_reward(reward: float | RubricOutput) -> RubricOutput:
@@ -142,13 +155,26 @@ def _coerce_reward(reward: float | RubricOutput) -> RubricOutput:
     return RubricOutput(reward=float(reward))
 
 
-def _infra_failure(sample: Any, policy_version: int) -> Rollout:
+def _infra_error(exc: BaseException) -> str:
+    """Record safe failure identifiers without reading arbitrary exception text."""
+    name = type(exc).__name__
+    name = name[:64] if name.isascii() and name.isidentifier() else "Exception"
+    status = getattr(exc, "status_code", None)
+    if type(status) is int and 100 <= status <= 599:
+        return f"{name} (HTTP {status})"
+    os_error = exc if isinstance(exc, OSError) else exc.__cause__
+    if isinstance(os_error, OSError) and type(os_error.errno) is int and 0 <= os_error.errno <= 65535:
+        return f"{name} (errno {os_error.errno})"
+    return name
+
+
+def _infra_failure(sample: Any, policy_version: int, reason: str) -> Rollout:
     return Rollout(
         sample_id=sample.sample_id,
         policy_version=policy_version,
         status=RolloutStatus.ERROR_INFRA,
         turns=(),
-        reward=None,
+        infra_error=reason,
     )
 
 
@@ -160,6 +186,7 @@ async def run_function_rollout(
     policy_version: int = 0,
     config: FunctionEnvConfig | None = None,
     prompt_token_ids: tuple[int, ...] | None = None,
+    repetition_detection: RepetitionDetectionConfig | None = None,
 ) -> Rollout:
     """Run one single-turn rollout for ``sample`` and return a completed ``Rollout``.
 
@@ -167,7 +194,7 @@ async def run_function_rollout(
     return either a ``Completion`` or a ``FunctionEnvResult``. The adapter
     creates exactly one ``Turn`` holding the original, unmodified
     ``Completion`` — token ids and behavior logprobs are never re-rendered.
-    ``reward_fn`` is evaluated separately against that turn.
+    Confirmed repetition has a fixed reward. Other trainable outcomes use ``reward_fn``.
 
     Policy-version mismatches raise ``ValueError`` — both for completions
     obtained through ``GenerateContext.generate`` and for completions a
@@ -216,31 +243,35 @@ async def run_function_rollout(
         raise
     except asyncio.CancelledError:
         raise
-    except Exception:
-        logger.exception(
-            "function rollout hit an infra error (sample_id=%s); returning ERROR_INFRA",
-            sample.sample_id,
-        )
-        return _infra_failure(sample, policy_version)
+    except Exception as exc:
+        reason = _infra_error(exc)
+        logger.error("function rollout infrastructure failure for sample %s (%s)", sample.sample_id, reason)
+        return _infra_failure(sample, policy_version, reason)
 
     completion = outcome.completion if isinstance(outcome, FunctionEnvResult) else outcome
     if not isinstance(completion, Completion):
         raise TypeError(f"rollout_fn must return Completion or FunctionEnvResult, got {type(completion).__name__}")
     if completion.policy_version != policy_version:
-        raise ValueError(
+        raise RolloutPolicyError(
             "policy_version mismatch: requested "
             f"{policy_version}, completion has {completion.policy_version}"
         )
 
     turn = Turn(completion=completion, prompt_token_ids=prompt_ids)
-    status = _status_for_completion(completion)
-    reward = _coerce_reward(reward_fn(sample, completion)) if reward_fn is not None else None
+    status = _status_for_completion(completion, repetition_detection)
+    reward = None
+    if status is RolloutStatus.REPETITION:
+        assert repetition_detection is not None
+        reward = _repetition_reward(repetition_detection)
+    elif status.is_trainable and reward_fn is not None:
+        reward = _coerce_reward(reward_fn(sample, completion))
     return Rollout(
         sample_id=sample.sample_id,
         policy_version=policy_version,
         status=status,
         turns=(turn,),
         reward=reward,
+        infra_error="invalid generation finish or stop reason" if status is RolloutStatus.ERROR_INFRA else None,
     )
 
 

@@ -160,6 +160,10 @@ def jpeg(color):
     return buf.getvalue()
 
 
+def _binary_image_block(raw):
+    return {"type": "image", "source": {"type": "bytes", "data": raw}}
+
+
 def test_lance(tmp_path, tok):
     images = [jpeg("red"), jpeg("blue")]
     sizes = [{"width": 64, "height": 32}] * 2
@@ -196,6 +200,63 @@ def test_lance(tmp_path, tok):
         assert doc.tokens == gold.tokens and doc.images[1] == gold.images[1]
         assert torch.equal(doc.images[0], gold.images[0])
     assert run(other, tokenizer, config, 2)[0].reason == "overlength"
+
+
+@pytest.mark.parametrize("suffix", ["parquet", "lance"])
+def test_binary_interleaved_matches_golden(tmp_path, tok, suffix):
+    images = [jpeg("red"), jpeg("blue")]
+    structured = dict(images=images, image_positions=[1, 1], text_segments=["q", "a"])
+    path = tmp_path / f"structured.{suffix}"
+    window(path, [structured], [0])
+    rows = IndexedSource(path, columns=["images", "image_positions", "text_segments"]).windows([[0]])[0]
+    config = cfg(resolution_policy=ResolutionPolicy(min_pixels=1024), add_bos_eos=False)
+    tokenizer = TextTokenizer(tok)
+    from titaninfra.data.multimodal.image_processor import preprocess_image
+    from titaninfra.data.multimodal.mm_doc_iter import _build_interleaved_doc
+
+    gold = _build_interleaved_doc(
+        ["q", "a"],
+        [1, 1],
+        [preprocess_image(b, min_pixels=1024) for b in images],
+        tokenizer,
+        (3, 4, 5),
+        spatial_merge_size=2,
+        add_bos_eos=False,
+    )
+    doc = run(rows, tokenizer, config)[0].document
+    assert doc.tokens == gold.tokens and doc.images[1] == gold.images[1]
+    assert torch.equal(doc.images[0], gold.images[0])
+
+
+@pytest.mark.parametrize("suffix", ["parquet", "lance"])
+def test_binary_messages_match_golden(tmp_path, tok, suffix):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    raw = jpeg("pink")
+    messages = chat()
+    messages[0]["blocks"].insert(0, _binary_image_block(raw))
+    source = pa.struct([("type", pa.string()), ("data", pa.binary())])
+    block = pa.struct([("type", pa.string()), ("text", pa.string()), ("source", source), ("weight", pa.float64())])
+    message = pa.struct(
+        [("role", pa.string()), ("content", pa.string()), ("blocks", pa.list_(block)), ("weight", pa.float64())]
+    )
+    table = pa.table({"messages": pa.array([messages], type=pa.list_(message))})
+    path = tmp_path / f"chat.{suffix}"
+    if suffix == "parquet":
+        pq.write_table(table, path)
+    else:
+        import lance
+
+        lance.write_dataset(table, str(path))
+    rows = IndexedSource(path, columns=table.column_names).windows([[0]])[0]
+    config = cfg(data_type="messages", resolution_policy=ResolutionPolicy())
+    doc = run(rows, tok, config)[0].document
+    from titaninfra.data.native_documents import _make_messages_doc_iter
+
+    gold = next(_make_messages_doc_iter([{"messages": messages}], tok, config, 512, image_decode_workers=1))
+    assert doc.tokens == gold.tokens and doc.images[1] == gold.images[1]
+    assert torch.equal(doc.images[0], gold.images[0])
 
 
 def test_vlm_chat(tmp_path, tok):

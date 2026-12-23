@@ -224,6 +224,10 @@ optimized path.
 
 ## Complete recipes
 
+Start with the [training recipes](recipes/README.md) for a Bash launcher,
+annotated Python configs and a walkthrough of offline planning, continued
+pretraining, elastic SFT, GRPO, checkpoint recovery and performance comparisons.
+
 Every recipe constructs its frozen configuration on CPU with all required
 fields explicit; importing one performs no I/O and starts no training. A real
 run needs the referenced data/model assets (and GPUs for RL).

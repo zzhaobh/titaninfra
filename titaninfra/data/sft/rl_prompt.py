@@ -157,6 +157,11 @@ def _rl_prompt_segments(
     encoder_name = router.route(normalized, family)
     require_normalized_history(encoder_name, normalized)
     enc = get_encoder(encoder_name, tokenizer)
+    from titaninfra.data.schema import ActionBlock
+    from titaninfra.recipes.action.protocol import check_action_tokens
+
+    if any(isinstance(b, ActionBlock) for m in normalized.messages for b in m.blocks):
+        check_action_tokens(tokenizer, family)
     segments = enc.encode_segments(normalized)
     if options is not None:
         options["prompt_end_role"] = normalized.messages[-1].role

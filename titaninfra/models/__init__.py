@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 from titaninfra.models.moe_balance import MoEBalanceSpec, register_moe_balance
 
 if TYPE_CHECKING:
-    from torchtitan.protocols.model_spec import ModelSpec
+    from torchtitan.models.base.model import BaseModel
 
 logger = logging.getLogger(__name__)
 
@@ -31,12 +31,19 @@ def is_supported(family: str) -> bool:
     return family in _SUPPORTED_FAMILIES
 
 
-def load_model_spec(family: str, flavor: str, *, parallelism=None) -> "ModelSpec":
-    """Load a model specification from a TitanInfra family.
+def load_model_spec(
+    family: str,
+    flavor: str,
+    *,
+    parallelism=None,
+    attn_backend: str | None = None,
+) -> "BaseModel.Config":
+    """Load a model config from a TitanInfra family.
 
-    parallelism is forwarded to the family model_registry so sharding
-    declarations follow the real topology. Unsupported families and flavors
-    raise ValueError and KeyError respectively.
+    parallelism and attn_backend (when the family accepts it) are forwarded to
+    the family model_registry so sharding and attention declarations follow the
+    requested topology. Unsupported families and flavors raise ValueError and
+    KeyError respectively.
     """
     if family not in _SUPPORTED_FAMILIES:
         raise ValueError(
@@ -54,11 +61,19 @@ def load_model_spec(family: str, flavor: str, *, parallelism=None) -> "ModelSpec
             f"请检查模块是否存在。"
         ) from e
 
-    # Strip the optional suffix before model_registry; attention backend is
-    # applied separately by the engine.
     base_flavor, _is_titaninfra = strip_titaninfra_suffix(flavor)
+    import inspect
+
+    requested = {"parallelism": parallelism}
+    if attn_backend is not None:
+        requested["attn_backend"] = attn_backend
+    parameters = inspect.signature(module.model_registry).parameters
+    accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values())
+    registry_kwargs = {
+        name: value for name, value in requested.items() if accepts_kwargs or name in parameters
+    }
     try:
-        model_spec = module.model_registry(base_flavor, parallelism=parallelism)
+        model_spec = module.model_registry(base_flavor, **registry_kwargs)
     except KeyError as e:
         configs_dict = getattr(module, f"{family}_configs", {})
         available = sorted(configs_dict.keys())
@@ -77,9 +92,9 @@ def strip_titaninfra_suffix(flavor: str) -> tuple[str, bool]:
     return flavor, False
 
 
-# Import each family independently to trigger registration. Optional dependency
-# failures are logged at info level; genuine internal import errors emit a
-# warning instead of being hidden as an unsupported-model error.
+# Import each family to trigger registration. TorchTitan and its runtime stack
+# are mandatory dependencies, so any import failure here is a real defect and
+# must fail loudly rather than silently dropping the family from the registry.
 _FAMILY_MODULES: tuple[str, ...] = (
     "inkling2_loop",
     "qwen3",        # Qwen3 dense and MoE variants
@@ -95,21 +110,8 @@ _FAMILY_MODULES: tuple[str, ...] = (
 )
 
 for _family in _FAMILY_MODULES:
-    try:
-        importlib.import_module(f"titaninfra.models.{_family}")  # Registration side effect
-        _SUPPORTED_FAMILIES.add(_family)
-    except ImportError as _exc:
-        _missing = getattr(_exc, "name", "") or ""
-        if _missing in (f"titaninfra.models.{_family}", "torchtitan") or _missing.startswith("torchtitan"):
-            logger.info(
-                "模型系列 %r 未注册：缺少可选依赖 %r（--no-deps 环境下属正常）。",
-                _family, _missing or "torchtitan",
-            )
-        else:
-            logger.warning(
-                "模型系列 %r 注册失败（非依赖缺失，疑似模块内部 import 错误）：%s",
-                _family, _exc,
-            )
+    importlib.import_module(f"titaninfra.models.{_family}")
+    _SUPPORTED_FAMILIES.add(_family)
 del _family
 
 

@@ -19,14 +19,11 @@ References:
 """
 
 import math
+from functools import lru_cache
+from types import FunctionType
 
 import torch
 from torch.optim import Optimizer
-
-# Compile static Newton-Schulz kernels for each weight shape. DeepSeek V3 has
-# more than eight distinct matrix shapes, so raise Dynamo's recompile limit to
-# avoid silently falling back to eager execution.
-torch._dynamo.config.recompile_limit = 16
 
 
 def _should_gather(update) -> bool:
@@ -140,8 +137,61 @@ def _batched_newton_schulz_fake(X: torch.Tensor, steps: int) -> torch.Tensor:
     return torch.empty_like(X)
 
 
-_newton_schulz_compiled = torch.compile(_newton_schulz_impl, dynamic=False)
-_batched_newton_schulz_compiled = torch.compile(_batched_newton_schulz_impl, dynamic=False)
+def _compile_ns(fn):
+    # The ninth Mini matrix shape can otherwise fall back to eager when an
+    # actor resets global Dynamo options. BF16 rounding then changes updates.
+    # Keep the existing 16-shape budget local to each static NS kernel.
+    return torch.compile(fn, dynamic=False, recompile_limit=16, isolate_recompiles=True)
+
+
+_newton_schulz_compiled = _compile_ns(_newton_schulz_impl)
+_batched_newton_schulz_compiled = _compile_ns(_batched_newton_schulz_impl)
+
+
+@lru_cache(maxsize=4, typed=True)
+def _compile_ns_with_determinism(fn, deterministic: bool):
+    if type(deterministic) is not bool:
+        raise ValueError("Muon Inductor determinism must be a boolean")
+    # Isolated Dynamo regions can still consult non-isolated cache entries
+    # attached to the same code object. Give each explicit policy its own
+    # code identity, including when a diagnostic compiled the original
+    # function for an identical shape earlier in the process.
+    name = f"{fn.__name__}_inductor_deterministic_{deterministic}"
+    isolated = FunctionType(
+        fn.__code__.replace(co_name=name, co_qualname=name),
+        fn.__globals__,
+        name,
+        fn.__defaults__,
+    )
+    # PyTorch 2.16's fullgraph context drops the compiler config from the
+    # returned function's readback. Hold the same Inductor backend that
+    # torch.compile uses for backend="inductor" and read its actual patches.
+    backend = torch._TorchCompileInductorWrapper(mode=None, options={"deterministic": deterministic}, dynamic=False)
+
+    def readback():
+        config = backend.get_compiler_config()
+        if (
+            backend.config.get("deterministic") is not deterministic
+            or not isinstance(config, dict)
+            or config.get("deterministic") is not deterministic
+        ):
+            raise RuntimeError("PyTorch did not bind the requested Muon Inductor determinism")
+        return config
+
+    readback()
+    kernel = torch.compile(
+        isolated,
+        backend=backend,
+        dynamic=False,
+        fullgraph=True,
+        recompile_limit=16,
+        isolate_recompiles=True,
+    )
+    if kernel is isolated or not callable(getattr(kernel, "get_compiler_config", None)):
+        raise RuntimeError("PyTorch did not enable fullgraph compilation for the explicit Muon policy")
+    kernel.get_compiler_config = readback
+    return kernel
+
 
 _newton_schulz_iter = _newton_schulz_impl
 _batched_newton_schulz_iter = _batched_newton_schulz_impl
@@ -168,6 +218,9 @@ class Muon(Optimizer):
             are redistributed to the full matrix for exact Newton-Schulz, then
             re-sharded — replacing the default per-shard NS approximation.
             3D experts always use per-shard NS. (default: False).
+        ns_inductor_deterministic: Per-function Inductor deterministic mode.
+            None preserves the historical compiler behavior. Both explicit
+            modes bind only Newton-Schulz, without setting global ATen flags.
     """
 
     def __init__(
@@ -181,6 +234,7 @@ class Muon(Optimizer):
         ns_dtype: torch.dtype = torch.bfloat16,
         scale_factor: float = 1.0,
         gather_mode: bool = False,
+        ns_inductor_deterministic: bool | None = None,
     ):
         if lr < 0.0:
             raise ValueError(f"Invalid learning rate: {lr}")
@@ -188,6 +242,9 @@ class Muon(Optimizer):
             raise ValueError(f"Invalid momentum: {momentum}")
         if ns_steps < 1:
             raise ValueError(f"Invalid ns_steps: {ns_steps}")
+
+        if ns_inductor_deterministic is not None and type(ns_inductor_deterministic) is not bool:
+            raise ValueError("Muon ns_inductor_deterministic must be a boolean or None")
 
         defaults = {
             "lr": lr,
@@ -200,8 +257,7 @@ class Muon(Optimizer):
         super().__init__(params, defaults)
         self._ns_dtype = ns_dtype
         self._gather_mode = gather_mode
-
-
+        self._ns_inductor_deterministic = ns_inductor_deterministic
 
     def _compute_ns_update(self, p, buf, grad, group):
         """nesterov + Newton-Schulz (gather / per-shard 2D / batched 3D) + scale fold.
@@ -214,6 +270,11 @@ class Muon(Optimizer):
         nesterov = group["nesterov"]
         ns_steps = group["ns_steps"]
         sf = group["scale_factor"]
+        deterministic = self._ns_inductor_deterministic
+        ns_matrix, ns_batch = _newton_schulz_compiled, _batched_newton_schulz_compiled
+        if deterministic is not None:
+            ns_matrix = _compile_ns_with_determinism(_newton_schulz_impl, deterministic)
+            ns_batch = _compile_ns_with_determinism(_batched_newton_schulz_impl, deterministic)
 
         update = grad.lerp(buf, group["momentum"]) if nesterov else buf
 
@@ -234,9 +295,7 @@ class Muon(Optimizer):
             if transposed:
                 full_local = full_local.mT
             ns_input = full_local.to(self._ns_dtype)
-            full_local = _newton_schulz_compiled(ns_input, steps=ns_steps).to(
-                full_local.dtype
-            )
+            full_local = ns_matrix(ns_input, steps=ns_steps).to(full_local.dtype)
             if transposed:
                 full_local = full_local.mT
 
@@ -263,7 +322,11 @@ class Muon(Optimizer):
                 if transposed:
                     local = local.transpose(-2, -1)
                 ns_input = local.to(self._ns_dtype)
-                local = _batched_newton_schulz_compiled(ns_input, steps=ns_steps).to(local.dtype)
+                ns_output = ns_batch(ns_input, steps=ns_steps)
+                if (observer := getattr(self, "_batched_ns_observer", None)) is not None:
+                    observer.observe_ns(p, buf, grad, group, ns_input, ns_output)
+                local = ns_output.to(local.dtype)
+                del ns_output
                 if transposed:
                     local = local.transpose(-2, -1)
             else:
@@ -274,7 +337,7 @@ class Muon(Optimizer):
                     local = local.mT
 
                 ns_input = local.to(self._ns_dtype)
-                local = _newton_schulz_compiled(ns_input, steps=ns_steps).to(local.dtype)
+                local = ns_matrix(ns_input, steps=ns_steps).to(local.dtype)
 
                 if transposed:
                     local = local.mT
@@ -329,14 +392,13 @@ class Muon(Optimizer):
             # Batch momentum EMA across all params (foreach — 8× fewer launches).
             torch._foreach_lerp_(bufs, grads, 1.0 - beta)
             # Per-param NS (matmul — not foreach-able; gather redistributes per-param).
-            updates = [
-                self._compute_ns_update(p, buf, g, group)
-                for p, buf, g in zip(params, bufs, grads, strict=True)
-            ]
+            updates = [self._compute_ns_update(p, buf, g, group) for p, buf, g in zip(params, bufs, grads, strict=True)]
 
             # Apply decoupled weight decay and scaled updates with uniform alpha.
             if wd != 0.0:
                 torch._foreach_mul_(params, 1.0 - lr * wd)
             torch._foreach_add_(params, updates, alpha=-lr)
+            if (observer := getattr(self, "_batched_ns_observer", None)) is not None:
+                observer.observe_writeback(params, updates)
 
         return loss

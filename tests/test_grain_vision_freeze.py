@@ -54,7 +54,7 @@ def test_frozen_vision(tmp_path):
 
 
 def test_vision_optimizer():
-    from tests.test_grain_trainer import recipe
+    from tests.grain_train_support import recipe
     from titaninfra import ModelConfig
     from titaninfra.engine._pretrain_helpers import _build_optimizer_config
     from titaninfra.engine.pretrain import build_model_spec
@@ -95,7 +95,7 @@ def test_vision_optimizer():
 
 
 def test_freeze_layout():
-    from tests.test_grain_trainer import recipe
+    from tests.grain_train_support import recipe
     from titaninfra import ModelConfig
     from titaninfra.engine._pretrain_helpers import _build_optimizer_config
     from titaninfra.engine.pretrain import build_model_spec

@@ -52,12 +52,16 @@ full-tensor finite gate.
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
+import time
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
 import torch
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "UlpPublishMonitor",
@@ -325,6 +329,8 @@ class UlpPublishMonitor:
         self._last_metrics: dict[str, Any] | None = None
 
     # -- pass lifecycle -----------------------------------------------------
+        self._validated_seconds = 0.0
+        self._validated_samples = 0
 
     def begin_pass(self) -> None:
         self._current = {}
@@ -369,7 +375,17 @@ class UlpPublishMonitor:
                 if sample.master is not None:
                     groups.setdefault(sample.master.device, []).append(sample)
             for samples in groups.values():
+                started = time.perf_counter()
                 self._copy_and_validate(samples)
+                elapsed = time.perf_counter() - started
+                self._validated_seconds += elapsed
+                self._validated_samples += len(samples)
+                if elapsed > 1.0:
+                    logger.warning(
+                        "ULP monitor: validating %d samples took %.3fs",
+                        len(samples),
+                        elapsed,
+                    )
         except ValueError:
             raise
         except Exception as exc:
@@ -414,14 +430,17 @@ class UlpPublishMonitor:
 
     @staticmethod
     def _copy_and_validate(samples: list[_TensorSample]) -> None:
-        # All fp32 bytes first so every view stays aligned, even for odd sizes.
+        # Concatenate the samples on the device and bring the result back in
+        # one transfer. A copy per sample would be one device synchronization
+        # per parameter, and a component holds hundreds of them; the device
+        # concatenation costs one allocation and one blocking copy instead.
         masters = []
         payloads = []
         for sample in samples:
             assert sample.master is not None and sample.served is not None
             masters.append(sample.master.view(torch.uint8))
             payloads.append(sample.served.view(torch.uint8))
-        packed = torch.cat(masters + payloads).cpu()
+        packed = torch.cat(masters + payloads).to("cpu", copy=True)
         sizes = [s.sample_size for s in samples]
         boundary = sum(sizes) * 4
         master = packed[:boundary].view(torch.float32)
@@ -446,6 +465,13 @@ class UlpPublishMonitor:
         self._current = None
         prev = self._prev
 
+        logger.info(
+            "ULP monitor: validated %d samples in %.3fs",
+            self._validated_samples,
+            self._validated_seconds,
+        )
+        self._validated_seconds = 0.0
+        self._validated_samples = 0
         records: list[dict[str, Any]] = []
         totals = _Aggregate()
         for key in current:

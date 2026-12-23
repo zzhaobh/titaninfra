@@ -437,8 +437,9 @@ def test_standard_docker_runtime() -> None:
     assert '"torch==${TORCH_VERSION}+cu132"' in text
     assert "python -m pip install 'cuda-toolkit[curand]==13.2.2'" in text
     assert "python3-venv" in text
-    assert "3f967b109edc0c3653fd5a7c82152636a0cb6cdd" in text
+    assert "429b33b9fac14323c097771dfaa0ab11d246e1b7" in text
     assert "build_grain_engine.sh /opt/torchtitan" in text
+    assert "flash_attn_3-3.0.1-cp310-abi3-manylinux_2_28_x86_64.whl" in text
     assert 'RUN python -m pip install -r requirements.txt /opt/wheels/*.whl -e ".[train,data,eval]"' in text
     assert "grain.__version__ == '0.2.19'" in text
     assert "&& python -m pip check " in text
@@ -496,7 +497,9 @@ def test_bsd_license_metadata() -> None:
 
 def _public_markdown_files() -> list[Path]:
     view = set(_public_view_files())
-    candidates = list(REPO_ROOT.glob("*.md")) + list((REPO_ROOT / "docs").rglob("*.md"))
+    candidates = list(REPO_ROOT.glob("*.md"))
+    for subtree in ("docs", "recipes"):
+        candidates.extend((REPO_ROOT / subtree).rglob("*.md"))
     return sorted(path for path in candidates if str(path.relative_to(REPO_ROOT)) in view)
 
 

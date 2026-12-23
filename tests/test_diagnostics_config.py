@@ -122,8 +122,8 @@ def test_diagnostics_defaults_and_conflicts():
     assert not cfg.enable_moe_health_monitor and not cfg.enable_profiling
     with pytest.raises(ValueError):
         train(diagnostics=DiagnosticsConfig(logprob_ulp=True))
-    with pytest.raises(ValueError):
-        train(diagnostics=DiagnosticsConfig(block_metrics=True))
+    with pytest.raises(ValueError, match="block_metrics"):
+        train(data_backend="torchtitan", diagnostics=DiagnosticsConfig(block_metrics=True))
     with pytest.raises(ValueError):
         train(diagnostics={"moe_health_ep_reduce_interval": -1})
     with pytest.raises(ValueError):

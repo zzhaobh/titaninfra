@@ -179,6 +179,9 @@ MuonAdamW 将符合条件的 2D linear 权重交给 Muon，其余参数交给 Ad
 | `eval_steps` | `-1` | 使用 `val_streams` 时必须为正数。 |
 | `tokenizer_path` | `None` | tokenizer 路径，通常与模型资产目录一致。 |
 | `num_workers` | `1` | DataLoader worker 数，多流训练不要随意增大。 |
+| `prefetch_depth` | `2` | Grain worker 预取深度（1~64）；未设置时沿用 `prefetch_factor`，否则为 `2`。 |
+| `multimodal_worker_cpu_ratio` | `1.0` | 多模态图片解码任务与 tokenization 任务的绑定核心数比例。按 CPU 任务类型而非 stream 调度：tokenization 任务进 tokenization 池，图片/视频解码任务进多模态池；混合 rank 按该比例切分核域并逐样本汇合拼回；不可拆分路径（结构化 interleaved、`kimi_vl` `_kimi_chat`）保持整 job 走多模态池。 |
+| `worker_cpu_cores` | `None` | 显式覆盖每 rank（每 GPU）worker 绑定核心数；`None` 自动按可用 CPU ÷ 本机 DP rank/GPU 数推算。 |
 | `shuffle` | `False` | 打乱 Grain 源记录顺序。 |
 | `shuffle_seed` | `9176` | 数据 shuffle 种子，与模型 `seed` 不同。 |
 | `persistent_workers` | `False` | worker > 0 时跨 epoch 保持 worker。 |
@@ -265,7 +268,7 @@ MoE 健康监控观测专家负载，可用 `TrainConfig.moe_bias_schedule` 调�
 | `text_key` | `"text"` | `text` 模式读取的原始文本字段。 |
 | `messages_key` | `"messages"` | `messages` 模式读取的原始对话字段。 |
 | `family` | `None` | 原生编码器家族，Grain 从模型解析。 |
-| `resolution_policy` | `None` | 可选多模态图像分辨率预算。 |
+| `resolution_policy` | `None` | 可选多模态图像分辨率预算。多模态数据源须使用 Parquet 或 Lance 的二进制媒体列（`images` 或 `media.media_bytes`）；JSONL 仅支持纯文本。 |
 | `add_bos_eos` | `True` | 仅文本流插入 BOS/EOS；消息流不要显式设为 `True`。 |
 | `validate_template_alignment` | `False` | 诊断用：将前若干样本与 HF tokenize 结果比较。 |
 

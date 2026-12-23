@@ -111,6 +111,9 @@ def test_recipe_roundtrip_and_off_policy_gate():
     data = base.model_dump()
     data['algorithm'] = GSPOConfig(group_size=base.algorithm.group_size,
                                    num_prompts_per_step=base.algorithm.num_prompts_per_step)
+    with pytest.raises(ValueError, match='expert_replay'):
+        RLConfig(**data)
+    data['algorithm'] = data['algorithm'].model_copy(update={'expert_replay': base.algorithm.expert_replay})
     recipe = RLConfig(**data)
     assert isinstance(RLConfig.model_validate_json(recipe.model_dump_json()).algorithm, GSPOConfig)
     data['schedule'] = PipelinedConfig(max_policy_age=0, overlap='dcp_save')

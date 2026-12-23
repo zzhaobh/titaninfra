@@ -131,7 +131,13 @@ class Gemma4StateDictAdapter(StateDictAdapter):
     # ------------------------------------------------------------------
     # HF → TorchTitan
     # ------------------------------------------------------------------
-    def from_hf(self, hf_state_dict: dict[str, Any]) -> dict[str, Any]:
+    def from_hf(
+        self, hf_state_dict: dict[str, Any], *, is_quantized_layout: bool = False
+    ) -> dict[str, Any]:
+        if is_quantized_layout:
+            raise ValueError(
+                f"{type(self).__name__} does not support loading quantized HF checkpoints."
+            )
         state_dict: dict[str, Any] = {}
 
         prefix = _detect_hf_prefix(hf_state_dict)
@@ -213,7 +219,13 @@ class Gemma4StateDictAdapter(StateDictAdapter):
     # ------------------------------------------------------------------
     # TorchTitan → HF
     # ------------------------------------------------------------------
-    def to_hf(self, state_dict: dict[str, Any]) -> dict[str, Any]:
+    def to_hf(
+        self, state_dict: dict[str, Any], *, to_quantized_layout: bool = False
+    ) -> dict[str, Any]:
+        if to_quantized_layout:
+            raise ValueError(
+                f"{type(self).__name__} does not support loading quantized HF checkpoints."
+            )
         prefix = self._load_prefix
         export_map = _build_from_hf_map(prefix)
         to_hf_map: dict[str, str] = {

@@ -10,28 +10,6 @@ _REQUIRES_HF_V5 = pytest.mark.skipif(
 )
 
 
-TITAN_30B_A3B = {
-    "vocab_size": 151936,
-    "dim": 2048,
-    "n_layers": 48,
-    "n_heads": 32,
-    "n_kv_heads": 4,
-    "head_dim": 128,
-    "ffn_hidden_dim": 6144,
-    "moe_enabled": True,
-    "moe_hidden_dim": 768,          # moe_intermediate_size
-    "num_experts": 128,
-    "top_k": 8,
-    "num_shared_experts": 0,
-    "score_func": "softmax",
-    "route_norm": True,
-    "rms_norm_eps": 1e-6,
-    "rope_theta": 1000000.0,
-    "rope_dim": 128,
-    "rope_max_seq_len": 262144,
-    "qk_norm": True,
-}
-
 TITAN_8B = {
     "vocab_size": 151936,
     "dim": 4096,
@@ -48,123 +26,117 @@ TITAN_8B = {
 }
 
 
-class TestA7Config30BA3B:
-    """Tests for test a7 config30 ba3 b."""
+@pytest.fixture(scope="module")
+def pair():
+    import os
 
-    @pytest.fixture(scope="class")
-    def hf(self):
-        from transformers import Qwen3MoeConfig
-        return Qwen3MoeConfig(
-            vocab_size=151936,
-            hidden_size=2048,
-            intermediate_size=6144,
-            num_hidden_layers=48,
-            num_attention_heads=32,
-            num_key_value_heads=4,
-            head_dim=128,
-            moe_intermediate_size=768,
-            num_experts=128,
-            num_experts_per_tok=8,
-            decoder_sparse_step=1,
-            num_shared_expert=0,
-            norm_topk_prob=False,
-            rms_norm_eps=1e-6,
-            rope_theta=1000000.0,
-            hidden_act="silu",
-            attention_bias=False,
-            qk_norm=True,
-        )
+    from transformers import AutoConfig
+
+    from titaninfra.engine.pretrain import _load_model_spec
+
+    spec = _load_model_spec("kimi_k2_7", "Kimi-VL-A3B", seq_len=512)
+    local_default = "/root/torch216/models/Kimi-VL-A3B-Thinking"
+    path = (
+        os.environ.get("KIMI_THINKING_HF")
+        or (local_default if os.path.isdir(local_default) else None)
+        or "moonshotai/Kimi-VL-A3B-Thinking"
+    )
+    try:
+        hf_cfg = AutoConfig.from_pretrained(path, trust_remote_code=True, local_files_only=os.path.isdir(path))
+    except OSError as exc:
+        pytest.skip(f"Kimi-VL-A3B-Thinking config unavailable: {exc}")
+    tc = getattr(hf_cfg, "text_config", hf_cfg)
+    return spec, tc
 
 
-    def test_vocab_size(self, hf):
-        assert TITAN_30B_A3B["vocab_size"] == hf.vocab_size
+class TestA7ConfigKimiVLThinking:
+    """Parity checks between titaninfra Kimi-VL spec and HF Kimi-VL-A3B-Thinking config."""
 
-    def test_hidden_size(self, hf):
-        assert TITAN_30B_A3B["dim"] == hf.hidden_size
+    @staticmethod
+    def _moe_ff(spec):
+        return next(layer.feed_forward for layer in spec.layers if hasattr(layer.feed_forward, "routed_experts"))
 
-    def test_num_layers(self, hf):
-        assert TITAN_30B_A3B["n_layers"] == hf.num_hidden_layers
+    def test_vocab_and_hidden(self, pair):
+        spec, tc = pair
+        assert spec.vocab_size == tc.vocab_size
+        assert spec.dim == tc.hidden_size
 
-    def test_num_attention_heads(self, hf):
-        assert TITAN_30B_A3B["n_heads"] == hf.num_attention_heads
+    def test_num_layers(self, pair):
+        spec, tc = pair
+        assert len(spec.layers) == tc.num_hidden_layers
 
-    def test_num_kv_heads(self, hf):
-        assert TITAN_30B_A3B["n_kv_heads"] == hf.num_key_value_heads
+    def test_first_k_dense_prefix(self, pair):
+        spec, tc = pair
+        assert not hasattr(spec.layers[0].feed_forward, "routed_experts")
+        assert hasattr(spec.layers[1].feed_forward, "routed_experts")
+        assert tc.first_k_dense_replace == 1
 
-    def test_head_dim(self, hf):
-        assert TITAN_30B_A3B["head_dim"] == hf.head_dim
+    def test_num_attention_heads(self, pair):
+        spec, tc = pair
+        assert spec.layers[0].attention.n_heads == tc.num_attention_heads
+
+    def test_mla_dims(self, pair):
+        spec, tc = pair
+        attn = spec.layers[0].attention
+        assert attn.kv_lora_rank == tc.kv_lora_rank
+        assert attn.qk_nope_head_dim == tc.qk_nope_head_dim
+        assert attn.qk_rope_head_dim == tc.qk_rope_head_dim
+        assert attn.v_head_dim == tc.v_head_dim
+
+    def test_num_experts_and_top_k(self, pair):
+        spec, tc = pair
+        ff = self._moe_ff(spec)
+        assert ff.num_experts == tc.n_routed_experts
+        assert ff.router.top_k == tc.num_experts_per_tok
+
+    def test_route_norm(self, pair):
+        spec, tc = pair
+        ff = self._moe_ff(spec)
+        assert bool(ff.router.route_norm) == bool(tc.norm_topk_prob)
+
+    def test_moe_intermediate_size(self, pair):
+        spec, tc = pair
+        ff = self._moe_ff(spec)
+        assert ff.routed_experts.w2.in_features == tc.moe_intermediate_size
+        assert ff.routed_experts.w13.out_features == tc.moe_intermediate_size
+        assert ff.routed_experts.w13.num_linears == 2
+
+    def test_rms_norm_eps(self, pair):
+        spec, tc = pair
+        assert spec.layers[0].attention_norm.eps == tc.rms_norm_eps
+
+    def test_sigmoid_router_score(self, pair):
+        spec, _ = pair
+        from torchtitan.models.common import Sigmoid
+
+        ff = self._moe_ff(spec)
+        assert isinstance(ff.router.score_func, Sigmoid.Config)
 
 
-    def test_moe_enabled(self):
-        assert TITAN_30B_A3B["moe_enabled"] is True
-
-    def test_num_experts(self, hf):
-        assert TITAN_30B_A3B["num_experts"] == hf.num_experts
-
-    def test_top_k(self, hf):
-        assert TITAN_30B_A3B["top_k"] == hf.num_experts_per_tok
-
-    def test_moe_intermediate_size(self, hf):
-        assert TITAN_30B_A3B["moe_hidden_dim"] == hf.moe_intermediate_size
-
-    def test_num_shared_experts(self, hf):
-        assert TITAN_30B_A3B["num_shared_experts"] == hf.num_shared_expert
 
 
-    def test_intermediate_size(self, hf):
-        assert TITAN_30B_A3B["ffn_hidden_dim"] == hf.intermediate_size
+@pytest.fixture(scope="module")
+def hf():
+    from transformers import Qwen3Config
 
-    # ── Normalization ─────────────────────────────────────────
-
-    def test_rms_norm_eps(self, hf):
-        assert TITAN_30B_A3B["rms_norm_eps"] == hf.rms_norm_eps
-
-    def test_qk_norm_enabled(self, hf):
-        assert TITAN_30B_A3B["qk_norm"] == hf.qk_norm
-
-    # ── RoPE ──────────────────────────────────────────────────
-
-    @_REQUIRES_HF_V5
-    def test_rope_theta(self, hf):
-        assert TITAN_30B_A3B["rope_theta"] == hf.rope_parameters["rope_theta"]
-
-    def test_rope_dim_equals_head_dim(self, hf):
-        assert TITAN_30B_A3B["rope_dim"] == hf.head_dim
-
-
-    def test_q_proj_out_dim(self, hf):
-        """q_proj output = n_heads * head_dim。"""
-        titan_q_dim = TITAN_30B_A3B["n_heads"] * TITAN_30B_A3B["head_dim"]
-        hf_q_dim = hf.num_attention_heads * hf.head_dim
-        assert titan_q_dim == hf_q_dim
-
-    def test_kv_proj_out_dim(self, hf):
-        """kv_proj output = n_kv_heads * head_dim。"""
-        titan_kv_dim = TITAN_30B_A3B["n_kv_heads"] * TITAN_30B_A3B["head_dim"]
-        hf_kv_dim = hf.num_key_value_heads * hf.head_dim
-        assert titan_kv_dim == hf_kv_dim
+    return Qwen3Config(
+        vocab_size=151936,
+        hidden_size=4096,
+        intermediate_size=12288,
+        num_hidden_layers=36,
+        num_attention_heads=32,
+        num_key_value_heads=8,
+        head_dim=128,
+        rms_norm_eps=1e-6,
+        rope_theta=1000000.0,
+        hidden_act="silu",
+        attention_bias=False,
+        qk_norm=True,
+    )
 
 
 class TestA7Config8B:
     """Tests for test a7 config8 b."""
-
-    @pytest.fixture(scope="class")
-    def hf(self):
-        from transformers import Qwen3Config
-        return Qwen3Config(
-            vocab_size=151936,
-            hidden_size=4096,
-            intermediate_size=12288,
-            num_hidden_layers=36,
-            num_attention_heads=32,
-            num_key_value_heads=8,
-            head_dim=128,
-            rms_norm_eps=1e-6,
-            rope_theta=1000000.0,
-            hidden_act="silu",
-            attention_bias=False,
-            qk_norm=True,
-        )
 
     def test_vocab_size(self, hf):
         assert TITAN_8B["vocab_size"] == hf.vocab_size

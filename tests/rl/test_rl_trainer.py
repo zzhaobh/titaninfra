@@ -219,6 +219,7 @@ from tests.conftest import make_test_model_config, make_test_train_config
 from titaninfra.rl import (
     DiagnosticsConfig,
     EvaluationConfig,
+    ExpertReplayConfig,
     FunctionEnvConfig,
     FunctionRubricConfig,
     GRPOConfig,
@@ -578,6 +579,8 @@ def _algorithm(**overrides):
         normalize_advantage=True,
         advantage_epsilon=1e-6,
         loss_reduction="token_mean",
+        # The ordinary fake batches have no captured expert-route artifacts.
+        expert_replay=ExpertReplayConfig(enabled=False),
     )
     kwargs.update(overrides)
     return GRPOConfig(**kwargs)
@@ -3793,3 +3796,88 @@ def test_rollout_parquet_delta(tmp_path):
     path.write_bytes(b"bad")
     with pytest.raises(ValueError):
         list(delivery.iter_rollout_records(d))
+
+
+def test_global_pool_config_keeps_legacy_identity_and_limits_admission(tmp_path):
+    from titaninfra.rl import RolloutTestConfig
+
+    assert "global_rollout_pool" not in _resources().model_dump()
+    controls = dict(global_rollout_pool=True, generator_gpus=2, max_concurrent_rollouts=5)
+    shared = _resources(**controls, max_concurrent_rollout_groups=7)
+    config = _make_config(tmp_path, resources=shared, evaluation=_evaluation(sample_count=7))
+    assert config.model_dump()["resources"]["global_rollout_pool"] is True
+    assert config.algorithm.num_prompts_per_step == 2
+    with pytest.raises(ValueError, match="exactly one"):
+        _make_config(tmp_path, resources=_resources(**controls, rollout_workers=2))
+    with pytest.raises(ValueError, match="max_num_seqs"):
+        _make_config(tmp_path, resources=_resources(**controls), generator=_generator(max_num_seqs=2))
+    with pytest.raises(ValueError, match="largest"):
+        _make_config(tmp_path, resources=shared)
+    with pytest.raises(ValueError, match="divisible"):
+        _make_config(tmp_path, evaluation=_evaluation(sample_count=7))
+    with pytest.raises(ValueError, match="rollout_test.sample_count"):
+        _make_config(tmp_path, resources=_resources(**controls), rollout_test=RolloutTestConfig(sample_count=3, max_accuracy=0.99))
+
+
+@pytest.mark.parametrize("seed", [None, 7])
+def test_global_evaluation_is_one_ordered_frozen_snapshot(tmp_path, seed):
+    from titaninfra.rl.trainer import _evaluation_snapshot, _FixedEvaluator
+
+    config = _make_config(
+        tmp_path,
+        evaluation=_evaluation(seed=seed, sample_count=7),
+        resources=_resources(global_rollout_pool=True, max_concurrent_rollouts=3, max_concurrent_rollout_groups=4),
+    )
+    snapshot = _evaluation_snapshot(config)
+
+    class Runtime(_FakeRuntime):
+        def run_rollout_test(self, samples, *, include_groups, global_evaluation, request_seed=None):
+            assert global_evaluation and include_groups and request_seed == seed
+            if seed is not None:
+                self.ids, self.seed = {}, seed
+            return super().run_rollout_test(samples, include_groups=True)
+
+    runtime = Runtime([], rollout_test_results=[dataclasses.replace(_empty_step(2), excluded=14)])
+    evaluator = _FixedEvaluator(config, runtime, snapshot)
+    evaluator.run(2)
+    assert runtime.rollout_test_batches == [snapshot]
+    assert evaluator.records[0]["sample_ids"] == [sample.sample_id for sample in snapshot]
+    assert evaluator.records[0]["expected_rewards"] == 14
+    if seed is not None:
+        assert len(set(runtime.ids.values())) == 14
+
+
+@pytest.mark.parametrize("fault", ["version", "completion", "infra", "timeout", "pending"])
+def test_global_evaluation_rejects_partial_or_stale_slots(tmp_path, fault):
+    from titaninfra.rl.trainer import _evaluation_snapshot, _FixedEvaluator
+
+    config = _make_config(
+        tmp_path,
+        evaluation=_evaluation(sample_count=2),
+        resources=_resources(global_rollout_pool=True, max_concurrent_rollouts=2, max_concurrent_rollout_groups=2),
+    )
+
+    class Runtime(_FakeRuntime):
+        def run_rollout_test(self, samples, **kwargs):
+            result = super().run_rollout_test(samples, include_groups=True)
+            if fault == "pending":
+                return dataclasses.replace(result, pending=1, excluded=3)
+            first, second = result.rollout_groups
+            slot, sibling = first.rollouts
+            if fault == "version":
+                slot = dataclasses.replace(slot, policy_version=1)
+            elif fault == "completion":
+                turn = slot.turns[0]
+                wrong = dataclasses.replace(turn.completion, policy_version=1)
+                slot = dataclasses.replace(slot, turns=(dataclasses.replace(turn, completion=wrong),))
+            else:
+                status = RolloutStatus.ERROR_INFRA if fault == "infra" else RolloutStatus.ERROR_TIMEOUT
+                slot = dataclasses.replace(slot, status=status, turns=(), reward=None)
+            bad = dataclasses.replace(first, rollouts=(slot, sibling))
+            return dataclasses.replace(result, rollout_groups=(bad, second))
+
+    runtime = Runtime([], rollout_test_results=[_empty_step(2)])
+    evaluator = _FixedEvaluator(config, runtime, _evaluation_snapshot(config))
+    with pytest.raises((ValueError, RuntimeError), match="global evaluation"):
+        evaluator.run(2)
+    assert evaluator.failed and not evaluator.evaluated_versions

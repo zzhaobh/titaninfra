@@ -418,9 +418,10 @@ def test_mini_text(tmp_path, mini, monkeypatch, capsys):
 
 @pytest.mark.parametrize("vision", [False, True])
 def test_mini_messages(tmp_path, mini, vision):
-    import base64
     import io
 
+    import pyarrow as pa
+    import pyarrow.parquet as pq
     from PIL import Image
 
     from titaninfra.config.data import ResolutionPolicy, StreamConfig
@@ -432,9 +433,7 @@ def test_mini_messages(tmp_path, mini, vision):
 
     buf = io.BytesIO()
     Image.new("RGB", (80, 40), "red").save(buf, format="PNG")
-    image = dict(
-        type="image", source=dict(type="base64", media_type="image/png", data=base64.b64encode(buf.getvalue()).decode())
-    )
+    image = dict(type="image", source=dict(type="bytes", data=buf.getvalue()))
     rows = [
         dict(
             messages=[
@@ -444,8 +443,18 @@ def test_mini_messages(tmp_path, mini, vision):
         )
         for n in range(3 if vision else 1)
     ]
-    src = tmp_path / "chat.jsonl"
-    src.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    if vision:
+        src = tmp_path / "chat.parquet"
+        source = pa.struct([("type", pa.string()), ("data", pa.binary())])
+        block = pa.struct(
+            [("type", pa.string()), ("text", pa.string()), ("source", source), ("weight", pa.float64())]
+        )
+        message = pa.struct([("role", pa.string()), ("content", pa.string()), ("blocks", pa.list_(block))])
+        table = pa.table({"messages": pa.array([row["messages"] for row in rows], type=pa.list_(message))})
+        pq.write_table(table, src)
+    else:
+        src = tmp_path / "chat.jsonl"
+        src.write_text("".join(json.dumps(row) + "\n" for row in rows))
     tok = Processor(str(mini), True, "inkling2_loop")()
     opts = dict(family="inkling2_loop", data_type="messages", sft_mask_mode="manual", message_mask={})
     if vision:
@@ -483,6 +492,44 @@ def test_mini_messages(tmp_path, mini, vision):
     )
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == report
+
+
+def test_mini_vision_rejects_jsonl(tmp_path, mini):
+    import base64
+    import io
+
+    from PIL import Image
+
+    from titaninfra.config.data import ResolutionPolicy
+    from titaninfra.data.grain_token_stats import token_stats
+    from titaninfra.engine.grain import Processor
+
+    buf = io.BytesIO()
+    Image.new("RGB", (80, 40), "red").save(buf, format="PNG")
+    image = dict(
+        type="image",
+        source=dict(type="base64", media_type="image/png", data=base64.b64encode(buf.getvalue()).decode()),
+    )
+    row = dict(
+        messages=[
+            dict(role="user", blocks=[image, dict(type="text", text="Question?")]),
+            dict(role="assistant", blocks=[dict(type="text", text="Answer", weight=0.5)]),
+        ]
+    )
+    src = tmp_path / "chat.jsonl"
+    src.write_text(json.dumps(row) + "\n")
+    tok = Processor(str(mini), True, "inkling2_loop")()
+    with pytest.raises(ValueError, match="JSONL.*plain text.*Parquet.*Lance"):
+        token_stats(
+            src,
+            tok,
+            family="inkling2_loop",
+            data_type="messages",
+            sft_mask_mode="manual",
+            message_mask={},
+            resolution_policy=ResolutionPolicy(min_pixels=1),
+            seq_len=256,
+        )
 
 
 @pytest.mark.parametrize("family,kind", [("inkling2_loop", "text"), ("qwen3", "messages"), ("kimi_vl", "messages")])

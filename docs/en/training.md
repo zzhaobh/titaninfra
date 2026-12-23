@@ -80,6 +80,7 @@ Both training and `val_streams` bind the local Qwen3 fast tokenizer independentl
 
 - Set `async_checkpoint="disabled"`, `last_save_model_only=False`, `last_save_in_hf=False`, leave `exclude_from_loading` empty. Use `enable_first_step_checkpoint=True` to test access and `ckpt_interval` for periodic saves. One job writes each shared POSIX destination. All ranks need read/traverse access and permission to create and rename there. Budget space for full model, optimizer, LR, RNG, train and loader state, staging copies and retained steps; hashing and synchronous publication add I/O.
 - For supported Qwen3 `hard_truncate` text recipes with eight data-parallel ranks, use the same position scheme on every rank and across restarts. `causal` counts positions across the entire row. EP8 also supports `block_causal`, which resets positions at document boundaries. Both the loader and FULL resume reject a mismatch before fetching a batch. Older checkpoints cannot distinguish the two schemes and are read as `block_causal`. If the old run used continuous positions, start a new `causal` run in a fresh directory and load only the weights.
+- `train.grain_checkpoint_hash_workers` controls concurrent readers for full Grain checkpoint verification. It accepts an integer from 1 to 8, defaults to 4 and uses at most one reader per shard. Measure both reader counts on the same checkpoint in both orders. Page-cache hits can shorten the second pass. Each pass still checks every shard.
 - Grain MoE FULL checkpoints record the expert parallel degree whenever `ep > 1`. Resume with the same degree. A missing `expert_parallel_degree` is treated as EP1, so a legacy checkpoint without this field cannot resume as EP8.
 - On Grain FULL resume with `MuonAdamW`, `muon_gather_mode=False` requires the same logical DP degree. With `muon_gather_mode=True`, Muon updates full 2D matrices and DP may change if all other resume checks pass. CUDA results need not match byte for byte.
 - After interruption rerun with the same `dump_folder` to load the latest `checkpoints/step-N` with `.metadata`. Keep the same logical recipe, tokenizer, snapshot, horizon and shifted budget. Changing DP size or local batch changes placement and GAS; `global_batch_size=-1` reuses the saved target. A conflicting explicit budget fails. Restore the original settings or start a new output with weights only.
@@ -185,9 +186,105 @@ torchrun --nproc_per_node=8 examples/sft.py
 
 ### Inkling 2 Mini
 
+The maintained recipes derive `train.layer_lr_overrides` from the physical
+loop interval. Layers 6–17 receive 0.5 times their optimizer's scheduled
+rate once, including all three visits. An optional
+`--router-lr-multiplier 0.3` gives a gate 0.3 times this base rate
+outside the loop and 0.15 times inside. Both multipliers must be finite
+and positive. `--freeze-router` takes precedence and removes only the
+MoE gate from the optimizer. The expert selection bias is separate.
+Use `--legacy-unscaled-loop` when reproducing an old unscaled schedule.
+Continue a checkpoint with its original groups and freeze settings.
+
+**Experimental DistMuon for text SFT.** Start with a Mini Grain recipe
+using one text-only `messages` stream. Select the tested HSDP 2×4 and EP4
+layout explicitly with `--dp-shard 4 --ep 4`. Set the following
+fields together on the existing `TrainConfig`. Keep QK clipping and
+`vision_training` unset. This example matches the two base learning rates.
+
+```python
+candidate = {
+    "optimizer_name": "DistMuon",
+    "dist_muon_compile_ns": False,
+    "freeze_params": ["vision_encoder"],
+    "muon_lr": train.lr,
+    "muon_momentum": 0.95,
+    "muon_nesterov": True,
+    "muon_ns_steps": 5,
+    "muon_ns_dtype": "bf16",
+    "muon_weight_decay": 0.01,
+    "muon_min_ndim_size": 4096,
+    "muon_scale_factor": 0.2,
+    "muon_gather_mode": True,
+    "muon_include_router": False,
+}
+train = train.model_copy(update=candidate)
+```
+
+An explicit `False` uses eager Newton–Schulz iterations. `True` compiles
+them and accepts an optional Boolean `muon_ns_inductor_deterministic`
+for that kernel. Omitting both controls preserves the previous optimizer
+selection. Each expert and each gate/up projection in W13 has its own
+complete matrix for normalization, iteration and scaling. Physical shards
+do not define matrix boundaries. Other trainable parameters use AdamW.
+Keep these settings and the original schedule when resuming. The candidate
+cannot load a MuonAdamW optimizer state. RL and image SFT remain outside
+this experiment.
+
+To train only the connector within the vision stack, set
+`train.vision_training` on the Grain AdamW message recipe. For example,
+`vision-sft` accepts the following option.
+
+```shell
+--vision-training '{"backbone":{"freeze":true},"connector":{"lr_multiplier":0.25}}'
+```
+
+The connector receives one quarter of the scheduled base rate. Mini
+places it inside the vision encoder. The layout can also describe a
+separate projector. In SFT an omitted group remains trainable with a
+multiplier of 1. Multipliers must be positive and finite. An explicit
+freeze excludes a group from updates, optimizer state and clipping.
+Use these controls independently of `freeze_params` and keep language
+LR rules disjoint from the two vision groups. Changing groups starts
+a new optimizer schedule. Resume a full Grain checkpoint with the same
+settings. In RL, both vision groups remain frozen and requests to train
+either group are rejected pending weight-publication verification.
+
+For message SFT, `--freeze-vision-encoder` excludes the full tower and
+its merger from optimizer updates. It is opt-in. A frozen tower still
+participates in the forward pass. On a `vision-sft` stream you can set
+`image_budget` as below. The window includes text, image markers and the
+answer. The adapter rejects a whole sample if any view cannot fit while
+preserving its aspect ratio.
+
+```python
+from titaninfra.config.data import ResolutionPolicy, StreamConfig
+from titaninfra.data.multimodal.inkling2_image_budget import Inkling2ImageBudgetConfig
+
+budget = Inkling2ImageBudgetConfig(
+    min_side=40, max_side=4096, max_tokens_per_image=1024, max_tokens_total=2048
+)
+stream = StreamConfig(
+    local="/data/messages.parquet", family="inkling2_loop", tokenizer_name="inkling2_loop",
+    data_type="messages", pack_strategy="full_sample", add_bos_eos=False,
+    resolution_policy=ResolutionPolicy(min_pixels=1, max_pixels=4096**2),
+    image_budget=budget,
+)
+```
+
+`StreamConfig.image_budget` is opt-in and defaults to `None`; leaving it unset
+preserves existing stream serialization and encoding. It currently requires
+Inkling 2 Mini `messages`, a non-`None` `resolution_policy`, and
+`full_sample` packing without truncation. `Inkling2ImageBudgetConfig` defaults
+to a 40–4096 pixel side range, at most 1,024 visual tokens per image and 2,048
+across the sample. Its side bounds must stay in `[40, 4096]` and token limits
+must be positive. The whole packed sample budget includes text, image markers,
+visual cells and the answer; a sample is rejected if its images cannot fit in
+the remaining prompt space while preserving aspect ratio.
+
 [RL preparation](rl.md#inkling-2-mini-experimental) uses the same floating-point conversion. Text rollout is experimental; image rollout remains gated.
 
-The [four-GPU recipe](../../examples/inkling2_loop.py) uses the dedicated `inkling2_loop/Mini` family. The [released checkpoint](https://huggingface.co/thinkingmachines/Inkling-2-Mini) has 24 physical layers. Layers 6–17 share weights across three fixed passes. Each pass starts from the same prefix; passes two and three read the previous pass through separate Q, K, V, and MLP gates. This gives 48 layer visits per token, one final cross-entropy loss, and gradients through all three passes. `thinking_intent.effort` sets a reasoning prompt; the checkpoint configuration sets the pass count.
+The [Mini training recipe](../../examples/inkling2_loop.py) uses the dedicated `inkling2_loop/Mini` family. The [released checkpoint](https://huggingface.co/thinkingmachines/Inkling-2-Mini) has 24 physical layers. Layers 6–17 share weights across three fixed passes. Each pass starts from the same prefix; passes two and three read the previous pass through separate Q, K, V, and MLP gates. This gives 48 layer visits per token, one final cross-entropy loss, and gradients through all three passes. `thinking_intent.effort` sets a reasoning prompt; the checkpoint configuration sets the pass count.
 
 Run the [converter](../../scripts/tools/convert_inkling2_loop.py) in a separate `transformers==5.25.0` environment. It keeps the original FP32 scales while decoding NVFP4 experts in the first 20 layers and MXFP8 experts in the last four. The floating-point HF directory includes the vision tower, tokenizer, chat template, and processor. `mtp.safetensors` contains a separate drafter. Use new or empty directories outside the input trees for conversion and export.
 
@@ -198,9 +295,65 @@ python scripts/tools/convert_inkling2_loop.py /models/mini-raw /models/mini-hf
 
 ### Read-only Grain data check
 
-From the repository root, point `--hf-path` at the local Mini tokenizer and `--data` at a local Grain source. `--check-data` runs `check_streams()` with four CPU processes using Gloo. Omit `--output`. `--resume-step` is unavailable during preflight.
+The maintained Mini recipe uses `train.seq_len=32768` for scratch training,
+continued pretraining, text SFT, vision SFT and data preflight. It derives the
+mesh from the `torchrun` world size. On eight ranks, fresh Mini jobs use
+one eight-way shard group and EP8 at all sequence lengths. Each rank
+owns 16 complete experts per MoE layer. For the historical two-group
+layout use `--dp-shard 4 --ep 4`. To reproduce an eight-way shard group
+with EP4 use `--dp-shard 8 --ep 4`. Other sizes default to one full-world group. Use
+`--dp-shard` and `--ep` for explicit overrides. EP must divide both the shard
+degree and the 128 experts. The historical four-rank pretraining and SFT
+defaults are EP2 and EP4 respectively. Replicated vision SFT requires
+`--freeze-vision-encoder` or explicit `--vision-training` controls.
+
+With `global_batch_size=-1`, Grain derives the initial input budget from
+sequence length, DP width, local batch size and pipeline microbatches. For
+Mini at 32K with one row per rank, four ranks target 131,072 real input
+tokens and eight ranks target 262,144. EP shares those ranks and contributes
+no additional data replicas.
+
+Restoring a Grain cursor reuses its saved target. An explicit
+`--global-batch-size` must reproduce that target. In the 32K CPU/Gloo
+check, restoring one DP8 cursor on 1, 2, 4 and 8 ranks yielded the same
+21 packed rows, 255,339 inputs and 53,760 labels. The four layouts used
+21, 11, 6 and 3 accumulation waves respectively. Full DCP continuation
+still requires a compatible model and optimizer topology.
+
+On `--resume-step`, a sealed Grain checkpoint supplies the width, budget
+policy and optional trim alignment. Explicit values must agree. At the same
+DP size the recipe also inherits the saved shard and EP degrees when present.
+Older eight-rank checkpoints without a mesh hint retain the two-group default.
+Specify the original `--dp-shard` and `--ep` for a custom legacy run. For an
+unsealed 2,048-token checkpoint, pass `--seq-len 2048` explicitly.
+
+For ordinary Mini AdamW SFT, `--grain-trim-alignment 128` opts into trimming
+the padding shared by all ranks at the end of each microbatch. The alignment
+must be a multiple of 128, divide `seq_len` and be divisible by `loss_num_chunks`.
+Use one row per rank and block-causal FlexAttention. Each rank derives the
+same rounded width from the full plan, including ranks with an empty row.
+The plan, data cursor and global loss and routing counts stay fixed. Changed
+execution shapes can affect floating-point results. Compare
+`grain/window_slots` and `grain/window_executed_slots` alongside effective
+input and supervised token throughput. Omit the option for full-width
+execution on a fresh run.
+
+For fused Grain AdamW, `train.adamw_moment_cpu_offload_fraction` or
+`--adamw-moment-cpu-offload-fraction` sets the share of local first and
+second moments held in pinned host memory. The range is 0 (default, all
+on device) to 1 (all on host). Each optimizer rounds up to whole parameters,
+including the separate loop group. Leave FSDP CPU offload disabled. Start
+with the smallest share that fits. Check host memory and step time as
+the GPU reads and writes those moments over the host link. For large
+tensors append `pinned_max_round_threshold_mb:1` to `PYTORCH_ALLOC_CONF`
+before launching. A new process uses the configured fraction for that run.
+
+From the repository root, point `--hf-path` at the local Mini tokenizer and `--data` at a local Grain source. `--check-data` runs `check_streams()` with the launched CPU ranks using Gloo. Omit `--output`. `--resume-step` is unavailable during preflight.
 
 Preflight needs only the tokenizer and data. It builds the training recipe’s TorchTitan `Trainer.Config`, creates the tokenizer and data loader from it, and binds the training steps and warmup to the loader’s actual per-step token budget. The recipe checks context length, EP settings and expert bias freezing; an over-limit `--seq-len` fails before the first batch.
+
+The following small previews explicitly use 2,048 tokens. Omit
+`--seq-len 2048` to preview the 32K training recipe on its actual data.
 
 ```bash
 CUDA_VISIBLE_DEVICES='' HF_HUB_OFFLINE=1 torchrun --standalone --nproc-per-node=4 examples/inkling2_loop.py pretrain --check-data --hf-path /models/mini-hf --data /data/text.jsonl --seq-len 2048
@@ -219,14 +372,14 @@ python -m titaninfra.data.grain_cli convert /data/vision-chat.jsonl /data/vision
 The example uses `sft_mask_mode="auto"`: positive assistant message weights become 1 and zero stays zero. Explicit block weights still scale content. EOS inherits the resolved message weight.
 
 - `scratch` and `pretrain` check 20 steps of `text` with `hard_truncate`. Mini has no BOS and appends EOS `200006` once per document. `sft` checks 15 steps of text-only `messages` with `full_sample`; each conversation must fit in `seq_len + 1` tokens before shifting.
-- `vision-sft` checks 15 steps of `full_sample` image conversations. Use local JSONL, Parquet or Lance with `messages`: include a user `image` block with `source.type="base64"` and actual encoded image bytes in `source.data`, a text prompt and an assistant reply. Allow room for the expanded image positions before shifting. Compare `images` (image occurrences) with `image_tokens` (expanded image positions). Image positions count toward `inputs` and stay masked. `labels` counts valid targets; `weight` sums their effective weights.
-- Choose a sequence length divisible by 8. By default, `exact` requires exactly `4 × seq_len` real, non-padding inputs globally per step. At 2,048, that is 8,192 per step: 163,840 over 20 steps or 122,880 over 15.
-- Only the `sft` and `vision-sft` Grain checks can opt into [cumulative budgeting](data.md#choose-a-budget-for-your-data). They read across epochs (`infinite`). At `seq_len=2048`, 122,880 is a target. After each completed step `g`, actual cumulative inputs `A` must satisfy `-1024 <= A - g*8192 < 1024`. Each rank’s actual counts must match its plan.
+- `vision-sft` checks 15 steps of `full_sample` image conversations. Use local Parquet or Lance with `messages`: include a user `image` block with binary `source.type="bytes"` and raw image bytes in `source.data`, a text prompt and an assistant reply. JSONL is text-only. Allow room for the expanded image positions before shifting. Compare `images` (image occurrences) with `image_tokens` (expanded image positions). Image positions count toward `inputs` and stay masked. `labels` counts valid targets; `weight` sums their effective weights.
+- Choose a sequence length divisible by 8. The default `exact` policy requires the resolved budget of real, non-padding inputs each step. The four-rank example at 2,048 targets 8,192 per step: 163,840 over 20 steps or 122,880 over 15.
+- Both `sft` and `vision-sft` support [cumulative budgeting](data.md#choose-a-budget-for-your-data) in training and preflight. They read across epochs (`infinite`) for the requested number of updates. The four-rank preview at `seq_len=2048` targets 122,880 inputs. After each completed step `g`, cumulative inputs `A` must satisfy `-1024 <= A - g*8192 < 1024`. Each rank’s actual counts must match its plan.
 - Rank 0 prints JSON with zero-based `step`, per-rank `inputs` and valid `labels`, and `coordinates`. The final report includes `check_data`, `dp`, `ep`, `steps`, total `inputs`, valid `labels` and `weight` (summed loss weights, or the valid-label count for unweighted data).
 
-`ep` reports the recipe setting (2 for `pretrain`, 4 otherwise). Preflight does not start `Trainer`, load model weights or restore DCP checkpoints. GPU training and expert communication require separate validation.
+The final report includes the resolved `dp`, `dp_shard` and `ep`. Preflight does not start `Trainer`, load model weights or restore DCP checkpoints. GPU training and expert communication require separate validation.
 
-For normalized text and image conversations, use separate new RecordV1 directories for the four-rank Grain checks. Inline images as Base64 in `source.data` with `source.type="base64"`.
+For normalized text and image conversations, use separate new RecordV1 directories for the four-rank Grain checks. Multimodal Parquet/Lance messages use binary image bytes in `source.data` with `source.type="bytes"`; JSONL is text-only.
 
 ```bash
 python -m titaninfra.data.grain_cli convert /data/chat.jsonl /data/chat.parquet --stream-id chat.jsonl
@@ -234,7 +387,7 @@ CUDA_VISIBLE_DEVICES='' HF_HUB_OFFLINE=1 torchrun --standalone --nproc-per-node=
 CUDA_VISIBLE_DEVICES='' HF_HUB_OFFLINE=1 torchrun --standalone --nproc-per-node=4 examples/inkling2_loop.py vision-sft --check-data --hf-path /models/mini-hf --data /data/vision-chat.parquet --grain-budget-policy cumulative
 ```
 
-The four-rank `--check-data` run checks Grain input and budget accounting only. Use the [Grain DCP guide](#grain-dcp) for supported training layouts and resume requirements.
+The `--check-data` run checks Grain input and budget accounting only. Use the [Grain DCP guide](#grain-dcp) for supported training layouts and resume requirements.
 
 ## 4. CPT: mix text and messages
 

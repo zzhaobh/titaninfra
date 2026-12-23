@@ -59,6 +59,7 @@ and the runtime environment below).
 
 | Recipe | What it demonstrates |
 |---|---|
+| [examples/rl/inkling2_mini_grpo.py](../../examples/rl/inkling2_mini_grpo.py) | Default RL debugging recipe. Eight GPUs run synchronous OpenMath GRPO with looped Transformer layers, MoE and colocated sleep and weight publication. |
 | [examples/rl/kimi_math.py](../../examples/rl/kimi_math.py) | Minimal single-turn GRPO: small groups from GSM8K-style math prompts, a frozen-policy preflight, and the full strict-native consistency configuration. |
 | [examples/rl/kimi_openmath16.py](../../examples/rl/kimi_openmath16.py) | Wider single-turn GRPO: larger sibling groups and concurrent rollout groups, chunked lm_head+loss, preflight and periodic frozen-policy evaluation, and opt-in diagnostics. |
 | [examples/rl/kimi_math16.py](../../examples/rl/kimi_math16.py) | Sixteen siblings per prompt over two single-GPU vLLM replicas (four-GPU topology). |
@@ -70,12 +71,16 @@ and the runtime environment below).
 | [examples/rl/kimi_ppo.py](../../examples/rl/kimi_ppo.py) | Critic-free PPO (`advantage_estimator="batch_mean"`): the tool-math recipe with only the algorithm arm swapped. |
 | [examples/rl/kimi_if.py](../../examples/rl/kimi_if.py) | Instruction-following PPO over the IF gym: single-turn or three-turn conversations with cumulative per-turn constraint scoring. |
 
+Prepare the original serving snapshot, converted training snapshot and OpenMath training data. Choose a fresh output directory. Use the Kimi-VL example below for the image GRPO regression.
+
 ```python
-from examples.rl.kimi_math import build_config
+import os
+from examples.rl.inkling2_mini_grpo import build_config
 from titaninfra.rl import RLTrainer
 
-config = build_config()  # or make_kimi_*_config(dump_folder=..., ckpt_subdir=...)
-trainer = RLTrainer(config=config, hf_ckpt_path="/models/Kimi-VL-A3B")
+os.environ["TITANINFRA_INKLING2_RAW"] = "/models/Inkling-2-Mini-raw"
+config = build_config(root="/outputs/inkling-debug")
+trainer = RLTrainer(config=config, hf_ckpt_path="/models/Inkling-2-Mini-hf")
 result = trainer.run()
 ```
 
@@ -86,6 +91,45 @@ path, the number of committed optimizer updates, and the final policy version.
 Each run also writes a resolved-config record and a manifest with per-step
 accepted/excluded/pending closure and failure accounting into the run
 directory.
+
+### Geometry3K with Kimi-VL
+
+Use [the Geometry3K recipe](../../examples/rl/kimi_geometry3k.py) with a local
+[snapshot](https://huggingface.co/datasets/hiyouga/geometry3k/tree/fd21e533e1e50d0662a2bf7b223e60511bd5f8b7/data).
+Pass its parent directory containing `data/*.parquet` as `path` and install the
+`eval` extra for Math-Verify. The adapter checks all three files, excludes duplicate
+training problems and keeps validation separate. The development smoke uses one
+question and two siblings. The full recipe uses four questions with four siblings
+each and a frozen 300-question validation snapshot.
+
+For the Kimi image regression, start the trainer and generators from the same
+[Kimi-VL-A3B-Instruct snapshot](https://huggingface.co/moonshotai/Kimi-VL-A3B-Instruct/tree/398eede0903cd983a2bfa0cc634e9ac1d843f375).
+The Thinking variant can repeatedly check a solution until it runs out of
+tokens. Check stop reasons and reward variation among complete siblings when
+the policy version stalls. Start a fresh run after switching weights.
+
+Pass `context_tokens=16384` to `make_kimi_geometry3k_config` for a single-turn
+window with up to 1,024 expanded input tokens and 15,360 generated tokens.
+Omitting this option preserves the original 8,192-token window and 3,584-token
+response limit. Multi-turn inputs still reserve room for a previous response.
+
+A `length` finish on any turn excludes that whole trajectory before group ranking,
+advantage estimation and loss. The raw slot stays in diagnostics. GRPO skips groups
+with fewer than two complete answers or equal rewards. Only the final answer's
+last complete `\boxed{...}` is scored. The response budget covers the entire
+generation without forcing a thinking terminator.
+
+The optional `rollout.repetition_detection` mapping accepts `min_pattern_size`,
+`max_pattern_size`, `min_count` and a finite negative `reward`. The generator
+receives the first three fields. Only the matching vLLM response
+`finish_reason="repetition"` and `stop_reason="repetition_detected"` triggers
+that reward. Omit the mapping to disable detection. A request timeout or a
+malformed reply remains an execution error.
+
+A packed DP column may contain only padding. With logprob parity enabled,
+each nonempty column must meet the configured thresholds. The sum of observed
+token counts must match the packed loss denominator before the optimizer can
+step. A globally empty mask fails this check.
 
 ## Configuration shape
 
@@ -103,15 +147,64 @@ misspelled or unsupported field fails at construction time:
 | `rollout` (`RolloutConfig`) | Sampling point, prompt/response token budgets, logprob mode, seed. |
 | `resources` (`MonarchConfig`) | Trainer/generator GPU counts, rollout workers, concurrency, device ids, optional co-location. |
 | `generator` (`VLLMConfig`) | The native vLLM generate server: URL, sampling mirror, server context, prefix caching. |
-| `weights` (`VLLMWeightConfig`) | Weight-transfer backend (`"nccl"` full BF16 or `"sparse_nccl"` sharded local BF16 delta) and dtype between trainer and generator. |
+| `weights` (`VLLMWeightConfig`) | `"nccl"` sends full BF16 weights by default. `"sparse_nccl"` sends local BF16 deltas. Inkling-2 Mini with dense NCCL can set `match_inkling2_hf_export_dtypes=true` to preserve HF export FP32 parameters and buffers. The option accepts a boolean and defaults to `false`. |
 | `schedule` (`SyncConfig` \| `PipelinedConfig` \| `AsyncConfig`) | Strictly synchronous steps, the on-policy DCP-save overlap (age 0), the bounded age-one lookahead, or bounded FIFO asynchronous rollout with `wait`/`drop`/`correct` stale-policy handling. |
 | `stability` (`StabilityConfig`) | Consistency-gate mode and thresholds (recipe must state them explicitly). |
+| `prompt_filter` (`PromptFilterConfig`) | Optional training-prompt selection with independent inference resources. Disabled by default. |
 | `rollout_test` / `evaluation` | Optional frozen-policy preflight and periodic fixed-sample evaluation; `None` by default. |
 | `diagnostics` ([DiagnosticsConfig](config.md#diagnosticsconfig)) | Optional heavy artifacts; scalar metrics and sample identity are always recorded. |
 
 `num_prompts_per_step × group_size = train.global_batch_size` holds for every
 recipe. `train.steps` is the total optimizer-update target across runs;
 `RLResult.steps` counts updates committed by this invocation.
+
+### Screen prompts before the first GRPO update
+
+Pass `prompt_filter` to `RLConfig` for synchronous GRPO with a single-turn
+function or message stream, a seeded generator and a binary function rubric.
+Keep `rollout_test` unset. Fixed evaluation stays separate. For example, a
+two-update run with four prompts per step and four siblings can use this
+training-stream prefix.
+
+```python
+from titaninfra.rl import PromptFilterConfig, PromptFilterResourcesConfig
+
+prompt_filter = PromptFilterConfig(
+    enabled=True,
+    sample_count=128,
+    prompts_per_batch=64,
+    samples_per_prompt=8,
+    min_pass_rate=0.0,
+    max_pass_rate=1.0,
+    min_valid_responses=2,
+    max_truncation_rate=1.0,
+    seed=1729,
+    resources=PromptFilterResourcesConfig(
+        gpu_memory_utilization=0.85,
+        max_num_seqs=16,
+        max_num_batched_tokens=4096,
+    ),
+)
+```
+
+The frozen v0 policy first uses the union of the job's GPUs for vLLM.
+One rollout worker shares requests across replicas and calls the rubric.
+Use `prompt_filter.resources.max_concurrent_rollouts` to cap in-flight
+requests. The default is the number of distinct GPUs times `max_num_seqs`.
+Group concurrency defaults to the screening width and can be lowered with
+`max_concurrent_rollout_groups`. The ordinary trainer, optimizer, PPO value
+head and online draft learner stay uninitialized. DSpark uses the static
+factory head if enabled. Screening closes its workers before training starts.
+
+Use complete screening batches and a multiple of the GRPO group size per
+prompt. A pass rate must fall strictly inside the configured interval after
+removing length stops. The defaults require both outcomes. A failed score
+or too few selected prompts stops the run. Training draws fresh responses
+in the original prompt order. Checkpoints bind the selection and cursor,
+so a restart skips screening. Inspect the attempt manifest's
+`prompt_filter` entry for distributions, timing and the handoff.
+Include screening time in the cost per effective update. Use unfiltered
+validation data when comparing policies.
 
 ## Algorithms: GRPO, DAPO, critic-free PPO, and actor-critic PPO
 
@@ -335,11 +428,14 @@ enforced on both the training path (`train.seq_len` covers
 `max_prompt_tokens + max_response_tokens`) and the server path (the vLLM server
 context must cover the same budget).
 
-The only supported sampling point is `temperature=1, top_p=1, top_k=0` with
-processed logprobs, enforced identically on the rollout config and the vLLM
-server config. Token provenance is retained explicitly, and processed behavior
-logprobs are not assumed to be bitwise-identical to trainer-recomputed values;
-the optional ULP observer measures that difference (floored at
+For GRPO set `top_p=1`, `top_k=0` and a finite `rollout.temperature` in
+[0.01, 2] (default 0.5). `RolloutConfig.apply_to_generator` supplies the same
+settings to vLLM. A conflicting generator setting fails validation. Both
+vLLM's processed behavior logprobs and the trainer's scores use logits
+divided by that temperature. The lower bound avoids implicit clamping by
+vLLM. Greedy sampling and masked nucleus sampling are unsupported.
+Token provenance is retained explicitly. The optional ULP observer
+measures the differences between both sets of scores (floored at
 `ulp_reference_floor=1e-3` to avoid fp32 subnormal blowup near `log p = 0`, and
 reported alongside `abs_diff`, importance-ratio tails, k3 KL, Kish ESS, and
 geometric-mask shadow fractions). The loss is computed from
@@ -426,7 +522,7 @@ other combinations:
 
 | Dimension | Supported in this release |
 |---|---|
-| Model | `kimi_k2_7/Kimi-VL-A3B` (pinned upstream configuration; the Kimi recipes are examples — the core APIs are model-agnostic, but no other model has a validated renderer/weight adapter) |
+| Model | `kimi_k2_7/Kimi-VL-A3B` in the 1.4.0 release. The development branch also uses `inkling2_loop/Mini` for text GRPO debugging as described below |
 | Parallelism | TP=PP=CP=1; EP=2 or EP=4 over FSDP |
 | Topology | Static disjoint trainer/generator GPUs by default; 4-trainer + 4-generator co-location is **opt-in** (`resources.colocate_generators=True`) |
 | Algorithms | Dr.GRPO; GSPO; GRPO; critic-free PPO (`batch_mean`); actor-critic PPO (`gae` + `CriticConfig`, shared value head, token-level GAE, synchronous-only); optional decoupled `tis=TISConfig(...)` on GRPO and critic-free PPO (real-machine validated on GRPO with synchronous fresh + DCP resume) |
@@ -436,7 +532,7 @@ other combinations:
 | Weight transfer | `nccl` full BF16 single-gather fan-out (default, GPU validated); `sparse_nccl` sharded local BF16 delta with multi-replica chunk fan-out (`pp=cp=1`, GPU validated) |
 | Optimizer | AdamW with fp32 master weights and fp32 optimizer state |
 | Loss | `kl_coef=0`, `loss_reduction="token_mean"` |
-| Sampling | `temperature=1`, `top_p=1`, `top_k=0`; `generator.structured_outputs` is evaluation/client-only and rejected for RL training |
+| Sampling | `top_p=1`, `top_k=0`, `0.01 ≤ temperature ≤ 2` (shared default 0.5, the generator derives from the rollout); `generator.structured_outputs` is evaluation/client-only and rejected for RL training |
 | Consistency | `stability.mode="strict_native"` only |
 | Checkpoints | `ckpt_interval >= 1`, `async_checkpoint="disabled"`; forced final save, resume from the latest complete DCP and sidecar |
 
@@ -559,8 +655,10 @@ switched off. Everything heavier is opt-in through `DiagnosticsConfig`:
   denominator and aligns them with existing training logits chunk by chunk.
   Chunked losses also report shadow geometric sequence masks without changing
   training. `train/kl_k3_mean`, `train/logprob_abs_diff_mean` and `train/ratio_mean`
-  compare the current trainer policy with behavior. `train/ess_mean / train/ulp_tokens`
-  is the token-weighted effective sample size fraction; `train/seq_geometric_reject_fraction`
+  compare the current trainer policy with behavior. Use `train/ulp_ratio_mean`
+  when the objective owns `train/ratio_mean`. The pooled raw ratio ESS fraction
+  is `train/logprob_ess_fraction`. The legacy `train/ess_mean` averages local
+  ESS and cannot be divided by global tokens. `train/seq_geometric_reject_fraction`
   is the fraction of sequences the shadow mask would reject. At policy age 1,
   the behavior policy generated the batch at version `v-1`, while the frozen
   old policy is the trainer's pre-update weights `theta_pre = v`: `o - b`
@@ -586,6 +684,23 @@ switched off. Everything heavier is opt-in through `DiagnosticsConfig`:
   policy, not held-out generalization, and it never advances the training data
   cursor.
 
+### Train and rollout precision
+
+At the same policy version, pair committed action tokens under the same
+temperature and sampling support. Let d be the trainer log probability minus
+the processed behavior log probability and r = exp(d). Compute MAE and
+mean(expm1(d) - d) over valid actions. The latter estimates rollout-to-trainer
+KL under matching support. Compute Kish ESS/N as sum(r)^2 / (N * sum(r^2))
+across all active ranks. Empty ranks contribute no actions. Missing evidence
+is unavailable, never a perfect score.
+
+Inspect `train/logprob_over_0_1_fraction`, `train/logprob_abs_diff_max` and
+`train/logprob_abs_diff_p99_max` (largest rank p99). Diagnose isolated tails
+on identical inputs. Compare loss, gradients and updates before changing
+thresholds. Simulated TIS metrics use `train/tis_shadow_*`. Applied correction
+uses `train/tis_clip_fraction` and `train/tis_mean_weight`. An initial ratio
+excursion is distinct from clipping that changes the signed objective.
+
 ### Pre-optimizer parity
 
 `diagnostics.parity.mode` defaults to `off`. `native` checks finite selected FP32 logprobs per rank across the packed step: default maximum floored ULP 2³⁰, mean absolute gap ≤ 0.05 and at most 10% of gaps above 0.1. `bitwise` requires identical FP32 bits, including signed zero. A failing rank stops the update before the optimizer.
@@ -596,23 +711,43 @@ An isolated generator matched 128/128 greedy tokens against 0.33.1 and passed tw
 
 ## Runtime environment
 
-RL runs need the full GPU dependency stack:
-
-- The public [Dockerfile](../../Dockerfile) provides the verified base runtime:
-  CUDA 13.2 + cuDNN on Ubuntu 24.04, Python 3.12, and the pinned TorchTitan
-  revision `3f967b109edc0c3653fd5a7c82152636a0cb6cdd` (verified to include the
-  upstream `torchtitan.rl` package and native LoRA checkpoint type mapping).
-- [docker/titaninfra-full.Dockerfile](../../docker/titaninfra-full.Dockerfile)
-  defines the full GPU environment, including vLLM, torchmonarch, DeepEP and FlashMLA. Building it and verifying it on
-  your own GPUs is the operator's responsibility — the repository does not
-  publish a prebuilt or pre-verified image.
-- There is no RL pip extra. Provision vLLM and torchmonarch from the full Dockerfile definitions.
+The [root Dockerfile](../../Dockerfile) pins TorchTitan `429b33b9fac14323c097771dfaa0ab11d246e1b7`
+and vLLM `0.35.0` for the current RL target. Provision torchmonarch and
+the GPU dependencies for the selected recipe. Verify the running server,
+trainer and worker builds before launch. The [legacy full image definition](../../docker/titaninfra-full.Dockerfile)
+contains older vLLM settings and needs a separate compatibility check.
 
 See the [API reference](api.md) for the shared `ModelConfig`/`TrainConfig`
 fields and the [training guide](training.md) for the common checkpoint/export
 workflow.
 
 ## Checkpoint and verification costs
+
+The Geometry3K, generated image grid, GSM8K calculator and SQuAD search recipes
+record `task_pair.json` in the attempt directory. Use the pinned local
+safetensors snapshot. At startup each actor checks its dataset order, recipe,
+software versions and model asset hashes against the driver digest. Each saved
+step binds that digest to the mirrored trainer state and `rl_state.json`.
+The sidecar also lists the sizes and SHA-256 hashes of the DCP shards and
+metadata. Saving and restoring each require a full verification read. Giving
+a checkpoint root selects its highest step and stops startup if that step is
+incomplete, pruned or damaged. To recover an older retained step, set
+`train.resume_from` to its explicit `step-N` directory and choose a fresh
+checkpoint root. The driver copies and verifies the selected files again
+before starting trainers. Bound resumes require the task binding and the full
+training state. Leave `train.exclude_from_loading` empty.
+
+An empty batch advances the input cursor and preserves the last publication
+receipt. Restore compares that receipt with the DCP mirror. Full verification
+compares a digest of every generator's checksum map across replicas. Before
+new rollouts, `restored_policy.json` records each fresh replica's readback
+and the previous inventory digest when the checkpoint supplies one.
+
+For native dense NCCL transfer, the launcher checks the server build against
+the worker and loads a vLLM worker extension in both verification modes. The
+rank-zero trainer records worker process IDs, GPU UUIDs and communicator
+coordinates in `run.json` after publication. Sampled checks additionally use
+the checksum middleware described below.
 
 On a 16B MoE, each synchronous DCP save wrote about 125 GB and each full CPU SHA-256 check took about 34 s including device copies. For production, try `train.ckpt_interval=10`, `train.keep_latest_k=2` (1 is invalid). A crash can lose updates since the last save; the final update forces a save. Keep per-update saves for strict recovery tests.
 
@@ -624,11 +759,93 @@ On a 16B MoE, each synchronous DCP save wrote about 125 GB and each full CPU SHA
 
 ## Inkling 2 Mini (experimental)
 
-The [recipe](../../examples/rl/inkling2_mini_grpo.py) requires the [converted floating-point checkpoint](training.md#inkling-2-mini), `inkling2_loop/Mini`, the `inkling2_loop` renderer, synchronous GRPO, `tp=cp=pp=1`, standard EP, frozen vision and projector, NCCL and no expert replay. Sampling ends at `200006`; `<|end_message|>` separates blocks. The tested nightly expands marker `200005` into the marker and one `200054` per grid cell. Only cells are training placeholders. The optional BF16 plugin passed partial dense and expert NCCL updates. Image GRPO remains gated.
+The [recipe](../../examples/rl/inkling2_mini_grpo.py) requires the [converted floating-point checkpoint](training.md#inkling-2-mini), `inkling2_loop/Mini`, the `inkling2_loop` renderer, synchronous GRPO, `tp=cp=pp=1`, standard EP, frozen vision and projector, NCCL and, by default, no expert replay. Loop-aware replay has a separate check. Sampling ends at `200006`; `<|end_message|>` separates blocks. The tested nightly expands marker `200005` into the marker and one `200054` per grid cell. Only cells are training placeholders. The optional BF16 plugin passed partial dense and expert NCCL updates. Image GRPO remains gated.
 
-Set `TITANINFRA_INKLING2_RAW` to the original packed snapshot and `TITANINFRA_INKLING2_VLLM` to the isolated vLLM executable with the BF16 plugin installed. Pass the converted directory to the trainer. The four-device recipe colocates four TP1 replicas with EP4 trainer ranks, sleep level 1, a 0.40 generator memory fraction, eight loss chunks and `MuonAdamW` (`muon_lr=1e-4`). At publication, W13 gate and up rows are interleaved for native SwiGLU.
+`StreamConfig.image_budget` enables sizing in Grain SFT. Controlled single-turn
+probes can set `RendererConfig(family="inkling2_loop", image_budget=...)` and call
+`titaninfra.rl.environments.renderer.build_configured_renderer` with the tokenizer
+and positive prompt, response and context token limits. The shared constructor
+uses the smaller of the prompt cap and the context minus the reserved response.
+The renderer budgets image cells after counting the native text and wrappers.
+Its receipt includes the applied sizes, grids, counts and image digests.
 
-GSM8K at effort 0.1 yielded 64/72 correct responses and zero within-group variance. The smoke uses the pinned OpenMathInstruct-2 `train_1M` split with strict boxed scoring. Eight seed-0 training questions scored 2–6 of eight siblings at temperature 1, effort 0.1 and a 1024-token response budget. Stream mode draws two fresh questions per attempt. Three attempts committed versions 1 and 2, with one empty batch, 12 accepted, 12 excluded and zero pending. All four replicas agreed at both versions and the vision digest stayed fixed.
+Public `RLConfig` still rejects a configured renderer budget and
+`generator.image_inputs` for Inkling. Kimi-VL keeps its existing image
+behavior and has no new sizing adapter. Budgeted renderers reject prefix reuse,
+and verified RL-to-SFT replay requires the original image evidence. The direct
+`MessageCenter` API also clamps its image prompt limit to the generation
+context minus requested response tokens. See the Mini budget ranges in the
+[training section](training.md#inkling-2-mini).
+
+The maintained Mini GRPO and DSpark recipes default to a 32,768-token
+training sequence and vLLM context, a 1,024-token prompt cap and a 16,384-token
+response cap including reasoning. Native prompt filtering inherits these
+rollout token limits. Set `context_tokens`, `max_prompt_tokens` or
+`max_response_tokens` to override the recipe. When no response cap is supplied,
+the recipe uses `min(16384, context_tokens - max_prompt_tokens)`. Reproduce the
+historical 8K context and 4K response cap with
+`context_tokens=8192, max_prompt_tokens=1024, max_response_tokens=4096`.
+
+Mini OpenMath GRPO, DSpark and native prompt screening preserve the original
+dataset prompt, including its system message and boxed-answer instruction.
+Pass `--concise-system-prompt` to add the standard brevity text, or
+`--concise-system-prompt "Your instruction"` to append custom text.
+`--no-concise-system-prompt` explicitly selects the original prompt.
+In Python, set `concise_system_prompt` to the desired text. A sealed debug
+pool reuses its recorded prompt. The visual screening launcher exposes
+`--screen-concise-system-prompt [TEXT]` and `--no-screen-concise-system-prompt`
+with the same opt-in behavior.
+
+The optional `algorithm.length_penalty` is a `LengthPenaltyConfig` and applies
+only to GRPO training advantages for binary rewards. Its defaults are
+`free_tokens=256`, `min_delta_tokens=64`, `ramp_tokens=2048`, and
+`max_penalty=0.2`; lengths count generated tokens across turns, including
+reasoning and sampled terminators. For a correct sibling, the reference length
+is the larger of `free_tokens` and the shortest correct sibling. A gap below
+`min_delta_tokens` is ignored; otherwise the deduction grows linearly to
+`max_penalty` over `ramp_tokens`. Incorrect siblings remain at reward zero.
+An all-correct group is centered without division by its standard deviation,
+so a bounded length preference remains bounded. Omit the field (the default)
+to preserve the original scoring and config payload. Raw rubric rewards,
+prompt screening and evaluation are unchanged. The rollout metrics expose
+`reward/length_penalty/{eligible_groups,eligible_responses,length_only_groups,penalized_responses,raw_reward_mean,training_reward_mean,penalty_mean}`;
+`reward/zero_variance_groups` still counts raw-reward variance, so read it next
+to `admission/accepted` and the length-penalty fields. Checkpoint resume binds
+the configured penalty to the committed sidecar.
+
+Fresh Mini text GRPO, DSpark and native prompt screening use numeric
+reasoning effort `0.0` (`none`). This is the minimum setting. The model can
+still emit thinking tokens. Override it with `reasoning_effort` in Python or
+`--effort` in the live and calibration launchers. Use
+`legacy_reasoning_effort=True` in Python or `--legacy-reasoning-effort` in the
+live launcher to reproduce an older renderer-only `0.1` configuration.
+A sealed signal pool inherits its recorded effort and rejects a conflicting
+override.
+
+The following eight-GPU OpenMath diagnostic pins a 12,288-token window and
+the named `minimal` effort of `0.1`. With the default prompt cap, it allows
+up to 11,264 response tokens.
+
+```python
+from examples.rl.inkling2_mini_grpo import build_config
+
+cfg = build_config(gpus=8, context_tokens=12288, reasoning_effort="minimal", temperature=0.5)
+```
+
+`rollout.max_prompt_tokens` and `rollout.max_response_tokens` are positive integers whose sum must fit both training and serving windows. Inkling accepts a finite `rollout.effort` in [0, 0.99] or a name below. If the legacy `renderer.reasoning_effort` is also set, the values must agree. Effort is a prompt instruction. Zero can still produce a thinking block. Omit this field for Kimi-VL. Exclude entire length-stopped responses before checking for mixed rewards.
+
+| Name | none | minimal | low | medium | high | xhigh | max |
+|---|---|---|---|---|---|---|---|
+| Effort | 0 | 0.1 | 0.2 | 0.7 | 0.9 | 0.99 | 0.99 |
+
+Set `TITANINFRA_INKLING2_RAW` to the original packed snapshot. The launcher exposes the BF16 plugin to the server. Set `TITANINFRA_INKLING2_VLLM` only to override the vLLM executable. Pass the converted directory to the trainer. The default uses one eight-rank shard group with EP8. Each rank owns 16 complete experts per layer. All eight colocated TP1 generators draw requests from the same global pool. Leave `balance_packed_rows` off for this layout. Use `build_config(gpus=8, ep=4)` to reproduce the historical two-group HSDP layout. Each step samples 16 responses from four questions concurrently. A one-document cap per rank per microbatch distributes short siblings across ranks. Generators use level-1 sleep and a 45% device memory budget. Use `build_config(gpus=4)` for one four-GPU group and two questions per step. Training uses eight loss chunks and `MuonAdamW` (`muon_lr=1e-4`). At publication, W13 gate and up rows are interleaved for native SwiGLU.
+
+Keep the holdout examples, seeds, policy and token limits fixed when comparing
+evaluation or performance. Short diagnostic runs and fixed holdout results
+only describe their recorded settings. The larger defaults do not establish
+32K throughput, generation quality or training stability.
+
+In the original 1,024-token screening run, GSM8K at effort 0.1 yielded 64/72 correct responses and zero within-group variance. The smoke uses the pinned OpenMathInstruct-2 `train_1M` split with strict boxed scoring. Eight seed-0 training questions scored 2–6 of eight siblings at temperature 1, effort 0.1 and a 1024-token response budget. Stream mode draws two fresh questions per attempt. Three attempts committed versions 1 and 2, with one empty batch, 12 accepted, 12 excluded and zero pending. All four replicas agreed at both versions and the vision digest stayed fixed.
 
 ## Rollout supervision
 

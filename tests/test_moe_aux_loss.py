@@ -19,13 +19,13 @@ class TestConfigCoupling:
 
     def test_aux_loss_coeff_alone_ok(self):
 
-        cfg = make_test_model_config(name="qwen3/30B-A3B", moe_aux_loss_coeff=1e-2)
+        cfg = make_test_model_config(name="kimi_k2_7/Kimi-VL-A3B", moe_aux_loss_coeff=1e-2)
         assert cfg.moe_aux_loss_coeff == 1e-2
         assert cfg.moe_load_balance_coeff is None
 
     def test_neither_set_ok(self):
 
-        cfg = make_test_model_config(name="qwen3/30B-A3B")
+        cfg = make_test_model_config(name="kimi_k2_7/Kimi-VL-A3B")
         assert cfg.moe_aux_loss_coeff is None
 
 

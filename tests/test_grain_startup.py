@@ -48,7 +48,7 @@ def _probe(root):
     from torchtitan.trainer import Trainer as TorchTitanTrainer
 
     from tests.conftest import make_test_model_config
-    from tests.test_grain_trainer import recipe
+    from tests.grain_train_support import recipe
     from titaninfra import StreamConfig, Trainer
 
     train = root / "train.jsonl"

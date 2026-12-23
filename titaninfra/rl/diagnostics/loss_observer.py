@@ -29,11 +29,13 @@ observation, non-2D logits, shape mismatches, missing loss inputs) are loud.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 import torch
 
 from titaninfra.rl.diagnostics.logprob_ulp import logprob_ulp_metrics
+from titaninfra.rl.diagnostics.response_origin import PackedResponseSpan
 
 __all__ = ["LogprobULPObserver"]
 
@@ -131,6 +133,16 @@ class LogprobULPObserver:
                     f"microbatch {self._mb_cursor}: chunk of {num_tokens} exceeds "
                     f"remaining {behavior.numel() - self._mb_offset} tokens"
                 )
+            if self.parity:
+                # Compare the actual loss call with its packed slice. Report at
+                # drain_checked so peers finish backward before joining the vote.
+                for field in ("labels", "temperature", "loss_mask", "advantages"):
+                    packed = getattr(mb, field)
+                    actual = labels if field == "labels" else loss_inputs[field]
+                    wanted = packed[self._mb_offset:end].to(actual.device)
+                    if not wanted.is_set_to(actual):
+                        mismatch = wanted != actual
+                        self._input_checks.append((field, self._mb_cursor, self._mb_offset, mismatch))
             # Validate against the live denominator, but measure against the saved behavior.
             live = mb.generator_logprobs
             if live.shape != behavior.shape:
@@ -186,19 +198,34 @@ class LogprobULPObserver:
     def reset(self, *, microbatch_groups: list[list[Any]] | None = None) -> None:
         """Capture behavior before TIS rebinds the loss denominator."""
         self._pending = []
+        self._response_spans: list[PackedResponseSpan] = []
         self._starts = None
         self._skip_reason = None
         self._mb_cursor = self._mb_offset = 0
+        self._input_checks: list[tuple[str, int, int, torch.Tensor]] = []
         self._batches: list[tuple[Any, torch.Tensor]] | None = None
         if microbatch_groups is None:
             return
         self._batches = []
+        packed_start = 0
         for group in microbatch_groups:
             for mb in group:
                 behavior = getattr(mb, "generator_logprobs", None)
                 if not isinstance(behavior, torch.Tensor) or behavior.ndim != 1:
                     raise ValueError("expected 1D behavior generator_logprobs before writeback")
                 self._batches.append((mb, behavior))
+                if self.parity:
+                    previous_stop = 0
+                    for span in getattr(mb, "response_spans", ()):
+                        if not isinstance(span, PackedResponseSpan) or not (
+                            previous_stop <= span.start < span.stop <= behavior.numel()
+                        ):
+                            raise ValueError("response origin lies outside the final packed label layout")
+                        self._response_spans.append(
+                            replace(span, start=span.start + packed_start, stop=span.stop + packed_start)
+                        )
+                        previous_stop = span.stop
+                    packed_start += behavior.numel()
 
         starts = []
         for mb, behavior in self._batches:
@@ -235,6 +262,12 @@ class LogprobULPObserver:
                 f"unconsumed behavior at microbatch {self._mb_cursor}/{len(self._batches)}, "
                 f"offset {self._mb_offset}"
             )
+        if self._input_checks:
+            failed = torch.stack([mask.any() for _, _, _, mask in self._input_checks]).nonzero()
+            if failed.numel():
+                name, batch, start, mask = self._input_checks[int(failed[0, 0])]
+                offset = start + int(mask.nonzero()[0, 0])
+                raise ValueError(f"misaligned {name} at microbatch {batch}, offset {offset}")
         trainer_logprobs = torch.cat([stash[0] for stash in self._pending])
         generator_logprobs = torch.cat([stash[1] for stash in self._pending])
         effective_mask = torch.cat([stash[2] for stash in self._pending])
@@ -244,12 +277,16 @@ class LogprobULPObserver:
             # Packed boundaries span chunks, including masked prompt starts.
             starts = torch.cat([s.to(effective_mask.device) for s in self._starts])
             ids = starts.cumsum(dim=0, dtype=torch.int64) - 1
+        response_spans = self._response_spans
         self.reset()
         self._drain_count += 1
         if self.parity:
             from titaninfra.rl.diagnostics.parity import check_parity
 
-            result = check_parity(self.parity, trainer_logprobs, generator_logprobs, effective_mask, sequence_ids=ids)
+            result = check_parity(
+                self.parity, trainer_logprobs, generator_logprobs, effective_mask, sequence_ids=ids,
+                response_spans=response_spans,
+            )
         else:
             result = logprob_ulp_metrics(
                 trainer_logprobs, generator_logprobs, effective_mask, sequence_ids=ids

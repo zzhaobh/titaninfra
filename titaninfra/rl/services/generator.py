@@ -73,11 +73,14 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import time
 from collections.abc import Sequence
+from copy import deepcopy
 from dataclasses import replace
 from enum import Enum
+from pathlib import Path
 from typing import Any
 
 from titaninfra.rl.backends.vllm.client import (
@@ -88,6 +91,7 @@ from titaninfra.rl.backends.vllm.client import (
 from titaninfra.rl.backends.vllm.config import VLLMConfig
 from titaninfra.rl.backends.vllm.errors import VLLMVersionMismatchError
 from titaninfra.rl.backends.vllm.weights import VLLMWeightClient
+from titaninfra.rl.errors import RolloutPolicyError
 from titaninfra.rl.expert_replay import ExpertReplayConfig
 from titaninfra.rl.types import Completion, WeightVerification
 
@@ -136,6 +140,10 @@ class GeneratorVerificationError(RuntimeError):
     """Version/content verification failed; latches QUARANTINED."""
 
 
+class GeneratorRolloutPolicyError(GeneratorVerificationError, RolloutPolicyError):
+    """A generation result failed the committed policy or request binding."""
+
+
 class GeneratorQuarantinedError(GeneratorStateError):
     """The generator reached the QUARANTINED terminal state and refuses to
     generate, probe, pause, resume or verify again."""
@@ -169,6 +177,11 @@ class GeneratorService:
         expert_replay: ExpertReplayConfig | None = None,
         weights: Any = None,
         final_version: int | None = None,
+        dspark_raw_path: str | None = None,
+        dspark_source: dict | None = None,
+        draft_binding: Any = None,
+        *,
+        request_namespace: str | None = None,
     ) -> None:
         if detokenize is not None and not callable(detokenize):
             raise TypeError(
@@ -194,6 +207,28 @@ class GeneratorService:
         self._detokenize = detokenize
         self._parse_completion = parse_completion
         self._expert_replay = expert_replay
+        self._request_namespace = request_namespace
+        self._dspark_identity: tuple[str, int, str] | None = None
+        self._dspark_raw_path: Path | None = None
+        self._dspark_source: dict | None = None
+        self._draft_binding = draft_binding
+        self._decode_split_pid: int | None = None
+        self._draft_request = None
+        self._draft_resident_sha256 = None
+        if (config.inkling2_dspark == "online") != (draft_binding is not None):
+            raise ValueError("online DSpark requires the controller's draft binding")
+        if config.inkling2_dspark is not None:
+            from titaninfra.rl.backends.vllm.inkling2_dspark import validate_source_receipt
+
+            if not dspark_raw_path or not Path(dspark_raw_path).is_absolute() or dspark_source is None:
+                raise ValueError("Factory DSpark requires the provisioned absolute raw path and source receipt")
+            if expert_replay is None or not expert_replay.enabled:
+                raise ValueError("Factory DSpark requires native Expert Replay")
+            validate_source_receipt(dspark_source)
+            self._dspark_raw_path = Path(dspark_raw_path).resolve(strict=True)
+            self._dspark_source = deepcopy(dspark_source)
+        elif dspark_raw_path is not None or dspark_source is not None:
+            raise ValueError("Factory DSpark source metadata requires the factory generator option")
         # Test seam: injected clients are used verbatim; otherwise the narrow
         # real clients are built from the same VLLMConfig (no I/O until called).
         self._owns_generate_client = generate_client is None
@@ -205,6 +240,7 @@ class GeneratorService:
                 detokenize=detokenize,
                 parse_completion=parse_completion,
                 expert_replay=expert_replay,
+                request_namespace=request_namespace,
             )
         )
         self._weight_client = weight_client if weight_client is not None else VLLMWeightClient(config)
@@ -228,11 +264,13 @@ class GeneratorService:
     # Lifecycle
     # ------------------------------------------------------------------
 
-    async def start(self) -> None:
+    async def start(self, *, bootstrap_draft: dict | None = None) -> dict | None:
         """Commit version 0 on a fresh server: label must read ``default``."""
         self._ensure_not_closed()
         if self._started:
             raise GeneratorStateError("generator service is already started")
+        if self._quarantined:
+            raise GeneratorQuarantinedError("generator service failed born verification")
         label = await self._weight_client.current_version()
         if label != _weight_label(0):
             raise GeneratorVerificationError(
@@ -240,12 +278,65 @@ class GeneratorService:
                 f"{_weight_label(0)!r}, got {label!r}; refusing to start on a "
                 f"server that already carries another policy version"
             )
-        checksums = await self._weight_client.checksum()
-        if not checksums:
+        if self._config.inkling2_single_decode_split:
+            await self._check_decode_split(install=True)
+        joint_bootstrap = bootstrap_draft is not None and self._config.inkling2_joint_verification
+        checksums = None if joint_bootstrap else await self._weight_client.checksum()
+        if not joint_bootstrap and not checksums:
             raise GeneratorVerificationError(
                 "the born checksum readback is empty; the server's weight "
                 "checker reported no weights"
             )
+        if self._dspark_source is not None:
+            try:
+                await self._verify_factory_dspark(label)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self._quarantined = True
+                raise
+        bootstrap_receipt = None
+        if bootstrap_draft is not None:
+            from titaninfra.rl.backends.vllm.inkling2_draft_update import _inventory_sha256
+
+            try:
+                if self._draft_binding is None:
+                    raise ValueError("SFT draft bootstrap requires an online draft binding")
+                if joint_bootstrap:
+                    self._draft_binding.validate_export(bootstrap_draft, 0, bootstrap=True)
+                    request = {
+                        **bootstrap_draft,
+                        "warm_start_manifest_sha256": self._draft_binding.warm_manifest_sha256,
+                    }
+                else:
+                    request = self._draft_binding.request(
+                        bootstrap_draft, 0, _inventory_sha256(checksums), bootstrap=True
+                    )
+                await self._weight_client.pause("wait", clear_cache=True)
+                self._paused = True
+                row = await self._check_online_draft(request, install=True, joint=joint_bootstrap)
+                if joint_bootstrap:
+                    checksums = row["target_checksums"]
+                    request = self._draft_binding.request(
+                        bootstrap_draft, 0, _inventory_sha256(checksums), bootstrap=True
+                    )
+                    if row.get("verified_tensors") != 54 or any(
+                        row.get(key) != value for key, value in request.items()
+                    ):
+                        raise ValueError("Joint bootstrap receipt conflicts with target or draft")
+                if row["installed_weights"] is not True:
+                    raise ValueError("SFT draft bootstrap did not install weights")
+                await self._weight_client.resume()
+                if await self._weight_client.current_version() != label:
+                    raise ValueError("SFT draft bootstrap changed the born target version")
+                self._draft_request = request
+                self._draft_resident_sha256 = row["resident_draft_sha256"]
+                self._paused = False
+                bootstrap_receipt = {key: value for key, value in row.items() if key != "target_checksums"}
+                bootstrap_receipt["weight_version"] = label
+            except Exception:
+                self._quarantined = True
+                raise
         self._committed_checksums = dict(checksums)
         self._version = 0
         self._started = True
@@ -253,6 +344,7 @@ class GeneratorService:
             "generator service started at policy version 0 (%d checksum entries)",
             len(checksums),
         )
+        return bootstrap_receipt
 
     async def close(self) -> None:
         """Idempotent terminal state; performs no client calls."""
@@ -273,6 +365,12 @@ class GeneratorService:
     ) -> Completion:
         """Sample one completion under the committed version, fail-closed."""
         self._ensure_running()
+        binding = self._draft_request
+        if self._draft_binding is not None and (
+            (binding is None and self._version != 0)
+            or (binding is not None and binding["draft_receipt"]["policy_version"] != self._version)
+        ):
+            self._quarantine("online draft binding does not match the committed target", rollout_failure=True)
         try:
             completion = await self._generate_client.generate(
                 request_id,
@@ -284,8 +382,23 @@ class GeneratorService:
                 parse_completion=self._parse_completion,
             )
         except VLLMVersionMismatchError as exc:
-            self._quarantine(f"generation weight-version drift: {exc}")
+            self._quarantine(f"generation weight-version drift: {exc}", rollout_failure=True)
         self._check_completion_version(completion)
+        if self._draft_binding is not None:
+            if binding is not self._draft_request or request_id != completion.request_id:
+                self._quarantine("online draft binding or request ID changed during generation", rollout_failure=True)
+            host, pid, gpu_uuid = self._dspark_identity
+            # This is the service's committed binding, not a per-token
+            # observation of the speculative decoder's internal decisions.
+            record = {
+                "request_id": request_id,
+                "policy_version": completion.policy_version,
+                "draft_version": binding["draft_receipt"]["draft_version"] if binding else 0,
+                "manifest_sha256": binding["manifest_sha256"] if binding else None,
+                "resident_draft_sha256": self._draft_resident_sha256,
+                "worker": {"host": host, "pid": pid, "gpu_uuid": gpu_uuid},
+            }
+            logger.info("online_dspark_completion %s", json.dumps(record, sort_keys=True))
         return completion
 
     async def probe(self, version: int) -> Completion:
@@ -307,8 +420,12 @@ class GeneratorService:
     async def pause(self, mode: str = "abort", *, clear_cache: bool = True) -> None:
         """Quiesce generation (controller uses ``mode="wait"`` before a swap)."""
         self._ensure_committable()
+        if self._dspark_source is not None and (mode != "wait" or not clear_cache):
+            raise GeneratorStateError("Factory DSpark requires pause(mode='wait', clear_cache=True)")
         await self._weight_client.pause(mode, clear_cache=clear_cache)
         self._paused = True
+        if self._config.inkling2_single_decode_split:
+            await self._check_decode_split()
 
     async def resume(self) -> None:
         """Resume generation after a pause; a quarantined generator never resumes."""
@@ -321,6 +438,17 @@ class GeneratorService:
                 f"the {self._sleep_phase.value!r} sleep phase use complete_wakeup "
                 "and verify_and_resume instead"
             )
+        if self._dspark_source is not None:
+            try:
+                if self._draft_request is None:
+                    await self._verify_factory_dspark(_weight_label(self._version))
+                else:
+                    await self._check_online_draft(self._draft_request, install=False)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self._quarantined = True
+                raise
         await self._weight_client.resume()
         self._paused = False
 
@@ -512,6 +640,7 @@ class GeneratorService:
             )
         evidence = await self._verified_resume(
             version, expected_label, resume_server=self._sleep_phase is _GeneratorSleepPhase.AWAKE,
+            draft_export=getattr(receipt, "draft_export", None),
             sampled=(self._weights is not None and self._weights.verification_mode == "sampled"
                      and version != self._final_version and version % self._weights.full_verify_interval != 0),
         )
@@ -572,7 +701,8 @@ class GeneratorService:
                 f"{receipt_weight!r}"
             )
         evidence = await self._verified_resume(
-            version, expected_label, resume_server=self._sleep_phase is _GeneratorSleepPhase.AWAKE
+            version, expected_label, resume_server=self._sleep_phase is _GeneratorSleepPhase.AWAKE,
+            draft_export=getattr(receipt, "draft_export", None),
         )
         logger.info(
             "generator service restored policy version %s from a resumed "
@@ -589,7 +719,8 @@ class GeneratorService:
     # ------------------------------------------------------------------
 
     async def _verified_resume(
-        self, version: int, expected_label: str, *, resume_server: bool, sampled: bool = False
+        self, version: int, expected_label: str, *, resume_server: bool, sampled: bool = False,
+        draft_export: dict | None = None,
     ) -> WeightVerification:
         """Shared server-side half of ``verify_and_resume`` and ``restore``.
 
@@ -621,10 +752,23 @@ class GeneratorService:
                 )
             previous = self._committed_checksums
             names = _sample_names(previous, version) if sampled else None
-            start = time.monotonic()
-            checksums = (await self._weight_client.checksum(tensor_names=names) if sampled
-                         else await self._weight_client.checksum())
-            checksum_seconds = time.monotonic() - start
+            joint_receipt = None
+            if self._draft_binding is not None and self._config.inkling2_joint_verification:
+                if sampled:
+                    raise GeneratorVerificationError("joint draft verification requires a full target scan")
+                self._draft_binding.validate_export(draft_export, version)
+                start = time.monotonic()
+                joint_receipt = await self._check_online_draft(draft_export, install=True, joint=True)
+                install_seconds = time.monotonic() - start
+                checksums = joint_receipt["target_checksums"]
+                # This checksum RPC also installs the draft. The server scan
+                # is nested inside it, and the outer version checks are not.
+                checksum_seconds = joint_receipt["joint_rpc_wall_seconds"]
+            else:
+                start = time.monotonic()
+                checksums = (await self._weight_client.checksum(tensor_names=names) if sampled
+                             else await self._weight_client.checksum())
+                checksum_seconds = time.monotonic() - start
             if not checksums:
                 raise GeneratorVerificationError(
                     "the checksum readback after the weight update is empty; "
@@ -649,6 +793,9 @@ class GeneratorService:
                 total_tensor_count=len(previous),
                 last_full_verified_version=self._last_full if sampled else version,
                 sampled_digests=tuple(sorted(checksums.items())) if sampled else (),
+                inventory_sha256=None if sampled else hashlib.sha256(
+                    json.dumps(checksums, sort_keys=True, separators=(",", ":")).encode()
+                ).hexdigest(),
                 get_version_rpc_seconds=version_seconds,
                 checksum_rpc_seconds=checksum_seconds,
                 checksum_count=len(checksums),
@@ -658,6 +805,30 @@ class GeneratorService:
                 added=added,
                 removed=removed,
             )
+            if self._draft_binding is not None:
+                from titaninfra.rl.inkling2_draft_publication import DraftVerification
+
+                request = self._draft_binding.request(draft_export, version, evidence.inventory_sha256)
+                if joint_receipt is None:
+                    start = time.monotonic()
+                    row = await self._check_online_draft(request, install=True)
+                    install_seconds = time.monotonic() - start
+                else:
+                    row = joint_receipt
+                    if any(row.get(key) != value for key, value in request.items()):
+                        raise GeneratorVerificationError("joint worker receipt conflicts with target or draft")
+                resident = row["resident_draft_sha256"]
+                evidence = DraftVerification.from_target(
+                    evidence, request, install_seconds, resident, joint_receipt=joint_receipt
+                )
+                self._draft_request = request
+                self._draft_resident_sha256 = resident
+            elif draft_export is not None:
+                raise GeneratorVerificationError("received an online draft export without online serving")
+            elif self._dspark_source is not None:
+                await self._verify_factory_dspark(expected_label)
+            if self._config.inkling2_single_decode_split:
+                await self._check_decode_split()
             if resume_server:
                 start = time.monotonic()
                 await self._weight_client.resume()
@@ -677,6 +848,104 @@ class GeneratorService:
         self._sleep_phase = _GeneratorSleepPhase.AWAKE
         self._realias_generate_client(version, expected_label)
         return evidence
+
+    async def _check_online_draft(self, request: dict, *, install: bool, joint: bool = False) -> dict:
+        from titaninfra.rl.backends.vllm.inkling2_draft_update import (
+            install_online_draft,
+            install_warm_bootstrap_draft,
+            verify_online_draft,
+            verify_target_and_install_draft,
+            verify_target_and_install_warm_bootstrap,
+            verify_warm_bootstrap_draft,
+        )
+
+        label = _weight_label(request["draft_receipt"]["policy_version"])
+        operation = install_online_draft if install else verify_online_draft
+        if "warm_start_manifest_sha256" in request:
+            if joint:
+                if not install:
+                    raise GeneratorVerificationError("Joint SFT draft bootstrap requires installation")
+                operation = verify_target_and_install_warm_bootstrap
+            else:
+                operation = install_warm_bootstrap_draft if install else verify_warm_bootstrap_draft
+        elif joint:
+            operation = verify_target_and_install_draft
+        try:
+            if not self._paused or await self._weight_client.current_version() != label:
+                raise ValueError("expected a paused generator at the committed target version")
+            rpc_started = time.monotonic()
+            row = await operation(self._weight_client, request)
+            if joint:
+                rpc_elapsed = time.monotonic() - rpc_started
+                scan = row["target_checksum_seconds"]
+                if type(scan) not in (int, float) or not 0 <= scan <= rpc_elapsed:
+                    raise ValueError("invalid joint target checksum timing")
+                row = {**row, "joint_rpc_wall_seconds": rpc_elapsed}
+            placement = row["worker"]
+            self._verify_dspark_schedule(placement)
+            identity = (placement["host"], placement["pid"], placement["gpu_uuid"])
+            if identity != self._dspark_identity or await self._weight_client.current_version() != label:
+                raise ValueError("target or worker changed during draft verification")
+            if not install and row["resident_draft_sha256"] != self._draft_resident_sha256:
+                raise ValueError("committed draft changed while paused")
+        except Exception as exc:
+            raise GeneratorVerificationError(f"online DSpark verification failed for {label!r}: {exc}") from exc
+        summary = {key: value for key, value in row.items() if key != "target_checksums"}
+        marker = (
+            "online_dspark_bootstrap_verified" if "warm_start_manifest_sha256" in request else "online_dspark_verified"
+        )
+        logger.info("%s %s", marker, json.dumps(summary, sort_keys=True, allow_nan=False))
+        return row
+
+    async def _check_decode_split(self, *, install: bool = False) -> None:
+        # Per-policy readback keeps the HTTP control path out of the decode loop.
+        try:
+            row = await self._weight_client.inkling2_decode_split(install=install)
+            if install:
+                self._decode_split_pid = row["worker_pid"]
+            elif self._decode_split_pid != row["worker_pid"]:
+                raise GeneratorVerificationError("Mini single-split worker PID changed")
+            logger.info(
+                "Mini decode planner version=%s install=%s native=%s effective=%s",
+                self._version,
+                install,
+                row["native_splits_by_kind"],
+                row["effective_splits_by_kind"],
+            )
+        except Exception:
+            self._quarantined = True
+            raise
+
+    def _verify_dspark_schedule(self, worker: dict) -> None:
+        from titaninfra.rl.backends.vllm.inkling2_dspark import verify_schedule
+
+        verify_schedule(
+            worker,
+            verify_cap=self._config.inkling2_dspark_verify_cap,
+            max_num_seqs=self._config.max_num_seqs,
+        )
+
+    async def _verify_factory_dspark(self, expected_label: str) -> None:
+        from titaninfra.rl.backends.vllm.inkling2_dspark import verify_production_worker
+
+        assert self._dspark_raw_path is not None and self._dspark_source is not None
+        try:
+            evidence = await self._weight_client.inkling2_dspark_identity()
+            identity = verify_production_worker(evidence, self._dspark_raw_path, self._dspark_source)
+            self._verify_dspark_schedule(evidence)
+            if self._dspark_identity is not None and self._dspark_identity != identity:
+                raise ValueError("Factory DSpark worker changed after born verification")
+            if await self._weight_client.current_version() != expected_label:
+                raise ValueError("vLLM target weight label changed during factory DSpark verification")
+        except Exception as exc:
+            raise GeneratorVerificationError(
+                f"Factory DSpark verification failed for {expected_label!r}: {exc}"
+            ) from exc
+        self._dspark_identity = identity
+        logger.info(
+            "factory_dspark_verified %s",
+            json.dumps({"weight_version": expected_label, **evidence}, sort_keys=True, allow_nan=False),
+        )
 
     def _ensure_committable_for_verify(self, operation: str) -> None:
         """Refuse the verify/restore commit while a sleep phase is incomplete."""
@@ -719,6 +988,11 @@ class GeneratorService:
                 "generation cannot continue"
             )
         self._ensure_started()
+        if (
+            self._version == 0 and self._draft_request is None
+            and getattr(self._draft_binding, "warm_manifest_sha256", None) is not None
+        ):
+            raise GeneratorStateError("warm online draft requires a verified v0 bootstrap or committed restore")
         if self._sleep_phase is not _GeneratorSleepPhase.AWAKE:
             raise GeneratorStateError(
                 f"generator service is still in the {self._sleep_phase.value!r} "
@@ -737,13 +1011,15 @@ class GeneratorService:
             self._quarantine(
                 f"completion {completion.request_id!r} carries policy_version "
                 f"{completion.policy_version}, expected the committed version "
-                f"{self._version}; refusing to serve or train on stale policy output"
+                f"{self._version}; refusing to serve or train on stale policy output",
+                rollout_failure=True,
             )
 
-    def _quarantine(self, reason: str) -> None:
+    def _quarantine(self, reason: str, *, rollout_failure: bool = False) -> None:
         self._quarantined = True
         logger.error("generator service quarantined: %s", reason)
-        raise GeneratorVerificationError(reason)
+        error_type = GeneratorRolloutPolicyError if rollout_failure else GeneratorVerificationError
+        raise error_type(reason)
 
     def _realias_generate_client(self, version: int, label: str) -> None:
         """Re-point a self-built generate client at the committed version.
@@ -765,4 +1041,5 @@ class GeneratorService:
             detokenize=self._detokenize,
             parse_completion=self._parse_completion,
             expert_replay=self._expert_replay,
+            request_namespace=self._request_namespace,
         )

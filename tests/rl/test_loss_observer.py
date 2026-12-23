@@ -351,3 +351,38 @@ def test_chunk_alignment_failures():
     assert result["count"] == 4
     assert "sequence" not in result
     assert result["sequence_skip_reason"] == "microbatch_length_mismatch"
+
+
+def test_response_origin_uses_final_coordinates_after_empty_unequal_microbatch():
+    from titaninfra.rl.config import RolloutParityConfig
+    from titaninfra.rl.diagnostics.response_origin import PackedResponseSpan
+
+    observer = LogprobULPObserver(
+        _FakeInnerLoss(), parity=RolloutParityConfig(mode="native", max_mean_abs_diff=1.0, max_exceed_fraction=1.0)
+    )
+    calls = []
+    batches = []
+    for width, delta, mask, spans in (
+        (3, [5, 0, -5], [False] * 3, ()),
+        (7, [6, 0.25, -0.125, 0, 0, -0.5, 0], [False, True, True, False, True, True, False],
+         (PackedResponseSpan(1, 3, "request-a"), PackedResponseSpan(4, 6, "request-b"))),
+    ):
+        logits, labels = _logits_labels(width, seed=width)
+        inputs = _loss_inputs(width, behavior=_expected_trainer_logprobs(logits, labels) - torch.tensor(delta))
+        inputs["loss_mask"] = torch.tensor(mask)
+        positions = torch.arange(width) if not spans else torch.tensor([0, 1, 2, 0, 1, 2, 0])
+        batches.append(SimpleNamespace(
+            labels=labels, **inputs, positions=positions, padding_mask=torch.full((width,), not spans, dtype=torch.bool),
+            response_spans=spans,
+        ))
+        calls.append((logits, labels, inputs))
+
+    observer.reset(microbatch_groups=[[batches[0]], [batches[1]]])
+    for logits, labels, inputs in calls:
+        for chunk in (slice(0, 2), slice(2, None)):
+            observer(logits[chunk], labels[chunk], **{name: tensor[chunk] for name, tensor in inputs.items()})
+    result = observer.drain()["parity"]
+    first = result["first_above_tolerance"]
+    maximum = result["max_abs_difference"]
+    assert (first["packed_index"], first["request_id"], first["response_offset"]) == (4, "request-a", 0)
+    assert (maximum["packed_index"], maximum["request_id"], maximum["response_offset"]) == (8, "request-b", 1)

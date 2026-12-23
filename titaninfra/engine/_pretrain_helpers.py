@@ -6,7 +6,7 @@ precision and algorithm semantics."""
 
 import logging
 import os
-import warnings
+import re
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +77,82 @@ def _validate_hf_checkpoint_files(hf_path: str) -> None:
 
 
 
+
+
+def build_and_inject_data_metrics(
+    trainer,
+    train_config,
+    streams: list | None = None,
+    model_config=None,
+) -> None:
+    """Build and inject configured metrics plugins into the trainer."""
+    from titaninfra.utils.metrics_plugin import DataMetricsPlugin, inject_metrics_plugins
+
+    stream_proportions: dict[str, float] = {}
+    if streams:
+        for s in streams:
+            if getattr(s, "proportion", None) and s.proportion > 0:
+                stream_proportions[s.resolve_stream_id()] = s.proportion
+        if len(streams) == 1 and not stream_proportions:
+            stream_proportions[streams[0].resolve_stream_id()] = 1.0
+    tokens_per_step = max(0, int(train_config.global_batch_size)) * train_config.seq_len
+    plugins: list = [
+        DataMetricsPlugin(
+            tokens_per_step=tokens_per_step,
+            stream_proportions=stream_proportions,
+        )
+    ]
+
+    if getattr(train_config, "enable_moe_health_monitor", False) and model_config is not None:
+        from titaninfra.monitoring.moe_health import MoEHealthPlugin
+
+        moe_plugin = MoEHealthPlugin(
+            model_parts=trainer.engine.model_parts,
+            has_ac=model_config.ac_mode != "none",
+            ep_reduce_interval=train_config.moe_health_ep_reduce_interval,
+            parallel_dims=getattr(trainer.engine, "parallelism_context", None),
+        )
+        if moe_plugin.has_moe:
+            plugins.append(moe_plugin)
+
+    if model_config is not None and hasattr(trainer.engine, "loss_fn"):
+        from titaninfra.models.moe_balance import resolve_balance
+
+        family, _ = model_config.parse_name()
+        balance_spec = resolve_balance(family, model_config)
+        if balance_spec is not None and balance_spec.aux_coeff is not None:
+            from titaninfra.monitoring.moe_aux_loss import MoEAuxLossPlugin
+
+            aux_plugin = MoEAuxLossPlugin(
+                model_parts=trainer.engine.model_parts,
+                coeff=balance_spec.aux_coeff,
+                has_ac=model_config.ac_mode != "none",
+                parallel_dims=getattr(trainer.engine, "parallelism_context", None),
+                aux_scope=balance_spec.aux_scope,
+            )
+            if aux_plugin.has_moe and hasattr(trainer.engine.loss_fn, "set_aux_loss_source"):
+                trainer.engine.loss_fn.set_aux_loss_source(aux_plugin)
+                trainer.engine._moe_aux_plugin = aux_plugin
+                plugins.append(aux_plugin)
+
+    if getattr(train_config, "enable_sv_entropy_monitor", False):
+        from titaninfra.monitoring.sv_entropy import SVEntropyPlugin
+
+        sv_plugin = SVEntropyPlugin(
+            model_parts=trainer.engine.model_parts,
+            interval=train_config.sv_entropy_interval,
+            max_layers=train_config.sv_entropy_max_layers,
+            min_ndim_size=train_config.muon_min_ndim_size,
+        )
+        if sv_plugin._params or sv_plugin._router_params:
+            plugins.append(sv_plugin)
+
+    if getattr(train_config, "muon_qk_clip_tau", None) is not None and hasattr(trainer.engine, "optim"):
+        from titaninfra.utils.metrics_plugin import QKClipMetricsPlugin
+
+        plugins.append(QKClipMetricsPlugin(trainer.engine.optim.optimizers))
+
+    inject_metrics_plugins(trainer, plugins)
 
 
 def setup_training_hooks(trainer, train_config, model_config=None) -> None:
@@ -167,6 +243,7 @@ def apply_calibration_schedule(trainer, train_config) -> None:
                         return 0.0
                     return orig_fn(step - offset)
                 return wrapped
+
             new_lambdas.append(make_wrapped(fn, cal_steps))
         scheduler.lr_lambdas = new_lambdas
 
@@ -208,14 +285,14 @@ def _build_loss_config(train_config, chunked_loss_cls, cross_entropy_cls, *, glo
 
 
 def _adamw_shared_kwargs(train_config) -> dict:
-    """Adamw shared kwargs."""
+    """Keep moment precision and placement identical across all AdamW groups."""
     if train_config.optimizer_state_dtype == "bf16":
         fused, moment_dtype = True, "bfloat16"
     else:
         fused = train_config.optimizer_implementation in ("fused", "fused_opt_states_bf16")
         moment_dtype = "parameter"
     foreach = train_config.optimizer_implementation == "foreach" and not fused
-    return {
+    kwargs = {
         "betas": (train_config.beta1, train_config.beta2),
         "eps": train_config.eps,
         "weight_decay": train_config.weight_decay,
@@ -223,6 +300,21 @@ def _adamw_shared_kwargs(train_config) -> dict:
         "foreach": foreach,
         "moment_dtype": moment_dtype,
     }
+    if fraction := getattr(train_config, "adamw_moment_cpu_offload_fraction", 0.0):
+        kwargs["moment_cpu_offload_fraction"] = fraction
+    return kwargs
+
+
+def _layer_lr_adamw_groups(train_config, adamw_shared):
+    """Build legacy AdamW override entries, leaving Muon multipliers to its container."""
+    if train_config.optimizer_name == "MuonAdamW" or getattr(train_config, "dist_muon_compile_ns", None) is not None:
+        return []
+    from torchtitan.components.optim import AdamW
+
+    return [
+        AdamW.Config(pattern=f".*{pattern}.*", lr=train_config.lr * multiplier, **adamw_shared)
+        for pattern, multiplier in (train_config.layer_lr_overrides or {}).items()
+    ]
 
 
 def _build_optimizer_config(
@@ -232,6 +324,7 @@ def _build_optimizer_config(
     model_spec=None,
     *,
     streams=None,
+    stage=None,
 ):
     """Build optimizer config: MixedOptimizersContainer for MuonAdamW, else OptimizersContainer.
 
@@ -248,63 +341,146 @@ def _build_optimizer_config(
     """
     from torchtitan.components.optim import AdamW, OptimizersContainer
 
+    if getattr(train_config, "adamw_moment_cpu_offload_fraction", 0.0):
+        if stage == "rl" or getattr(model_config, "cpu_offload", False):
+            raise ValueError("adamw_moment_cpu_offload_fraction requires Grain training without FSDP CPU offload")
+
     _catch_all = AdamW.Config(
         pattern=r".*",
         lr=train_config.lr,
         **_adamw_shared_kwargs(train_config),
     )
     _optimizers = list(param_groups) + [_catch_all] if param_groups else [_catch_all]
+    dist_muon = None
+    if getattr(train_config, "dist_muon_compile_ns", None) is not None:
+        if (
+            stage == "rl" or train_config.data_backend != "grain"
+            or train_config.optimizer_name != "DistMuon"
+            or getattr(model_config, "name", None) != "inkling2_loop/Mini"
+            or tuple(train_config.freeze_params or ()) != ("vision_encoder",)
+            or param_groups or not streams or len(streams) != 1
+            or streams[0].data_type != "messages" or streams[0].resolution_policy is not None
+        ):
+            raise ValueError("Mini DistMuon requires text-only Grain SFT with frozen vision")
+        from titaninfra.models.inkling2_loop.sharding import validate_dist_muon_mesh
+        from titaninfra.optimizers.inkling2_dist_muon_container import Inkling2DistMuonContainer
+
+        dist_muon = Inkling2DistMuonContainer.Config(
+            ep=validate_dist_muon_mesh(model_config, train_config),
+            adamw=_catch_all,
+            layer_lr_overrides=train_config.layer_lr_overrides,
+            muon_lr=train_config.muon_lr,
+            muon_weight_decay=train_config.muon_weight_decay,
+            muon_momentum=train_config.muon_momentum,
+            muon_nesterov=train_config.muon_nesterov,
+            muon_ns_steps=train_config.muon_ns_steps,
+            muon_ns_dtype=train_config.muon_ns_dtype,
+            muon_compile_ns=train_config.dist_muon_compile_ns,
+            muon_ns_backend=getattr(train_config, "dist_muon_ns_backend", None) or "titaninfra",
+            muon_ns_inductor_deterministic=train_config.muon_ns_inductor_deterministic,
+            muon_adjust_lr_fn="match_rms_adamw",
+        )
+
+    if getattr(train_config, "vision_training", None) is not None and stage != "rl":
+        from titaninfra.engine.vision_optimizer import vision_optimizer_config
+
+        return vision_optimizer_config(train_config, model_config, model_spec, streams, _optimizers)
 
     if getattr(train_config, "data_backend", None) == "grain" and train_config.freeze_params:
         from dataclasses import dataclass
 
         import torch
 
-        if not (
-            train_config.freeze_params == ["vision_encoder"]
-            and train_config.optimizer_name == "AdamW"
-            and not param_groups
+        is_mini = getattr(model_config, "name", None) == "inkling2_loop/Mini"
+        model_owner = getattr(model_spec, "_owner", None)
+        declared_layout = getattr(model_owner, "vision_parameter_layout", None)
+        if is_mini:
+            from titaninfra.config.data import ResolutionPolicy
+            from titaninfra.models.inkling2_loop.sharding import resolve_data_parallel
+
+            resolve_data_parallel(model_config)
+            vision_resolution_profiles = (None, ResolutionPolicy(min_pixels=1, max_pixels=4096**2))
+            scope_roots = tuple(declared_layout.roots) if declared_layout is not None else ()
+        else:
+            vision_resolution_profiles = (None,)
+            scope_roots = ("vision_encoder",)
+        common_freeze = (
+            tuple(train_config.freeze_params or ()) == scope_roots
+            and (train_config.optimizer_name == "AdamW" or dist_muon is not None)
             and not train_config.val_streams
             and streams
-            and all(s.data_type == "text" and s.resolution_policy is None for s in streams)
             and model_config is not None
+        )
+        encoder_fqns = tuple(getattr(model_owner, "multimodal_encoder_fqns", ()))
+        mini_profile = (
+            is_mini
+            and common_freeze
+            and scope_roots == ("vision_encoder",)
+            and encoder_fqns == scope_roots
+            and all(
+                s.data_type == "messages" and s.resolution_policy in vision_resolution_profiles for s in streams
+            )
+        )
+        legacy_text_profile = (
+            not is_mini
+            and common_freeze
+            and encoder_fqns == ("vision_encoder",)
+            and not param_groups
+            and all(s.data_type == "text" and s.resolution_policy is None for s in streams)
             and (model_config.pp, model_config.tp, model_config.cp, model_config.ep) == (1, 1, 1, 1)
-            and getattr(getattr(model_spec, "_owner", None), "multimodal_encoder_fqns", ()) == ("vision_encoder",)
-        ):
+        )
+        if not (mini_profile or legacy_text_profile):
             raise ValueError("unsupported Grain vision freeze layout")
+
+        if is_mini and any(re.search(config.pattern, "vision_encoder.weight") for config in param_groups):
+            raise ValueError("Inkling-2-Mini layer LR groups may not select frozen vision_encoder parameters")
 
         @dataclass(kw_only=True, slots=True)
         class VisionConfig(OptimizersContainer.Config):
+            full_matrix_optimizer: OptimizersContainer.Config | None = None
+
             def build(self, *, model_parts, **kwargs):
                 if len(model_parts) != 1:
                     raise ValueError("expected one model part")
                 model = model_parts[0]
-                if getattr(model, "multimodal_encoder_fqns", ()) != ("vision_encoder",):
-                    raise ValueError("expected a declared vision_encoder")
-                vision = (
-                    set(model.vision_encoder.parameters())
-                    if isinstance(getattr(model, "vision_encoder", None), torch.nn.Module)
-                    else set()
-                )
+                if tuple(getattr(model, "multimodal_encoder_fqns", ())) != encoder_fqns:
+                    raise ValueError("model multimodal encoder boundary disagrees with the model spec")
+                encoders = [getattr(model, name, None) for name in encoder_fqns]
+                if any(not isinstance(module, torch.nn.Module) for module in encoders):
+                    raise ValueError("model is missing a declared multimodal encoder module")
+                vision = {parameter for module in encoders for parameter in module.parameters()}
                 params = list(model.named_parameters(remove_duplicate=False))
+                router_names = {
+                    name
+                    for name, _ in params
+                    if re.fullmatch(r"layers\.\d+\.feed_forward\.router\.gate\.weight", name)
+                }
+                frozen_names = {name for name, parameter in params if not parameter.requires_grad}
+                frozen_routers = frozen_names & router_names
+                encoder_prefixes = tuple(f"{name}." for name in encoder_fqns)
                 if (
                     not vision
                     or len(vision) >= len(params)
+                    or (is_mini and len(router_names) != 24)
                     or len(set(model.parameters())) != len(params)
-                    or any(
-                        (p in vision) != n.startswith("vision_encoder.") or p.grad is not None or not p.requires_grad
-                        for n, p in params
-                    )
+                    or any((p in vision) != n.startswith(encoder_prefixes) or p.grad is not None for n, p in params)
+                    or any(not p.requires_grad for n, p in params if n.startswith(encoder_prefixes))
+                    or frozen_names - (router_names if is_mini else set())
+                    or (is_mini and frozen_routers and frozen_routers != router_names)
                 ):
-                    raise ValueError("invalid vision_encoder parameters or aliases")
-                model.vision_encoder.requires_grad_(False)
+                    raise ValueError("invalid multimodal encoder parameters, aliases, or router freeze ownership")
+                for module in encoders:
+                    module.requires_grad_(False)
                 try:
+                    if self.full_matrix_optimizer is not None:
+                        return self.full_matrix_optimizer.build(model_parts=model_parts, **kwargs)
                     return OptimizersContainer(config=self, model_parts=model_parts, **kwargs)
                 except Exception:
-                    model.vision_encoder.requires_grad_(True)
+                    for module in encoders:
+                        module.requires_grad_(True)
                     raise
 
-        return VisionConfig(optimizers=_optimizers)
+        return VisionConfig(optimizers=_optimizers, full_matrix_optimizer=dist_muon)
 
     if train_config.optimizer_name == "DistMuon":
         return _build_dist_muon_config(
@@ -317,12 +493,21 @@ def _build_optimizer_config(
     if train_config.optimizer_name == "MuonAdamW":
         from titaninfra.optimizers.mixed_optimizer import MixedOptimizersContainer
 
+        overrides = getattr(train_config, "layer_lr_overrides", None)
+        if overrides:
+            if getattr(model_config, "name", None) != "inkling2_loop/Mini":
+                raise ValueError("MuonAdamW layer_lr_overrides currently require Inkling-2-Mini")
+            if param_groups:
+                raise ValueError("MuonAdamW layer_lr_overrides cannot combine with specific optimizer groups")
+
         return MixedOptimizersContainer.Config(
             optimizers=_optimizers,
+            **({"layer_lr_overrides": dict(overrides)} if overrides else {}),
             muon_lr=train_config.muon_lr,
             muon_momentum=train_config.muon_momentum,
             muon_nesterov=train_config.muon_nesterov,
             muon_ns_steps=train_config.muon_ns_steps,
+            muon_ns_inductor_deterministic=getattr(train_config, "muon_ns_inductor_deterministic", None),
             muon_weight_decay=train_config.muon_weight_decay,
             muon_min_ndim_size=train_config.muon_min_ndim_size,
             muon_ns_dtype=train_config.muon_ns_dtype,
@@ -350,19 +535,29 @@ def _build_dist_muon_config(train_config, optimizers, model_config, model_spec):
             "kimi_k3 DistMuon requires tensor_parallel_degree=1 because TP "
             "produces unsupported _StridedShard parameter layouts."
         )
+    from torchtitan.distributed.process_group_options import NCCLProcessGroupOptions
+
     from titaninfra.optimizers.dist_muon import build_kimi_k3_dist_muon_layout
 
-    muon_pattern, compute_sharding_by_fqn, bucket_configs = (
-        build_kimi_k3_dist_muon_layout(
-            model_spec,
-            model_config.to_torchtitan_parallelism_config(),
-        )
+    muon_pattern, compute_sharding_by_fqn, bucket_configs = build_kimi_k3_dist_muon_layout(
+        model_spec,
+        model_config.to_torchtitan_parallelism_config(),
     )
     adamw_catchall = next(
         (o for o in optimizers if isinstance(o, AdamW.Config) and o.pattern == r".*"),
         None,
     )
     other = [o for o in optimizers if o is not adamw_catchall]
+    # DistMuon claims these FQNs before AdamW. Reject a partially shadowed
+    # rule as well as one entirely shadowed by DistMuon.
+    for opt in other:
+        pattern = re.compile(opt.pattern)
+        overlap = next((name for name in compute_sharding_by_fqn if pattern.search(name)), None)
+        if overlap is not None:
+            raise ValueError(
+                f"Optimizer pattern {opt.pattern!r} overlaps DistMuon parameter {overlap!r}; "
+                "DistMuon layer or freeze overrides require an explicit native group plan"
+            )
 
     dist_muon = DistMuon.Config(
         pattern=muon_pattern,
@@ -375,7 +570,9 @@ def _build_dist_muon_config(train_config, optimizers, model_config, model_spec):
         ns_steps=train_config.muon_ns_steps,
         adjust_lr_fn="match_rms_adamw",
         ns_device="accelerator",
-        max_nccl_ctas_for_comms=8,
+        redistribution_process_group_options=NCCLProcessGroupOptions(
+            max_ctas=8, split_share=False
+        ),
     )
 
     entries = [dist_muon] + other
@@ -419,22 +616,26 @@ def build_torchtitan_trainer_config(
     compute_dtype = tt_dtype
 
     _adamw_shared = _adamw_shared_kwargs(train_config)
-    param_groups: list[AdamW.Config] = []
-    for pattern, multiplier in (train_config.layer_lr_overrides or {}).items():
-        param_groups.append(AdamW.Config(
-            pattern=f".*{pattern}.*", lr=train_config.lr * multiplier, **_adamw_shared,
-        ))
+    override_groups = _layer_lr_adamw_groups(train_config, _adamw_shared)
+    freeze_groups: list[AdamW.Config] = []
     grain_freeze = getattr(train_config, "data_backend", None) == "grain" and train_config.freeze_params
-    for pattern in ([] if grain_freeze else train_config.freeze_params or []):
-        param_groups.append(AdamW.Config(
-            pattern=f".*{pattern}.*", lr=0.0, **_adamw_shared,
-        ))
-    if param_groups:
+    for pattern in [] if grain_freeze else train_config.freeze_params or []:
+        freeze_groups.append(
+            AdamW.Config(
+                pattern=f".*{pattern}.*",
+                lr=0.0,
+                **_adamw_shared,
+            )
+        )
+    # Freeze takes precedence for the Inkling path. Preserve the group
+    # ordering of existing recipes in other families for checkpoint loading.
+    param_groups = (
+        freeze_groups + override_groups if model_config.family == "inkling2_loop" else override_groups + freeze_groups
+    )
+    if param_groups or train_config.layer_lr_overrides:
         frozen = [p for p in (train_config.freeze_params or [])]
         scaled = list((train_config.layer_lr_overrides or {}).keys())
-        logger.info(
-            f"参数组配置：lr_scale={scaled or '无'}, freeze={frozen or '无'}"
-        )
+        logger.info(f"参数组配置：lr_scale={scaled or '无'}, freeze={frozen or '无'}")
 
     tokenizer_cfg = HuggingFaceTokenizer.Config()
     if model_config.family == "inkling2_loop":
@@ -446,6 +647,9 @@ def build_torchtitan_trainer_config(
 
         tokenizer_cfg = AutoFallbackTokenizer.Config()
 
+    allow_block_offload = getattr(train_config, "data_backend", None) == "grain" and not getattr(
+        train_config, "use_torchtitan_npu", False
+    )
     return TorchTitanTrainer.Config(
         model=model_spec,
         override=OverrideConfig(imports=list(train_config.torchtitan_overrides)),
@@ -454,7 +658,6 @@ def build_torchtitan_trainer_config(
         dataloader=dataloader_cfg,
         validator=validator_cfg,
         tokenizer=tokenizer_cfg,
-
         #                          （model_config.to_torchtitan_parallelism_config()
         training=TrainingConfig(
             num_tokens_per_microbatch_per_dp_rank=train_config.local_batch_size * train_config.seq_len,
@@ -470,19 +673,17 @@ def build_torchtitan_trainer_config(
                 model_config.ep,
             ),
         ),
-
         precision=PrecisionConfig(
             dtype=master_dtype,
             param_dtype=compute_dtype,
         ),
-
         parallelism=model_config.to_torchtitan_parallelism_config(),
-
         loss=_build_loss_config(
-            train_config, ChunkedLossWrapper, CrossEntropyLoss,
+            train_config,
+            ChunkedLossWrapper,
+            CrossEntropyLoss,
             global_vocab_size=_loss_vocab_size(model_spec),
         ),
-
         # （optim.optimizer / optim.lr_scheduler / optim.max_norm / optim.ema /
         optim=Optim.Config(
             optimizer=_build_optimizer_config(
@@ -493,15 +694,17 @@ def build_torchtitan_trainer_config(
                 streams=getattr(dataloader_cfg, "streams", None) if validator_cfg is None else None,
             ),
             lr_scheduler=LRSchedulersContainer.Config(
-                warmup_steps=(0 if getattr(train_config, "data_backend", None) == "grain"
-                              else resolve_warmup_steps(train_config, train_config.steps)),
+                warmup_steps=(
+                    0
+                    if getattr(train_config, "data_backend", None) == "grain"
+                    else resolve_warmup_steps(train_config, train_config.steps)
+                ),
                 decay_type="cosine" if train_config.lr_decay_type == "constant" else train_config.lr_decay_type,
                 min_lr_factor=1.0 if train_config.lr_decay_type == "constant" else train_config.min_lr_ratio,
                 decay_ratio=train_config.decay_ratio,
             ),
             max_norm=train_config.max_grad_norm,
         ),
-
         checkpointer=TitanInfraCheckpointManager.Config(
             folder=ckpt_dir,
             interval=train_config.ckpt_interval,
@@ -522,21 +725,16 @@ def build_torchtitan_trainer_config(
             enable_first_step_checkpoint=train_config.enable_first_step_checkpoint,
             model_param_checkpoint_type_map=_build_lora_checkpoint_type_map(model_config),
         ),
-
-        debug=DebugConfig(seed=train_config.seed),
-
-        activation_remat=model_config.to_torchtitan_activation_checkpoint_config(),
-
+        debug=DebugConfig(seed=train_config.seed, deterministic=train_config.deterministic_training),
+        activation_remat=model_config.to_torchtitan_activation_checkpoint_config(
+            allow_block_input_offload=allow_block_offload
+        ),
         metrics=build_metrics_config(train_config, run_paths=run_paths),
-
         profiler=build_profiler_config(train_config, run_paths=run_paths),
-
-
         comm=CommConfig(
             init_timeout_seconds=train_config.comm_init_timeout_seconds,
             train_timeout_seconds=train_config.comm_train_timeout_seconds,
         ),
-
     )
 
 

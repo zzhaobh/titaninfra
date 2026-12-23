@@ -258,8 +258,9 @@ def test_openmath_recipe_combines_harder_data_strict_reward_and_preflight():
 
     assert config.environment.dataset == "titaninfra.rl.datasets.openmath:OpenMathDataset.Config"
     assert config.environment.dataset_kwargs["max_samples"] == 128
-    assert config.environment.timeout_seconds == 600.0
-    assert config.generator.request_timeout_seconds == 600.0
+    assert config.environment.timeout_seconds is None
+    assert config.generator.request_timeout_seconds is None
+    assert config.generator.weight_request_timeout_seconds > 0
     assert config.rubric.fn == "titaninfra.rl.rubrics.math:boxed_math_reward"
     assert config.algorithm.group_size == 16
     assert config.algorithm.num_loss_chunks == 8

@@ -36,6 +36,8 @@ from torchtitan.models.common.linear import maybe_gather_tp_input
 from torchtitan.models.common.moe import MoE
 from torchtitan.models.common.multimodal import (
     MultimodalModel,
+    add_zero_vision_dependency,
+    build_dummy_vision_inputs,
     get_vision_positions,
     scatter_vision_embeds,
 )
@@ -205,7 +207,9 @@ class OffsetRMSNorm(Module):
         self.eps = config.eps
         self.weight = nn.Parameter(torch.empty(config.dim))
 
-    @local_compile("offset_rmsnorm", batch_invariant=False, recompile_limit=16)
+    @local_compile(
+        "offset_rmsnorm", is_batch_invariant=False, is_bitwise=False, recompile_limit=16
+    )
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         # Upcast to float32 for numerical stability in pow/rsqrt
         input_dtype = input.dtype
@@ -242,17 +246,19 @@ class Qwen35Attention(Attention):
         q_norm: OffsetRMSNorm.Config
         k_norm: OffsetRMSNorm.Config
 
-        def flops_per_token(self, seq_len: int) -> int:
-            from torchtitan.models.common.flops import (
-                quadratic_attention_flops_per_token,
-            )
+        def flops(self, positions: torch.Tensor) -> int:
+            """Estimate position-aware attention contractions for MFU reporting."""
+            from torchtitan.models.common.flops import quadratic_attention_flops
 
-            return quadratic_attention_flops_per_token(
+            num_keys = positions + 1
+            sliding_window = getattr(self.inner_attention, "sliding_window_size", None)
+            if sliding_window is not None:
+                num_keys = num_keys.clamp(max=sliding_window)
+            return quadratic_attention_flops(
                 num_heads=self.n_heads,
                 qk_head_dim=self.head_dim,
                 v_head_dim=self.head_dim,
-                seq_len=seq_len,
-                sliding_window_size=None,
+                num_keys=num_keys,
             )
 
     def __init__(self, config: Config):
@@ -322,7 +328,7 @@ class Qwen35Attention(Attention):
         out_TD = out_THV.view(num_tokens, -1)
         return self.wo(out_TD)
 
-    @local_compile("partial_rope", batch_invariant=True)
+    @local_compile("partial_rope", is_batch_invariant=True, is_bitwise=False)
     def _partial_rope(
         self,
         xq_THK: torch.Tensor,
@@ -465,6 +471,7 @@ class Qwen35MultimodalModel(Qwen35Model, MultimodalModel):
     """Qwen35 multimodal model configuration and behavior."""
 
     multimodal_encoder_fqns = ("vision_encoder",)
+    uses_mrope_positions = True
 
     @dataclass(kw_only=True, slots=True)
     class Config(Qwen35Model.Config, MultimodalModel.Config):
@@ -520,6 +527,27 @@ class Qwen35MultimodalModel(Qwen35Model, MultimodalModel):
                 inputs_embeds_TD,
                 vision_embeds=vision_embeds_VD,
                 vision_positions=image_positions,
+            )
+        elif self.vision_encoder is not None:
+            # The vision encoder is FSDP-sharded, so its forward collectives must
+            # run on every rank of the mesh. A rank whose microbatch carries no
+            # image would otherwise skip the encoder and desynchronize the
+            # collective sequence, which surfaces later as an unrelated
+            # communication failure (for example a DeepEP barrier timeout in
+            # the next MoE layer). Run the encoder on a zero-pixel dummy input
+            # instead and attach a zero-valued dependency so the text
+            # activations stay unchanged while the collective stays aligned.
+            # This mirrors upstream torchtitan's dummy-vision fallback.
+            dummy_pixel_values, dummy_grid_thw = build_dummy_vision_inputs(
+                patch_dim=self.vision_encoder.patch_embed.in_features,
+                grid_thw=(1, self.vision_encoder.spatial_merge_size, self.vision_encoder.spatial_merge_size),
+                device=inputs_embeds_TD.device,
+            )
+            dummy_vision_embeds_VD, _ = self.get_vision_embeds(
+                dummy_pixel_values, grid_thw=dummy_grid_thw
+            )
+            inputs_embeds_TD = add_zero_vision_dependency(
+                inputs_embeds_TD, dummy_vision_embeds_VD
             )
 
         if pixel_values_videos is not None and grid_thw_videos is not None:

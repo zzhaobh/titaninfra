@@ -92,6 +92,7 @@ import pytest
 
 from titaninfra.rl.algorithms.grpo import GRPOConfig
 from titaninfra.rl.config import ScheduleMode
+from titaninfra.rl.errors import RolloutPolicyError
 from titaninfra.rl.scheduling.controller import (
     ControllerStateError,
     RunState,
@@ -557,14 +558,13 @@ def test_commit_requires_the_prepared_batch_identity():
 # ---------------------------------------------------------------------------
 
 
-def test_stale_group_versions_fail_before_the_trainer():
+@pytest.mark.parametrize("max_age", [0, 1])
+def test_stale_group_versions_fail_during_prepare(max_age):
     services = _services()
     services.rollout.version_override = 5
-    controller = _controller(services)
-    batch = _run(controller.prepare_step(_SAMPLES))
-    assert batch.policy_version == 0
-    with pytest.raises(ValueError, match="policy version"):
-        _run(controller.commit_prepared(batch))
+    controller = _controller(services, max_policy_age=max_age)
+    with pytest.raises(RolloutPolicyError, match="sibling 0.*policy_version mismatch"):
+        _run(controller.prepare_step(_SAMPLES))
     # The trainer was never invoked for the stale batch.
     assert services.trainer.received_groups == []
     assert not [event for event in services.events if event[0] == "train_with_metrics"]
@@ -1672,12 +1672,14 @@ def test_age1_age_above_one_or_negative_fails_before_the_trainer_and_latches():
         _run(controller.prepare_step(_SAMPLES))
 
 
-def test_age1_every_rollout_must_carry_the_batch_version():
+@pytest.mark.parametrize("max_age", [0, 1])
+def test_every_prepared_rollout_must_still_carry_the_batch_version_at_commit(max_age):
     services = _services()
-    services.rollout.version_override = 5
-    controller = _controller(services, max_policy_age=1)
+    controller = _controller(services, max_policy_age=max_age)
     batch = _run(controller.prepare_step(_SAMPLES))
     assert batch.policy_version == 0
+    # Simulate a single corrupted sibling after the worker checks have passed.
+    object.__setattr__(batch.groups[-1].rollouts[-1], "policy_version", 5)
     with pytest.raises(ValueError, match="policy version"):
         _run(controller.commit_prepared(batch))
     # The trainer was never invoked for the non-uniform batch.

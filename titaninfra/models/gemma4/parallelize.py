@@ -76,13 +76,14 @@ def apply_fsdp_to_gemma4_experts(
         reduce_dtype=TORCH_DTYPE_MAP[precision.reduce_dtype],
         cast_forward_inputs=False,
     )
+    storage_sharding = parallelism_context.storage_sharding
     reshard_after_forward = get_fsdp_reshard_after_forward_policy(
-        parallelism.fsdp_reshard_after_forward, parallelism_context.pp_enabled
+        storage_sharding.reshard_after_forward, parallelism_context.pp_enabled
     )
     expert_fsdp_config: dict = {"mesh": edp_mesh, "mp_policy": mp_policy}
     if edp_mesh_dims is not None:
         expert_fsdp_config["dp_mesh_dims"] = edp_mesh_dims
-    if parallelism.fsdp_enable_cpu_offloading:
+    if storage_sharding.enable_cpu_offloading:
         expert_fsdp_config["offload_policy"] = CPUOffloadPolicy()
 
     ep_degree = parallelism_context.ep

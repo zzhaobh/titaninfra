@@ -36,7 +36,7 @@ class VLLMSleepClient:
         self._transport = (
             transport
             if transport is not None
-            else UrllibTransport(config.base_url, config.request_timeout_seconds)
+            else UrllibTransport(config.base_url, config.control_timeout_seconds)
         )
 
     async def sleep(self, level: SleepLevel = 1, mode: SleepMode = "wait") -> None:

@@ -18,7 +18,6 @@ from torchtitan.models.common.vision_encoder import (
     VisionAttention,
     VisionMLP,
     VisionTransformerBlock,
-    create_block_diagonal_mask,
     get_packed_vision_grids,
 )
 from torchtitan.models.common.vision_encoder_sharding import (
@@ -30,6 +29,8 @@ from torchtitan.models.common.vision_encoder_sharding import (
     vision_rope_sharding_config,
     vision_rowwise_sharding_config,
 )
+
+from titaninfra.models._vision_mask import create_vision_block_mask as create_block_diagonal_mask
 
 
 def _block_order(tensor):

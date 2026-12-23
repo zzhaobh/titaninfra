@@ -102,9 +102,11 @@ class WorkerLoggingOutput:
     def persist(self):
         (self.directory / "run.json").write_text(json.dumps(self.state, indent=2) + "\n")
 
-    def server_ownership(self, *, pid, pgid, owned):
+    def server_ownership(self, *, pid, pgid, owned, version=None):
         self.state["server"] = {"pid": pid, "pgid": pgid, "owned": owned}
         if owned and pid is not None:
+            if version is not None:
+                self.state["server"]["version"] = version
             import psutil
 
             try:
@@ -120,26 +122,21 @@ class WorkerLoggingOutput:
             self.monitor.safe_emit({"event": "serving", "serving": {
                 "available": False, "status": "unavailable", "reason": "vLLM scrape disabled"}})
             return
-        from importlib.metadata import PackageNotFoundError, version
         from urllib.parse import urlsplit, urlunsplit
 
         from titaninfra.monitoring.resources import VLLMMetrics
 
         server = self.state.get("server", {})
         process = self.state.get("server_process", {})
-        if not readiness_url or not server.get("owned") or "started_at" not in process:
+        if not readiness_url or not server.get("owned") or "started_at" not in process or not server.get("version"):
             self.monitor.safe_emit({"event": "serving", "serving": {
                 "available": False, "status": "unavailable", "reason": "owned engine identity unavailable"}})
             return
-        try:
-            installed = version("vllm")
-        except PackageNotFoundError:
-            installed = "unavailable"
         parts = urlsplit(readiness_url)
         url = urlunsplit((parts.scheme, parts.netloc, "/metrics", "", ""))
         engine = f"{self.state['host']}:{server['pid']}:{process['started_at']}:{url}"
         self.monitor.serving = VLLMMetrics(
-            url, engine_id=engine, replica=self.state["replica_index"], version=installed,
+            url, engine_id=engine, replica=self.state["replica_index"], version=server["version"],
             timeout=self.monitor_config.scrape_timeout_seconds, max_bytes=self.monitor_config.scrape_max_bytes,
         )
 
@@ -196,7 +193,21 @@ class WorkerLoggingOutput:
         first_error = None
         if self.monitor is not None:
             try:
-                self.monitor.close()
+                # An optional journal can fail without changing the service's
+                # outcome. Retry a failed handle once and retain both errors.
+                sampler = getattr(self.monitor, "sampler", None)
+                if sampler is None:
+                    # A close-only monitor has no journal to retain failures.
+                    self.monitor.close()
+                else:
+                    for _ in range(2):
+                        try:
+                            self.monitor.close()
+                        except Exception as error:
+                            sampler.record_error(error)
+                        if self.monitor.closed:
+                            break
+                    self.state["resource_health"] = sampler.health()
             except BaseException as error:
                 self.failure(error)
                 first_error = error

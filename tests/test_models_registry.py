@@ -196,7 +196,7 @@ class TestLoadModelSpecRouting:
 
         called = {}
 
-        def fake_load_model_spec(family, flavor, parallelism=None):
+        def fake_load_model_spec(family, flavor, parallelism=None, attn_backend=None):
             called["family"], called["flavor"] = family, flavor
             return MagicMock(name="titaninfra_spec")
 
@@ -217,7 +217,7 @@ class TestLoadModelSpecRouting:
         monkeypatch.setattr("titaninfra.models.is_supported", lambda f: True)
         monkeypatch.setattr(
             "titaninfra.models.load_model_spec",
-            lambda family, flavor, parallelism=None: called.update(flavor=flavor) or MagicMock(),
+            lambda family, flavor, parallelism=None, attn_backend=None: called.update(flavor=flavor) or MagicMock(),
         )
 
         P._load_model_spec("qwen3", "8B_titaninfra")
@@ -230,7 +230,7 @@ class TestLoadModelSpecRouting:
         monkeypatch.setattr(P, "logger", MagicMock())
         monkeypatch.setattr("titaninfra.models.is_supported", lambda f: False)
 
-        tt_module = MagicMock()
+        tt_module = MagicMock(spec=["model_registry"])
         tt_module.model_registry.return_value = MagicMock(name="tt_spec")
         monkeypatch.setattr(P.importlib.util, "find_spec", lambda name: object())
         monkeypatch.setattr(P.importlib, "import_module", lambda name: tt_module)

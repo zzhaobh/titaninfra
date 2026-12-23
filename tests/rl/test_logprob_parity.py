@@ -80,10 +80,11 @@ def test_observer_rejects_nonfinite_original_behavior_after_writeback():
     from titaninfra.rl.diagnostics.parity import drain_checked
 
     observer = LogprobULPObserver(_FakeInnerLoss(), parity=RolloutParityConfig(mode="native"))
-    batch = SimpleNamespace(generator_logprobs=torch.tensor([-1., float("nan")]))
+    logits, labels = _logits_labels(2, 3)
+    batch = SimpleNamespace(labels=labels, **_loss_inputs(2, behavior=torch.tensor([-1., float("nan")])))
     observer.reset(microbatch_groups=[[batch]])
     batch.generator_logprobs = torch.zeros(2)
-    observer(*_logits_labels(2, 3), **_loss_inputs(2, behavior=batch.generator_logprobs))
+    observer(logits, labels, **_loss_inputs(2, behavior=batch.generator_logprobs))
     with pytest.raises(ValueError, match="non-finite"):
         drain_checked(observer)
 
@@ -103,3 +104,109 @@ def test_parity_alone_blocks_optimizer_on_divergence(monkeypatch, tmp_path):
         service._run(fakes.service.train_with_metrics(service._admitted_groups(fakes), expected_version=0))
     assert fakes.engine.num_completed_steps == 0
     assert fakes.engine.drains_at_optim == []
+
+
+@pytest.mark.parametrize("counts,expected,fail", [([0, 3], 3, None), ([0, 0], 0, "empty"), ([0, 3], 4, "count")])
+def test_distributed_parity_checks_global_mask(monkeypatch, counts, expected, fail):
+    from types import SimpleNamespace
+
+    from titaninfra.rl.diagnostics import parity
+
+    monkeypatch.setattr(parity.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(parity.dist, "get_world_size", lambda: 2)
+    monkeypatch.setattr(parity.dist, "get_rank", lambda: 0)
+
+    def gather(output, local):
+        output[:] = [local, (counts[1], expected, None)]
+
+    monkeypatch.setattr(parity.dist, "all_gather_object", gather)
+    x = torch.zeros(4)
+    observer = SimpleNamespace(drain=lambda: check("native", x, x, x.bool()))
+    if fail:
+        with pytest.raises(ValueError, match=fail):
+            parity.drain_checked(observer, expected_tokens=expected)
+    else:
+        result = parity.drain_checked(observer, expected_tokens=expected)
+        assert result["count"] == 0 and result["reason"] == "empty_mask"
+        assert result["global_count"] == 3 and result["ulp"]["max"] is None
+
+
+@pytest.mark.parametrize("remote", [(0, 2, "rank 1: non-finite"), (0, 4, None)])
+def test_distributed_parity_rejects_peer_failure_or_denominator_drift(monkeypatch, remote):
+    from types import SimpleNamespace
+
+    from titaninfra.rl.diagnostics import parity
+
+    monkeypatch.setattr(parity.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(parity.dist, "get_world_size", lambda: 2)
+    monkeypatch.setattr(parity.dist, "get_rank", lambda: 0)
+
+    def gather(output, local):
+        output[:] = [local, remote]
+
+    monkeypatch.setattr(parity.dist, "all_gather_object", gather)
+    values = torch.ones(2)
+    observer = SimpleNamespace(drain=lambda: check("bitwise", values, values, values.bool()))
+    with pytest.raises(ValueError, match="non-finite|count"):
+        parity.drain_checked(observer, expected_tokens=2)
+
+
+@pytest.mark.parametrize("field", ["labels", "temperature", "loss_mask", "advantages"])
+def test_parity_rejects_a_shifted_loss_input_at_collective_drain(field):
+    from types import SimpleNamespace
+
+    from tests.rl.test_loss_observer import _FakeInnerLoss, _logits_labels, _loss_inputs
+    from titaninfra.rl.config import RolloutParityConfig
+    from titaninfra.rl.diagnostics.loss_observer import LogprobULPObserver
+    from titaninfra.rl.diagnostics.parity import drain_checked
+
+    observer = LogprobULPObserver(_FakeInnerLoss(), parity=RolloutParityConfig(mode="native"))
+    logits, labels = _logits_labels(5, 3)
+    packed = dict(labels=labels, **_loss_inputs(5))
+    batch = SimpleNamespace(**packed)
+    observer.reset(microbatch_groups=[[batch]])
+    for part in (slice(0, 2), slice(2, 5)):
+        inputs = {name: tensor[part].clone() for name, tensor in packed.items()}
+        if part.start == 2:
+            values = inputs[field]
+            values[1] = not values[1] if field == "loss_mask" else 0 if values[1] else 1
+        observer(logits[part], **inputs)
+    assert observer.num_observations == 2
+    with pytest.raises(ValueError, match=rf"{field}.*microbatch 0.*offset 3"):
+        drain_checked(observer)
+
+
+def test_first_above_tolerance_and_max_report_actual_packed_indices():
+    from titaninfra.rl.config import RolloutParityConfig
+    from titaninfra.rl.diagnostics.parity import check_parity
+
+    behavior = torch.full((6,), -2.0)
+    trainer = behavior + torch.tensor([0.0625, 1, -0.25, 0, 0.5, -0.5])
+    mask = torch.tensor([True, False, True, False, True, True])
+    report = check_parity(
+        RolloutParityConfig(mode="native", max_mean_abs_diff=0.5, max_exceed_fraction=1.0),
+        trainer,
+        behavior,
+        mask,
+        sequence_ids=torch.tensor([0, 0, 0, 1, 1, 1]),
+    )["parity"]
+    assert report["first_positions"] == [0, 2, 4, 5]
+    assert report["first_above_tolerance"] == {
+        "packed_index": 2, "sequence_index": 0, "abs_diff": 0.25, "signed_diff": -0.25,
+        "request_id": None, "response_offset": None,
+    }
+    assert report["max_abs_difference"] == {
+        "packed_index": 4, "sequence_index": 1, "abs_diff": 0.5, "signed_diff": 0.5,
+        "request_id": None, "response_offset": None,
+    }
+
+
+def test_tolerance_boundary_does_not_report_an_exceedance():
+    trainer = torch.tensor([-1.125])
+    behavior = torch.tensor([-1.0])
+    result = check("native", trainer, behavior, torch.tensor([True]), abs_tolerance=0.125, max_mean_abs_diff=1.0)
+    report = result["parity"]
+    assert report["first_above_tolerance"] is None
+    assert report["max_abs_difference"]["packed_index"] == 0
+    assert report["max_abs_difference"]["abs_diff"] == 0.125
+    assert report["max_abs_difference"]["sequence_index"] is None

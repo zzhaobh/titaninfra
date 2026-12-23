@@ -16,7 +16,7 @@ def _load_hf_vision():
     source = os.environ.get("KIMI_VL_HF_PATH", "moonshotai/Kimi-VL-A3B-Instruct")
     try:
         model = AutoModel.from_pretrained(
-            source, trust_remote_code=True, torch_dtype=torch.float32
+            source, trust_remote_code=True, torch_dtype=torch.float32, attn_implementation="eager"
         )
     except ImportError as e:
         pytest.skip(f"Kimi-VL remote code 与当前 transformers 不兼容: {e}")
@@ -65,9 +65,13 @@ def test_moonvit_single_image_parity():
 
     h = w = 28
     L = h * w
+    torch.manual_seed(0)
     pixel_values = torch.randn(L, 3, 14, 14, device="cuda")
     grid = torch.tensor([[h, w]], device="cuda")
     with torch.no_grad():
-        jd_out = jd(pixel_values, grid)[0]
-        hf_out = hf(pixel_values, grid)[0]
-    torch.testing.assert_close(jd_out, hf_out, rtol=2e-3, atol=2e-3)
+        jd_out = jd(pixel_values, grid)
+        hf_out = hf(pixel_values, grid)
+    assert len(jd_out) == len(hf_out) == 1
+    jd_flat = jd_out[0].reshape(jd_out[0].shape[0], -1)
+    hf_flat = hf_out[0].reshape(jd_flat.shape)
+    torch.testing.assert_close(jd_flat, hf_flat, rtol=2e-3, atol=2e-3)

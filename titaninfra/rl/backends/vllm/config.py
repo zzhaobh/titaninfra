@@ -14,7 +14,19 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from titaninfra.rl.repetition import RepetitionDetectionConfig
+
+# The rollout sampler and trainer must use the same positive temperature.
+# The trainer recomputes logprobs from temperature-scaled logits. Keep the
+# shared default independent of model-specific generation_config.json files.
+DEFAULT_ROLLOUT_TEMPERATURE = 0.5
+# vLLM 0.35 SamplingParams raises smaller positive values to 1e-2 and
+# rejects values above 2. A trainer scoring the original value would drift.
+MIN_ROLLOUT_TEMPERATURE = 0.01
+MAX_ROLLOUT_TEMPERATURE = 2.0
+
 _ALLOWED_SCHEMES = ("http", "https")
+_DEFAULT_HTTP_TIMEOUT_SECONDS = 30.0
 DEFAULT_SERVER_MAX_MODEL_LEN = 2048
 """Context used by the built-in server launcher when the recipe leaves it unset."""
 
@@ -71,7 +83,7 @@ class StructuredOutputConfig(BaseModel):
 
 
 class VLLMConfig(BaseModel):
-    """Narrow client configuration for native vLLM 0.33.1 scale-out servers.
+    """Narrow client configuration for native vLLM 0.35.0 scale-out servers.
 
     ``structured_outputs`` is for controlled standalone evaluation and experiments
     only. RLConfig rejects it for production training until grammar replay exists.
@@ -79,75 +91,222 @@ class VLLMConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    repetition_detection: RepetitionDetectionConfig | None = Field(default=None, exclude_if=lambda value: value is None)
     base_url: str
     """Root URL of the generate server, e.g. ``http://127.0.0.1:8000``."""
 
-    request_timeout_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)
-    """Timeout for a single HTTP request, including the body read."""
+    request_timeout_seconds: float | None = Field(default=_DEFAULT_HTTP_TIMEOUT_SECONDS, gt=0, allow_inf_nan=False)
+    """Per-request HTTP timeout; ``None`` disables the socket deadline.
 
-    max_tokens: int = Field(default=256, ge=1)
-    """Default per-request output token budget (``sampling_params.max_tokens``)."""
-
-    max_model_len: int | None = Field(default=None, strict=True, ge=1)
-    """vLLM server context length the recipe targets (prompt + response budget).
-
-    ``None`` keeps standalone-client compatibility: the client sends no
-    server-launch option. The built-in Monarch server launcher uses
-    ``DEFAULT_SERVER_MAX_MODEL_LEN`` in that case, and root recipe validation
-    checks the full prompt + response budget against the same effective value.
-    An explicit value is forwarded to ``vllm serve --max-model-len``.
+    A rollout is bounded by its token budget, not by wall-clock time: a
+    thinking model can spend thousands of tokens on one request, so the
+    default deadline is only a safety for non-rollout callers. Rollout
+    recipes set it to ``None`` and let ``max_response_tokens`` bound the
+    generation.
     """
 
-    gpu_memory_utilization: float = Field(
-        default=0.85, gt=0, lt=1, allow_inf_nan=False
+    weight_request_timeout_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    """Timeout for the weight-management endpoints (checksum / compare / reset).
+
+    ``None`` reuses the control timeout. A full-model checksum walks
+    every parameter tensor, so it takes far longer than a generation request;
+    the default generation timeout aborts a healthy server mid-checksum and
+    surfaces as an opaque ``VLLMTransportError: ... timed out``.
+    """
+
+    @property
+    def control_timeout_seconds(self) -> float:
+        """Keep control RPCs bounded when a token-limited rollout disables its socket deadline."""
+        return self.request_timeout_seconds or self.weight_request_timeout_seconds or _DEFAULT_HTTP_TIMEOUT_SECONDS
+
+    @property
+    def abort_timeout_seconds(self) -> float:
+        """Never inherit a multi-minute checksum budget for aborting an unbounded generation."""
+        return self.request_timeout_seconds or min(self.control_timeout_seconds, _DEFAULT_HTTP_TIMEOUT_SECONDS)
+
+    max_tokens: int = Field(
+        default=256,
+        strict=True,
+        ge=1,
+        description=(
+            "Default generated-token limit per request, sent as sampling_params.max_tokens. "
+            "Requires a positive integer. The caller may override it per request. Prompt plus output "
+            "must fit the actual server context. RL recipes derive this budget from max_response_tokens."
+        ),
     )
-    """Fraction of GPU memory targeted by an exclusive vLLM replica."""
+    max_model_len: int | None = Field(
+        default=None,
+        strict=True,
+        ge=1,
+        description=(
+            "Server context capacity in tokens, including prompt and response. "
+            "A positive integer is forwarded as --max-model-len by the built-in launcher. "
+            f"None uses {DEFAULT_SERVER_MAX_MODEL_LEN} tokens in that launcher and leaves the context "
+            "of an externally managed server untouched. The model and server determine the practical upper bound."
+        ),
+    )
+    gpu_memory_utilization: float = Field(
+        default=0.85,
+        gt=0,
+        lt=1,
+        allow_inf_nan=False,
+        description=(
+            "Target fraction of GPU memory for an exclusive vLLM replica, strictly between 0 and 1. "
+            "Defaults to 0.85. vLLM budgets model and runtime memory before allocating KV cache. "
+            "A shared trainer card uses RL resources.colocated_gpu_memory_utilization instead."
+        ),
+    )
+    enable_sleep_mode: bool = Field(
+        default=False,
+        strict=True,
+        description=(
+            "Enable native vLLM sleep and wake support. Defaults to false. "
+            "Co-located sleep scheduling and sleep_mode_offload_cudagraph require it."
+        ),
+    )
+    sleep_level: Literal[1, 2] = Field(
+        default=1,
+        description=(
+            "Native sleep level, either integer 1 or 2. Level 1 (default) backs up weights to host memory "
+            "and discards the KV cache. Level 2 discards model weights as well and requires a complete reload. "
+            "Standalone callers can use either level. Co-located RL requires level 1 because the trainer "
+            "publishes only the trainable weight scope."
+        ),
+    )
+    sleep_preserve_parameter_names: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Parameter-name globs excluded from the server's mandatory resend set. Defaults to an empty list. "
+            "List frozen inference weights, such as a vision tower, when the trainer sends only trainable weights."
+        ),
+    )
+    sleep_mode_offload_cudagraph: bool = Field(
+        default=False,
+        strict=True,
+        description=(
+            "Back up CUDA graph memory in host memory during sleep and restore it on wake. "
+            "Defaults to false. Requires enable_sleep_mode=true and enforce_eager=false. "
+            "Trades lower sleeping GPU residency for host memory and wake-copy time."
+        ),
+    )
+    max_num_seqs: int | None = Field(
+        default=None,
+        strict=True,
+        ge=1,
+        description=(
+            "Maximum sequence slots per vLLM replica, as a positive integer. None derives the limit "
+            "by rounding total rollout concurrency divided by replica count up in the built-in launcher. "
+            "An explicit value is sent as --max-num-seqs and is bounded in practice by the server's memory budget."
+        ),
+    )
+    max_num_batched_tokens: int | None = Field(
+        default=None,
+        strict=True,
+        ge=1,
+        description=(
+            "Token budget for prefill and decode combined in one engine iteration, as a positive integer. "
+            "None retains vLLM's server default. An explicit value is forwarded as --max-num-batched-tokens "
+            "and must cover the effective sequence-slot limit in a managed RL server. "
+            "This budget controls scheduling work and is separate from context capacity."
+        ),
+    )
+    enforce_eager: bool = Field(
+        default=True,
+        strict=True,
+        description=(
+            "Force eager execution when true (the default). False permits the vLLM build's normal "
+            "compilation and CUDA graph capture. CUDA graph sleep offload requires false."
+        ),
+    )
+    async_scheduling: bool = Field(
+        default=False,
+        strict=True,
+        description=(
+            "Overlap scheduler work and GPU execution where the engine supports it. "
+            "Defaults to false. The built-in launcher passes the chosen state explicitly and bypasses vLLM auto mode."
+        ),
+    )
+    image_inputs: bool = Field(
+        default=False,
+        strict=True,
+        description="Enable native vLLM image content parts for a supported renderer and model. Defaults to false.",
+    )
+    enable_prefix_caching: bool = Field(
+        default=False,
+        strict=True,
+        description=(
+            "Reuse matching prompt KV within the same policy. Standalone clients default to false. "
+            "RLConfig enables this for routed-expert replay when omitted. Explicit false conflicts with R3. "
+            "Managed RL invalidates the cache at a weight commit."
+        ),
+    )
 
-    enable_sleep_mode: bool = Field(default=False, strict=True)
-    """Mount usable native sleep behavior; required for co-located scheduling."""
+    inkling2_dspark: Literal["factory", "online"] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Use seven greedy Mini DSpark proposals and standard target rejection. None disables speculation. "
+            "'factory' keeps the original BF16 draft. 'online' verifies the trained BF16 draft at each "
+            "policy commit and can start with a pinned SFT draft. Requires eager synchronous scheduling, "
+            "prefix caching and level-1 sleep. Online mode also requires RLConfig.mtp and full target checksums."
+        ),
+    )
 
-    sleep_level: Literal[1, 2] = 1
-    """Level 1 restores the complete model from CPU before the NCCL update.
+    inkling2_single_decode_split: bool = Field(
+        default=False,
+        strict=True,
+        exclude_if=lambda value: not value,
+        description=(
+            "Experimental vLLM 0.35.0 SM90 BF16 Mini target attention. Force positive decode split counts to one "
+            "on all 24 target layers, preserving the native prefill and fallback plan. Requires eager synchronous "
+            "TP1 with R3 and level-1 sleep. Apply to both baseline and speculative arms. Changing the reduction "
+            "path can change logprobs, routes and generation, and may cost throughput. False keeps vLLM defaults."
+        ),
+    )
 
-    Level 2 remains a standalone client option, but is forbidden for the current
-    co-located recipe because its partial LM publish cannot restore frozen
-    inference-only weights discarded by level 2.
-    """
+    inkling2_dspark_verify_cap: int | None = Field(
+        default=None,
+        strict=True,
+        ge=1,
+        le=7,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Maximum draft tokens to verify per request across all replica batch sizes (1 to 7). "
+            "None keeps vLLM's native seven-token schedule. Requires factory or online Mini DSpark. "
+            "Reducing this may improve target score and routing parity at the cost of decode throughput. "
+            "The draft architecture, seven training depths and standard rejection sampler are unchanged."
+        ),
+    )
 
-    sleep_mode_offload_cudagraph: bool = Field(default=False, strict=True)
-    """Back up CUDA graph memory on the host during sleep and restore it on wake.
+    inkling2_joint_verification: bool = Field(
+        default=False,
+        strict=True,
+        exclude_if=lambda value: not value,
+        description=(
+            "True runs one complete target checksum scan and the draft install on the same paused TP1 worker. "
+            "This also covers SFT startup, where the worker verifies the independently pinned target pair before "
+            "writing any draft parameters. The controller verifies the full returned inventory and all replica "
+            "receipts. False (default) keeps the independent second scan. Only available for online DSpark "
+            "with full checksums. Pinned mode overlaps copying and hashing with two 1–64 MiB host buffers "
+            "per worker (16 MiB each by default)."
+        ),
+    )
 
-    Requires native sleep and CUDA graphs. This trades pinned host memory and
-    wake-copy time for lower GPU residency while a co-located trainer runs.
-    """
+    inkling2_warm_target_pair_sha256: str | None = Field(
+        default=None,
+        strict=True,
+        pattern=r"^[0-9a-f]{64}$",
+        exclude_if=lambda value: value is None,
+        description=(
+            "Independently calibrated SHA-256 binding the full converted HF snapshot and the complete "
+            "vLLM born target checksum inventory. Required for online Mini DSpark with an SFT warm start."
+        ),
+    )
 
-    max_num_seqs: int | None = Field(default=None, strict=True, ge=1)
-    """Engine sequence slots per replica; None derives them from client concurrency."""
-
-    max_num_batched_tokens: int | None = Field(default=None, strict=True, ge=1)
-    """Per-iteration prefill/decode token budget; None keeps the server default."""
-
-    enforce_eager: bool = Field(default=True, strict=True)
-    """True keeps baseline eager; False enables normal server compile/graphs."""
-
-    async_scheduling: bool = Field(default=False, strict=True)
-    """True enables and False explicitly disables async CPU/GPU scheduling overlap.
-
-    The server is never left at its auto default: on the pinned build an
-    omitted option may enable async scheduling, which would make a configured
-    False silently mean something different.
-    """
-
-    image_inputs: bool = Field(default=False, strict=True)
-    """Enable Kimi-VL images through vLLM 0.33.1 native content_parts."""
-
-    enable_prefix_caching: bool = Field(default=False, strict=True)
-    """Reuse same-version prompt KV; every current commit still clears the cache."""
-
-    temperature: float = Field(default=1.0, ge=0, allow_inf_nan=False)
+    temperature: float = Field(default=DEFAULT_ROLLOUT_TEMPERATURE, gt=0, allow_inf_nan=False)
     top_p: float = Field(default=1.0, gt=0, le=1, allow_inf_nan=False)
     top_k: int = Field(default=0, ge=0)
-    """Sampling parameters; ``temperature=0`` is greedy, ``top_k=0`` disables."""
+    """Training requires positive temperature. ``top_k=0`` disables top-k filtering."""
 
     structured_outputs: StructuredOutputConfig | None = None
 
@@ -183,6 +342,16 @@ class VLLMConfig(BaseModel):
     cache_salt: str | None = Field(default=None, min_length=1, max_length=1024)
     """Optional prefix-cache salt forwarded as ``GenerateRequest.cache_salt``."""
 
+    inkling2_r3_cache_isolation: bool = Field(
+        default=False,
+        strict=True,
+        exclude_if=lambda value: not value,
+        description=(
+            "Use a fresh cache salt per native single-turn Inkling-2-Mini R3 request and require a zero "
+            "cached-token receipt. Prefix caching remains enabled for routed-expert capture."
+        ),
+    )
+
     stop_token_ids: tuple[int, ...] = ()
     """Extra stop token ids merged into ``sampling_params.stop_token_ids``.
 
@@ -190,6 +359,16 @@ class VLLMConfig(BaseModel):
     template ends turns with another token (Kimi: EOS=163585 vs
     <|im_end|>=163586). Sent on the wire only when non-empty.
     """
+
+    @model_validator(mode="after")
+    def _validate_r3_cache_isolation(self):
+        if self.inkling2_r3_cache_isolation and (
+            not self.enable_prefix_caching or self.cache_salt is not None
+        ):
+            raise ValueError(
+                "generator.inkling2_r3_cache_isolation requires prefix caching and no generator.cache_salt"
+            )
+        return self
 
     @model_validator(mode="after")
     def _validate_cudagraph_sleep_offload(self):
@@ -202,6 +381,28 @@ class VLLMConfig(BaseModel):
                 raise ValueError(
                     "sleep_mode_offload_cudagraph requires CUDA graphs (enforce_eager=False)"
                 )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_factory_dspark(self):
+        if self.inkling2_dspark_verify_cap is not None and self.inkling2_dspark is None:
+            raise ValueError("generator.inkling2_dspark_verify_cap requires Mini DSpark")
+        if self.inkling2_joint_verification and self.inkling2_dspark != "online":
+            raise ValueError("generator.inkling2_joint_verification requires online DSpark")
+        if self.inkling2_warm_target_pair_sha256 is not None and self.inkling2_dspark != "online":
+            raise ValueError("generator.inkling2_warm_target_pair_sha256 requires online DSpark")
+        if (self.inkling2_dspark is not None or self.inkling2_single_decode_split) and (
+            not self.enforce_eager
+            or self.async_scheduling
+            or not self.enable_prefix_caching
+            or not self.enable_sleep_mode
+            or self.sleep_level != 1
+        ):
+            raise ValueError(
+                f"generator.{'inkling2_dspark' if self.inkling2_dspark else 'inkling2_single_decode_split'} "
+                "requires eager execution, synchronous vLLM scheduling, "
+                "prefix caching and level-1 sleep"
+            )
         return self
 
     @field_validator("sleep_level", mode="before")

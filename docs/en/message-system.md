@@ -96,6 +96,67 @@ the stable training representation.
 Plain text. Assistant text normally trains; system/user/tool text is normally
 masked.
 
+### `ActionBlock` and the optional action recipe
+
+See the [action recipe module](../../titaninfra/recipes/action/README.md) for the
+model preparation, export and family extension contracts.
+
+An assistant can emit textual actions. Each family owns its delimiters. Store only the payload in the dataset.
+
+```json
+{"role":"assistant","blocks":[{"type":"action","text":"1,2;","weight":0},{"type":"action","text":"3,4"}]}
+```
+
+Consecutive action blocks share one envelope. The first block here is a forced prefix.
+Changing a weight inside a tokenizer merge rejects the sample. The default recipe uses
+`supervise_only=["action"]`. Only the action payload and its custom delimiters receive
+loss, with the opening delimiter following the first block and the closing delimiter
+following the last. Native role, stop, image, tool and ordinary text tokens stay in
+context. An explicit block weight cannot re-enable a type outside the allow-list.
+
+```python
+from titaninfra.recipes import ActionRecipe
+
+recipe = ActionRecipe(family="inkling2_loop", reserved_ids={"<|content_action|>": 200007})
+model = recipe.prepare("/models/mini-float", "/models/mini-action")
+# In each worker, use model = recipe.attach("/models/mini-action").
+# Merge model.train_options into a fresh TrainConfig and model.stream_options into StreamConfig.
+# For RL, use str(model.path) as the HF model path and model.rollout_options in RolloutConfig.
+center = model.message_center(reasoning_effort="none")
+prompt = center.render([{"role": "user", "content": "Move the gripper."}])
+# After training, run model.export(checkpoint, output, model_name="inkling2_loop/Mini").
+```
+
+Choose the reserved ID explicitly after reviewing the source model. The example targets
+the released Mini tokenizer. Image ID 200054 is protected. Omitting reservations appends
+new IDs and initializes the new rows from the original tokenization. Mini uses
+`<|content_action|>` and its native message end. The packed vLLM Mini backend requires
+the original matrix sizes, so use a reserved slot for RL. Qwen3 uses `<action>` and
+`</action>` around a terminal action run without tool calls. Other families reject
+the recipe. Weighted RL and expert replay remain incompatible.
+
+The ordinary model is unchanged. The prepared HF directory and recipe-aware
+`to_hf` safetensors export contain a tokenizer, `vocab_override.json` and a portable
+`encoding/` package. The full DCP retains training state and the tokenizer revision.
+Use the exported Python adapter from the model directory after reviewing its source.
+
+```python
+from encoding import load_encoder
+
+encoder = load_encoder(reasoning_effort="none")
+ids = encoder.encode_messages([{"role": "user", "content": "Move the gripper."}])
+# Only newly sampled IDs, including the actual stop token, belong in decode_completion.
+# result = encoder.decode_completion(new_ids, finish_reason="stop")
+```
+
+`encoder.apply_chat_template` handles one conversation. Use `encoder.render` to keep
+multimodal evidence. The original Jinja template is removed from action exports.
+The adapter is loaded explicitly and never auto-executes through AutoTokenizer.
+For an existing vLLM token endpoint, call `await center.generate(messages, config=client_config,
+request_id="case-1", verify_action=True)` with the same tokenizer, weights and thinking effort.
+Verification compares the original sampled IDs and action positions against native SFT.
+A full stop is required. Inkling single-turn verified replay also checks images and policy masks.
+
 ### `ThinkingBlock`
 
 ```json
@@ -146,9 +207,10 @@ must match a prior `ToolUseBlock.id`.
 }
 ```
 
-SFT accepts `base64` or `bytes` sources. Use base64 in JSONL. Qwen3.5 and
-Inkling 2 Mini support masked user images. Mini also supports tool images
-with a single unambiguous call ID and separate responses to parallel calls.
+SFT accepts `base64` or `bytes` sources. Use binary `bytes` in Parquet/Lance
+messages; JSONL is text-only and rejects multimodal rows. Qwen3.5 and Inkling 2
+Mini support masked user images. Mini also supports tool images with a single
+unambiguous call ID and separate responses to parallel calls.
 
 ### `HistorySummaryBlock`
 
@@ -357,7 +419,7 @@ content can raise `EmptyAssistantError`. Unsupported summary operations raise `V
 
 | Native encoder | Type defaults | Explicit assistant `block.weight` |
 |---|---|---|
-| `qwen3`, `inkling2_loop` | `text`, `thinking`, `tool_use` | `text`, `thinking`, `tool_use` |
+| `qwen3`, `inkling2_loop` | `text`, `action`, `thinking`, `tool_use` | `text`, `action`, `thinking`, `tool_use` |
 | `qwen3_5`, `gemma4`, `gpt_oss`, `deepseek_v4` | `thinking` | — |
 | `qwen2_5`, `llama3`, `deepseek_v3`, `kimi_vl` | — | — |
 

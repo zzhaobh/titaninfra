@@ -1,18 +1,21 @@
-"""R3 expert-replay Batcher: pack routing rows in upstream token order.
+"""R3 expert-replay batch builder: pack routing rows in upstream token order.
 
-``ExpertReplayBatcher`` subclasses the upstream ``Batcher`` unchanged and
+``ExpertReplayBatcher`` subclasses upstream ``TrainingBatchBuilder`` and
 overrides only ``_pack_training_samples``: the token packing is the upstream
 ``super()`` call, then each sample's real routing rows (``token_ids[:-1]``,
 i.e. ``token_ids.size - 1`` rows) land in exactly the upstream order —
 per-sample padded to ``per_sample_pad_multiple`` with ``-1``, then a ``-1``
 tail up to ``microbatch.input.numel()`` — and the packed tensor is injected as
 the ``routed_experts`` model kwarg inside a :class:`RoutedExpertsReplayInput`.
-Real IDs are preserved verbatim (all-zero IDs are legal routing); ``uint8``
-artifacts (at most 256 experts) pack into ``torch.int16``, ``uint16`` into
-``torch.int32``, so the ``-1`` padding is always representable. A sample
-without routing, a row count that misaligns with its ``token_ids``, or a shape
-inconsistent with the pinned ``ExpertReplayConfig`` raises ``ValueError``
-instead of training without routing or silently zero-filling.
+Column ``slot`` of the packed tensor's layer axis is visit slot ``slot``
+(physical layer index for non-loop models; ``layer_visit_ids`` visit index for
+loop models, so each loop stage has its own column). Real IDs are preserved
+verbatim (all-zero IDs are legal routing); ``uint8`` artifacts pack into
+``torch.int16``, ``uint16`` into ``torch.int32``, so the ``-1`` padding is always
+representable. A sample without routing, a row count that misaligns with its
+``token_ids``, or a shape inconsistent with the pinned ``ExpertReplayConfig``
+raises ``ValueError`` instead of training without routing or silently
+zero-filling.
 """
 
 from __future__ import annotations
@@ -23,10 +26,14 @@ from typing import Any
 
 import numpy as np
 import torch
-from torchtitan.rl.trainer.batcher import Batcher, TrainingMicrobatch
+from torchtitan.rl.trainer.training_batch_builder import (
+    TrainingBatchBuilder,
+    TrainingMicrobatch,
+)
 from torchtitan.rl.trainer.training_sample_builder import TrainingSample
 from torchtitan.tools.utils import round_up
 
+from titaninfra.rl.diagnostics.response_origin import PackedResponseSpan
 from titaninfra.rl.expert_replay import ExpertReplayConfig
 from titaninfra.rl.expert_replay.container import RoutedExpertsReplayInput
 from titaninfra.rl.expert_replay.sample import ExpertReplayTrainingSample
@@ -34,22 +41,27 @@ from titaninfra.rl.expert_replay.sample import ExpertReplayTrainingSample
 __all__ = ["ExpertReplayBatcher"]
 
 
-class ExpertReplayBatcher(Batcher):
-    """Upstream ``Batcher`` that also packs captured MoE routing rows.
+@dataclass(kw_only=True, slots=True)
+class _ResponseOriginMicrobatch(TrainingMicrobatch):
+    response_spans: tuple[PackedResponseSpan, ...]
+
+
+class ExpertReplayBatcher(TrainingBatchBuilder):
+    """Upstream ``TrainingBatchBuilder`` that also packs captured MoE routing rows.
 
     Selected by the trainer service only when expert replay is enabled; the
-    disabled run keeps the plain upstream ``Batcher`` with the exact legacy
+    disabled run keeps the plain upstream builder with the exact legacy
     kwargs.
     """
 
     @dataclass(kw_only=True, slots=True)
-    class Config(Batcher.Config):
+    class Config(TrainingBatchBuilder.Config):
         expert_replay: ExpertReplayConfig
-        """The pinned routing topology (layers/top-k) and expert count."""
+        """The pinned routing topology (route columns/top-k) and expert count."""
 
         def __post_init__(self) -> None:
             # Explicit base call: zero-argument super() fails in slots=True dataclasses.
-            Batcher.Config.__post_init__(self)
+            TrainingBatchBuilder.Config.__post_init__(self)
             if not isinstance(self.expert_replay, ExpertReplayConfig):
                 raise ValueError(
                     "expert_replay must be an ExpertReplayConfig, got "
@@ -67,13 +79,14 @@ class ExpertReplayBatcher(Batcher):
 
         Real rows per sample are ``token_ids.size - 1`` (the upstream
         ``input_ids = raw[:-1]`` split); the per-sample extent rounds up with
-        the Batcher's own ``per_sample_pad_multiple``, and the remaining tail
+        the builder's own ``per_sample_pad_multiple``, and the remaining tail
         up to ``microbatch.input.numel()`` is ``-1`` — the same layout the
         upstream token packing produces, so routing row ``i`` always describes
         packed token row ``i``.
         """
         microbatch = super()._pack_training_samples(training_samples)
         spec = self._expert_replay
+        num_route_layers = spec.num_route_layers
 
         real_rows: list[int] = []
         routed: list[np.ndarray] = []
@@ -93,13 +106,13 @@ class ExpertReplayBatcher(Batcher):
                 )
             array = np.asarray(experts)
             if array.ndim != 3 or array.shape[1:] != (
-                spec.num_hidden_layers,
+                num_route_layers,
                 spec.top_k,
             ):
                 raise ValueError(
                     f"training sample {index} ({sample.rollout_id.to_string()}) has routed "
                     f"expert shape {tuple(array.shape)!r}, expected "
-                    f"(rows, {spec.num_hidden_layers}, {spec.top_k})"
+                    f"(rows, {num_route_layers}, {spec.top_k})"
                 )
             if array.shape[0] != rows:
                 raise ValueError(
@@ -118,15 +131,28 @@ class ExpertReplayBatcher(Batcher):
         # beyond, so the widest artifact dtype selects the packing dtype.
         pack_dtype = torch.int32 if any(a.dtype == np.uint16 for a in routed) else torch.int16
         packed = torch.full(
-            (num_tokens, spec.num_hidden_layers, spec.top_k),
+            (num_tokens, num_route_layers, spec.top_k),
             -1,
             dtype=pack_dtype,
         )
         offset = 0
-        for array, rows, padded in zip(routed, real_rows, padded_rows, strict=True):
+        spans = []
+        for sample, array, rows, padded in zip(training_samples, routed, real_rows, padded_rows, strict=True):
             packed[offset : offset + rows] = torch.tensor(array, dtype=pack_dtype)
+            origin = getattr(sample, "response_origin", None)
+            if origin is not None:
+                request_id, first_label = origin
+                if not 0 <= first_label < rows or not request_id:
+                    raise ValueError("R3 response origin does not identify a packed label interval")
+                spans.append(PackedResponseSpan(offset + first_label, offset + rows, request_id))
             offset += padded
 
         model_kwargs = dict(microbatch.model_kwargs)
         model_kwargs["routed_experts"] = RoutedExpertsReplayInput(packed)
-        return dataclasses.replace(microbatch, model_kwargs=model_kwargs)
+        microbatch = dataclasses.replace(microbatch, model_kwargs=model_kwargs)
+        if not spans:
+            return microbatch
+        return _ResponseOriginMicrobatch(
+            **{field.name: getattr(microbatch, field.name) for field in dataclasses.fields(microbatch)},
+            response_spans=tuple(spans),
+        )

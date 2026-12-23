@@ -99,7 +99,10 @@ from types import SimpleNamespace
 import pytest
 
 from titaninfra.rl.algorithms.grpo import GRPOConfig
-from titaninfra.rl.config import PPOConfig, ScheduleMode
+from titaninfra.rl.backends.vllm.errors import VLLMHTTPError
+from titaninfra.rl.config import MessageEnvironmentConfig, PPOConfig, ScheduleMode
+from titaninfra.rl.environments.message import EnvInit, EnvStep
+from titaninfra.rl.errors import RolloutPolicyError
 from titaninfra.rl.scheduling.controller import (
     ControllerStateError,
     RunState,
@@ -107,6 +110,7 @@ from titaninfra.rl.scheduling.controller import (
     SyncController,
     weight_swap_phases,
 )
+from titaninfra.rl.services.rollout import RolloutService
 from titaninfra.rl.types import (
     Completion,
     Rollout,
@@ -545,6 +549,9 @@ def test_zero_variance_group_is_excluded_from_training_and_step_does_not_hang():
     frozen_group_ids = {e[2] for e in services.events if e[0] == "rollout" and e[1] == "s2"}
     assert set(train_events[0][1]) == variable_group_ids
     assert set(train_events[0][1]).isdisjoint(frozen_group_ids)  # never trained
+    reasons = result.rollout_metrics["excluded_by_reason"]
+    assert reasons["zero_variance"] == sum(reasons.values()) == result.excluded == 2
+    assert result.policy_age == 0
     assert ("verify", 1, "receipt-v1") in services.events
     assert services.events[-1][0] == "save_checkpoint"
     assert services.events[-1][1]["policy_version"] == 1
@@ -844,8 +851,8 @@ def test_ppo_all_untrainable_groups_take_the_empty_step_without_estimating():
     # estimator is loud about empty input), so classification must not call
     # it and every slot is excluded through the existing empty-step path.
     plans = {
-        "s1": ((1.0, RolloutStatus.ERROR_INFRA), (1.0, RolloutStatus.ERROR_INFRA)),
-        "s2": ((1.0, RolloutStatus.ERROR_INFRA), (1.0, RolloutStatus.ERROR_INFRA)),
+        "s1": ((None, RolloutStatus.ERROR_UNKNOWN), (None, RolloutStatus.ERROR_UNKNOWN)),
+        "s2": ((None, RolloutStatus.ERROR_UNKNOWN), (None, RolloutStatus.ERROR_UNKNOWN)),
     }
     events = []
     services = SimpleNamespace(
@@ -862,6 +869,210 @@ def test_ppo_all_untrainable_groups_take_the_empty_step_without_estimating():
     assert result.optimizer_updated is False
     assert (result.accepted, result.excluded, result.pending) == (0, 4, 0)
     assert services.trainer.received_groups == []
+
+
+class _FaultInjectionEnvironment:
+    async def init(self, sample):
+        return EnvInit(sample.messages)
+
+    async def close(self):
+        pass
+
+
+@pytest.mark.parametrize("message_environment", [False, True], ids=["function", "message"])
+def test_all_infra_rollouts_fail_without_committing_step(message_environment, caplog):
+    services = _services({})
+    attempts = []
+    reward_calls = []
+    private_detail = "raw prompt/image/authorization data"
+
+    async def generate(request_id, token_ids):
+        attempts.append(request_id)
+        status = 503 if len(attempts) == 1 else 502
+        raise VLLMHTTPError(private_detail, status_code=status, body=private_detail.encode())
+
+    def reward_fn(*args):
+        reward_calls.append(args)
+        return 1.0
+
+    options = {}
+    if message_environment:
+        options = {
+            "config": MessageEnvironmentConfig(
+                factory="test_sync_controller:_FaultInjectionEnvironment", max_context_tokens=8
+            ),
+            "environment_factory": _FaultInjectionEnvironment,
+        }
+    services.rollout = RolloutService(
+        renderer=SimpleNamespace(render=lambda messages: SimpleNamespace(token_ids=(4, 2))),
+        generator=SimpleNamespace(generate=generate),
+        reward_fn=reward_fn,
+        **options,
+    )
+    controller = _controller(
+        services,
+        initial_state={
+            "policy_version": 3,
+            "data_cursor": 8,
+            "step_serial": 4,
+            "totals": {"accepted": 12, "excluded": 4, "pending": 0},
+        },
+    )
+
+    result = _run(controller.run_step(_SAMPLES, force_checkpoint=True, include_groups=True))
+
+    assert result.state is RunState.FAILED
+    assert result.committed_version == 3
+    assert result.optimizer_updated is False
+    assert (result.accepted, result.excluded, result.pending) == (0, 4, 0)
+    assert result.rewards == {"g5-0": (), "g5-1": ()}
+    assert result.rollout_metrics["num_rollouts"] == 4
+    assert "VLLMHTTPError" in result.error and "503" in result.error
+    assert "502" not in result.error and private_detail not in result.error
+    assert private_detail not in caplog.text
+    assert all(identity in result.error for identity in ("s1", "s2", "g5-0", "g5-1"))
+    assert "4/4" in result.error
+    assert len(attempts) == 4
+    assert reward_calls == []
+    assert services.events == []
+    assert services.trainer.saved_states == []
+    assert controller._data_cursor == 8
+    assert controller._totals == {"accepted": 12, "excluded": 4, "pending": 0}
+    with pytest.raises(ControllerStateError):
+        _run(controller.run_step(_SAMPLES))
+    assert len(attempts) == 4
+
+
+class _TerminalFaultInjectionEnvironment(_FaultInjectionEnvironment):
+    async def step(self, assistant_message):
+        return EnvStep(done=True)
+
+
+@pytest.mark.parametrize("schedule", [ScheduleMode.STATIC_DISJOINT, ScheduleMode.COLOCATED_SLEEP])
+@pytest.mark.parametrize("message_environment", [False, True], ids=["function", "message"])
+@pytest.mark.parametrize("stale", [False, True], ids=["ordinary-infra", "hard-policy"])
+def test_mixed_rollout_group_stops_before_optimizer_only_for_hard_policy_failure(
+    schedule, message_environment, stale
+):
+    async def exercise():
+        if schedule is ScheduleMode.COLOCATED_SLEEP:
+            services = _colocated_services({})
+        else:
+            services = _services({})
+        reward_calls = []
+        good_scored = asyncio.Event()
+
+        async def generate(request_id, token_ids):
+            if request_id.startswith("g1-0-"):
+                return _completion(request_id, 0)
+            await good_scored.wait()
+            if stale:
+                raise RolloutPolicyError("first cause: expected policy 0, server reported policy 1")
+            raise VLLMHTTPError("temporarily unavailable", status_code=503)
+
+        def score(sample, completion):
+            reward_calls.append(sample.sample_id)
+            if len(reward_calls) == _GROUP_SIZE:
+                good_scored.set()
+            return 1.0 if len(reward_calls) == 1 else 0.0
+
+        options = {}
+        if message_environment:
+            options = {
+                "config": MessageEnvironmentConfig(
+                    factory="test_sync_controller:_TerminalFaultInjectionEnvironment", max_context_tokens=8
+                ),
+                "environment_factory": _TerminalFaultInjectionEnvironment,
+            }
+        services.rollout = RolloutService(
+            renderer=SimpleNamespace(
+                render=lambda messages: SimpleNamespace(token_ids=(4, 2)),
+                parse_completion=lambda *args: SimpleNamespace(content="answer"),
+            ),
+            generator=SimpleNamespace(generate=generate),
+            reward_fn=score,
+            **options,
+        )
+        controller = _controller(services, schedule=schedule, max_concurrent_rollout_groups=2)
+        if stale:
+            with pytest.raises(RolloutPolicyError, match="g1-1.*s2.*first cause: expected policy 0"):
+                await controller.run_step(_SAMPLES)
+            assert services.trainer.received_groups == []
+            assert services.trainer.saved_states == []
+            assert services.events == []
+            with pytest.raises(ControllerStateError):
+                await controller.run_step(_SAMPLES)
+        else:
+            result = await controller.run_step(_SAMPLES)
+            assert result.state is RunState.COMMITTED and result.optimizer_updated
+            assert (result.accepted, result.excluded, result.pending) == (2, 2, 0)
+            assert services.trainer.metrics_train_calls == 1
+        assert reward_calls == ["s1", "s1"]
+
+    _run(exercise())
+
+
+@pytest.mark.parametrize("changed", ["group_id", "sample_id", "sibling_sample_id", "sibling_policy_version"])
+def test_rollout_group_rejects_wrong_identity_before_training(changed):
+    services = _services({})
+    original = _FakeRolloutService([], {"s1": (1.0, 0.0), "s2": (1.0, 0.0)})
+
+    async def corrupt(sample, group_id, group_size, policy_version):
+        group = await original.run_group(sample, group_id, group_size, policy_version)
+        if changed == "sibling_sample_id":
+            rollouts = (dataclasses.replace(group.rollouts[0], sample_id="wrong"), group.rollouts[1])
+            return dataclasses.replace(group, rollouts=rollouts)
+        if changed == "sibling_policy_version":
+            rollouts = (
+                _completed_rollout(sample.sample_id, "wrong-version", 1.0, policy_version + 1),
+                group.rollouts[1],
+            )
+            return dataclasses.replace(group, rollouts=rollouts)
+        return dataclasses.replace(group, **{changed: "wrong"})
+
+    services.rollout = SimpleNamespace(run_group=corrupt)
+    controller = _controller(services)
+    with pytest.raises(ValueError, match="g1-0.*s1"):
+        _run(controller.run_step(_SAMPLES))
+    assert services.events == []
+    assert services.trainer.received_groups == []
+
+
+def test_freeze_step_all_infra_rollouts_fail_before_probe():
+    services = _services({})
+    plan = ((None, RolloutStatus.ERROR_INFRA),) * _GROUP_SIZE
+    services.rollout = _FakePlannedRolloutService(services.events, {"s1": plan, "s2": plan})
+    controller = _controller(services)
+
+    result = _run(controller.freeze_step(_SAMPLES))
+
+    assert result.state is RunState.FAILED
+    assert (result.accepted, result.excluded, result.pending) == (0, 4, 0)
+    assert "4/4" in result.error
+    assert [event[0] for event in services.events] == ["rollout", "rollout"]
+
+
+@pytest.mark.parametrize(
+    ("reward", "status"),
+    [
+        (None, RolloutStatus.COMPLETED),
+        (None, RolloutStatus.ERROR_UNKNOWN),
+        (None, RolloutStatus.FIRST_PROMPT_TOO_LONG),
+        (-1.0, RolloutStatus.REPETITION),
+    ],
+)
+def test_one_non_infra_slot_keeps_the_excluded_step_vacuous(reward, status):
+    services = _services({})
+    infra = (None, RolloutStatus.ERROR_INFRA)
+    plans = {"s1": (infra, infra), "s2": (infra, (reward, status))}
+    services.rollout = _FakePlannedRolloutService(services.events, plans)
+
+    result = _run(_controller(services).run_step(_SAMPLES))
+
+    assert result.state is RunState.COMMITTED
+    assert (result.accepted, result.excluded, result.pending) == (0, 4, 0)
+    assert result.optimizer_updated is False
+    assert services.trainer.saved_states[0]["data_cursor"] == 2
 
 
 def test_ppo_untrainable_groups_never_reach_the_batch_baseline():
@@ -2372,3 +2583,73 @@ def test_barrier_serial_ignores_a_lookahead_serial_increment():
     (state,) = services.trainer.saved_states
     assert state["step_serial"] == 1
     assert state["policy_version"] == 1
+
+
+def _length_group(sample_id, rewards, truncated):
+    group = _group(sample_id, f"g-{sample_id}", rewards, 0)
+    rollouts = list(group.rollouts)
+    for index in truncated:
+        turn, = rollouts[index].turns
+        completion = dataclasses.replace(turn.completion, finish_reason="length")
+        rollouts[index] = dataclasses.replace(
+            rollouts[index], status=RolloutStatus.TRUNCATED_MAX_LENGTH,
+            turns=(dataclasses.replace(turn, completion=completion),),
+        )
+    return dataclasses.replace(group, rollouts=tuple(rollouts))
+
+
+@pytest.mark.parametrize("flat", [1.0, 0.1])
+def test_length_trajectory_leaves_flat_or_singleton_grpo_groups_vacuous(flat):
+    services = _services({})
+    algorithm = GRPOConfig(
+        group_size=4, num_prompts_per_step=2, clip_epsilon=0.2, kl_coef=0.0,
+        normalize_advantage=True, advantage_epsilon=1e-6,
+    )
+    groups = (
+        _length_group("s1", (flat, flat, flat, 0.0), (3,)),
+        _length_group("s2", (1.0, 2.0, 3.0, 4.0), (0, 2, 3)),
+    )
+    result = _run(_controller(services, algorithm=algorithm).commit_saved_groups(groups))
+
+    assert result.state is RunState.COMMITTED
+    assert (result.accepted, result.excluded, result.pending) == (0, 8, 0)
+    assert not result.optimizer_updated and result.committed_version == 0
+    assert not services.trainer.received_groups
+    assert not any(event[0] == "publish" for event in services.events)
+    assert result.rewards["g-s1"] == (flat, flat, flat, 0.0)
+    reasons = result.rollout_metrics["excluded_by_reason"]
+    assert reasons["length"] == reasons["zero_variance"] == 4
+    assert sum(reasons.values()) == result.excluded
+    assert result.policy_age is None
+
+
+def test_length_trajectory_excluded_before_global_ppo_batch_mean():
+    services = _services({})
+    algorithm = _ppo_algorithm(normalize_advantage=False)
+    groups = (
+        _length_group("s1", (100.0, 1.0), (0,)),
+        _group("s2", "g-s2", (1.0, 4.0), 0),
+    )
+    result = _run(_controller(services, algorithm=algorithm).commit_saved_groups(groups))
+
+    assert (result.accepted, result.excluded, result.pending) == (3, 1, 0)
+    first, second = services.trainer.received_groups[0]
+    assert first.rollouts == groups[0].rollouts
+    assert first.advantages == (None, -1.0)
+    assert second.advantages == (-1.0, 2.0)
+    reasons = result.rollout_metrics["excluded_by_reason"]
+    assert reasons["length"] == sum(reasons.values()) == 1
+    assert reasons["zero_variance"] == 0
+    assert result.policy_age is None  # replay did not execute the live sampling barrier
+
+
+@pytest.mark.parametrize("algorithm_factory", [_ppo_algorithm, _gae_algorithm])
+def test_length_trajectory_all_excluded_ppo_skips_training(algorithm_factory):
+    services = _services({})
+    groups = tuple(_length_group(s, (1.0, 0.0), (0, 1)) for s in ("s1", "s2"))
+    controller = _controller(services, algorithm=algorithm_factory())
+    result = _run(controller.commit_saved_groups(groups))
+
+    assert result.state is RunState.COMMITTED
+    assert (result.accepted, result.excluded, result.pending) == (0, 4, 0)
+    assert not result.optimizer_updated and not services.trainer.received_groups

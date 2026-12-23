@@ -231,6 +231,8 @@ def _make_config(
             normalize_advantage=True,
             advantage_epsilon=1e-6,
             loss_reduction="token_mean",
+            # Ordinary fake generator responses contain no routed experts.
+            expert_replay=ExpertReplayConfig(enabled=False),
         ),
         environment=environment
         or FunctionEnvConfig(
@@ -832,10 +834,11 @@ def test_generator_factory_build_wires_native_parser_and_stop_policy(monkeypatch
             self.expert_replay = expert_replay
 
     class _Server:
-        def __init__(self, command, *, port, env):
+        def __init__(self, command, *, port, env, readiness_timeout_seconds=600.0):
             self.command = command
             self.port = port
             self.env = env
+            self.readiness_timeout_seconds = readiness_timeout_seconds
 
     monkeypatch.setattr(generator_module, "GeneratorService", _Service)
     monkeypatch.setattr(monarch_module, "VLLMServerProcess", _Server)
@@ -847,6 +850,7 @@ def test_generator_factory_build_wires_native_parser_and_stop_policy(monkeypatch
         renderer_family="kimi_vl",
         server_command=("vllm", "serve"),
         server_port=18090,
+        readiness_timeout_seconds=1800.0,
     )
 
     service, server = factory.build()
@@ -863,6 +867,56 @@ def test_generator_factory_build_wires_native_parser_and_stop_policy(monkeypatch
     ]
     assert server.command == ["vllm", "serve"]
     assert server.port == 18090
+    assert server.readiness_timeout_seconds == 1800.0
+
+
+def test_generator_factory_forwards_readiness_timeout_to_the_server(monkeypatch):
+    """The inner vLLM readiness wait follows the recipe's startup budget.
+
+    A cold FlashInfer MoE JIT build needs minutes before the server answers
+    its readiness probe, so the inner deadline must not be shorter than the
+    declared runtime construction budget.
+    """
+    import titaninfra.rl.runtime.monarch as runtime_module
+    import titaninfra.rl.services.generator as generator_module
+    from titaninfra.rl.runtime import actors as monarch_module
+
+    monkeypatch.setattr(
+        runtime_module,
+        "_build_renderer",
+        lambda path, **kwargs: SimpleNamespace(
+            stop_token_ids=(),
+            detokenize=lambda token_ids: "text",
+            parse_completion=lambda token_ids, finish_reason: {
+                "role": "assistant",
+                "content": "text",
+            },
+        ),
+    )
+
+    class _Service:
+        def __init__(self, config, *, detokenize, parse_completion, expert_replay=None, weights=None, final_version=None):
+            self.config = config
+
+    class _Server:
+        def __init__(self, command, *, port, env, readiness_timeout_seconds=600.0):
+            self.readiness_timeout_seconds = readiness_timeout_seconds
+
+    monkeypatch.setattr(generator_module, "GeneratorService", _Service)
+    monkeypatch.setattr(monarch_module, "VLLMServerProcess", _Server)
+    factory = GeneratorServiceFactory(
+        vllm_config=_make_config().generator.model_copy(update={"stop_token_ids": ()}),
+        hf_ckpt_path=_HF_CKPT_PATH,
+        model_family="kimi_k2_7",
+        renderer_family="kimi_vl",
+        server_command=("vllm", "serve"),
+        server_port=18090,
+        readiness_timeout_seconds=1800.0,
+    )
+
+    _, server = factory.build()
+
+    assert server.readiness_timeout_seconds == 1800.0
 
 
 def test_generator_factory_forwards_expert_replay_spec_to_service(monkeypatch):
@@ -882,7 +936,7 @@ def test_generator_factory_forwards_expert_replay_spec_to_service(monkeypatch):
             self.expert_replay = expert_replay
 
     class _Server:
-        def __init__(self, command, *, port, env):
+        def __init__(self, command, *, port, env, readiness_timeout_seconds=600.0):
             pass
 
     monkeypatch.setattr(generator_module, "GeneratorService", _Service)
@@ -925,6 +979,24 @@ def test_runtime_forwards_expert_replay_spec_to_generator_factory():
     _, _, args, _ = seams.generator_mesh.spawns[0]
     factory = args[0]
     assert factory.expert_replay is config.algorithm.expert_replay
+
+    runtime.close()
+
+
+def test_runtime_forwards_the_startup_budget_to_the_generator_readiness_wait():
+    """The inner vLLM readiness wait must not expire before the outer budget.
+
+    The Kimi recipe declares an 1800-second startup budget; the spawned
+    server's own readiness wait has to cover the same span, otherwise a
+    cold FlashInfer MoE JIT build aborts a server that is still booting.
+    """
+    config = _with_budgets(_make_config(), startup=1800.0)
+    seams = _make_seams(config)
+    runtime = _make_runtime(config, seams)
+
+    _, _, args, _ = seams.generator_mesh.spawns[0]
+    factory = args[0]
+    assert factory.readiness_timeout_seconds == 1800.0
 
     runtime.close()
 
@@ -1176,22 +1248,20 @@ def test_multi_worker_rollout_spawns_one_mesh_and_routes_each_group_by_rank():
 # ---------------------------------------------------------------------------
 
 
-def test_digest_hooks_are_sampled_only():
+def test_channel_plan_worker_with_sampled_only_digest_middleware():
     config = _make_config()
     full, _, _ = _default_generator_server_spec(config, _HF_CKPT_PATH)
-    assert "--middleware" not in full and "--worker-extension-cls" not in full
+    assert "--middleware" not in full
     weights = config.weights.model_copy(update={"verification_mode": "sampled"})
     sampled, _, _ = _default_generator_server_spec(
         config.model_copy(update={"weights": weights}), _HF_CKPT_PATH
     )
     module = "titaninfra.rl.backends.vllm.digest_extension"
-    assert sampled == full + (
-        "--worker-extension-cls", f"{module}.DigestWorker",
-        "--middleware", f"{module}.digest_middleware",
-    )
+    assert full[-2:] == ("--worker-extension-cls", f"{module}.DigestWorker")
+    assert sampled == full + ("--middleware", f"{module}.digest_middleware")
 
 
-def test_default_generator_disables_prefix_caching_explicitly():
+def test_legacy_explicit_replay_opt_out_disables_prefix_caching():
     command, _, env = _default_generator_server_spec(_make_config(), _HF_CKPT_PATH)
 
     assert "--disable-prefix-caching" in command
@@ -1205,8 +1275,16 @@ def _enable_expert_replay(config: RLConfig, spec: ExpertReplayConfig) -> RLConfi
     return config.model_copy(update={"algorithm": algorithm, "generator": generator})
 
 
-def test_expert_replay_enabled_derives_return_routed_experts_server_flag():
-    config = _enable_expert_replay(_make_config(), ExpertReplayConfig(enabled=True))
+@pytest.mark.parametrize("explicit", [True, False])
+def test_expert_replay_enabled_derives_return_routed_experts_server_flag(explicit):
+    if explicit:
+        config = _enable_expert_replay(_make_config(), ExpertReplayConfig(enabled=True))
+    else:
+        payload = _make_config().model_dump()
+        del payload["algorithm"]["expert_replay"]
+        del payload["generator"]["enable_prefix_caching"]
+        config = RLConfig.model_validate(payload)
+    assert config.algorithm.expert_replay.enabled
 
     command, _, _ = _default_generator_server_spec(config, _HF_CKPT_PATH)
 
@@ -1891,6 +1969,71 @@ def test_fresh_run_skips_the_resume_weight_transaction():
     assert seams.trainer_actor.train.calls == []
     assert seams.captured["initial_state"] == _FRESH_RESUME_STATE
     runtime.close()
+
+
+def _startup_cache_release_case(enabled, resume_state=None, *, error=None):
+    data = _make_config(generator_gpus=2, colocate_generators=True).model_dump()
+    if enabled is not None:
+        data["resources"]["release_trainer_cache_before_generator_start"] = enabled
+    config = RLConfig.model_validate(data)
+    seams = _make_seams(config, device_ids=("0", "1"), resume_state=resume_state)
+    seams.trainer_actor.release_unused_memory = _Endpoint(
+        seams.events,
+        "trainer.release_unused_memory",
+        returns={"released_reserved": 0},
+        error=error,
+        num_actors=config.resources.trainer_gpus,
+    )
+    return config, seams
+
+
+@pytest.mark.parametrize("resume_state", [_FRESH_RESUME_STATE, _RESUME_STATE_N3])
+def test_colocated_startup_releases_cache_after_version_read_and_before_all_generators(resume_state):
+    config, seams = _startup_cache_release_case(True, resume_state)
+    runtime = _make_runtime(config, seams)
+    release = seams.events.index("trainer.release_unused_memory")
+    assert seams.events.index("trainer.initialize") < seams.events.index("trainer.resume_state") < release
+    for index, actor in enumerate(seams.generator_actors):
+        assert release < seams.events.index(f"generator_{index}.start")
+        assert actor.start.calls == [((), {})]
+    assert seams.trainer_actor.release_unused_memory.calls == [((), {})]
+    assert runtime.initial_state == resume_state
+    assert seams.trainer_actor.train.calls == []
+    if resume_state["policy_version"]:
+        publish = seams.events.index("trainer.publish_weights")
+        assert all(seams.events.index(f"generator_{i}.start") < publish for i in range(2))
+        assert seams.trainer_actor.publish_weights.calls == [((3,), {})]
+        assert all(actor.restore.calls == [((3, {"receipt": "trainer"}), {})] for actor in seams.generator_actors)
+    else:
+        assert seams.trainer_actor.publish_weights.calls == []
+    runtime.close()
+
+
+@pytest.mark.parametrize("enabled", [None, False])
+def test_colocated_startup_skips_cache_release_when_disabled(enabled):
+    config, seams = _startup_cache_release_case(enabled)
+    runtime = _make_runtime(config, seams)
+    assert not config.resources.release_trainer_cache_before_generator_start
+    assert "release_trainer_cache_before_generator_start" not in config.resources.model_dump()
+    assert seams.trainer_actor.release_unused_memory.calls == []
+    assert all(actor.start.calls == [((), {})] for actor in seams.generator_actors)
+    runtime.close()
+
+
+def test_startup_cache_release_failure_stops_provisioning_before_any_generator_starts():
+    config, seams = _startup_cache_release_case(True, error=RuntimeError("cache release failed"))
+    with pytest.raises(RuntimeError, match="cache release failed"):
+        _make_runtime(config, seams)
+    assert seams.trainer_actor.release_unused_memory.calls == [((), {})]
+    assert all(actor.start.calls == [] and actor.close.calls == [((), {})] for actor in seams.generator_actors)
+
+
+def test_startup_cache_release_cannot_run_before_resume_version_validation():
+    config, seams = _startup_cache_release_case(True, {**_FRESH_RESUME_STATE, "policy_version": True})
+    with pytest.raises(ValueError, match="resume policy_version"):
+        _make_runtime(config, seams)
+    assert seams.trainer_actor.release_unused_memory.calls == []
+    assert all(actor.start.calls == [] for actor in seams.generator_actors)
 
 
 def test_resume_replays_weights_without_training_and_passes_initial_state():
@@ -2755,7 +2898,7 @@ def test_two_steps_propagate_versions_groups_and_completions_as_bare_values():
     def make_group(sample, group_id, group_size, policy_version):
         rollouts = tuple(
             Rollout(
-                sample_id="sample-x",
+                sample_id=sample.sample_id,
                 policy_version=policy_version,
                 status=RolloutStatus.COMPLETED,
                 turns=(
@@ -2768,7 +2911,7 @@ def test_two_steps_propagate_versions_groups_and_completions_as_bare_values():
             )
             for index in range(group_size)
         )
-        return RolloutGroup(group_id=group_id, sample_id="sample-x", rollouts=rollouts)
+        return RolloutGroup(group_id=group_id, sample_id=sample.sample_id, rollouts=rollouts)
 
     config = _make_config(trainer_gpus=2, generator_gpus=1, rollout_workers=1)
     seams = _make_seams(
@@ -2784,8 +2927,18 @@ def test_two_steps_propagate_versions_groups_and_completions_as_bare_values():
         ),
     )
 
-    first = runtime.run_step(("s-1", "s-2"))
-    second = runtime.run_step(("s-3", "s-4"))
+    first = runtime.run_step(
+        (
+            Sample(sample_id="s-1", messages=({"role": "user", "content": "first prompt"},)),
+            Sample(sample_id="s-2", messages=({"role": "user", "content": "second prompt"},)),
+        )
+    )
+    second = runtime.run_step(
+        (
+            Sample(sample_id="s-3", messages=({"role": "user", "content": "third prompt"},)),
+            Sample(sample_id="s-4", messages=({"role": "user", "content": "fourth prompt"},)),
+        )
+    )
 
     # Both steps committed through the real controller transaction.
     assert first.state is RunState.COMMITTED
@@ -2834,7 +2987,7 @@ def test_resume_with_real_controller_starts_at_n_without_replay():
     def make_group(sample, group_id, group_size, policy_version):
         rollouts = tuple(
             Rollout(
-                sample_id="sample-x",
+                sample_id=sample.sample_id,
                 policy_version=policy_version,
                 status=RolloutStatus.COMPLETED,
                 turns=(
@@ -2847,7 +3000,7 @@ def test_resume_with_real_controller_starts_at_n_without_replay():
             )
             for index in range(group_size)
         )
-        return RolloutGroup(group_id=group_id, sample_id="sample-x", rollouts=rollouts)
+        return RolloutGroup(group_id=group_id, sample_id=sample.sample_id, rollouts=rollouts)
 
     resume_state = {
         "policy_version": 2,
@@ -2871,7 +3024,12 @@ def test_resume_with_real_controller_starts_at_n_without_replay():
     assert seams.trainer_actor.train.calls == []
     assert runtime.initial_state == resume_state
 
-    result = runtime.run_step(("s-1", "s-2"))
+    result = runtime.run_step(
+        (
+            Sample(sample_id="s-1", messages=({"role": "user", "content": "first prompt"},)),
+            Sample(sample_id="s-2", messages=({"role": "user", "content": "second prompt"},)),
+        )
+    )
 
     # A single step lands exactly at N+1: the controller started from the
     # handed-over initial state instead of replaying steps 0..N-1.

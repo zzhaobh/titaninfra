@@ -682,6 +682,8 @@ def _algorithm(**overrides):
         normalize_advantage=True,
         advantage_epsilon=1e-6,
         loss_reduction="token_mean",
+        # The ordinary fake batches have no captured expert-route artifacts.
+        expert_replay=ExpertReplayConfig(enabled=False),
     )
     kwargs.update(overrides)
     return GRPOConfig(**kwargs)
@@ -1075,6 +1077,34 @@ def test_rollout_records_emit_base64_artifact_bytes_only_when_record_artifacts_i
     json.dumps(on_records)
 
 
+@pytest.mark.parametrize("observed", [None, 0, 1])
+def test_salted_r3_archive_distinguishes_no_measurement_from_zero_hits(observed):
+    from dataclasses import replace
+
+    from titaninfra.rl.diagnostics.rollouts import rollout_json_records
+
+    group = _artifact_group(_artifact())
+    assert "prefix_cache" not in rollout_json_records([group], record_artifacts=True)[0]
+    (rollout,) = group.rollouts
+    (turn,) = rollout.turns
+    salt = "isolated-namespace-for-a-single-prompt"
+    completion = replace(turn.completion, cache_salt=salt, cached_tokens=observed)
+    changed = replace(rollout, turns=(replace(turn, completion=completion),))
+    groups = [replace(group, rollouts=(changed,))]
+    assert "prefix_cache" not in rollout_json_records(groups)[0]
+    row = rollout_json_records(groups, record_artifacts=True)[0]
+    lightweight = rollout_json_records(groups, record_cache=True)[0]
+    assert lightweight["prefix_cache"] == row["prefix_cache"]
+    assert "routed_experts" not in lightweight and salt not in str(lightweight)
+    with pytest.raises(ValueError, match="record_cache"):
+        rollout_json_records(groups, record_cache=1)
+    assert row["prefix_cache"] == {
+        "salt_sha256": hashlib.sha256(salt.encode("utf-8")).hexdigest(),
+        "cached_tokens": observed,
+    }
+    assert salt not in json.dumps(row)
+
+
 def test_rollout_records_emit_null_artifact_for_completions_without_one():
     from titaninfra.rl.diagnostics.rollouts import rollout_json_records
 
@@ -1273,6 +1303,19 @@ def test_real_selection_returns_replay_engine_and_pinned_moe_layers():
 
     assert enabled_cls is ExpertReplayTrainingEngine
     assert enabled_kwargs["expert_replay_expected_layers"] == _MOE_LAYER_INDICES
+
+
+def test_real_selection_detects_moe_even_when_a_flavor_name_looks_dense():
+    pytest.importorskip("torchtitan")
+    from titaninfra.models.deepseek_v3 import model_registry
+    from titaninfra.rl.services.trainer import _select_engine_base
+
+    data = _config().model_dump()
+    data["model"].update(name="qwen3/8B", ep=1)
+    data["algorithm"].pop("expert_replay")
+    config = RLConfig.model_validate_json(RLConfig.model_validate(data).model_dump_json())
+    with pytest.raises(ValueError, match="no verified expert_replay topology"):
+        _select_engine_base(config, model_registry("kimi_vl_a3b"))
 
 
 def test_real_selection_composes_tis_with_replay():

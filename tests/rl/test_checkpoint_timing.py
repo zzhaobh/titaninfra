@@ -1,0 +1,247 @@
+"""Checkpoint phase telemetry around the real receipt and sidecar paths."""
+
+import asyncio
+import hashlib
+import json
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+import torch.distributed as dist
+
+from titaninfra.monitoring.resources import ResourceJournal
+from titaninfra.rl.checkpoint_integrity import CheckpointIntegrityError, preflight_checkpoint
+from titaninfra.rl.services import trainer
+
+_PAIR = "a" * 64
+_METADATA = b"metadata"
+_SHARDS = {"__0_0.distcp": b"model", "__1_0.distcp": b"optimizer"}
+
+
+def _service(monkeypatch, root, monitor=None, *, omit=None, rank=0, interval=1):
+    step = root / "ckpt" / "step-1"
+
+    def save(*, last_step):
+        assert last_step is False
+        step.mkdir(parents=True)
+        (step / ".metadata").write_bytes(_METADATA)
+        for name, data in _SHARDS.items():
+            if name != omit:
+                (step / name).write_bytes(data)
+
+    monkeypatch.setattr(trainer, "_trainer_rank", lambda: rank)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: len(_SHARDS))
+    engine = SimpleNamespace(
+        num_completed_steps=1,
+        checkpointer=SimpleNamespace(interval=interval),
+        save_checkpoint=Mock(side_effect=save),
+    )
+    service = SimpleNamespace(
+        _ensure_initialized=lambda: None,
+        _vocab_override=None,
+        _task_pair_digest=_PAIR,
+        _mtp=None,
+        _draft_binding=None,
+        _muon_expert_probe=None,
+        _version=1,
+        _engine=engine,
+        _joint_state={},
+        _resume_state=SimpleNamespace(value=None),
+        _config=SimpleNamespace(
+            deterministic_training=False,
+            resources=SimpleNamespace(checkpoint_hash_workers=4),
+            train=SimpleNamespace(
+                logging=SimpleNamespace(run_id=None, attempt=None),
+                ckpt_subdir="ckpt",
+                dump_folder=str(root),
+                ckpt_interval=interval,
+            ),
+        ),
+        monitoring_output=SimpleNamespace(monitor=monitor),
+    )
+    return service, step
+
+
+def _save(service, *, optimizer_updated=True, serial=1):
+    state = {
+        "state": "committed",
+        "schema_version": 1,
+        "policy_version": 1,
+        "step_serial": serial,
+        "data_cursor": serial,
+        "totals": {"accepted": 1, "excluded": serial - 1, "pending": 0},
+        "weight_receipt": None,
+        "weight_verification": None,
+    }
+    return asyncio.run(trainer.TrainerService.save_checkpoint(service, state, optimizer_updated=optimizer_updated))
+
+
+def test_checkpoint_timing_records_real_receipt_and_reuses_it_for_empty_step(monkeypatch, tmp_path):
+    identity = SimpleNamespace(run_id="checkpoint-test", attempt=4, task="rl", config_digest="b" * 64)
+    journal = ResourceJournal(tmp_path, role="trainer", rank=0, identity=identity)
+    try:
+        service, step = _service(monkeypatch, tmp_path, journal)
+        assert _save(service) is True
+        payload = json.loads((step / "rl_state.json").read_bytes())
+        original = payload["checkpoint_integrity"]
+        assert original["files"]["__0_0.distcp"]["sha256"] == hashlib.sha256(_SHARDS["__0_0.distcp"]).hexdigest()
+        assert preflight_checkpoint(step.parent, task_pair_digest=_PAIR) == 1
+        assert _save(service, optimizer_updated=False, serial=2) is True
+        assert service._engine.save_checkpoint.call_count == 1
+        refreshed = json.loads((step / "rl_state.json").read_bytes())
+        assert refreshed["checkpoint_integrity"] == original
+        assert refreshed.keys() == payload.keys()
+        assert refreshed["step_serial"] == 2
+        assert "phases" not in refreshed
+    finally:
+        journal.close()
+
+    # ResourceJournal also records its startup CPU baseline and sampler health.
+    events = map(json.loads, journal.path.read_text().splitlines())
+    first, empty = (event for event in events if event["event"] == "checkpoint_timing")
+    assert (first["event"], first["status"], first["policy_version"], first["step_serial"]) == (
+        "checkpoint_timing",
+        "returned",
+        1,
+        1,
+    )
+    assert (first["rank"], first["run_id"], first["attempt"]) == (0, "checkpoint-test", 4)
+    assert first["dcp_shards"] == 2
+    assert first["dcp_shard_bytes"] == sum(map(len, _SHARDS.values()))
+    assert first["dcp_metadata_bytes"] == len(_METADATA)
+    scan = first["integrity_readback"]
+    assert set(scan["shards"]) == set(_SHARDS)
+    for name, stats in scan["shards"].items():
+        assert stats["size_bytes"] == len(_SHARDS[name])
+        assert min(stats["seconds"], stats["start_offset_seconds"]) >= 0
+        assert stats["start_offset_seconds"] + stats["seconds"] <= first["phases"]["integrity_scan"]["seconds"]
+    assert "integrity_readback" not in empty
+    assert "integrity_readback" not in refreshed
+    assert set(original) == {"schema_version", "files"}
+    for entry in original["files"].values():
+        assert set(entry) == {"sha256", "size_bytes"}
+    order = ["dcp_save", "integrity_scan", "sidecar_commit"]
+    assert list(first["phases"]) == order
+    previous = first["started_monotonic_ns"]
+    for name in order:
+        span = first["phases"][name]
+        start, stop = span["started_monotonic_ns"], span["finished_monotonic_ns"]
+        assert previous <= start <= stop <= first["finished_monotonic_ns"]
+        assert span["seconds"] == (stop - start) / 1_000_000_000
+        previous = stop
+    assert list(empty["phases"]) == ["integrity_reuse", "sidecar_commit"]
+    assert empty["optimizer_updated"] is False
+    assert empty["dcp_shard_bytes"] == first["dcp_shard_bytes"]
+
+
+def test_failed_integrity_scan_logs_failure_without_committing(monkeypatch, tmp_path):
+    events = []
+    monitor = SimpleNamespace(safe_emit=events.append, flush=Mock())
+    service, step = _service(monkeypatch, tmp_path, monitor, omit="__1_0.distcp")
+    with pytest.raises(CheckpointIntegrityError, match="shard ranks"):
+        _save(service)
+    assert not (step / "rl_state.json").exists()
+    (failure,) = events
+    assert failure["status"] == "failed"
+    assert failure["failed_stage"] == "integrity_scan"
+    assert "integrity_readback" not in failure
+    assert failure["error_type"] == "CheckpointIntegrityError"
+    monitor.flush.assert_called_once_with()
+    assert list(failure["phases"]) == ["dcp_save", "integrity_scan"]
+    assert "dcp_shard_bytes" not in failure
+
+
+def test_journal_failure_cannot_replace_sidecar_failure(monkeypatch, tmp_path):
+    monitor = SimpleNamespace(safe_emit=Mock(side_effect=OSError("journal I/O error")))
+    service, step = _service(monkeypatch, tmp_path, monitor)
+    primary = OSError("sidecar I/O error")
+    monkeypatch.setattr(trainer, "_write_sidecar_atomically", Mock(side_effect=primary))
+    with pytest.raises(OSError, match="sidecar I/O error") as raised:
+        _save(service)
+    assert raised.value is primary
+    assert monitor.safe_emit.call_args.args[0]["failed_stage"] == "sidecar_commit"
+    assert not (step / "rl_state.json").exists()
+
+
+def test_nonwriting_rank_reports_only_dcp_and_non_due_records_nothing(monkeypatch, tmp_path):
+    events = []
+    monitor = SimpleNamespace(safe_emit=events.append)
+    service, step = _service(monkeypatch, tmp_path, monitor, rank=1)
+    assert _save(service) is True
+    (event,) = events
+    assert list(event["phases"]) == ["dcp_save"]
+    assert "dcp_shards" not in event
+    assert not (step / "rl_state.json").exists()
+
+    events.clear()
+    skipped, step = _service(monkeypatch, tmp_path / "skip", monitor, interval=2)
+    assert _save(skipped) is False
+    assert not events
+    assert not step.exists()
+
+
+def test_checkpoint_is_verified_with_monitoring_disabled(monkeypatch, tmp_path):
+    service, step = _service(monkeypatch, tmp_path)
+    assert _save(service) is True
+    assert preflight_checkpoint(step.parent, task_pair_digest=_PAIR) == 1
+
+
+def test_checkpoint_binds_deterministic_training_seed_without_changing_legacy_barrier(monkeypatch, tmp_path):
+    service, step = _service(monkeypatch, tmp_path, None)
+    service._config.deterministic_training = True
+    service._config.train.seed = 0
+    assert _save(service)
+    assert json.loads((step / "rl_state.json").read_bytes())["deterministic_training_seed"] == 0
+    assert service._resume_state.value["deterministic_training_seed"] == 0
+    assert _save(service, optimizer_updated=False, serial=2)
+    assert json.loads((step / "rl_state.json").read_bytes())["deterministic_training_seed"] == 0
+
+
+def test_checkpoint_scan_respects_reader_budget_and_reports_actual_shard_cap(monkeypatch, tmp_path):
+    from titaninfra.rl import checkpoint_integrity
+
+    events = []
+    service, _ = _service(monkeypatch, tmp_path, SimpleNamespace(safe_emit=events.append))
+    service._config.resources.checkpoint_hash_workers = 8
+    called = []
+    original = checkpoint_integrity.build_checkpoint_integrity
+
+    def observe(step, **kwargs):
+        called.append(kwargs["hash_workers"])
+        return original(step, **kwargs)
+
+    monkeypatch.setattr(checkpoint_integrity, "build_checkpoint_integrity", observe)
+    assert _save(service)
+    assert _save(service, optimizer_updated=False, serial=2)
+    assert called == [8]
+    assert events[0]["integrity_workers"] == len(_SHARDS)
+    assert events[1]["integrity_workers"] == 0
+
+
+def test_checkpoint_binds_opt_in_dynamic_flex_and_refuses_an_empty_mode_change(monkeypatch, tmp_path):
+    service, step = _service(monkeypatch, tmp_path)
+    service._task_pair_digest = None
+    service._config.deterministic_training = True
+    service._config.train.seed = 0
+    service._config.deterministic_flex_dynamic = True
+
+    assert _save(service)
+    sidecar = step / "rl_state.json"
+    assert json.loads(sidecar.read_bytes())["deterministic_flex_dynamic"] is True
+    assert service._resume_state.value["deterministic_flex_dynamic"] is True
+    mirror = dict(service._resume_state.value)
+    service._resume_state.loaded = mirror
+    assert trainer.TrainerService._restore_joint_state(service, service._engine)["deterministic_flex_dynamic"] is True
+    service._resume_state.loaded = {key: value for key, value in mirror.items() if key != "deterministic_flex_dynamic"}
+    with pytest.raises(trainer.TrainerStateError, match="deterministic_flex_dynamic"):
+        trainer.TrainerService._restore_joint_state(service, service._engine)
+    service._resume_state.loaded = mirror
+    assert _save(service, optimizer_updated=False, serial=2)
+    committed = sidecar.read_bytes()
+    assert json.loads(committed)["deterministic_flex_dynamic"] is True
+    service._config.deterministic_flex_dynamic = False
+    with pytest.raises(trainer.TrainerStateError, match="deterministic_flex_dynamic"):
+        _save(service, optimizer_updated=False, serial=3)
+    assert sidecar.read_bytes() == committed
+    assert service._engine.save_checkpoint.call_count == 1

@@ -23,7 +23,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from titaninfra.data.sft.encoders.kimi_vl import kimi_stop_policy
 from titaninfra.data.sft.history import HistoryWindow
@@ -31,7 +31,17 @@ from titaninfra.data.sft.renderer import parse_completion, render_prompt, stop_p
 from titaninfra.data.sft.types import RenderedPrompt, StopPolicy
 from titaninfra.rl.types import BridgeAction
 
-__all__ = ["BridgeResult", "FamilyMessageRenderer", "KimiVLRenderer", "ParsedCompletion", "renderer_for_family"]
+if TYPE_CHECKING:
+    from titaninfra.rl.config import RendererConfig
+
+__all__ = [
+    "BridgeResult",
+    "FamilyMessageRenderer",
+    "KimiVLRenderer",
+    "ParsedCompletion",
+    "build_configured_renderer",
+    "renderer_for_family",
+]
 
 
 @dataclass(frozen=True)
@@ -98,7 +108,13 @@ class BridgeResult:
 class FamilyMessageRenderer:
     """Adapter from family message encoders to the RL renderer interface."""
 
-    def __init__(self, tokenizer: Any, family: str, *, reasoning_effort=None, system_instruction=None) -> None:
+    def __init__(
+        self, tokenizer: Any, family: str, *, reasoning_effort=None, system_instruction=None,
+        image_budget=None, image_prompt_tokens=None,
+    ) -> None:
+        from titaninfra.data.native_encoder import image_options
+
+        self.image_budget, self.image_prompt_tokens = image_options(family, image_budget, image_prompt_tokens)
         self.reasoning_effort = reasoning_effort
         self.system_instruction = system_instruction
         self._tokenizer = tokenizer
@@ -115,21 +131,17 @@ class FamilyMessageRenderer:
 
     def render(self, messages: Sequence[Mapping[str, Any]], *, history: HistoryWindow | None = None) -> RenderedPrompt:
         if self.family == 'inkling2_loop':
-            from titaninfra.rl.vision import SPECS, placeholder_ranges, prepare_images
+            from titaninfra.data.native_encoder import render_native_prompt
 
-            sample = {'messages': [dict(m) for m in messages]}
+            sample = {"messages": [dict(m) for m in messages]}
             if self.reasoning_effort is not None:
-                sample['thinking_intent'] = {'effort': self.reasoning_effort}
+                sample["thinking_intent"] = {"effort": self.reasoning_effort}
             if self.system_instruction:
-                sample['system'] = self.system_instruction
-            decoded = []
-            images = prepare_images(sample['messages'], self.family, decoded=decoded)
-            prompt = render_prompt(sample, self._tokenizer, family=self.family, history=history,
-                                   decoded_images=decoded, reserved_image_id=SPECS[self.family].token)
-            if images:
-                placeholder_ranges(prompt.token_ids, images)
-                return replace(prompt, multimodal=images)
-            return prompt
+                sample["system"] = self.system_instruction
+            return render_native_prompt(
+                sample, self._tokenizer, self.family, history,
+                image_budget=self.image_budget, image_prompt_tokens=self.image_prompt_tokens,
+            )
         for message in messages:
             blocks = message.get('blocks') or message.get('content')
             if isinstance(blocks, (list, tuple)) and any(
@@ -144,6 +156,8 @@ class FamilyMessageRenderer:
 
     def bridge(self, previous_prompt_ids, previous_completion_ids, messages, *,
                allow_full_render: bool = False, history: HistoryWindow | None = None) -> BridgeResult:
+        if self.image_budget is not None:
+            return BridgeResult(BridgeAction.REJECT, None, 0, "image budgeting requires a fresh single-turn render")
         previous_prompt, previous_completion = tuple(previous_prompt_ids), tuple(previous_completion_ids)
         if not previous_prompt or not previous_completion:
             raise ValueError("previous prompt and completion ids must be nonempty")
@@ -172,8 +186,21 @@ class FamilyMessageRenderer:
         return self._tokenizer.decode(list(token_ids))
 
     def parse_completion(self, token_ids, finish_reason, context=None):
-        return parse_completion(token_ids, tokenizer=self._tokenizer, family=self.family,
-                                finish_reason=finish_reason, context=context)
+        # Family parsers already have a verbatim, unterminated-token path.
+        # Reuse only that rendering behavior, preserving the actual stop evidence.
+        repeated = finish_reason == "repetition"
+        parsed = parse_completion(
+            token_ids, tokenizer=self._tokenizer, family=self.family,
+            finish_reason="length" if repeated else finish_reason, context=context,
+        )
+        if not repeated:
+            return parsed
+        return replace(
+            parsed, finish_reason=finish_reason,
+            diagnostics=tuple(
+                note.replace("finish_reason='length'", "finish_reason='repetition'") for note in parsed.diagnostics
+            ),
+        )
 
 
 def renderer_for_family(tokenizer: Any, family: str) -> FamilyMessageRenderer:
@@ -181,6 +208,32 @@ def renderer_for_family(tokenizer: Any, family: str) -> FamilyMessageRenderer:
     if family == "kimi_vl":
         return KimiVLRenderer(tokenizer)
     return FamilyMessageRenderer(tokenizer, family)
+
+
+def build_configured_renderer(
+    tokenizer: Any,
+    config: RendererConfig,
+    *,
+    max_prompt_tokens: int | None = None,
+    max_response_tokens: int | None = None,
+    max_context_tokens: int | None = None,
+) -> FamilyMessageRenderer:
+    """Build the native renderer with the same limits for runtime and isolated probes."""
+    limit = config.image_prompt_limit(
+        max_prompt_tokens=max_prompt_tokens,
+        max_response_tokens=max_response_tokens,
+        max_context_tokens=max_context_tokens,
+    )
+    if config.family == "inkling2_loop" or config.image_budget is not None:
+        return FamilyMessageRenderer(
+            tokenizer,
+            config.family,
+            reasoning_effort=config.reasoning_effort,
+            system_instruction=config.system_instruction,
+            image_budget=config.image_budget,
+            image_prompt_tokens=limit,
+        )
+    return renderer_for_family(tokenizer, config.family)
 
 
 class KimiVLRenderer(FamilyMessageRenderer):
@@ -308,13 +361,25 @@ class KimiVLRenderer(FamilyMessageRenderer):
         """Map sampled token ids back to text via the wrapped tokenizer."""
         return self._tokenizer.decode(list(token_ids))
 
+    _THINK_MARKERS = ("◁think▷", "◁/think▷")
+
+    @classmethod
+    def answer_text(cls, text: str) -> str:
+        """Return only the final answer for scoring, leaving sampled tokens untouched."""
+        opening, closing = cls._THINK_MARKERS
+        if opening not in text and closing not in text:
+            return text
+        if not text.startswith(opening) or text.count(opening) != 1 or text.count(closing) != 1:
+            return ""
+        return text.partition(closing)[2]
+
     def supervision_spans(self, ids, parsed):
         from titaninfra.data.sft.types import SegKind, completion_span
 
         text = parsed.content
         if any(marker in text for marker in ("<tool_call>", "</tool_call>", "◁tool", "<|tool", "<tool_response>")):
             raise ValueError("Kimi-VL has no verified tool spans")
-        opening, closing = "◁think▷", "◁/think▷"
+        opening, closing = self._THINK_MARKERS
         if "\ufffd" in text:
             raise ValueError("ambiguous UTF-8 in sampled Kimi completion")
         if opening not in text and closing not in text:
@@ -345,8 +410,7 @@ class KimiVLRenderer(FamilyMessageRenderer):
         finish_reason: str,
         context: Any = None,
     ) -> ParsedCompletion:
-        parsed = parse_completion(token_ids, finish_reason=finish_reason, context=context,
-                                  tokenizer=self._tokenizer, family=self.family)
+        parsed = super().parse_completion(token_ids, finish_reason, context=context)
         return ParsedCompletion(
             parsed.content, parsed.stop_token_id, parsed.finish_reason, parsed.diagnostics, parsed.token_spans
         )

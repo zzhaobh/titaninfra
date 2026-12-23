@@ -10,6 +10,7 @@
 #   ELASTIC=0            Use static rendezvous for faster startup without restarts.
 #
 # Debugging:
+#   CLEANUP_STALE=0    Skip host-wide cache removal and process cleanup on shared workers.
 #   DEBUG=0 (default)  Maximize throughput: async CUDA, no distributed logs, NCCL WARN.
 #   DEBUG=1            Sync CUDA for precise stacks at much lower TPS; distributed and NCCL logs at INFO.
 #
@@ -73,6 +74,7 @@ echo "[launch] nnodes=${NNODES}  node_rank=${NODE_RANK}  master=${MASTER_ADDR}:$
 # ─────────────────────────────────────────────
 ELASTIC="${ELASTIC:-1}"
 DEBUG="${DEBUG:-0}"
+CLEANUP_STALE="${CLEANUP_STALE:-1}"
 
 if [[ "$ELASTIC" == "1" ]]; then
     MAX_RESTARTS="${MAX_RESTARTS:-3}"
@@ -108,7 +110,7 @@ fi
 detect_gid_index() {
     if command -v show_gids &>/dev/null; then
         local output line ipv4 idx
-        output=$(show_gids 2>/dev/null | grep -i "v2")
+        output=$(show_gids 2>/dev/null | grep -i "v2" || true)
         while IFS= read -r line; do
             ipv4=$(echo "$line" | awk '{print $5}')
             if [[ -n "$ipv4" && \
@@ -134,7 +136,7 @@ echo "[launch] NCCL_IB_GID_INDEX=${NCCL_IB_GID_INDEX}"
 
 # Core IB settings
 # Operations specifies eight dedicated GDR HCAs, one per GPU, to use the full aggregate bandwidth.
-export NCCL_IB_HCA=mlx5_gdr_0,mlx5_gdr_1,mlx5_gdr_2,mlx5_gdr_3,mlx5_gdr_4,mlx5_gdr_5,mlx5_gdr_6,mlx5_gdr_7
+export NCCL_IB_HCA="${NCCL_IB_HCA:-mlx5_gdr_0,mlx5_gdr_1,mlx5_gdr_2,mlx5_gdr_3,mlx5_gdr_4,mlx5_gdr_5,mlx5_gdr_6,mlx5_gdr_7}"
 export NCCL_IB_GID_INDEX="${NCCL_IB_GID_INDEX}"   # Operations confirmed index 1.
 export NCCL_IB_TC=136                              # QoS traffic class matching the switch configuration
 export NCCL_IB_SL=0                                # Service level
@@ -161,7 +163,7 @@ else
 fi
 
 # Socket/TCP fallback
-export NCCL_SOCKET_IFNAME=eth0
+export NCCL_SOCKET_IFNAME="${NCCL_SOCKET_IFNAME:-eth0}"
 export NCCL_SOCKET_NTHREADS=8                      # More socket threads improve TCP fallback throughput.
 
 # Other settings
@@ -227,9 +229,11 @@ export TORCHINDUCTOR_FX_GRAPH_CACHE="${TORCHINDUCTOR_FX_GRAPH_CACHE:-0}"
 
 # Submitted jobs lack interactive SSH access, so remove stale files automatically:
 # Triton and torchelastic files in /tmp, plus old locks in TMPDIR.
-rm -rf /tmp/torchinductor_* /tmp/triton_* /tmp/*_cache_filelock \
-       /tmp/torchelastic_* 2>/dev/null || true
-rm -rf "${TMPDIR:?}"/*_cache_filelock 2>/dev/null || true
+if [[ "$CLEANUP_STALE" == "1" ]]; then
+    rm -rf /tmp/torchinductor_* /tmp/triton_* /tmp/*_cache_filelock \
+           /tmp/torchelastic_* 2>/dev/null || true
+    rm -rf "${TMPDIR:?}"/*_cache_filelock 2>/dev/null || true
+fi
 
 echo "[launch] NCCL_IB_HCA=${NCCL_IB_HCA}"
 
@@ -238,15 +242,17 @@ echo "[launch] NCCL_IB_HCA=${NCCL_IB_HCA}"
 # ─────────────────────────────────────────────
 
 # 5a. Remove stale torchrun processes, especially on restart.
-ZOMBIE_PROCS=$(ps aux | grep -E '[t]orchrun|[t]orch.distributed.run' | grep -v $$ || true)
-if [[ -n "$ZOMBIE_PROCS" ]]; then
-    echo "[clean] Found stale torchrun processes:"
-    echo "$ZOMBIE_PROCS" | head -5
-    pkill -f 'torchrun|torch.distributed.run' 2>/dev/null || true
-    sleep 2
-    echo "[clean] Cleanup complete"
-else
-    echo "[check] No stale torchrun processes"
+if [[ "$CLEANUP_STALE" == "1" ]]; then
+    ZOMBIE_PROCS=$(ps aux | grep -E '[t]orchrun|[t]orch.distributed.run' | grep -v $$ || true)
+    if [[ -n "$ZOMBIE_PROCS" ]]; then
+        echo "[clean] Found stale torchrun processes:"
+        echo "$ZOMBIE_PROCS" | head -5
+        pkill -f 'torchrun|torch.distributed.run' 2>/dev/null || true
+        sleep 2
+        echo "[clean] Cleanup complete"
+    else
+        echo "[check] No stale torchrun processes"
+    fi
 fi
 
 # 5c. Check IB port status.
@@ -269,8 +275,9 @@ if [[ "$NODE_RANK" != "0" ]]; then
     fi
 fi
 
-# 5e. Check port availability on the master.
-if [[ "$NODE_RANK" == "0" ]]; then
+# 5e. A joining elastic pod can legitimately find the c10d store listening.
+# Only fixed allocations have a known leader before rendezvous.
+if [[ "$NODE_RANK" == "0" && "$NNODES" != *:* ]]; then
     CHECK_PORTS=("${MASTER_PORT}")
     [[ "$ELASTIC" == "1" ]] && CHECK_PORTS+=("${RDZV_PORT}")
     for check_port in "${CHECK_PORTS[@]}"; do
@@ -339,6 +346,7 @@ else
     exec torchrun \
         --nnodes="${NNODES}" \
         --nproc_per_node="${NPROC_PER_NODE}" \
+        --node-rank="${NODE_RANK}" \
         --rdzv-backend=static \
         --rdzv-endpoint="${MASTER_ADDR}:${MASTER_PORT}" \
         --master-addr="${MASTER_ADDR}" \

@@ -30,6 +30,8 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Literal
 
+from titaninfra.data.schema import InvalidSampleError
+from titaninfra.data.sft.segment import SegKind
 from titaninfra.data.sft.types import NormalizedSample
 
 SftMaskMode = Literal["auto", "manual"]
@@ -119,3 +121,34 @@ def masked_messages(messages, mask, loss_config):
             start = i
     scoped = [m if i >= start and m["role"] == "assistant" else {**m, "weight": 0.0} for i, m in enumerate(messages)]
     return scoped, mask.type_overrides | overrides
+
+
+SUPERVISION_KINDS = {
+    SegKind.ACTION: "action",
+    SegKind.CONTENT: "text",
+    SegKind.THINKING: "thinking",
+    SegKind.TOOL_CALL: "tool_use",
+}
+
+
+def training_segments(encoder, sample, loss_config):
+    """Use the same final allow-list in both serial and split SFT assembly."""
+    config = loss_config or {}
+    segments = encoder.encode_segments(sample, type_overrides=config.get("type_overrides"))
+    has_action = any(seg.kind is SegKind.ACTION for seg in segments)
+    if has_action:
+        from titaninfra.recipes.action.protocol import check_action_tokens
+
+        check_action_tokens(encoder.tokenizer, encoder.name)
+    only = config.get("supervise_only")
+    if only is not None:
+        segments = [
+            replace(seg, scale_factor=0.0)
+            if seg.loss_scale and (not seg.has_target or SUPERVISION_KINDS.get(seg.kind) not in only)
+            else seg
+            for seg in segments
+        ]
+    if only is not None or has_action or encoder.name == "inkling2_loop":
+        if not any(seg.has_target and seg.loss_scale > 0 for seg in segments):
+            raise InvalidSampleError(f"{encoder.name}: no supervised target")
+    return segments

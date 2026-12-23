@@ -14,14 +14,70 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from dataclasses import dataclass
 
-from titaninfra.rl.config import DAPOConfig, DrGRPOConfig, GRPOConfig, GSPOConfig
+from titaninfra.rl.config import (
+    CISPOConfig,
+    DAPOConfig,
+    DPPOConfig,
+    DrGRPOConfig,
+    GRPOConfig,
+    GSPOConfig,
+    IcePopConfig,
+)
 
-__all__ = ["GRPOConfig", "group_advantages", "grpo_objective"]
+__all__ = ["GRPOConfig", "GRPOGroupScore", "group_advantages", "grpo_objective", "score_grpo_group"]
+
+
+@dataclass(frozen=True, slots=True)
+class GRPOGroupScore:
+    """Original and training scores in the same compact, eligible sibling order."""
+
+    raw_rewards: tuple[float, ...]
+    lengths: tuple[int, ...]
+    penalties: tuple[float, ...]
+    training_rewards: tuple[float, ...]
+    advantages: tuple[float, ...] | None
+    length_only: bool
+
+
+def score_grpo_group(
+    raw_rewards: Sequence[float], response_lengths: Sequence[int], config: GRPOConfig
+) -> GRPOGroupScore:
+    """Score one prompt after exclusions, before assignment to trainer ranks.
+
+    Count every sampled token across turns, including reasoning and sampled
+    terminators. Neither prompt tokens nor external observations count.
+    """
+    raw = tuple(raw_rewards)
+    lengths = tuple(response_lengths)
+    if len(lengths) != len(raw) or any(type(n) is not int or n < 0 for n in lengths):
+        raise ValueError("expected one nonnegative integer response length per reward")
+
+    policy = config.length_penalty
+    if policy is None:
+        return GRPOGroupScore(raw, lengths, (0.0,) * len(raw), raw, group_advantages(raw, config), False)
+    if any(type(r) not in (int, float) or r not in (0, 1) for r in raw):
+        raise ValueError("GRPO length_penalty requires binary rewards of 0 or 1")
+    correct = [n for r, n in zip(raw, lengths, strict=True) if r == 1]
+    baseline = max(policy.free_tokens, min(correct, default=0))
+    penalties = tuple(
+        policy.max_penalty * (min(n - baseline, policy.ramp_tokens) / policy.ramp_tokens)
+        if r == 1 and n - baseline >= policy.min_delta_tokens else 0.0
+        for r, n in zip(raw, lengths, strict=True)
+    )
+    training = tuple(r - p for r, p in zip(raw, penalties, strict=True))
+    # Unit variance on a flat correctness group would turn a tiny preference
+    # into a full-scale correctness signal, cancelling the penalty bound.
+    all_correct = bool(raw) and len(correct) == len(raw)
+    estimator = config.model_copy(update={"normalize_advantage": False}) if all_correct else config
+    advantages = group_advantages(training, estimator)
+    return GRPOGroupScore(raw, lengths, penalties, training, advantages, all_correct and advantages is not None)
 
 
 def group_advantages(
-    rewards: Sequence[float], config: GRPOConfig | DAPOConfig | DrGRPOConfig | GSPOConfig
+    rewards: Sequence[float],
+    config: GRPOConfig | DAPOConfig | DrGRPOConfig | GSPOConfig | CISPOConfig | IcePopConfig | DPPOConfig,
 ) -> tuple[float, ...] | None:
     """Normalize rewards within one rollout group.
 
@@ -34,6 +90,9 @@ def group_advantages(
     """
     values = tuple(float(reward) for reward in rewards)
     if not values or any(not math.isfinite(reward) for reward in values):
+        return None
+    # Equal non-binary rewards can leave a rounding residual after division.
+    if min(values) == max(values):
         return None
     mean = math.fsum(values) / len(values)
     variance = math.fsum((reward - mean) ** 2 for reward in values) / len(values)

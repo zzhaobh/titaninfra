@@ -51,7 +51,30 @@ def test_trainer_releases_only_its_own_process_group(monkeypatch, existing):
     assert events == ["initialize", "close"] + ([] if existing else ["destroy"])
 
 
-def test_stop_caps_long_shutdown_budget_even_when_cancellation_is_slow(monkeypatch):
+def test_stop_uses_original_absolute_deadline_for_every_mesh(monkeypatch):
+    async def run():
+        clock = asyncio.get_running_loop().time
+        deadline = clock() + 90
+        observed = []
+        bounded = monarch._await_with_deadline
+
+        async def observe(awaitable, actual):
+            observed.append(actual)
+            return await bounded(awaitable, actual)
+
+        async def stop():
+            await asyncio.sleep(0)
+
+        monkeypatch.setattr(monarch, "_STOPPED_MESH_IDS", {})
+        monkeypatch.setattr(monarch, "_await_with_deadline", observe)
+        meshes = [SimpleNamespace(stop=stop), SimpleNamespace(stop=stop)]
+        assert await monarch.stop_meshes(meshes, deadline=deadline) == []
+        assert observed == [deadline, deadline]
+
+    asyncio.run(run())
+
+
+def test_stop_honors_shared_shutdown_deadline_even_when_cancellation_is_slow():
     async def run():
         release = asyncio.Event()
 
@@ -64,11 +87,66 @@ def test_stop_caps_long_shutdown_budget_even_when_cancellation_is_slow(monkeypat
         mesh = SimpleNamespace(stop=stop)
         try:
             failures = await asyncio.wait_for(
-                monarch.stop_meshes([mesh], deadline=asyncio.get_running_loop().time() + 120), 1
+                monarch.stop_meshes([mesh], deadline=asyncio.get_running_loop().time() + 0.05), 1
             )
             assert len(failures) == 1 and isinstance(failures[0][1], TimeoutError)
         finally:
             release.set()
 
-    monkeypatch.setattr(monarch, "_MESH_STOP_TIMEOUT_SECONDS", 0.05)
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", ["exception", "timeout"])
+def test_teardown_closes_generator_replicas_concurrently_in_role_order(caplog, failure):
+    async def run():
+        events = []
+        sibling_started = asyncio.Event()
+
+        def actor(close):
+            return SimpleNamespace(close=SimpleNamespace(call=close))
+
+        async def record(role):
+            events.append(role)
+
+        async def first():
+            events.append("generator[0]")
+            await sibling_started.wait()
+            events.append("generator[0] finished")
+
+        async def second():
+            assert events[:3] == ["controller", "rollout", "environment"]
+            events.append("generator[1]")
+            sibling_started.set()
+            if failure == "exception":
+                raise RuntimeError("server close failed")
+            await asyncio.Event().wait()
+
+        async def close_controller(_deadline):
+            await record("controller")
+
+        async def stop_trainer_mesh():
+            await record("trainer mesh")
+            raise RuntimeError("mesh stop failed")
+
+        runtime = SimpleNamespace(
+            _serving_health=None,
+            _rollout_actors=[actor(lambda: record("rollout"))],
+            _environment_actor=actor(lambda: record("environment")),
+            _generator_actors=[actor(first), actor(second)],
+            _trainer_actor=actor(lambda: record("trainer")),
+            _rollout_mesh=None,
+            _environment_mesh=None,
+            _generator_meshes=[],
+            _trainer_mesh=SimpleNamespace(stop=stop_trainer_mesh),
+            _close_controller=close_controller,
+        )
+        runtime._close_actors = lambda deadline: monarch.MonarchRuntime._close_actors(runtime, deadline)
+        await monarch.MonarchRuntime._teardown_async(runtime, 0.1)
+        assert events[:3] == ["controller", "rollout", "environment"]
+        assert set(events[3:5]) == {"generator[0]", "generator[1]"}
+        assert events[5:] == ["generator[0] finished", "trainer", "trainer mesh"]
+
+    asyncio.run(run())
+    assert "role=generator[1]" in caplog.text
+    assert "mesh stop failed (isolated): role=trainer" in caplog.text
+    assert "mesh_budget_s=" in caplog.text

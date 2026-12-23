@@ -1123,3 +1123,22 @@ def test_parallel_infra_preserves_siblings_and_rejects_rollout():
         await env.close()
 
     asyncio.run(run())
+
+
+def test_message_env_awaits_the_terminal_reward_without_rewriting_the_completion():
+    from titaninfra.rl.gym import make_image_qa_environment
+
+    renderer, tokenizer = _make_renderer()
+    generate = _ScriptedGenerateIds(tokenizer, [(_FINAL_ANSWER, "stop")])
+
+    async def score(sample, completion):
+        await asyncio.sleep(0)
+        assert sample.sample_id == "s1"
+        assert completion is generate.completions[0]
+        return 0.75
+
+    rollout = asyncio.run(_run(
+        _sample(), environment=make_image_qa_environment(), renderer=renderer,
+        generate_ids_fn=generate, reward_fn=score,
+    ))
+    assert rollout.reward.reward == 0.75

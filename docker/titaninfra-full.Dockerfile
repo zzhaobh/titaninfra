@@ -43,7 +43,7 @@
 #   inferred to describe the defaults below. See image_tags.json for both receipts.
 #
 # 2026-11-18 dependency re-audit against the torchtitan tip that is mounted at
-# runtime. Authoritative source read at torchtitan HEAD ea6334273 (upstream base
+# runtime. Authoritative source read at torchtitan HEAD 429b33b9 (upstream base
 # 361ae5df6): .ci/docker/requirements.txt. Because torchtitan and titaninfra are
 # both installed with `pip install --no-deps`, every import they make at runtime
 # must already exist in this image; a version that is merely "close" fails as a
@@ -236,7 +236,7 @@ RUN cat > /opt/constraints.txt <<'titaninfra_CONSTRAINTS_EOF'
 #   triton ~=3.9.0 / nccl 2.32.3 / nvshmem 3.8.0 / cudnn 9.28.1.4
 numpy>=2.1,<2.2
 triton~=3.9.0
-transformers==5.20.2
+transformers==5.25.1
 tokenizers==0.23.3
 typing-extensions>=4.13.0
 cuda-toolkit==13.2.2
@@ -246,7 +246,7 @@ nvidia-nvshmem-cu13==3.8.0
 nvidia-cudnn-cu13==9.28.1.4
 nvidia-cutlass-dsl==4.8.0
 apache-tvm-ffi==0.1.12
-tilelang==0.1.15
+tilelang==0.1.16
 pyarrow>=24,<26
 grain==0.2.19
 # spmd_types 0.3.x is the first line that ships the `spmd_types.rules` submodule.
@@ -330,7 +330,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 # tokenspeed-mla 2.0.3 no longer conflicts on tvm-ffi, but remains omitted to
 # avoid introducing its separate tokenspeed-triton fork before MLA validation.
 RUN --mount=type=cache,target=/root/.cache/pip \
-    pip install -c /opt/constraints.txt tilelang==0.1.15 apache-tvm-ffi==0.1.12
+    pip install -c /opt/constraints.txt tilelang==0.1.16 apache-tvm-ffi==0.1.12
 
 # ---- DeepGEMM 2.8.2 (latest main, 2026-10-20) ----
 # Historical torch 2.14 / v2.1.1 build notes; current setup.py already uses C++20.
@@ -874,7 +874,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 RUN pip install -c /opt/constraints.txt 'math-verify[antlr4_13_2]==0.9.0' && \
     python -c 'from math_verify import parse, verify; assert verify(parse("$1+1$"), parse("$2$"))'
 
-ARG TRANSFORMERS_SPEC="transformers==5.20.2"
+ARG TRANSFORMERS_SPEC="transformers==5.25.1"
 ARG TOKENIZERS_SPEC="tokenizers==0.23.3"
 ARG NUMPY_SPEC="numpy==2.1.3"
 RUN --mount=type=cache,target=/root/.cache/pip \
@@ -913,20 +913,20 @@ ARG MYPY_SPEC="mypy==2.4.0"
 # Caveat kept explicit: titaninfra's renderers oracle (tests/oracle/
 # *_renderers_oracle.py) was baselined on 0.1.11, so a renderers-sensitive diff
 # in that oracle is expected to be re-baselined once, not treated as a bug.
-ARG RENDERERS_SPEC="renderers==0.1.12"
+ARG RENDERERS_SPEC="renderers==0.3.0"
 # attn-gym 0.0.20 is upstream's pin and the minimum that works: torchtitan tip's
 # models/common/attn_gym.py imports `attn_gym.mla.paged_mla_decode`, and the
 # `attn_gym/mla` package does not exist in 0.0.17 (verified against both
 # published wheels: 0.0.17 has linear/sparse/masks/mods, 0.0.20 adds mla +
 # distributed + warpdrive). [linear,cudnn] is upstream's extra set; [viz] is kept
 # for the image's existing notebook consumers.
-ARG ATTN_GYM_SPEC="attn-gym[linear,cudnn,viz]==0.0.20"
+ARG ATTN_GYM_SPEC="attn-gym[linear,viz]==0.0.21"
 # Latest main is required by torchtitan's MXFP8 fused-inference signature; v0.1.0
 # lacks fuse_swiglu and weight_block_size. Import is CPU-safe; execution is SM100+.
 ARG DIST_MOE_SPEC="dist-moe @ git+https://github.com/meta-pytorch/dist_moe.git@285763b5a0e01059a62c96b0990754a60a6ed94a"
 
 # ---- 8.0 [new] the rest of upstream's declared dependency set ------------------
-# Read at torchtitan HEAD ea6334273, .ci/docker/requirements.txt:
+# Read at torchtitan HEAD 429b33b9, .ci/docker/requirements.txt:
 #   grain: use the TitanInfra 0.2.19 override in PART 5
 #   datasets >= 5.2.0            -> here (was 4.7.0)
 #   pyarrow < 26                 -> global constraint, unchanged
@@ -941,7 +941,7 @@ ARG DIST_MOE_SPEC="dist-moe @ git+https://github.com/meta-pytorch/dist_moe.git@2
 # `datasets` + `datasets.distributed.split_dataset_by_node` in
 # components/data/sources.py, present in both versions; the bump is for the
 # transitive caps, not for a missing symbol.
-ARG TORCH_CHECKPOINTING_SPEC="torch_checkpointing==0.1.1"
+ARG TORCH_CHECKPOINTING_SPEC="torch_checkpointing==0.1.2"
 ARG DATASETS_SPEC="datasets==5.2.0"
 RUN --mount=type=cache,target=/root/.cache/pip \
     pip install -c /opt/constraints.txt "${TORCH_CHECKPOINTING_SPEC}" "${DATASETS_SPEC}"
@@ -1070,7 +1070,7 @@ import inspect
 
 version = md.version("attn-gym")
 print("attn-gym version:", version)
-assert version == "0.0.20", (
+assert version == "0.0.21", (
     f"expected attn-gym 0.0.20 (torchtitan tip's pin), got {version}; 0.0.17 has no "
     "attn_gym/mla package, and a stale attn-gym here means the linear-attention "
     "families silently fall back to warn-skip instead of failing the build"
@@ -1158,12 +1158,12 @@ PY
 
 # ---- 8.6 Final assertions for critical pins ----
 #     renderers 0.1.12 / attn-gym 0.0.20 / datasets 5.2.x.
-RUN python3 -c "import transformers, tokenizers; assert transformers.__version__=='5.20.2', transformers.__version__; assert tokenizers.__version__=='0.23.3', tokenizers.__version__; print('  transformers 5.20.2 / tokenizers 0.23.3 OK')" && \
+RUN python3 -c "import transformers, tokenizers; assert transformers.__version__=='5.25.1', transformers.__version__; assert tokenizers.__version__=='0.23.3', tokenizers.__version__; print('  transformers 5.25.1 / tokenizers 0.23.3 OK')" && \
     python3 -c "import grain, lance, pyarrow; assert grain.__version__=='0.2.19'; print('  grain OK', grain.__version__)" && \
-    python3 -c "import importlib.metadata as m; assert m.version('apache-tvm-ffi')=='0.1.12', m.version('apache-tvm-ffi'); assert m.version('tilelang')=='0.1.15', m.version('tilelang'); print('  tvm-ffi 0.1.12 / tilelang 0.1.15 OK')" && \
+    python3 -c "import importlib.metadata as m; assert m.version('apache-tvm-ffi')=='0.1.12', m.version('apache-tvm-ffi'); assert m.version('tilelang')=='0.1.16', m.version('tilelang'); print('  tvm-ffi 0.1.12 / tilelang 0.1.16 OK')" && \
     python3 -c "import importlib.metadata as m; names={d.metadata['Name'] for d in m.distributions()}; owners=[n for n in ('oss-harmony','openai-harmony') if n in names]; assert owners==['oss-harmony'], owners; print('  oss-harmony is the sole openai_harmony owner')" && \
     python3 -c "import importlib.util; assert importlib.util.find_spec('tokenspeed_mla') is None, 'tokenspeed-mla should be removed'; print('  tokenspeed-mla removed OK')" && \
-    python3 -c "import importlib.metadata as m; v=m.version('spmd_types'); assert v=='0.3.2', v; v=m.version('renderers'); assert v=='0.1.12', v; v=m.version('attn-gym'); assert v=='0.0.20', v; print('  torchtitan pins: spmd_types 0.3.2 / renderers 0.1.12 / attn-gym 0.0.20')" && \
+    python3 -c "import importlib.metadata as m; v=m.version('spmd_types'); assert v=='0.3.2', v; v=m.version('renderers'); assert v=='0.3.0', v; v=m.version('attn-gym'); assert v=='0.0.21', v; print('  torchtitan pins: spmd_types 0.3.2 / renderers 0.3.0 / attn-gym 0.0.21')" && \
     python3 -c "import importlib.metadata as m; v=m.version('datasets'); assert tuple(int(x) for x in v.split('.')[:2]) >= (5,2), v; print(f'  data stack: datasets {v} / grain 0.2.19')" && \
     python3 -c "import importlib.metadata as m, json; d=json.loads(m.distribution('torch_remat').read_text('direct_url.json')); c=d['vcs_info']['commit_id']; assert c.startswith('6c05e8d8'), c; print('  torch_remat from git', c[:12])" && \
     python3 -c "import torchstore; print('  torchstore OK', torchstore.__file__)" && \
@@ -1258,13 +1258,13 @@ check "cudnn 9.x" "import torch; assert str(torch.backends.cudnn.version()).star
 check "torchvision 0.29.2" "import torchvision; assert torchvision.__version__.startswith('0.29.2'), torchvision.__version__"
 check "torchaudio 2.11.1" "import torchaudio; assert torchaudio.__version__.startswith('2.11.1'), torchaudio.__version__"
 check "torchcodec 0.17.0" "import torchcodec; assert torchcodec.__version__.startswith('0.17.0'), torchcodec.__version__"
-check "transformers 5.20.2" "import transformers; assert transformers.__version__ == '5.20.2', transformers.__version__"
+check "transformers 5.25.1" "import transformers; assert transformers.__version__ == '5.25.1', transformers.__version__"
 check "tokenizers 0.23.3" "import tokenizers; assert tokenizers.__version__ == '0.23.3', tokenizers.__version__"
-check "attn-gym 0.0.20" "import importlib.metadata as m; assert m.version('attn-gym')=='0.0.20', m.version('attn-gym')"
-check "renderers 0.1.12 (torchtitan pin)" "import importlib.metadata as m; assert m.version('renderers')=='0.1.12', m.version('renderers')"
+check "attn-gym 0.0.21" "import importlib.metadata as m; assert m.version('attn-gym')=='0.0.21', m.version('attn-gym')"
+check "renderers 0.3.0 (torchtitan pin)" "import importlib.metadata as m; assert m.version('renderers')=='0.3.0', m.version('renderers')"
 check "spmd_types 0.3.2 + rules submodule" "import importlib.metadata as m, spmd_types; assert m.version('spmd_types')=='0.3.2', m.version('spmd_types'); assert hasattr(spmd_types, 'rules') and hasattr(spmd_types.rules, 'einsum'), 'spmd_types.rules missing'"
 check "datasets 5.2.x (upstream floor)" "import importlib.metadata as m; v=m.version('datasets'); assert tuple(int(x) for x in v.split('.')[:2]) >= (5,2), v"
-check "torch_checkpointing 0.1.1" "import importlib.metadata as m; assert m.version('torch_checkpointing')=='0.1.1', m.version('torch_checkpointing')"
+check "torch_checkpointing 0.1.2" "import importlib.metadata as m; assert m.version('torch_checkpointing')=='0.1.2', m.version('torch_checkpointing')"
 check "dist-moe import (execution requires SM100+)" "import dist_moe, inspect; assert {'fuse_swiglu','weight_block_size'} <= set(inspect.signature(dist_moe.prepare_block_scaled_weight).parameters)"
 check "torchmonarch 0.7.0" "import importlib.metadata as m; assert m.version('torchmonarch')=='0.7.0', m.version('torchmonarch')"
 check "torchstore StoreJob API (stable torchx)" "import importlib.metadata as m; from monarch.job.spmd import StoreJob; import torchstore.spmd as spmd; assert spmd.StoreJob is StoreJob and hasattr(StoreJob, 'from_store'); assert m.packages_distributions()['torchx']==['torchx']"

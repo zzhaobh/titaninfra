@@ -10,11 +10,7 @@ from dataclasses import dataclass
 
 import torch
 from torchtitan.models.common.linear.hi_mid_lo_linear import HiMidLoLinear
-from torchtitan.models.common.moe.token_dispatcher import AllToAllTokenDispatcher
-from torchtitan.ops.scatter_add import deterministic_scatter_add
 from torchtitan.tools.utils import set_default_dtype
-
-# T = tokens, D = model width, N = routed token-expert pairs.
 
 
 class Inkling2RouterGate(HiMidLoLinear):
@@ -23,34 +19,16 @@ class Inkling2RouterGate(HiMidLoLinear):
     @dataclass(kw_only=True, slots=True)
     class Config(HiMidLoLinear.Config):
         preserve_dtype_params: tuple[str, ...] = ("weight",)
+        freeze_router: bool = False
 
     def __init__(self, config: Config):
         with set_default_dtype(torch.float32):
             super().__init__(config)
+        if config.freeze_router:
+            # Exclude this parameter from optimizer state and weight decay.
+            # The router still propagates gradients to its input.
+            self.weight.requires_grad_(False)
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         with torch.autocast(input.device.type, enabled=False):
             return super().forward(input)
-
-
-# TODO: Delete this dispatcher once https://github.com/pytorch/torchtitan/pull/6326 lands.
-class Inkling2TokenDispatcher(AllToAllTokenDispatcher):
-    """Round to the residual dtype only after summing the weighted experts."""
-
-    @dataclass(kw_only=True, slots=True)
-    class Config(AllToAllTokenDispatcher.Config):
-        requires_standard_ep = True
-
-    def _score_and_scatter_add(
-        self,
-        routed_output_ND: torch.Tensor,
-        topk_scores_N: torch.Tensor,
-        token_indices_N: torch.Tensor,
-        x_TD: torch.Tensor,
-    ) -> torch.Tensor:
-        weighted_ND = routed_output_ND * topk_scores_N.float().unsqueeze(-1)
-        return deterministic_scatter_add(
-            torch.zeros_like(x_TD, dtype=torch.float32),
-            token_indices_N.unsqueeze(-1).expand_as(weighted_ND),
-            weighted_ND,
-        ).to(x_TD.dtype)

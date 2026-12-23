@@ -126,6 +126,23 @@ _compiled_projected_flex_attention = compile(
 )
 
 
+def bind_deterministic_flex(*, dynamic: bool = False) -> dict:
+    """Rebind the model-specific helper after TorchTitan sets its deterministic options."""
+    global _compiled_projected_flex_attention
+
+    options = dict(FlexInnerAttention.inductor_configs)
+    for key in ("max_autotune", "coordinate_descent_tuning", "triton.enable_fp_fusion"):
+        if options.get(key) is not False:
+            raise ValueError(f"Unexpected deterministic FlexAttention option {key}")
+    if not torch.are_deterministic_algorithms_enabled() or torch.is_deterministic_algorithms_warn_only_enabled():
+        raise ValueError("Expected strict deterministic training")
+    _compiled_projected_flex_attention = compile(
+        _projected_flex_attention, fullgraph=True, options=options, recompile_limit=16,
+        **({"dynamic": True} if dynamic else {}),
+    )
+    return options
+
+
 @spmd.no_typecheck(out_types=(_LOCAL_TOKENS, _LOCAL_TOKENS))
 def _run_projected_flex_attention(*args) -> tuple[torch.Tensor, torch.Tensor]:
     # Match shared Flex's eager fallback: compiled ROCm Flex is not deterministic.

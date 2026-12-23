@@ -74,6 +74,7 @@ __all__ = [
 def rollout_to_training_documents(
     rollout: Rollout, advantage: float, *, group_index: int, rollout_index: int,
     partial_rollout: PartialRolloutConfig | None = None,
+    record_response_origins: bool = False,
 ) -> list[Any]:
     """Project one rollout into independent Batcher documents, one per verified segment."""
     if isinstance(rollout, TreeRollout):
@@ -84,12 +85,23 @@ def rollout_to_training_documents(
         turn.compaction_event is not None or turn.bridge_action is BridgeAction.FULL_RENDER
         for turn in rollout.turns
     ):
-        return [
-            rollout_to_training_sample(
-                rollout, advantage, group_index=group_index, rollout_index=rollout_index,
-                partial_rollout=partial_rollout,
-            )
-        ]
+        sample = rollout_to_training_sample(
+            rollout, advantage, group_index=group_index, rollout_index=rollout_index,
+            partial_rollout=partial_rollout,
+        )
+        if record_response_origins and isinstance(sample, ExpertReplayTrainingSample) and len(rollout.turns) == 1:
+            (turn,) = rollout.turns
+            completion = turn.completion
+            request_id = completion.request_id
+            if (
+                _trains(completion, rollout.policy_version)
+                and isinstance(request_id, str)
+                and request_id
+                and completion.num_behavior_calls in (None, 1)
+                and all(source == request_id for source in (completion.behavior_request_ids or ()))
+            ):
+                sample = replace(sample, response_origin=(request_id, len(turn.prompt_token_ids) - 1))
+        return [sample]
     _validate_training_versions(rollout, partial_rollout)
     if any(turn.completion.routed_experts is not None for turn in rollout.turns):
         raise ValueError("R3 with compaction is unsupported")

@@ -295,7 +295,7 @@ def test_packed_microbatch_loss_kwargs_drive_the_wrapper():
         dp_degree=1,
         pad_id=0,
         temperature=1.0,
-        register_rdma_microbatch=None,
+        num_topk_logprobs=0, replays_kept_sets=False,
     )
     microbatch = batcher._pack_training_samples([sample])
     loss_kwargs = microbatch.as_input_dict()["loss_kwargs"]

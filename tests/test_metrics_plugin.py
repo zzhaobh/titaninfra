@@ -16,16 +16,16 @@ class TestInjectMetricsPlugins:
         """Verify inject wraps log."""
         trainer = MagicMock()
         original_log = MagicMock()
-        trainer.metrics_processor.log = original_log
+        trainer.metrics_processor.log_async = original_log
 
         plugin = MagicMock(spec=MetricsPlugin)
         plugin.collect.return_value = {"custom/metric": 42.0}
 
         inject_metrics_plugins(trainer, [plugin])
 
-        assert trainer.metrics_processor.log != original_log
+        assert trainer.metrics_processor.log_async != original_log
 
-        trainer.metrics_processor.log(
+        trainer.metrics_processor.log_async(
             step=1,
             global_avg_loss=0.5,
             global_max_loss=0.8,
@@ -40,21 +40,21 @@ class TestInjectMetricsPlugins:
     def test_empty_plugins_noop(self):
         """Verify empty plugins noop."""
         trainer = MagicMock()
-        original_log = trainer.metrics_processor.log
+        original_log = trainer.metrics_processor.log_async
 
         inject_metrics_plugins(trainer, [])
 
-        assert trainer.metrics_processor.log == original_log
+        assert trainer.metrics_processor.log_async == original_log
 
     def test_num_flops_kwarg_passes_through(self):
         """Verify num flops kwarg passes through."""
         trainer = MagicMock()
         original_log = MagicMock()
-        trainer.metrics_processor.log = original_log
+        trainer.metrics_processor.log_async = original_log
 
         inject_metrics_plugins(trainer, [MagicMock(spec=MetricsPlugin, collect=lambda *a: {})])
 
-        trainer.metrics_processor.log(
+        trainer.metrics_processor.log_async(
             1, 0.5, 0.8, 1.2, {"n_tokens_seen": 100}, num_flops=1.23e14,
         )
 

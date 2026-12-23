@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field, model_serializer, model_validator
 
 from titaninfra.config.message_mask import MessageMaskConfig
 from titaninfra.data.message_family import message_stream_options
+from titaninfra.data.multimodal.image_budget import ImageBudgetConfig
 from titaninfra.data.schema import HistoryPolicy
 
 # ============================================================================
@@ -72,6 +73,11 @@ class StreamConfig(BaseModel):
             "启用图文 pretrain / messages 解码和混批，须配 full_sample。None 为纯文本。\n"
             "Qwen 按 min/max pixels 缩放；inkling2_loop 保持原尺寸并补齐 40×40 网格。"
         ),
+    )
+
+    image_budget: ImageBudgetConfig | None = Field(
+        default=None,
+        description="可选的图像尺寸、单图和整条样本视觉 token 预算；目前仅支持启用图像的 Mini messages。",
     )
 
     data_type: Literal["text", "messages"] = Field(
@@ -234,6 +240,8 @@ class StreamConfig(BaseModel):
     @model_serializer(mode="wrap")
     def _serialize_recipe(self, handler):
         values = handler(self)
+        if self.image_budget is None:
+            values.pop("image_budget", None)
         if self.message_mask is None:
             values.pop("message_mask", None)
         if "add_bos_eos" not in self.model_fields_set:
@@ -265,6 +273,35 @@ class StreamConfig(BaseModel):
                 import msgspec
                 data = {**data, "history_policy": msgspec.convert(hp, type=HistoryPolicy)}
         return data
+
+    @model_validator(mode="after")
+    def _validate_image_budget(self) -> "StreamConfig":
+        if self.image_budget is None:
+            return self
+        if (
+            (self.family or self.tokenizer_name) != "inkling2_loop"
+            or self.data_type != "messages"
+            or self.resolution_policy is None
+            or self.pack_strategy != PackStrategy.FULL_SAMPLE
+            or self.truncate_at_last_segment
+        ):
+            raise ValueError(
+                "image_budget requires Inkling messages, resolution_policy and untruncated full_sample packing"
+            )
+        if self.validate_template_alignment:
+            raise ValueError("image_budget is incompatible with tokenizer-only validate_template_alignment")
+        from titaninfra.data.multimodal.inkling2_image_budget import Inkling2ImageBudgetConfig
+
+        Inkling2ImageBudgetConfig.model_validate(self.image_budget.model_dump())
+        return self
+
+    @model_validator(mode="after")
+    def _validate_block_selection(self) -> "StreamConfig":
+        mask = self.message_mask
+        if mask and (mask.supervise_only is not None or "action" in mask.type_overrides):
+            if (self.family or self.tokenizer_name) not in (None, "inkling2_loop", "qwen3"):
+                raise ValueError("action and supervise_only require inkling2_loop or qwen3 messages")
+        return self
 
     @model_validator(mode="after")
     def _validate_history_policy(self) -> "StreamConfig":

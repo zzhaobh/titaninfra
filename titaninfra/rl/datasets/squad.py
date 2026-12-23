@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import random
 from collections.abc import Iterator, Mapping
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -27,14 +28,22 @@ Split = Literal["train", "validation"]
 
 
 def load_squad_rows(split: Split, revision: str) -> list[Mapping]:
-    """Load raw SQuAD rows for ``split`` at ``revision`` through the HF datasets library.
+    """Load SQuAD rows for ``split`` at ``revision``, using cached parquet offline.
 
     This is the module's only network seam. Importing ``datasets`` stays
     inside the call so importing this module never touches the network.
     """
     from datasets import load_dataset
+    from huggingface_hub import constants, snapshot_download
 
-    dataset = load_dataset(SQUAD_DATASET, "plain_text", split=split, revision=revision)
+    if constants.HF_HUB_OFFLINE:
+        root = snapshot_download(SQUAD_DATASET, repo_type="dataset", revision=revision, local_files_only=True)
+        files = sorted(str(path) for path in (Path(root) / "plain_text").glob(f"{split}-*.parquet"))
+        if not files:
+            raise FileNotFoundError(f"Missing SQuAD plain_text/{split} parquet at {revision}")
+        dataset = load_dataset("parquet", data_files={split: files}, split=split)
+    else:
+        dataset = load_dataset(SQUAD_DATASET, "plain_text", split=split, revision=revision)
     return list(dataset)
 
 

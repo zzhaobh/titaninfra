@@ -60,6 +60,18 @@ def test_parallelism(key, value):
         RLConfig(**data)
 
 
+def test_partial_replay_json_does_not_pin_kimi_topology(tmp_path):
+    from examples.rl.inkling2_mini_grpo import build_config
+    from titaninfra.rl import RLConfig
+    from titaninfra.rl.expert_replay import ExpertReplayConfig
+
+    data = build_config(tmp_path).model_dump()
+    data["algorithm"]["expert_replay"] = ExpertReplayConfig(record_artifacts=True).model_dump(mode="json")
+    spec = RLConfig.model_validate(data).algorithm.expert_replay
+    assert spec.enabled and spec.record_artifacts
+    assert (spec.num_route_layers, spec.top_k, spec.num_experts) == (48, 8, 128)
+
+
 def test_backend_gate(monkeypatch, tmp_path):
     from examples.rl.inkling2_mini_grpo import build_config
     from titaninfra.rl import RLConfig
@@ -74,11 +86,47 @@ def test_backend_gate(monkeypatch, tmp_path):
     monkeypatch.setenv('TITANINFRA_INKLING2_VLLM', 'isolated-vllm')
     command, _, env = _default_generator_server_spec(config, 'converted')
     assert command[:3] == ('isolated-vllm', 'serve', str(tmp_path))
+    assert config.resources.colocated_gpu_memory_utilization == 0.45
+    assert command[command.index("--gpu-memory-utilization") + 1] == "0.45"
+    assert config.generator.sleep_preserve_parameter_names == ["visual.*"]
+    assert command[command.index("--sleep-preserve-parameter-names") + 1] == "visual.*"
     assert dict(env)['VLLM_PLUGINS'] == 'inkling2_rl'
+    assert dict(env)['TITANINFRA_INKLING2_RL'] == '1'
+    assert 'PYTHONPATH' in dict(env)
     data = config.model_dump()
     data['generator']['image_inputs'] = True
     with pytest.raises(ValueError, match='image_inputs'):
         RLConfig(**data)
+
+
+def test_plugin_entry_point_shim(monkeypatch, tmp_path):
+    import importlib.metadata as md
+    import tempfile
+
+    from examples.rl.inkling2_mini_grpo import build_config
+    from titaninfra.rl.runtime.monarch import _default_generator_server_spec
+
+    (tmp_path / 'hf_quant_config.json').write_text('{}')
+    monkeypatch.setenv('TITANINFRA_INKLING2_RAW', str(tmp_path))
+    monkeypatch.delenv('TITANINFRA_INKLING2_VLLM', raising=False)
+    tmp_root = tmp_path / 'tmp'
+    tmp_root.mkdir()
+    monkeypatch.setattr(tempfile, 'tempdir', str(tmp_root))
+    monkeypatch.setenv('PYTHONPATH', '/tmp/fake_deps_entry')
+    _, _, env = _default_generator_server_spec(build_config(), 'converted')
+    env_dict = dict(env)
+    assert env_dict['VLLM_PLUGINS'] == 'inkling2_rl'
+    assert env_dict['TITANINFRA_INKLING2_RL'] == '1'
+    pp = env_dict['PYTHONPATH'].split(os.pathsep)
+    assert '/tmp/fake_deps_entry' in pp
+    shim_root = pp[0]
+    assert Path(shim_root).name.startswith('titaninfra_vllm_plugin_shim_')
+    monkeypatch.syspath_prepend(shim_root)
+    eps = [ep for ep in md.entry_points(group='vllm.general_plugins') if ep.name == 'inkling2_rl']
+    assert len(eps) == 1
+    assert eps[0].value == 'titaninfra.rl.backends.vllm.inkling2_rl:plugin'
+    from titaninfra.rl.backends.vllm.inkling2_rl import plugin
+    assert eps[0].load() is plugin
 
 
 def test_weight_prefixes():
@@ -192,6 +240,33 @@ def test_release_vocab():
         assert not tensor[rows:].count_nonzero()
 
 
+@pytest.mark.parametrize(
+    ("settings", "window", "response"),
+    [({}, 32768, 16384), ({"context_tokens": 8192, "max_response_tokens": 4096}, 8192, 4096)],
+)
+def test_openmath_budget(settings, window, response):
+    from examples.rl.inkling2_mini_grpo import build_config
+
+    cfg = build_config(**settings)
+    assert cfg.generator.max_tokens == cfg.rollout.max_response_tokens == response
+    assert cfg.rollout.max_prompt_tokens == 1024
+    assert cfg.train.seq_len == cfg.generator.max_model_len == window
+    assert cfg.renderer.reasoning_effort == cfg.rollout.effort == 0.0
+    assert cfg.generator.temperature == cfg.rollout.temperature == 0.5
+
+
+@pytest.mark.parametrize("effort,expected", [(None, "0"), ("none", "0"), ("medium", "0.7"), (0.3, "0.3")])
+def test_rollout_effort_in_rendered_tokens(tokenizer, effort, expected):
+    from examples.rl.inkling2_mini_grpo import build_config
+    from titaninfra.rl.environments.renderer import FamilyMessageRenderer
+
+    cfg = build_config(reasoning_effort=effort)
+    renderer = FamilyMessageRenderer(tokenizer, **cfg.renderer.model_dump())
+    prompt = tokenizer.decode(renderer.render_prompt([{"role": "user", "content": "6 * 7?"}]))
+    assert prompt.count("Thinking effort level:") == 1
+    assert f"Thinking effort level: {expected}<" in prompt
+
+
 def test_brief_math(tokenizer):
     from examples.rl.inkling2_mini_grpo import build_config
     from titaninfra.rl.environments.renderer import FamilyMessageRenderer
@@ -203,8 +278,7 @@ def test_brief_math(tokenizer):
 
     prompt = tokenizer.decode(renderer.render_prompt([{'role': 'system', 'content': MATH_SYSTEM_PROMPT},
                                                        {'role': 'user', 'content': '6 * 7?'}]))
-    assert 'Thinking effort level: 0.1' in prompt and r'\boxed{' in prompt
-    assert cfg.generator.max_tokens == cfg.rollout.max_response_tokens == 1024
+    assert 'Thinking effort level: 0<' in prompt and r'\boxed{' in prompt
     assert cfg.environment.dataset_mode == 'stream'
     assert extract_boxed_or_last_number(r'\boxed{42}') == extract_boxed_or_last_number('#### 42') == '42'
 
@@ -220,3 +294,15 @@ def test_w13_serving_layout():
     assert native.is_contiguous()
     assert torch.equal(native[:, ::2], hf[:, :3])
     assert torch.equal(native[:, 1::2], hf[:, 3:])
+
+
+@pytest.mark.parametrize("saturated", [False, True])
+def test_mini_explicit_non_replay_comparison(saturated):
+    from examples.rl.inkling2_mini_grpo import build_config
+    from titaninfra.rl import RLConfig
+
+    config = build_config(saturated=saturated, expert_replay=False)
+    restored = RLConfig.model_validate_json(config.model_dump_json())
+    assert not restored.algorithm.expert_replay.enabled
+    assert not restored.generator.enable_prefix_caching
+    assert not restored.generator.inkling2_r3_cache_isolation

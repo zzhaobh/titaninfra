@@ -10,7 +10,7 @@ import pytest
 import torch
 from torchtitan.components.loss import ChunkedLossWrapper
 
-from titaninfra.rl import TISConfig
+from titaninfra.rl import MonarchConfig, TISConfig
 from titaninfra.rl.services.old_policy import OldPolicyMixin, run_tis_correction_writeback
 from titaninfra.rl.services.trainer import TrainerService, TrainerStateError
 
@@ -209,8 +209,26 @@ def test_train_local_column(rank, enabled, monkeypatch):
             self.num_completed_steps += 1
             return 1.0
 
-    algo = SimpleNamespace(num_prompts_per_step=1, tis=TISConfig(sequence_mask="upper_only") if enabled else None)
-    service = TrainerService(SimpleNamespace(algorithm=algo, generator=None), "unused", group_bridge=lambda g, a: g)
+    algo = SimpleNamespace(
+        name="grpo", num_prompts_per_step=1, tis=TISConfig(sequence_mask="upper_only") if enabled else None
+    )
+    from titaninfra.config.diagnostics import DiagnosticsConfig
+
+    service = TrainerService(
+        SimpleNamespace(
+            algorithm=algo,
+            mtp=None,
+            generator=SimpleNamespace(inkling2_dspark=None),
+            resources=MonarchConfig(trainer_gpus=2, generator_gpus=1, rollout_workers=1, max_concurrent_rollouts=2),
+            diagnostics=DiagnosticsConfig(),
+            # TIS must keep its original local column even with single-document packing.
+            max_num_documents=1 if enabled else None,
+            balance_packed_rows=False,
+            model=SimpleNamespace(dp_replicate=2, dp_shard=1),
+        ),
+        "unused",
+        group_bridge=lambda g, a: g,
+    )
     service._initialized = True
     service._engine = Engine()
     service._batcher = SimpleNamespace(

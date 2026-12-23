@@ -10,7 +10,7 @@ from pathlib import Path
 import torch
 from torchtitan.components.validator import Validator
 
-from titaninfra.config.train import resolve_warmup_steps
+from titaninfra.config.train import resolve_prefetch_depth, resolve_warmup_steps
 from titaninfra.data.grain_loader import GrainLoader
 from titaninfra.data.grain_packing import digest
 from titaninfra.engine._pretrain_helpers import _loss_vocab_size, apply_calibration_schedule
@@ -121,8 +121,168 @@ def loaders(
     saved_streams=None,
     dump_folder=None,
 ):
-    from torchtitan.models.common.moe import MoE
+    from torchtitan.models.common.moe import BatchWiseLoadBalanceLoss, MoE
 
+    trim = getattr(train, "grain_trim_alignment", None)
+    if trim is not None and (
+        model.family != "inkling2_loop"
+        or model.name != "inkling2_loop/Mini"
+        or len(streams) != 1
+        or streams[0].data_type != "messages"
+        or getattr(spec, "num_mtp_layers", 0)
+        or getattr(spec, "mtp_layers", None)
+        or train.local_batch_size != 1
+        or train.optimizer_name != "AdamW"
+        or (Path(path) / "vocab_override.json").exists()
+    ):
+        raise ValueError("grain_trim_alignment requires ordinary Mini Grain SFT without MTP or vocabulary overrides")
+
+    if model.family == "inkling2_loop":
+        from titaninfra.config.data import ResolutionPolicy
+        from titaninfra.data.grain_bundle import read_manifest
+        from titaninfra.models.inkling2_loop.model import Inkling2Mini
+        from titaninfra.models.inkling2_loop.moe import Inkling2RouterGate
+        from titaninfra.models.inkling2_loop.sharding import resolve_data_parallel, validate_dist_muon_mesh
+        from titaninfra.models.inkling2_loop.training import layer_lr_overrides
+
+        if not isinstance(spec, Inkling2Mini.Config):
+            raise ValueError("Grain requires a validated Inkling-2-Mini model spec")
+        vision_layout = getattr(getattr(spec, "_owner", None), "vision_parameter_layout", None)
+        vision_roots = tuple(vision_layout.roots) if vision_layout is not None else ()
+        freeze_scope_ok = train.freeze_params is None or tuple(train.freeze_params) == vision_roots
+        full_matrix = (
+            train.optimizer_name == "DistMuon"
+            and getattr(train, "dist_muon_compile_ns", None) is not None
+            and bool(train.freeze_params)
+            and freeze_scope_ok
+        )
+        if full_matrix:
+            validate_dist_muon_mesh(model, train)
+        else:
+            resolve_data_parallel(model)
+        scales = train.layer_lr_overrides or {}
+        allowed_rules = {
+            tuple(
+                layer_lr_overrides(
+                    "Mini", loop_lr_multiplier=loop, router_lr_multiplier=router, freeze_router=model.freeze_router
+                )
+                or {}
+            )
+            for loop in (None, 1.0)
+            for router in ((None,) if model.freeze_router else (None, 1.0))
+        }
+        if not (
+            model.name == "inkling2_loop/Mini"
+            and (model.tp, model.cp, model.pp, model.ep_backend) == (1, 1, 1, "standard")
+            and (model.dtype, model.param_dtype, model.attn_backend, model.attn_mask_type, model.ac_mode)
+            == ("bf16", "fp32", "flex", "block_causal", "full")
+            and not (
+                model.compile
+                or model.lora_rank
+                or model.use_mxfp8
+                or not freeze_scope_ok
+                or train.torchtitan_overrides
+                or train.use_torchtitan_npu
+            )
+            and model.moe_top_k is None
+            and train.data_backend == "grain"
+            and train.chunked_loss
+            and train.loss_num_chunks > 0
+            and train.seq_len > 0
+            and train.local_batch_size > 0
+            and (train.seq_len * train.local_batch_size) % train.loss_num_chunks == 0
+            and (train.global_batch_size == -1 or train.global_batch_size > 0)
+            and (spec.loop.start, spec.loop.end, spec.loop.passes) == (6, 18, 3)
+            and spec.max_context_length == train.seq_len
+            and len(spec.layers) == 24
+            and all(
+                isinstance(ff, MoE.Config)
+                and (ff.num_experts, ff.router.top_k) == (128, 8)
+                and ff.freeze_expert_bias == model.freeze_expert_bias
+                and isinstance(ff.router.gate, Inkling2RouterGate.Config)
+                and ff.router.gate.freeze_router == model.freeze_router
+                for ff in (layer.feed_forward for layer in spec.layers)
+            )
+            and (train.optimizer_name == "AdamW" or full_matrix)
+            and train.optimizer_state_dtype == "bf16"
+            and not (train.grain_phased or train.val_streams or train.moe_bias_schedule)
+            and tuple(scales) in allowed_rules
+            and all(math.isfinite(scale) and scale > 0 for scale in scales.values())
+            and len(streams) == 1
+        ):
+            raise ValueError("unsupported Inkling-2-Mini Grain profile")
+        stream = streams[0]
+        if not (
+            stream.local
+            and stream.remote is None
+            and stream.proportion in (None, 1)
+            and stream.repeat is None
+            and stream.choose is None
+            and stream.family == stream.tokenizer_name == "inkling2_loop"
+        ):
+            raise ValueError("unsupported Inkling-2-Mini Grain stream, expected one local native source")
+        messages = (
+            stream.data_type == "messages" and stream.pack_strategy.value == "full_sample" and not stream.add_bos_eos
+        )
+        vision_training = getattr(train, "vision_training", None)
+        if (train.freeze_params or vision_training is not None) and not messages:
+            raise ValueError("Inkling-2-Mini vision freeze requires a message SFT stream")
+        text = stream.data_type == "text" and stream.pack_strategy.value == "hard_truncate" and stream.add_bos_eos
+        policy = (train.grain_budget_policy, train.grain_end_policy)
+        vision_profile = ResolutionPolicy(min_pixels=1, max_pixels=4096**2)
+        if full_matrix:
+            # Only this optimizer candidate depends on the validated layout
+            # and update shape. Ordinary Grain derives its target in bind_target.
+            source = Path(stream.local)
+            parquet = source.suffix == ".parquet" or (
+                (source / "manifest.json").is_file() and read_manifest(source)["format"] == "parquet"
+            )
+            if not (
+                messages
+                and parquet
+                and stream.resolution_policy is None
+                and model.freeze_expert_bias
+                and not (Path(path) / "vocab_override.json").exists()
+                and policy == ("cumulative", "infinite")
+                and train.seq_len in (512, 1024)
+                and (train.local_batch_size, train.global_batch_size, train.loss_num_chunks) == (1, 8, 8)
+                and train.deterministic_training
+                and not train.shuffle
+                and train.num_workers == 0
+            ):
+                raise ValueError("unsupported DistMuon Inkling-2-Mini Grain SFT profile")
+        else:
+            replicated = model.dp_replicate > 1
+            resolution_ok = stream.resolution_policy is None or (
+                stream.resolution_policy == vision_profile
+                and (not replicated or bool(train.freeze_params) or vision_training is not None)
+            )
+            native_sft = (
+                messages
+                and model.freeze_expert_bias
+                and resolution_ok
+                and policy in (("exact", "strict"), ("cumulative", "infinite"))
+            )
+            native_text = text and stream.resolution_policy is None and policy == ("exact", "strict")
+            if not (native_sft or native_text) or (replicated and (Path(path) / "vocab_override.json").exists()):
+                raise ValueError("unsupported Inkling-2-Mini Grain SFT profile or stream policy")
+
+        # The generic Grain MoE flag enables policy checks for other families.
+        return data_loaders(
+            streams,
+            train,
+            model,
+            path,
+            spec,
+            saved_target=saved_target,
+            saved_pad=saved_pad,
+            saved_weighted=saved_weighted,
+            saved_streams=saved_streams,
+            dump_folder=dump_folder,
+        )
+
+    if getattr(train, "dist_muon_compile_ns", None) is not None:
+        raise ValueError("Grain DistMuon requires the validated Mini text SFT profile")
     if getattr(train, "layer_lr_overrides", None):
         raise ValueError("Grain does not support layer_lr_overrides")
     experts = [layer.feed_forward for layer in spec.layers if isinstance(layer.feed_forward, MoE.Config)]
@@ -172,7 +332,14 @@ def loaders(
         and (model.ep, model.cp) == (1, 1)
         and (model.dtype, model.param_dtype, model.ac_mode) == ("bf16", "bf16", "full")
         and len(experts) == len(spec.layers) == 24
-        and all(ff.num_experts == 32 and ff.router.top_k == 4 and ff.load_balance_coeff == 1e-3 for ff in experts)
+        and all(
+            ff.num_experts == 32
+            and ff.router.top_k == 4
+            and ff.load_balance_coeff is None
+            and isinstance(ff.router.aux_loss, BatchWiseLoadBalanceLoss.Config)
+            and ff.router.aux_loss.coeff == 1e-3
+            for ff in experts
+        )
         and spec.max_context_length == train.seq_len == 4096
         and train.local_batch_size == 1
         and not train.muon_include_router
@@ -439,11 +606,27 @@ def data_loaders(
             "chat_template.jinja",
             "special_tokens_map.json",
             "added_tokens.json",
+            "vocab_override.json",
         )
         if (path / name).is_file()
     )
 
     tokenizer = Processor(str(path), True)()
+    from titaninfra.recipes.action.assets import read_override
+    from titaninfra.recipes.action.protocol import check_action_tokens
+
+    override = read_override(path, model.family)
+    if override:
+        vocab = tokenizer.get_vocab()
+        if (
+            len(tokenizer) != override["size"]
+            or any(vocab.get(token) != idx for token, idx in override["ids"].items())
+            or label_vocab_size != override["output"]
+            or spec.tok_embeddings.num_embeddings != override["input"]
+        ):
+            raise ValueError("model and tokenizer disagree with the vocabulary override")
+        if override["action"]:
+            check_action_tokens(tokenizer, model.family)
     pad = tokenizer.pad_token_id
     markers = (tokenizer.bos_token_id, tokenizer.eos_token_id, pad)
     if model.family == "gpt_oss":
@@ -454,7 +637,7 @@ def data_loaders(
     if mini:
         from titaninfra.data.inkling2_tokenizer import validate_mini_tokenizer
 
-        validate_mini_tokenizer(tokenizer)
+        validate_mini_tokenizer(tokenizer, override=override)
         if spec.tok_embeddings.num_embeddings != spec.vocab_size or spec.vocab_size < len(tokenizer):
             raise ValueError("Inkling Mini embedding does not cover tokenizer IDs")
         if label_vocab_size != len(tokenizer):
@@ -504,7 +687,13 @@ def data_loaders(
             seed=train.shuffle_seed,
             shuffle=False,
             num_workers=train.num_workers,
-            prefetch=train.prefetch_factor or 2,
+            prefetch=resolve_prefetch_depth(train),
+            # Zero lets the worker derive the pipe budget from the data.
+            max_bytes=train.grain_max_bytes or 0,
+            max_pixels=train.grain_max_pixels or 0,
+            device_memory_budget=train.grain_device_memory_budget,
+            multimodal_worker_cpu_ratio=train.multimodal_worker_cpu_ratio,
+            worker_cpu_cores=train.worker_cpu_cores,
             weighted=force_weighted or any(s.data_type == "messages" for s in group),
         )
 
@@ -521,7 +710,11 @@ def data_loaders(
                 opened[a.sid] = legacy
         for a in opened.values():
             a.boundaries()
-            if a.config.data_type == "messages" and not a.tokenizer.chat_template:
+            if (
+                a.config.data_type == "messages"
+                and not a.tokenizer.chat_template
+                and not (override and override["action"])
+            ):
                 raise ValueError("missing chat template")
         cfg.pinned = tuple(a.identity for a in opened.values())
         cfg.pinned_logical = tuple(getattr(a.source, "logical", None) for a in opened.values())
@@ -596,6 +789,10 @@ def build(config, train, output, selection=None):
             # TorchTitan constructs the main LR lambda from training.steps.
             config.training.steps = (loader.main if isinstance(loader, GrainPhases) else loader).main_steps
             super().initialize(extra_states=extra_states, **kwargs)
+            if getattr(train, "vision_training", None) is not None or getattr(train, "freeze_params", None):
+                from titaninfra.engine.vision_optimizer import bind_trainable_clipping
+
+                local(self.grain_group, lambda: bind_trainable_clipping(self.optim))
 
         def _preprocess_microbatch_group(self, *args, **kwargs):
             return local(self.grain_group, super()._preprocess_microbatch_group, *args, **kwargs)
@@ -611,9 +808,20 @@ def build(config, train, output, selection=None):
     finally:
         if token is not None:
             _trainer_cp.reset(token)
+    if train.deterministic_training:
+        from titaninfra.models.inkling2_loop.model import Inkling2Mini
+
+        if isinstance(config.model, Inkling2Mini.Config):
+            from titaninfra.models.inkling2_loop.attention import bind_deterministic_flex
+
+            options = bind_deterministic_flex()
+            logging.getLogger(__name__).info(
+                "Mini deterministic training seed=%s FlexAttention=%s", train.seed, options
+            )
     apply_calibration_schedule(trainer, train)
     loader = trainer.dataloader
     trainer.grain_target = loader.target
+    trainer.grain_trim_alignment = getattr(train, "grain_trim_alignment", None)
     trainer.grain_key = loader.key if isinstance(loader, GrainPhases) else state(loader)["planner"]["key"]
     trainer.output = output
     trainer.transaction = Transaction(trainer, selection, train)
@@ -725,14 +933,27 @@ def dense_step(trainer, it, u, lr):
 
     log = group.agree(begin)
     batches = [[next(it)] for _ in range(u.gas)]
+    alignment = getattr(trainer, "grain_trim_alignment", None)
+    executed_slots = u.physical_slots
 
     def prepare():
+        nonlocal executed_slots
         if sum(int(b.routing_token_counts.sum()) for (b,) in batches) != u.rank_inputs[dp_rank]:
             raise ValueError("local input count drift")
         if sum(int(b.loss_token_counts) for (b,) in batches) != u.rank_losses[dp_rank]:
             raise ValueError("local label count drift")
+        inputs = batches
+        if alignment is not None:
+            from titaninfra.data.grain_trim import trim_microbatch_groups
+
+            inputs, stats = trim_microbatch_groups(batches, loader=dl, update=u, alignment=alignment)
+            # Every rank derives the same per-wave widths from the shared plan.
+            # The loader keeps its sealed full rows for commit and replay.
+            executed_slots = stats["executed_slots_per_rank"] * len(u.rank_inputs)
+            if not u.global_input_tokens <= executed_slots <= u.physical_slots:
+                raise ValueError("Grain executed slots disagree with the global input budget")
         return dict(
-            microbatch_groups=batches,
+            microbatch_groups=inputs,
             global_loss_token_counts=torch.tensor(u.global_loss_tokens, device=engine.device),
             global_routing_token_counts=torch.tensor([u.global_input_tokens], device=engine.device),
         )
@@ -755,6 +976,10 @@ def dense_step(trainer, it, u, lr):
     optim = engine.optim
 
     def preflight():
+        # TorchTitan queues device copies at log_async. Flush the previous
+        # window after this forward/backward, including on non-logging steps.
+        # Reuse the existing rank agreement before entering gradient clipping.
+        metrics.flush()
         engine.checkpointer.maybe_wait_for_staging()
         if optim._is_first_step_call and engine.device.type == "cuda":
             torch.cuda.synchronize(engine.device)
@@ -783,6 +1008,17 @@ def dense_step(trainer, it, u, lr):
     engine.num_completed_steps = completed + 1
 
     def accumulate():
+        # Counts are global before CP sharding. Accumulate once per update,
+        # never sum replicas or average per-step fill percentages.
+        if metrics.step_last_log == completed or not hasattr(trainer, "_grain_window"):
+            trainer._grain_window = {"steps": 0, "slots": 0, "inputs": 0, "labels": 0}
+        window = trainer._grain_window
+        window["steps"] += 1
+        window["slots"] += u.physical_slots
+        if alignment is not None:
+            window["executed_slots"] = window.get("executed_slots", 0) + executed_slots
+        window["inputs"] += u.global_input_tokens
+        window["labels"] += u.global_loss_tokens
         trainer._local_num_flops_since_last_log += result.num_flops
         return float(result.loss), dp_rank, trainer._local_num_flops_since_last_log
 
@@ -794,15 +1030,24 @@ def dense_step(trainer, it, u, lr):
     avg, maximum = loss_stats(list(zip(by_dp, u.rank_losses, strict=True)), u.global_loss_tokens)
     if log:
         extra = blocks.flush() if blocks else {}
+        window = trainer._grain_window
+        extra.update({f"grain/window_{key}": value for key, value in window.items()})
+        extra["grain/fill_ratio"] = window["inputs"] / window["slots"]
+        if alignment is not None:
+            extra["grain/executed_fill_ratio"] = window["inputs"] / window["executed_slots"]
+            extra["grain/trimmed_slots"] = window["slots"] - window["executed_slots"]
 
         def report():
-            metrics.log(
+            # loss_stats has already reduced the scalars on the host. Keep
+            # those values on CPU and let the processor stage the device norm.
+            metrics.log_async(
                 completed + 1,
-                avg,
-                maximum,
-                float(norm),
+                torch.tensor(avg, dtype=torch.float64, device="cpu"),
+                torch.tensor(maximum, dtype=torch.float64, device="cpu"),
+                norm,
                 extra_metrics={"n_tokens_seen": _tokens_seen(trainer.dataloader, u), **lr, **extra},
                 num_flops=sum(f for _, _, f in parts) / group.size,
+                trace_scalars={"global_valid_tokens": torch.tensor(u.global_loss_tokens, device="cpu")},
             )
 
         local(group, report)

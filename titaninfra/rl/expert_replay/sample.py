@@ -7,7 +7,7 @@ added field: ``routed_experts``, the decoded Task 1
 contract gives row ``i`` as the routing of input position ``i`` of
 ``prompt + completion`` with the last sampled token unrouted, so a sample of
 ``L`` tokens carries exactly ``L - 1`` rows of shape
-``(L - 1, num_hidden_layers, top_k)`` — dense layer 0 included, exactly the
+``(L - 1, num_route_layers, top_k)`` — dense layer 0 included, exactly the
 length of the packed ``input_ids = raw[:-1]`` the upstream Batcher trains on.
 The array is the artifact's fresh read-only decode: callers can never mutate
 the captured record through the sample.
@@ -34,3 +34,5 @@ class ExpertReplayTrainingSample(TrainingSample):
     """
 
     routed_experts: np.ndarray | None = None
+    response_origin: tuple[str, int] | None = None
+    """Opt-in request ID and first sampled label index after the upstream shift."""

@@ -30,7 +30,7 @@ def test_k3_dist_muon_has_layout_for_every_selected_parameter():
 
     model_config, model_spec = _k3_config_and_spec()
     assert "model_spec" in signature(_build_optimizer_config).parameters
-    train_config = make_test_train_config(optimizer_name="DistMuon")
+    train_config = make_test_train_config(data_backend="torchtitan", optimizer_name="DistMuon")
     optimizer = _build_optimizer_config(
         train_config,
         [],
@@ -64,7 +64,7 @@ def test_dist_muon_rejects_tensor_parallel_k3():
 
     model_config, model_spec = _k3_config_and_spec()
     model_config.tp = 2
-    train_config = make_test_train_config(optimizer_name="DistMuon")
+    train_config = make_test_train_config(data_backend="torchtitan", optimizer_name="DistMuon")
     with pytest.raises(ValueError, match="tensor_parallel_degree=1"):
         _build_optimizer_config(
             train_config,
@@ -78,7 +78,7 @@ def test_dist_muon_rejects_non_k3_models():
     from titaninfra.engine._pretrain_helpers import _build_optimizer_config
 
     model_config = make_test_model_config(name="qwen3/0.6B")
-    train_config = make_test_train_config(optimizer_name="DistMuon")
+    train_config = make_test_train_config(data_backend="torchtitan", optimizer_name="DistMuon")
     assert "model_spec" in signature(_build_optimizer_config).parameters
     with pytest.raises(ValueError, match="kimi_k3"):
         _build_optimizer_config(

@@ -30,7 +30,9 @@ def test_exclude_from_loading_default_no_lr_scheduler():
 def test_exclude_from_loading_custom_still_works():
     """Verify exclude from loading custom still works."""
 
-    config = make_test_train_config(exclude_from_loading=["dataloader", "lr_scheduler"])
+    config = make_test_train_config(
+        data_backend="torchtitan", exclude_from_loading=["dataloader", "lr_scheduler"]
+    )
     assert "lr_scheduler" in config.exclude_from_loading
 
 
@@ -62,6 +64,7 @@ def test_new_checkpoint_advanced_fields_custom():
     """Verify new checkpoint advanced fields custom."""
 
     config = make_test_train_config(
+        data_backend="torchtitan",
         async_checkpoint="async",
     )
     assert config.async_checkpoint == "async"
@@ -82,6 +85,7 @@ def test_config_serialization_roundtrip_with_new_fields():
     """Verify config serialization roundtrip with new fields."""
 
     config = make_test_train_config(
+        data_backend="torchtitan",
         async_checkpoint="async_with_pinned_mem",
         exclude_from_loading=["dataloader"],
     )
@@ -104,19 +108,15 @@ def test_to_hf_no_torchtitan_keys_in_output():
     except ImportError:
         pytest.skip("qwen3 model not available")
 
-    try:
-        model_config = model_registry("0.6B").model
-        adapter = Qwen3StateDictAdapter(model_config, None)
-    except Exception:
-        pytest.skip("Qwen3StateDictAdapter init requires GPU context")
+    model_config = model_registry("0.6B")
+    adapter = Qwen3StateDictAdapter(model_config, None)
 
     tt_keys = set(adapter.from_hf_map.values())
     hf_keys = set(adapter.from_hf_map.keys())
 
     fake_state_dict = {}
-    for tt_key in list(tt_keys)[:5]:
-        if tt_key and "{}" not in tt_key:
-            fake_state_dict[tt_key] = torch.zeros(1)
+    for tt_key in sorted(k for k in tt_keys if isinstance(k, str) and "{}" not in k)[:5]:
+        fake_state_dict[tt_key] = torch.zeros(1)
 
     if not fake_state_dict:
         pytest.skip("No simple TT keys available for testing")

@@ -90,6 +90,14 @@ def _pool(generators):
     return GeneratorPool(generators)
 
 
+@pytest.mark.parametrize("index", [-1, 2, True, 0.5])
+def test_pool_rejects_invalid_initial_replica(index):
+    from titaninfra.rl.services.generator_pool import GeneratorPool
+
+    with pytest.raises(ValueError, match="first_replica"):
+        GeneratorPool([_FakeGenerator("a"), _FakeGenerator("b")], first_replica=index)
+
+
 def test_pool_routes_sixteen_requests_round_robin_without_rebuilding_completions():
     async def exercise():
         generators = [_FakeGenerator("g0"), _FakeGenerator("g1")]
@@ -770,7 +778,8 @@ def test_generator_client_init_configures_session_logging_before_building_pool(
         lambda: calls.append("configure"),
     )
 
-    def fake_from_actors(actors):
+    def fake_from_actors(actors, *, first_replica):
+        assert first_replica == 0
         calls.append(("from_actors", actors))
         return sentinel_pool
 
@@ -791,3 +800,206 @@ def test_pool_names_replica_with_missing_verification(index):
     evidence[index] = None
     with pytest.raises(TypeError, match=rf"generator-{index}.*WeightVerification"):
         pool._aggregate(evidence)
+
+
+@pytest.mark.parametrize("field", ["policy_version", "weight_version", "inventory_sha256"])
+def test_full_verification_requires_identical_published_inventory(field):
+    pool = _pool([_FakeGenerator("a"), _FakeGenerator("b")])
+    valid = replace(_verification(1), inventory_sha256="a" * 64)
+    assert pool._aggregate([valid, valid]).inventory_sha256 == "a" * 64
+    bad = replace(valid, **{field: {"policy_version": 2, "weight_version": "2", "inventory_sha256": "b" * 64}[field]})
+    with pytest.raises(RuntimeError, match="generator-1"):
+        pool._aggregate([valid, bad])
+
+
+class _GatedGenerate:
+    def __init__(self, replica, starts, routes=None):
+        self.replica = replica
+        self.starts = starts
+        self.routes = routes
+
+    async def generate(self, request_id, token_ids, **kwargs):
+        gate = asyncio.get_running_loop().create_future()
+        completion = replace(_completion(request_id), routed_experts=self.routes)
+        self.starts.put_nowait((self.replica, completion, gate))
+        await gate
+        return completion
+
+
+def _capacity_pool(limit, *, first_replica=0, routes=None, via_actors=False):
+    from titaninfra.rl.services.generator_pool import GeneratorPool
+
+    starts = asyncio.Queue()
+    replicas = [_GatedGenerate(i, starts, routes) for i in range(2)]
+    if via_actors:
+        pool = GeneratorPool.from_actors(
+            [_ActorHandle(replica) for replica in replicas], first_replica=first_replica, max_inflight=limit
+        )
+    else:
+        pool = GeneratorPool(replicas, first_replica=first_replica, max_inflight=limit)
+    return pool, starts
+
+
+async def _started(starts, replica, request):
+    index, completion, gate = await asyncio.wait_for(starts.get(), timeout=1)
+    assert (index, completion.request_id) == (replica, request)
+    return completion, gate
+
+
+@pytest.mark.parametrize("via_actors", [False, True])
+def test_capacity_pool_overlapping_groups_keep_filling_the_fast_replica(via_actors):
+    import io
+
+    import numpy as np
+
+    from titaninfra.rl.expert_replay import RoutedExpertsArtifact
+
+    stream = io.BytesIO()
+    np.save(stream, np.zeros((2, 1, 1), dtype=np.uint8), allow_pickle=False)
+    routes = RoutedExpertsArtifact(stream.getvalue(), (2, 1, 1), "uint8")
+
+    async def exercise():
+        pool, starts = _capacity_pool(2, routes=routes, via_actors=via_actors)
+        group_a = [asyncio.create_task(pool.generate(f"batch-a-{i}-turn-0", (1,))) for i in range(2)]
+        _, slow = await _started(starts, 0, "batch-a-0-turn-0")
+        fast, available = await _started(starts, 1, "batch-a-1-turn-0")
+        group_b = [asyncio.create_task(pool.generate(f"batch-b-{i}-turn-0", (1,))) for i in range(3)]
+        for i, request in enumerate(group_b):
+            available.set_result(None)
+            selected, available = await _started(starts, 1, f"batch-b-{i}-turn-0")
+            assert not request.done()
+            assert not slow.done()
+        available.set_result(None)
+        assert await group_b[-1] is selected
+        assert selected.routed_experts is routes
+        assert await group_a[1] is fast
+        slow.set_result(None)
+        await asyncio.gather(*group_a, *group_b)
+
+    asyncio.run(exercise())
+
+
+def test_capacity_pool_honors_sticky_waiters_without_blocking_an_idle_replica():
+    async def exercise():
+        pool, starts = _capacity_pool(2)
+        first = asyncio.create_task(pool.generate("sticky-turn-0", (1,)))
+        _, initial = await _started(starts, 0, "sticky-turn-0")
+        initial.set_result(None)
+        await first
+
+        occupied = asyncio.create_task(pool.generate("sticky-turn-1", (1,)))
+        _, gate = await _started(starts, 0, "sticky-turn-1")
+        blocked = asyncio.create_task(pool.generate("sticky-summary-0", (1,)))
+        independent = asyncio.create_task(pool.generate("new-turn-0", (1,)))
+        _, other = await _started(starts, 1, "new-turn-0")
+        assert not blocked.done()
+        other.set_result(None)
+        await independent
+        assert starts.empty()
+        gate.set_result(None)
+        _, sticky = await _started(starts, 0, "sticky-summary-0")
+        sticky.set_result(None)
+        await asyncio.gather(occupied, blocked)
+        pool.release_session("sticky-turn-0")
+        assert pool.active_session_leases == ("new",)
+
+    asyncio.run(exercise())
+
+
+def test_capacity_pool_waiting_first_turns_claim_the_same_lease_after_wakeup():
+    async def exercise():
+        pool, starts = _capacity_pool(2)
+        blocker_zero = asyncio.create_task(pool.generate("block-zero-turn-0", (1,)))
+        _, zero = await _started(starts, 0, "block-zero-turn-0")
+        blocker_one = asyncio.create_task(pool.generate("block-one-turn-0", (1,)))
+        _, one = await _started(starts, 1, "block-one-turn-0")
+        same = [asyncio.create_task(pool.generate(f"same-turn-{i}", (1,))) for i in range(2)]
+        await asyncio.sleep(0)
+        assert "same" not in pool.active_session_leases
+        one.set_result(None)
+        _, first = await _started(starts, 1, "same-turn-0")
+        zero.set_result(None)
+        await blocker_zero
+        assert starts.empty() and not same[1].done()
+        first.set_result(None)
+        _, second = await _started(starts, 1, "same-turn-1")
+        second.set_result(None)
+        await asyncio.gather(blocker_one, *same)
+
+    asyncio.run(exercise())
+
+
+def test_capacity_pool_returns_global_credit_after_error_and_cancellation():
+    async def exercise():
+        pool, starts = _capacity_pool(3, first_replica=1)
+        active = [asyncio.create_task(pool.generate(f"active-{i}", (1,))) for i in range(3)]
+        _, first = await _started(starts, 1, "active-0")
+        _, second = await _started(starts, 0, "active-1")
+        _, third = await _started(starts, 1, "active-2")
+        waiting = asyncio.create_task(pool.generate("cancel-before-reserve", (1,)))
+        successor = asyncio.create_task(pool.generate("successor", (1,)))
+        await asyncio.sleep(0)
+        assert starts.empty()
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        assert "cancel-before-reserve" not in pool.active_session_leases
+
+        active[1].cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await active[1]
+        assert second.cancelled()
+        _, next_gate = await _started(starts, 0, "successor")
+        failure = RuntimeError("generator failed")
+        first.set_exception(failure)
+        with pytest.raises(RuntimeError) as error:
+            await active[0]
+        assert error.value is failure
+
+        followup = asyncio.create_task(pool.generate("active-0-turn-1", (1,)))
+        _, same_gpu = await _started(starts, 1, "active-0-turn-1")
+        for gate in (third, next_gate, same_gpu):
+            gate.set_result(None)
+        await asyncio.gather(active[2], successor, followup)
+
+    asyncio.run(exercise())
+
+
+def test_pool_without_capacity_limit_remains_unbounded_round_robin():
+    async def exercise():
+        pool, starts = _capacity_pool(None, first_replica=1)
+        pending = [asyncio.create_task(pool.generate(f"request-{i}", (1,))) for i in range(5)]
+        admitted = [await _started(starts, (i + 1) % 2, f"request-{i}") for i in range(5)]
+        for _, gate in admitted:
+            gate.set_result(None)
+        completed = await asyncio.gather(*pending)
+        assert all(response is original for response, (original, _) in zip(completed, admitted, strict=True))
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("limit", [True, 0, -1, 1.5, "2"])
+def test_pool_rejects_invalid_capacity(limit):
+    from titaninfra.rl.services.generator_pool import GeneratorPool
+
+    with pytest.raises(ValueError, match="max_inflight"):
+        GeneratorPool([_FakeGenerator("g")], max_inflight=limit)
+
+
+def test_capacity_pool_prefers_less_loaded_replica_even_when_cursor_has_room():
+    async def exercise():
+        pool, starts = _capacity_pool(4)
+        slow = asyncio.create_task(pool.generate("slow", (1,)))
+        _, slow_gate = await _started(starts, 0, "slow")
+        fast = asyncio.create_task(pool.generate("fast", (1,)))
+        _, fast_gate = await _started(starts, 1, "fast")
+        fast_gate.set_result(None)
+        await fast
+        # Round-robin cursor points at replica 0, which still has one credit.
+        next_task = asyncio.create_task(pool.generate("next", (1,)))
+        _, next_gate = await _started(starts, 1, "next")
+        slow_gate.set_result(None)
+        next_gate.set_result(None)
+        await asyncio.gather(slow, next_task)
+
+    asyncio.run(exercise())

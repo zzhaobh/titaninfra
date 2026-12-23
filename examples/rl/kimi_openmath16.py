@@ -65,7 +65,7 @@ DEFAULT_MAX_MODEL_LEN = 8192
 # the 1e-7 cosine tail under-captures updates in bf16.
 DEFAULT_MIN_LR_RATIO = 1.0
 DEFAULT_LR = 1e-5
-DEFAULT_ROLLOUT_TIMEOUT_SECONDS = 600.0
+DEFAULT_ROLLOUT_TIMEOUT_SECONDS = None
 
 
 def _strict_positive_int(name: str, value: int) -> int:
@@ -104,10 +104,12 @@ def _validate_lr(value: float) -> float:
     return lr
 
 
-def _validate_rollout_timeout(value: float) -> float:
+def _validate_rollout_timeout(value: float | None) -> float | None:
+    if value is None:
+        return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(
-            f"rollout_timeout_seconds must be a number, got {value!r}"
+            f"rollout_timeout_seconds must be a number or None, got {value!r}"
         )
     timeout = float(value)
     if not math.isfinite(timeout) or timeout <= 0:
@@ -163,7 +165,7 @@ def make_kimi_openmath16_config(
     lr: float = DEFAULT_LR,
     num_prompts_per_step: int | None = None,
     max_concurrent_rollout_groups: int = 2,
-    rollout_timeout_seconds: float = DEFAULT_ROLLOUT_TIMEOUT_SECONDS,
+    rollout_timeout_seconds: float | None = DEFAULT_ROLLOUT_TIMEOUT_SECONDS,
     num_loss_chunks: int = 8,
     fixed_batch: bool = False,
     held_out_evaluation: bool = False,
@@ -310,6 +312,24 @@ def make_kimi_openmath16_config(
         # relies on silently drawing replacement prompts from another batch.
         dataset_kwargs=train_dataset_kwargs,
     )
+    # The rollout owns the sampling point; the generator's sampling fields
+    # are derived from it, so the server samples exactly the distribution
+    # the trainer scores.
+    rollout = base.rollout.model_copy(
+        update={
+            "max_prompt_tokens": max_prompt_tokens,
+            "max_response_tokens": max_response_tokens,
+        }
+    )
+    generator = rollout.apply_to_generator(
+        base.generator.model_copy(
+            update={
+                "max_model_len": max_model_len,
+                "request_timeout_seconds": rollout_timeout_seconds,
+                "enable_sleep_mode": colocate_generators,
+            }
+        )
+    )
     return RLConfig(
         model=base.model.model_copy(update={"ep": trainer_gpus}),
         train=base.train.model_copy(
@@ -329,12 +349,7 @@ def make_kimi_openmath16_config(
         ),
         environment=environment,
         rubric=FunctionRubricConfig(fn=BOXED_REWARD_PATH),
-        rollout=base.rollout.model_copy(
-            update={
-                "max_prompt_tokens": max_prompt_tokens,
-                "max_response_tokens": max_response_tokens,
-            }
-        ),
+        rollout=rollout,
         resources=base.resources.model_copy(
             update={
                 "trainer_gpus": trainer_gpus,
@@ -347,14 +362,7 @@ def make_kimi_openmath16_config(
                 "max_concurrent_rollout_groups": max_concurrent_rollout_groups,
             }
         ),
-        generator=base.generator.model_copy(
-            update={
-                "max_tokens": max_response_tokens,
-                "max_model_len": max_model_len,
-                "request_timeout_seconds": rollout_timeout_seconds,
-                "enable_sleep_mode": colocate_generators,
-            }
-        ),
+        generator=generator,
         weights=base.weights,
         schedule=base.schedule.model_copy(
             update={

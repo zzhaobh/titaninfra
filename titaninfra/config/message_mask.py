@@ -2,7 +2,7 @@
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer
 
 
 class MessageMaskConfig(BaseModel):
@@ -10,6 +10,17 @@ class MessageMaskConfig(BaseModel):
 
     history_scope: Literal["all_assistant", "last_user_turn", "last_assistant"] = "all_assistant"
     type_overrides: dict[str, float] = Field(default_factory=dict)
+    supervise_only: list[Literal["action", "text", "thinking", "tool_use"]] | None = Field(
+        default=None, min_length=1
+    )
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        # Existing replay identities must stay byte-for-byte stable.
+        data = handler(self)
+        if self.supervise_only is None:
+            data.pop("supervise_only", None)
+        return data
 
     @field_validator("type_overrides")
     @classmethod
@@ -18,7 +29,7 @@ class MessageMaskConfig(BaseModel):
             if kind in {"image", "tool_result", "history_summary"}:
                 if weight != 0:
                     raise ValueError(f"{kind} is external input and requires weight 0")
-            elif kind not in {"text", "thinking", "tool_use"}:
+            elif kind not in {"text", "action", "thinking", "tool_use"}:
                 raise ValueError(f"unknown message block type: {kind}")
             elif weight < 0:
                 raise ValueError(f"{kind} weight must be non-negative")

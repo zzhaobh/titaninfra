@@ -85,6 +85,7 @@ def fault(group, logging, staging):
 
     def forward(**kwargs):
         dist.barrier()
+        calls.append("forward_backward")
         return NS(loss=torch.tensor(0.5), num_flops=1)
 
     batch = NS(
@@ -92,7 +93,7 @@ def fault(group, logging, staging):
         loss_token_counts=torch.tensor(1),
         routing_token_counts=torch.tensor([1]),
     )
-    u = NS(step=0, gas=1, global_input_tokens=2, global_loss_tokens=2, rank_losses=(1, 1))
+    u = NS(step=0, gas=1, global_input_tokens=2, global_loss_tokens=2, rank_inputs=(1, 1), rank_losses=(1, 1))
     dl = NS(group=group, prepare_step=lambda: u, index=0, batches=[batch], commit=lambda x: pytest.fail("commit"))
     engine = NS(
         num_completed_steps=0,
@@ -113,14 +114,19 @@ def fault(group, logging, staging):
         ),
     )
     metrics = NS(
-        should_log=lambda s: logging, step_last_log=0, reset=lambda: None, log=lambda *a, **k: pytest.fail("log")
+        should_log=lambda s: logging,
+        step_last_log=0,
+        reset=lambda: None,
+        flush=lambda: calls.append("flush"),
+        log_async=lambda *args, **kwargs: pytest.fail("queued metrics for a failed optimizer update"),
     )
     trainer = NS(engine=engine, dataloader=dl, metrics_processor=metrics, _local_num_flops_since_last_log=0)
     with pytest.raises(ValueError, match="bad staging" if staging else "bad optimizer"):
         grain.update(trainer, grain.dense_step, iter([batch]))
     with pytest.raises(RuntimeError, match="failed attempt"):
         grain.update(trainer, grain.dense_step, iter([batch]))
-    assert calls == (["wait"] if staging else ["wait", "clip", 1]) and dl.index == 0
+    assert calls == ["forward_backward", "flush", "wait"] + ([] if staging else ["clip", 1])
+    assert dl.index == 0
     dist.barrier()
 
 

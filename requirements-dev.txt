@@ -10,15 +10,17 @@ pytest-cov>=4.0
 pytest-xdist>=3.5
 
 # Multimodal data and dataset conversion
-pylance>=0.20.0
+lance
 datasets>=2.14.0
 
 # Deterministic language identification for the IF instruction verifier
 langdetect>=0.1.9
 
 # Optional SFT renderer and Harmony oracles (importorskip-guarded)
-# GPT-OSS wire oracle: oss-harmony exports the same import with different headers.
-renderers==0.2.0
+# renderers 0.3.0 matches TorchTitan's runtime pin; the GPT-OSS 0.2.0 oracle
+# intentionally skips unless run in its own isolated environment.
+# oss-harmony exports the same import with different headers.
+renderers==0.3.0
 openai-harmony==0.0.8
 
 # Packaging, formatting, linting, typing, and pre-commit checks

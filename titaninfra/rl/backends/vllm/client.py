@@ -1,7 +1,7 @@
-"""Narrow async client for the native vLLM 0.33.1 token-in/token-out API.
+"""Narrow async client for the native vLLM 0.35.0 token-in/token-out API.
 
 Targets ``POST /inference/v1/generate`` (``output_mode="tokens"``) served by a
-scale-out generate server. Verified against vLLM 0.33.1
+scale-out generate server. The original text schema was verified against vLLM 0.33.1
 ``vllm/entrypoints/scale_out/token_in_token_out/protocol.py``:
 
 * request: ``request_id``, ``token_ids``, ``sampling_params``,
@@ -39,7 +39,7 @@ layer's ``generate-tokens-`` prefix (observed on the real server);
 ``Completion.request_id`` always keeps the caller-supplied id.
 
 Cancelling the asyncio task awaiting ``generate`` closes the active HTTP
-connection and sends the vLLM 0.33 scale-out request-abort call by request id.
+connection and sends the vLLM scale-out request-abort call by request id.
 
 Logprob caveat: the server clamps NaN/-inf logprobs to a ``-9999.0``
 sentinel, which the client rejects as "logprob unavailable" instead of
@@ -53,10 +53,14 @@ import hashlib
 import json
 import logging
 import math
+import re
 from collections.abc import Callable, Mapping, Sequence
+from time import monotonic_ns
 from typing import Any, Protocol, runtime_checkable
+from uuid import uuid4
 
 from titaninfra.rl.expert_replay import ExpertReplayConfig, decode_routed_experts
+from titaninfra.rl.repetition import valid_finish
 from titaninfra.rl.types import Completion
 
 from .config import VLLMConfig
@@ -78,6 +82,7 @@ _SEED_MASK = (1 << 31) - 1
 # The scale-out generate serving may echo the request id verbatim or with its
 # internal "generate-tokens-" prefix; both are accepted, anything else is not.
 _REQUEST_ID_ECHO_PREFIX = "generate-tokens-"
+_TRAINING_IMAGE_REQUEST = re.compile(r"g[1-9][0-9]*-[0-9]+-(?:[0-9]+-[1-9][0-9]*|s[0-9]+)-turn-0")
 
 
 def _derive_request_seed(seed: int, request_id: str) -> int:
@@ -98,6 +103,36 @@ def _derive_request_seed(seed: int, request_id: str) -> int:
 
 def _accepted_request_id_echoes(request_id: str) -> tuple[str, str]:
     return (request_id, f"{_REQUEST_ID_ECHO_PREFIX}{request_id}")
+
+
+def _normalized_placeholders(placeholders: Any) -> Any:
+    """Drop an unset ``is_embed`` from the server's placeholder ranges.
+
+    vLLM 0.35 serializes each placeholder range through a Pydantic model
+    whose ``is_embed`` field defaults to ``None``, and ``model_dump()``
+    keeps the key, so the wire carries ``{"offset": .., "length": ..,
+    "is_embed": null}``. The key carries no information when it is unset,
+    so it is dropped before the comparison. A populated ``is_embed`` mask
+    stays, so a real change in which tokens receive embeddings still fails.
+    """
+    if not isinstance(placeholders, dict):
+        return placeholders
+    normalized: dict[str, Any] = {}
+    for modality, entries in placeholders.items():
+        if not isinstance(entries, list):
+            normalized[modality] = entries
+            continue
+        normalized[modality] = [
+            {
+                key: value
+                for key, value in entry.items()
+                if not (key == 'is_embed' and value is None)
+            }
+            if isinstance(entry, dict)
+            else entry
+            for entry in entries
+        ]
+    return normalized
 
 DetokenizeFn = Callable[[Sequence[int]], str]
 
@@ -150,16 +185,30 @@ class VLLMGenerateClient:
         detokenize: DetokenizeFn | None = None,
         parse_completion: ParseCompletionFn | None = None,
         expert_replay: ExpertReplayConfig | None = None,
+        *,
+        request_namespace: str | None = None,
     ):
+        if config.inkling2_r3_cache_isolation and (expert_replay is None or not expert_replay.enabled):
+            raise ValueError("generator.inkling2_r3_cache_isolation requires expert replay")
         self._config = config
+        if request_namespace is not None and (not isinstance(request_namespace, str) or not request_namespace.strip()):
+            raise ValueError("request_namespace must be a nonempty string when set")
+        self._request_namespace = request_namespace
         self._transport = (
             transport
             if transport is not None
             else UrllibTransport(config.base_url, config.request_timeout_seconds)
         )
+        self._abort_transport = (
+            self._transport
+            if transport is not None or config.request_timeout_seconds is not None
+            else UrllibTransport(config.base_url, config.abort_timeout_seconds)
+        )
         self._detokenize = detokenize
         self._parse_completion = parse_completion
         self._expert_replay = expert_replay
+        self._image_receipt_limit: int | None = None
+        self._image_receipts_attempted = 0
 
     async def generate(
         self,
@@ -184,22 +233,44 @@ class VLLMGenerateClient:
                 f"max_tokens must be an integer >= 1 or None, got {max_tokens!r}"
             )
         prompt_ids = self._validate_prompt_token_ids(token_ids)
+        isolate_cache = self._config.inkling2_r3_cache_isolation and cache_salt is None
+        if isolate_cache:
+            # Retried calls may reuse a request ID while previous KV pages remain.
+            cache_salt = f"inkling2-r3:{uuid4().hex}"
         payload = self._build_payload(request_id, prompt_ids, max_tokens, cache_salt=cache_salt, images=images)
+        # Only the transport identity changes across attempts. Sampling and
+        # every downstream receipt continue to use the logical request ID.
+        # A late cancellation can otherwise drop a newer dispatch of the same
+        # logical slot. The public sampling identity must remain reproducible.
+        wire_id = (
+            f"{self._request_namespace}.{uuid4().hex}.{request_id}"
+            if self._request_namespace is not None
+            else request_id
+        )
+        payload["request_id"] = wire_id
 
         aborted = False
 
         async def abort_request():
             nonlocal aborted
             aborted = True
-            await self._transport.request(
-                "POST", "/inference/v1/abort_requests", json_body={"request_ids": [request_id]}
+            # Native vLLM registers the server-prefixed external ID.
+            abort_id = f"{_REQUEST_ID_ECHO_PREFIX}{wire_id}"
+            response = await self._abort_transport.request(
+                "POST", "/inference/v1/abort_requests", json_body={"request_ids": [abort_id]}
             )
+            raise_for_status(response)
+            raise_for_api_error(decode_json(response))
 
+        # Time this transport attempt through the complete response body.
+        # Pool admission and local token/message parsing are outside it.
+        request_started_ns = monotonic_ns()
         request = asyncio.create_task(
             self._transport.request("POST", _GENERATE_PATH, json_body=payload)
         )
         try:
             response = await request
+            wall_time_ms = (monotonic_ns() - request_started_ns) / 1_000_000
         except asyncio.CancelledError:
             request.cancel()
             request.add_done_callback(_consume_task_exception)
@@ -218,13 +289,45 @@ class VLLMGenerateClient:
         raise_for_status(response)
         body = decode_json(response)
         raise_for_api_error(body)
-        parsed = self._parse_choice(request_id, body, len(prompt_ids))
+        parsed = self._parse_choice(wire_id, body, len(prompt_ids))
+        cached_tokens = None
+        if isolate_cache:
+            usage = body.get("usage")
+            details = usage.get("prompt_tokens_details") if isinstance(usage, dict) else None
+            cached_tokens = details.get("cached_tokens") if isinstance(details, dict) else None
+            if type(cached_tokens) is not int or cached_tokens != 0:
+                raise VLLMResponseError(
+                    f"request {request_id!r}: expected native cached_tokens=0 for isolated Mini R3; "
+                    f"got {cached_tokens!r}"
+                )
+        elif cache_salt is not None:
+            cached_tokens = _cached_tokens(body)
         if images:
             from titaninfra.rl.vision import server_ranges
 
             ranges = server_ranges(prompt_ids, images)
-            if body.get('prompt_token_ids') != prompt_ids or body.get('mm_placeholders') != {'image': ranges}:
-                raise ValueError('vLLM expanded image prompt mismatch; check content_parts support and tokenizer')
+            placeholders = _normalized_placeholders(body.get("mm_placeholders"))
+            echo = body.get("prompt_token_ids")
+            # JSON numbers compare equal to booleans in Python. A mask must
+            # contain real booleans, and offsets and token IDs must be integers.
+            if (
+                echo != prompt_ids
+                or not all(type(token) is int for token in echo)
+                or placeholders != {"image": ranges}
+                or any(
+                    type(span["offset"]) is not int
+                    or type(span["length"]) is not int
+                    or any(type(flag) is not bool for flag in span.get("is_embed", ()))
+                    for span in placeholders["image"]
+                )
+            ):
+                raise ValueError(
+                    "vLLM expanded image prompt mismatch; check content_parts support and tokenizer "
+                    f"(sent_len={len(prompt_ids)}, "
+                    f"echo_len={len(echo) if isinstance(echo, list) else None}, "
+                    f"mm_placeholders={body.get('mm_placeholders')!r}, "
+                    f'expected={{"image": {ranges!r}}}'
+                )
         constraint = payload["sampling_params"].get("structured_outputs")
         if constraint is not None and _LOGGER.isEnabledFor(logging.DEBUG):
             kind = next(k for k in ("json", "regex", "choice", "grammar") if k in constraint)
@@ -240,19 +343,83 @@ class VLLMGenerateClient:
         message = self._build_message(
             parsed, detokenize=detokenize, parse_completion=parse_completion
         )
-        return Completion(
+        completion = Completion(
             token_ids=tuple(parsed["token_ids"]),
             behavior_logprobs=tuple(parsed["behavior_logprobs"]),
             message=message,
             finish_reason=parsed["finish_reason"],
             policy_version=self._config.policy_version,
             request_id=request_id,
+            wall_time_ms=wall_time_ms,
             stop_reason=parsed["stop_reason"],
             routed_experts=parsed["routed_experts"],
             weight_version_spans=parsed["weight_version_spans"],
             cache_salt=payload.get("cache_salt") if cache_salt is not None else None,
-            cached_tokens=_cached_tokens(body) if cache_salt is not None else None,
+            cached_tokens=cached_tokens,
+            sampling_seed=payload["sampling_params"].get("seed"),
         )
+
+        if images and completion.policy_version == 0 and _TRAINING_IMAGE_REQUEST.fullmatch(request_id):
+            self._record_image_protocol(completion, images, echo, placeholders, payload["sampling_params"])
+        return completion
+
+    @staticmethod
+    def _image_protocol_limit(journal) -> int:
+        # Live acceptance writes its launch receipt before training. Other runs
+        # retain the single diagnostic sample, including other Kimi workloads.
+        root = getattr(journal, "root", None)
+        if root is None or not (root / "launch-identity.json").is_file():
+            return 1
+        try:
+            config = json.loads((root / "resolved_config.json").read_text())
+            if config["environment"]["dataset"] != "titaninfra.rl.datasets.geometry3k:tasks":
+                return 1
+            algorithm, schedule = config["algorithm"], config["schedule"]
+            prompts = algorithm["num_prompts_per_step"]
+            siblings = algorithm["group_size"]
+            empty = schedule["max_consecutive_empty_steps"]
+            if all(type(value) is int and value > 0 for value in (prompts, siblings, empty)):
+                return prompts * siblings * (empty + 1)
+        except (KeyError, OSError, TypeError, ValueError):
+            _LOGGER.warning("could not read the live image protocol budget")
+        return 1
+
+    def _record_image_protocol(self, completion, images, echo, placeholders, sampling):
+        if images[0].family != "kimi_vl" or (
+            self._image_receipt_limit is not None and self._image_receipts_attempted >= self._image_receipt_limit
+        ):
+            return
+        from titaninfra.monitoring.resources import current_observation
+
+        journal, _ = current_observation()
+        if journal is None or journal.role != "generator" or journal.closed:
+            return
+        if self._image_receipt_limit is None:
+            self._image_receipt_limit = self._image_protocol_limit(journal)
+        self._image_receipts_attempted += 1
+        keys = ("temperature", "top_p", "top_k", "max_tokens", "logprobs", "detokenize", "stop_token_ids")
+        stop_reason = completion.stop_reason
+        if isinstance(stop_reason, str):
+            stop_reason = {"sha256": hashlib.sha256(stop_reason.encode()).hexdigest()}
+        try:
+            journal.safe_emit(
+                {
+                    "event": "vllm_image_protocol",
+                    "request_id": completion.request_id,
+                    "policy_version": completion.policy_version,
+                    "sampling_seed": completion.sampling_seed,
+                    "sampling_params": {key: sampling[key] for key in keys if key in sampling},
+                    "image_sha256": [image.digest for image in images],
+                    "prompt_token_ids": echo,
+                    "mm_placeholders": placeholders,
+                    "completion_token_ids": list(completion.token_ids),
+                    "behavior_logprobs": list(completion.behavior_logprobs),
+                    "finish_reason": completion.finish_reason,
+                    "stop_reason": stop_reason,
+                }
+            )
+        except Exception:
+            _LOGGER.warning("could not record vLLM image protocol receipt for %s", completion.request_id)
 
     def _build_message(
         self,
@@ -382,6 +549,8 @@ class VLLMGenerateClient:
             # The tokens level never returns text; skip server detokenize.
             "detokenize": False,
         }
+        if config.repetition_detection is not None:
+            sampling_params["repetition_detection"] = config.repetition_detection.sampling_params()
         # Extra stop token ids (e.g. Kimi's <|im_end|>=163586, which the server
         # generation_config does not list; it only knows EOS=163585). Sent only
         # when configured, to keep the default wire payload minimal.
@@ -456,6 +625,10 @@ class VLLMGenerateClient:
                 f"finish_reason must be a string, got {finish_reason!r}"
             )
         stop_reason = self._parse_stop_reason(choice.get("stop_reason"))
+        if not valid_finish(finish_reason, stop_reason, self._config.repetition_detection):
+            raise VLLMResponseError(
+                f"request {request_id!r}: invalid finish_reason={finish_reason!r}, stop_reason={stop_reason!r}"
+            )
         self._check_stop_token_retention(token_ids, finish_reason, stop_reason)
         routed_experts = self._parse_routed_experts(choice, prompt_len, len(token_ids))
         return {
@@ -572,7 +745,7 @@ class VLLMGenerateClient:
                 raise VLLMResponseError(
                     f"logprobs.content[{index}] must be an object, got {entry!r}"
                 )
-            if entry.get("token_id") != token_ids[index]:
+            if type(entry.get("token_id")) is not int or entry["token_id"] != token_ids[index]:
                 raise VLLMResponseError(
                     f"logprobs.content[{index}].token_id mismatch: expected "
                     f"{token_ids[index]}, got {entry.get('token_id')!r}"

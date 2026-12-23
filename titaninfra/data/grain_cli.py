@@ -21,7 +21,12 @@ def _parser():
         cmd.add_argument("--stream-id")
         cmd.add_argument("--name", help="dataset label")
         cmd.add_argument("--tokenization", help="tokenizer name (label only)")
-        cmd.add_argument("--max-bytes", type=int, default=grain_records._DEFAULT_BYTES, help="per source window")
+        cmd.add_argument(
+            "--max-bytes",
+            type=int,
+            default=grain_records._DEFAULT_BYTES,
+            help="raw read cap per record window (positive; the Grain training pipe budget is separate)",
+        )
         if name == "read":
             cmd.add_argument("--preview-chars", type=int, help="limit each text value to N characters and redact media")
             cmd.add_argument("--start", type=int, default=0, help="zero-based ordinal")
@@ -106,6 +111,8 @@ def _run(args):
     source = dict(split=args.split, stream_id=args.stream_id, media_root=args.media_root)
     tokenization = None if args.tokenization is None else {"name": args.tokenization}
     source.update(grain_bundle.labels(args.name, tokenization))
+    # The CLI reads records without a training pipe budget; Records.take
+    # requires a strict positive raw byte cap, so zero is not an auto value.
     if args.max_bytes <= 0:
         raise ValueError("expected positive --max-bytes")
     if args.command == "read":

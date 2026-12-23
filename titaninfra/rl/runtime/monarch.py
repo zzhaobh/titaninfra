@@ -73,10 +73,13 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import dataclasses
+import hashlib
 import importlib
+import json
 import logging
 import threading
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -88,9 +91,12 @@ from titaninfra.rl.config import (
     FunctionRubricConfig,
     MessageEnvironmentConfig,
     PipelinedConfig,
+    RendererConfig,
     RLConfig,
     ScheduleMode,
+    SyncConfig,
     VLLMConfig,
+    _reject_unverified_rl_image_budget,
 )
 from titaninfra.rl.diagnostics.train_metrics import combine_rank_metrics
 from titaninfra.rl.expert_replay import ExpertReplayConfig
@@ -102,8 +108,14 @@ from titaninfra.rl.rubrics.composed import (
     ResolvedRewardTerm,
 )
 from titaninfra.rl.scheduling.async_controller import AsyncController
-from titaninfra.rl.scheduling.controller import ControllerStateError, SyncController
+from titaninfra.rl.scheduling.controller import (
+    ControllerStateError,
+    StepResult,
+    SyncController,
+    _validate_evaluation_samples,
+)
 from titaninfra.rl.scheduling.pipelined import PipelinedController
+from titaninfra.rl.task_pair import TaskPairBinding, bind_task_pair
 from titaninfra.rl.types import Sample
 
 __all__ = [
@@ -251,8 +263,14 @@ bounded by the real remaining budget.
 """
 
 
-_MESH_STOP_TIMEOUT_SECONDS = 20.0
-"""Bound driver waits below Monarch's 30-second proc shutdown watchdog."""
+_MIN_VLLM_READINESS_TIMEOUT_SECONDS = 600.0
+"""Floor for the spawned vLLM server readiness budget.
+
+The inner wait never drops below the historical 600-second default, and it
+grows with the recipe's own startup budget when that budget is larger (a cold
+FlashInfer MoE JIT build on a fresh node needs several minutes before the
+server answers its readiness probe).
+"""
 
 
 async def _await_with_deadline(awaitable: Awaitable[Any], deadline: float | None) -> Any:
@@ -295,12 +313,10 @@ async def stop_meshes(
     ``(mesh, exception)`` pairs are returned for the caller to log — never
     raised — because teardown must not mask an earlier error.
 
-    Independent stops share the remaining budget, capped below Monarch's
-    proc watchdog. Even an exhausted deadline permits one loop turn to
-    dispatch each cleanup request.
+    Independent stops share the original resources.shutdown_timeout_seconds
+    deadline. Even an exhausted deadline permits one loop turn to dispatch
+    each cleanup request. Monarch tracks idle progress independently.
     """
-    if deadline is not None:
-        deadline = min(deadline, asyncio.get_running_loop().time() + _MESH_STOP_TIMEOUT_SECONDS)
 
     async def stop_one(mesh):
         try:
@@ -329,6 +345,119 @@ def _require_ckpt_path(hf_ckpt_path: str | None) -> str:
     return hf_ckpt_path
 
 
+def _bound_checkpoint_step(config: RLConfig, digest: str | None) -> int:
+    """Verify the chosen input once on the host, before allocating trainer or serving GPUs."""
+    from titaninfra.rl.checkpoint_integrity import (
+        CheckpointIntegrityError,
+        bound_resume_location,
+        copy_bound_checkpoint,
+        latest_checkpoint_step,
+        preflight_checkpoint,
+    )
+
+    train = config.train
+    target = Path(train.dump_folder) / train.ckpt_subdir
+    source, explicit_step = bound_resume_location(Path(train.resume_from)) if train.resume_from else (target, None)
+    in_place = source.resolve() == target.resolve()
+    binding = {"task_pair_digest": digest, "hash_workers": config.resources.checkpoint_hash_workers}
+    if getattr(config, "mtp", None) is not None:
+        from titaninfra.rl.inkling2_draft import draft_recipe_sha256
+
+        binding["draft_recipe_sha256"] = draft_recipe_sha256(config.mtp)
+    step = preflight_checkpoint(source, require_checkpoint=bool(train.resume_from), step=explicit_step, **binding)
+    if step is None:
+        return 0
+    if train.exclude_from_loading:
+        raise CheckpointIntegrityError("train.exclude_from_loading is incompatible with bound checkpoint resume")
+    if in_place:
+        newest = latest_checkpoint_step(target)
+        if newest != step:
+            raise CheckpointIntegrityError(
+                f"recovering step-{step} when the root's highest step is {newest} requires a fresh checkpoint root"
+            )
+    else:
+        if latest_checkpoint_step(target) is not None:
+            raise CheckpointIntegrityError("resume destination already contains another checkpoint history")
+        copy_bound_checkpoint(source, target, step, **binding)
+    return step
+
+
+async def _record_restored_policy(
+    root: Path | None,
+    state: Mapping[str, Any],
+    receipt: Any,
+    proof: Any,
+    replica_count: int,
+    *,
+    probe: Callable[[int], Awaitable[Any]],
+) -> None:
+    """Reconcile a fresh publication with the saved policy before allowing rollouts."""
+    version = state["policy_version"]
+    replicas = proof.replicas if replica_count > 1 else (proof,)
+    previous_digest = state["weight_verification"].get("inventory_sha256")
+    if (
+        receipt.policy_version != version
+        or receipt.weight_version != str(version)
+        or receipt.num_generators != replica_count
+        or len(replicas) != replica_count
+        or not proof.inventory_sha256
+        or (previous_digest is not None and previous_digest != proof.inventory_sha256)
+    ):
+        raise ValueError("restored publication does not match the checkpoint or generator count")
+    rows = []
+    for index, row in enumerate(replicas):
+        if (
+            (replica_count > 1 and row.generator_index != index)
+            or row.policy_version != version
+            or row.weight_version != str(version)
+            or row.previous_policy_version != 0
+            or row.verification_mode != "full"
+            or row.last_full_verified_version != version
+            or row.inventory_sha256 != proof.inventory_sha256
+            or not row.checksum_count == row.total_tensor_count > 0
+            or row.changed + row.unchanged != row.checksum_count
+        ):
+            raise ValueError(f"restored replica {index} did not verify the complete policy")
+        rows.append({
+            "generator_index": index,
+            "weight_version": row.weight_version,
+            "previous_policy_version": row.previous_policy_version,
+            "verification_mode": row.verification_mode,
+            "checksum_count": row.checksum_count,
+            "changed": row.changed,
+            "inventory_sha256": row.inventory_sha256,
+        })
+    # A restored weight inventory alone cannot attest that each fresh
+    # serving process can decode with the checkpoint before training resumes.
+    response = await probe(version)
+    probes = response if isinstance(response, tuple) else (response,)
+    if len(probes) != replica_count:
+        raise ValueError("missing restored replica probes")
+    for row, item in zip(rows, probes, strict=True):
+        if (
+            item is None
+            or item.policy_version != version
+            or not item.token_ids
+            or not item.request_id.startswith(f"rl-probe-v{version}-")
+        ):
+            raise ValueError(f"invalid restored probe from replica {row['generator_index']}")
+        row["probe"] = {
+            "request_id": item.request_id,
+            "policy_version": item.policy_version,
+            "token_ids": list(item.token_ids),
+        }
+    if root is not None:
+        result = {key: state[key] for key in ("policy_version", "data_cursor", "step_serial")}
+        if "task_pair_digest" in state:
+            result["task_pair_digest"] = state["task_pair_digest"]
+        if isinstance(state.get("weight_receipt"), Mapping) and "draft_export" in state["weight_receipt"]:
+            result["draft_export"] = state["weight_receipt"]["draft_export"]
+        result.update(
+            replicas=rows, channel_workers=receipt.channel_workers, checkpoint_inventory_sha256=previous_digest
+        )
+        (root / "restored_policy.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
+
+
 @dataclasses.dataclass(frozen=True, slots=True)
 class TrainerServiceFactory:
     """Picklable spawn argument of the multi-rank ``TrainerActor``.
@@ -341,6 +470,9 @@ class TrainerServiceFactory:
     config: RLConfig
     hf_ckpt_path: str
     run_identity: RunIdentity | None = None
+    task_binding: TaskPairBinding | None = None
+    checkpoint_step: int | None = None
+    draft_binding: Any = None
 
     def __post_init__(self) -> None:
         _require_ckpt_path(self.hf_ckpt_path)
@@ -348,10 +480,14 @@ class TrainerServiceFactory:
     def build(self) -> Any:
         from titaninfra.rl.services.trainer import TrainerService
 
+        digest = self.task_binding.verify(self.config, self.hf_ckpt_path) if self.task_binding else None
         return TrainerService(
             self.config,
             self.hf_ckpt_path,
             generator_configs=_generator_configs(self.config),
+            **({"task_pair_digest": digest} if digest else {}),
+            **({"checkpoint_step": self.checkpoint_step} if self.checkpoint_step is not None else {}),
+            **({"draft_binding": self.draft_binding} if self.draft_binding is not None else {}),
         )
 
 
@@ -394,6 +530,7 @@ def _validate_renderer_family(model_family: str, selected: str) -> str:
 
 
 def _resolve_renderer_family(config: RLConfig) -> str:
+    _reject_unverified_rl_image_budget(config.renderer)
     return _validate_renderer_family(config.model.family, config.renderer.family)
 
 
@@ -412,15 +549,32 @@ def _with_renderer_stop_policy(
 
 
 def _build_renderer(
-    hf_ckpt_path: str, *, model_family: str, renderer_family: str
+    hf_ckpt_path: str,
+    *,
+    model_family: str,
+    renderer_family: str,
+    renderer_config: RendererConfig | None = None,
+    max_prompt_tokens: int | None = None,
+    max_response_tokens: int | None = None,
+    max_context_tokens: int | None = None,
 ) -> Any:
     """Build the explicitly mapped native renderer from the pinned snapshot."""
     from titaninfra.data.sft_utils import load_tokenizer
-    from titaninfra.rl.environments.renderer import renderer_for_family
+    from titaninfra.rl.environments.renderer import build_configured_renderer, renderer_for_family
 
     selected = _validate_renderer_family(model_family, renderer_family)
+    if renderer_config is not None and renderer_config.family != selected:
+        raise ValueError("configured renderer family differs from the pinned model mapping")
     tokenizer = load_tokenizer(hf_ckpt_path, trust_remote_code=True)
-    return renderer_for_family(tokenizer, selected)
+    if renderer_config is None:
+        return renderer_for_family(tokenizer, selected)
+    return build_configured_renderer(
+        tokenizer,
+        renderer_config,
+        max_prompt_tokens=max_prompt_tokens,
+        max_response_tokens=max_response_tokens,
+        max_context_tokens=max_context_tokens,
+    )
 
 
 def _replica_generator_config(config: RLConfig, index: int) -> VLLMConfig:
@@ -436,7 +590,17 @@ def _replica_generator_config(config: RLConfig, index: int) -> VLLMConfig:
         raise ValueError(f"generator replica port {port} exceeds 65535")
     netloc = f"{parts.netloc.rsplit(':', 1)[0]}:{port}"
     base_url = urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
-    return config.generator.model_copy(update={"base_url": base_url})
+    update: dict[str, object] = {"base_url": base_url}
+    if config.generator.inkling2_dspark_verify_cap is not None and config.generator.max_num_seqs is None:
+        # The service verifies the resolved schedule against the worker's own readback.
+        update["max_num_seqs"] = _generator_max_num_seqs(config)
+    return config.generator.model_copy(update=update)
+
+
+def _generator_max_num_seqs(config: RLConfig) -> int:
+    replica_count = config.resources.generator_gpus
+    max_concurrent = config.resources.max_concurrent_rollouts
+    return config.generator.max_num_seqs or (max_concurrent + replica_count - 1) // replica_count
 
 
 def _generator_configs(config: RLConfig) -> tuple[VLLMConfig, ...]:
@@ -446,7 +610,7 @@ def _generator_configs(config: RLConfig) -> tuple[VLLMConfig, ...]:
     )
 
 
-def _resolve_rubric_callables(config: RLConfig) -> tuple[Any, Any]:
+def _resolve_rubric_callables(config: RLConfig, *, screening_only: bool = False) -> tuple[Any, Any]:
     """Resolve the recipe's rubric into ``(reward_fn, group_reward_fn)``.
 
     A legacy :class:`FunctionRubricConfig` keeps the exact existing
@@ -459,7 +623,12 @@ def _resolve_rubric_callables(config: RLConfig) -> tuple[Any, Any]:
     """
     rubric = config.rubric
     if isinstance(rubric, FunctionRubricConfig):
-        return _resolve_trusted_path(rubric.fn, what="rubric.fn"), None
+        reward = _resolve_trusted_path(rubric.fn, what="rubric.fn")
+        if screening_only:
+            from titaninfra.rl.prompt_filter import timed_screening_rubric
+
+            reward = timed_screening_rubric(reward)
+        return reward, None
     terms = tuple(
         ResolvedRewardTerm(
             path=term.fn,
@@ -506,6 +675,8 @@ class RolloutServiceFactory:
     config: RLConfig
     hf_ckpt_path: str
     run_identity: RunIdentity | None = None
+    task_binding: TaskPairBinding | None = None
+    screening_only: bool = False
 
     def __post_init__(self) -> None:
         _require_ckpt_path(self.hf_ckpt_path)
@@ -514,7 +685,33 @@ class RolloutServiceFactory:
     def build(self, *, generator: Any, environment: Any | None = None) -> Any:
         from titaninfra.rl.services.rollout import RolloutService
 
+        if self.task_binding:
+            self.task_binding.verify(self.config, self.hf_ckpt_path)
         environment_config = self.config.environment
+        resources = self.config.resources
+        # A synchronous Mini math draw has fixed prompt and sibling slots.
+        # Rebuild their logical IDs from the committed draw serial, while the
+        # generator's run identity continues to scope each transport request.
+        stable_math_requests = (
+            self.run_identity is not None
+            and not self.screening_only
+            and self.config.model.name == "inkling2_loop/Mini"
+            and self.config.algorithm.name == "grpo"
+            and isinstance(self.config.schedule, SyncConfig)
+            and resources.global_rollout_pool
+            and resources.rollout_workers == 1
+            and self.config.generator.seed is not None
+            and not isinstance(environment_config, MessageEnvironmentConfig)
+            and environment_config.max_turns == 1
+            and environment_config.rollout_fn == "examples.rl.math_env:rollout"
+            and isinstance(self.config.rubric, FunctionRubricConfig)
+            and self.config.rubric.fn == "titaninfra.rl.rubrics.math:boxed_math_reward"
+        )
+        request_topology = (
+            (self.config.algorithm.num_prompts_per_step, resources.rollout_workers)
+            if self.task_binding or stable_math_requests
+            else None
+        )
         actor_mode = isinstance(environment_config, ActorEnvironmentConfig)
         if actor_mode and environment is None:
             raise ValueError(
@@ -530,10 +727,13 @@ class RolloutServiceFactory:
             self.hf_ckpt_path,
             model_family=self.config.model.family,
             renderer_family=_resolve_renderer_family(self.config),
+            renderer_config=self.config.renderer,
+            max_prompt_tokens=self.config.rollout.max_prompt_tokens,
+            max_response_tokens=self.config.rollout.max_response_tokens,
+            max_context_tokens=min(
+                self.config.train.seq_len, self.config.generator.max_model_len or DEFAULT_SERVER_MAX_MODEL_LEN
+            ),
         )
-        if self.config.renderer.family == "inkling2_loop":
-            renderer.reasoning_effort = self.config.renderer.reasoning_effort
-            renderer.system_instruction = self.config.renderer.system_instruction
         if actor_mode:
             from titaninfra.rl.environments.actor import ActorMessageEnv
 
@@ -552,6 +752,8 @@ class RolloutServiceFactory:
                 max_concurrent_rollouts=self.config.resources.max_concurrent_rollouts,
                 max_prompt_tokens=self.config.rollout.max_prompt_tokens,
                 message_mask=self.config.rollout.message_mask,
+                repetition_detection=self.config.rollout.repetition_detection,
+                request_topology=request_topology,
                 block_metrics=self.config.diagnostics.block_metrics,
                 environment_factory=environment_factory,
                 group_reward_fn=group_reward_fn,
@@ -560,7 +762,7 @@ class RolloutServiceFactory:
             environment_factory = _resolve_trusted_path(
                 environment_config.factory, what="environment.factory"
             )
-            reward_fn, group_reward_fn = _resolve_rubric_callables(self.config)
+            reward_fn, group_reward_fn = _resolve_rubric_callables(self.config, screening_only=self.screening_only)
             return RolloutService(
                 renderer,
                 generator,
@@ -570,12 +772,14 @@ class RolloutServiceFactory:
                 max_concurrent_rollouts=self.config.resources.max_concurrent_rollouts,
                 max_prompt_tokens=self.config.rollout.max_prompt_tokens,
                 message_mask=self.config.rollout.message_mask,
+                repetition_detection=self.config.rollout.repetition_detection,
+                request_topology=request_topology,
                 block_metrics=self.config.diagnostics.block_metrics,
                 environment_factory=environment_factory,
                 group_reward_fn=group_reward_fn,
             )
         rollout_fn = _resolve_trusted_path(self.config.environment.rollout_fn, what="environment.rollout_fn")
-        reward_fn, group_reward_fn = _resolve_rubric_callables(self.config)
+        reward_fn, group_reward_fn = _resolve_rubric_callables(self.config, screening_only=self.screening_only)
         return RolloutService(
             renderer,
             generator,
@@ -585,7 +789,9 @@ class RolloutServiceFactory:
             max_concurrent_rollouts=self.config.resources.max_concurrent_rollouts,
             max_prompt_tokens=self.config.rollout.max_prompt_tokens,
             message_mask=self.config.rollout.message_mask,
-                block_metrics=self.config.diagnostics.block_metrics,
+            repetition_detection=self.config.rollout.repetition_detection,
+            request_topology=request_topology,
+            block_metrics=self.config.diagnostics.block_metrics,
             group_reward_fn=group_reward_fn,
         )
 
@@ -603,6 +809,7 @@ class EnvironmentActorFactory:
 
     config: RLConfig
     run_identity: RunIdentity | None = None
+    task_binding: TaskPairBinding | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.config.environment, ActorEnvironmentConfig):
@@ -614,6 +821,8 @@ class EnvironmentActorFactory:
     def build(self) -> Any:
         from titaninfra.rl.services.environment import EnvironmentSessionService
 
+        if self.task_binding:
+            self.task_binding.verify(self.config)
         environment = self.config.environment
         if not isinstance(environment, ActorEnvironmentConfig):
             # Unreachable through __post_init__; kept as a loud guard against
@@ -649,10 +858,25 @@ class GeneratorServiceFactory:
     server_env: tuple[tuple[str, str], ...] = ()
     expert_replay: ExpertReplayConfig | None = None
     run_identity: RunIdentity | None = None
+    task_binding: TaskPairBinding | None = None
     replica_index: int | None = None
     monitor_config: Any = None
     weights: Any = None
     final_version: int | None = None
+    readiness_timeout_seconds: float = 600.0
+    """Budget for the spawned vLLM server to answer its readiness probe.
+
+    The inner server wait must not expire before the outer runtime
+    construction budget (``resources.startup_timeout_seconds``): a cold
+    FlashInfer MoE JIT build alone can take minutes, so a shorter inner
+    deadline would abort a server that is still legitimately booting. The
+    runtime passes its own startup budget here, keeping the two deadlines
+    consistent.
+    """
+
+    dspark_raw_path: str | None = None
+    dspark_source: dict[str, Any] | None = None
+    draft_binding: Any = None
 
     def __post_init__(self) -> None:
         _require_ckpt_path(self.hf_ckpt_path)
@@ -674,12 +898,47 @@ class GeneratorServiceFactory:
         from titaninfra.rl.runtime.actors import VLLMServerProcess
         from titaninfra.rl.services.generator import GeneratorService
 
+        if self.task_binding:
+            self.task_binding.verify(path=self.hf_ckpt_path)
+            expected = _replica_generator_config(self.task_binding.config, self.replica_index or 0)
+            if self.vllm_config != expected:
+                raise ValueError("generator configuration does not match its task pair")
         renderer = _build_renderer(
             self.hf_ckpt_path,
             model_family=self.model_family,
             renderer_family=self.renderer_family,
         )
         vllm_config = _with_renderer_stop_policy(self.vllm_config, renderer)
+        dspark_kwargs = {}
+        if vllm_config.inkling2_dspark is not None:
+            if self.dspark_raw_path is None or self.dspark_source is None:
+                raise ValueError("factory DSpark requires a verified source receipt in generator provisioning")
+            dspark_kwargs = {"dspark_raw_path": self.dspark_raw_path, "dspark_source": self.dspark_source}
+        elif self.dspark_raw_path is not None or self.dspark_source is not None:
+            raise ValueError("factory DSpark provisioning requires generator.inkling2_dspark='factory'")
+        server_env = dict(self.server_env)
+        if vllm_config.inkling2_dspark is not None:
+            from titaninfra.rl.inkling2_draft_publication import ROOT_ENV, WARM_BOOTSTRAP_ENV, WARM_TARGET_PAIR_ENV
+
+            if (vllm_config.inkling2_dspark == "online") != (self.draft_binding is not None):
+                raise ValueError("online DSpark requires an attempt-local draft binding")
+            # Clear any ambient path for factory-only servers.
+            server_env[ROOT_ENV] = str(self.draft_binding.root) if self.draft_binding else ""
+            server_env[WARM_BOOTSTRAP_ENV] = (
+                getattr(self.draft_binding, "warm_manifest_sha256", None) or ""
+            )
+            server_env[WARM_TARGET_PAIR_ENV] = (
+                self.draft_binding.warm_target_pair_sha256 or ""
+                if self.draft_binding is not None and vllm_config.inkling2_joint_verification
+                else ""
+            )
+            if self.draft_binding is not None:
+                dspark_kwargs["draft_binding"] = self.draft_binding
+        transport_kwargs = {}
+        if (identity := self.run_identity) is not None:
+            attempt_scope = [identity.run_id, identity.attempt, identity.restart_count, self.replica_index]
+            scope = hashlib.sha256(json.dumps(attempt_scope, separators=(",", ":")).encode("utf-8")).hexdigest()
+            transport_kwargs["request_namespace"] = f"rl-{scope}"
         service = GeneratorService(
             vllm_config,
             detokenize=renderer.detokenize,
@@ -687,17 +946,44 @@ class GeneratorServiceFactory:
             expert_replay=self.expert_replay,
             weights=self.weights,
             final_version=self.final_version,
+            **transport_kwargs,
+            **dspark_kwargs,
         )
         server = VLLMServerProcess(
             list(self.server_command),
             port=self.server_port,
-            env=dict(self.server_env),
+            env=server_env,
+            readiness_timeout_seconds=self.readiness_timeout_seconds,
         )
         return service, server
 
 
+def _factory_dspark_inputs(hf_ckpt_path: str) -> tuple[Path, dict[str, Any]]:
+    import os
+
+    from titaninfra.recipes.action.assets import read_override
+    from titaninfra.rl.backends.vllm.inkling2_dspark import source_receipt
+
+    if read_override(hf_ckpt_path, "inkling2_loop") is not None:
+        raise ValueError("factory DSpark does not support Action vocabulary overrides")
+    raw_path = os.environ.get("TITANINFRA_INKLING2_RAW")
+    if not raw_path or not (Path(raw_path) / "hf_quant_config.json").is_file():
+        raise ValueError("factory DSpark requires TITANINFRA_INKLING2_RAW to name the original packed Mini")
+    raw = Path(raw_path).resolve(strict=True)
+    converted = Path(hf_ckpt_path).resolve(strict=True)
+    for name in ("tokenizer.json", "tokenizer_config.json"):
+        if (raw / name).read_bytes() != (converted / name).read_bytes():
+            raise ValueError(f"factory DSpark raw and rendered Mini tokenizer assets differ: {name}")
+    return raw, source_receipt(raw)
+
+
 def _default_generator_server_spec(
-    config: RLConfig, hf_ckpt_path: str, replica_index: int = 0
+    config: RLConfig,
+    hf_ckpt_path: str,
+    replica_index: int = 0,
+    *,
+    factory_draft: tuple[Path, dict[str, Any]] | None = None,
+    screening_only: bool = False,
 ) -> tuple[tuple[str, ...], int, tuple[tuple[str, str], ...]]:
     """Default dev-mode ``vllm serve`` launch spec for the P2 generator.
 
@@ -716,10 +1002,7 @@ def _default_generator_server_spec(
     port = urlsplit(generator_config.base_url).port
     if port is None:  # The replica helper already enforces this contract.
         raise ValueError("generator replica requires an explicit HTTP port")
-    replica_count = config.resources.generator_gpus
-    max_concurrent = config.resources.max_concurrent_rollouts
-    derived_num_seqs = (max_concurrent + replica_count - 1) // replica_count
-    max_num_seqs = config.generator.max_num_seqs or derived_num_seqs
+    max_num_seqs = _generator_max_num_seqs(config)
     shares_trainer_card = (
         config.resources.colocate_generators
         and replica_index < config.resources.trainer_gpus
@@ -730,24 +1013,68 @@ def _default_generator_server_spec(
         else config.generator.gpu_memory_utilization
     )
     executable = "vllm"
+    model_args = ()
+    trust_args = ("--trust-remote-code",)
+    startup_env = ()
+    dspark_mode = config.generator.inkling2_dspark
+    if dspark_mode is not None and config.model.name != "inkling2_loop/Mini":
+        raise ValueError("factory DSpark requires the built-in Inkling-2-Mini server")
+    if factory_draft is not None and dspark_mode is None:
+        raise ValueError("factory DSpark launch receipt requires generator.inkling2_dspark='factory'")
     if config.model.family == "inkling2_loop":
         import os
         from pathlib import Path
 
-        raw = os.getenv("TITANINFRA_INKLING2_RAW")
-        if not raw or not (Path(raw) / "hf_quant_config.json").is_file():
-            raise ValueError("TITANINFRA_INKLING2_RAW must point to the original packed Mini snapshot")
-        hf_ckpt_path = raw
+        from titaninfra.recipes.action.assets import read_override
+        from titaninfra.rl.weights.inkling_hf import CONFIG_ENV, SOURCE_ENV
+
+        override = read_override(hf_ckpt_path, "inkling2_loop")
+        if override:
+            if dspark_mode is not None:
+                raise ValueError("factory DSpark does not support Action vocabulary overrides")
+            if (
+                override["output"] != 200058
+                or override["input"] != 201024
+                or override["ids"] != {"<|content_action|>": 200007}
+            ):
+                raise ValueError("packed Mini vLLM requires the reserved action vocabulary")
+            model_dir = Path(hf_ckpt_path).resolve(strict=True)
+            config_path = os.environ.get(CONFIG_ENV)
+            if not config_path or not (Path(config_path) / "config.json").is_file():
+                raise ValueError("native Mini action launch requires its verified vLLM configuration directory")
+            hf_ckpt_path = str(model_dir)
+            model_args = (
+                "--tokenizer", config_path,
+                "--hf-config-path", config_path,
+                "--generation-config", hf_ckpt_path,
+                "--load-format", "safetensors",
+                "--dtype", "bfloat16",
+            )
+            trust_args = ()
+            startup_env = ((SOURCE_ENV, hf_ckpt_path),)
+        elif dspark_mode is not None:
+            from titaninfra.rl.backends.vllm.inkling2_dspark import options
+
+            raw, _ = factory_draft if factory_draft is not None else _factory_dspark_inputs(hf_ckpt_path)
+            hf_ckpt_path = str(raw)
+            spec = options(raw, verify_cap=generator_config.inkling2_dspark_verify_cap, max_num_seqs=max_num_seqs)
+            model_args = ("--dtype", "bfloat16", "--speculative-config", json.dumps(spec))
+        else:
+            raw = os.getenv("TITANINFRA_INKLING2_RAW")
+            if not raw or not (Path(raw) / "hf_quant_config.json").is_file():
+                raise ValueError("TITANINFRA_INKLING2_RAW must point to the original packed Mini snapshot")
+            hf_ckpt_path = raw
         executable = os.environ.get("TITANINFRA_INKLING2_VLLM", executable)
     command = (
         executable,
         "serve",
         hf_ckpt_path,
+        *model_args,
         "--host",
         "127.0.0.1",
         "--port",
         str(port),
-        "--trust-remote-code",
+        *trust_args,
         "--enable-scale-out",
         "--logprobs-mode",
         "processed_logprobs",
@@ -757,14 +1084,16 @@ def _default_generator_server_spec(
         str(gpu_memory_utilization),
         "--max-num-seqs",
         str(max_num_seqs),
-        "--weight-transfer-config",
-        f'{{"backend":"{config.weights.backend}"}}',
+    ) + (
+        () if screening_only else ("--weight-transfer-config", f'{{"backend":"{config.weights.backend}"}}')
     ) + (
         ("--enforce-eager",) if config.generator.enforce_eager else ()
     ) + (
         ("--enable-prefix-caching",)
         if config.generator.enable_prefix_caching
         else ("--disable-prefix-caching",)
+    ) + (
+        ("--enable-prompt-tokens-details",) if generator_config.inkling2_r3_cache_isolation else ()
     ) + (
         ("--async-scheduling",)
         if config.generator.async_scheduling
@@ -780,6 +1109,12 @@ def _default_generator_server_spec(
         if config.generator.sleep_mode_offload_cudagraph
         else ()
     ) + (
+        # The frozen inference-only weights are not resent, so the server
+        # has to be told to keep them.
+        ("--sleep-preserve-parameter-names", *config.generator.sleep_preserve_parameter_names)
+        if config.generator.sleep_preserve_parameter_names
+        else ()
+    ) + (
         # Derived from the single algorithm-owned switch; there is no second
         # public engine flag that could disagree with it. Root validation
         # pairs this with generator.enable_prefix_caching=True, which vLLM
@@ -788,20 +1123,91 @@ def _default_generator_server_spec(
         if config.algorithm.expert_replay.enabled
         else ()
     )
-    if config.weights.verification_mode == "sampled":
-        module = "titaninfra.rl.backends.vllm.digest_extension"
-        command += (
-            "--worker-extension-cls",
-            f"{module}.DigestWorker",
-            "--middleware",
-            f"{module}.digest_middleware",
-        )
+    module = "titaninfra.rl.backends.vllm.digest_extension"
+    mode = config.weights.full_checksum_mode
+    if config.generator.inkling2_single_decode_split:
+        extension = "SingleSplitDSparkWorker" if dspark_mode is not None else "SingleSplitDigestWorker"
+        command += ("--worker-extension-cls", f"titaninfra.rl.backends.vllm.inkling2_split_worker.{extension}")
+    elif dspark_mode is not None:
+        command += ("--worker-extension-cls", "titaninfra.rl.backends.vllm.inkling2_dspark.DSparkDigestWorker")
+    elif (
+        startup_env
+        or config.weights.backend == "nccl"
+        or config.weights.verification_mode == "sampled"
+        or mode != "stock"
+    ):
+        command += ("--worker-extension-cls", f"{module}.DigestWorker")
     env = (("VLLM_SERVER_DEV_MODE", "1"),) + (
         (_NCCL_MULTI_RANK_GPU_ENV,) if config.resources.colocate_generators else ()
     )
+    if config.weights.verification_mode == "sampled":
+        command += ("--middleware", f"{module}.digest_middleware")
+    elif mode != "stock":
+        from titaninfra.rl.backends.vllm.digest_extension import (
+            FULL_CHECKSUM_BUFFER_ENV,
+            FULL_CHECKSUM_MODE_ENV,
+            FULL_CHECKSUM_REPLICA_ENV,
+        )
+
+        command += ("--middleware", f"{module}.full_digest_middleware")
+        env += (
+            (FULL_CHECKSUM_MODE_ENV, mode),
+            (FULL_CHECKSUM_BUFFER_ENV, str(config.weights.full_checksum_buffer_mib or 16)),
+            (FULL_CHECKSUM_REPLICA_ENV, str(replica_index)),
+        )
     if config.model.family == "inkling2_loop":
-        env += (("VLLM_PLUGINS", "inkling2_rl"), ("TITANINFRA_INKLING2_RL", "1"))
-    return command, port, env
+        env += (
+            ("VLLM_PLUGINS", "inkling2_rl"),
+            ("TITANINFRA_INKLING2_RL", "1"),
+            ("PYTHONPATH", _inkling2_plugin_pythonpath()),
+        )
+    return command, port, env + startup_env
+
+
+def _inkling2_plugin_pythonpath() -> str:
+    """Expose the inkling2_rl vLLM entry point on PYTHONPATH without pip install.
+
+    ``VLLM_PLUGINS`` filters importlib entry points in group
+    ``vllm.general_plugins``; writing a standard ``.dist-info`` directory into a
+    private shim directory on ``PYTHONPATH`` makes ``plugin()`` discoverable in
+    every vLLM server process (API server, EngineCore, worker) without touching
+    site-packages.
+    """
+    import os
+    import tempfile
+    from pathlib import Path
+
+    import titaninfra
+
+    dist_info = (
+        Path(tempfile.gettempdir())
+        / f"titaninfra_vllm_plugin_shim_{os.getuid()}"
+        / "inkling2_rl_titaninfra-0.1.0.dist-info"
+    )
+    dist_info.mkdir(parents=True, exist_ok=True)
+    files = {
+        "METADATA": "Metadata-Version: 2.1\nName: titaninfra-inkling2-rl\nVersion: 0.1.0\n",
+        "entry_points.txt": (
+            "[vllm.general_plugins]\n"
+            "inkling2_rl = titaninfra.rl.backends.vllm.inkling2_rl:plugin\n"
+        ),
+    }
+    for name, content in files.items():
+        target = dist_info / name
+        if not target.is_file() or target.read_text(encoding="utf-8") != content:
+            tmp = dist_info / f".{name}.{os.getpid()}.tmp"
+            tmp.write_text(content, encoding="utf-8")
+            os.replace(tmp, target)
+    pkg_root = Path(titaninfra.__file__).resolve().parent.parent
+    entries: list[str] = []
+    for item in (
+        str(dist_info.parent),
+        str(pkg_root),
+        *os.environ.get("PYTHONPATH", "").split(os.pathsep),
+    ):
+        if item and item not in entries:
+            entries.append(item)
+    return os.pathsep.join(entries)
 
 
 # ---------------------------------------------------------------------------
@@ -834,12 +1240,15 @@ def _make_default_spawn_gpu_meshes(
     """
 
     def spawn(device_ids: list[str]) -> tuple[Any, list[Any]]:
+        import os
+
         from monarch.actor import default_bootstrap_cmd, this_host
         from torchtitan.rl.actors.monarch.provisioning import (
             PerHostProvisioner,
-            _bootstrap_generator,
             _preimport_torch,
         )
+
+        from titaninfra.rl.weights.inkling_readback import OPT_IN
 
         trainer_ids, generator_ids = plan_role_device_ids(
             device_ids,
@@ -849,32 +1258,38 @@ def _make_default_spawn_gpu_meshes(
         )
         host_mesh = this_host()
         trainer_provisioner = PerHostProvisioner(trainer_ids)
+        trainer_env = _merge_role_bootstrap_env(
+            trainer_provisioner.allocate(trainer_gpus),
+            colocate_generators=colocate_generators,
+        )
+        if os.environ.get(OPT_IN) == "1":
+            trainer_env[OPT_IN] = "1"
         trainer_mesh = host_mesh.spawn_procs(
             per_host={"gpus": trainer_gpus},
             bootstrap=_preimport_torch,
-            bootstrap_command=default_bootstrap_cmd().with_env(
-                _merge_role_bootstrap_env(
-                    trainer_provisioner.allocate(trainer_gpus),
-                    colocate_generators=colocate_generators,
-                )
-            ),
+            bootstrap_command=default_bootstrap_cmd().with_env(trainer_env),
         )
-        generator_meshes = [
-            host_mesh.spawn_procs(
-                per_host={"gpus": 1},
-                bootstrap=_bootstrap_generator,
-                bootstrap_command=default_bootstrap_cmd().with_env(
-                    _merge_role_bootstrap_env(
-                        PerHostProvisioner([device_id]).allocate(1),
-                        colocate_generators=colocate_generators,
-                    )
-                ),
-            )
-            for device_id in generator_ids
-        ]
+        generator_meshes = list(_spawn_generator_meshes(generator_ids, colocate_generators=colocate_generators))
         return trainer_mesh, generator_meshes
 
     return spawn
+
+
+def _spawn_generator_meshes(device_ids: Sequence[str], *, colocate_generators: bool = False) -> Iterable[Any]:
+    from monarch.actor import default_bootstrap_cmd, this_host
+    from torchtitan.rl.actors.monarch.provisioning import PerHostProvisioner, _bootstrap_generator
+
+    host_mesh = this_host()
+    for device_id in device_ids:
+        yield host_mesh.spawn_procs(
+            per_host={"gpus": 1},
+            bootstrap=_bootstrap_generator,
+            bootstrap_command=default_bootstrap_cmd().with_env(
+                _merge_role_bootstrap_env(
+                    PerHostProvisioner([device_id]).allocate(1), colocate_generators=colocate_generators
+                )
+            ),
+        )
 
 
 async def _default_setup_elastic_env(mesh: Any) -> None:
@@ -1097,13 +1512,41 @@ class MonarchRuntime:
         controller_factory: Callable[[Any, Any, Any, Any], Any] | None = None,
         loop: Any | None = None,
         run_identity: RunIdentity | None = None,
+        screening_only: bool = False,
+        screening_root: Path | None = None,
     ) -> None:
         if not isinstance(config, RLConfig):
             raise TypeError(f"MonarchRuntime expects an RLConfig recipe, got {type(config).__name__}")
+        _reject_unverified_rl_image_budget(config.renderer)
         if hf_ckpt_path is not None and not isinstance(hf_ckpt_path, str):
             raise TypeError(f"hf_ckpt_path must be a string or None, got {hf_ckpt_path!r}")
         if run_identity is not None and not isinstance(run_identity, RunIdentity):
             raise TypeError("run_identity must be a RunIdentity or None")
+        if type(screening_only) is not bool:
+            raise TypeError("screening_only must be a Boolean")
+        if screening_root is not None and (not screening_only or not isinstance(screening_root, Path)):
+            raise ValueError("screening_root requires a Path and a screening-only runtime")
+        self._screening_root = screening_root
+        if screening_only:
+            settings = config.prompt_filter
+            if (
+                run_identity is not None
+                or settings is None
+                or not settings.enabled
+                or not isinstance(config.schedule, SyncConfig)
+                or config.algorithm.name != "grpo"
+                or config.environment.max_turns != 1
+                or config.resources.colocate_generators
+                or not config.resources.global_rollout_pool
+                or isinstance(config.environment, ActorEnvironmentConfig)
+                or getattr(config.environment, "turn_ledger", None) is not None
+                or config.generator.inkling2_dspark not in (None, "factory")
+                or spawn_gpu_meshes is not None
+                or controller_factory is not None
+            ):
+                raise ValueError("screening_only requires an unbound synchronous generator-only prompt filter")
+        self._screening_only = screening_only
+        self._screening_closed_cleanly = False
         self._run_identity = run_identity
         self._config = config
         self._hf_ckpt_path = hf_ckpt_path
@@ -1129,6 +1572,7 @@ class MonarchRuntime:
         # constructor's timeout path to name the wedge in the RuntimeError.
         self._phase = "queued"
         self._start_future: concurrent.futures.Future[Any] | None = None
+        self._serving_health: asyncio.Task[None] | None = None
 
         self._rollout_mesh: Any | None = None
         self._environment_mesh: Any | None = None
@@ -1184,6 +1628,8 @@ class MonarchRuntime:
         also attaches the raw resolved rollout groups to the result; the
         lightweight metrics dict is filled either way once groups resolve.
         """
+        if self._screening_only:
+            raise ControllerStateError("screening-only runtime cannot train")
         if self._closed:
             raise RuntimeError("MonarchRuntime is closed; run_step is refused")
         if isinstance(self._config.schedule, PipelinedConfig):
@@ -1293,8 +1739,65 @@ class MonarchRuntime:
             # keep working unchanged.
             return await self._controller.run_step(samples, **options)
 
+    def bind_prompt_filter(self, binding: Mapping[str, Any]) -> None:
+        """Install a frozen selection on the controller loop before training begins."""
+        settings = self._config.prompt_filter
+        if self._screening_only or self._closed or settings is None or not settings.enabled:
+            raise RuntimeError("prompt filtering requires an active, enabled runtime")
+
+        async def bind():
+            async with self._step_lock:
+                self._controller.bind_prompt_filter(binding)
+
+        self._submit(bind()).result()
+
+    def run_prompt_screening(self, samples: Sequence[Sample]) -> tuple[StepResult, ...]:
+        """Run one bounded window of logical screening batches on the frozen pool."""
+        if self._closed:
+            raise RuntimeError("MonarchRuntime is closed; run_prompt_screening is refused")
+        return self._submit(self._run_prompt_screening_async(samples)).result()
+
+    async def _run_prompt_screening_async(self, samples: Sequence[Sample]) -> tuple[StepResult, ...]:
+        async with self._step_lock:
+            settings = self._config.prompt_filter
+            if (
+                not self._screening_only
+                or not self._config.resources.global_rollout_pool
+                or settings is None
+                or not settings.enabled
+            ):
+                raise ValueError("prompt screening requires a dedicated enabled frozen batch")
+            siblings = self._config.algorithm.group_size
+            rounds = (settings.samples_per_prompt or siblings) // siblings
+            width = settings.resolve_prompts_per_batch(
+                authorized_gpu_count=self._config.resources.generator_gpus, group_size=siblings
+            )
+            window_batches = getattr(settings, "streaming_window_batches", 1)
+            if type(window_batches) is not int or window_batches < 1 or (window_batches > 1 and not settings.streaming):
+                raise ValueError("multi-batch prompt screening requires enabled streaming")
+            window_width = width * window_batches
+            count = len(samples)
+            if (
+                count > settings.sample_count
+                or not count
+                or count not in (window_width, settings.sample_count % window_width)
+            ):
+                raise ValueError(
+                    "prompt screening requires one complete window or the configured short final batch window"
+                )
+            seeds = tuple(settings.seed + index for index in range(rounds))
+            if window_batches > 1:
+                return await self._controller.freeze_screening(samples, request_seeds=seeds, batch_width=width)
+            return await self._controller.freeze_screening(samples, request_seeds=seeds)
+
     def run_rollout_test(
-        self, samples: Sequence[Sample], *, include_groups: bool = False, request_seed: int | None = None
+        self,
+        samples: Sequence[Sample],
+        *,
+        include_groups: bool = False,
+        request_seed: int | None = None,
+        global_evaluation: bool = False,
+        prompt_screening: bool = False,
     ) -> Any:
         """Run one synchronous frozen-policy rollout test on the runtime's loop.
 
@@ -1303,18 +1806,67 @@ class MonarchRuntime:
         no optimizer update and no weight publish. Refused once closed. With
         ``include_groups=True`` the raw resolved groups ride along on the
         result; by default only the lightweight metrics dict is filled.
+        Global evaluation admits the configured frozen evaluation snapshot in one call.
         """
         if self._closed:
             raise RuntimeError("MonarchRuntime is closed; run_rollout_test is refused")
+        if self._screening_only and global_evaluation:
+            raise ControllerStateError("screening-only runtime cannot run global evaluation")
         return self._submit(
-            self._run_rollout_test_async(samples, include_groups=include_groups, request_seed=request_seed)
+            self._run_rollout_test_async(
+                samples, include_groups=include_groups, request_seed=request_seed,
+                global_evaluation=global_evaluation, prompt_screening=prompt_screening,
+            )
         ).result()
 
     async def _run_rollout_test_async(
-        self, samples: Sequence[Sample], *, include_groups: bool = False, request_seed: int | None = None
+        self,
+        samples: Sequence[Sample],
+        *,
+        include_groups: bool = False,
+        request_seed: int | None = None,
+        global_evaluation: bool = False,
+        prompt_screening: bool = False,
     ) -> Any:
         async with self._step_lock:
             options = {} if request_seed is None else {"request_seed": request_seed}
+            if type(global_evaluation) is not bool:
+                raise TypeError("global_evaluation must be a Boolean")
+            if type(prompt_screening) is not bool:
+                raise TypeError("prompt_screening must be a Boolean")
+            if prompt_screening:
+                settings = self._config.prompt_filter
+                if (
+                    not self._screening_only
+                    or global_evaluation
+                    or not include_groups
+                    or not self._config.resources.global_rollout_pool
+                    or settings is None
+                    or not settings.enabled
+                ):
+                    raise ValueError("global prompt screening requires a dedicated enabled frozen batch")
+                siblings = self._config.algorithm.group_size
+                rounds = (settings.samples_per_prompt or siblings) // siblings
+                if type(request_seed) is not int or not settings.seed <= request_seed < settings.seed + rounds:
+                    raise ValueError("request seed is outside the configured prompt screening rounds")
+                width = settings.resolve_prompts_per_batch(
+                    authorized_gpu_count=self._config.resources.generator_gpus, group_size=siblings
+                )
+                count = len(samples)
+                if not count or count not in (width, settings.sample_count % width):
+                    raise ValueError("prompt screening requires one complete batch or the configured short final batch")
+                samples = _validate_evaluation_samples(samples, count)
+                options["evaluation_prompts"] = count
+            if global_evaluation:
+                if not self._config.resources.global_rollout_pool:
+                    raise ValueError("global evaluation requires resources.global_rollout_pool")
+                evaluation = self._config.evaluation
+                if evaluation is None:
+                    raise ValueError("global evaluation requires an evaluation config")
+                if type(request_seed) is not type(evaluation.seed) or request_seed != evaluation.seed:
+                    raise ValueError("global evaluation request seed differs from evaluation.seed")
+                samples = _validate_evaluation_samples(samples, evaluation.sample_count)
+                options["evaluation_prompts"] = evaluation.sample_count
             if include_groups:
                 return await self._controller.freeze_step(samples, include_groups=True, **options)
             # Legacy shape, mirroring ``_run_step_async``.
@@ -1334,6 +1886,8 @@ class MonarchRuntime:
         loop stop. Teardown errors are logged, never raised.
         """
         if self._closed:
+            if self._screening_only and not self._screening_closed_cleanly:
+                raise RuntimeError("screening runtime did not confirm GPU teardown")
             return
         self._closed = True
         budget = self._config.resources.shutdown_timeout_seconds
@@ -1343,6 +1897,8 @@ class MonarchRuntime:
                 future.result(timeout=budget + _TEARDOWN_GRACE_SECONDS)
             except concurrent.futures.TimeoutError:
                 future.cancel()
+                if self._screening_only:
+                    raise RuntimeError("screening runtime timed out before confirming GPU teardown") from None
                 logger.error(
                     "close exceeded the shutdown budget (%.3fs); continuing with loop stop",
                     budget,
@@ -1362,13 +1918,53 @@ class MonarchRuntime:
         config = self._config
         resources = config.resources
 
-        required_gpus = (
-            max(resources.trainer_gpus, resources.generator_gpus)
-            if resources.colocate_generators
-            else resources.trainer_gpus + resources.generator_gpus
-        )
+        required_gpus = resources.generator_gpus
+        if not self._screening_only:
+            required_gpus = (
+                max(resources.trainer_gpus, resources.generator_gpus)
+                if resources.colocate_generators
+                else resources.trainer_gpus + resources.generator_gpus
+            )
         planned_ids = plan_device_ids(required_gpus, self._explicit_device_ids)
+        if self._screening_only and (
+            len(set(planned_ids)) != required_gpus
+            or (self._explicit_device_ids is not None and len(self._explicit_device_ids) != required_gpus)
+        ):
+            raise ValueError("screening_only requires exactly generator_gpus unique device IDs")
 
+        self._phase = "resolving task identity"
+        task_binding = checkpoint_step = None
+        if not self._screening_only:
+            task_binding = bind_task_pair(
+                config, self._hf_ckpt_path or "", self._run_identity.paths.attempt_root if self._run_identity else None
+            )
+            if task_binding or getattr(config, "mtp", None) is not None:
+                checkpoint_step = _bound_checkpoint_step(config, task_binding.digest if task_binding else None)
+        factory_draft = None
+        draft_binding = None
+        dspark_kwargs = {}
+        if config.generator.inkling2_dspark is not None:
+            self._phase = "verifying factory DSpark source"
+            factory_draft = await asyncio.to_thread(_factory_dspark_inputs, _require_ckpt_path(self._hf_ckpt_path))
+            raw, source = factory_draft
+            dspark_kwargs = {"dspark_raw_path": str(raw), "dspark_source": source}
+            if config.generator.inkling2_dspark == "online":
+                from titaninfra.rl.inkling2_draft import draft_recipe_sha256
+                from titaninfra.rl.inkling2_draft_export import hash_target_snapshot
+                from titaninfra.rl.inkling2_draft_publication import DraftBinding
+
+                if self._run_identity is None or Path(config.mtp.raw_model_path).resolve(strict=True) != raw:
+                    raise ValueError("online DSpark requires an attempt identity and a shared factory source")
+                self._phase = "binding online DSpark to the converted target"
+                root = self._run_identity.paths.attempt_root.resolve() / "drafts"
+                model_digest = await asyncio.to_thread(hash_target_snapshot, Path(self._hf_ckpt_path))
+                draft_binding = DraftBinding(
+                    root, model_digest, draft_recipe_sha256(config.mtp),
+                    warm_manifest_sha256=config.mtp.warm_start_manifest_sha256,
+                    warm_target_pair_sha256=config.generator.inkling2_warm_target_pair_sha256,
+                )
+                root.mkdir(mode=0o700, exist_ok=False)
+                dspark_kwargs["draft_binding"] = draft_binding
         spawn_rollout = self._spawn_rollout_mesh or _default_spawn_rollout_mesh
         self._phase = "spawning meshes"
         # One rollout ActorMesh with N procs: the router routes each group to
@@ -1382,18 +1978,22 @@ class MonarchRuntime:
             spawn_env = self._spawn_env_mesh or _default_spawn_rollout_mesh
             self._environment_mesh = spawn_env(config.environment.workers)
 
-        spawn_gpu = self._spawn_gpu_meshes or _make_default_spawn_gpu_meshes(
-            resources.trainer_gpus,
-            resources.generator_gpus,
-            colocate_generators=resources.colocate_generators,
-        )
-        self._trainer_mesh, self._generator_meshes = spawn_gpu(planned_ids)
+        if self._screening_only:
+            # Keep each handle even if the next replica fails to provision.
+            self._generator_meshes.extend(_spawn_generator_meshes(planned_ids))
+        else:
+            spawn_gpu = self._spawn_gpu_meshes or _make_default_spawn_gpu_meshes(
+                resources.trainer_gpus,
+                resources.generator_gpus,
+                colocate_generators=resources.colocate_generators,
+            )
+            self._trainer_mesh, self._generator_meshes = spawn_gpu(planned_ids)
 
-        setup_elastic = self._setup_elastic_env or _default_setup_elastic_env
-        self._phase = "setting up elastic env"
-        await setup_elastic(self._trainer_mesh)
-        for mesh in self._generator_meshes:
-            await setup_elastic(mesh)
+            setup_elastic = self._setup_elastic_env or _default_setup_elastic_env
+            self._phase = "setting up elastic env"
+            await setup_elastic(self._trainer_mesh)
+            for mesh in self._generator_meshes:
+                await setup_elastic(mesh)
 
         from titaninfra.rl.runtime.actors import (
             EnvironmentActor,
@@ -1405,12 +2005,22 @@ class MonarchRuntime:
         self._phase = "spawning actors"
         ckpt_path = _require_ckpt_path(self._hf_ckpt_path)
         identity_kwargs = {"run_identity": self._run_identity} if self._run_identity is not None else {}
-        self._trainer_actor = self._trainer_mesh.spawn(
-            "trainer", TrainerActor, TrainerServiceFactory(config, ckpt_path, **identity_kwargs)
-        )
+        if task_binding is not None:
+            identity_kwargs["task_binding"] = task_binding
+        if not self._screening_only:
+            self._trainer_actor = self._trainer_mesh.spawn(
+                "trainer", TrainerActor, TrainerServiceFactory(
+                    config, ckpt_path, **identity_kwargs,
+                    **({"checkpoint_step": checkpoint_step} if checkpoint_step is not None else {}),
+                    **({"draft_binding": draft_binding} if draft_binding is not None else {}),
+                )
+            )
         for index, mesh in enumerate(self._generator_meshes):
             name = "generator" if len(self._generator_meshes) == 1 else f"generator_{index}"
-            command, port, env = _default_generator_server_spec(config, ckpt_path, index)
+            server_options = {"factory_draft": factory_draft} if factory_draft is not None else {}
+            if self._screening_only:
+                server_options["screening_only"] = True
+            command, port, env = _default_generator_server_spec(config, ckpt_path, index, **server_options)
             factory = GeneratorServiceFactory(
                 vllm_config=_replica_generator_config(config, index),
                 hf_ckpt_path=ckpt_path,
@@ -1421,7 +2031,11 @@ class MonarchRuntime:
                 server_command=command,
                 server_port=port,
                 server_env=env,
+                readiness_timeout_seconds=max(
+                    config.resources.startup_timeout_seconds, _MIN_VLLM_READINESS_TIMEOUT_SECONDS
+                ),
                 expert_replay=config.algorithm.expert_replay,
+                **dspark_kwargs,
                 **({**identity_kwargs, "replica_index": index,
                     "monitor_config": config.train.logging.resources} if identity_kwargs else {}),
             )
@@ -1448,7 +2062,7 @@ class MonarchRuntime:
             self._rollout_mesh.spawn(
                 "rollout_worker",
                 RolloutWorkerActor,
-                RolloutServiceFactory(config, ckpt_path, **identity_kwargs),
+                RolloutServiceFactory(config, ckpt_path, screening_only=self._screening_only, **identity_kwargs),
                 **rollout_spawn_kwargs,
             )
         )
@@ -1458,31 +2072,59 @@ class MonarchRuntime:
         # brings the vLLM server up and commits the born evidence. Both fan
         # out over ``.call`` (all ranks must run them); a failure here aborts
         # provisioning via the constructor's cleanup path.
-        self._phase = "initializing trainer"
-        await self._trainer_actor.initialize.call()
-        trainer_service = _TrainerServiceAdapter(self._trainer_actor)
-        self._phase = "reading trainer resume state"
-        resumed = await trainer_service.resume_state()
-        if not isinstance(resumed, Mapping):
-            raise TypeError(f"trainer resume_state must be a mapping, got {type(resumed).__name__}")
-        self._initial_state = dict(resumed)
-        ledger_path = getattr(config.environment, 'turn_ledger', None)
-        if ledger_path or 'turn_ledger' in resumed:
-            from titaninfra.rl.agent.ledger import TurnLedger
+        trainer_service = None
+        if self._screening_only:
+            version = 0
+            self._initial_state = {
+                "policy_version": version,
+                "data_cursor": 0,
+                "step_serial": 0,
+                "totals": {"accepted": 0, "excluded": 0, "pending": 0},
+            }
+        else:
+            self._phase = "initializing trainer"
+            await self._trainer_actor.initialize.call()
+            trainer_service = _TrainerServiceAdapter(self._trainer_actor)
+            self._phase = "reading trainer resume state"
+            resumed = await trainer_service.resume_state()
+            if not isinstance(resumed, Mapping):
+                raise TypeError(f"trainer resume_state must be a mapping, got {type(resumed).__name__}")
+            self._initial_state = dict(resumed)
+            ledger_path = getattr(config.environment, 'turn_ledger', None)
+            if ledger_path or 'turn_ledger' in resumed:
+                from titaninfra.rl.agent.ledger import TurnLedger
 
-            self._initial_state['turn_ledger'] = TurnLedger.resume(ledger_path, resumed).identity
-        version = self._initial_state.get("policy_version")
-        if isinstance(version, bool) or not isinstance(version, int) or version < 0:
-            raise ValueError(f"resume policy_version must be a nonnegative integer, got {version!r}")
+                self._initial_state['turn_ledger'] = TurnLedger.resume(ledger_path, resumed).identity
+            version = self._initial_state.get("policy_version")
+            if isinstance(version, bool) or not isinstance(version, int) or version < 0:
+                raise ValueError(f"resume policy_version must be a nonnegative integer, got {version!r}")
+
+            if resources.release_trainer_cache_before_generator_start:
+                # Initialization includes checkpoint restoration. Only the validated
+                # committed policy is live, and no generator has started yet.
+                self._phase = "releasing trainer CUDA cache before generator startup"
+                await trainer_service.release_unused_memory()
 
         self._phase = "starting generators"
 
-        async def start_replica(actor: Any) -> None:
-            await actor.start.call()
+        bootstrap = None
+        if version == 0 and draft_binding is not None and draft_binding.warm_manifest_sha256 is not None:
+            bootstrap = draft_binding.bootstrap_export()
+
+        async def start_replica(actor: Any) -> Any:
+            if bootstrap is not None:
+                return await actor.start.call_one(bootstrap_draft=bootstrap)
+            return await actor.start.call()
 
         starts = [asyncio.create_task(start_replica(actor)) for actor in self._generator_actors]
         try:
-            await asyncio.gather(*starts)
+            started = await asyncio.gather(*starts)
+            if bootstrap is not None:
+                draft_binding.validate_bootstrap(bootstrap, started, len(self._generator_actors))
+                path = draft_binding.root.parent / "warm-start-v0.json"
+                with path.open("x", encoding="utf-8") as stream:
+                    json.dump({"policy_version": 0, "replicas": started}, stream, sort_keys=True, allow_nan=False)
+                    stream.write("\n")
         except BaseException:
             for task in starts:
                 task.cancel()
@@ -1494,7 +2136,27 @@ class MonarchRuntime:
             generator_service = _GeneratorServiceAdapter(self._generator_actors)
             await generator_service.pause(mode="wait", clear_cache=True)
             receipt = await trainer_service.publish_weights(version)
-            await generator_service.restore(version, receipt)
+            verification = await generator_service.restore(version, receipt)
+            if draft_binding is not None:
+                saved = draft_binding.validate_barrier(self._initial_state, len(self._generator_actors))
+                restored = dict(
+                    self._initial_state,
+                    weight_receipt=dataclasses.asdict(receipt),
+                    weight_verification=dataclasses.asdict(verification),
+                )
+                current = draft_binding.validate_barrier(restored, len(self._generator_actors))
+                def resident(state):
+                    proof = state["weight_verification"]
+                    return (proof.get("replicas") or [proof])[0]["draft_resident_sha256"]
+
+                if current != saved or resident(restored) != resident(self._initial_state):
+                    raise ValueError("restored target and online draft differ from the committed checkpoint")
+            if task_binding is not None or draft_binding is not None:
+                await _record_restored_policy(
+                    self._run_identity.paths.attempt_root if self._run_identity else None,
+                    self._initial_state, receipt, verification, len(self._generator_actors),
+                    probe=generator_service.probe,
+                )
 
         self._phase = "creating controller"
         # Config type selects the controller independently of the physical
@@ -1530,6 +2192,31 @@ class MonarchRuntime:
             config.algorithm,
             **controller_kwargs,
         )
+        monitor = config.train.logging.resources
+        root = self._run_identity.paths.attempt_root if self._run_identity else self._screening_root
+        if root is not None and monitor.enabled and monitor.vllm_scrape:
+            from titaninfra.rl.backends.vllm.http import UrllibTransport
+            from titaninfra.rl.runtime.serving_health import ScreeningProgress, watch_replicas
+
+            servers = _generator_configs(config)
+            replicas = [
+                (actor, UrllibTransport(generator.base_url, monitor.scrape_timeout_seconds))
+                for actor, generator in zip(self._generator_actors, servers, strict=True)
+            ]
+            # Training workers own their metrics readers. A frozen screening
+            # pool has no RunIdentity or worker logs, so the driver samples it.
+            options = {}
+            name = "serving_health.jsonl"
+            if self._screening_only:
+                name = "screening_health.jsonl"
+                options["progress"] = [
+                    ScreeningProgress(server.base_url, max_bytes=monitor.scrape_max_bytes) for server in servers
+                ]
+            self._serving_health = asyncio.create_task(watch_replicas(
+                replicas, root / name,
+                interval=monitor.interval_seconds, timeout=monitor.scrape_timeout_seconds,
+                **options,
+            ))
         self._phase = "ready"
 
     def _abort_provisioning(self) -> None:
@@ -1573,27 +2260,62 @@ class MonarchRuntime:
         failing controller/actor close is cancelled/recorded at the deadline
         and never prevents them.
         """
-        deadline = asyncio.get_running_loop().time() + budget
-        meshes = [
-            mesh
-            for mesh in (
-                self._rollout_mesh,
-                self._environment_mesh,
-                *self._generator_meshes,
-                self._trainer_mesh,
+        now = asyncio.get_running_loop().time
+        started = now()
+        deadline = started + budget
+        meshes = {
+            id(mesh): (role, mesh)
+            for role, mesh in (
+                ("rollout", self._rollout_mesh),
+                ("environment", self._environment_mesh),
+                *((f"generator[{i}]", mesh) for i, mesh in enumerate(self._generator_meshes)),
+                ("trainer", self._trainer_mesh),
             )
             if mesh is not None
-        ]
+        }
+        health_seconds = controller_seconds = actor_seconds = 0.0
+        actor_failures = []
         try:
+            if self._serving_health is not None:
+                self._serving_health.cancel()
+                await asyncio.gather(self._serving_health, return_exceptions=True)
+                self._serving_health = None
+            health_seconds = now() - started
+            controller_started = now()
             await self._close_controller(deadline)
-            await self._close_actors(deadline)
+            controller_seconds = now() - controller_started
+            actors_started = now()
+            actor_failures = await self._close_actors(deadline)
+            actor_seconds = now() - actors_started
         finally:
-            failures = await stop_meshes(meshes, deadline=deadline)
+            mesh_started = now()
+            remaining = max(0.0, deadline - mesh_started)
+            failures = await stop_meshes((mesh for _, mesh in meshes.values()), deadline=deadline)
+            mesh_seconds = now() - mesh_started
             for mesh, exc in failures:
-                logger.error("mesh stop failed (isolated): %r: %s", mesh, exc)
+                logger.error(
+                    "mesh stop failed (isolated): role=%s mesh=%r: %s",
+                    meshes[id(mesh)][0],
+                    mesh,
+                    exc,
+                )
+            log = logger.warning if failures else logger.info
+            log(
+                "RL teardown timings: budget_s=%.3f health_s=%.3f controller_s=%.3f actors_s=%.3f "
+                "mesh_budget_s=%.3f mesh_s=%.3f mesh_failures=%d",
+                budget,
+                health_seconds,
+                controller_seconds,
+                actor_seconds,
+                remaining,
+                mesh_seconds,
+                len(failures),
+            )
             # Let cancellations of abandoned close/stop tasks settle before
             # the loop is stopped behind us.
             await asyncio.sleep(0)
+        if getattr(self, "_screening_only", False) and (actor_failures or failures):
+            raise RuntimeError("screening runtime did not confirm actor shutdown and mesh stop")
 
     async def _close_controller(self, deadline: float) -> None:
         """Bounded controller close before any actor teardown.
@@ -1619,7 +2341,7 @@ class MonarchRuntime:
         except Exception:
             logger.exception("RL controller close failed (isolated; continuing teardown)")
 
-    async def _close_actors(self, deadline: float) -> None:
+    async def _close_actors(self, deadline: float) -> list[str]:
         """Close every spawned actor, including partially started replicas.
 
         Consumers first: rollout workers, then the environment actor (so no
@@ -1628,25 +2350,37 @@ class MonarchRuntime:
         one that fails or times out is recorded and the remaining actors are
         still attempted.
         """
-        actors = [
-            actor
-            for actor in (
-                *self._rollout_actors,
-                self._environment_actor,
-                *self._generator_actors,
-                self._trainer_actor,
-            )
-            if actor is not None
-        ]
-        for actor in actors:
+
+        failures = []
+
+        async def close_one(role, actor):
+            if actor is None:
+                return
+            now = asyncio.get_running_loop().time
+            started = now()
             try:
                 await _await_with_deadline(actor.close.call(), deadline)
             except asyncio.TimeoutError:
+                failures.append(role)
                 logger.error(
-                    "RL actor close timed out (isolated; continuing teardown): %r", actor
+                    "RL actor close timed out (isolated; continuing teardown): role=%s actor=%r",
+                    role,
+                    actor,
                 )
             except Exception:
-                logger.exception("RL actor close failed (isolated; continuing teardown)")
+                failures.append(role)
+                logger.exception("RL actor close failed (isolated; continuing teardown): role=%s", role)
+            finally:
+                logger.info("RL actor close timing: role=%s elapsed_s=%.3f", role, now() - started)
+
+        for i, actor in enumerate(self._rollout_actors):
+            await close_one(f"rollout[{i}]", actor)
+        await close_one("environment", self._environment_actor)
+        # Replicas own separate vLLM servers. Finish the entire generator
+        # phase before starting trainer close, but let servers drain together.
+        await asyncio.gather(*(close_one(f"generator[{i}]", actor) for i, actor in enumerate(self._generator_actors)))
+        await close_one("trainer", self._trainer_actor)
+        return failures
 
     async def _close_async(self) -> None:
         # Consumers first: rollout workers, then the environment actor, then
@@ -1657,6 +2391,8 @@ class MonarchRuntime:
         self._rollout_actors, self._generator_actors = [], []
         self._environment_actor = None
         self._trainer_actor = None
+        if self._screening_only:
+            self._screening_closed_cleanly = True
 
 
 def build_runtime(config: RLConfig, hf_ckpt_path: str | None = None, **seams: Any) -> MonarchRuntime:

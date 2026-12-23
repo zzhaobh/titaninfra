@@ -18,7 +18,7 @@ def _render_block(block: dict) -> str:
     """Render one content block to text, returning an empty string if unknown."""
     block_type = block.get("type", "text")
 
-    if block_type == "text":
+    if block_type in ("text", "action"):
         return block.get("text", "")
 
     if block_type == "thinking":
@@ -72,7 +72,7 @@ def _extract_non_tool_content(blocks: list[dict]) -> tuple[str, str | None]:
             text_parts.append(str(block))
             continue
         btype = block.get("type", "text")
-        if btype == "text":
+        if btype in ("text", "action"):
             text_parts.append(block.get("text", ""))
         elif btype == "thinking":
             thinking_parts.append(block.get("text", ""))
@@ -287,6 +287,11 @@ def _to_ir_one_message(msg: dict, *, strict: bool = False) -> dict:
         from titaninfra.data.schema import is_user_query
 
         is_user_query(msg.get("role"), msg["user_query"])
+    content_parts = msg.get("content")
+    if role != "assistant" and isinstance(content_parts, list) and any(
+        isinstance(part, dict) and part.get("type") == "action" for part in content_parts
+    ):
+        raise InvalidSampleError("action requires assistant role")
     if strict:
         content = msg.get("content")
         calls = msg.get("tool_calls")
@@ -303,7 +308,7 @@ def _to_ir_one_message(msg: dict, *, strict: bool = False) -> dict:
             msg.get("tool_call_id", msg["tool_use_id"]) != msg["tool_use_id"]
         ):
             raise InvalidSampleError("conflicting tool_call_id and tool_use_id")
-        if "blocks" in msg:
+        if msg.get("blocks") is not None:
             if content or calls or reasoning:
                 raise InvalidSampleError("ambiguous blocks with content, tool_calls or reasoning_content")
             return msg
@@ -317,7 +322,7 @@ def _to_ir_one_message(msg: dict, *, strict: bool = False) -> dict:
                     raise InvalidSampleError("duplicate reasoning or tool call representation")
 
     # Preserve messages already in IR form verbatim.
-    if "blocks" in msg and msg.get("content") is None:
+    if msg.get("blocks") is not None and msg.get("content") is None:
         return msg
 
     # Promote tool-role content and tool_call_id into a tool_result block.
@@ -396,9 +401,14 @@ def to_ir_messages(messages: list, *, family: str | None = None) -> list[dict]:
             refs = set()
             for block in msg["blocks"]:
                 if not isinstance(block, dict) or block.get("type") not in (
-                    "text", "thinking", "tool_use", "tool_result", "image",
+                    "text", "action", "thinking", "tool_use", "tool_result", "image",
                 ):
                     raise InvalidSampleError("unsupported content block type")
+                if block["type"] == "action":
+                    if msg["role"] != "assistant":
+                        raise InvalidSampleError("action requires assistant role")
+                    if not isinstance(block.get("text"), str) or not block["text"].strip():
+                        raise InvalidSampleError("action requires nonempty text")
                 if block["type"] == "tool_use":
                     if not isinstance(block.get("input", {}), dict):
                         raise InvalidSampleError("tool call arguments must be an object")

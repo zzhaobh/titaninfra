@@ -15,8 +15,9 @@ Param-group support:
   `config.optimizers` (a real `AdamW.Config` -- upstream's current shape is a
   list of per-pattern, self-contained optimizer configs, first-match-wins;
   there is no more separate "ParamGroupConfig.optimizer_kwargs" indirection).
-- Specific per-pattern groups (`layer_lr_overrides` / `freeze_params`) are not yet
-  supported here — see `_extract_adamw_base_kwargs`'s fail-loud guard.
+- Layer learning-rate multipliers are passed separately from optimizer configs.
+  Both optimizers retain their own base LR and the scheduler scales each group.
+  Parameters with requires_grad=False are excluded before matching.
 
 This module is imported lazily from _pretrain_helpers.py only when
 optimizer_name="MuonAdamW", so it has zero import cost for regular AdamW training.
@@ -24,6 +25,8 @@ optimizer_name="MuonAdamW", so it has zero import cost for regular AdamW trainin
 
 import functools
 import logging
+import math
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -58,6 +61,7 @@ def _muon_exclude_patterns(include_router: bool) -> tuple[str, ...]:
     if include_router:
         return tuple(p for p in _MUON_EXCLUDE_PATTERNS if p != _ROUTER_PATTERN)
     return _MUON_EXCLUDE_PATTERNS
+
 
 # 3D MoE expert weight patterns eligible for batched Muon Newton-Schulz.
 _EXPERT_PARAM_PATTERNS = ("experts.w1", "experts.w2", "experts.w3")
@@ -97,16 +101,7 @@ def _classify_params(
         if freeze_patterns and any(pat in name for pat in freeze_patterns):
             continue
 
-        is_excluded = any(pat in name for pat in exclude_patterns)
-
-        is_muon_2d = param.ndim == 2 and param.numel() >= min_ndim_size and not is_excluded
-        is_muon_3d = param.ndim == 3 and param.numel() >= min_ndim_size and _is_expert_param(name)
-
-        packed_w13 = (
-            param.ndim == 4 and name.endswith("routed_experts.w13.weight")
-            and param.shape[1] == 2 and param.numel() >= min_ndim_size
-        )
-        if is_muon_2d or is_muon_3d or packed_w13:
+        if _uses_muon(name, param, min_ndim_size, exclude_patterns):
             muon_params.append(param)
         else:
             adamw_params.append(param)
@@ -114,13 +109,89 @@ def _classify_params(
     return muon_params, adamw_params
 
 
+def _uses_muon(name, param, min_ndim_size, exclude_patterns):
+    if param.ndim == 2:
+        return param.numel() >= min_ndim_size and not any(pattern in name for pattern in exclude_patterns)
+    if param.ndim == 3:
+        return param.numel() >= min_ndim_size and _is_expert_param(name)
+    return (
+        param.ndim == 4
+        and name.endswith("routed_experts.w13.weight")
+        and param.shape[1] == 2
+        and param.numel() >= min_ndim_size
+    )
+
+
+def _layer_lr_groups(model_parts, overrides, min_ndim_size, include_router):
+    """Assign canonical parameter identities to one optimizer and one ordered LR group."""
+    from torchtitan.components.checkpointer.utils import canonical_fqn
+
+    rules = {}
+    for pattern, scale in overrides.items():
+        if not isinstance(pattern, str) or not pattern or type(scale) not in (int, float):
+            raise ValueError(f"Invalid layer_lr_overrides entry {pattern!r}: {scale!r}")
+        if not math.isfinite(scale) or scale < 0:
+            raise ValueError(f"Invalid layer_lr_overrides scale for {pattern!r}: {scale!r}")
+        try:
+            rules[pattern] = re.compile(pattern)
+        except re.error as error:
+            raise ValueError(f"Invalid layer_lr_overrides pattern {pattern!r}: {error}") from error
+
+    assignments = {}
+    fqn_names = set()
+    used = set()
+    shadowed = set()
+    by_part = []
+    excludes = _muon_exclude_patterns(include_router)
+    for model in model_parts:
+        muon_groups, adamw_groups = {}, {}
+        for name, param in model.named_parameters(remove_duplicate=False):
+            if not param.requires_grad:
+                continue
+            name = canonical_fqn(name)
+            matches = [pattern for pattern, regex in rules.items() if regex.search(name)]
+            pattern = matches[0] if matches else None
+            is_muon = _uses_muon(name, param, min_ndim_size, excludes)
+            old = assignments.get(param)
+            if old is not None:
+                old_name, old_optimizer, old_pattern = old
+                if (is_muon, pattern) != (old_optimizer, old_pattern):
+                    raise ValueError(f"Conflicting optimizer groups for a shared parameter: {old_name!r} and {name!r}")
+                continue
+            if name in fqn_names:
+                raise ValueError(f"Optimizer parameter name {name!r} is shared by distinct parameters")
+            fqn_names.add(name)
+            assignments[param] = name, is_muon, pattern
+            used.add(pattern)
+            shadowed.update(matches[1:])
+            groups = muon_groups if is_muon else adamw_groups
+            groups.setdefault(pattern, []).append(param)
+        by_part.append((muon_groups, adamw_groups))
+
+    unused = [pattern for pattern in rules if pattern not in used]
+    if unused:
+        raise ValueError(f"layer_lr_overrides patterns matched no unclaimed trainable parameters: {unused!r}")
+    if shadowed:
+        logger.warning("Earlier layer_lr_overrides take precedence over overlapping matches for %s", sorted(shadowed))
+    return by_part
+
+
+def _scaled_optimizer_groups(params_by_pattern, base_kwargs, overrides):
+    # Keep the unscaled group first when present, then preserve user rule order.
+    return [
+        {"params": params_by_pattern[pattern], **base_kwargs, "lr": base_kwargs["lr"] * overrides.get(pattern, 1.0)}
+        for pattern in (None, *overrides)
+        if pattern in params_by_pattern
+    ]
+
+
 def _extract_adamw_base_kwargs(optimizers: list) -> dict[str, Any]:
     """Read base AdamW hyperparameters from the catch-all config entry.
 
     Upstream optimizer entries are self-contained configs with first-match-wins
     patterns. The mixed container supports exactly one catch-all AdamW entry;
-    specific per-pattern groups fail loudly because classification does not yet
-    assign different learning rates by pattern.
+    specific optimizer configs fail loudly because mixed groups carry LR
+    multipliers separately from the base optimizer configuration.
     """
     catch_all = None
     specific = []
@@ -132,12 +203,9 @@ def _extract_adamw_base_kwargs(optimizers: list) -> dict[str, Any]:
 
     if specific:
         raise NotImplementedError(
-            "MixedOptimizersContainer 暂不支持 layer_lr_overrides / freeze_params "
-            "（specific optimizer pattern 条目）—— 每个条目自带 lr，但 "
-            "MixedOptimizer 的参数分类目前只有 Muon/AdamW 二分，不认识按 pattern "
-            "分派不同 lr 这层，需要单独设计才能支持。当前只支持单一 catch-all "
-            f"AdamW 条目的标准 Muon 配方。收到的 specific patterns: "
-            f"{[opt_cfg.pattern for opt_cfg in specific]}"
+            "MixedOptimizersContainer requires a catch-all AdamW config. Pass layer_lr_overrides "
+            "as multipliers and freeze parameters before building the optimizer. "
+            f"Unexpected specific optimizer patterns: {[opt_cfg.pattern for opt_cfg in specific]}"
         )
     if catch_all is None:
         raise ValueError(
@@ -165,9 +233,8 @@ class MixedOptimizersContainer(OptimizersContainer):
 
     AdamW base hyperparams (lr/betas/eps/weight_decay/fused/foreach) come from
     the catch-all ``pattern='.*'`` ``AdamW.Config`` entry in ``config.optimizers``
-    (assembled by ``_build_optimizer_config``). Specific per-pattern entries
-    (``layer_lr_overrides`` / ``freeze_params``) are not yet supported on this
-    path — see ``_extract_adamw_base_kwargs`` (fail-loud).
+    (assembled by ``_build_optimizer_config``). The optional per-pattern
+    multipliers apply separately to the AdamW and Muon base LRs.
 
     Inherits OptimizersContainer's full interface: step(), zero_grad(),
     state_dict(), load_state_dict(), and Stateful protocol.
@@ -175,6 +242,9 @@ class MixedOptimizersContainer(OptimizersContainer):
 
     @dataclass(kw_only=True, slots=True)
     class Config(OptimizersContainer.Config):
+        layer_lr_overrides: dict[str, float] | None = None
+        """Ordered FQN regexes and their multipliers for both optimizer base LRs."""
+
         muon_lr: float = 0.02
         """Learning rate for Muon (2D linear params)."""
 
@@ -196,6 +266,9 @@ class MixedOptimizersContainer(OptimizersContainer):
         muon_ns_dtype: str = "bf16"
         """NS computation dtype: 'bf16' (default) or 'fp32'."""
 
+        muon_ns_inductor_deterministic: bool | None = None
+        """Bind Inductor determinism for Muon's Newton-Schulz only. None preserves historical compilation."""
+
         muon_scale_factor: float = 1.0
         """Muon update scale multiplier (1.0=original, 0.2=Moonlight)."""
 
@@ -214,8 +287,12 @@ class MixedOptimizersContainer(OptimizersContainer):
         config: Config,
         *,
         model_parts: list[nn.Module],
+        parallelism_context: Any | None = None,
         enable_accelerator_graph: bool = False,
     ) -> None:
+        # Accepted for interface parity with upstream OptimizersContainer; the
+        # custom Muon and torch.optim.AdamW instances built here do not consume it.
+        self.parallelism_context = parallelism_context
         # Accept the upstream enable_accelerator_graph keyword for interface
         # compatibility, but reject enabling it until Muon's Newton-Schulz and
         # dtype-conversion paths are proven graph-capturable.
@@ -250,34 +327,46 @@ class MixedOptimizersContainer(OptimizersContainer):
         total_muon_params = 0
         total_adamw_params = 0
 
-        for model in self.model_parts:
-            muon_params, adamw_params = _classify_params(
-                model,
-                min_ndim_size=config.muon_min_ndim_size,
-                include_router=config.muon_include_router,
+        overrides = config.layer_lr_overrides
+        if overrides:
+            groups = _layer_lr_groups(
+                self.model_parts, overrides, config.muon_min_ndim_size, config.muon_include_router
             )
+        else:
+            groups = []
+            for model in self.model_parts:
+                muon, adamw = _classify_params(
+                    model,
+                    min_ndim_size=config.muon_min_ndim_size,
+                    include_router=config.muon_include_router,
+                )
+                groups.append(({None: muon} if muon else {}, {None: adamw} if adamw else {}))
 
-            if muon_params:
+        for muon_groups, adamw_groups in groups:
+            muon_param_groups = _scaled_optimizer_groups(muon_groups, muon_kwargs, overrides or {})
+            if muon_param_groups:
                 muon_opt = Muon(
-                    [{"params": muon_params, **muon_kwargs}],
+                    muon_param_groups,
                     ns_dtype=ns_dtype,
+                    ns_inductor_deterministic=config.muon_ns_inductor_deterministic,
                     **muon_kwargs,
                 )
                 self._muon_optimizers.append(muon_opt)
                 all_optimizers.append(muon_opt)
-                total_muon_params += len(muon_params)
-                all_params.extend(muon_params)
+                for group in muon_param_groups:
+                    total_muon_params += len(group["params"])
+                    all_params.extend(group["params"])
             else:
                 self._muon_optimizers.append(None)
 
-            if adamw_params:
-                adamw_opt = torch.optim.AdamW(
-                    [{"params": adamw_params, **adamw_kwargs}]
-                )
+            adamw_param_groups = _scaled_optimizer_groups(adamw_groups, adamw_kwargs, overrides or {})
+            if adamw_param_groups:
+                adamw_opt = torch.optim.AdamW(adamw_param_groups, **adamw_kwargs)
                 self._adamw_optimizers.append(adamw_opt)
                 all_optimizers.append(adamw_opt)
-                total_adamw_params += len(adamw_params)
-                all_params.extend(adamw_params)
+                for group in adamw_param_groups:
+                    total_adamw_params += len(group["params"])
+                    all_params.extend(group["params"])
             else:
                 self._adamw_optimizers.append(None)
 
@@ -291,8 +380,7 @@ class MixedOptimizersContainer(OptimizersContainer):
 
         if not all_params:
             raise ValueError(
-                "MixedOptimizer: no parameters left to optimize. Check your "
-                "model / param_group configuration."
+                "MixedOptimizer: no parameters left to optimize. Check your model / param_group configuration."
             )
 
         self._post_init(all_params)

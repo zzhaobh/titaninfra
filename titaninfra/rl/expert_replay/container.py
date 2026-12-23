@@ -1,7 +1,7 @@
 """Packed routed-experts forward input and its SPMD annotation.
 
 ``RoutedExpertsReplayInput`` wraps the one packed routing tensor of a
-microbatch — ``(num_microbatch_tokens, num_hidden_layers, top_k)`` with ``-1``
+microbatch — ``(num_microbatch_tokens, num_route_layers, top_k)`` with ``-1``
 on every padded row — and rides to the model inside the microbatch's
 ``model_kwargs`` under the ``routed_experts`` key. Upstream moving
 (``TokenizedTrainingMicrobatch.to_input_dict``) only touches tensors, so the
@@ -27,7 +27,7 @@ __all__ = ["RoutedExpertsReplayInput"]
 class RoutedExpertsReplayInput:
     """Non-tensor forward kwarg holding the packed routing tensor.
 
-    ``tensor`` is ``(num_microbatch_tokens, num_hidden_layers, top_k)``;
+    ``tensor`` is ``(num_microbatch_tokens, num_route_layers, top_k)``;
     ``-1`` marks rows with no routing (per-sample padding and the microbatch
     tail), so the signed dtype is part of the contract, never uint.
     """

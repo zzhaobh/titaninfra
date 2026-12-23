@@ -33,6 +33,7 @@ class SegKind(str, Enum):
                     the model emits it, so it IS trained (class-B). The ONLY
                     MARKER-family kind permitted to carry loss.
     CONTENT         user / assistant plain text
+    ACTION          assistant action text and its family-specific delimiters
     THINKING        assistant <think>...</think> body -- may be scaled
     TOOL_CALL       assistant <tool_call>...</tool_call> body
     TOOL_RESULT     tool-side response merged into user shell
@@ -44,6 +45,7 @@ class SegKind(str, Enum):
     MARKER = "marker"
     STOP_MARKER = "stop_marker"
     CONTENT = "content"
+    ACTION = "action"
     THINKING = "thinking"
     TOOL_CALL = "tool_call"
     TOOL_RESULT = "tool_result"
@@ -90,7 +92,7 @@ def _base_mask(kind: SegKind, role: Role) -> float:
     Rule:
       * role != "assistant"                  → 0.0 (framework-authored turn)
       * assistant + STOP_MARKER/CONTENT/
-        THINKING/TOOL_CALL                   → 1.0 (model decodes it)
+        ACTION/THINKING/TOOL_CALL            → 1.0 (model decodes it)
       * assistant + MARKER/SYSTEM/
         TOOLS_HEADER/TOOL_RESULT             → 0.0 (framework-injected)
       * IMAGE (any role)                     → 0.0 (vision input, not generated)
@@ -100,6 +102,7 @@ def _base_mask(kind: SegKind, role: Role) -> float:
     if kind in (
         SegKind.STOP_MARKER,
         SegKind.CONTENT,
+        SegKind.ACTION,
         SegKind.THINKING,
         SegKind.TOOL_CALL,
     ):

@@ -1,7 +1,7 @@
-"""Actor-critic Batcher: pack value fields in the upstream token order.
+"""Actor-critic batch builder: pack value fields in the upstream token order.
 
-``ActorCriticBatcher`` subclasses the upstream ``Batcher`` unchanged and
-overrides only ``_pack_training_samples``: the token packing is the upstream
+``ActorCriticBatcher`` subclasses the upstream ``TrainingBatchBuilder`` unchanged
+and overrides only ``_pack_training_samples``: the token packing is the upstream
 ``super()`` call, then each sample's ``rewards``/``returns``/``old_values``
 land in EXACTLY the upstream order — per-sample ``field[1:]`` (the same shift
 as ``advantages``: packed row ``i`` carries the field of sample position
@@ -10,11 +10,11 @@ tail up to ``microbatch.input.numel()``. The packed tensors ride an
 :class:`ActorCriticTrainingMicrobatch` whose ``as_input_dict`` adds
 ``returns``/``old_values`` to ``loss_kwargs`` for the value loss; ``rewards``
 and the per-sample :class:`ActorCriticSampleSpan` tuple stay microbatch fields
-for the Task 3 value pre-pass + GAE write-back. A plain ``TrainingSample``, a
+for the value pre-pass + GAE write-back. A plain ``TrainingSample``, a
 missing field, a field misaligned with ``token_ids`` or a non-finite value
 raises ``ValueError`` instead of training on fabricated zeros.
 
-:class:`ActorCriticExpertReplayBatcher` (Task 5) composes this packer with
+:class:`ActorCriticExpertReplayBatcher` composes this packer with
 the expert-replay one through plain MRO — value fields, spans AND the
 ``routed_experts`` model kwarg land in one microbatch for the combined
 actor-critic x R3 arm.
@@ -27,7 +27,10 @@ from typing import Any
 
 import numpy as np
 import torch
-from torchtitan.rl.trainer.batcher import Batcher, TrainingMicrobatch
+from torchtitan.rl.trainer.training_batch_builder import (
+    TrainingBatchBuilder,
+    TrainingMicrobatch,
+)
 from torchtitan.rl.trainer.training_sample_builder import TrainingSample
 from torchtitan.tools.utils import round_up
 
@@ -54,8 +57,8 @@ class ActorCriticSampleSpan:
     ``start`` is the sample's first packed row (post-shift); ``num_tokens``
     its real row count (``token_ids.size - 1``); the next span starts
     ``round_up(num_tokens, per_sample_pad_multiple)`` later. ``terminated``
-    carries the episode's terminal/truncated flag so the Task 3 GAE write-back
-    can bootstrap truncated episodes without re-reading the rollout.
+    carries the episode's terminal/truncated flag so the value pre-pass + GAE
+    write-back can bootstrap truncated episodes without re-reading the rollout.
     """
 
     start: int
@@ -90,19 +93,19 @@ class ActorCriticTrainingMicrobatch(TrainingMicrobatch):
         return {**input_dict, "loss_kwargs": loss_kwargs}
 
 
-class ActorCriticBatcher(Batcher):
-    """Upstream ``Batcher`` that also packs actor-critic value fields.
+class ActorCriticBatcher(TrainingBatchBuilder):
+    """Upstream ``TrainingBatchBuilder`` that also packs actor-critic value fields.
 
     Selected by the trainer service only for the actor-critic arm; the
-    critic-free run keeps the plain upstream ``Batcher`` (or the
-    expert-replay subclass) with the exact legacy class and kwargs.
+    critic-free run keeps the plain upstream builder (or the expert-replay
+    subclass) with the exact legacy kwargs.
     """
 
     @dataclass(kw_only=True, slots=True)
-    class Config(Batcher.Config):
+    class Config(TrainingBatchBuilder.Config):
         def __post_init__(self) -> None:
             # Explicit base call: zero-argument super() fails in slots=True dataclasses.
-            Batcher.Config.__post_init__(self)
+            TrainingBatchBuilder.Config.__post_init__(self)
 
     def _pack_training_samples(
         self, training_samples: list[TrainingSample]
@@ -163,6 +166,9 @@ class ActorCriticBatcher(Batcher):
             routing_token_counts=microbatch.routing_token_counts,
             model_kwargs=microbatch.model_kwargs,
             vision_processor=microbatch.vision_processor,
+            generator_topk_token_ids=microbatch.generator_topk_token_ids,
+            generator_topk_logprobs=microbatch.generator_topk_logprobs,
+            replays_kept_sets=microbatch.replays_kept_sets,
             rewards=packed["rewards"],
             returns=packed["returns"],
             old_values=packed["old_values"],
@@ -189,7 +195,7 @@ class ActorCriticExpertReplayBatcher(ActorCriticBatcher, ExpertReplayBatcher):
         def __post_init__(self) -> None:
             # Explicit base call: zero-argument super() fails in slots=True
             # dataclasses. The expert-replay base __post_init__ runs the
-            # upstream Batcher checks and validates the pinned spec.
+            # upstream TrainingBatchBuilder checks and validates the spec.
             ExpertReplayBatcher.Config.__post_init__(self)
 
 

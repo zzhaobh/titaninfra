@@ -16,6 +16,7 @@ from titaninfra.rl import RLConfig
 from titaninfra.rl.datasets.squad_search import SQuADSearchDataset
 from titaninfra.rl.environments import LocalToolEnv, MessageEnv
 from titaninfra.rl.gym.tools import SEARCH_SYSTEM_PROMPT, make_search_tool, search_qa_messages
+from titaninfra.rl.task_pair import ToolTaskPair
 from titaninfra.rl.types import Sample
 
 DATASET_PATH = "examples.rl.kimi_search_qa:search_qa_dataset"
@@ -25,10 +26,14 @@ TOOL_NAME = "search"
 
 SYSTEM_PROMPT = SEARCH_SYSTEM_PROMPT
 
+TASK_PAIR = ToolTaskPair(
+    dataset=DATASET_PATH, factory=FACTORY_PATH, rubric=REWARD_FN_PATH, tool="search", dataset_seed=0
+)
+
 
 def search_qa_dataset() -> Iterator[Sample]:
     """Download two bounded, answerable SQuAD train samples and render prompts."""
-    samples = SQuADSearchDataset.Config(split="train", max_samples=2).build()
+    samples = SQuADSearchDataset.Config(split="train", max_samples=2, seed=TASK_PAIR.dataset_seed).build()
     for sample in samples:
         yield Sample(
             sample_id=sample.sample_id,
@@ -60,7 +65,7 @@ def make_kimi_search_qa_config(
     data = base.model_dump(mode="python")
     data["environment"] = environment.model_dump(mode="python")
     data["rubric"] = rubric.model_dump(mode="python")
-    return RLConfig(**data)
+    return RLConfig(**data, task_pair=TASK_PAIR)
 
 
 __all__ = [

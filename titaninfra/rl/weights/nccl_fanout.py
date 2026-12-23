@@ -8,6 +8,10 @@ from dataclasses import asdict
 from math import prod
 from typing import Any
 
+import torch
+
+from titaninfra.rl.weights.channel_plan import channel_agreement
+
 _REQUIRED = (
     "source",
     "client",
@@ -29,8 +33,10 @@ def fits_pack_buffer(metadata: Iterable[Any], buffer_bytes: int) -> bool:
 
 def can_fanout(engines: Sequence[Any]) -> bool:
     """Require compatible vLLM NCCL channels on the same trainer rank."""
-    if len(engines) < 2:
-        return False
+    return len(engines) >= 2 and _compatible_channels(engines)
+
+
+def _compatible_channels(engines: Sequence[Any]) -> bool:
     first = engines[0]
     return all(
         all(hasattr(engine, attr) for attr in _REQUIRED)
@@ -44,8 +50,24 @@ def can_fanout(engines: Sequence[Any]) -> bool:
 
 
 class _FanOutGroup:
+    """One view over the per-replica trainer-side transfer groups.
+
+    Every replica's trainer-side group is created inside the trainer process
+    on the trainer's own card (vLLM builds it with the current device index),
+    so one packed buffer can be broadcast to all of them. The packed producer
+    allocates its buffers on ``device`` and each group asserts its input
+    tensor is on its own device, so the devices have to agree; ``shared``
+    records whether they do.
+    """
+
     def __init__(self, engines: Sequence[Any]) -> None:
         self.groups = [engine.model_update_group for engine in engines]
+        devices = [getattr(group, "device", None) for group in self.groups]
+        self.device = devices[0] if devices else None
+        self.shared = (
+            self.device is not None
+            and all(device is not None and device == self.device for device in devices)
+        )
 
     def broadcast(self, tensor: Any, src: int = 0, stream: Any = None) -> None:
         for group in self.groups:
@@ -106,63 +128,126 @@ def send_sparse_chunk_fanout(engines: Sequence[Any], patches: Iterable[Any]) -> 
 def _broadcast(engines: Sequence[Any], source: Any, meta: Any) -> None:
     first = engines[0]
     group = _FanOutGroup(engines)
-    iterator = first._checked_iter(source, meta)
     if first.packed:
         from vllm.distributed.weight_transfer.packed_tensor import packed_nccl_broadcast_producer
 
-        # Let the producer advance the iterator on its own CUDA side streams.
-        packed_nccl_broadcast_producer(
-            iterator=iterator,
-            group=group,
-            src=0,
-            post_iter_func=lambda item: item[1],
-            buffer_size_bytes=first.packed_buffer_size_bytes,
-            num_buffers=first.packed_num_buffers,
-        )
-    else:
-        for _, tensor in iterator:
-            group.broadcast(tensor)
+        if group.shared:
+            # Every replica's trainer-side group lives on the trainer's own
+            # card, so one packed buffer can be broadcast to all of them: the
+            # source is walked once, the chunks are packed once, and each
+            # group receives the same bytes. Walking the source per replica
+            # would repeat the trainer-side gather (a collective between the
+            # trainer ranks) a different number of times per rank, and the
+            # ranks would drift apart and hang.
+            packed_nccl_broadcast_producer(
+                iterator=first._checked_iter(source, meta),
+                group=group,
+                src=0,
+                post_iter_func=lambda item: item[1],
+                buffer_size_bytes=first.packed_buffer_size_bytes,
+                num_buffers=first.packed_num_buffers,
+            )
+            return
 
-
-def send_weights_fanout(engines: Sequence[Any], source: Any) -> None:
-    """Run one synchronous publish on every trainer rank for compatible engines."""
-    first = engines[0]
-    meta = source.metadata
-    if not first.is_sender:
-        for _ in source.iter_full():
-            pass
-        first._post_send_sync()
+        # The replica groups do not share a device, so a packed buffer cannot
+        # be broadcast to all of them at once. The gather is a collective
+        # between the trainer ranks and does not depend on the replica, so it
+        # runs once and the receivers share the pass. The tensors move to the
+        # host as they are produced: the producer copies them to its own card,
+        # and holding them on the device would double the memory of a model
+        # that barely fits.
+        shared = [
+            (
+                name,
+                tensor.to("cpu", non_blocking=False)
+                if isinstance(tensor, torch.Tensor)
+                else tensor,
+            )
+            for name, tensor in first._checked_iter(source, meta)
+        ]
+        for engine in engines:
+            packed_nccl_broadcast_producer(
+                iterator=iter(shared),
+                group=engine.model_update_group,
+                src=0,
+                post_iter_func=lambda item: item[1],
+                buffer_size_bytes=first.packed_buffer_size_bytes,
+                num_buffers=first.packed_num_buffers,
+            )
+        del shared
         return
+    for _, tensor in first._checked_iter(source, meta):
+        # NCCL reads numel elements from data_ptr without inspecting strides.
+        if isinstance(tensor, torch.Tensor) and not tensor.is_contiguous():
+            tensor = tensor.contiguous()
+        group.broadcast(tensor)
 
+
+def _begin_updates(engines: Sequence[Any], meta: Any, executor: ThreadPoolExecutor) -> list:
     from vllm.distributed.weight_transfer.nccl_engine import NCCLWeightTransferUpdateInfo
 
     for engine in engines:
         engine.client.start_weight_update()
-    executor = ThreadPoolExecutor(max_workers=len(engines))
-    try:
-        futures = []
-        for engine in engines:
-            if meta == engine._sent_meta:
-                info = NCCLWeightTransferUpdateInfo()
-            else:
-                info = NCCLWeightTransferUpdateInfo(
-                    names=[m.name for m in meta],
-                    dtype_names=[str(m.dtype).removeprefix("torch.") for m in meta],
-                    shapes=[list(m.shape) for m in meta],
-                )
-            futures.append(executor.submit(engine.client.update_weights, asdict(info)))
-        for future in futures:
-            if future.done():
-                future.result()
-        _broadcast(engines, source, meta)
-        for future in futures:
+    futures = []
+    for engine in engines:
+        if meta == engine._sent_meta:
+            info = NCCLWeightTransferUpdateInfo()
+        else:
+            info = NCCLWeightTransferUpdateInfo(
+                names=[m.name for m in meta],
+                dtype_names=[str(m.dtype).removeprefix("torch.") for m in meta],
+                shapes=[list(m.shape) for m in meta],
+            )
+        futures.append(executor.submit(engine.client.update_weights, asdict(info)))
+    for future in futures:
+        if future.done():
             future.result()
-    finally:
-        # Failed broadcasts can leave receivers blocked in NCCL.
-        executor.shutdown(wait=False)
+    return futures
 
-    for engine in engines:
-        engine.client.finish_weight_update()
+
+def send_weights_fanout(engines: Sequence[Any], source: Any) -> None:
+    """Drive one or more dense channels with the same collective order on all ranks."""
+    executor = None
+    try:
+        # A rejected start or an already-failed update must not leave the other
+        # trainers inside full_tensor while the sender reports an RPC failure.
+        with channel_agreement("sender readiness"):
+            first = engines[0]
+            meta = source.metadata
+            if not _compatible_channels(engines) or first.source is not source:
+                raise ValueError("Incompatible weight fanout channels")
+            for engine in engines:
+                rank = getattr(engine, "rank", None)
+                if rank is not None and engine.is_sender != (rank == 0):
+                    raise ValueError("Dense fanout requires global rank 0 as its only sender")
+            if any(getattr(m, "owners", None) is not None and m.owners[:1] != (0,) for m in meta):
+                raise ValueError("Dense fanout requires global rank 0 as every first owner")
+            if first.is_sender:
+                executor = ThreadPoolExecutor(max_workers=len(engines))
+                futures = _begin_updates(engines, meta, executor)
+
+        # Once a collective is in flight, a lost peer can still require job
+        # teardown. This gate covers ranks that have completed their traversal.
+        with channel_agreement("receiver completion"):
+            if first.is_sender:
+                _broadcast(engines, source, meta)
+                for future in futures:
+                    future.result()
+                for engine in engines:
+                    engine.client.finish_weight_update()
+            else:
+                for _ in source.iter_full():
+                    pass
+    except BaseException:
+        for engine in engines:
+            engine._sent_meta = None
+        raise
+    finally:
+        if executor is not None:
+            # A failed broadcast may have left an RPC blocked inside NCCL.
+            executor.shutdown(wait=False, cancel_futures=True)
+
     first._post_send_sync()
-    for engine in engines:
-        engine._sent_meta = meta
+    if first.is_sender:
+        for engine in engines:
+            engine._sent_meta = meta

@@ -105,3 +105,6 @@ tests/fixtures/tokenizers/**/special_tokens_map.json
 tests/fixtures/tokenizers/**/generation_config.json
 tests/fixtures/tokenizers/**/tiktoken.model
 tests/fixtures/tokenizers/**/tokenization_moonshot.py
+/assets
+/test_outputs/
+/test_checkpoints/

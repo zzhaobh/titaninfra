@@ -202,7 +202,13 @@ class DeepSeekV4StateDictAdapter:
                 self._hash_layer_ids.add(str(idx))
 
     # ---- from_hf: HF checkpoint → titaninfra state_dict --------------------
-    def get_hf_storage_reader(self, path: str, from_quantized: bool = False):
+    def get_hf_storage_reader(
+        self,
+        path: str,
+        from_quantized: bool = False,
+        *,
+        thread_count: int | None = None,
+    ):
         """Storage reader for DCP-loading a HF safetensors checkpoint.
 
         deepseek_v4 HF weights ship unquantized bf16 here (the make_hf_16b init
@@ -212,7 +218,13 @@ class DeepSeekV4StateDictAdapter:
         """
         return HuggingFaceStorageReader(path)
 
-    def from_hf(self, hf_state_dict: dict[str, Any]) -> dict[str, Any]:
+    def from_hf(
+        self, hf_state_dict: dict[str, Any], *, is_quantized_layout: bool = False
+    ) -> dict[str, Any]:
+        if is_quantized_layout:
+            raise ValueError(
+                f"{type(self).__name__} does not support loading quantized HF checkpoints."
+            )
         state_dict: dict[str, Any] = {}
         skipped: list[str] = []
         # Buffer one half of each gate/up pair until its sibling shows up,
@@ -277,7 +289,13 @@ class DeepSeekV4StateDictAdapter:
         return state_dict
 
     # ---- to_hf: titaninfra state_dict → HF checkpoint ----------------------
-    def to_hf(self, state_dict: dict[str, Any]) -> dict[str, Any]:
+    def to_hf(
+        self, state_dict: dict[str, Any], *, to_quantized_layout: bool = False
+    ) -> dict[str, Any]:
+        if to_quantized_layout:
+            raise ValueError(
+                f"{type(self).__name__} does not support loading quantized HF checkpoints."
+            )
         hf_state_dict: dict[str, Any] = {}
 
         for key, value in state_dict.items():

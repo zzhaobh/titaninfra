@@ -53,6 +53,7 @@ CPU 上唯一支持的路径——真实训练需要 GPU（见支持矩阵与运
 
 | Recipe | 展示内容 |
 |---|---|
+| [examples/rl/inkling2_mini_grpo.py](../../examples/rl/inkling2_mini_grpo.py) | 默认的 RL 基础设施调试配方。8 张卡运行 OpenMath 同步 GRPO，覆盖循环 Transformer、MoE 和同卡休眠换权。 |
 | [examples/rl/kimi_math.py](../../examples/rl/kimi_math.py) | 最小单轮 GRPO：GSM8K 风格数学 prompt 的小组采样、冻结策略 preflight、完整 strict-native 一致性配置。 |
 | [examples/rl/kimi_openmath16.py](../../examples/rl/kimi_openmath16.py) | 更宽的单轮 GRPO：更大的 sibling 组与并发 rollout 组、chunked lm_head+loss、preflight 与周期冻结策略评估、可选诊断。 |
 | [examples/rl/kimi_math16.py](../../examples/rl/kimi_math16.py) | 每个 prompt 十六个 sibling，两个单卡 vLLM 副本（四卡拓扑）。 |
@@ -64,12 +65,16 @@ CPU 上唯一支持的路径——真实训练需要 GPU（见支持矩阵与运
 | [examples/rl/kimi_ppo.py](../../examples/rl/kimi_ppo.py) | critic-free PPO（`advantage_estimator="batch_mean"`）：只替换算法臂的 tool-math recipe。 |
 | [examples/rl/kimi_if.py](../../examples/rl/kimi_if.py) | IF gym 上的指令遵循 PPO：单轮或三轮对话，逐轮累计约束计分。 |
 
+运行下例前，先准备原始推理权重、转换后的训练权重和 OpenMath 训练数据。选择新的输出目录。图像 GRPO 回归暂时使用下文的 Kimi-VL 配方。
+
 ```python
-from examples.rl.kimi_math import build_config
+import os
+from examples.rl.inkling2_mini_grpo import build_config
 from titaninfra.rl import RLTrainer
 
-config = build_config()  # 或 make_kimi_*_config(dump_folder=..., ckpt_subdir=...)
-trainer = RLTrainer(config=config, hf_ckpt_path="/models/Kimi-VL-A3B")
+os.environ["TITANINFRA_INKLING2_RAW"] = "/models/Inkling-2-Mini-raw"
+config = build_config(root="/outputs/inkling-debug")
+trainer = RLTrainer(config=config, hf_ckpt_path="/models/Inkling-2-Mini-hf")
 result = trainer.run()
 ```
 
@@ -79,12 +84,38 @@ manifest 路径、已提交 optimizer update 数和最终 policy version）。�
 还会在 run 目录写入 resolved-config 记录和带逐步
 accepted/excluded/pending 闭包与失败计数的 manifest。
 
+### 用 Kimi-VL 跑 Geometry3K
+
+使用 [Geometry3K 配方](../../examples/rl/kimi_geometry3k.py)，将[固定版本数据](https://huggingface.co/datasets/hiyouga/geometry3k/tree/fd21e533e1e50d0662a2bf7b223e60511bd5f8b7/data)
+放在本地，把包含 `data/*.parquet` 的根目录传给 `path`，并安装 `eval` 扩展中的 Math-Verify。
+读取时会校验三个分片，对训练题去重，单独保留验证集。开发模式对一道题采样两次，
+完整配方每步取四道题，每题采样四次，固定使用 300 道验证题评估。
+
+运行 Kimi-VL 图像回归时，训练端和生成端统一加载同一份
+[Kimi-VL-A3B-Instruct 权重](https://huggingface.co/moonshotai/Kimi-VL-A3B-Instruct/tree/398eede0903cd983a2bfa0cc634e9ac1d843f375)。
+Thinking 版本可能在得出答案后反复验算，直到用完生成预算。遇到策略版本长时间不变，
+先看停止原因，再检查同一题的完整回答是否有奖励差异。切换权重后请使用新的运行目录。
+
+给 `make_kimi_geometry3k_config` 传入 `context_tokens=16384`，单轮图文输入展开后最多占
+1,024 个 token，回答最多可用 15,360 个 token。省略该参数会保留原来的 8,192 上下文和
+3,584 个回答 token 上限。多轮任务仍为上一轮回答预留输入空间。
+
+只要任一轮以 `length` 结束，整条轨迹就会在组内排名、优势估计和损失计算前被排除，
+诊断记录仍保留原始位置。剩余完整回答不足两条或奖励相同，GRPO 就跳过该组。
+评分只看最终回答中最后一个完整的 `\boxed{...}`。长度预算覆盖整段生成，不强制补思考结束标记。
+
+可选的 `rollout.repetition_detection` 接受 `min_pattern_size`、`max_pattern_size`、
+`min_count` 和有限负数 `reward`。生成端只接收前三项。只有 vLLM 同时返回
+`finish_reason="repetition"` 和 `stop_reason="repetition_detected"` 才会触发这项奖励。
+省略整个配置即可关闭检测。请求超时、响应格式错误仍按执行故障处理。
+
+打包后个别 DP 列可能全部是填充。开启 logprob 一致性校验后，每个非空列都要满足
+配置的阈值，各列实际校验的 token 总数也要与打包后的损失分母一致，优化器才能更新。
+全局有效 token 数为零时校验失败。
+
 ## 配置形状
 
-`RLConfig` 是唯一的根 recipe。`RLConfig.model` 与 `RLConfig.train` 就是
-Pretrain、SFT、CPT 使用的同一组 `ModelConfig`/`TrainConfig` 类——没有
-RL 专用副本，也没有字段翻译。其余 section 是冻结的小型 Pydantic 模型
-（`extra="forbid"`），拼错或不支持的字段在构造时即失败：
+`RLConfig` 是根配置，与 Pretrain、SFT、CPT 共用 `ModelConfig` 和 `TrainConfig`。其余配置采用冻结的 Pydantic 模型，构造时拒绝未知字段。
 
 | Section | 作用 |
 |---|---|
@@ -94,15 +125,43 @@ RL 专用副本，也没有字段翻译。其余 section 是冻结的小型 Pyda
 | `rollout`（`RolloutConfig`） | 采样点、prompt/response token 预算、logprob 模式、种子。 |
 | `resources`（`MonarchConfig`） | trainer/generator GPU 数、rollout worker 数、并发、设备 id、可选同卡部署。 |
 | `generator`（`VLLMConfig`） | 原生 vLLM generate server：URL、采样镜像、服务上下文、prefix caching。 |
-| `weights`（`VLLMWeightConfig`） | trainer 与 generator 之间的权重传输后端（`"nccl"` 全量 BF16 或 `"sparse_nccl"` 分片本地 BF16 delta）与 dtype。 |
+| `weights`（`VLLMWeightConfig`） | `"nccl"` 默认发送全量 BF16 权重，`"sparse_nccl"` 发送分片本地 BF16 增量。Inkling-2 Mini 的全量 NCCL 发布可设 `match_inkling2_hf_export_dtypes=true`，保留 HF 导出时指定的 FP32 参数和缓冲区。仅接受布尔值，默认 `false`。 |
 | `schedule`（`SyncConfig` \| `PipelinedConfig` \| `AsyncConfig`） | 严格同步步、on-policy DCP-save 重叠（age 0）、有界 age-one lookahead，或带 `wait`/`drop`/`correct` 陈旧策略处理的有界 FIFO 异步 rollout。 |
 | `stability`（`StabilityConfig`） | 一致性门模式与阈值（recipe 必须显式声明）。 |
+| `prompt_filter`（`PromptFilterConfig`） | 可选的训练前筛题，默认关闭。推理和评分单独调度。 |
 | `rollout_test` / `evaluation` | 可选冻结策略 preflight 与周期固定样本评估；默认为 `None`。 |
 | `diagnostics`（[DiagnosticsConfig](config.md#diagnosticsconfig)） | 可选重产物；标量指标与样本身份始终记录。 |
 
-每个 recipe 都满足 `num_prompts_per_step × group_size =
-train.global_batch_size`。`train.steps` 是跨运行的总 optimizer update
-目标；`RLResult.steps` 统计本次调用提交的 update 数。
+各配置都满足 `num_prompts_per_step × group_size = train.global_batch_size`。`train.steps` 是跨运行的总更新目标，`RLResult.steps` 只统计本次调用实际提交的更新。
+
+### 在首次 GRPO 更新前筛题
+
+同步 GRPO 使用单轮函数或消息数据流、带种子的生成器和二值奖励函数时，可以将下面的 `prompt_filter` 传给 `RLConfig`，同时保持 `rollout_test` 关闭。示例按每步 4 题、每题 4 个回答、共 2 步设置。
+
+```python
+from titaninfra.rl import PromptFilterConfig, PromptFilterResourcesConfig
+
+prompt_filter = PromptFilterConfig(
+    enabled=True,
+    sample_count=128,
+    prompts_per_batch=64,
+    samples_per_prompt=8,
+    min_pass_rate=0.0,
+    max_pass_rate=1.0,
+    min_valid_responses=2,
+    max_truncation_rate=1.0,
+    seed=1729,
+    resources=PromptFilterResourcesConfig(
+        gpu_memory_utilization=0.85,
+        max_num_seqs=16,
+        max_num_batched_tokens=4096,
+    ),
+)
+```
+
+冻结的 v0 用任务分配的全部 GPU 运行 vLLM，单个 rollout worker 共享请求池并调用评分函数。并发请求数默认等于卡数乘每卡序列数，并发题组数默认等于筛选批宽。可分别用 `prompt_filter.resources` 中的 `max_concurrent_rollouts` 和 `max_concurrent_rollout_groups` 限制。此阶段不启动训练、优化器或 PPO 价值头，启用 DSpark 时使用静态原厂草稿头。
+
+筛题按整批执行，每题采样次数须为训练组大小的整数倍。去掉长度截断后，正确率须严格落在上下界之间。默认保留既有正确又有错误回答的题。评分失败、题量不足或资源释放失败都会阻止训练。训练按原题序重新生成。恢复时读取 checkpoint 中的筛选结果和游标，跳过筛题。用 `manifest.json` 的 `prompt_filter` 核对奖励分布和交接时间，计算有效更新成本时计入筛题耗时，验证集保持原样。
 
 ## 算法：GRPO、DAPO、critic-free PPO 与 actor-critic PPO
 
@@ -290,10 +349,12 @@ Completion 的 token ID 与行为 logprob 保持原始生成值：训练样本�
 在训练路径（`train.seq_len` 覆盖 `max_prompt_tokens +
 max_response_tokens`）与服务路径（vLLM 服务上下文覆盖同一预算）上都被强制。
 
-唯一支持的采样点是 `temperature=1, top_p=1, top_k=0` 加处理后 logprob，
-在 rollout 配置与 vLLM server 配置上一致强制。token 来源显式保留；处理后
-行为 logprob 不被假设与 trainer 重算值逐位一致，可选的 ULP observer 度量
-该差异（以 `ulp_reference_floor=1e-3` 为参考幅值下限，避免 `log p = 0` 附近
+GRPO 使用 `top_p=1`、`top_k=0` 和有限的 `rollout.temperature`，范围为
+[0.01, 2]，默认 0.5。生成器从 rollout 派生采样参数，显式冲突会在启动前报错。
+vLLM 的行为 logprob 和训练端的打分都使用除以同一温度的 logits。
+下限用于避免 vLLM 隐式提高温度。此路径不支持贪心或核采样。
+系统保留逐 token 的来源。可选的 ULP 观察器报告两端的打分差异
+（以 `ulp_reference_floor=1e-3` 为参考幅值下限，避免 `log p = 0` 附近
 的 fp32 次正规数爆炸，并与 `abs_diff`、重要性比率尾部分位、k3 KL、Kish ESS
 及几何掩码 shadow 比例一同报告）。loss 由训练侧 logits 在原始 token 上计算，行为 logprob、优势与
 loss mask 逐 token 对齐。
@@ -361,7 +422,7 @@ loss mask 逐 token 对齐。
 
 | 维度 | 本 release 支持 |
 |---|---|
-| 模型 | `kimi_k2_7/Kimi-VL-A3B`（固定上游配置；Kimi recipe 只是示例——核心 API 模型无关，但其他模型没有已验证的 renderer/weight adapter） |
+| 模型 | `kimi_k2_7/Kimi-VL-A3B`。当前开发分支另用 `inkling2_loop/Mini` 调试纯文本 GRPO，见下文 |
 | 并行 | TP=PP=CP=1；FSDP 之上 EP=2 或 EP=4 |
 | 拓扑 | 默认 trainer/generator GPU 静态分离；4 trainer + 4 generator 同卡为 **opt-in**（`resources.colocate_generators=True`） |
 | 算法 | Dr.GRPO；GSPO；GRPO；critic-free PPO（`batch_mean`）；actor-critic PPO（`gae` + `CriticConfig`，共享 value head，token 级 GAE，仅同步）；GRPO 与 critic-free PPO 可选解耦 `tis=TISConfig(...)`（GRPO 同步 fresh + DCP resume 已真机验证） |
@@ -371,7 +432,7 @@ loss mask 逐 token 对齐。
 | 权重传输 | `nccl` 全量 BF16 单 gather 扇出（默认，已真机验证）；`sparse_nccl` 分片本地 BF16 delta 与多副本分块扇出（`pp=cp=1`，已真机验证） |
 | 优化器 | AdamW，fp32 master 权重与 fp32 optimizer state |
 | Loss | `kl_coef=0`，`loss_reduction="token_mean"` |
-| 采样 | `temperature=1`、`top_p=1`、`top_k=0`；`generator.structured_outputs` 仅限评估/客户端，RL 训练显式拒绝 |
+| 采样 | `top_p=1`、`top_k=0`、`0.01 ≤ temperature ≤ 2`（共享默认 0.5，generator 由 rollout 派生），`generator.structured_outputs` 仅限评估/客户端，RL 训练显式拒绝 |
 | 一致性 | 仅 `stability.mode="strict_native"` |
 | Checkpoint | `ckpt_interval >= 1`，`async_checkpoint="disabled"`，末次提交强制保存，从最近完整 DCP 与 sidecar 恢复 |
 
@@ -470,8 +531,10 @@ PY
   不是逐位一致证明。
 - `logprob_ulp` 在 TIS 改写损失分母前保留 vLLM 行为策略的 logprob，按块对齐现有训练 logits，
   不改变训练计算。分块损失也报告逐序列几何掩码的影子统计。
-  `train/kl_k3_mean`、`train/logprob_abs_diff_mean` 和 `train/ratio_mean` 比较当前训练策略与行为策略；
-  `train/ess_mean / train/ulp_tokens` 是按 token 加权的有效样本量占比，
+  `train/kl_k3_mean`、`train/logprob_abs_diff_mean` 比较当前训练策略和行为策略。
+  当损失占用 `train/ratio_mean` 时，观察器的概率比均值使用 `train/ulp_ratio_mean`。
+  跨卡原始概率比的有效样本占比看 `train/logprob_ess_fraction`。
+  `train/ess_mean` 是各卡局部 ESS 的加权平均，不能再除以全局 token 数。
   `train/seq_geometric_reject_fraction` 是影子掩码会拒绝的序列占比。
   策略年龄为 1 时，行为策略在版本 `v-1` 下生成数据，而冻结旧策略是训练端更新前权重
   `theta_pre = v`：`o - b` 衡量的是 `v` 与 `v-1` 的差距（逐 token 受上限截断），
@@ -489,6 +552,19 @@ PY
 - 周期冻结策略评估在固定样本快照上报告带 bootstrap 区间的奖励。它是当前
   策略下的 train-fit 证据，不是 held-out 泛化，也绝不推进训练数据游标。
 
+### 训练与采样精度
+
+对齐同一策略版本、温度、采样候选集合与已提交的有效动作。令 d 为训练端 logprob
+减去采样时的行为 logprob，r = exp(d)。逐有效动作计算 MAE 与 K3 均值
+`mean(expm1(d) - d)`。跨卡按 `sum(r)^2 / (N * sum(r^2))` 计算 ESS/N。
+空 rank 不贡献动作，缺失证据不能当成零误差。
+
+用 `train/logprob_over_0_1_fraction`、`train/logprob_abs_diff_max` 和
+`train/logprob_abs_diff_p99_max`（各卡 p99 中的最大值）排查异常。
+调整阈值前对照同一输入下的损失、梯度和参数更新。`train/tis_shadow_*` 只模拟截断，
+`train/tis_clip_fraction` 和 `train/tis_mean_weight` 对应实际修正。
+初始概率比越界与裁剪实际改变有符号目标函数要分别统计。
+
 ### 优化器更新前的一致性检查
 
 `diagnostics.parity.mode` 默认 `off`。`native` 按秩检查整个打包步选中的 FP32 logprob 有限，默认要求带下限的 ULP 最大值 ≤ 2³⁰、平均绝对差 ≤ 0.05、绝对差超过 0.1 的比例 ≤ 10%。`bitwise` 要求 FP32 逐位一致，含有符号零。任一秩失败即在优化器更新前中止。
@@ -499,22 +575,33 @@ PY
 
 ## 运行时环境
 
-RL 运行需要完整 GPU 依赖栈：
-
-- 公开 [Dockerfile](../../Dockerfile) 提供已验证的基础运行时：CUDA 13.2 +
-  cuDNN（Ubuntu 24.04）、Python 3.12，以及固定 TorchTitan revision
-  `3f967b109edc0c3653fd5a7c82152636a0cb6cdd`（已验证包含上游
-  `torchtitan.rl` 包与原生 LoRA checkpoint 类型映射）。
-- [docker/titaninfra-full.Dockerfile](../../docker/titaninfra-full.Dockerfile)
-  在此基础上定义完整 GPU 环境，包括 vLLM、torchmonarch、DeepEP 和 FlashMLA。该镜像只是
-  构建定义；构建并在你自己的 GPU 上验证是运维方的责任——本仓库不发布预
-  构建或预验证镜像。
-- 没有 RL pip extra。请按完整 Dockerfile 定义准备 vLLM 与 torchmonarch。
+[根目录 Dockerfile](../../Dockerfile) 固定使用 TorchTitan `429b33b9fac14323c097771dfaa0ab11d246e1b7`
+和 vLLM `0.35.0`。请为所选配方准备 torchmonarch 和 GPU 依赖，启动前核对实际运行的
+推理服务、训练进程和各工作进程的版本。[旧版完整镜像定义](../../docker/titaninfra-full.Dockerfile)
+仍包含早期 vLLM 设置，需要单独验证兼容性。
 
 共享 `ModelConfig`/`TrainConfig` 字段见 [API 参考](api.md)，通用
 checkpoint/导出流程见[训练指南](training.md)。
 
 ## 检查点和权重校验开销
+
+Geometry3K、合成图格、GSM8K 计算器和 SQuAD 检索配方会在本次运行目录写入
+`task_pair.json`。请使用固定版本的本地 safetensors 快照。启动时，各个 actor 都会用
+控制器的指纹核对数据顺序、配方、软件版本和模型文件哈希。训练器的镜像状态和
+`rl_state.json` 会同时保存指纹。后者还记录 DCP 元数据和各分片的大小与 SHA-256。
+保存和恢复时各需完整读取一次这些文件。指定检查点根目录时会选择编号最大的一步。
+若该步缺少分片、已清理或校验失败，启动会停止。要恢复保留的较早步骤，请将
+`train.resume_from` 指向具体的 `step-N` 目录，并使用新的检查点根目录。控制器
+会在启动训练进程前复制所选步骤并再次校验。恢复需要任务指纹和完整训练状态，
+请将 `train.exclude_from_loading` 留空。
+
+空批次会推进输入游标并保留最近的发布回执。恢复时会把回执与 DCP 中的镜像逐项核对。
+全量验证会对比各生成副本的校验和清单摘要。开始新一轮采样前，`restored_policy.json`
+会记录各新副本的实测结果。若检查点中保存了上一版清单摘要，还会核对并记录该摘要。
+
+使用原生稠密 NCCL 传输时，启动器会核对服务端和 worker 的 vLLM 构建版本，
+两种校验模式都会加载 worker 扩展。权重发布后，训练 rank 0 在 `run.json` 中记录
+各接收进程的 PID、GPU UUID 和通信组坐标。抽样校验还会加载下文所述的校验中间件。
 
 实测 16B MoE 每次同步 DCP 保存写入约 125 GB，每次全量 CPU SHA-256 校验含设备拷贝约 34 秒。生产长跑可设 `train.ckpt_interval=10`、`train.keep_latest_k=2`（不允许 1）。故障时可能丢失上次保存后的更新；末步强制保存。严格恢复验收仍应每步保存。
 
@@ -526,11 +613,75 @@ checkpoint/导出流程见[训练指南](training.md)。
 
 ## Inkling 2 Mini（实验性）
 
-[示例](../../examples/rl/inkling2_mini_grpo.py) 要求[转换后的浮点权重](../en/training.md#inkling-2-mini)、`inkling2_loop/Mini`、`inkling2_loop` 渲染器、同步 GRPO、`tp=cp=pp=1`、标准 EP、冻结视觉塔与投影层、NCCL，且关闭专家回放。`<|end_message|>` 分隔内容块，`200006` 结束采样。已验证 nightly 将 `200005` 展开为标记和每格一个 `200054`；训练占位范围只含网格。可选 BF16 插件已通过稠密参数与专家参数的 NCCL 局部换权测试。图像 GRPO 仍未开放。
+[示例](../../examples/rl/inkling2_mini_grpo.py) 要求[转换后的浮点权重](../en/training.md#inkling-2-mini)、`inkling2_loop/Mini`、`inkling2_loop` 渲染器、同步 GRPO、`tp=cp=pp=1`、标准 EP、冻结视觉塔与投影层、NCCL。基础配方关闭专家回放，循环层回放单独验证。`<|end_message|>` 分隔内容块，`200006` 结束采样。已验证 nightly 将 `200005` 展开为标记和每格一个 `200054`；训练占位范围只含网格。可选 BF16 插件已通过稠密参数与专家参数的 NCCL 局部换权测试。图像 GRPO 仍未开放。
 
-将 `TITANINFRA_INKLING2_RAW` 指向原始量化快照，`TITANINFRA_INKLING2_VLLM` 指向已安装 BF16 插件的独立 vLLM 可执行文件。训练端使用转换后的浮点目录。四个 TP1 推理副本与 EP4 训练进程同卡部署，使用一级休眠、0.40 推理显存比例、八块损失计算和 `MuonAdamW`（`muon_lr=1e-4`）。换权时交错排列 W13 的 gate 与 up 行以匹配原生 SwiGLU。
+`StreamConfig.image_budget` 可在 Grain SFT 中启用图像尺寸预算。受控单轮探针可用
+`RendererConfig(family="inkling2_loop", image_budget=...)` 配置预算，并调用
+`titaninfra.rl.environments.renderer.build_configured_renderer`，传入 tokenizer
+及为正数的 prompt、回答和上下文 token 上限。共享构造器取 prompt 上限与
+「上下文减预留回答」两者的较小值，渲染时先计入原生文本和包装，再为图像网格分配 token。
+回执记录实际尺寸、网格、计数和图像摘要。
 
-GSM8K 在推理强度 0.1 下答对 64/72 题，所有组内奖励方差均为零。冒烟测试改用固定版本的 OpenMathInstruct-2 `train_1M` 训练集和严格 boxed 评分。以种子 0、温度 1、推理强度 0.1 和 1024 词元回答预算筛选出八道题，每题八次采样答对 2–6 次。每次从流中读取两道新题。三次尝试中有一个空批次，成功提交版本 1 和 2，接受 12 条、排除 12 条、待处理 0 条。两个版本的四个副本校验均一致，视觉权重摘要保持不变。
+公开 `RLConfig` 仍拒绝配置 renderer 预算，也拒绝为 Inkling 启用
+`generator.image_inputs`。Kimi-VL 沿用原有图像流程，暂未接入新预算适配器。
+启用预算的渲染器拒绝前缀复用，已验证的 RL 转 SFT 回放要求原始图像证据。
+直接使用 `MessageCenter` 时也会从生成上下文中预留所请求的回答空间。
+Mini 预算的范围见[训练文档](../en/training.md#inkling-2-mini)。
+
+Mini 的维护版 GRPO 和 DSpark 配方默认使用 32,768 token 的训练序列和 vLLM 总上下文，
+prompt 上限为 1,024 token，回答上限为 16,384 token（包含思考）。原生筛题沿用这些 rollout
+长度限制。可以显式传入 `context_tokens`、`max_prompt_tokens` 或 `max_response_tokens`。
+未指定回答上限时，配方使用 `min(16384, context_tokens - max_prompt_tokens)`。
+复现历史 8K 总窗口和 4K 回答上限时，显式设置
+`context_tokens=8192, max_prompt_tokens=1024, max_response_tokens=4096`。
+
+Mini OpenMath GRPO、DSpark 和原生筛题默认保留数据集的原始提示，包括已有的系统消息
+和 boxed 答案要求。传入 `--concise-system-prompt` 可追加标准简洁指令，传入
+`--concise-system-prompt "自定义提示"` 可追加指定文本。用
+`--no-concise-system-prompt` 可显式选择原始提示。Python 配方通过
+`concise_system_prompt` 指定文本。已封存的调试题池沿用凭证绑定的提示。
+图文筛题对应的选项是 `--screen-concise-system-prompt [TEXT]` 与
+`--no-screen-concise-system-prompt`，默认同样保留原题提示。
+
+可选的 `algorithm.length_penalty` 使用 `LengthPenaltyConfig`，仅对二元 reward 的
+GRPO 训练 advantage 生效。默认值为 `free_tokens=256`、`min_delta_tokens=64`、
+`ramp_tokens=2048`、`max_penalty=0.2`；长度统计各轮生成 token，包含思考和采样到的终止符。
+正确回答的参照长度为 `free_tokens` 与最短正确同组回答长度中的较大值。差距小于
+`min_delta_tokens` 时不扣分；达到门槛后，扣分在 `ramp_tokens` 范围内线性增加，最高为
+`max_penalty`。错误回答保持 0。全对组只做均值中心化，不除以标准差，因此长度偏好仍受扣分上限约束。
+省略该字段（默认）会保留原评分和配置序列化。原始 rubric 分数、筛题与评估均不改变。
+rollout 指标提供
+`reward/length_penalty/{eligible_groups,eligible_responses,length_only_groups,penalized_responses,raw_reward_mean,training_reward_mean,penalty_mean}`；
+`reward/zero_variance_groups` 统计原始 reward 方差，应与 `admission/accepted` 和长度惩罚指标并读。
+续训时会校验配置惩罚与已提交 sidecar 一致。
+
+新建 Mini 文本 GRPO、DSpark 和原生筛题默认使用最低数值强度 `0.0`（`none`）。
+模型仍可能生成思考 token。Python 可通过 `reasoning_effort` 覆盖，实跑和校准启动器
+可传 `--effort`。如需复现旧版仅由 renderer 保存的 `0.1` 配置，Python 使用
+`legacy_reasoning_effort=True`，实跑启动器使用 `--legacy-reasoning-effort`。
+封存题池继承记录的强度并拒绝与之冲突的覆盖。
+
+下例将八卡 OpenMath 调试的总窗口固定为 12,288 token，显式使用名为 `minimal` 的
+`0.1` 强度。按默认 prompt 上限计算，回答和思考合计最多 11,264 token。
+
+```python
+from examples.rl.inkling2_mini_grpo import build_config
+
+cfg = build_config(gpus=8, context_tokens=12288, reasoning_effort="minimal", temperature=0.5)
+```
+
+`rollout.max_prompt_tokens` 和 `rollout.max_response_tokens` 均为正整数，两者之和必须同时满足训练和推理窗口。Inkling 的 `rollout.effort` 接受 [0, 0.99] 内的有限数值，或以下名称。旧字段 `renderer.reasoning_effort` 同时出现时，数值必须一致。强度通过提示词传递，设为 0 仍可能出现思考段。Kimi-VL 请省略该选项。先排除触及长度上限的整条回答，再统计组内奖励差异。
+
+| 名称 | none | minimal | low | medium | high | xhigh | max |
+|---|---|---|---|---|---|---|---|
+| 强度 | 0 | 0.1 | 0.2 | 0.7 | 0.9 | 0.99 | 0.99 |
+
+将 `TITANINFRA_INKLING2_RAW` 指向原始量化快照。启动器会加载 BF16 插件，只有指定其他 vLLM 可执行文件时才需设置 `TITANINFRA_INKLING2_VLLM`。训练端使用转换后的浮点目录。八卡新任务默认使用一个八路分片组和 EP8，每卡在每个 MoE 层持有 16 个完整专家。八个 TP1 推理副本共享全局请求池。单组训练保持 `balance_packed_rows` 关闭。需要复现历史双副本组 HSDP 布局时，使用 `build_config(gpus=8, ep=4)`。每步并行处理 4 道题的 16 条回答。每个 rank 的每个微批最多放一条样本，避免短回答集中到一张卡。推理使用 45% 显存预算和一级休眠。用 `build_config(gpus=4)` 可选用单组 4 卡，每步 2 道题。训练使用八块损失计算和 `MuonAdamW`（`muon_lr=1e-4`）。换权时交错排列 W13 的 gate 与 up 行以匹配原生 SwiGLU。
+
+对比评测或性能时，固定留出集样本、种子、策略和 token 上限。短窗口调试和固定留出集
+结果只覆盖各自记录的设置。新默认值本身无法证明 32K 吞吐、生成质量或训练稳定性。
+
+在早期 1,024 token 筛选实验中，GSM8K 在推理强度 0.1 下答对 64/72 题，所有组内奖励方差均为零。冒烟测试改用固定版本的 OpenMathInstruct-2 `train_1M` 训练集和严格 boxed 评分。以种子 0、温度 1、推理强度 0.1 和 1024 词元回答预算筛选出八道题，每题八次采样答对 2–6 次。每次从流中读取两道新题。三次尝试中有一个空批次，成功提交版本 1 和 2，接受 12 条、排除 12 条、待处理 0 条。两个版本的四个副本校验均一致，视觉权重摘要保持不变。
 
 ## Rollout 监督范围
 

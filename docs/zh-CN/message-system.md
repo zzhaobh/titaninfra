@@ -91,6 +91,61 @@ Message(
 
 普通文本。Assistant 文本通常参与训练，system/user/tool 文本通常被屏蔽。
 
+### `ActionBlock` 和可选的动作后训练 recipe
+
+[动作后训练模块](../../titaninfra/recipes/action/README.md) 集中说明词表准备、导出和新增模型的接入步骤。
+
+动作是带语义的 assistant 文本。数据只存动作内容，边界符由模型自己的编码器插入。
+
+```json
+{"role":"assistant","blocks":[{"type":"action","text":"1,2;","weight":0},{"type":"action","text":"3,4"}]}
+```
+
+相邻动作块只生成一组边界符。这里第一段是已执行动作，作为上下文保留。若改变权重的位置
+会切开一个 token，样本会被拒绝。默认的 `supervise_only=["action"]` 只监督动作内容和
+新增的动作专用标记。开始标记跟随第一段权重，结束标记跟随最后一段权重。原生角色、
+消息结束符、EOS、图片、思考、工具和普通文本都不参与此项损失。块内的显式权重无法重新启用
+白名单外的监督。
+
+```python
+from titaninfra.recipes import ActionRecipe
+
+recipe = ActionRecipe(family="inkling2_loop", reserved_ids={"<|content_action|>": 200007})
+model = recipe.prepare("/models/mini-float", "/models/mini-action")
+center = model.message_center(reasoning_effort="none")
+prompt = center.render([{"role": "user", "content": "Move the gripper."}])
+```
+
+准备阶段只执行一次，输入是转换后的浮点 HF 模型。训练进程用
+`recipe.attach("/models/mini-action")` 打开准备好的目录。首次 SFT 使用
+`TrainConfig(**model.train_options, ...)` 和 `StreamConfig(**model.stream_options, ...)`，
+图文数据另传 `resolution_policy`。RL 使用同一个 `str(model.path)` 和
+`RolloutConfig(**model.rollout_options, ...)`。普通训练无需引入 recipe。
+
+- Inkling-2-Mini 使用 `<|content_action|>` 和原生消息结束符。示例显式复用原版 Mini 的
+  200007 空槽。切换版本应重新核对。200054 是图片占位符，禁止复用。省略空槽映射时追加
+  ID，新增行按原分词结果求均值初始化。当前打包版 Mini vLLM 需要原始矩阵大小，RL 请用空槽。
+- Qwen3 在 assistant 末尾用 `<action>` 和 `</action>` 包住一段动作，同轮不能混合工具调用。
+  尚未适配的模型明确拒绝该 recipe。带权重的 RL 不支持同时开启专家路由回放。
+- 完整 DCP 保留续训状态和词表版本。准备好的模型和 `to_hf` 导出的 safetensors 目录
+  带有扩展词表、`vocab_override.json` 和独立的 `encoding/` 包。训练后可调用
+  `model.export(checkpoint, output, model_name="inkling2_loop/Mini")`。检查代码后可在模型目录运行以下代码。
+
+```python
+from encoding import load_encoder
+
+encoder = load_encoder(reasoning_effort="none")
+ids = encoder.encode_messages([{"role": "user", "content": "Move the gripper."}])
+# result = encoder.decode_completion(new_ids, finish_reason="stop")
+```
+
+解码只传新采样的 ID，保留真实停止 token。图文输入用 `encoder.render` 获取图片和占位符。
+`encoder.apply_chat_template` 提供单对话兼容入口。动作模型移除原 Jinja，普通
+`AutoTokenizer` 不会自动执行模型目录里的 Python。连接使用同一权重和词表的 vLLM
+token 接口时，可用 `await center.generate(messages, config=client_config,
+request_id="case-1", verify_action=True)` 对照原始采样 ID、停止位置与原生 SFT 动作标签。
+训练和推理的 thinking effort 必须一致。Inkling 的单轮轨迹回放还核对图片与监督权重。
+
 ### `ThinkingBlock`
 
 ```json
@@ -140,7 +195,7 @@ Assistant 发起的工具调用。`id` 与后续 tool result 配对；`input` �
 }
 ```
 
-SFT 接受 `base64` 或 `bytes` 来源，JSONL 推荐使用 base64。Qwen3.5 和
+SFT 接受 `base64` 或 `bytes` 来源。Parquet/Lance 消息使用二进制 `bytes`；JSONL 仅承载纯文本，携带多模态媒体会被拒绝。Qwen3.5 和
 Inkling 2 Mini 均支持 user 图像，图像 token 不参与 loss。Mini 还支持关联唯一调用 ID 的
 tool 图像，以及将并行调用的结果分成多条 tool 消息。
 
@@ -342,7 +397,7 @@ DeepSeek V4 和 Kimi-VL 均声明 `FEATURE_HISTORY_SUMMARY_BLOCK`，分别支持
 
 | 原生编码器 | 类型默认倍率 | 助手显式 `block.weight` |
 |---|---|---|
-| `qwen3`, `inkling2_loop` | `text`, `thinking`, `tool_use` | `text`, `thinking`, `tool_use` |
+| `qwen3`, `inkling2_loop` | `text`, `action`, `thinking`, `tool_use` | `text`, `action`, `thinking`, `tool_use` |
 | `qwen3_5`, `gemma4`, `gpt_oss`, `deepseek_v4` | `thinking` | — |
 | `qwen2_5`, `llama3`, `deepseek_v3`, `kimi_vl` | — | — |
 

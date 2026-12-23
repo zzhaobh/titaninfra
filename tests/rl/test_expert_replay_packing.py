@@ -9,7 +9,7 @@ Expected production surface (all under ``titaninfra.rl.expert_replay``):
   completion without an artifact still yields the plain upstream
   ``TrainingSample`` (disabled path is class-for-class the old behavior).
 * ``container.RoutedExpertsReplayInput`` — the non-tensor forward kwarg
-  wrapping the packed ``(num_microbatch_tokens, num_hidden_layers, top_k)``
+  wrapping the packed ``(num_microbatch_tokens, num_route_layers, top_k)``
   int16/int32 tensor (``-1`` = padding, so uint8 routing never widens).
   It implements the upstream ``SpmdAnnotatedInput`` protocol
   (``annotate_spmd_types()``) and ``to(device)`` moves its tensor.
@@ -95,7 +95,7 @@ def _batcher(spec: ExpertReplayConfig, *, num_tokens: int = 16, per_sample_pad_m
         dp_degree=1,
         pad_id=0,
         temperature=1.0,
-        register_rdma_microbatch=None,
+        num_topk_logprobs=0, replays_kept_sets=False,
     )
 
 
@@ -216,23 +216,24 @@ def test_routed_shape_inconsistent_with_spec_fails_loud():
 
 
 def test_disabled_batcher_keeps_legacy_microbatch_without_routed_experts():
-    from torchtitan.rl.trainer.batcher import Batcher
+    from torchtitan.rl.trainer.training_batch_builder import TrainingBatchBuilder
 
     routing = _routing(4, seed=10)
     samples = [_routed_sample(5, routing)]
 
-    batcher = Batcher.Config(rdma_min_tensor_bytes=None).build(
+    batcher = TrainingBatchBuilder.Config(rdma_min_tensor_bytes=None).build(
         num_tokens_per_microbatch_per_dp_rank=16,
         max_context_length=16,
         num_prompts_per_train_step=1,
         dp_degree=1,
         pad_id=0,
         temperature=1.0,
-        register_rdma_microbatch=None,
+        num_topk_logprobs=0,
+        replays_kept_sets=False,
     )
     microbatch = batcher._pack_training_samples(samples)
 
-    assert type(batcher) is Batcher
+    assert type(batcher) is TrainingBatchBuilder
     assert "routed_experts" not in microbatch.model_kwargs
 
 
@@ -244,14 +245,14 @@ def test_batcher_config_requires_the_expert_replay_spec():
 
 
 def test_real_batcher_factory_selects_subclass_only_when_replay_enabled():
-    from torchtitan.rl.trainer.batcher import Batcher
+    from torchtitan.rl.trainer.training_batch_builder import TrainingBatchBuilder
 
     from titaninfra.rl.services.trainer import _default_batcher_factory
 
     common = dict(
         # Mirrors TrainerService._batcher_kwargs exactly; the production
-        # factory supplies register_rdma_microbatch=None itself, so it must
-        # not appear here.
+        # factory supplies num_topk_logprobs/replays_kept_sets defaults itself,
+        # so they must not appear here.
         num_tokens_per_microbatch_per_dp_rank=16,
         max_context_length=16,
         num_prompts_per_train_step=1,
@@ -267,7 +268,7 @@ def test_real_batcher_factory_selects_subclass_only_when_replay_enabled():
 
     disabled = _default_batcher_factory(**common)
     assert type(disabled) is MessageBatcher
-    assert isinstance(disabled, Batcher)
+    assert isinstance(disabled, TrainingBatchBuilder)
 
     enabled = _default_batcher_factory(
         **{**common, "expert_replay": ExpertReplayConfig(enabled=True)}
@@ -367,7 +368,7 @@ def test_routed_experts_survive_the_real_microbatch_input_dict():
     """The container is a top-level model kwarg that upstream device moving
     leaves untouched (it is not a tensor) and the SPMD backend drives through
     the protocol."""
-    from torchtitan.rl.trainer.batcher import TrainingMicrobatch
+    from torchtitan.rl.trainer.training_batch_builder import TrainingMicrobatch
 
     spec = ExpertReplayConfig(enabled=True)
     samples = [_routed_sample(5, _routing(4, seed=11))]
@@ -377,3 +378,57 @@ def test_routed_experts_survive_the_real_microbatch_input_dict():
 
     assert isinstance(input_dict["routed_experts"], RoutedExpertsReplayInput)
     assert isinstance(microbatch, TrainingMicrobatch)
+
+
+def test_response_origins_follow_admitted_request_order_through_trim():
+    import io
+
+    from titaninfra.rl.diagnostics.response_origin import PackedResponseSpan
+    from titaninfra.rl.expert_replay.artifact import RoutedExpertsArtifact
+    from titaninfra.rl.services.packed_trim import trim_rank_column
+    from titaninfra.rl.training import rollout_to_training_documents
+    from titaninfra.rl.types import Completion, Rollout, RolloutStatus, Turn
+
+    def sample(request_id, *, sources=None, record=True):
+        routes = _routing(3)
+        raw = io.BytesIO()
+        np.save(raw, routes, allow_pickle=False)
+        completion = Completion(
+            token_ids=(5, 6),
+            behavior_logprobs=(-0.5, -1.0),
+            finish_reason="stop",
+            policy_version=0,
+            message={"role": "assistant", "content": "answer"},
+            request_id=request_id,
+            behavior_request_ids=sources,
+            routed_experts=RoutedExpertsArtifact(raw.getvalue(), routes.shape, "uint8"),
+        )
+        rollout = Rollout("sample", 0, RolloutStatus.COMPLETED, (Turn(completion, prompt_token_ids=(1, 2)),))
+        (document,) = rollout_to_training_documents(
+            rollout, 1.0, group_index=0, rollout_index=0, record_response_origins=record,
+        )
+        return document
+
+    first, second = sample("request-a"), sample("request-b")
+    assert sample("request-a", record=False).response_origin is None
+    assert sample("joined", sources=("original", "continuation")).response_origin is None
+    batcher = _batcher(ExpertReplayConfig(enabled=True), per_sample_pad_multiple=4)
+    # Both completions have identical content and length. Actual pack order
+    # determines the positions of their different request IDs.
+    leaf = batcher._pack_training_samples([second, first])
+    empty = batcher._pack_training_samples([])
+    groups, _ = trim_rank_column(
+        [[(empty, leaf)]], dp_rank=1, dp_degree=2, alignment=4, width=16,
+        expect_r3=True, model_family="inkling2_loop",
+        global_loss_token_counts=torch.tensor(4), global_routing_token_counts=torch.tensor(6),
+    )
+    trimmed = groups[0][0].preprocess_images()
+    assert trimmed.input.numel() == 8
+    assert trimmed.response_spans == (
+        PackedResponseSpan(1, 3, "request-b"),
+        PackedResponseSpan(5, 7, "request-a"),
+    )
+    assert trimmed.loss_mask.nonzero().flatten().tolist() == [1, 2, 5, 6]
+    assert trimmed.labels[6].item() == 6
+    assert "response_spans" not in trimmed.as_input_dict()
+    assert not hasattr(empty, "response_spans")

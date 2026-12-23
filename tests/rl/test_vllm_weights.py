@@ -1,7 +1,7 @@
-"""Wire tests for the narrow native-vLLM 0.33.1 weight-update HTTP client.
+"""Wire tests for the narrow native-vLLM 0.35 weight-update HTTP client.
 
 Endpoints and payloads mirror the remote dev-mode RL router verified against
-vLLM 0.33.1 (``vllm/entrypoints/rl/online/api_router.py``). Only weight
+vLLM 0.35 (``vllm/entrypoints/rl/online/api_router.py``). Only weight
 *metadata* travels as HTTP JSON; tensors move over the NCCL/IPC transfer
 engine initialized by ``/init_weight_transfer_engine``.
 """
@@ -288,3 +288,16 @@ def test_weight_client_supports_injected_transport():
     assert _run(client.current_version()) == "w1"
     assert transport.requests[0]["method"] == "GET"
     assert transport.requests[0]["path"] == "/weight_info"
+
+
+def test_channel_plan_worker_readback_rpc(server):
+    _, handler = server
+    handler.canned_body = {"results": [{"channel_rank": 1}]}
+    assert _run(_client(server, request_timeout_seconds=None).weight_channel()) == [{"channel_rank": 1}]
+    assert handler.last_request["path"] == "/collective_rpc"
+    request = _last_json(handler)
+    assert request["method"] == "titaninfra_weight_channel"
+    assert 0 < request["timeout"] <= 30
+    handler.canned_body = {"results": []}
+    with pytest.raises(VLLMResponseError):
+        _run(_client(server).weight_channel())

@@ -34,6 +34,7 @@ from dataclasses import dataclass, field
 import msgspec
 
 from titaninfra.data.schema import (
+    ActionBlock,
     ImageBlock,
     InvalidSampleError,
     SFTSample,
@@ -94,6 +95,7 @@ _VALID_ROLES: frozenset[str] = frozenset({"system", "user", "assistant", "tool"}
 # ``type`` tag, value is the set of roles that may carry that block.
 _BLOCK_ROLE_MATRIX: dict[str, frozenset[str]] = {
     "text": frozenset({"system", "user", "assistant"}),
+    "action": frozenset({"assistant"}),
     "thinking": frozenset({"assistant"}),
     "tool_use": frozenset({"assistant"}),
     "tool_result": frozenset({"tool"}),
@@ -511,6 +513,7 @@ def _block_tag(block) -> str:
 
 _BLOCK_CLASS_TO_TAG: dict[type, str] = {
     TextBlock: "text",
+    ActionBlock: "action",
     ThinkingBlock: "thinking",
     ToolUseBlock: "tool_use",
     ToolResultBlock: "tool_result",

@@ -28,7 +28,7 @@ sibling order no matter the completion order. Every sibling:
 
 A keyword-only ``group_reward_fn`` adds post-group scoring: after every
 sibling resolved — on the serial and the parallel path alike — it is
-called exactly once with ``(sample, rollouts)`` in sibling order, and only
+called once with the ordered siblings excluding length and repetition finishes, only
 when at least one sibling is scoreable (trainable status with at least one
 turn). Its ordered per-sibling outputs replace the rollout rewards in
 place (``None`` exactly where a sibling is not scoreable); scorer
@@ -83,6 +83,7 @@ import dataclasses
 import hashlib
 import json
 import logging
+import re
 import time
 from typing import Any
 
@@ -91,12 +92,30 @@ from titaninfra.monitoring.resources import observed
 from titaninfra.rl.config import MessageEnvironmentConfig
 from titaninfra.rl.environments.function import FunctionEnvConfig, run_function_rollout
 from titaninfra.rl.environments.message import MessageRolloutConfig, run_message_rollout
+from titaninfra.rl.errors import RolloutPolicyError
+from titaninfra.rl.repetition import RepetitionDetectionConfig
 from titaninfra.rl.rubrics.composed import GroupRewardCallable, is_scoreable
-from titaninfra.rl.types import Rollout, RolloutGroup, RolloutStatus
+from titaninfra.rl.types import Completion, Rollout, RolloutGroup, RolloutStatus
 
 __all__ = ["RolloutService", "evaluation_request_id"]
 
 logger = logging.getLogger(__name__)
+
+
+def training_request_id(
+    group_id: str, index: int, siblings: int, *, prompts: int, workers: int
+) -> str:
+    """Reconstruct the ordinal on the group's round-robin worker from the committed serial."""
+    match = re.fullmatch(r"g([1-9][0-9]*)-([0-9]+)", group_id)
+    if match is None:
+        raise ValueError("expected a controller training group")
+    serial, position = map(int, match.groups())
+    if workers < 1 or not 0 <= position < prompts or not 0 <= index < siblings:
+        raise ValueError("invalid training slot or worker count")
+    worker = position % workers
+    per_step = len(range(worker, prompts, workers))
+    earlier_groups = (serial - 1) * per_step + position // workers
+    return f"{group_id}-{index}-{earlier_groups * siblings + index + 1}"
 
 
 def evaluation_request_id(seed: int, sample_id: str, sibling_index: int) -> str:
@@ -159,11 +178,14 @@ class RolloutService:
         max_prompt_tokens: int | None = None,
         block_metrics: bool = False,
         message_mask: MessageMaskConfig | None = None,
+        repetition_detection: RepetitionDetectionConfig | None = None,
+        request_topology: tuple[int, int] | None = None,
         environment_factory: Any | None = None,
         group_reward_fn: GroupRewardCallable | None = None,
     ) -> None:
         self._block_metrics = block_metrics
         self._message_mask = message_mask
+        self._repetition_detection = repetition_detection
         self._renderer = renderer
         self._generator = generator
         self._rollout_fn = rollout_fn
@@ -179,6 +201,7 @@ class RolloutService:
         self._environment_factory = environment_factory
         self._group_reward_fn = group_reward_fn
         self._closed = False
+        self._request_topology = request_topology
         self._request_serial = 0
         self._inflight_request_ids: set[str] = set()
 
@@ -273,7 +296,12 @@ class RolloutService:
         def allocate(index: int) -> str:
             if getattr(self._config, 'turn_ledger', None) and group_id.startswith('g'):
                 return f'{group_id}-s{index}'
-            return seeded_ids[index] if seeded_ids is not None else self._next_request_id(group_id, index)
+            if seeded_ids is not None:
+                return seeded_ids[index]
+            if self._request_topology is not None and group_id.startswith("g"):
+                prompts, workers = self._request_topology
+                return training_request_id(group_id, index, siblings, prompts=prompts, workers=workers)
+            return self._next_request_id(group_id, index)
 
         intervals: list[tuple[float, float]] = []
         rollouts: list[Rollout] = []
@@ -285,9 +313,7 @@ class RolloutService:
                     )
                 )
         else:
-            # Allocate every request id up front, in sibling order, before
-            # any task exists; the serial counter keeps them unique across
-            # groups in allocation order.
+            # Allocate in sibling order before tasks can race to generate.
             request_ids = [allocate(index) for index in range(siblings)]
             semaphore = asyncio.Semaphore(self._max_concurrent_rollouts)
 
@@ -309,19 +335,21 @@ class RolloutService:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
                 raise
-        if self._group_reward_fn is not None and any(
-            is_scoreable(rollout) for rollout in rollouts
-        ):
-            # Post-group scoring: exactly one call over the ordered siblings,
-            # only when at least one sibling is scoreable; the ordered outputs
-            # replace the per-sibling rewards in place (None for the rest).
-            score_start = time.monotonic()
-            outputs = self._group_reward_fn(sample, tuple(rollouts))
-            intervals.append((score_start, time.monotonic()))
-            rollouts = [
-                dataclasses.replace(rollout, reward=output if is_scoreable(rollout) else None)
-                for rollout, output in zip(rollouts, outputs, strict=True)
+        if self._group_reward_fn is not None:
+            # Preserve infrastructure slots but never rank partial responses
+            # or replace a detector's fixed reward.
+            indices = [
+                i for i, rollout in enumerate(rollouts)
+                if not rollout.has_length_finish and rollout.status is not RolloutStatus.REPETITION
             ]
+            candidates = tuple(rollouts[i] for i in indices)
+            if any(is_scoreable(rollout) for rollout in candidates):
+                score_start = time.monotonic()
+                outputs = self._group_reward_fn(sample, candidates)
+                intervals.append((score_start, time.monotonic()))
+                for i, output in zip(indices, outputs, strict=True):
+                    rollout = rollouts[i]
+                    rollouts[i] = dataclasses.replace(rollout, reward=output if is_scoreable(rollout) else None)
         if isinstance(self._config, MessageEnvironmentConfig) and self._config.compaction:
             for i, rollout in enumerate(rollouts):
                 if rollout.reward is None:
@@ -380,11 +408,17 @@ class RolloutService:
         self._inflight_request_ids.add(request_id)
         env_start = time.monotonic()
 
-        async def generate(*args, **kwargs):
+        async def generate(turn_request_id, *args, **kwargs):
             nonlocal env_start
             intervals.append((env_start, time.monotonic()))
             try:
-                return await self._generator.generate(*args, **kwargs)
+                completion = await self._generator.generate(turn_request_id, *args, **kwargs)
+                if isinstance(completion, Completion) and completion.request_id != turn_request_id:
+                    raise RolloutPolicyError(
+                        f"sample {sample.sample_id!r} completion request mismatch: "
+                        f"requested {turn_request_id!r}, received {completion.request_id!r}"
+                    )
+                return completion
             finally:
                 env_start = time.monotonic()
 
@@ -434,6 +468,7 @@ class RolloutService:
             self._reward_fn,
             policy_version,
             config=self._config,
+            repetition_detection=self._repetition_detection,
             prompt_token_ids=prompt_ids,
         )
 
@@ -485,6 +520,7 @@ class RolloutService:
             policy_version=policy_version,
             config=MessageRolloutConfig(
                 message_mask=self._message_mask,
+                repetition_detection=self._repetition_detection,
                 max_turns=config.max_turns,
                 require_session_score=config.require_session_score,
                 timeout_seconds=config.timeout_seconds,

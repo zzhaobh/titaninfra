@@ -4,7 +4,7 @@ import os
 import sys
 from pathlib import Path
 
-from test_grain_trainer import recipe
+from grain_train_support import recipe
 
 from titaninfra import ModelConfig, StreamConfig, Trainer
 

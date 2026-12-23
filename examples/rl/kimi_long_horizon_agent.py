@@ -125,6 +125,8 @@ def make_kimi_long_horizon_agent_config(
     base_url: str = "http://127.0.0.1:18091",
     curriculum: CurriculumConfig | None = None,
 ) -> RLConfig:
+    # Compaction splits the token stream into segments without validated R3
+    # route replay across the new boundaries.
     base = make_kimi_tool_math_config(
         dump_folder=dump_folder, ckpt_subdir=ckpt_subdir, base_url=base_url, expert_replay=False
     )

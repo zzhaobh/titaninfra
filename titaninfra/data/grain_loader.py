@@ -1,6 +1,7 @@
 """Dense DP adapter with optional CPU CP delivery. Only commit publishes a prepared update."""
 
 import json
+import math
 from collections import Counter
 from collections.abc import Callable
 from contextvars import ContextVar
@@ -14,11 +15,13 @@ from torchtitan.components.data.loader import BaseDataLoader
 from torchtitan.components.data.types import TokenizedTrainingMicrobatch
 
 from titaninfra.config.data import StreamConfig
+from titaninfra.data.budget import DEFAULT_DEVICE_MEMORY_BUDGET, TOKEN_BYTES, patch_bytes
+from titaninfra.data.cpu_affinity import affinity, partition
 from titaninfra.data.elastic_plan import Counts, StepPlan, place_rows
-from titaninfra.data.grain_documents import Occurrence
+from titaninfra.data.grain_documents import Occurrence, image_family
 from titaninfra.data.grain_packing import digest, next_row, row_seal, tensor_id
 from titaninfra.data.grain_plan import Planner, bind_target
-from titaninfra.data.grain_workers import Group, RemoteStream, Workers, affinity, partition, streams
+from titaninfra.data.grain_workers import Group, RemoteStream, Workers, streams
 from titaninfra.data.multimodal.mm_collate import MMCollator
 from titaninfra.data.token_collators import _CheckedCollator, _FlatTokenCollator
 
@@ -114,6 +117,8 @@ class GrainLoader(BaseDataLoader):
         lookahead: int = 1024
         num_workers: int = 0
         prefetch: int = 2
+        multimodal_worker_cpu_ratio: float = 1.0
+        worker_cpu_cores: int | None = None
         block_metrics: object | None = None
         pad_id: int = 0
         validation: bool = False
@@ -142,8 +147,16 @@ class GrainLoader(BaseDataLoader):
                 return phases
 
         weighted: bool = False
-        max_bytes: int = 1 << 30
-        max_pixels: int = 64 << 20
+        # The pipe budget of one window: how many raw bytes it may read and
+        # how many decoded pixels it may hold. Zero derives the budget from
+        # the data (32 GiB and 1 Gi pixels for a multimodal stream, 1 GiB
+        # and 64 Mi pixels for a text-only one).
+        max_bytes: int = 0
+        max_pixels: int = 0
+        # The device budget of one rank's local batches for a step. It bounds
+        # what reaches GPU memory and is independent of the pipe budget, so
+        # raising the pipe budget cannot take the OOM guard with it.
+        device_memory_budget: int = DEFAULT_DEVICE_MEMORY_BUDGET
         spatial_merge_size: int = 2
 
         def for_validation(self, steps):
@@ -165,6 +178,7 @@ class GrainLoader(BaseDataLoader):
         max_context_length,
         num_tokens_per_microbatch,
         vision_processor=None,
+        build_mrope_positions: bool | None = None,
         dp_ranks=None,
         cp_group=None,
     ):
@@ -193,13 +207,24 @@ class GrainLoader(BaseDataLoader):
                 vision_processor,
                 dp_ranks,
                 cp_group,
+                build_mrope_positions=build_mrope_positions,
             )
         except BaseException:
             g.close()
             raise
 
     def _setup(
-        self, c, dp_world_size, dp_rank, tokenizer, s, num_tokens_per_microbatch, vision_processor, dp_ranks, cp_group
+        self,
+        c,
+        dp_world_size,
+        dp_rank,
+        tokenizer,
+        s,
+        num_tokens_per_microbatch,
+        vision_processor,
+        dp_ranks,
+        cp_group,
+        build_mrope_positions: bool | None = None,
     ):
         g = self.group
         # Establish a common control channel before consulting rank-local topology.
@@ -259,7 +284,11 @@ class GrainLoader(BaseDataLoader):
         def preflight():
             host = domains[g.rank][0]
             local = [i for i, v in enumerate(domains) if v[0] == host]
-            self.cpus = partition([domains[i][1] for i in local], local.index(g.rank))
+            self.cpus = partition(
+                [domains[i][1] for i in local],
+                local.index(g.rank),
+                cores_per_rank=c.worker_cpu_cores,
+            )
             dims = (
                 dp_world_size,
                 dp_rank,
@@ -278,6 +307,7 @@ class GrainLoader(BaseDataLoader):
                 c.num_mtp_layers,
                 c.calibration,
                 c.spatial_merge_size,
+                c.device_memory_budget,
             )
             if (
                 any(type(x) is not int for x in dims)
@@ -286,9 +316,14 @@ class GrainLoader(BaseDataLoader):
             ):
                 raise ValueError("require integer dimensions")
             if (
-                min(c.max_bytes, c.max_pixels, c.window, c.lookahead) < 1
+                # A zero pipe budget means "derive it from the data", so only
+                # a negative value is invalid there.
+                c.max_bytes < 0
+                or c.max_pixels < 0
+                or min(c.window, c.lookahead) < 1
                 or c.window > 1024
                 or c.spatial_merge_size not in (1, 2)
+                or c.device_memory_budget < 1
             ):
                 raise ValueError("invalid limits")
             if (
@@ -306,6 +341,20 @@ class GrainLoader(BaseDataLoader):
                 or num_tokens_per_microbatch % s
             ):
                 raise ValueError("require dense world DP, PP=1 and whole rows")
+            if (
+                type(c.multimodal_worker_cpu_ratio) not in (int, float)
+                or not math.isfinite(c.multimodal_worker_cpu_ratio)
+                or c.multimodal_worker_cpu_ratio <= 0
+            ):
+                raise ValueError("invalid multimodal worker cpu ratio")
+            if c.worker_cpu_cores is not None and (
+                type(c.worker_cpu_cores) is not int or c.worker_cpu_cores < 1
+            ):
+                raise ValueError("invalid worker limits or padding")
+            if c.worker_cpu_cores is not None and c.num_workers > c.worker_cpu_cores:
+                raise ValueError("num_workers exceeds worker_cpu_cores")
+            if c.num_workers > min(64, len(self.cpus)):
+                raise ValueError("num_workers exceeds rank CPU domain")
             if (
                 not 0 <= c.num_workers <= min(64, len(self.cpus))
                 or not 1 <= c.prefetch <= 64
@@ -381,6 +430,7 @@ class GrainLoader(BaseDataLoader):
                 c.budget_policy,
                 c.moe,
                 c.causal_rows,
+                c.device_memory_budget,
             )
 
         agreed = g.agree(preflight)
@@ -399,10 +449,11 @@ class GrainLoader(BaseDataLoader):
             self.mm = any(a.config.resolution_policy for a in self.local.values())
             self.weighted = c.weighted or any(a.config.data_type == "messages" for a in self.local.values())
             options = dict(num_tokens_per_microbatch=num_tokens_per_microbatch, max_context_length=s, pad_id=c.pad_id)
+            mrope_options = {} if build_mrope_positions is None else {"build_mrope_positions": build_mrope_positions}
 
             def make():
                 return (
-                    MMCollator(tokenizer, spatial_merge_size=c.spatial_merge_size, **options)
+                    MMCollator(tokenizer, spatial_merge_size=c.spatial_merge_size, **mrope_options, **options)
                     if self.mm
                     else _FlatTokenCollator(**options)
                 )
@@ -519,6 +570,11 @@ class GrainLoader(BaseDataLoader):
     def terminal_audit(self):
         return json.loads(self._bytes)["terminal"] if self._bytes else None
 
+    @property
+    def worker_stats(self):
+        """Return a snapshot of worker task timings, in-flight peaks and budget counters."""
+        return self.workers.stats() if self.workers is not None else {}
+
     def _transition(self, action, generation=None):
         def check():
             if self.closed:
@@ -599,11 +655,26 @@ class GrainLoader(BaseDataLoader):
 
     def _local(self, plan, refs, grid):
         waves = grid[self.dp_rank]
-        patches = sum(plan.rows[i].visual_patches for wave in waves for i in wave if i is not None)
-        if (
-            patches * 512 > self.cfg.max_pixels // 2
-            or patches * 16384 + len(waves) * self.size * self.m * 192 > self.cfg.max_bytes // 2
-        ):
+        # `waves` are this rank's microbatches (gas). Each wave holds `self.m`
+        # rows of `self.size` token slots, so the product is exactly the
+        # token count stored across `self.batches`, not a per-microbatch
+        # count (`self.m` is rows per microbatch).
+        tokens = len(waves) * self.size * self.m
+        # The device guard measures the real occupancy of the local step
+        # and compares it against its own budget. It must not read the pipe
+        # budget: that budget is a fuse for a pathological row, and scaling
+        # it would scale the OOM protection with it.
+        occupied_patches = sum(
+            patch_bytes(
+                plan.rows[i].visual_patches,
+                image_family(self.local[plan.rows[i].stream_id].config),
+            )
+            for wave in waves
+            for i in wave
+            if i is not None
+        )
+        occupancy = occupied_patches + tokens * TOKEN_BYTES
+        if occupancy > self.cfg.device_memory_budget:
             raise ValueError("prepared window budget")
         self.seals = []
         blocks = self.cfg.block_metrics is not None and self.cfg.block_metrics.enabled

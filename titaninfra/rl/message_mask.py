@@ -4,13 +4,12 @@ from collections.abc import Mapping
 from dataclasses import replace
 
 from titaninfra.config.message_mask import MessageMaskConfig, block_multiplier
+from titaninfra.data.sft.loss_policy import SUPERVISION_KINDS as _KINDS
 from titaninfra.data.sft.types import SegKind, TokenClass
 from titaninfra.rl.types import Rollout
 
-_KINDS = {SegKind.CONTENT: "text", SegKind.THINKING: "thinking", SegKind.TOOL_CALL: "tool_use"}
 
-
-def _scales(c, renderer, overrides):
+def _scales(c, renderer, overrides, only=None):
     if c.message.get("role") != "assistant":
         raise ValueError("expected sampled assistant role")
     blocks = c.message.get("blocks") or c.message.get("content")
@@ -20,9 +19,10 @@ def _scales(c, renderer, overrides):
             tag = (
                 b.get("type")
                 if isinstance(b, Mapping)
-                else {"TextBlock": "text", "ThinkingBlock": "thinking", "ToolUseBlock": "tool_use"}.get(
-                    type(b).__name__
-                )
+                else {
+                    "TextBlock": "text", "ActionBlock": "action",
+                    "ThinkingBlock": "thinking", "ToolUseBlock": "tool_use",
+                }.get(type(b).__name__)
             )
             w = b.get("weight") if isinstance(b, Mapping) else getattr(b, "weight", None)
             if tag not in _KINDS.values():
@@ -30,7 +30,9 @@ def _scales(c, renderer, overrides):
             block_multiplier(tag, w, overrides)
             explicit.append((tag, w))
     weighted = any(w is not None for _, w in explicit)
-    if not explicit and not c.message.get("tool_calls") and not any(overrides.get(k, 1) != 1 for k in _KINDS.values()):
+    if only is None and not explicit and not c.message.get("tool_calls") and all(
+        overrides.get(k, 1) == 1 for k in _KINDS.values()
+    ):
         return (1.0,) * len(c.token_ids)
     parser = getattr(renderer, "parse_completion", None)
     if parser is None:
@@ -78,6 +80,8 @@ def _scales(c, renderer, overrides):
                 raise ValueError("invalid sampled stop span")
         elif span.kind != SegKind.MARKER:
             raise ValueError(f"unmapped sampled span {span.kind} [{span.start},{span.end})")
+        if only is not None and _KINDS.get(span.kind) not in only:
+            weight = 0.0
         scales.extend([weight] * (span.end - span.start))
     if len(scales) != len(c.token_ids):
         raise ValueError(f"missing sampled token spans [{len(scales)},{len(c.token_ids)})")
@@ -93,7 +97,7 @@ def apply_message_mask(rollout: Rollout, renderer, config: MessageMaskConfig | N
             and (not c.token_ids or c.stop_reason != c.token_ids[-1])
         ):
             raise ValueError("stop reason disagrees with sampled tail")
-    if config is None or not rollout.status.is_trainable:
+    if config is None or not rollout.status.is_trainable or rollout.has_length_finish:
         return rollout
     boundary = rollout.turns[-1].query_start if rollout.turns else None
     if boundary is not None:
@@ -119,7 +123,7 @@ def apply_message_mask(rollout: Rollout, renderer, config: MessageMaskConfig | N
     turns = []
     for i, t in enumerate(rollout.turns):
         scales = (
-            _scales(t.completion, renderer, config.type_overrides)
+            _scales(t.completion, renderer, config.type_overrides, config.supervise_only)
             if i >= start
             else (0.0,) * len(t.completion.token_ids)
         )

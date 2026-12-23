@@ -11,10 +11,11 @@ from itertools import zip_longest
 from pathlib import Path
 
 from titaninfra.data import grain_bundle as bundle
+from titaninfra.data.budget import DEFAULT_RECORD_WINDOW_BYTES
 from titaninfra.data.grain_bundle import Manifest
 from titaninfra.data.grain_sources import MAX_WINDOW, IndexedSource
 
-_DEFAULT_BYTES = 256 << 20
+_DEFAULT_BYTES = DEFAULT_RECORD_WINDOW_BYTES
 
 
 def _feed(h, value, path):
@@ -242,7 +243,7 @@ def _message_images(value, stats):
             loc = f"messages[{i}] block[{j}]"
             if not isinstance(kind, str) or not kind:
                 raise ValueError(f"{loc} missing type")
-            if kind in ("text", "input_text") and not isinstance(part.get("text"), str):
+            if kind in ("text", "input_text", "action") and not isinstance(part.get("text"), str):
                 raise ValueError(f"{loc} invalid text")
             if kind in ("image", "image_url", "input_image"):
                 source = part.get("source") or part.get("image_url") or part.get("image")

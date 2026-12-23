@@ -11,12 +11,9 @@ from typing import Any, cast
 
 import spmd_types as spmd
 import torch
-from torch.distributed.device_mesh import DeviceMesh
-from torch.distributed.fsdp import DataParallelMeshDims
 from torchtitan.components.loss import IGNORE_INDEX, CrossEntropyLoss, Loss
-from torchtitan.config import TORCH_DTYPE_MAP, PrecisionConfig
-from torchtitan.config.parallelism import FSDPSymmMemScope, ParallelismConfig
-from torchtitan.distributed.fsdp import apply_fsdp_to_decoder
+from torchtitan.config import PrecisionConfig
+from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.parallelism_context import MeshAxisName, ParallelismContext
 from torchtitan.distributed.spmd_types import (
     annotate_input_spmd_types,
@@ -244,28 +241,72 @@ class MTPDecoder(Decoder):
         precision: PrecisionConfig,
         parallelism: ParallelismConfig,
     ) -> None:
-        from torchtitan.distributed.fsdp import (
-            resolve_fsdp_mesh,
-            resolve_sparse_fsdp_mesh,
-        )
+        if not self.mtp_layers:
+            return super()._apply_fsdp(
+                parallelism_context=parallelism_context,
+                precision=precision,
+                parallelism=parallelism,
+            )
+        mtp_layer_keys = []
+        try:
+            first_mtp_layer_id = len(self.layers)
+            for i, layer in enumerate(self.mtp_layers):
+                key = str(first_mtp_layer_id + i)
+                self.layers[key] = layer
+                mtp_layer_keys.append(key)
+            super()._apply_fsdp(
+                parallelism_context=parallelism_context,
+                precision=precision,
+                parallelism=parallelism,
+            )
+        finally:
+            for key in mtp_layer_keys:
+                del self.layers[key]
 
-        dp_mesh, dp_mesh_dims = resolve_fsdp_mesh(parallelism_context)
-        edp_mesh, edp_mesh_dims = resolve_sparse_fsdp_mesh(parallelism_context)
-        apply_fsdp_to_mtp_decoder(
-            self,
-            dp_mesh,
-            param_dtype=TORCH_DTYPE_MAP[precision.param_dtype],
-            reduce_dtype=TORCH_DTYPE_MAP[precision.reduce_dtype],
-            pp_enabled=parallelism_context.pp_enabled,
-            cpu_offload=parallelism.fsdp_enable_cpu_offloading,
-            reshard_after_forward_policy=parallelism.fsdp_reshard_after_forward,
-            ep_degree=parallelism_context.ep,
-            edp_mesh=edp_mesh,
-            dp_mesh_dims=dp_mesh_dims,
-            edp_mesh_dims=edp_mesh_dims,
-            symm_mem_scope=parallelism.fsdp_symm_mem_scope,
-            unshard_in_current_stream=parallelism.fsdp_unshard_in_current_stream,
+        from torch.distributed.fsdp import FSDPModule
+        from torchtitan.distributed.fsdp import get_fsdp_reshard_after_forward_policy
+        from torchtitan.distributed.fsdp_lifecycle import complete_fsdp_grouped_forward
+
+        storage_sharding = parallelism_context.storage_sharding
+        decoder_layers = cast(list[FSDPModule], list(self.layers.values()))
+        explicit_prefetch = (
+            parallelism_context.ep > 1 or storage_sharding.unshard_in_current_stream
         )
+        if explicit_prefetch:
+            decoder_layers[-1].set_modules_to_forward_prefetch(
+                [
+                    cast(FSDPModule, self.tok_embeddings),
+                    cast(FSDPModule, self.mtp_layers[0]),
+                ]
+            )
+
+        def complete_head_forward(module: Module, _, output: Any) -> Any:
+            if self._skip_lm_head:
+                return complete_fsdp_grouped_forward(cast(FSDPModule, module), output)
+            return output
+
+        cast(Module, self.norm).register_forward_hook(complete_head_forward)
+
+        reshard_after_forward = get_fsdp_reshard_after_forward_policy(
+            storage_sharding.reshard_after_forward, parallelism_context.pp_enabled
+        )
+        if self.enable_weight_tying or not reshard_after_forward:
+            return
+
+        embedding = cast(FSDPModule, self.tok_embeddings)
+        forward_prefetch = [decoder_layers[0]] if explicit_prefetch else []
+
+        def keep_unsharded(*_) -> None:
+            embedding.set_reshard_after_forward(False)
+            embedding.set_modules_to_forward_prefetch([])
+
+        def reshard(*_) -> None:
+            embedding.reshard()
+            embedding.set_reshard_after_forward(True)
+            embedding.set_modules_to_forward_prefetch(forward_prefetch)
+
+        cast(Module, decoder_layers[-1]).register_forward_hook(keep_unsharded)
+        self.mtp_layers[-1].register_forward_hook(reshard)
 
     def preprocess_inputs(
         self,
@@ -470,58 +511,6 @@ class MTPDecoder(Decoder):
         return predictions
 
 
-def apply_fsdp_to_mtp_decoder(
-    model: MTPDecoder,
-    dp_mesh: DeviceMesh,
-    param_dtype: torch.dtype,
-    reduce_dtype: torch.dtype,
-    pp_enabled: bool,
-    cpu_offload: bool = False,
-    reshard_after_forward_policy: str = "default",
-    ep_degree: int = 1,
-    edp_mesh: DeviceMesh | None = None,
-    dp_mesh_dims: DataParallelMeshDims | None = None,
-    edp_mesh_dims: DataParallelMeshDims | None = None,
-    symm_mem_scope: FSDPSymmMemScope = None,
-    *,
-    unshard_in_current_stream: bool = False,
-) -> None:
-    if unshard_in_current_stream and model.mtp_layers is not None:
-        # tok_embeddings runs once per MTP depth, which the explicit
-        # prefetching chain in apply_fsdp_to_decoder does not model.
-        raise ValueError(
-            "parallelism.fsdp_unshard_in_current_stream is not supported for models "
-            "with MTP layers."
-        )
-    mtp_layer_keys = []
-    try:
-        if model.mtp_layers is not None:
-            first_mtp_layer_id = len(model.layers)
-            for i, layer in enumerate(model.mtp_layers):
-                key = str(first_mtp_layer_id + i)
-                model.layers[key] = layer
-                mtp_layer_keys.append(key)
-
-        apply_fsdp_to_decoder(
-            model,
-            dp_mesh,
-            param_dtype=param_dtype,
-            reduce_dtype=reduce_dtype,
-            pp_enabled=pp_enabled,
-            cpu_offload=cpu_offload,
-            reshard_after_forward_policy=reshard_after_forward_policy,
-            ep_degree=ep_degree,
-            edp_mesh=edp_mesh,
-            dp_mesh_dims=dp_mesh_dims,
-            edp_mesh_dims=edp_mesh_dims,
-            symm_mem_scope=symm_mem_scope,
-            unshard_in_current_stream=unshard_in_current_stream,
-        )
-    finally:
-        for key in mtp_layer_keys:
-            del model.layers[key]
-
-
 class MTPCrossEntropyLoss(Loss[tuple[torch.Tensor, ...]]):
     """DeepSeek-V3 weighted multi-term cross-entropy objective."""
 
@@ -535,6 +524,7 @@ class MTPCrossEntropyLoss(Loss[tuple[torch.Tensor, ...]]):
             CrossEntropyLoss.Config(global_vocab_size=config.global_vocab_size)
         )
         self.mtp_scale = config.mtp_scale
+        self.monitor_builtin_mtp = False
 
     def __call__(
         self,
@@ -599,4 +589,16 @@ class MTPCrossEntropyLoss(Loss[tuple[torch.Tensor, ...]]):
             )
             mtp_loss = mtp_loss + depth_loss * mtp_weight
         loss = main_loss + mtp_loss
-        return loss, {}
+        if not self.monitor_builtin_mtp or not self.mtp_scale:
+            return loss, {}
+
+        from titaninfra.monitoring.mtp_builtin import _ACTIVE, _LOSS
+
+        with torch.no_grad(), spmd.no_typecheck():
+            if global_loss_token_counts is None:
+                supervised = torch.stack([target.ne(IGNORE_INDEX).any() for target in labels[1:]]).any()
+            else:
+                supervised = global_loss_token_counts[1:].gt(0).any()
+            # Use the existing weighted term. Its DP/CP contributions are
+            # already divided by the corresponding global depth denominators.
+            return loss, {_LOSS: mtp_loss.detach(), _ACTIVE: supervised.to(dtype=torch.int32)}

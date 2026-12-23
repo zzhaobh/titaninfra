@@ -36,7 +36,10 @@ from torchtitan.models.common.multimodal import (
 from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.common.vision_encoder_sharding import multimodal_input_sharding
 
+from titaninfra.models.vision_training import VisionParameterLayout
+
 from .attention import Inkling2Attention, short_convolution
+from .draft_taps import DraftTapFrame, begin_draft_tap_frame
 from .sharding import validate_parallelism
 from .state_dict_adapter import Inkling2StateDictAdapter
 from .vision_encoder import InklingVisionEncoder
@@ -79,7 +82,8 @@ class Inkling2LMHead(Linear):
 
 @local_compile(
     "inkling2_block_mix",
-    batch_invariant=True,
+    is_batch_invariant=True,
+    is_bitwise=False,
     dynamic=True,
     recompile_limit=64,
 )
@@ -88,6 +92,7 @@ def _mix_blocks(
     partial_TD: torch.Tensor,
     *blocks: torch.Tensor,
     eps: float,
+    observer=None,
 ) -> torch.Tensor:
     """Mix block snapshots and the current partial block at each token.
 
@@ -95,10 +100,22 @@ def _mix_blocks(
     """
     with torch.autocast(partial_TD.device.type, enabled=False):
         tokens, dim = partial_TD.shape
-        states_TBD = torch.stack((*blocks, _normalize(partial_TD, eps)), dim=1)
+        normalized_partial_TD = _normalize(partial_TD, eps)
+        states_TBD = torch.stack((*blocks, normalized_partial_TD), dim=1)
+        if observer is not None:
+            observer(("mix_normalized_partial", normalized_partial_TD))
+        # Keep the original temporary lifetime even when no observer is attached.
+        del normalized_partial_TD
         query_TQD = query.reshape(1, -1, dim).expand(tokens, -1, -1)
         scores_TQB = query_TQD @ states_TBD.transpose(1, 2)
-        return (scores_TQB * dim**-0.5).softmax(-1) @ states_TBD
+        weights_TQB = (scores_TQB * dim**-0.5).softmax(-1)
+        mixed_TQD = weights_TQB @ states_TBD
+        if observer is not None:
+            observer(
+                ("mix_scores", scores_TQB),
+                ("mix_softmax", weights_TQB),
+            )
+        return mixed_TQD
 
 
 class Inkling2MessageGate(Module):
@@ -220,9 +237,20 @@ class Inkling2Block(TransformerBlock):
         assert isinstance(attention_mask, FlexAttentionMetadata)
         attn_TD = self.attention(q_TD, k_TD, v_TD, positions_T, attention_mask)
         partial_TD = short_convolution(attn_TD, self.attention_conv, positions_T).float()
+        observe_mix = None
         if self.is_boundary:
             # Reusing the FP32 snapshot also accumulates its mix gradients in FP32.
             blocks = (*blocks, _normalize(x_TD, self.eps))
+            if self.attn_query is None:
+                observe_mix = getattr(self, "_titaninfra_first_mix_observer", None)
+                if observe_mix is not None:
+                    observe_mix(
+                        ("mix_input", x_TD),
+                        ("attention_conv_weight", self.attention_conv),
+                        ("attention_conv_partial", partial_TD),
+                        ("mix_block0", blocks[-1]),
+                        ("mlp_query_weight", self.mlp_query),
+                    )
         else:
             partial_TD = partial_TD + x_TD.float()
         mlp_TD = _mix_blocks(
@@ -230,6 +258,7 @@ class Inkling2Block(TransformerBlock):
             partial_TD,
             *blocks,
             eps=self.eps,
+            observer=observe_mix,
         )[:, 0]
         if messages_TQD is not None:
             assert self.message_gates is not None
@@ -255,6 +284,7 @@ class Inkling2Loop:
 class Inkling2Mini(MultimodalModel):
     state_dict_adapter_cls = Inkling2StateDictAdapter
     multimodal_encoder_fqns = ("vision_encoder",)
+    vision_parameter_layout = VisionParameterLayout("vision_encoder", "vision_encoder.merger")
 
     def parallelize(
         self, *, parallelism_context: ParallelismContext, parallelism: ParallelismConfig, **kwargs: Any
@@ -401,6 +431,7 @@ class Inkling2Mini(MultimodalModel):
         padding_mask: torch.Tensor | None,
         denominator: torch.Tensor | None,
         attention_metadata: AttentionMetadataMap,
+        draft_taps: DraftTapFrame | None = None,
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
         loop = self.loop
         kwargs = {
@@ -410,6 +441,8 @@ class Inkling2Mini(MultimodalModel):
         }
         blocks: list[torch.Tensor] = []
         for i in range(loop.start):
+            if draft_taps is not None:
+                draft_taps.record(i, h_TD)
             h_TD, *blocks = self.layers[str(i)](h_TD, *blocks, positions_T=positions_T, **kwargs)
         prelude_TD, prelude_blocks = h_TD, blocks
         for loop_pass in range(loop.passes):
@@ -419,6 +452,11 @@ class Inkling2Mini(MultimodalModel):
             message_partial_TD = h_TD
             h_TD, blocks = prelude_TD, prelude_blocks
             for i in range(loop.start, loop.end):
+                if draft_taps is not None:
+                    visit = i + loop_pass * (loop.end - loop.start)
+                    # The serving ABI captures the partial before the visit and
+                    # after any prelude reset, not the mixed attention inputs.
+                    draft_taps.record(visit, h_TD)
                 messages_TQD = (
                     _mix_blocks(
                         self.message_query[i - loop.start],
@@ -453,12 +491,14 @@ class Inkling2Mini(MultimodalModel):
             raise ValueError("Inkling 2 requires positions within each packed document.")
         if attention_metadata is None:
             raise ValueError("Inkling 2 requires packed-document attention metadata.")
+        draft_taps = begin_draft_tap_frame(self, h, positions, padding_mask)
         h_TD, blocks = self._run_layers(
             h,
             positions,
             padding_mask,
             None if aux_loss_denominators is None else aux_loss_denominators[0],
             attention_metadata,
+            draft_taps,
         )
         final_TD = _mix_blocks(
             self.final_query,
@@ -467,6 +507,8 @@ class Inkling2Mini(MultimodalModel):
             eps=self.eps,
         )[:, 0]
         final_TD = self._pre_lm_head_norm_and_gather(final_TD).to(h_TD.dtype)
+        if draft_taps is not None:
+            draft_taps.finish(final_TD)
         return final_TD if self._skip_lm_head else self.lm_head(final_TD)
 
     @classmethod

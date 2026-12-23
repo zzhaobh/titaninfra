@@ -2,7 +2,7 @@
 
 vLLM's ``--enable-return-routed-experts`` returns one base64-encoded ``.npy``
 payload per choice on ``/inference/v1/generate``: shape
-``(prompt_tokens + sampled_tokens - 1, num_hidden_layers, top_k)`` (every
+``(prompt_tokens + sampled_tokens - 1, num_route_layers, top_k)`` (every
 hidden layer counts, dense ones included), dtype ``uint8`` for at most 256
 experts else ``uint16``, holding logical global expert IDs. Row ``i`` belongs
 to input position ``i`` of ``prompt_token_ids + output_token_ids``; the last
@@ -88,7 +88,7 @@ def decode_routed_experts(
 
     ``rows`` is the exact row count the wire contract requires
     (``prompt_tokens + sampled_tokens - 1``); ``spec`` pins the expected
-    ``(rows, num_hidden_layers, top_k)`` shape and the ``[0, num_experts)``
+    ``(rows, num_route_layers, top_k)`` shape and the ``[0, num_experts)``
     ID range. Every violation raises :class:`VLLMResponseError`.
     """
     if not isinstance(value, str) or not value:
@@ -126,11 +126,11 @@ def decode_routed_experts(
         )
     if isinstance(rows, bool) or not isinstance(rows, int) or rows < 0:
         raise VLLMResponseError(f"rows must be a non-negative integer, got {rows!r}")
-    expected_shape = (rows, spec.num_hidden_layers, spec.top_k)
+    expected_shape = (rows, spec.num_route_layers, spec.top_k)
     if tuple(array.shape) != expected_shape:
         raise VLLMResponseError(
             f"routed_experts shape must be {expected_shape} "
-            f"(rows, num_hidden_layers, top_k), got {tuple(array.shape)!r}"
+            f"(rows, num_route_layers, top_k), got {tuple(array.shape)!r}"
         )
     if array.size and int(array.max()) >= spec.num_experts:
         raise VLLMResponseError(

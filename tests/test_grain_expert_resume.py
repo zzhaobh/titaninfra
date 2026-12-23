@@ -12,10 +12,10 @@ from torch.distributed.checkpoint.state_dict import StateDictOptions, get_optimi
 from torch.distributed.tensor import DTensor, Shard, distribute_tensor
 from torchtitan.components.optim.lr_scheduler import LRSchedulersContainer as LR
 
+from tests.grain_train_support import recipe
 from tests.test_grain_loader import config
 from tests.test_grain_plan import stream
 from tests.test_grain_resume import setup
-from tests.test_grain_trainer import recipe
 from titaninfra.checkpointing import grain as ck
 from titaninfra.engine.grain import update
 

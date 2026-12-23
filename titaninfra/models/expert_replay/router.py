@@ -4,17 +4,24 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Config-owned DeepSeekV3 router that replays recorded rollout expert IDs (R3).
+"""Config-owned router that replays recorded rollout expert IDs per visit (R3).
 
 Only the discrete expert selection is substituted. Real token rows return the
 recorded IDs from the active microbatch ``ReplayState`` verbatim — including
 repeated IDs and all-expert-0 rows, which are legal rollout data and must
 never be treated as padding or as a capture failure; rows whose recorded
-top-k is all ``-1`` (mechanical padding) keep the router's own current
-top-k. The upstream ``TokenChoiceTopKRouter.forward`` then gathers the
-CURRENT gate scores at those IDs and applies the existing route
-normalization and scaling, so gate gradients stay on the live parameters
-and no upstream source is modified.
+top-k is all ``-1`` or that ``padding_mask_T`` marks as padding keep the
+router's own current top-k. The upstream ``TokenChoiceTopKRouter.forward`` then gathers the
+CURRENT gate scores at those IDs and applies the existing score function,
+route normalization, route scaling and bias semantics, so gate gradients
+stay on the live parameters and no upstream source is modified.
+
+For looped models (e.g. ``inkling2_loop``) the same physical router executes
+once per loop pass with different inputs and therefore different experts.
+``replay_visit_slots`` maps each successive visit of this physical layer to
+its own route column slot, matching vLLM's per-visit capture layout, so loop
+pass 0, pass 1 and pass 2 each replay their own recorded expert IDs instead of
+collapsing onto one physical layer column.
 
 Shape suffix legend (upstream convention):
   T = num tokens, E = num experts, K = top-k.
@@ -31,35 +38,42 @@ __all__ = ["ExpertReplayRouter"]
 
 
 class ExpertReplayRouter(DeepSeekV3Router):
-    """DeepSeekV3 router replaying recorded expert IDs for real token rows.
+    """Router replaying recorded expert IDs for real token rows at each visit.
 
     Requires an active replay state on every forward: outside
     ``activate_replay`` (or on any recorded-data inconsistency) it fails
     loudly instead of falling back to native routing for real rows. An
-    untransformed ``DeepSeekV3Router`` is unaffected — there is no global
-    switch, only this config-owned subclass consults the replay context.
+    untransformed router is unaffected — there is no global switch, only this
+    config-owned subclass consults the replay context.
     """
 
     @dataclass(kw_only=True, slots=True)
     class Config(DeepSeekV3Router.Config):
         replay_layer_index: int
-        """Global hidden-layer index this router consumes in ``ReplayState.routes``.
+        """Physical hidden-layer index of this router (identity for diagnostics)."""
+        replay_visit_slots: tuple[int, ...] = ()
+        """Route column slots for successive visits of this physical layer.
 
-        Cloned from either verified router config type (see
-        ``apply_expert_replay_transform``): a ``DeepSeekV3Router.Config``
-        keeps its group-limit fields, while a plain upstream
-        ``TokenChoiceTopKRouter.Config`` leaves ``num_expert_groups`` /
-        ``num_limited_groups`` at their ``None`` defaults — the DeepSeek
-        native path then degenerates to the exact upstream base top-k, so
-        both production paths select native IDs identically to their
-        original router.
+        Empty (default) resolves to ``(replay_layer_index,)`` — exact legacy
+        behavior for non-loop models. For a looped core layer the transform
+        fills the slots of loop pass 0, 1, ..., ``passes - 1`` in execution
+        order, matching vLLM's `layer_visit_ids` for that layer.
         """
 
     def __init__(self, config: Config):
         super().__init__(config)
-        if config.replay_layer_index < 0:
+        if isinstance(config.replay_layer_index, bool) or config.replay_layer_index < 0:
             raise ValueError(f"replay_layer_index must be non-negative, got {config.replay_layer_index}.")
+        slots = tuple(config.replay_visit_slots) if config.replay_visit_slots else (config.replay_layer_index,)
+        if (
+            any(isinstance(slot, bool) or not isinstance(slot, int) or slot < 0 for slot in slots)
+            or tuple(sorted(set(slots))) != slots
+        ):
+            raise ValueError(
+                f"replay_visit_slots must be strictly increasing non-negative ints, got {config.replay_visit_slots!r}."
+            )
         self.replay_layer_index = config.replay_layer_index
+        self._replay_visit_slots = slots
 
     def _select_experts(
         self,
@@ -88,9 +102,23 @@ class ExpertReplayRouter(DeepSeekV3Router):
             raise ValueError(
                 f"recorded routes live on {routes_TLK.device} but the router scores live on {scores_TE.device}."
             )
-        replay_ids_TK = routes_TLK[:, self.replay_layer_index, :]
-        padding_row_T = (replay_ids_TK == -1).all(dim=-1)
-        real_ids_RK = replay_ids_TK[~padding_row_T]
+        padding_mask_T = router_kwargs.get("padding_mask_T")
+        if padding_mask_T is not None:
+            if not isinstance(padding_mask_T, torch.Tensor) or padding_mask_T.dtype != torch.bool:
+                raise ValueError("padding_mask_T must be a boolean tensor when provided.")
+            if tuple(padding_mask_T.shape) != (num_tokens,):
+                raise ValueError(
+                    f"padding_mask_T must have shape ({num_tokens},), got {tuple(padding_mask_T.shape)}."
+                )
+        slot = state.peek_visit_slot(self.replay_layer_index, self._replay_visit_slots)
+        replay_ids_TK = routes_TLK[:, slot, :]
+        recorded_padding_row_T = (replay_ids_TK == -1).all(dim=-1)
+        padding_row_T = (
+            recorded_padding_row_T | padding_mask_T
+            if padding_mask_T is not None
+            else recorded_padding_row_T
+        )
+        real_ids_RK = replay_ids_TK[~recorded_padding_row_T]
         if real_ids_RK.numel() > 0 and bool((real_ids_RK < 0).any()):
             raise ValueError(
                 "recorded expert ids must be all -1 (padding row) or all "
@@ -100,9 +128,9 @@ class ExpertReplayRouter(DeepSeekV3Router):
             raise ValueError(f"recorded expert ids must be < num_experts ({self.num_experts}); found out-of-range ids.")
         # Recorded IDs replay verbatim once shape and range validate:
         # repeated IDs and all-expert-0 rows are legal data, not errors.
-        # Validate-then-mark: an unexpected layer or a repeated consumption
+        # Validate-then-mark: an unexpected slot or a repeated consumption
         # raises here before any upstream gather runs on bad IDs.
-        state.mark_consumed(self.replay_layer_index)
+        state.mark_visit_consumed(self.replay_layer_index, slot)
         native_ids_TK = super()._select_experts(
             scores_TE,
             expert_bias_E,
@@ -110,12 +138,18 @@ class ExpertReplayRouter(DeepSeekV3Router):
         )
         # Bounded native-vs-replay route observability, counted only after the
         # native top-k actually exists: set-semantic per-row comparison over
-        # REAL tokens only (padding rows excluded), counts retained on the
-        # state — the raw ID rows never leave the replay context.
-        state.note_native_route_rows(self.replay_layer_index, native_ids_TK, replay_ids_TK)
-        # Real rows replay the recorded IDs; padding rows keep the current
-        # native top-k. Upstream then gathers CURRENT scores at these IDs, so
-        # the existing route_norm/route_scale/gradient semantics are preserved.
+        # REAL tokens only (padding rows excluded), per route slot so different
+        # loop stages never merge into one physical layer's counters.
+        replay_ids_for_stats = (
+            replay_ids_TK.masked_fill(padding_mask_T.unsqueeze(-1), -1)
+            if padding_mask_T is not None
+            else replay_ids_TK
+        )
+        state.note_native_route_rows(slot, native_ids_TK, replay_ids_for_stats)
+        # Real rows replay the recorded IDs; padding rows (per recorded -1
+        # rows or upstream padding_mask_T) keep the current native top-k.
+        # Upstream then gathers CURRENT scores at these IDs, so the existing
+        # score_func/route_norm/route_scale/gradient semantics are preserved.
         return torch.where(
             padding_row_T.unsqueeze(-1),
             native_ids_TK,

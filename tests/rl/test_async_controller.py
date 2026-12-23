@@ -4,6 +4,7 @@ import pytest
 
 from tests.rl.test_pipelined_controller import _SAMPLES, _ZERO_VARIANCE_REWARDS, _controller, _run, _services
 from titaninfra.rl import AsyncConfig
+from titaninfra.rl.errors import RolloutPolicyError
 from titaninfra.rl.scheduling.async_controller import AsyncController
 from titaninfra.rl.scheduling.controller import ControllerStateError, RunState
 
@@ -189,8 +190,11 @@ def test_wrong_version():
         s.rollout.version_override = 8
         c = make(s)
         await c.submit_step(_SAMPLES)
-        with pytest.raises(ControllerStateError, match="version"):
+        with pytest.raises(ControllerStateError, match="sibling 0.*policy_version mismatch") as failure:
             await c.commit_next()
+        assert isinstance(failure.value.__cause__, RolloutPolicyError)
         assert not s.trainer.received_groups
+        with pytest.raises(ControllerStateError):
+            await c.submit_step(_SAMPLES)
 
     _run(scenario())

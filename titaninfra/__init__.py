@@ -45,6 +45,7 @@ except PackageNotFoundError:
     __version__ = "1.4.0"
 
 _LAZY_EXPORTS = {
+    "MessageCenter": ("titaninfra.message_center", "MessageCenter"),
     "MessageMaskConfig": ("titaninfra.config", "MessageMaskConfig"),
     "ModelConfig": ("titaninfra.config", "ModelConfig"),
     "DiagnosticsConfig": ("titaninfra.config", "DiagnosticsConfig"),
@@ -67,6 +68,7 @@ _LAZY_EXPORTS = {
 }
 
 __all__ = [
+    "MessageCenter",
     "MessageMaskConfig",
     "ModelConfig",
     "DiagnosticsConfig",

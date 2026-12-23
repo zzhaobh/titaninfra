@@ -16,7 +16,7 @@ the full public surface of the returned :class:`RLConfig`:
   with the fixed ``dataset_kwargs`` (train split, seed 0, 4 samples, 4096
   prompt chars) that must instantiate the real GSM8K config (offline — no
   network, no ``build()``);
-- controlled sampling (temperature=1, top_p=1, top_k=0) with a 192-token
+- controlled sampling (temperature=0.5, top_p=1, top_k=0) with a 1024-token
   response budget that the generator mirrors, initial policy_version=0 with
   ``expected_weight_version='default'``, nccl/bfloat16 weight transfer, and
   explicit ``strict_native`` stability thresholds;
@@ -68,6 +68,28 @@ def _config(**overrides) -> RLConfig:
     return make_kimi_math_config(**kwargs)
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_math_replays_routes_by_default_and_respects_explicit_opt_out(enabled):
+    assert _config().algorithm.expert_replay.enabled
+    assert _config().generator.enable_prefix_caching
+    config = _config(expert_replay=enabled)
+    assert config.algorithm.expert_replay.enabled is enabled
+    assert config.generator.enable_prefix_caching is enabled
+
+
+def test_unverified_kimi_recipes_explicitly_disable_route_replay():
+    from examples.rl.kimi_dr_grpo import build_config as dr_grpo
+    from examples.rl.kimi_long_horizon_agent import make_kimi_long_horizon_agent_config
+    from examples.rl.kimi_vlm_grpo import with_image_qa
+
+    for config in (
+        with_image_qa(_config()),
+        dr_grpo(),
+        make_kimi_long_horizon_agent_config(dump_folder=_DUMP_FOLDER, ckpt_subdir=_CKPT_SUBDIR),
+    ):
+        assert not config.algorithm.expert_replay.enabled
+
+
 def test_recipe_returns_frozen_rl_config_with_shared_config_types():
     config = _config()
 
@@ -103,7 +125,7 @@ def test_recipe_train_fields_are_all_explicit():
     assert train.lr == 1e-6
     assert train.local_batch_size == 1
     assert train.global_batch_size == 2
-    assert train.seq_len == 2048
+    assert train.seq_len == 8192
     assert train.steps == 2
     assert train.warmup_steps == 0
     # AdamW numerics are pinned, not inherited.
@@ -146,7 +168,7 @@ def test_recipe_environment_uses_trusted_gsm8k_config_and_math_functions():
     assert environment.dataset == _GSM8K_DATASET_PATH
     assert environment.rollout_fn == _ROLLOUT_FN_PATH
     assert environment.max_turns == 1
-    assert environment.timeout_seconds is not None
+    assert environment.timeout_seconds is None
 
 
 def test_recipe_dataset_kwargs_pin_train_split_seed_sample_and_char_budget():
@@ -177,14 +199,14 @@ def test_recipe_rubric_is_the_examples_math_reward():
     assert _config().rubric.fn == _REWARD_FN_PATH
 
 
-def test_recipe_rollout_is_controlled_with_192_token_responses():
+def test_recipe_rollout_is_controlled_with_full_response_budget():
     rollout = _config().rollout
 
-    assert rollout.temperature == 1
+    assert rollout.temperature == 0.5
     assert rollout.top_p == 1
     assert rollout.top_k == 0
     assert rollout.logprobs_mode == "processed_logprobs"
-    assert rollout.max_response_tokens == 192
+    assert rollout.max_response_tokens == 7168
 
 
 def test_recipe_monarch_topology_and_explicit_device_ids():
@@ -205,10 +227,10 @@ def test_recipe_generator_starts_at_policy_zero_default_weights():
     assert generator.policy_version == 0
     assert generator.expected_weight_version == "default"
     # Generator sampling/token budget mirrors the rollout config exactly.
-    assert generator.temperature == 1
+    assert generator.temperature == 0.5
     assert generator.top_p == 1
     assert generator.top_k == 0
-    assert generator.max_tokens == 192
+    assert generator.max_tokens == 7168
     assert generator.stop_token_ids == (163586,)
     assert generator.seed == _config().rollout.seed == 0
 
@@ -364,7 +386,7 @@ def test_recipe_smoke_sample_id_selects_the_trusted_smoke_dataset():
     # The rollout/reward trusted paths and single-turn contract are untouched.
     assert environment.rollout_fn == _ROLLOUT_FN_PATH
     assert environment.max_turns == 1
-    assert environment.timeout_seconds is not None
+    assert environment.timeout_seconds is None
 
 
 def test_recipe_smoke_sample_id_keeps_model_train_and_sampling_identical():

@@ -2111,3 +2111,67 @@ def test_seeded_evaluation_requests(cap):
     for bad in (True, -1, 1.0):
         with pytest.raises(ValueError, match="request_seed"):
             ids("e", bad)
+
+
+@pytest.mark.parametrize("cut_indices", [{1}, {0, 1, 2}])
+def test_length_siblings_cannot_affect_group_ranking(cut_indices):
+    from dataclasses import replace
+
+    from titaninfra.rl.rubrics.composed import GroupRewardFn, ResolvedGroupTerm
+
+    class CutGenerator(_FakeGenerator):
+        async def generate(self, request_id, token_ids, **kwargs):
+            completion = await super().generate(request_id, token_ids, **kwargs)
+            if _sibling_index(request_id) in cut_indices:
+                return replace(completion, finish_reason="length")
+            return completion
+
+    calls = []
+
+    def rank(sample, rollouts):
+        calls.append([_sibling_index(r.turns[-1].completion.request_id) for r in rollouts])
+        return list(range(len(rollouts)))
+
+    service = RolloutService(
+        _renderer(), CutGenerator(), _single_turn_rollout, None,
+        group_reward_fn=GroupRewardFn(
+            group=ResolvedGroupTerm(path="pkg:rank", fn=rank, weight=1.0), term_weight_sum=0.0,
+        ),
+    )
+    group = asyncio.run(service.run_group(_sample(), "g1", 3, _POLICY_VERSION))
+    assert calls == ([[0, 2]] if len(cut_indices) == 1 else [])
+    assert len(group.rollouts) == 3
+    for index, rollout in enumerate(group.rollouts):
+        if index in cut_indices:
+            assert rollout.reward is None
+            assert rollout.turns[-1].completion.finish_reason == "length"
+        else:
+            assert rollout.reward.reward == float(index == 2)
+
+
+@pytest.mark.parametrize("prompts,workers,position,per_step", [(4, 4, 2, 1), (4, 1, 3, 4), (5, 2, 4, 3), (5, 2, 3, 2)])
+def test_bound_request_seeds_survive_restart_and_out_of_order_groups(prompts, workers, position, per_step):
+    from titaninfra.rl.backends.vllm.client import _derive_request_seed
+
+    def make_service():
+        return RolloutService(
+            _renderer(), _FakeGenerator(), _single_turn_rollout, _RecordingRubric(),
+            request_topology=(prompts, workers),
+        )
+
+    async def requests(service, group):
+        result = await service.run_group(_sample(), group, 4, _POLICY_VERSION)
+        return [item.turns[0].completion.request_id for item in result.rollouts]
+
+    async def exercise():
+        service = make_service()
+        for step in (1, 2):
+            for index in reversed(range(position % workers, prompts, workers)):
+                await requests(service, f"g{step}-{index}")
+        group = f"g3-{position}"
+        return await requests(service, group), await requests(make_service(), group)
+
+    continued, restored = asyncio.run(exercise())
+    expected = [f"g3-{position}-{i}-{(2 * per_step + position // workers) * 4 + i + 1}" for i in range(4)]
+    assert continued == restored == expected
+    assert len({_derive_request_seed(0, value) for value in restored}) == 4

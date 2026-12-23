@@ -1,8 +1,8 @@
 """Thin Monarch actors and vLLM server-subprocess ownership (P2 plan Task 4).
 
-The actors here only translate Monarch endpoint calls into method calls on
-standalone services injected at construction, and let errors raised by those
-services propagate to the caller unchanged. They hold no reward, sampling,
+The actors here translate Monarch endpoint calls into method calls on
+standalone services injected at construction. Fatal rollout policy failures
+use an explicit reply so the caller can recover their exception type. They hold no reward, sampling,
 loss, readiness or environment logic (design doc
 ``2026-11-28-rl-monarch-mvp-design.md`` §6.1/§6.3); every endpoint body is a
 single ``await self._service.<method>(...)`` delegation. All async endpoints
@@ -84,8 +84,10 @@ from __future__ import annotations
 import asyncio
 import functools
 import inspect
+import logging
 import os
 import signal
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -94,6 +96,7 @@ from typing import Any
 from monarch.actor import Actor, concurrent_endpoint
 
 from titaninfra.rl.environments.actor import EnvRemoteError
+from titaninfra.rl.errors import RolloutPolicyError, RolloutPolicyFailure
 from titaninfra.rl.types import Completion
 
 __all__ = [
@@ -133,14 +136,17 @@ class _GeneratorClient:
     any existing logging setup untouched.
     """
 
-    def __init__(self, actor: Any) -> None:
+    def __init__(
+        self, actor: Any, *, first_replica: int = 0, max_inflight: int | None = None
+    ) -> None:
         from titaninfra.rl.services.generator_pool import (
             GeneratorPool,
             _configure_session_logging,
         )
 
         _configure_session_logging()
-        self._pool = GeneratorPool.from_actors(actor)
+        options = {} if max_inflight is None else {"max_inflight": max_inflight}
+        self._pool = GeneratorPool.from_actors(actor, first_replica=first_replica, **options)
 
     async def generate(
         self,
@@ -273,7 +279,8 @@ class VLLMServerProcess:
     Parameters are the immutable launch contract. ``spawn`` and ``probe`` are
     injectable so tests can substitute a fake process handle and a scripted
     readiness probe; production uses ``asyncio.create_subprocess_exec`` and a
-    stdlib HTTP GET against ``http://{host}:{port}/weight_info``.
+    stdlib HTTP GET against ``/weight_info`` followed by a one-time ``/version``
+    readback before the generator service can start.
 
     The server is spawned with ``start_new_session=True`` so it leads its own
     process group, and ``start()`` proves it (``os.getpgid(pid) == pid``)
@@ -339,7 +346,9 @@ class VLLMServerProcess:
         self._env = dict(env) if env is not None else {}
         self._host = host
         self._port = port
-        self._readiness_url = f"http://{host}:{port}{readiness_path}"
+        self._base_url = f"http://{host}:{port}"
+        self._readiness_url = f"{self._base_url}{readiness_path}"
+        self.server_version: str | None = None
         self._readiness_timeout_seconds = float(readiness_timeout_seconds)
         self._readiness_interval_seconds = float(readiness_interval_seconds)
         self._terminate_grace_seconds = float(terminate_grace_seconds)
@@ -489,7 +498,7 @@ class VLLMServerProcess:
         while True:
             try:
                 if await self._probe(self._readiness_url):
-                    return
+                    break
             except Exception:
                 # A booting server refuses connections; retry until the
                 # deadline. CancelledError (BaseException) is not caught.
@@ -502,6 +511,22 @@ class VLLMServerProcess:
                     f"{self._readiness_timeout_seconds:.1f}s polling {self._readiness_url}"
                 )
             await asyncio.sleep(min(self._readiness_interval_seconds, remaining))
+
+        # The injected probe owns its complete readiness contract. The native
+        # launcher always verifies the live server before accepting any samples.
+        if self._probe is _http_readiness_probe:
+            from titaninfra.rl.backends.vllm.errors import VLLMBackendError
+            from titaninfra.rl.backends.vllm.identity import verify_server_build
+
+            self._ensure_process_alive(process)
+            timeout = min(_READINESS_PROBE_TIMEOUT_SECONDS, deadline - loop.time())
+            try:
+                self.server_version = await asyncio.wait_for(
+                    verify_server_build(self._base_url, timeout_seconds=timeout), timeout=timeout
+                )
+            except (VLLMBackendError, asyncio.TimeoutError) as exc:
+                raise VLLMServerProcessError(f"vLLM server version check failed at {self._base_url}: {exc}") from exc
+            self._ensure_process_alive(process)
 
     def _ensure_process_alive(self, process: Any) -> None:
         """Raise if the owned server process has already exited.
@@ -519,9 +544,32 @@ class VLLMServerProcess:
             )
 
 
-def _worker_call(method):
+def _close_worker_output(output, *, report_timing):
+    if not report_timing:
+        output.close()
+        return
+    start = time.monotonic()
+    outcome = "error"
+    try:
+        output.close()
+        outcome = "returned"
+    finally:
+        logging.getLogger(__name__).info(
+            "RL trainer monitoring close timing: pid=%d outcome=%s elapsed_s=%.3f observed_at_ns=%d",
+            os.getpid(),
+            outcome,
+            time.monotonic() - start,
+            time.time_ns(),
+        )
+
+
+def _worker_call(method=None, *, rollout_policy_reply: bool = False):
+    if method is None:
+        return lambda body: _worker_call(body, rollout_policy_reply=rollout_policy_reply)
+
     async def call(self, *args, **kwargs):
         output = self._worker_output
+        report_close = self._worker_role == "trainer" and method.__name__ == "close" and not self._closed
         try:
             from titaninfra.monitoring.resources import observation_context, phase
 
@@ -532,7 +580,8 @@ def _worker_call(method):
                 server = self._server
                 process = getattr(server, "_process", None)
                 output.server_ownership(pid=getattr(process, "pid", None),
-                                        pgid=getattr(server, "_pgid", None), owned=process is not None)
+                                        pgid=getattr(server, "_pgid", None), owned=process is not None,
+                                        version=getattr(server, "server_version", None))
                 output.configure_serving(getattr(server, "_readiness_url", None))
         except BaseException as error:
             if output is not None:
@@ -541,18 +590,21 @@ def _worker_call(method):
                     process = getattr(server, "_process", None)
                     try:
                         output.server_ownership(pid=getattr(process, "pid", None),
-                                                pgid=getattr(server, "_pgid", None), owned=process is not None)
+                                                pgid=getattr(server, "_pgid", None), owned=process is not None,
+                                                version=getattr(server, "server_version", None))
                     except BaseException:
                         pass
                 output.failure(error)
                 if method.__name__ in {"close", "initialize", "start"}:
                     try:
-                        output.close()
+                        _close_worker_output(output, report_timing=report_close)
                     except BaseException:
                         pass
+            if rollout_policy_reply and isinstance(error, RolloutPolicyError):
+                return RolloutPolicyFailure(str(error))
             raise
         if output is not None and method.__name__ == "close":
-            output.close()
+            _close_worker_output(output, report_timing=report_close)
         return result
     call.__signature__ = inspect.signature(method)
     call.__name__ = method.__name__
@@ -582,6 +634,10 @@ def _worker_lifecycle(role):
                 )
             try:
                 original(self, service, *args, **kwargs)
+                binding = getattr(service, "task_binding", None)
+                if binding is not None and self._worker_output is not None:
+                    self._worker_output.state["task_pair_digest"] = binding.digest
+                    self._worker_output.persist()
             except BaseException as error:
                 if self._worker_output is not None:
                     self._worker_output.__exit__(type(error), error, error.__traceback__)
@@ -669,14 +725,34 @@ class TrainerActor(Actor):
     async def close(self) -> None:
         if self._closed:
             return
-        await self._service.close()
-        if self._owns_process_group:
-            import torch.distributed as dist
+        start = time.monotonic()
+        service_finished = None
+        pg_started = None
+        outcome = "error"
+        try:
+            await self._service.close()
+            service_finished = time.monotonic()
+            if self._owns_process_group:
+                import torch.distributed as dist
 
-            # Release NCCL communicators on all ranks before independent proc shutdown.
-            if dist.is_initialized():
-                dist.destroy_process_group()
-        self._closed = True
+                # Release NCCL communicators on all ranks before independent proc shutdown.
+                if dist.is_initialized():
+                    pg_started = time.monotonic()
+                    dist.destroy_process_group()
+            self._closed = True
+            outcome = "returned"
+        finally:
+            finished = time.monotonic()
+            logging.getLogger(__name__).info(
+                "RL trainer close timings: pid=%d outcome=%s pg_owned=%s "
+                "service_s=%.3f pg_destroy_s=%s observed_at_ns=%d",
+                os.getpid(),
+                outcome,
+                self._owns_process_group,
+                (service_finished if service_finished is not None else finished) - start,
+                f"{finished - pg_started:.3f}" if pg_started is not None else "not_attempted",
+                time.time_ns(),
+            )
 
 
 @_worker_lifecycle("rollout")
@@ -721,7 +797,25 @@ class RolloutWorkerActor(Actor):
                     "a rollout service factory requires the generator actor "
                     "handle (pass generator=<actor mesh> at spawn time)"
                 )
-            build_kwargs: dict[str, Any] = {"generator": _GeneratorClient(generator)}
+            # Each worker has an independent session cursor. Offset concurrent
+            # groups by one sibling batch without reordering replica identities.
+            config = getattr(service, "config", None)
+            first_replica = 0
+            if (
+                config is not None
+                and config.resources.rollout_workers > 1
+                and config.resources.max_concurrent_rollout_groups > 1
+                and config.algorithm.group_size % config.resources.generator_gpus
+            ):
+                from monarch.actor import current_rank
+
+                first_replica = current_rank().rank * config.algorithm.group_size % config.resources.generator_gpus
+            # In global mode this worker owns the only pool. Every concurrent
+            # group, including the frozen evaluator, acquires from it.
+            pool_options = {"first_replica": first_replica}
+            if config is not None and getattr(config.resources, "global_rollout_pool", False):
+                pool_options["max_inflight"] = config.resources.max_concurrent_rollouts
+            build_kwargs: dict[str, Any] = {"generator": _GeneratorClient(generator, **pool_options)}
             if environment is not None:
                 if environment_workers is None:
                     raise ValueError(
@@ -748,7 +842,7 @@ class RolloutWorkerActor(Actor):
         self._closed = False
 
     @concurrent_endpoint
-    @_worker_call
+    @_worker_call(rollout_policy_reply=True)
     async def run_group(
         self,
         sample: Any,
@@ -810,10 +904,12 @@ class GeneratorActor(Actor):
 
     @concurrent_endpoint
     @_worker_call
-    async def start(self) -> None:
+    async def start(self, *, bootstrap_draft: dict | None = None) -> Any:
         await self._server.start()
         try:
-            await self._service.start()
+            if bootstrap_draft is None:
+                return await self._service.start()
+            return await self._service.start(bootstrap_draft=bootstrap_draft)
         except BaseException:
             # The born evidence failed (or was cancelled): never leak the
             # ready server process. CancelledError is re-raised unchanged.
@@ -824,7 +920,7 @@ class GeneratorActor(Actor):
             raise
 
     @concurrent_endpoint
-    @_worker_call
+    @_worker_call(rollout_policy_reply=True)
     async def generate(
         self,
         request_id: str,
@@ -833,7 +929,7 @@ class GeneratorActor(Actor):
         max_tokens: int | None = None,
         cache_salt: str | None = None,
         images: tuple = (),
-    ) -> Completion:
+    ) -> Completion | RolloutPolicyFailure:
         return await self._service.generate(
             request_id,
             token_ids,
@@ -881,6 +977,16 @@ class GeneratorActor(Actor):
     @_worker_call
     async def complete_wakeup(self) -> None:
         await self._service.complete_wakeup()
+
+    @concurrent_endpoint
+    async def health(self) -> dict[str, int | None]:
+        """Answer locally, even when a running generation or the HTTP server is blocked."""
+        process = self._server._process
+        return {
+            "actor_pid": os.getpid(),
+            "server_pid": process.pid if process is not None else None,
+            "server_exit": process.returncode if process is not None else None,
+        }
 
     @concurrent_endpoint
     @_worker_call

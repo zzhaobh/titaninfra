@@ -11,10 +11,11 @@ from __future__ import annotations
 
 import os
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any
 
+from titaninfra.data.cpu_affinity import bind_current_thread
 from titaninfra.data.multimodal.image_processor import preprocess_image
 from titaninfra.data.schema import InvalidSampleError, sample_identity
 
@@ -22,9 +23,9 @@ if TYPE_CHECKING:
     import torch
 
 
-def default_workers() -> int:
-    """Return min(8, CPU count - 2), with a minimum of one worker."""
-    cpu = os.cpu_count() or 4
+def default_workers(cpus: Sequence[int] | None = None) -> int:
+    """Return min(8, usable CPUs - 2), with a minimum of one worker."""
+    cpu = len(cpus) if cpus is not None else (os.cpu_count() or 4)
     return max(1, min(8, cpu - 2))
 
 
@@ -40,16 +41,27 @@ class ImageDecodePool:
         *,
         workers: int | None = None,
         prefetch: int | None = None,
+        cpus: Sequence[int] | None = None,
         preprocess_kwargs: dict[str, Any] | None = None,
     ) -> None:
-        self._workers = workers if workers is not None else default_workers()
+        self._cpus = tuple(int(cpu) for cpu in cpus) if cpus is not None else None
+        if self._cpus is not None and not self._cpus:
+            raise ValueError("empty image decode CPU set")
+        self._workers = workers if workers is not None else default_workers(self._cpus)
+        if type(self._workers) is not int or self._workers < 1:
+            raise ValueError("invalid image decode worker count")
+        if prefetch is not None and (type(prefetch) is not int or prefetch < 1):
+            raise ValueError("invalid image decode prefetch depth")
         # Default prefetch depth is twice the worker count.
         self._prefetch = prefetch if prefetch is not None else 2 * self._workers
         self._preprocess_kwargs = preprocess_kwargs or {}
         self._executor: ThreadPoolExecutor | None = None
 
     def __enter__(self) -> ImageDecodePool:
-        self._executor = ThreadPoolExecutor(max_workers=self._workers)
+        options: dict[str, Any] = {}
+        if self._cpus is not None:
+            options = {"initializer": bind_current_thread, "initargs": (self._cpus,)}
+        self._executor = ThreadPoolExecutor(max_workers=self._workers, **options)
         return self
 
     def __exit__(self, *exc: object) -> None:

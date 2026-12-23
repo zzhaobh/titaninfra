@@ -119,13 +119,25 @@ class KimiVLStateDictAdapter(StateDictAdapter):
         self._projector_to_hf = {v: k for k, v in self._projector_from_hf.items()}
 
     def get_hf_storage_reader(
-        self, path: str, from_quantized: bool = False
+        self,
+        path: str,
+        from_quantized: bool = False,
+        *,
+        thread_count: int | None = None,
     ) -> HuggingFaceStorageReader:
         # Defer to the language delegate (handles the DeepSeek-V3 quantized path).
-        return self._language.get_hf_storage_reader(path, from_quantized)
+        return self._language.get_hf_storage_reader(
+            path, from_quantized, thread_count=thread_count
+        )
 
     # ── from_hf: split HF keys by prefix, route each segment ────────────────
-    def from_hf(self, hf_state_dict: dict[str, Any]) -> dict[str, Any]:
+    def from_hf(
+        self, hf_state_dict: dict[str, Any], *, is_quantized_layout: bool = False
+    ) -> dict[str, Any]:
+        if is_quantized_layout:
+            raise ValueError(
+                f"{type(self).__name__} does not support loading quantized HF checkpoints."
+            )
         vision_hf: dict[str, Any] = {}
         language_hf: dict[str, Any] = {}
         projector_hf: dict[str, Any] = {}
@@ -148,7 +160,13 @@ class KimiVLStateDictAdapter(StateDictAdapter):
         return state_dict
 
     # ── to_hf: reverse each segment, re-add HF prefixes ─────────────────────
-    def to_hf(self, state_dict: dict[str, Any]) -> dict[str, Any]:
+    def to_hf(
+        self, state_dict: dict[str, Any], *, to_quantized_layout: bool = False
+    ) -> dict[str, Any]:
+        if to_quantized_layout:
+            raise ValueError(
+                f"{type(self).__name__} does not support loading quantized HF checkpoints."
+            )
         vision_tt: dict[str, Any] = {}
         projector_tt: dict[str, Any] = {}
         language_tt: dict[str, Any] = {}

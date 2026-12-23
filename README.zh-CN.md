@@ -217,6 +217,9 @@ bias_schedule = MoEBiasSchedule(calibration_steps=100)
 
 ## 完整 recipe
 
+从 [训练实战指南](docs/zh-CN/recipes.md) 开始，了解离线规划、继续预训练、弹性 SFT、GRPO、断点续训和性能对照。
+[recipes/](recipes/README.md) 收录带注释的 Python 配置、训练入口和 Bash 启动脚本。
+
 每个 recipe 都在 CPU 上构造冻结配置并显式写出全部必填字段；导入不会读取数据，也不会启动训练。真实运行需要相应的数据/模型资产（RL 还需要 GPU）。
 
 | Recipe | 数据与调度 | 运行 |

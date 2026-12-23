@@ -112,8 +112,9 @@ def test_sampler_close_bounded_when_collector_stuck():
     release.set()
 
 
-def test_vllm_whitelist_missing_stale_and_counter_reset():
-    scrape = resources.VLLMMetrics("http://unused/metrics", engine_id="engine-a", replica=0, version="0.33.1")
+@pytest.mark.parametrize("version", ["0.35.0", "0.35.0+cu132"])
+def test_vllm_whitelist_missing_stale_and_counter_reset(version):
+    scrape = resources.VLLMMetrics("http://unused/metrics", engine_id="engine-a", replica=0, version=version)
     body = 'vllm:kv_cache_usage_perc{model_name="m"} 0.5\nvllm:prompt_tokens_total{model_name="m"} 10\nsecret_metric 4\n'
     first = scrape.parse(body, now=10)
     assert first["metrics"]["kv_cache_usage_perc"] == 0.5
@@ -130,8 +131,9 @@ def test_vllm_whitelist_missing_stale_and_counter_reset():
     assert stale["observed_at"] == 30
 
 
-def test_vllm_version_fail_closed():
-    scrape = resources.VLLMMetrics("http://unused/metrics", engine_id="e", replica=0, version="99.0")
+@pytest.mark.parametrize("version", ["0.33.1", "0.33.1.dev0+g4ba787ec9.d20261108.cu132", "0.34.0", "0.35.0.dev1", "0.35.1", "99.0"])
+def test_vllm_version_fail_closed(version):
+    scrape = resources.VLLMMetrics("http://unused/metrics", engine_id="e", replica=0, version=version)
     result = scrape.parse("vllm:kv_cache_usage_perc 1", now=1)
     assert result["available"] is False
     assert "unsupported" in result["reason"]
@@ -159,9 +161,9 @@ def test_vllm_timeout_and_size_are_bounded():
     thread.start()
     try:
         url = f"http://127.0.0.1:{server.server_port}"
-        scrape = resources.VLLMMetrics(url + "/slow", engine_id="e", replica=0, version="0.33.1", timeout=0.01, max_bytes=32)
+        scrape = resources.VLLMMetrics(url + "/slow", engine_id="e", replica=0, version="0.35.0", timeout=0.01, max_bytes=32)
         assert scrape.scrape()["status"] == "unavailable"
-        large = resources.VLLMMetrics(url + "/large", engine_id="e", replica=0, version="0.33.1", timeout=0.2, max_bytes=32)
+        large = resources.VLLMMetrics(url + "/large", engine_id="e", replica=0, version="0.35.0", timeout=0.2, max_bytes=32)
         assert "size" in large.scrape()["reason"]
     finally:
         server.shutdown()
@@ -414,7 +416,7 @@ def test_vllm_slow_trickle_has_total_deadline():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         scrape = resources.VLLMMetrics(f"http://127.0.0.1:{server.server_port}/metrics", engine_id="e", replica=0,
-                                       version="0.33.1", timeout=0.02, max_bytes=1024)
+                                       version="0.35.0", timeout=0.02, max_bytes=1024)
         started = time.monotonic()
         result = scrape.scrape()
         assert time.monotonic() - started < 0.12
@@ -484,24 +486,43 @@ def test_environment_actor_records_real_timeout_and_error_envelope(tmp_path):
     assert outcomes[0]["error_type"] == "TimeoutError"
 
 
-def test_vllm_pinned_installed_revision_is_whitelisted():
-    version = "0.33.1.dev0+g4ba787ec9.d20261108.cu132"
-    scrape = resources.VLLMMetrics("http://unused/metrics", engine_id="engine", replica=0, version=version)
-    result = scrape.parse("vllm:num_requests_running 2\nvllm:kv_cache_usage_perc 0.2", now=1)
-    assert result["available"] is True
-    assert result["version"] == version
-    assert result["metrics"]["num_requests_running"] == 2
+def test_vllm_035_exposition_fields():
+    scrape = resources.VLLMMetrics("http://unused/metrics", engine_id="engine", replica=0, version="0.35.0")
+    gauges = ("num_requests_running", "num_requests_waiting", "kv_cache_usage_perc")
+    counters = ("num_preemptions", "prompt_tokens", "generation_tokens")
+    histograms = (
+        "time_to_first_token_seconds", "inter_token_latency_seconds", "request_time_per_output_token_seconds",
+        "e2e_request_latency_seconds", "request_queue_time_seconds",
+    )
+    labels = '{model_name="kimi",engine="0"}'
+    samples = {name: 2 for name in gauges}
+    samples.update({name + "_total": 10 for name in counters})
+    for name in histograms:
+        samples[name + "_count"] = 4
+        samples[name + "_sum"] = 1.25
+    body = "\n".join(f"vllm:{name}{labels} {value}" for name, value in samples.items())
+    body += "\nvllm:prompt_tokens_created 100\nvllm:prompt_tokens 40\nvllm:time_per_output_token_seconds_sum 90"
+    result = scrape.parse(body, now=1)
+    assert result["status"] == "fresh"
+    assert result["version"] == "0.35.0"
+    assert result["metrics"] == samples
+    assert result["missing_fields"] == []
+    assert all(sample["labels"] == labels for sample in result["series"])
 
 
-def test_vllm_actual_pinned_latency_names():
-    scrape = resources.VLLMMetrics("http://unused/metrics", engine_id="engine", replica=0, version="0.33.1")
-    body = "\n".join(f"vllm:{field}_seconds_{suffix} 2" for field in (
-        "inter_token_latency", "request_time_per_output_token", "request_queue_time"
-    ) for suffix in ("sum", "count"))
-    metrics = scrape.parse(body, now=1)["metrics"]
-    assert metrics["inter_token_latency_seconds_sum"] == 2
-    assert metrics["request_time_per_output_token_seconds_count"] == 2
-    assert metrics["request_queue_time_seconds_sum"] == 2
+def test_vllm_empty_or_unrecognized_exposition_preserves_last_good_sample():
+    scrape = resources.VLLMMetrics("http://unused/metrics", engine_id="engine", replica=0, version="0.35.0")
+    missing = scrape.parse("process_cpu_seconds_total 7", now=1)
+    assert missing["status"] == "unavailable"
+    assert missing["sample_time"] is None
+    fresh = scrape.parse("vllm:num_requests_running 0", now=2)
+    for body in ("", "vllm:num_requests_running NaN", "process_cpu_seconds_total 8"):
+        stale = scrape.parse(body, now=3)
+        assert stale["available"] is False
+        assert stale["status"] == "stale"
+        assert stale["metrics"] == fresh["metrics"]
+        assert stale["sample_time"] == 2
+        assert stale["observed_at"] == 3
 
 
 def test_failure_attachment_write_cannot_truncate_primary(tmp_path, monkeypatch):
@@ -597,7 +618,7 @@ def test_reader_file_limit_and_export_drain_fail_loudly(tmp_path):
 
 
 def test_one_mib_vllm_response_event_round_trips(tmp_path):
-    scrape = resources.VLLMMetrics("http://unused/metrics", engine_id="e", replica=0, version="0.33.1", max_bytes=1048576)
+    scrape = resources.VLLMMetrics("http://unused/metrics", engine_id="e", replica=0, version="0.35.0", max_bytes=1048576)
     line = 'vllm:kv_cache_usage_perc{model_name="m",engine="0"} 0.5\n'
     body = line * (1048576 // len(line))
     event = {"event": "serving", "serving": scrape.parse(body, now=1)}
@@ -807,3 +828,318 @@ def test_preflush_failure_counts_new_rejected_event_too(tmp_path):
     journal.safe_emit({"payload": "y" * 10000})
     assert journal.sampler.health()["dropped_samples"] == 2
     journal.close()
+
+
+def test_long_generation_progress_is_distinct_from_stale_scrape(tmp_path):
+    scrape = resources.VLLMMetrics("http://unused/metrics", engine_id="e", replica=0, version="0.35.0")
+    reader = resources.ResourceEventReader(tmp_path)
+
+    def sample(tokens, when, engine=0):
+        return scrape.parse(
+            f'vllm:num_requests_running{{engine="{engine}"}} 1\n'
+            f'vllm:generation_tokens_total{{engine="{engine}"}} {tokens}\n',
+            now=when,
+        )
+
+    assert sample(2, 10)["generation_progress"] == "unknown"
+    long = sample(3602, 3610)
+    assert long["generation_progress"] == "advancing"
+    assert long["metrics"]["generation_tokens_per_second"] == 1
+    stale = scrape.unavailable("metrics timeout", now=3615)
+    assert stale["status"] == "stale" and stale["generation_progress"] == "unknown"
+    assert stale["sample_time"] == 3610 and stale["observed_at"] == 3615
+    event = {"role": "generator", "rank": 0, "replica": 0, "system/sample_time": 3615, "serving": stale}
+    assert "serving/replica_0/generation_tokens_per_second" not in reader.scalars(event)
+    assert sample(3602, 3620)["generation_progress"] == "unchanged"
+    assert sample(3603, 3621)["generation_progress"] == "advancing"
+    # A reset, replacement series or ambiguous scrape cannot establish progress.
+    assert sample(1, 3622)["generation_progress"] == "unknown"
+    changed = sample(999, 3623, engine=1)
+    assert changed["generation_progress"] == "unknown"
+    assert "generation_tokens_per_second" not in changed["metrics"]
+    ambiguous = scrape.parse(
+        'vllm:generation_tokens_total{engine="0"} 2\nvllm:generation_tokens_total{engine="1"} 1000', now=3624
+    )
+    assert ambiguous["generation_progress"] == "unknown"
+    assert sample(1001, 3625, engine=1)["generation_progress"] == "unknown"
+
+
+def test_weight_channel_memory_distinguishes_device_and_process(monkeypatch):
+    import sys
+
+    from titaninfra.monitoring import memory
+
+    fake = SimpleNamespace(mem_get_info=lambda device: (30, 100) if device == 3 else None)
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=fake))
+    monkeypatch.setattr(
+        memory, "allocator_snapshot",
+        lambda role: {"available": True, "logical_device": 3, "allocated_bytes": 20, "reserved_bytes": 25},
+    )
+    clock = iter((10_000_000_000, 11_000_000_000, 14_000_000_000, 15_000_000_000))
+    monkeypatch.setattr(memory, "time", SimpleNamespace(monotonic_ns=lambda: next(clock)))
+    rows = []
+    with memory.observe_weight_channel_init_memory(
+        SimpleNamespace(safe_emit=rows.append), policy_version=2, replica_index=4, trainer_rank=5,
+        channel_rank=1, channel_world_size=3, master_port=29504,
+    ) as record_engine:
+        assert [event["boundary"] for event in rows] == ["started"]
+        fake.mem_get_info = lambda device: (15, 100) if device == 3 else None
+        record_engine(SimpleNamespace(packed=False))
+    assert [event["boundary"] for event in rows] == ["started", "returned"]
+    assert [event["observed_monotonic_ns"] for event in rows] == [10_000_000_000, 15_000_000_000]
+    assert "elapsed_seconds" not in rows[0] and rows[1]["elapsed_seconds"] == 3
+    assert "packed" not in rows[0] and rows[1]["packed"] is False
+    assert [event["allocator"]["device_used_bytes"] for event in rows] == [70, 85]
+    assert [event["allocator"]["reserved_bytes"] for event in rows] == [25, 25]
+    assert all(
+        event["event"] == "training_memory"
+        and event["phase"] == "trainer.weight_channel_init"
+        and event["policy_version"] == 2 and event["replica_index"] == 4
+        and event["trainer_rank"] == 5 and event["channel_rank"] == 1
+        and event["channel_world_size"] == 3 and event["master_port"] == 29504
+        and event["unsynchronized"]
+        and event["allocator_scope"] == "trainer_process"
+        and event["device_memory_scope"] == "whole_gpu_including_other_processes"
+        for event in rows
+    )
+
+
+def test_weight_channel_memory_failure_preserves_collective_error(monkeypatch):
+    import sys
+
+    from titaninfra.monitoring import memory
+
+    def unavailable(device):
+        raise RuntimeError("device unavailable")
+
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=SimpleNamespace(mem_get_info=unavailable)))
+    monkeypatch.setattr(
+        memory, "allocator_snapshot",
+        lambda role: {"available": True, "logical_device": 0, "reserved_bytes": 25},
+    )
+    rows = []
+
+    def emit(event):
+        rows.append(event)
+        raise OSError("journal unavailable")
+
+    error = ValueError("communicator initialization failed")
+    with pytest.raises(ValueError) as caught, memory.observe_weight_channel_init_memory(
+        SimpleNamespace(safe_emit=emit), policy_version=1, replica_index=0, trainer_rank=0,
+        channel_rank=0, channel_world_size=2, master_port=29500,
+    ):
+        raise error
+    assert caught.value is error
+    assert [event["boundary"] for event in rows] == ["started", "failed"]
+    assert rows[1]["elapsed_seconds"] >= 0 and "packed" not in rows[1]
+    assert all(event["device_memory_unavailable_reason"] == "RuntimeError" for event in rows)
+    assert all(event["allocator"]["reserved_bytes"] == 25 for event in rows)
+    assert all("device_used_bytes" not in event["allocator"] for event in rows)
+
+
+def test_weight_channel_memory_uninitialized_never_queries_cuda(monkeypatch):
+    from titaninfra.monitoring import memory
+
+    original = builtins.__import__
+
+    def no_cuda_import(name, *args, **kwargs):
+        assert name != "torch"
+        return original(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", no_cuda_import)
+    monkeypatch.setattr(memory, "allocator_snapshot", lambda role: {"available": False, "reason": "CUDA not initialized"})
+    rows = []
+    with memory.observe_weight_channel_init_memory(
+        SimpleNamespace(safe_emit=rows.append), policy_version=1, replica_index=0, trainer_rank=0,
+        channel_rank=0, channel_world_size=2, master_port=29500,
+    ):
+        pass
+    assert [event["boundary"] for event in rows] == ["started", "returned"]
+    assert all(event["allocator"]["available"] is False for event in rows)
+    assert all("device_used_bytes" not in event["allocator"] for event in rows)
+
+
+def test_vllm_speculation_counts_remain_separate_from_committed_generation():
+    scrape = resources.VLLMMetrics("http://unused/metrics", engine_id="engine", replica=0, version="0.35.0")
+    counters = {
+        "spec_decode_num_drafts_total": 5,
+        "spec_decode_num_draft_tokens_total": 35,
+        "spec_decode_num_verified_tokens_total": 35,
+        "spec_decode_num_accepted_tokens_total": 11,
+    }
+    body = [f'vllm:{name}{{engine="0"}} {value}' for name, value in counters.items()]
+    positions = ("spec_decode_num_verified_tokens_per_pos_total", "spec_decode_num_accepted_tokens_per_pos_total")
+    for pos, accepted in enumerate([4, 3, 2, 1, 1, 0, 0]):
+        for name, count in zip(positions, (5, accepted), strict=True):
+            body.append(f'vllm:{name}{{engine="0",position="{pos}"}} {count}')
+    body.append('vllm:spec_decode_num_drafts_created{engine="0"} 888')
+    first = scrape.parse("\n".join(body), now=1)
+    assert first["metrics"] == counters
+    assert first["generation_progress"] == "unknown"
+    assert len(first["series"]) == 18
+    assert [s["value"] for s in first["series"] if s["field"] == positions[1]] == [4, 3, 2, 1, 1, 0, 0]
+    assert all("spec_decode" not in key for key in first["missing_fields"])
+    # One reported position must never masquerade as the total across all depths.
+    partial = scrape.parse(body[4], now=2)
+    assert partial["metrics"] == {}
+    assert partial["series"][0]["labels"] == '{engine="0",position="0"}'
+    assert partial["generation_progress"] == "unknown"
+
+
+def test_host_sampler_keeps_run_and_checkpoint_filesystems_separate(tmp_path, monkeypatch):
+    run = tmp_path / "logs" / "attempt-0001"
+    checkpoint = tmp_path / "checkpoints"
+    seen = []
+
+    def statvfs(path):
+        seen.append(path)
+        if path == run:
+            return SimpleNamespace(f_frsize=1024, f_bsize=4096, f_blocks=30, f_bavail=15)
+        assert path == checkpoint
+        return SimpleNamespace(f_frsize=4096, f_bsize=4096, f_blocks=40, f_bavail=3)
+
+    monkeypatch.setattr(resources.os, "statvfs", statvfs)
+    monkeypatch.setattr(resources, "device_snapshot", lambda: {"available": True, "devices": []})
+    driver = resources.ResourceJournal(run, role="driver", rank=0, checkpoint_path=checkpoint)
+    worker = resources.ResourceJournal(run, role="trainer", rank=0)
+    monkeypatch.setattr(driver.sampler, "start", lambda: None)
+    try:
+        driver.activate()
+        assert seen == []
+        sample = driver.sampler.collect()
+        assert "filesystems" not in worker.sampler.collect()
+        assert seen == [run, checkpoint]
+        assert sample["filesystems"] == {
+            "run_logs": {"path": str(run), "available": True, "available_bytes": 15360, "total_bytes": 30720},
+            "checkpoint": {"path": str(checkpoint), "available": True, "available_bytes": 12288, "total_bytes": 163840},
+        }
+        reader = resources.ResourceEventReader(tmp_path)
+        scalars = reader.scalars(
+            {"role": "driver", "rank": 0, "host": "h", "system/sample_time": 10, "snapshot": sample}
+        )
+        assert scalars["resources/host_0/filesystem/run_logs/available_bytes"] == 15360
+        assert scalars["resources/host_0/filesystem/checkpoint/total_bytes"] == 163840
+    finally:
+        worker.close()
+        driver.close()
+
+
+def test_checkpoint_stat_failure_stays_unknown_without_reusing_run_capacity(tmp_path, monkeypatch):
+    run = tmp_path / "log"
+    checkpoint = tmp_path / "unavailable_mount" / "checkpoints"
+    seen = []
+
+    def statvfs(path):
+        seen.append(path)
+        if path == checkpoint:
+            raise PermissionError("checkpoint filesystem unavailable")
+        assert path == run
+        return SimpleNamespace(f_frsize=1024, f_bsize=4096, f_blocks=30, f_bavail=15)
+
+    monkeypatch.setattr(resources.os, "statvfs", statvfs)
+    monkeypatch.setattr(resources, "device_snapshot", lambda: {"available": True, "devices": []})
+    journal = resources.ResourceJournal(run, role="driver", rank=0, checkpoint_path=checkpoint)
+    try:
+        sample = journal.sampler.collect()
+        assert sample["filesystems"]["checkpoint"] == {
+            "path": str(checkpoint),
+            "available": False,
+            "reason": "checkpoint filesystem unavailable",
+        }
+        assert sample["cpu"]["available"] and sample["device"]["available"]
+        assert seen == [run, checkpoint]
+        assert journal.sampler.health()["error_count"] == 0
+        reader = resources.ResourceEventReader(tmp_path)
+        event = {"role": "driver", "rank": 0, "host": "h", "system/sample_time": 10}
+        scalars = reader.scalars({**event, "snapshot": sample})
+        assert not any("/filesystem/checkpoint/" in key for key in scalars)
+        assert reader.scalars(event) == {}
+    finally:
+        journal.close()
+
+
+def test_ordinary_monitor_uses_resolved_checkpoint_setup(tmp_path):
+    from titaninfra.monitoring.ordinary import OrdinaryRunOutput
+    from titaninfra.utils.resume import CheckpointSetup
+
+    monitor = SimpleNamespace(checkpoint_path=None)
+    output = SimpleNamespace(state={}, monitor=monitor, persist=lambda: None)
+    setup = CheckpointSetup("checkpoints", str(tmp_path / "effective-task-dump"), None, False)
+    OrdinaryRunOutput.checkpoint(output, setup)
+    assert monitor.checkpoint_path == tmp_path / "effective-task-dump" / "checkpoints"
+
+    setup = CheckpointSetup(str(tmp_path / "mounted-checkpoints"), str(tmp_path / "effective-task-dump"), None, False)
+    OrdinaryRunOutput.checkpoint(output, setup)
+    assert monitor.checkpoint_path == tmp_path / "mounted-checkpoints"
+
+
+_BUSY_DURATION = "busy_without_generation_progress_seconds"
+
+
+def _busy_sample(scrape, when, *, tokens=20, running=1, waiting=0, engine=0, wall=None):
+    counters = {
+        "generation_tokens_total": tokens,
+        "num_requests_running": running,
+        "num_requests_waiting": waiting,
+    }
+    return scrape.parse(
+        "\n".join(f'vllm:{name}{{engine="{engine}"}} {value}' for name, value in counters.items() if value is not None),
+        now=when if wall is None else wall,
+        monotonic_now=when,
+    )
+
+
+def test_vllm_busy_without_generation_duration_uses_contiguous_monotonic_samples(tmp_path):
+    scrape = resources.VLLMMetrics("http://unused/metrics", engine_id="engine-a", replica=0, version="0.35.0")
+    assert _busy_sample(scrape, 2, running=0, waiting=2, wall=301)[_BUSY_DURATION] is None
+    assert _busy_sample(scrape, 3, running=0, waiting=1, wall=300)[_BUSY_DURATION] == 1
+    stayed_busy = _busy_sample(scrape, 5, running=1, waiting=0, wall=304)
+    assert stayed_busy[_BUSY_DURATION] == 3
+    assert _busy_sample(scrape, 6, tokens=21)[_BUSY_DURATION] == 0
+    assert _busy_sample(scrape, 8, tokens=21)[_BUSY_DURATION] == 2
+
+    event = {"role": "generator", "rank": 0, "replica": 0, "system/sample_time": 305, "serving": stayed_busy}
+    scalar = f"serving/replica_0/{_BUSY_DURATION}"
+    reader = resources.ResourceEventReader(tmp_path)
+    assert reader.scalars(event)[scalar] == 3
+    assert scalar not in reader.scalars({**event, "serving": scrape.unavailable("timeout")})
+    assert scalar not in reader.scalars({**event, "serving": {"available": True, "status": "fresh", "engine_id": "old"}})
+    reader.close()
+
+
+@pytest.mark.parametrize("break_kind", ["stale", "idle", "counter", "clock", "missing", "series", "process", "ambiguous"])
+def test_vllm_busy_without_generation_duration_drops_the_previous_window(break_kind):
+    scrape = resources.VLLMMetrics("http://unused/metrics", engine_id="engine-a", replica=0, version="0.35.0")
+    assert _busy_sample(scrape, 2)[_BUSY_DURATION] is None
+    assert _busy_sample(scrape, 4)[_BUSY_DURATION] == 2
+
+    if break_kind == "stale":
+        broken = scrape.unavailable("timeout")
+    elif break_kind == "idle":
+        broken = _busy_sample(scrape, 5, running=0, waiting=0)
+    elif break_kind == "counter":
+        broken = _busy_sample(scrape, 5, tokens=1)
+    elif break_kind == "clock":
+        broken = _busy_sample(scrape, 4)
+    elif break_kind == "missing":
+        broken = _busy_sample(scrape, 5, waiting=None)
+    elif break_kind == "series":
+        broken = _busy_sample(scrape, 5, engine=1)
+    elif break_kind == "process":
+        scrape.engine_id = "engine-b"
+        broken = _busy_sample(scrape, 5)
+    else:
+        broken = scrape.parse(
+            'vllm:generation_tokens_total{engine="0"} 20\n'
+            'vllm:generation_tokens_total{engine="1"} 20\n'
+            'vllm:num_requests_running{engine="0"} 1\n'
+            'vllm:num_requests_waiting{engine="0"} 0\n',
+            monotonic_now=5,
+        )
+    assert broken[_BUSY_DURATION] is None
+    # Model the first sample after replacement or rollback on its new series.
+    engine = int(break_kind == "series")
+    tokens = 1 if break_kind == "counter" else 20
+    expected = 1 if break_kind in {"series", "counter", "process"} else None
+    assert _busy_sample(scrape, 6, tokens=tokens, engine=engine)[_BUSY_DURATION] == expected
+    assert _busy_sample(scrape, 8, tokens=tokens, engine=engine)[_BUSY_DURATION] == (2 if expected is None else 3)

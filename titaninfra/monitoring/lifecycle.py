@@ -102,7 +102,7 @@ def _validate_claimed_path(path: Path) -> None:
         os.close(fd)
 
 
-def resolve_lifecycle(train_config: Any, *, inferred_task: str, timeout_seconds: float = 30.0) -> RunIdentity:
+def resolve_lifecycle(train_config: Any, *, inferred_task: str, timeout_seconds: float = 180.0) -> RunIdentity:
     if isinstance(timeout_seconds, bool) or not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         raise ValueError("bootstrap timeout must be finite and positive")
     launcher = os.environ.get("TITANINFRA_RUN_IDENTITY")

@@ -42,7 +42,10 @@ except dp_shard=-1 for automatic FSDP sharding."""
     ep: int = Field(default=1, ge=1, description="Expert parallelism 度（MoE 模型）")
     ep_backend: Literal["standard", "deepep", "hybridep"] = Field(
         default="standard",
-        description="Expert parallelism 通信后端。deepep/hybridep 需要 H100+ GPU 和安装 DeepEP 库",
+        description=(
+            "Expert parallelism 通信后端。deepep/hybridep 需要 H100+ GPU 和安装 DeepEP 库，"
+            "且要求模型 hidden size 是 256 的倍数；gpt_oss（hidden_size=2880）只能使用 standard"
+        ),
     )
 
     # ============================================================
@@ -124,7 +127,22 @@ except dp_shard=-1 for automatic FSDP sharding."""
         ),
     )
     ac_mode: Literal["none", "selective", "full", "memory_budget"] = Field(
-        ..., description="激活重计算模式"
+        ...,
+        description=(
+            "Required activation checkpointing mode. none retains activations, selective recomputes a subset, "
+            "full recomputes complete blocks and memory_budget uses ac_memory_budget in [0, 1] with compilation. "
+            "Full recomputation can also repeat expert communication."
+        ),
+    )
+    ac_offload_block_input: bool = Field(
+        default=False,
+        strict=True,
+        exclude_if=lambda value: value is False,
+        description=(
+            "Offload retained transformer block inputs to pinned host memory in their original dtype. "
+            "Requires eager CUDA Grain training with Inkling-2-Mini and full activation rematerialization. "
+            "Activation copies trade host memory and bandwidth for device capacity."
+        ),
     )
     ac_memory_budget: float = Field(
         default=0.5,
@@ -172,6 +190,13 @@ except dp_shard=-1 for automatic FSDP sharding."""
     )
 
     freeze_expert_bias: bool = Field(default=False, description="保留已加载的专家选择偏置，禁用优化器偏置更新")
+    freeze_router: bool = Field(
+        default=False, strict=True, exclude_if=lambda value: not value,
+        description=(
+            "Inkling-2 only. Freeze MoE router gate weights before optimizer construction. "
+            "Expert selection bias, message gates and expert projections are separate controls."
+        ),
+    )
     moe_load_balance_coeff: float | None = Field(
         default=None,
         ge=0,
@@ -249,6 +274,14 @@ except dp_shard=-1 for automatic FSDP sharding."""
             "- shared_outer: 共享模型维侧的因子（w13 的 A、w2 的 B），EP 上 replicate"
         ),
     )
+
+    @model_validator(mode="after")
+    def validate_ac_block_input_offload(self) -> "ModelConfig":
+        if self.ac_offload_block_input and (
+            self.name != "inkling2_loop/Mini" or self.ac_mode != "full" or self.compile or self.cpu_offload
+        ):
+            raise ValueError("ac_offload_block_input requires eager Mini full remat without FSDP CPU offload")
+        return self
 
     @model_validator(mode="after")
     def validate_ep_config(self) -> "ModelConfig":
@@ -369,10 +402,25 @@ except dp_shard=-1 for automatic FSDP sharding."""
                 f"model name 必须包含 '/'，格式为 'family/flavor'，例如 'qwen3/8B'，当前值：{self.name!r}"
             )
         family, flavor = self.name.split("/", 1)
+        if self.freeze_router and family != "inkling2_loop":
+            raise ValueError("freeze_router requires an Inkling-2 MoE router")
         if family == "inkling2_loop" and self.moe_load_balance_coeff == 0:
             raise ValueError(
                 "inkling2_loop requires moe_load_balance_coeff > 0 to retain the expert bias buffer; "
                 "use freeze_expert_bias=True with the default coefficient to disable updates"
+            )
+        if family == "gpt_oss" and self.tp > 1:
+            raise ValueError(
+                f"❌ gpt_oss 不支持 tensor parallelism（当前 tp={self.tp}）。\n"
+                "   GPT-OSS 仅支持 EP / FSDP / CP；请设置 tp=1 并使用 ep、dp_shard、cp。"
+            )
+        if family == "gpt_oss" and self.ep > 1 and self.ep_backend in ("deepep", "hybridep"):
+            raise ValueError(
+                f"❌ gpt_oss 不能使用 ep_backend='{self.ep_backend}'：GPT-OSS 的 "
+                "hidden_size 和 expert intermediate_size 均为 2880，"
+                "2880 % 256 == 64，不满足 DeepEP combine kernel 的 kHidden % 256 == 0 "
+                "硬约束（combine.cuh / hybrid_combine.cuh），GPU 上会以 nvcc 静态断言失败结束。\n"
+                "   请改用 ep_backend='standard'（NCCL AllToAll，EP/FSDP/CP 语义一致）。"
             )
         if not family or not flavor:
             raise ValueError(
@@ -422,13 +470,20 @@ except dp_shard=-1 for automatic FSDP sharding."""
         """Torchtitan param dtype."""
         return {"fp32": "float32", "bf16": "bfloat16"}[self.param_dtype]
 
-    def to_torchtitan_activation_checkpoint_config(self):
+    def to_torchtitan_activation_checkpoint_config(self, *, allow_block_input_offload: bool = False):
         """To torchtitan activation checkpoint config."""
         from torchtitan.distributed.activation_remat import (
             DefaultActivationRematConfig,
             FullActivationRematConfig,
         )
 
+        if self.ac_offload_block_input:
+            self.validate_ac_block_input_offload()
+            if not allow_block_input_offload:
+                raise ValueError("ac_offload_block_input is only supported by ordinary CUDA Grain training")
+            from torch_remat import current_saved_tensor_info  # noqa: F401
+
+            return FullActivationRematConfig(offload_block_input=True)
         if self.ac_mode == "none":
             return None
         if self.ac_mode == "selective":
@@ -468,6 +523,8 @@ except dp_shard=-1 for automatic FSDP sharding."""
         else:
             load_balancer = _load_balancer_map[self.context_parallel_load_balancer]()
 
+        from torchtitan.distributed.storage_sharding import FullyShardConfig
+
         return ParallelismConfig(
             data_parallel_replicate_degree=self.dp_replicate,
             data_parallel_shard_degree=self.dp_shard,
@@ -475,8 +532,10 @@ except dp_shard=-1 for automatic FSDP sharding."""
             pipeline_parallel_degree=self.pp,
             context_parallel_degree=self.cp,
             expert_parallel_degree=self.ep,
-            fsdp_reshard_after_forward=self.fsdp_reshard_after_forward,
-            fsdp_enable_cpu_offloading=self.cpu_offload,
+            storage_sharding=FullyShardConfig(
+                reshard_after_forward=self.fsdp_reshard_after_forward,
+                enable_cpu_offloading=self.cpu_offload,
+            ),
             pipeline_parallel_schedule=self.pipeline_parallel_schedule,
             context_parallel_load_balancer=load_balancer,
         )

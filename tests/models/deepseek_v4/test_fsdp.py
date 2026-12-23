@@ -40,14 +40,15 @@ def test_mtp_blocks_receive_decoder_fsdp_and_restore_module_tree(monkeypatch):
         "resolve_sparse_fsdp_mesh",
         lambda context: (object(), object()),
     )
-    # Upstream #6289 moved MTP FSDP into MTPDecoder._apply_fsdp. The
-    # structural-only local adapter now calls Decoder._apply_fsdp, which
-    # imports this helper at call time; patching the real source reference
-    # keeps the actual temporary-module-registration lifecycle intact.
-    monkeypatch.setattr(decoder_fsdp, "apply_fsdp_to_decoder", capture_fsdp_call)
+    # Decoder._apply_fsdp delegates to parallelism_context.storage_sharding
+    # .apply_to_decoder; capturing that call keeps the temporary-module
+    # registration lifecycle assertion on the real entry point.
+    storage_sharding = SimpleNamespace(apply_to_decoder=capture_fsdp_call)
 
     model._apply_fsdp(
-        parallelism_context=SimpleNamespace(pp_enabled=False, ep=4),
+        parallelism_context=SimpleNamespace(
+            pp_enabled=False, ep=4, storage_sharding=storage_sharding
+        ),
         precision=PrecisionConfig(param_dtype="float32", reduce_dtype="float32"),
         parallelism=ParallelismConfig(),
     )

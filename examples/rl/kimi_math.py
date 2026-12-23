@@ -9,10 +9,10 @@ prompt per update, token-mean loss — on the pinned-revision GSM8K train split
 through the trusted examples math functions.
 
 Every algorithm/numeric field is explicit: AdamW numerics with lr=1e-6, local
-batch 1, global batch 2 (one prompt x group of 2), seq_len 2048, 2 optimizer
+batch 1, global batch 2 (one prompt x group of 2), seq_len 8192, 2 optimizer
 updates, no warmup, and the vision tower + projector frozen by their real FQN
-patterns. Sampling is the P2 controlled point (temperature=1, top_p=1,
-top_k=0, seed=0, processed logprobs) with a 192-token response budget mirrored
+patterns. Sampling is the controlled point (temperature=0.5, top_p=1,
+top_k=0, seed=0, processed logprobs) with a 7168-token response budget mirrored
 by the generator, which starts at policy_version=0 with the server's ``default``
 weight version; weights move over nccl in bfloat16 and the strict-native
 consistency thresholds are stated explicitly.
@@ -51,7 +51,10 @@ from titaninfra.rl import (
     VLLMConfig,
     VLLMWeightConfig,
 )
+from titaninfra.rl.backends.vllm.config import DEFAULT_ROLLOUT_TEMPERATURE
 from titaninfra.rl.datasets.gsm8k import GSM8KDataset
+from titaninfra.rl.expert_replay import ExpertReplayConfig
+from titaninfra.rl.services.trainer import serving_preserve_parameter_globs
 from titaninfra.rl.types import Sample
 
 # Trusted import paths: the pinned-revision GSM8K dataset config and the
@@ -78,8 +81,17 @@ KIMI_IM_END_TOKEN_ID = KIMI_VL_IM_END_TOKEN_ID
 
 _GROUP_SIZE = 2
 _NUM_PROMPTS_PER_STEP = 1
-_MAX_RESPONSE_TOKENS = 192
+# Kimi-VL-Thinking is a reasoning model: it spends its budget thinking before
+# answering, so a short response budget truncates every rollout before the
+# answer appears. Length finishes are excluded before GRPO normalization.
+# The response budget fills the sequence after 1024 prompt tokens.
+_MAX_RESPONSE_TOKENS = 7168
 KIMI_STARTUP_TIMEOUT_SECONDS = 1800.0
+# A rollout is bounded by its token budget, not by wall-clock time: a
+# thinking model can spend thousands of tokens on one request, so a timeout
+# would kill the rollout before the answer appears. Both deadlines stay unset
+# and ``max_response_tokens`` bounds the generation.
+_ROLLOUT_TIMEOUT_SECONDS = None
 
 # Smoke-mode invariants: one real pinned GSM8K train sample, repeated 16
 # times (two updates x one prompt per step, with headroom). The id is the
@@ -144,6 +156,7 @@ def make_kimi_math_config(
     ckpt_subdir: str,
     base_url: str = "http://127.0.0.1:18091",
     smoke_sample_id: str | None = None,
+    expert_replay: bool = True,
 ) -> RLConfig:
     """Build the real P2 Kimi math RL recipe.
 
@@ -157,6 +170,8 @@ def make_kimi_math_config(
             the trusted :func:`smoke_dataset` over that single real sample
             (repeated ``SMOKE_REPEAT`` times); every model/train/algorithm
             field is untouched. ``None`` keeps the default GSM8K recipe.
+        expert_replay: capture and replay the rollout's MoE expert IDs. Set
+            explicitly to False only for a target-only comparison.
 
     Returns:
         The frozen, fully explicit :class:`RLConfig` recipe.
@@ -195,7 +210,7 @@ def make_kimi_math_config(
         max_grad_norm=1.0,
         local_batch_size=1,
         global_batch_size=_GROUP_SIZE * _NUM_PROMPTS_PER_STEP,
-        seq_len=2048,
+        seq_len=8192,
         steps=2,
         warmup_steps=0,
         dump_folder=dump_folder,
@@ -214,6 +229,7 @@ def make_kimi_math_config(
         normalize_advantage=True,
         advantage_epsilon=1e-6,
         loss_reduction="token_mean",
+        expert_replay=ExpertReplayConfig(enabled=expert_replay),
     )
     environment = FunctionEnvConfig(
         dataset=(
@@ -221,7 +237,7 @@ def make_kimi_math_config(
         ),
         rollout_fn=ROLLOUT_FN_PATH,
         max_turns=1,
-        timeout_seconds=30.0,
+        timeout_seconds=_ROLLOUT_TIMEOUT_SECONDS,
         dataset_kwargs=(
             dict(DATASET_KWARGS)
             if smoke_sample_id is None
@@ -229,7 +245,7 @@ def make_kimi_math_config(
         ),
     )
     rollout = RolloutConfig(
-        temperature=1,
+        temperature=DEFAULT_ROLLOUT_TEMPERATURE,
         top_p=1,
         top_k=0,
         max_prompt_tokens=1024,
@@ -248,7 +264,10 @@ def make_kimi_math_config(
     generator = VLLMConfig(
         base_url=base_url,
         max_tokens=_MAX_RESPONSE_TOKENS,
-        temperature=1,
+        max_model_len=8192,
+        # The sampling point is the rollout's; the root config derives these
+        # from it, so the server and the trainer cannot drift apart.
+        temperature=DEFAULT_ROLLOUT_TEMPERATURE,
         top_p=1,
         top_k=0,
         # Mirrors RolloutConfig(seed=0): the client derives a stable
@@ -257,6 +276,18 @@ def make_kimi_math_config(
         stop_token_ids=(KIMI_IM_END_TOKEN_ID,),
         policy_version=0,
         expected_weight_version="default",
+        enable_prefix_caching=expert_replay,
+        # A progressing response is bounded by tokens, even under contention.
+        request_timeout_seconds=_ROLLOUT_TIMEOUT_SECONDS,
+        # The trainer trains the language model only, so the vision tower
+        # and the multimodal projector stay as they were on the server. vLLM
+        # expects every update to resend the parameters the cold start
+        # loaded, so it has to be told to keep these.
+        sleep_preserve_parameter_names=serving_preserve_parameter_globs("kimi_vl"),
+        # A full-model checksum walks every parameter tensor of the 3B MoE
+        # model, which takes minutes; the default 30-second request timeout
+        # aborts a healthy server mid-checksum.
+        weight_request_timeout_seconds=KIMI_STARTUP_TIMEOUT_SECONDS,
     )
     return RLConfig(
         model=model,

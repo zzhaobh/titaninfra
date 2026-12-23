@@ -158,12 +158,10 @@ dist.destroy_process_group()
 @pytest.mark.parametrize("task", ["pretrain", "sft", "cpt"])
 @pytest.mark.parametrize("absolute", [False, True])
 def test_real_entry_body_preserves_checkpoint_setup(tmp_path, monkeypatch, task, absolute):
-    from unittest.mock import MagicMock
-
     from titaninfra.engine import pretrain, train_step
     from titaninfra.utils.resume import resolve_checkpoint_config
 
-    train = make_test_train_config(dump_folder=str(tmp_path / "dump"), steps=2,
+    train = make_test_train_config(data_backend="torchtitan", dump_folder=str(tmp_path / "dump"), steps=2,
                                    ckpt_subdir=str(tmp_path / "absolute") if absolute else "checkpoints",
                                    logging={"task": "rl"}, enable_wandb=False)
     model = make_test_model_config(name="qwen3/8B")
@@ -171,10 +169,11 @@ def test_real_entry_body_preserves_checkpoint_setup(tmp_path, monkeypatch, task,
     monkeypatch.chdir(tmp_path)
     expected = resolve_checkpoint_config(resume_from=train.resume_from, ckpt_subdir=train.ckpt_subdir,
                                          dump_folder=train.dump_folder, hf_ckpt_path=None, task_name="recipe", stage=task)
-    spec = MagicMock()
+    spec = SimpleNamespace(vocab_size=128, lm_head=SimpleNamespace(out_features=128),
+                           layers=[], max_context_length=train.seq_len)
     monkeypatch.setattr(pretrain, "_load_model_spec", lambda *a, **kw: spec)
     monkeypatch.setattr(pretrain, "_apply_attn_backend", lambda s, *a: s)
-    monkeypatch.setattr(pretrain, "build_dataloader", lambda *a, **kw: ("data", None))
+    monkeypatch.setattr(pretrain, "_apply_moe_config", lambda s, *a, **kw: s)
     captured = {}
 
     def config(**kwargs):
@@ -182,10 +181,8 @@ def test_real_entry_body_preserves_checkpoint_setup(tmp_path, monkeypatch, task,
         return SimpleNamespace(training=SimpleNamespace(steps=train.steps))
 
     monkeypatch.setattr(pretrain, "build_torchtitan_trainer_config", config)
-    for name in ("setup_training_hooks", "build_and_inject_data_metrics", "apply_calibration_schedule",
-                 "log_multi_stream_epoch_estimates"):
+    for name in ("setup_training_hooks", "build_and_inject_data_metrics"):
         monkeypatch.setattr(pretrain, name, lambda *a, **kw: None)
-    monkeypatch.setattr("titaninfra.engine._pretrain_helpers.patch_dataloader_resilient_resume", lambda t: None)
     monkeypatch.setattr("torch.distributed.barrier", lambda: None)
     calls = []
 
@@ -257,15 +254,14 @@ def test_sink_close_failure_has_failure_artifact(tmp_path, monkeypatch):
 
 
 def test_engine_constructor_failure_keeps_original_and_resolved_checkpoint(tmp_path, monkeypatch):
-    from unittest.mock import MagicMock
-
     from titaninfra.engine import pretrain, train_step
 
     primary = RuntimeError("engine-construction")
-    spec = MagicMock()
+    spec = SimpleNamespace(vocab_size=128, lm_head=SimpleNamespace(out_features=128),
+                           layers=[], max_context_length=128)
     monkeypatch.setattr(pretrain, "_load_model_spec", lambda *a, **kw: spec)
     monkeypatch.setattr(pretrain, "_apply_attn_backend", lambda s, *a: s)
-    monkeypatch.setattr(pretrain, "build_dataloader", lambda *a, **kw: (None, None))
+    monkeypatch.setattr(pretrain, "_apply_moe_config", lambda s, *a, **kw: s)
     captured = {}
 
     def config(**kwargs):
@@ -278,7 +274,8 @@ def test_engine_constructor_failure_keeps_original_and_resolved_checkpoint(tmp_p
 
     monkeypatch.setattr(pretrain, "build_torchtitan_trainer_config", config)
     monkeypatch.setattr(train_step, "TitanInfraTrainer", engine)
-    train = make_test_train_config(dump_folder=str(tmp_path), ckpt_subdir=str(tmp_path / "ckpt"))
+    train = make_test_train_config(data_backend="torchtitan", dump_folder=str(tmp_path),
+                                   ckpt_subdir=str(tmp_path / "ckpt"))
     with pytest.raises(RuntimeError) as caught:
         pretrain.run_train(make_test_model_config(name="qwen3/8B"), train, _streams("pretrain"))
     assert caught.value is primary
@@ -302,16 +299,17 @@ def test_checkpoint_config_failure_still_has_attempt(tmp_path):
 
 
 def test_resume_from_enables_wandb_legacy_lookup(tmp_path, monkeypatch):
-    from unittest.mock import MagicMock
-
     from titaninfra.engine import pretrain
     from titaninfra.utils.resume import CheckpointSetup
 
-    spec = MagicMock()
+    spec = SimpleNamespace(vocab_size=128, lm_head=SimpleNamespace(out_features=128),
+                           layers=[], max_context_length=128)
     monkeypatch.setattr(pretrain, "_load_model_spec", lambda *a, **kw: spec)
     monkeypatch.setattr(pretrain, "_apply_attn_backend", lambda s, *a: s)
+    monkeypatch.setattr(pretrain, "_apply_moe_config", lambda s, *a, **kw: s)
     monkeypatch.setattr(pretrain, "resolve_checkpoint_config", lambda **kw: CheckpointSetup("ckpt", str(tmp_path), None, False))
     monkeypatch.setattr(pretrain, "validate_initial_checkpoint", lambda setup: None)
+    monkeypatch.setattr(pretrain, "build_torchtitan_trainer_config", lambda **kw: object())
     calls = []
     monkeypatch.setattr(pretrain, "setup_wandb_env", lambda *a, **kw: calls.append(kw))
     stop = RuntimeError("after-resume-lookup")
@@ -319,10 +317,11 @@ def test_resume_from_enables_wandb_legacy_lookup(tmp_path, monkeypatch):
     def data(*a, **kw):
         raise stop
 
-    monkeypatch.setattr(pretrain, "build_dataloader", data)
+    monkeypatch.setattr("titaninfra.engine.train_step.TitanInfraTrainer", data)
     with pytest.raises(RuntimeError) as caught:
         pretrain.run_train(make_test_model_config(name="qwen3/8B"),
-                           make_test_train_config(dump_folder=str(tmp_path), resume_from=str(tmp_path / "source")),
+                           make_test_train_config(data_backend="torchtitan", dump_folder=str(tmp_path),
+                                                  resume_from=str(tmp_path / "source")),
                            _streams("pretrain"))
     assert caught.value is stop
     assert calls[0]["is_resume"] is True

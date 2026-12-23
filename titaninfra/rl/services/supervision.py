@@ -3,8 +3,9 @@
 from dataclasses import dataclass, fields
 
 import torch
-from torchtitan.rl.trainer.batcher import Batcher, TrainingMicrobatch, round_up
 from torchtitan.rl.trainer.losses.grpo import GRPOLoss
+from torchtitan.rl.trainer.training_batch_builder import TrainingBatchBuilder, TrainingMicrobatch
+from torchtitan.tools.utils import round_up
 
 from titaninfra.rl.training import WeightedTrainingSample
 
@@ -21,9 +22,9 @@ class MessageMicrobatch(TrainingMicrobatch):
         return inputs
 
 
-class MessageBatcher(Batcher):
+class MessageBatcher(TrainingBatchBuilder):
     @dataclass(kw_only=True, slots=True)
-    class Config(Batcher.Config):
+    class Config(TrainingBatchBuilder.Config):
         pass
 
     def _pack_training_samples(self, training_samples):

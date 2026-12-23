@@ -394,13 +394,11 @@ class StreamingPacker:
 
         while len(self._buffer) >= max_buffer_len:
             chunk = self._buffer[:max_buffer_len]
-            positions_chunk = self._position_buffer[:max_buffer_len]
+            positions_chunk = self._renumber_positions(self._position_buffer[:max_buffer_len])
             weights_chunk = self._weight_buffer[:max_buffer_len] if self._weight_buffer is not None else None
 
             self._buffer = self._buffer[max_buffer_len:]
-            self._position_buffer = self._renumber_positions(
-                self._position_buffer[max_buffer_len:]
-            )
+            self._position_buffer = self._position_buffer[max_buffer_len:]
             if self._weight_buffer is not None:
                 self._weight_buffer = self._weight_buffer[max_buffer_len:]
 
@@ -491,13 +489,11 @@ class StreamingPacker:
                 split_pos = max_buffer_len
 
             chunk = self._buffer[:split_pos]
-            positions_chunk = self._position_buffer[:split_pos]
+            positions_chunk = self._renumber_positions(self._position_buffer[:split_pos])
             weights_chunk = self._weight_buffer[:split_pos] if self._weight_buffer is not None else None
 
             self._buffer = self._buffer[split_pos:]
-            self._position_buffer = self._renumber_positions(
-                self._position_buffer[split_pos:]
-            )
+            self._position_buffer = self._position_buffer[split_pos:]
             if self._weight_buffer is not None:
                 self._weight_buffer = self._weight_buffer[split_pos:]
 

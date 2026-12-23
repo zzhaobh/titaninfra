@@ -25,6 +25,7 @@ import logging
 from collections.abc import Sequence
 from typing import Any
 
+from titaninfra.rl.errors import RolloutPolicyError, RolloutPolicyFailure
 from titaninfra.rl.services.worker_logging import configure_worker_logging
 
 __all__ = ["RolloutGroupRouter"]
@@ -65,9 +66,12 @@ class _RankWorker:
         request_seed: int | None = None,
     ) -> Any:
         kwargs = {} if request_seed is None else {"request_seed": request_seed}
-        return await self._rank.run_group.call_one(
+        result = await self._rank.run_group.call_one(
             sample, group_id, group_size, policy_version, **kwargs
         )
+        if isinstance(result, RolloutPolicyFailure):
+            raise RolloutPolicyError(result.reason)
+        return result
 
 
 class RolloutGroupRouter:

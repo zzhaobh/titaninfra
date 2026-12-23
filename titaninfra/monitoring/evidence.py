@@ -3,6 +3,7 @@ import json
 import os
 import socket
 from collections import Counter
+from contextlib import suppress
 from pathlib import Path
 
 
@@ -98,6 +99,40 @@ def model_snapshot(model_parts, *, optimizer, parallelism):
             'scope': 'local named parameters; requires_grad and lr-zero reported separately; no tensor values'}
 
 
+def _rank_placement(context):
+    """Observe existing trainer state locally. Missing facts stay null for the verifier."""
+    import torch
+
+    meshes = dict.fromkeys(("dp", "dp_replicate", "dp_shard", "ep"))
+    placement = {
+        "host": socket.gethostname(),
+        "global_rank": None,
+        "visible_device_index": None,
+        "gpu_uuid": None,
+        "meshes": meshes,
+    }
+    # Keep independent observations available even during worker teardown.
+    with suppress(Exception):
+        if torch.distributed.is_initialized():
+            placement["global_rank"] = int(torch.distributed.get_rank())
+    with suppress(Exception):
+        if torch.cuda.is_initialized():
+            index = int(torch.cuda.current_device())
+            placement["visible_device_index"] = index
+            uuid = getattr(torch.cuda.get_device_properties(index), "uuid", None)
+            if uuid is not None:
+                placement["gpu_uuid"] = str(uuid)
+
+    # TorchTitan's get_optional_mesh can build process groups lazily. Inspect
+    # only already materialized slices, including genuine singleton axes.
+    for axis in meshes:
+        with suppress(Exception):
+            mesh = context._single_axis_meshes[axis]
+            (coordinate,) = mesh.get_coordinate()
+            meshes[axis] = {"ranks": [int(rank) for rank in mesh.mesh.tolist()], "coordinate": int(coordinate)}
+    return placement
+
+
 def bind_engine_evidence(output, engine):
     directory = output.worker_state.parent if hasattr(output, 'worker_state') else output.directory
     snapshot = model_snapshot(engine.model_parts, optimizer=getattr(getattr(engine, 'optim', None), 'optimizers', None),
@@ -106,6 +141,8 @@ def bind_engine_evidence(output, engine):
     snapshot.update(task=identity.task, run_id=identity.run_id, attempt=identity.attempt,
                     config_digest=identity.config_digest, host=socket.gethostname(),
                     rank=output.state.get('rank'), role=output.state.get('role'))
+    if identity.task == "rl" and snapshot["role"] == "trainer":
+        snapshot["rank_placement"] = _rank_placement(getattr(engine, "parallelism_context", None))
     path = Path(directory) / 'model-snapshot.json'
     path.write_text(json.dumps(snapshot, indent=2) + '\n')
     output.state['model_snapshot'] = {'path': str(path), 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}

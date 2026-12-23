@@ -133,24 +133,19 @@ class Gemma4Attention(BaseAttention):
         k_norm_sharding_config: ShardingConfig | None = None
         v_norm_sharding_config: ShardingConfig | None = None
 
-        def flops_per_token(self, seq_len: int) -> int:
-            """Estimate attention FLOPs per token for MFU reporting.
+        def flops(self, positions: torch.Tensor) -> int:
+            """Estimate position-aware attention contractions for MFU reporting."""
+            from torchtitan.models.common.flops import quadratic_attention_flops
 
-Sliding layers use their configured sliding_window_size; full-attention
-layers use global attention. Trainer initializes this estimator for every
-run, so the method is required even when metrics are not inspected."""
-            from torchtitan.models.common.flops import (
-                quadratic_attention_flops_per_token,
-            )
-
-            return quadratic_attention_flops_per_token(
+            num_keys = positions + 1
+            sliding_window = getattr(self.inner_attention, "sliding_window_size", None)
+            if sliding_window is not None:
+                num_keys = num_keys.clamp(max=sliding_window)
+            return quadratic_attention_flops(
                 num_heads=self.n_heads,
                 qk_head_dim=self.head_dim,
                 v_head_dim=self.head_dim,
-                seq_len=seq_len,
-                sliding_window_size=getattr(
-                    self.inner_attention, "sliding_window_size", None
-                ),
+                num_keys=num_keys,
             )
 
     def __init__(self, config: Config):

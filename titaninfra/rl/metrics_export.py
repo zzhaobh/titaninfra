@@ -9,7 +9,7 @@ so there is exactly one writer; TensorBoard and offline W&B scalar
 projections derive from the same event.
 
 Axes (panel contract): durable optimizer commits log ``train/*`` /
-``critic/*`` on ``trainer/step`` (the committed policy version, never the
+``critic/*`` / ``mtp/loss`` on ``trainer/step`` (the committed policy version, never the
 W&B SDK call index); every executed step logs ``reward/*`` / ``admission/*``
 / ``rollout/*`` on ``rl/step_serial``; fixed evaluations log ``eval/*`` on
 ``eval/policy_version``. Empty and failed steps emit serial-axis evidence
@@ -67,8 +67,10 @@ class RLWandBLogger(RunWandBLogger):
         super().__init__(config, log_dir=log_dir, config_dict=config_dict, tag=tag)
         for axis in (projection.TRAINER_AXIS, projection.STEP_AXIS, projection.EVAL_AXIS, projection.SYSTEM_AXIS):
             self.wandb.define_metric(axis)
+        self._mtp_loss_registered = False
         for prefix, axis in projection.NAMESPACE_AXIS.items():
-            self.wandb.define_metric(f"{prefix}*", step_metric=axis)
+            if prefix != "mtp/":
+                self.wandb.define_metric(f"{prefix}*", step_metric=axis)
         logger.info("WandB logging enabled (RL multi-axis). Logs will be saved at %s", log_dir)
 
     def log(self, metrics, step):
@@ -77,6 +79,10 @@ class RLWandBLogger(RunWandBLogger):
         row[axis] = step
         if self.tag is not None:
             row = {(key if key == axis else f"{self.tag}/{key}"): value for key, value in row.items()}
+        if "mtp/loss" in metrics and not self._mtp_loss_registered:
+            name = "mtp/loss" if self.tag is None else f"{self.tag}/mtp/loss"
+            self.wandb.define_metric(name, step_metric=axis)
+            self._mtp_loss_registered = True
         self.wandb.log(row)
 
 
@@ -196,22 +202,40 @@ class RLMetricsExporter:
         policy_age = getattr(result, "policy_age", None)
         if policy_age is not None:
             event["policy_age"] = policy_age
+        phase_seconds = getattr(result, "phase_seconds", None)
+        if phase_seconds is not None:
+            event["phase_seconds"] = dict(phase_seconds)
         counts = projection.status_counts(groups) if groups is not None else None
         if counts is not None:
             event["status_counts"] = counts
-        self._emit(event)
+        train_scalars = {}
+        try:
+            if durable and training_metrics is not None:
+                train_scalars = projection.train_scalars(training_metrics)
+                if "mtp/loss" in train_scalars:
+                    event["mtp/loss"] = train_scalars["mtp/loss"]
+        finally:
+            # Preserve the raw training manifest even when its scalar
+            # projection rejects inconsistent evidence.
+            self._emit(event)
         serial_scalars = projection.admission_scalars(
             accepted=result.accepted, excluded=result.excluded, pending=result.pending
         )
         if rollout_metrics is not None:
             serial_scalars.update(projection.reward_scalars(rollout_metrics))
-            serial_scalars.update(projection.rollout_scalars(rollout_metrics, status_counts=counts))
+            serial_scalars.update(
+                projection.rollout_scalars(
+                    rollout_metrics,
+                    status_counts=counts,
+                    optimizer_updated=optimizer_updated,
+                    phase_seconds=phase_seconds,
+                    policy_age=policy_age,
+                )
+            )
         if serial_scalars:
             self._log(serial_scalars, serial)
-        if durable and training_metrics is not None:
-            train_scalars = projection.train_scalars(training_metrics)
-            if train_scalars:
-                self._log(train_scalars, committed_version)
+        if train_scalars:
+            self._log(train_scalars, committed_version)
 
     def export_evaluation(self, record) -> None:
         """Export one fixed-evaluation record (ok or failed)."""

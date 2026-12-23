@@ -43,6 +43,23 @@ class RowRef(NamedTuple):
     spans: tuple[Span, ...]
 
 
+def document_requests(spans: tuple[Span, ...]) -> tuple[tuple[Occurrence, ...], ...]:
+    """Group consecutive spans into the request windows used by ``Stream._read``."""
+    groups = []
+    start = 0
+    while start < len(spans):
+        req = [spans[start].occurrence]
+        start += 1
+        while start < len(spans) and len(req) < min(16, MAX_WINDOW):
+            occ = spans[start].occurrence
+            if occ.epoch != req[-1].epoch or occ.ordinal != req[-1].ordinal + 1:
+                break
+            req.append(occ)
+            start += 1
+        groups.append(tuple(req))
+    return tuple(groups)
+
+
 @dataclass(frozen=True)
 class Stream:
     config: StreamConfig
@@ -104,8 +121,14 @@ class Stream:
         indices = tuple(x.index for x in req)
         rows = self.source.windows((indices,), max_bytes=None if admit is None else admit.remaining)[0]
         if admit is not None:
-            for row in rows:
-                admit.check(row.data, self.config)
+            # One admission decision per row, shared with the split path, so
+            # the two can never disagree about a rejected sample.
+            from titaninfra.data.grain_workers import admit_window
+
+            _rows, fatal = admit_window(self.source, self.config, rows, admit)
+            if fatal:
+                raise ValueError("raw bytes or pixels budget")
+
         if self.rule == "no_pack" and self.config.data_type == "messages" and not self.config.truncate_at_last_segment:
             uncapped = self.config.model_copy(update={"pack_strategy": PackStrategy.FULL_SAMPLE})
             complete = process_window(
@@ -119,9 +142,19 @@ class Stream:
             raise ValueError("native occurrence drift")
         return results
 
-    def probe(self, req: tuple[Occurrence, ...], seq_len: int, *, repeats=None) -> tuple[Probe, ...]:
+    def probe(
+        self,
+        req: tuple[Occurrence, ...],
+        seq_len: int,
+        *,
+        repeats=None,
+        read=None,
+    ) -> tuple[Probe, ...]:
         boundaries = self.boundaries()
+        outcomes = self._read(req, seq_len) if read is None else read(req, seq_len)
+        return self._probe_outcomes(outcomes, boundaries, repeats)
 
+    def _probe_outcomes(self, outcomes, boundaries, repeats=None) -> tuple[Probe, ...]:
         def describe(x):
             mm = isinstance(x.document, MMDoc)
             tokens = x.document.tokens if mm else x.document or []
@@ -139,7 +172,6 @@ class Stream:
                 patches,
             )
 
-        outcomes = self._read(req, seq_len)
         if repeats is None:
             return tuple(map(describe, outcomes))
         from titaninfra.data.grain_documents import _digest
@@ -166,7 +198,7 @@ class Stream:
             tuple(spans),
         )
 
-    def packed(self, ref: RowRef, seq_len: int):
+    def packed(self, ref: RowRef, seq_len: int, *, read=None):
         packer = StreamingPacker(seq_len, strategy_to_pack_mode(self.rule), list(self.boundaries()))
         expected_tokens = []
         positions = []
@@ -176,17 +208,8 @@ class Stream:
             raise ValueError("duplicate span")
 
         def documents():
-            start = 0
-            while start < len(ref.spans):
-                req = [ref.spans[start].occurrence]
-                start += 1
-                while start < len(ref.spans) and len(req) < min(16, MAX_WINDOW):
-                    occ = ref.spans[start].occurrence
-                    if occ.epoch != req[-1].epoch or occ.ordinal != req[-1].ordinal + 1:
-                        break
-                    req.append(occ)
-                    start += 1
-                yield from self._read(req, seq_len)
+            for req in document_requests(ref.spans):
+                yield from (self._read(req, seq_len) if read is None else read(req, seq_len))
 
         for i, (span, x) in enumerate(zip(ref.spans, documents(), strict=True)):
             if x.reason or x.digest != span.digest:
@@ -230,16 +253,31 @@ class Stream:
             raise ValueError("packed row drift")
         return sample
 
-    def materialize(self, ref: RowRef, seq_len: int, *, pad_id: int, sealed=False, blocks=False):
+    def materialize(
+        self,
+        ref: RowRef,
+        seq_len: int,
+        *,
+        pad_id: int,
+        sealed=False,
+        blocks=False,
+        read=None,
+        block_codes=None,
+    ):
+        codes = block_codes
         if blocks and self.config.data_type == "messages":
-            from titaninfra.data.block_metrics import capture_segments
+            if codes is None:
+                from titaninfra.data.block_metrics import capture_segments
 
-            with capture_segments() as codes:
-                sample = self.packed(ref, seq_len)
+                with capture_segments() as captured:
+                    sample = self.packed(ref, seq_len, read=read)
+                codes = captured
+            else:
+                sample = self.packed(ref, seq_len, read=read)
             if len(codes) != len(sample.labels):
                 raise ValueError("unsupported block metrics encoding")
         else:
-            sample = self.packed(ref, seq_len)
+            sample = self.packed(ref, seq_len, read=read)
         pad = seq_len - ref.row.input_tokens
         if sealed:
             expected = dict(

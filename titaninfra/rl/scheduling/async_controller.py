@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, fields, replace
 
 from titaninfra.rl.config import AsyncConfig, ScheduleMode
+from titaninfra.rl.errors import RolloutPolicyError
 from titaninfra.rl.scheduling.controller import (
     ControllerStateError,
     RunState,
@@ -66,12 +67,21 @@ class AsyncController(SyncController):
     commit_saved_groups = run_step
 
     async def freeze_step(
-        self, samples: Sequence[Sample], *, include_groups: bool = False, request_seed: int | None = None
+        self,
+        samples: Sequence[Sample],
+        *,
+        include_groups: bool = False,
+        request_seed: int | None = None,
+        evaluation_prompts: int | None = None,
     ) -> StepResult:
         if self._owner is not None:
             raise ControllerStateError("freeze_step cannot run during an async commit")
         self._check_idle()
-        return await super().freeze_step(samples, include_groups=include_groups, request_seed=request_seed)
+        if evaluation_prompts is not None and self._queue:
+            raise ControllerStateError("global evaluation requires an empty async rollout queue")
+        return await super().freeze_step(
+            samples, include_groups=include_groups, request_seed=request_seed, evaluation_prompts=evaluation_prompts
+        )
 
     @property
     def in_flight_count(self) -> int:
@@ -117,7 +127,8 @@ class AsyncController(SyncController):
 
     def _classify(self, groups):
         if self._drop:
-            return _BatchSelection((), 0, sum(len(g.rollouts) for g in groups))
+            slots = sum(len(g.rollouts) for g in groups)
+            return _BatchSelection((), 0, slots, {"stale_policy": slots})
         return super()._classify(groups)
 
     async def _train_admitted(self, admitted):
@@ -173,9 +184,13 @@ class AsyncController(SyncController):
                 policy_age=age,
                 dropped_stale=self._drop,
             )
-        except BaseException:
+        except BaseException as exc:
             self._failed = True
             await self.aclose()
+            # A worker may now reject a mismatched sibling before the FIFO
+            # version check. Preserve the async API and the worker's cause.
+            if isinstance(exc, RolloutPolicyError):
+                raise ControllerStateError(str(exc)) from exc
             raise
         finally:
             self._owner = None

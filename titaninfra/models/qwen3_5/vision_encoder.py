@@ -30,9 +30,10 @@ from torchtitan.models.common.flops import active_parameter_flops_per_token
 from torchtitan.models.common.nn_modules import GELU, LayerNorm
 from torchtitan.models.common.vision_encoder import (
     VisionTransformerBlock,
-    create_block_diagonal_mask,
     get_packed_vision_grids,
 )
+
+from titaninfra.models._vision_mask import create_vision_block_mask as create_block_diagonal_mask
 
 
 def _compute_learned_pos_embeds(

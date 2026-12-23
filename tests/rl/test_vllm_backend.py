@@ -1,4 +1,4 @@
-"""Wire tests for the narrow native-vLLM 0.33.1 token-in/token-out HTTP backend.
+"""Wire tests for the narrow native-vLLM 0.35.0 token-in/token-out HTTP backend.
 
 All server interaction in these tests hits a real local ``http.server`` over a
 real socket; no vLLM code is imported. The response fixtures mirror the remote
@@ -211,7 +211,7 @@ def test_generate_default_payload_bytes_without_structured_outputs(server):
     handler.canned_body = _tokens_response()
     _run(_client(server).generate("req-1", [5]))
     assert handler.last_request["body"] == (
-        b'{"request_id": "req-1", "token_ids": [5], "sampling_params": {"temperature": 1.0, '
+        b'{"request_id": "req-1", "token_ids": [5], "sampling_params": {"temperature": 0.5, '
         b'"top_p": 1.0, "top_k": 0, "max_tokens": 256, "logprobs": 1, "detokenize": false}, '
         b'"output_mode": "tokens", "return_token_ids": true, "stream": false}'
     )
@@ -261,8 +261,9 @@ def test_config_rejects_nonfinite_temperature():
         _config(temperature=float("inf"))
 
 
-def test_config_allows_zero_temperature_for_greedy():
-    assert _config(temperature=0.0).temperature == 0.0
+def test_config_rejects_zero_temperature_for_training_logprobs():
+    with pytest.raises(ValidationError, match="temperature"):
+        _config(temperature=0.0)
 
 
 @pytest.mark.parametrize("top_p", [0.0, -0.1, 1.5, float("nan")])
@@ -1336,3 +1337,230 @@ def test_http_error_actor_roundtrip():
     error = VLLMHTTPError('wake failed', status_code=503, body=b'oom\xff')
     restored = pickle.loads(pickle.dumps(error))
     assert (str(restored), restored.status_code, restored.body) == ('wake failed', 503, b'oom\xff')
+
+
+@pytest.mark.parametrize(
+    "bad_echo",
+    [
+        {"offset": True},
+        {"length": 2.0},
+        {"is_embed": [0, 1]},
+        {"is_embed": [True, False]},
+        {"is_embed": [False]},
+    ],
+)
+def test_image_echo_requires_exact_range_and_boolean_mask(server, bad_echo):
+    from titaninfra.rl.vision import RenderedImage
+
+    _, handler = server
+    image = RenderedImage("YWJj", (1, 1, 1), "hash", "inkling2_loop")
+    ids = [1, 200005, 200054, 2]
+    span = {"offset": 1, "length": 2, "is_embed": [False, True]}
+    handler.canned_body = {
+        **_tokens_response(),
+        "prompt_token_ids": ids,
+        "mm_placeholders": {"image": [span]},
+    }
+    client = _client(server, image_inputs=True, temperature=0.5, top_p=1, top_k=0, seed=7)
+    completion = _run(client.generate("req-1", ids, images=(image,)))
+    assert completion.token_ids == (11, 12)
+    request = json.loads(handler.last_request["body"])
+    assert request["token_ids"] == [1, 200005, 2]
+    assert request["content_parts"] == [{"type": "image_url", "url": "data:image/png;base64,YWJj"}]
+    sampling = request["sampling_params"]
+    assert (sampling["temperature"], sampling["top_p"], sampling["top_k"]) == (0.5, 1, 0)
+    assert type(sampling["seed"]) is int
+    span.update(bad_echo)
+    with pytest.raises(ValueError, match="expanded image prompt mismatch"):
+        _run(client.generate("req-1", ids, images=(image,)))
+
+
+@pytest.mark.parametrize("operation", ["weight_info", "sleep", "abort"])
+def test_unbounded_generation_keeps_control_requests_bounded(server, operation, caplog):
+    from titaninfra.rl.backends.vllm.sleep import VLLMSleepClient
+    from titaninfra.rl.backends.vllm.weights import VLLMWeightClient
+
+    url, handler = server
+    config = _config(base_url=url, request_timeout_seconds=None, weight_request_timeout_seconds=0.05)
+    handler.delay_seconds = 0.25
+    handler.canned_body = {"weight_version": "default", "status": "sleeping", "level": 1}
+    if operation == "weight_info":
+        with pytest.raises(VLLMTransportError, match="timed out"):
+            _run(VLLMWeightClient(config).current_version())
+    elif operation == "sleep":
+        with pytest.raises(VLLMTransportError, match="timed out"):
+            _run(VLLMSleepClient(config).sleep())
+    else:
+
+        async def cancel():
+            client = VLLMGenerateClient(config, detokenize=lambda _: "text")
+            task = asyncio.create_task(client.generate("req-1", (5,)))
+            while handler.last_request is None and not task.done():
+                await asyncio.sleep(0.005)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        _run(asyncio.wait_for(cancel(), timeout=2))
+        assert handler.last_request["path"] == "/inference/v1/abort_requests"
+        assert "failed to abort cancelled vLLM request req-1" in caplog.text
+
+
+@pytest.mark.parametrize("sink_fails", [False, True], ids=["emitted", "write_error"])
+def test_v0_training_image_records_one_validated_worker_receipt(server, monkeypatch, sink_fails):
+    from titaninfra.monitoring.resources import observation_context
+    from titaninfra.rl.vision import RenderedImage
+
+    class Journal:
+        role = "generator"
+        closed = False
+
+        def __init__(self):
+            self.events = []
+            self.attempts = 0
+
+        def safe_emit(self, event):
+            self.attempts += 1
+            if sink_fails:
+                raise OSError("receipt sink failed")
+            self.events.append(event)
+
+    _, handler = server
+    requests = []
+    post = handler.do_POST
+
+    def count_post(self):
+        requests.append(self.path)
+        return post(self)
+
+    monkeypatch.setattr(handler, "do_POST", count_post)
+    journal = Journal()
+    digest = hashlib.sha256(b"abc").hexdigest()
+    image = RenderedImage("YWJj", (1, 4, 4), digest, "kimi_vl")
+    ids = [1, 163605, 163605, 163605, 163605, 2]
+    span = {"offset": 1, "length": 4}
+    client = _client(
+        server,
+        image_inputs=True,
+        seed=7,
+        temperature=0.5,
+        top_p=1,
+        top_k=0,
+        stop_token_ids=[163586],
+        detokenize=lambda _: "private model text",
+    )
+
+    def generate(request_id, *, target=client, bad_range=False):
+        handler.canned_body = {
+            **_tokens_response(token_ids=(11, 163586), request_id=request_id, stop_reason=163586),
+            "prompt_token_ids": ids,
+            "mm_placeholders": {"image": [{**span, "offset": 2 if bad_range else 1, "is_embed": None}]},
+            "unselected_server_field": "private model text",
+        }
+        return _run(target.generate(request_id, ids, images=(image,), max_tokens=24))
+
+    generate("g1-0-0-1-turn-0")
+    with observation_context(journal):
+        generate("eval-0123456789abcdef01234567-turn-0")
+        generate("rl-probe-v0-1")
+        v1 = _client(server, image_inputs=True, policy_version=1)
+        generate("g2-0-0-1-turn-0", target=v1)
+        with pytest.raises(ValueError, match="expanded image prompt mismatch"):
+            generate("g1-0-1-2-turn-0", bad_range=True)
+        assert journal.attempts == 0
+        completion = generate("g1-0-2-3-turn-0")
+        generate("g1-0-3-4-turn-0")
+        with pytest.raises(ValueError, match="expanded image prompt mismatch"):
+            generate("g1-0-4-5-turn-0", bad_range=True)
+
+    assert requests == ["/inference/v1/generate"] * 8
+    assert completion.token_ids == (11, 163586)
+    assert journal.attempts == 1
+    if sink_fails:
+        assert journal.events == []
+    else:
+        assert journal.events == [
+            {
+                "event": "vllm_image_protocol",
+                "request_id": "g1-0-2-3-turn-0",
+                "policy_version": 0,
+                "sampling_seed": completion.sampling_seed,
+                "sampling_params": {
+                    "temperature": 0.5,
+                    "top_p": 1.0,
+                    "top_k": 0,
+                    "max_tokens": 24,
+                    "logprobs": 1,
+                    "detokenize": False,
+                    "stop_token_ids": [163586],
+                },
+                "image_sha256": [digest],
+                "prompt_token_ids": ids,
+                "mm_placeholders": {"image": [span]},
+                "completion_token_ids": [11, 163586],
+                "behavior_logprobs": [-0.1, -0.2],
+                "finish_reason": "stop",
+                "stop_reason": 163586,
+            }
+        ]
+
+
+@pytest.mark.parametrize(
+    ("launch", "dataset", "expected_attempts"),
+    [
+        (True, "titaninfra.rl.datasets.geometry3k:tasks", 4),
+        (False, "titaninfra.rl.datasets.geometry3k:tasks", 1),
+        (True, "other:tasks", 1),
+    ],
+)
+def test_geometry3k_live_receipt_budget(tmp_path, server, launch, dataset, expected_attempts):
+    from types import SimpleNamespace
+
+    from titaninfra.monitoring.resources import observation_context
+    from titaninfra.rl.vision import RenderedImage
+
+    if launch:
+        (tmp_path / "launch-identity.json").write_text("{}")
+    (tmp_path / "resolved_config.json").write_text(
+        json.dumps(
+            {
+                "environment": {"dataset": dataset},
+                "algorithm": {"num_prompts_per_step": 1, "group_size": 2},
+                "schedule": {"max_consecutive_empty_steps": 1},
+            }
+        )
+    )
+    events = []
+    journal = SimpleNamespace(root=tmp_path, role="generator", closed=False, safe_emit=events.append)
+    _, handler = server
+    client = _client(server, image_inputs=True, seed=7, stop_token_ids=[163586])
+    image = RenderedImage("YWJj", (1, 4, 4), hashlib.sha256(b"abc").hexdigest(), "kimi_vl")
+    ids = [1, 163605, 163605, 163605, 163605, 2]
+    requests = ["eval-0123456789abcdef01234567-turn-0"] + [
+        f"g{batch}-0-{slot}-{2 * (batch - 1) + slot + 1}-turn-0" for batch in range(1, 4) for slot in range(2)
+    ]
+    with observation_context(journal):
+        for request_id in requests:
+            handler.canned_body = {
+                **_tokens_response(token_ids=(11, 163586), request_id=request_id, stop_reason=163586),
+                "prompt_token_ids": ids,
+                "mm_placeholders": {"image": [{"offset": 1, "length": 4}]},
+            }
+            _run(client.generate(request_id, ids, images=(image,)))
+
+    assert [row["request_id"] for row in events] == requests[1 : 1 + expected_attempts]
+
+
+def test_successful_generate_records_transport_wall_time_ms(server, monkeypatch):
+    from titaninfra.rl.backends.vllm import client as module
+
+    _, handler = server
+    handler.canned_body = _tokens_response()
+    clock = iter([1_000_000_000, 1_123_500_000])
+    monkeypatch.setattr(module, "monotonic_ns", lambda: next(clock))
+    completion = _run(_client(server).generate("req-1", (1, 2)))
+    assert completion.wall_time_ms == 123.5
+    assert completion.request_id == "req-1"
+    assert completion.token_ids == (11, 12)
+    assert completion.behavior_logprobs == (-0.1, -0.2)
+    assert json.loads(handler.last_request["body"])["stream"] is False

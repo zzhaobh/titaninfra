@@ -3,12 +3,15 @@
 TrainConfig is shared by Pretrain, SFT, and CPT. Optimizer and scheduler fields
 must be explicit, and warmup_steps or warmup_ratio must be chosen explicitly."""
 
+import math
+import re
 import warnings
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
 
 from titaninfra.config.diagnostics import RL_OPTIONS, TRAIN_OPTIONS, BlockMetricsConfig, DiagnosticsConfig
+from titaninfra.config.vision_training import VisionTrainingConfig
 from titaninfra.monitoring.config import LoggingConfig
 
 RETIRED_DATA_OPTIONS = frozenset({"predownload", "shuffle_block_size", "shuffle_algo", "epoch_size_margin"})
@@ -59,6 +62,7 @@ class MoEBiasSchedule(BaseModel):
     )
 
 from titaninfra.config.data import StreamConfig  # noqa: E402 — placed below MoEBiasSchedule to avoid circular import
+from titaninfra.data.budget import DEFAULT_DEVICE_MEMORY_BUDGET  # noqa: E402 — same deferred data imports
 
 
 class _TrainLogging(LoggingConfig):
@@ -76,14 +80,60 @@ class TrainConfig(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     diagnostics: DiagnosticsConfig = Field(default_factory=DiagnosticsConfig, frozen=True)
-    data_backend: Literal["grain"] = Field(
-        default="grain", description="数据后端：Grain（按真实输入 token 调度文本和对话）"
+    data_backend: Literal["grain", "torchtitan"] = Field(
+        default="grain",
+        description="数据后端：grain（Grain 精确预算）或 torchtitan（通用 token 数据后端）",
     )
     grain_budget_policy: Literal["exact", "cumulative"] = Field(
         default="exact", description="Grain input budget: exact per step or nearest cumulative whole-row prefix"
     )
+    grain_trim_alignment: int | None = Field(
+        default=None,
+        strict=True,
+        ge=128,
+        multiple_of=128,
+        description=(
+            "Mini Grain SFT only. Round each microbatch's longest valid DP row up to this many tokens "
+            "and omit only the shared padding suffix during model execution. Use a multiple of 128 that "
+            "divides seq_len and is divisible by loss_num_chunks. Requires one row per rank, chunked "
+            "AdamW training and block-causal FlexAttention. None preserves the planned width. "
+            "The budget and loss denominator stay fixed. Changed shapes may change floating-point results."
+        ),
+    )
     grain_end_policy: Literal["strict", "drop_last", "infinite", "cycle"] = Field(
         default="strict", description="Grain 全局尾批策略：严格对齐、丢弃有限尾批、按指定步数跨轮续读或逐流循环"
+    )
+    grain_max_bytes: int | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            "Grain 单个窗口可读取的原始字节上限（None/0 = 按数据自动）。\n"
+            "自动策略：含多模态流时 32 GiB，纯文本时 1 GiB。\n"
+            "这是坏行保险丝，不是内存控制器：在途窗口数由 prefetch_depth 独立限制，"
+            "预算不再按 depth 分摊，因此调整预取深度不会改变窗口上限。\n"
+            "真实训练场景内存充足，默认值偏保守；显式设置可放大窗口、减少 admission 拒绝。"
+        ),
+    )
+    grain_max_pixels: int | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            "Grain 单个窗口可占用的解码像素上限（None/0 = 按数据自动）。\n"
+            "自动策略：含多模态流时 1 Gi 像素，纯文本时 64 Mi 像素。\n"
+            "与 grain_max_bytes 同为窗口级保险丝，不受 prefetch_depth 影响。"
+        ),
+    )
+    grain_device_memory_budget: int = Field(
+        default=DEFAULT_DEVICE_MEMORY_BUDGET,
+        ge=1,
+        description=(
+            "单个 rank 本步 local batches 进入 GPU 显存的字节上限（独立于管道预算）。\n"
+            "按真实占用核算：vision patch 的 float32 字节 + token 张量字节。\n"
+            "默认 256 MiB：基于 Honey 300 行/400 图 fixture 在 seq_len=2048 的实测"
+            "（最大单条 packed 序列 6596 patch ≈ 20.3 MB；4 行 microbatch ≈ 81 MB）。\n"
+            "管道预算（grain_max_bytes / grain_max_pixels）只负责坏行保险丝，"
+            "不能承担 OOM 防护，因此两者必须分开配置。"
+        ),
     )
     logging: LoggingConfig = Field(default_factory=LoggingConfig, frozen=True)
     use_torchtitan_npu: bool = Field(
@@ -93,7 +143,13 @@ class TrainConfig(BaseModel):
         default_factory=list, description="TorchTitan override factory paths (module.function)."
     )
 
-    local_batch_size: int = Field(..., ge=1, description="每个 GPU 的 micro batch size")
+    local_batch_size: int = Field(
+        ..., ge=1,
+        description=(
+            "Required microbatch size per GPU, at least 1. In packed RL the local token capacity is "
+            "local_batch_size times seq_len before the per-document and context limits."
+        ),
+    )
     global_batch_size: int = Field(
         ..., ge=-1,
         description=(
@@ -101,7 +157,13 @@ class TrainConfig(BaseModel):
             "Grain 将解析后的批量乘以 seq_len 作为每步真实输入 token 预算，恢复时沿用保存的预算。"
         ),
     )
-    seq_len: int = Field(..., ge=1, description="训练序列长度")
+    seq_len: int = Field(
+        ..., ge=1,
+        description=(
+            "Required positive training width in tokens. In RL this must fit the full prompt and response, "
+            "including any larger environment context, and be divisible by algorithm.num_loss_chunks."
+        ),
+    )
     steps: int = Field(default=100, ge=1, description="总训练步数（proportion 模式必填，choose/repeat 自动推导）")
 
     optimizer_name: Literal["Adam", "AdamW", "MuonAdamW", "DistMuon"] = Field(
@@ -111,7 +173,7 @@ class TrainConfig(BaseModel):
             "- 'Adam' / 'AdamW': 标准 Adam/AdamW\n"
             "- 'MuonAdamW': 混合优化器（Muon for 2D linear params + AdamW for rest）\n"
             "- 'DistMuon': 分布式 Muon（FlexShard 重分布 + Newton-Schulz；"
-            "当前支持 kimi_k3 且 tp=1，按 FQN 声明 compute layout，兼容 DeepEP EP/EDP 分片）"
+            "K3 with TP=1, or the explicit Mini Grain text SFT candidate on HSDP 2x4 and EP4)."
         ),
     )
     lr: float = Field(..., gt=0, description="学习率（AdamW 部分，MuonAdamW 模式下用于 non-2D params）")
@@ -146,6 +208,22 @@ class TrainConfig(BaseModel):
         ),
     )
 
+    adamw_moment_cpu_offload_fraction: float = Field(
+        default=0.0,
+        strict=True,
+        ge=0,
+        le=1,
+        allow_inf_nan=False,
+        exclude_if=lambda value: value == 0,
+        description=(
+            "Grain fused AdamW only. Fraction of each optimizer's local exp_avg and exp_avg_sq bytes "
+            "to place in pinned CPU memory, from 0 (disabled) to 1 (all). Whole parameters can round "
+            "the fraction up. The fused kernel still runs on the GPU and accesses those moments over "
+            "the host link. Use the smallest fraction that fits and allow for pinned host memory. "
+            "Requires CUDA or ROCm parameters. Incompatible with FSDP CPU offload."
+        ),
+    )
+
     muon_lr: float = Field(
         default=0.02, gt=0,
         description="Muon 学习率（2D linear params），通常比 AdamW lr 高 10-100x",
@@ -161,6 +239,41 @@ class TrainConfig(BaseModel):
     muon_ns_steps: int = Field(
         default=5, ge=1, le=20,
         description="Newton-Schulz 迭代次数（5 通常足够收敛）",
+    )
+    dist_muon_ns_backend: Literal["titaninfra", "torchtitan"] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Mini text Grain SFT DistMuon only. Omit to preserve the existing TitanInfra quintic recipe. "
+            "'titaninfra' uses the optimized direction. 'torchtitan' selects the pinned native Newton–Schulz "
+            "reference and requires eager BF16 with dist_muon_compile_ns=False. Both require full logical "
+            "matrices after redistribution. Resume with the same backend."
+        ),
+    )
+    dist_muon_compile_ns: bool | None = Field(
+        default=None,
+        strict=True,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Experimental TitanInfra DistMuon for Mini Grain text SFT only. Explicitly choose False for eager "
+            "or True for compiled quintic NS. Both use complete logical matrices, separate W13 gate/up and "
+            "AdamW for the remaining parameters. Null keeps existing optimizer selection and checkpoint identity. "
+            "Use standard EP8 on DP 1x8 with eager BF16 NS (False), or the legacy HSDP 2x4 EP4 profile. "
+            "The two checkpoint layouts are distinct. "
+            "Requires optimizer_name='DistMuon', muon_scale_factor=0.2, muon_gather_mode=True, "
+            "muon_min_ndim_size=4096, muon_include_router=False and freeze_params=['vision_encoder']."
+        ),
+    )
+    muon_ns_inductor_deterministic: bool | None = Field(
+        default=None,
+        strict=True,
+        exclude_if=lambda value: value is None,
+        description=(
+            "For MuonAdamW or compiled Mini DistMuon, pin Inductor's deterministic option per Newton–Schulz kernel. "
+            "True requests deterministic compilation. False explicitly disables it. "
+            "None keeps the historical compiler behavior and checkpoint identity. "
+            "Use the same value in training, offline replay and resumption."
+        ),
     )
     muon_weight_decay: float = Field(
         default=0.0, ge=0,
@@ -200,6 +313,8 @@ class TrainConfig(BaseModel):
     muon_gather_mode: bool = Field(
         default=False,
         description=(
+            "Mini DistMuon requires True for complete matrices. FlexShard redistributes each dense matrix to "
+            "its owner and preserves whole expert projections. The following switch applies to legacy MuonAdamW.\n"
             "是否对 2D 权重（router/attention/dense）做精确全矩阵 Newton-Schulz。\n"
             "- False（默认）：per-shard NS（BlockMuon 近似），零行为变更。\n"
             "- True：FSDP 维 all-gather 还原全矩阵做精确 NS，再切回。\n"
@@ -225,10 +340,20 @@ class TrainConfig(BaseModel):
             "\n"
             "格式：{\"参数名模式\": 倍数}\n"
             "- 参数名模式：支持部分匹配（如 \"router\" 匹配所有包含 router 的参数）\n"
-            "- 倍数：该层实际 lr = base_lr × 倍数，跟随 LR scheduler 正确缩放\n"
+            "- 倍数：随 LR scheduler 缩放；Inkling Mini 使用 MuonAdamW 时分别乘以 Muon 和 AdamW 的当步 lr\n"
             "\n"
             "示例（将 router 降为 1/10）：\n"
             "  {\"router\": 0.1, \"embed\": 0.01}\n"
+        ),
+    )
+    vision_training: VisionTrainingConfig | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Per-stage backbone and connector controls for a model with declared vision parameters. "
+            "Grain message SFT defaults to training both groups. RL requires both groups frozen until "
+            "weight publication is verified. A positive finite multiplier scales the scheduled AdamW LR. "
+            "Omit this option to preserve the original optimizer and checkpoint layout."
         ),
     )
     freeze_params: list[str] | None = Field(
@@ -313,6 +438,18 @@ class TrainConfig(BaseModel):
         description="Checkpoint 子目录名（相对于 dump_folder，实际路径为 dump_folder/ckpt_subdir/step-N）",
     )
     ckpt_interval: int = Field(default=500, ge=1, description="每隔多少步保存一次 checkpoint")
+    grain_checkpoint_hash_workers: int = Field(
+        default=4,
+        strict=True,
+        ge=1,
+        le=8,
+        exclude_if=lambda value: value == 4,
+        description=(
+            "Concurrent SHA-256 readers for Grain full checkpoint shards. Integer 1–8, default 4, "
+            "capped by the shard count. Changes I/O and CPU concurrency only, with the same checkpoint "
+            "files, commit barrier and resume recipe."
+        ),
+    )
     resume_from: str | None = Field(
         default=None,
         description=(
@@ -418,6 +555,11 @@ class TrainConfig(BaseModel):
         ),
     )
 
+    deterministic_training: bool = Field(
+        default=False, strict=True, exclude_if=lambda value: not value,
+        description="Enable TorchTitan's strict deterministic training algorithms. Requires an explicit training seed.",
+    )
+
     log_interval: int = Field(default=10, ge=1, description="每隔多少步打印一次日志")
     dump_folder: str = Field(default="./outputs", description="训练产物保存目录")
 
@@ -458,13 +600,56 @@ class TrainConfig(BaseModel):
         ge=1,
         description="每个 worker 预取的批次数（仅在 num_workers > 0 时有效）",
     )
+    prefetch_depth: int = Field(
+        default=2,
+        ge=1,
+        le=64,
+        description=(
+            "Grain 数据管道预取深度：每个 rank 同时提交给 worker 的任务/文档窗口数。\n"
+            "默认 2（与 GrainLoader.Config.prefetch 原默认一致），范围 1~64。\n"
+            "显式设置时优先于 prefetch_factor；未显式设置时沿用 prefetch_factor，\n"
+            "否则使用默认 2。内存与像素预算按 2×depth 分摊，增大可掩盖 decode/tokenize 延迟。"
+        ),
+    )
+    multimodal_worker_cpu_ratio: float = Field(
+        default=1.0,
+        gt=0.0,
+        description=(
+            "多模态图片解码任务与 tokenization 任务的绑定 CPU 核数比例。\n"
+            "调度按 CPU 任务类型而非 stream 划分：任何 stream 的 tokenization 任务\n"
+            "（文本渲染、模板/label 构造、文本 pack）进 tokenization 池，任何 stream 的\n"
+            "图片/视频解码任务（preprocess_image）进多模态解码池；任务来自哪个 stream\n"
+            "不影响算力分配。纯文本 stream 只产生 tokenization 任务，可拆分的 VLM stream\n"
+            "同时产生两类任务并在样本级汇合，输出与串行路径逐位相同；不可拆分多模态路径\n"
+            "（结构化 interleaved、kimi_vl _kimi_chat）保持整 job 走多模态池。\n"
+            "默认 1.0；rank 同时有 tokenization 与解码任务时按 ratio 切分 CPU 域：\n"
+            "multimodal_cores = floor(rank_cores × ratio / (1 + ratio))，其余给 tokenization。\n"
+            "例如 4 卡 84 核自动每个 rank 21 核，ratio=1.0 → tokenization 11 核 / 解码 10 核，\n"
+            "ratio=2.0 → tokenization 7 核 / 解码 14 核。\n"
+            "纯文本 rank 使用全部核心；仅含不可拆分多模态流的 rank 使用全部核心。\n"
+            "所有多模态解码任务共享同一多模态解码池，绑核域互不重叠。"
+        ),
+    )
+    worker_cpu_cores: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "显式覆盖每个 rank（每 GPU）数据 worker 绑定的 CPU 核数。\n"
+            "None（默认）：自动按 host 可用 CPU 核数 ÷ 同机 dp rank / GPU 数推算；\n"
+            "显式设置时各 rank 仍按互不重叠的连续切片分配，\n"
+            "要求 worker_cpu_cores × 同机 dp rank 数 ≤ 可用 CPU 核数，\n"
+            "且 Grain 路径需满足 num_workers ≤ worker_cpu_cores（否则报错，不静默超订）；\n"
+            "各任务池实际进程数按 min(num_workers, 池绑核数) 裁剪并逐 worker 绑定互不重叠核子束。"
+        ),
+    )
     image_decode_workers: int | None = Field(
         default=None,
         ge=1,
         description=(
-            "多模态 pretrain 专用：Grain 文档迭代器内部图 decode 线程池大小。\n"
+            "多模态图 decode 线程池大小（仅旧文档迭代器/通用 token 路径生效）。\n"
             "None → min(8, cpu-2)。torchvision decode/resize 释 GIL，8 线程实测 7× 加速。\n"
-            "不影响 DataLoader worker（num_workers 铁律仍为 1，避免多流 epoch barrier 死锁）。\n"
+            "Grain 路径的图片解码在 Workers 进程池中执行，由 num_workers、\n"
+            "multimodal_worker_cpu_ratio、worker_cpu_cores 与 prefetch_depth 控制。\n"
             "纯文本训练忽略此字段。"
         ),
     )
@@ -472,8 +657,9 @@ class TrainConfig(BaseModel):
         default=None,
         ge=1,
         description=(
-            "多模态 pretrain 专用：图 decode future 队列深度（背压上限）。\n"
-            "None → 2×image_decode_workers。纯文本训练忽略。"
+            "多模态图 decode future 队列深度（仅旧文档迭代器路径生效）。\n"
+            "None → 2×image_decode_workers。Grain 路径预取深度见 prefetch_depth。\n"
+            "纯文本训练忽略。"
         ),
     )
     fsdp_gas_no_sync: bool = Field(
@@ -545,7 +731,31 @@ class TrainConfig(BaseModel):
         return super().__getattr__(name)
 
     def model_copy(self, *, update=None, deep=False):
-        if not update or not (update.keys() & (TRAIN_OPTIONS | {"diagnostics", "block_metrics", "logging"})):
+        # Pydantic's default copy trusts raw values. These options also bind
+        # optimizer ownership and the checkpoint recipe, including when a
+        # dependent setting changes but the option itself stays fixed.
+        validated_fields = TRAIN_OPTIONS | {
+            "diagnostics", "block_metrics", "logging", "deterministic_training",
+            "vision_training", "muon_ns_inductor_deterministic", "dist_muon_compile_ns", "grain_trim_alignment",
+            "adamw_moment_cpu_offload_fraction", "dist_muon_ns_backend",
+        }
+        if self.adamw_moment_cpu_offload_fraction:
+            validated_fields |= {"data_backend", "optimizer_name", "optimizer_implementation", "use_torchtitan_npu"}
+        if self.grain_trim_alignment is not None:
+            validated_fields |= {
+                "data_backend", "seq_len", "local_batch_size", "optimizer_name", "chunked_loss", "loss_num_chunks"
+            }
+        if self.dist_muon_compile_ns is not None:
+            validated_fields |= {
+                "data_backend", "optimizer_name", "freeze_params", "muon_qk_clip_tau", *_MUON_REQUIRED_FIELDS
+            }
+        if self.vision_training is not None:
+            validated_fields |= {"data_backend", "freeze_params", "optimizer_name"}
+        if self.muon_ns_inductor_deterministic is not None:
+            validated_fields |= {"optimizer_name"}
+        if self.deterministic_training:
+            validated_fields = validated_fields | {"seed"}
+        if not update or not (update.keys() & validated_fields):
             return super().model_copy(update=update, deep=deep)
         data = {k: getattr(self,k) for k in self.model_fields_set}
         data["diagnostics"] = self.diagnostics.model_dump(exclude_unset=True)
@@ -569,6 +779,8 @@ class TrainConfig(BaseModel):
         if "logging" in values:
             values["logging"].pop("resources", None)
         sensitive = {"steps", "warmup_steps", "warmup_ratio"}
+        if self.grain_trim_alignment is None:
+            values.pop("grain_trim_alignment", None)
         for key in sensitive - self.model_fields_set:
             values.pop(key, None)
         return values
@@ -618,15 +830,56 @@ class TrainConfig(BaseModel):
                 values["ckpt_subdir"] = values.pop("ckpt_dir")
         return values
 
+    @field_validator("layer_lr_overrides", mode="before")
+    @classmethod
+    def _validate_layer_lr_override_keys(cls, value):
+        if not isinstance(value, dict):
+            return value
+        for pattern, multiplier in value.items():
+            if not isinstance(pattern, str) or not pattern.strip():
+                raise ValueError("layer_lr_overrides requires nonempty parameter patterns")
+            try:
+                re.compile(pattern)
+            except re.error as exc:
+                raise ValueError(f"invalid layer_lr_overrides pattern {pattern!r}: {exc}") from exc
+            if type(multiplier) not in (int, float) or not math.isfinite(multiplier) or multiplier < 0:
+                raise ValueError("layer_lr_overrides multipliers must be finite nonnegative numbers")
+        return value
+
     @model_validator(mode="after")
     def _validate_train_config(self) -> "TrainConfig":
         """Validate the supplied configuration."""
         explicit = self.model_fields_set
 
+        if self.adamw_moment_cpu_offload_fraction and (
+            self.data_backend != "grain"
+            or self.optimizer_name != "AdamW"
+            or self.optimizer_implementation not in ("fused", "fused_opt_states_bf16")
+            or self.use_torchtitan_npu
+        ):
+            raise ValueError("adamw_moment_cpu_offload_fraction requires fused Grain AdamW on CUDA or ROCm")
+
+        if self.vision_training is not None:
+            if self.vision_training.backbone is None and self.vision_training.connector is None:
+                raise ValueError("vision_training requires a backbone or connector rule")
+            if self.data_backend == "grain" and (self.freeze_params or self.optimizer_name != "AdamW"):
+                raise ValueError("Grain vision_training requires AdamW and cannot combine with freeze_params")
+        if self.deterministic_training and self.seed is None:
+            raise ValueError("deterministic_training requires a training seed")
         if self.block_metrics.enabled and (
             self.data_backend != "grain" or not (self.block_metrics.loss or self.block_metrics.token_counts)
         ):
             raise ValueError("block_metrics requires Grain and at least one metric")
+        if (alignment := self.grain_trim_alignment) is not None:
+            if (
+                self.data_backend != "grain"
+                or self.optimizer_name != "AdamW"
+                or self.local_batch_size != 1
+                or not self.chunked_loss
+            ):
+                raise ValueError("grain_trim_alignment requires Grain AdamW, local_batch_size=1 and chunked_loss")
+            if self.seq_len % alignment or alignment % self.loss_num_chunks:
+                raise ValueError("grain_trim_alignment must divide seq_len and be divisible by loss_num_chunks")
         if self.grain_end_policy == "cycle" and (
             self.data_backend != "grain" or "steps" not in explicit or self.grain_budget_policy != "exact"
         ):
@@ -640,9 +893,34 @@ class TrainConfig(BaseModel):
                 raise ValueError("cumulative requires zero calibration_steps")
         if self.global_batch_size == 0:
             raise ValueError("global_batch_size must be positive or -1")
+        mini_dist = self.dist_muon_compile_ns is not None
+        if self.dist_muon_ns_backend is not None and not mini_dist:
+            raise ValueError("dist_muon_ns_backend requires an explicit Mini dist_muon_compile_ns setting")
+        if self.dist_muon_ns_backend == "torchtitan" and (
+            self.dist_muon_compile_ns or self.muon_ns_dtype != "bf16" or self.muon_ns_inductor_deterministic is not None
+        ):
+            raise ValueError("the torchtitan DistMuon reference requires eager BF16 Newton-Schulz")
+        if mini_dist:
+            if self.optimizer_name != "DistMuon" or self.data_backend != "grain":
+                raise ValueError("dist_muon_compile_ns requires the Mini Grain DistMuon candidate")
+            missing = set(_MUON_REQUIRED_FIELDS) - explicit
+            if missing:
+                raise ValueError(f"Mini DistMuon requires explicit Muon settings: {sorted(missing)}")
+            if (
+                self.muon_scale_factor != 0.2 or not self.muon_gather_mode or self.muon_include_router
+                or self.muon_min_ndim_size != 4096 or self.muon_qk_clip_tau is not None
+                or tuple(self.freeze_params or ()) != ("vision_encoder",) or self.vision_training is not None
+                or self.muon_momentum >= 1 or not all(map(math.isfinite, (self.muon_lr, self.muon_weight_decay)))
+            ):
+                raise ValueError(
+                    "Mini DistMuon needs full matrices, scale 0.2, threshold 4096, finite rates, momentum below 1, "
+                    "AdamW routers, no QK clipping and exactly freeze_params=['vision_encoder']"
+                )
+            if not self.dist_muon_compile_ns and self.muon_ns_inductor_deterministic is not None:
+                raise ValueError("muon_ns_inductor_deterministic requires compiled Mini DistMuon")
         if self.data_backend == "grain":
-            if self.optimizer_name not in ("AdamW", "MuonAdamW"):
-                raise ValueError("Grain requires AdamW or MuonAdamW")
+            if self.optimizer_name not in ("AdamW", "MuonAdamW") and not mini_dist:
+                raise ValueError("Grain requires AdamW or MuonAdamW or explicit Mini DistMuon settings")
             if self.async_checkpoint != "disabled" or self.last_save_model_only or self.last_save_in_hf:
                 raise ValueError("Grain requires synchronous full checkpoints")
             if self.chunked_loss and (self.local_batch_size * self.seq_len) % self.loss_num_chunks:
@@ -651,6 +929,8 @@ class TrainConfig(BaseModel):
                 raise ValueError("Grain requires full checkpoint state; only the Ascend smoke RoPE override is allowed")
             if self.val_streams is not None and self.eval_steps <= 0:
                 raise ValueError("Grain requires positive eval_steps")
+            if self.worker_cpu_cores is not None and self.num_workers > self.worker_cpu_cores:
+                raise ValueError("Grain num_workers must not exceed worker_cpu_cores")
         elif "grain_end_policy" in explicit and self.grain_end_policy != "strict":
             raise ValueError("grain_end_policy requires data_backend='grain'")
         warmup_steps_set = "warmup_steps" in explicit
@@ -670,6 +950,8 @@ class TrainConfig(BaseModel):
                 stacklevel=2,
             )
 
+        if self.muon_ns_inductor_deterministic is not None and self.optimizer_name != "MuonAdamW" and not mini_dist:
+            raise ValueError("muon_ns_inductor_deterministic requires optimizer_name='MuonAdamW'")
         if self.optimizer_name == "MuonAdamW":
             missing = [f for f in _MUON_REQUIRED_FIELDS if f not in explicit]
             if missing:
@@ -726,6 +1008,19 @@ class TrainConfig(BaseModel):
 
         return self
 
+
+
+def resolve_prefetch_depth(train_config: "TrainConfig") -> int:
+    """Resolve Grain worker prefetch depth from explicit config fields."""
+    if "prefetch_depth" in train_config.model_fields_set:
+        depth = train_config.prefetch_depth
+    elif train_config.prefetch_factor is not None:
+        depth = train_config.prefetch_factor
+    else:
+        depth = train_config.prefetch_depth
+    if type(depth) is not int or not 1 <= depth <= 64:
+        raise ValueError("prefetch depth must be an integer in [1, 64]")
+    return depth
 
 
 def resolve_warmup_steps(

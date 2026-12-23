@@ -198,7 +198,8 @@ def test_failure_capture_records_exception(tmp_path):
 def test_config_default_independent_and_no_io(tmp_path):
     first = make_test_train_config(dump_folder=str(tmp_path / "untouched"))
     second = make_test_train_config()
-    assert first.logging == LoggingConfig()
+    assert isinstance(first.logging, LoggingConfig)
+    assert first.logging.model_dump() == LoggingConfig().model_dump()
     first.logging.run_id = "changed"
     assert second.logging.run_id is None
     assert not (tmp_path / "untouched").exists()

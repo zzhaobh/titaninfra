@@ -14,6 +14,7 @@ import logging
 from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any
 
+from titaninfra.data.multimodal.vision_tokens import _grid_to_n_tokens, _resolve_vision_token_ids
 from titaninfra.data.packer import MMDoc
 from titaninfra.data.schema import InvalidSampleError, sample_identity
 
@@ -23,31 +24,6 @@ if TYPE_CHECKING:
     from torchtitan.components.tokenizer import BaseTokenizer
 
     from titaninfra.data.multimodal.decode_pool import ImageDecodePool
-
-
-def _resolve_vision_token_ids(tokenizer: BaseTokenizer) -> tuple[int, int, int]:
-    """Resolve vision_start/image_pad/vision_end IDs or raise ValueError."""
-    vocab = tokenizer.get_vocab()
-    if "<|media_pad|>" in vocab:
-        return vocab["<|media_start|>"], vocab["<|media_pad|>"], vocab["<|media_end|>"]
-    if vocab.get("<|unused_200054|>") == 200054:
-        return vocab["<|content_image|>"], 200054, vocab["<|end_message|>"]
-    try:
-        return (
-            vocab["<|vision_start|>"],
-            vocab["<|image_pad|>"],
-            vocab["<|vision_end|>"],
-        )
-    except KeyError as e:
-        raise ValueError(
-            f"tokenizer 词表缺少 vision 特殊 token {e}"
-        ) from e
-
-
-def _grid_to_n_tokens(grid_thw: tuple[int, int, int], spatial_merge_size: int) -> int:
-    """Return image_pad token count N = grid_t*h*w // merge^2."""
-    grid_t, grid_h, grid_w = grid_thw
-    return (grid_t * grid_h * grid_w) // (spatial_merge_size * spatial_merge_size)
 
 
 def _build_interleaved_doc(

@@ -360,7 +360,7 @@ class ParseContext:
 
 @dataclass(frozen=True)
 class ParsedCompletion:
-    """Assistant view of sampled IDs. Only TextBlocks contribute to content."""
+    """Assistant view of sampled IDs. Text and action payloads contribute to content."""
 
     message: Message
     content: str

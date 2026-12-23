@@ -137,8 +137,11 @@ print('MONARCH_CPU_ROLES_PASS')
 ''')
     identity_file = tmp_path / "identity.json"
     identity_file.write_text(identity.to_json())
+    from pathlib import Path
+    repo_root = str(Path(__file__).resolve().parents[2])
+    py_path = os.pathsep.join(p for p in [repo_root, os.environ.get("PYTHONPATH", "")] if p)
     result = subprocess.run([sys.executable, str(script), str(identity_file)],
-                            env={**os.environ, "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "1"},
+                            env={**os.environ, "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "1", "PYTHONPATH": py_path},
                             capture_output=True, text=True, timeout=115)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "MONARCH_CPU_ROLES_PASS" in result.stdout
@@ -425,3 +428,81 @@ def test_worker_final_persist_failure_retry_does_not_reclose_resources(tmp_path,
     output.close()
     assert output.closed and calls == ["structured", "file"]
     assert json.loads((output.directory / "run.json").read_text())["status"] == "failed"
+
+
+@pytest.mark.parametrize("reported", ["0.35.0+cu132.local", None])
+def test_generator_worker_records_only_verified_server_build(tmp_path, reported):
+    from types import SimpleNamespace
+
+    from tests.rl.test_monarch_actors import _call
+    from titaninfra.monitoring.config import ResourceMonitorConfig
+    from titaninfra.rl.runtime.actors import GeneratorActor
+
+    identity = _identity(tmp_path)
+
+    async def ready():
+        pass
+
+    class Factory:
+        run_identity = identity
+        replica_index = 2
+        monitor_config = ResourceMonitorConfig(enabled=True, vllm_scrape=True)
+
+        def build(self):
+            server = SimpleNamespace(
+                start=ready, close=ready, _process=SimpleNamespace(pid=os.getpid()),
+                _pgid=os.getpgid(0), _readiness_url="http://127.0.0.1:1/weight_info",
+            )
+            if reported is not None:
+                server.server_version = reported
+            return SimpleNamespace(start=ready, close=ready), server
+
+    async def run():
+        actor = GeneratorActor(Factory())
+        try:
+            await _call(actor, "start")
+            state = json.loads(next(identity.paths.workers.rglob("run.json")).read_text())
+            serving = actor._worker_output.monitor.serving
+            if reported is not None:
+                assert state["server"]["version"] == reported
+                assert serving.version == reported
+            else:
+                assert "version" not in state["server"]
+                assert serving is None
+        finally:
+            await _call(actor, "close")
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("execution_error", [None, "serving failed"])
+def test_monitor_only_close_failure_keeps_worker_outcome(tmp_path, monkeypatch, execution_error):
+    from titaninfra.monitoring.config import ResourceMonitorConfig
+    from titaninfra.monitoring.workers import WorkerLoggingOutput
+
+    output = WorkerLoggingOutput(
+        _identity(tmp_path), role="generator", rank=0, replica_index=0,
+        monitor_config=ResourceMonitorConfig(enabled=True),
+    )
+    monitor = output.monitor
+    close = monitor.close
+
+    def fail_once():
+        monkeypatch.setattr(monitor, "close", close)
+        raise OSError("resource sink failed")
+
+    monkeypatch.setattr(monitor, "close", fail_once)
+    if execution_error:
+        output.failure(RuntimeError(execution_error))
+    try:
+        output.close()
+        assert monitor.closed
+        state = json.loads((output.directory / "run.json").read_text())
+        assert state["status"] == ("failed" if execution_error else "closed")
+        assert state.get("primary_failure", {}).get("error") == execution_error
+        assert "secondary_failures" not in state
+        assert state["resource_health"]["available"] is False
+        assert state["resource_health"]["first_error"]["reason"] == "resource sink failed"
+    finally:
+        close()
+        output.close()

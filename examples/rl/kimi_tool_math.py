@@ -56,8 +56,8 @@ _NUM_PROMPTS_PER_STEP = 2
 _TOOL_MATH_STEPS = 2
 
 # Two-turn token budgets: a 512-token prompt, a 256-token response per turn
-# and a 1024-token per-sibling context; both the training sequence and the
-# served context stay at 2048 (1024 context + 256 next response fits both).
+# and a 1024-token per-sibling context. The 2048-token server cap and the
+# inherited training sequence must each leave room for the next response.
 _MAX_PROMPT_TOKENS = 512
 _MAX_RESPONSE_TOKENS = 256
 _MAX_CONTEXT_TOKENS = 1024
@@ -82,7 +82,7 @@ SYSTEM_PROMPT = TOOL_MATH_SYSTEM_PROMPT
 # policy copies integer answers essentially perfectly (zero variance, no
 # reachable second update in the observed run); copying a ~17-char
 # decimal verbatim sustains the variance GRPO needs at the pinned
-# temperature-1.0 sampling point.
+# temperature-0.5 sampling point.
 _PROBLEMS = (
     (
         "tool-math-0001",

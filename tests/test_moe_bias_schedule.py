@@ -285,3 +285,35 @@ def test_native_bias_schedule(coeff, completed, frozen):
         delta = torch.tensor([-1.5, 0.5, 0.5, 0.5]) * base * (0 if frozen else scale)
         torch.testing.assert_close(moe.expert_bias_E - before, delta)
         engine.num_completed_steps += 1
+
+
+def test_torchtitan_backend_applies_the_calibration_schedule():
+    """The non-Grain pretrain backend must honor ``calibration_steps`` too.
+
+    ``apply_calibration_schedule`` extends the training step count by the
+    calibration prefix and keeps the LR at zero during it. It used to run
+    only on the Grain backend, so a ``data_backend="torchtitan"`` run
+    silently trained ``steps`` instead of ``steps + calibration_steps``.
+    """
+    import ast
+    from pathlib import Path
+
+    import titaninfra.engine.pretrain as pretrain_module
+
+    source = Path(pretrain_module.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+
+    def calls_in(func_name: str) -> list[str]:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name == func_name:
+                return [
+                    call.func.id
+                    for call in ast.walk(node)
+                    if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+                ]
+        raise AssertionError(f"{func_name} not found")
+
+    assert "apply_calibration_schedule" in calls_in("_run_torchtitan_token_backend")
+    # The Grain backend applies it while building its trainer; the shared
+    # pretrain path must not apply it twice for that branch.
+    assert "apply_calibration_schedule" not in calls_in("_run_train")

@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 import math
 import os
 import pickle
@@ -9,7 +10,9 @@ import random
 import re
 import shutil
 import tempfile
+import time
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
@@ -18,6 +21,10 @@ import torch
 import torch.distributed.checkpoint as dcp
 
 from titaninfra.data.grain_packing import digest
+from titaninfra.recipes.action.assets import MANIFEST, copy_override, read_override
+from titaninfra.utils.checkpoint_hash import _fingerprint, read_checkpoint_hash
+
+_DEFAULT_HASH_WORKERS = 4
 
 
 def capture():
@@ -155,6 +162,72 @@ def validate_rng(states, world_size, cuda):
             raise ValueError("invalid Grain RNG coordinate") from exc
 
 
+def _source_mesh(trainer, loader):
+    """Return a resolved physical-DP hint when the live trainer exposes it."""
+    parallelism = getattr(getattr(trainer, "config", None), "parallelism", None)
+    dp_size = getattr(loader, "dp_size", None)
+    if parallelism is None or dp_size is None:
+        return None
+    names = (
+        "data_parallel_shard_degree",
+        "data_parallel_replicate_degree",
+        "expert_parallel_degree",
+    )
+    if any(not hasattr(parallelism, name) for name in names):
+        return None
+
+    shard, replicate, ep = (getattr(parallelism, name) for name in names)
+    require(type(dp_size) is int and dp_size > 0)
+    require(type(shard) is int and (shard == -1 or shard > 0))
+    require(type(replicate) is int and replicate > 0 and type(ep) is int and ep > 0)
+    if shard == -1:
+        require(dp_size % replicate == 0)
+        shard = dp_size // replicate
+    require(shard * replicate == dp_size)
+    return {"dp_shard": shard, "dp_replicate": replicate, "ep": ep}
+
+
+_MINI_DIST_MUON_EP4 = "mini-hsdp2x4-ep4-full-matrix-v1"
+
+
+def _mini_dist_muon_layout(mesh):
+    if mesh == {"dp_replicate": 2, "dp_shard": 4, "ep": 4}:
+        return _MINI_DIST_MUON_EP4
+    require(mesh == {"dp_replicate": 1, "dp_shard": 8, "ep": 8})
+    return "mini-fsdp1x8-ep8-full-matrix-v1"
+
+
+def _validate_source_mesh(info):
+    """Validate an optional source-mesh hint without constraining legacy seals."""
+    schedule = info.get("schedule", {})
+    require(isinstance(schedule, dict))
+    mini = schedule.get("mini_dist_muon")
+    if "mini_dist_muon" in schedule:
+        require(isinstance(mini, dict))
+        if "ns_backend" in mini:
+            require(
+                mini["ns_backend"] == "torchtitan"
+                and mini.get("compile_ns") is False
+                and isinstance(mini.get("muon"), dict)
+                and mini["muon"].get("muon_ns_dtype") == "bf16"
+                and "source_mesh" in info
+            )
+    if "source_mesh" not in info:
+        # Only the original EP4 layout predates source_mesh.
+        require(mini is None or mini.get("layout") == _MINI_DIST_MUON_EP4)
+        return None
+    mesh = info["source_mesh"]
+    require(isinstance(mesh, dict) and mesh.keys() == {"dp_shard", "dp_replicate", "ep"})
+    require(all(type(mesh[name]) is int and mesh[name] > 0 for name in mesh))
+    require(type(info.get("dp")) is int and mesh["dp_shard"] * mesh["dp_replicate"] == info["dp"])
+    if "expert_parallel_degree" in schedule:
+        ep = schedule["expert_parallel_degree"]
+        require(type(ep) is int and ep == mesh["ep"])
+    if mini is not None:
+        require(mini.get("layout") == _mini_dist_muon_layout(mesh))
+    return mesh
+
+
 def _bias_buffers(model):
     for path, module in model.named_modules():
         bias = module._buffers.get("expert_bias_E")
@@ -205,6 +278,29 @@ _RECIPE_FIELDS = (
 )
 
 
+def _muon_recipe(train):
+    # Preserve older fields, including the nullable QK-clip setting.
+    return {
+        name: value
+        for name, value in vars(train).items()
+        if name.startswith("muon_") and (name != "muon_ns_inductor_deterministic" or value is not None)
+    }
+
+
+def _mini_dist_muon_recipe(train, mesh):
+    recipe = {
+        "layout": _mini_dist_muon_layout(mesh),
+        "compile_ns": train.dist_muon_compile_ns,
+        "muon": _muon_recipe(train),
+    }
+    # Keep v1 Grain headers unchanged for the original quintic implementation.
+    backend = getattr(train, "dist_muon_ns_backend", None)
+    if backend not in (None, "titaninfra"):
+        require(backend == "torchtitan" and train.dist_muon_compile_ns is False and train.muon_ns_dtype == "bf16")
+        recipe["ns_backend"] = backend
+    return recipe
+
+
 def _moment_dtype(dtype, schedule):
     if schedule is None:
         return dtype
@@ -225,8 +321,89 @@ def _text_encoders(model, loader):
     return {name for name, _ in model.named_parameters() if name.startswith(prefixes)}
 
 
+_FLEX_MUON = "Inkling2DistMuon"
+_MUON_TYPES = ("Muon", _FLEX_MUON)
+
+
 def _moments(kind):
-    return ("momentum_buffer",) if kind == "Muon" else ("exp_avg", "exp_avg_sq")
+    return ("momentum_buffer",) if kind in _MUON_TYPES else ("exp_avg", "exp_avg_sq")
+
+
+def _validate_flex_state(state, param, schedule):
+    # FlexShard stores no Adam-style per-parameter step. The training cursor
+    # and each scheduler epoch are independently checked on save and resume.
+    require(schedule is not None and "mini_dist_muon" in schedule)
+    require(set(state) == {"momentum_buffer"})
+    momentum = state["momentum_buffer"]
+    require(torch.is_tensor(momentum) and momentum.shape == param.shape and momentum.dtype == param.dtype)
+
+
+_ROUTER_GATE = re.compile(r"layers\.\d+\.feed_forward\.router\.gate\.weight")
+
+
+def _check_frozen(names, frozen, inactive, schedule):
+    """Check exact physical gates and model-declared vision groups against the sealed schedule."""
+    gates = set()
+    if (schedule or {}).get("freeze_router"):
+        gates = {name for name in names if _ROUTER_GATE.fullmatch(name)}
+        require(gates)
+    if "vision_training" in (schedule or {}):
+        from titaninfra.models.vision_training import (
+            VisionParameterLayout,
+            VisionTrainingConfig,
+            resolve_vision_training,
+        )
+
+        require("frozen_vision" not in schedule)
+        spec = schedule["vision_training"]
+        require(isinstance(spec, dict) and set(spec) == {"layout", "config"})
+        plan = resolve_vision_training(
+            VisionTrainingConfig.model_validate(spec["config"]),
+            layout=VisionParameterLayout(**spec["layout"]),
+            named_parameters=((name, object()) for name in names),
+            stage="sft",
+        )
+        require(plan is not None)
+        require(frozen == gates | {name for group in plan.groups if group.frozen for name in group.parameter_names})
+        return
+    if "frozen_vision" in (schedule or {}):
+        from titaninfra.models.vision_training import VisionParameterLayout
+
+        # Image activity does not change membership of explicitly frozen modules.
+        layout = schedule["frozen_vision"]
+        require(isinstance(layout, dict) and set(layout) == {"backbone", "connector"})
+        backbone, connector = VisionParameterLayout(**layout).partition(names)
+        require(frozen == gates | backbone | connector)
+        return
+    vision = {name for name in inactive if name.startswith("vision_encoder.")}
+    require(frozen == gates or (vision and frozen == gates | vision))
+
+
+def _layer_schedule(model_config, train):
+    """Bind optimizer group order and freezing only for recipes using them."""
+    additions = {}
+    overrides = getattr(train, "layer_lr_overrides", None)
+    if overrides:
+        # Regex precedence is significant. A key-sorted mapping would lose it.
+        additions["layer_lr_overrides"] = [[key, value] for key, value in overrides.items()]
+    layers = getattr(model_config, "layers", ())
+    flags = [
+        getattr(getattr(getattr(getattr(layer, "feed_forward", None), "router", None), "gate", None),
+                "freeze_router", False)
+        for layer in layers
+    ]
+    if any(flags):
+        require(all(flags))
+        additions["freeze_router"] = True
+    vision = getattr(getattr(model_config, "_owner", None), "vision_parameter_layout", None)
+    controls = getattr(train, "vision_training", None)
+    if controls is not None:
+        require(vision is not None and not getattr(train, "freeze_params", None))
+        additions["vision_training"] = {"layout": asdict(vision), "config": controls.model_dump(mode="json")}
+    if vision is not None and getattr(train, "freeze_params", None):
+        require(tuple(train.freeze_params) == vision.roots)
+        additions["frozen_vision"] = asdict(vision)
+    return additions
 
 
 def contract(model, optimizers, step, schedule=None, inactive=()):
@@ -244,9 +421,13 @@ def contract(model, optimizers, step, schedule=None, inactive=()):
                 kind = type(opt).__qualname__
                 groups[names[p]] = (kind, settings)
                 members.add(p)
-                moment_dtype = p.dtype if kind == "Muon" else _moment_dtype(p.dtype, schedule)
+                moment_dtype = p.dtype if kind in _MUON_TYPES else _moment_dtype(p.dtype, schedule)
                 if step:
                     state = opt.state.get(p, {})
+                    if kind == _FLEX_MUON:
+                        require(names[p] not in inactive)
+                        _validate_flex_state(state, p, schedule)
+                        continue
                     idle = names[p] in inactive and p.grad is None
                     if idle and p not in opt.state:
                         members.remove(p)
@@ -264,11 +445,11 @@ def contract(model, optimizers, step, schedule=None, inactive=()):
         if step:
             require(set(opt.state) == members)
     frozen = {name for param, name in names.items() if not param.requires_grad}
+    _check_frozen(names.values(), frozen, inactive, schedule)
     if frozen:
-        vision = {name for name in inactive if name.startswith("vision_encoder.")}
-        require(frozen == vision and groups)
+        require(groups)
         for name, param in model.named_parameters(remove_duplicate=False):
-            require(name.startswith("vision_encoder.") == (not param.requires_grad))
+            require((name in frozen) == (not param.requires_grad))
             require(param.requires_grad or param.grad is None)
     require(set(groups) == set(names.values()) - frozen)
     return layout, groups
@@ -353,7 +534,7 @@ def reconcile(t):
             require(_plan_key(data) == t.trainer.grain_key and path.name == f"step-{info['step']}")
             require(
                 info["boundaries"].get(t.selection.receipt) == t.selection.info["step"]
-                and verify(path, full=True) == seal
+                and verify(path, full=True, hash_workers=t.selection.hash_workers) == seal
             )
             boundaries[seal] = info["step"]
             for line in (path / "steps.jsonl").read_bytes().splitlines():
@@ -580,11 +761,16 @@ def header(path):
     model = {key for key in keys if not key.startswith(non_model)}
     require(model)
     buffers = {k for k in model if k.endswith(".expert_bias_E") and f"optimizer.state.{k}.step" not in keys}
-    params = {k for k in model - buffers if f"optimizer.state.{k}.step" in keys}
+    # Discover momentum-only parameters before reading the Grain header.
+    # After loading, require the recorded optimizer kind to agree exactly.
+    stepped = {k for k in model - buffers if f"optimizer.state.{k}.step" in keys}
+    momentum_only = {k for k in model - buffers - stepped if f"optimizer.state.{k}.momentum_buffer" in keys}
+    params = stepped | momentum_only
     opt = {}
     for k in params:
-        meta = keys[f"optimizer.state.{k}.step"]
-        opt[f"state.{k}.step"] = torch.empty(()) if hasattr(meta, "size") else 0
+        if k in stepped:
+            meta = keys[f"optimizer.state.{k}.step"]
+            opt[f"state.{k}.step"] = torch.empty(()) if hasattr(meta, "size") else 0
         opt[f"param_groups.{k}.lr"] = 0.0
     phased = "dataloader.calibration.data_plan" in keys
     slots = {"dataloader.calibration.data_plan", "dataloader.main.data_plan"} if phased else {"dataloader.data_plan"}
@@ -617,12 +803,13 @@ def header(path):
     dp = info["dp"]
     world_size = info.get("world_size", dp)
     require(type(dp) is int and dp > 0 and type(world_size) is int and world_size % dp == 0)
+    _validate_source_mesh(info)
     validate_rng(info["streams"], world_size, info["cuda"])
     layout, groups = info["contract"]
     frozen = info.get("frozen", set())
     require(isinstance(frozen, set) and frozen.isdisjoint(params))
-    if frozen:
-        require(frozen == {layout[k][0] for k in model - buffers if k.startswith("vision_encoder.")})
+    owners = {layout[k][0] for k in model - buffers}
+    _check_frozen(owners, frozen, owners, info.get("schedule"))
     require(
         set(layout) == model and set(groups) == params and params | frozen == {layout[k][0] for k in model - buffers}
     )
@@ -632,8 +819,11 @@ def header(path):
     require(buffers == {k for k, entry in layout.items() if entry[0] is None})
     require(set(info.get("schedule", {}).get("expert_bias", {})) == buffers)
     rates = info["lr"]
-    mixed = any(kind == "Muon" for kind, _ in groups.values())
-    if mixed:
+    require(momentum_only == {name for name, (kind, _) in groups.items() if kind == _FLEX_MUON})
+    require(bool(momentum_only) == ("mini_dist_muon" in info.get("schedule", {})))
+    require(not (momentum_only & idle))
+    per_parameter = any(kind in _MUON_TYPES for kind, _ in groups.values()) or _group_rates(info.get("schedule"))
+    if per_parameter:
         require(isinstance(rates, dict) and rates.keys() == params and rates == info["phase"]["lr"])
         require(info["phase"]["next_lr"].keys() == params)
     expected = set()
@@ -642,12 +832,13 @@ def header(path):
         if k not in params:
             continue
         kind = groups[k][0]
-        value = x["optimizer"][f"state.{k}.step"]
-        require(type(value) is int if kind == "Muon" else torch.is_tensor(value) and value.ndim == 0)
-        require(float(value) == (0 if k in idle else step))
-        require(float(x["optimizer"][f"param_groups.{k}.lr"]) == (rates[k] if mixed else rates))
-        expected.add(f"optimizer.state.{k}.step")
-        moment_dtype = dtype if kind == "Muon" else _moment_dtype(dtype, info.get("schedule"))
+        if k in stepped:
+            value = x["optimizer"][f"state.{k}.step"]
+            require(type(value) is int if kind == "Muon" else torch.is_tensor(value) and value.ndim == 0)
+            require(float(value) == (0 if k in idle else step))
+            expected.add(f"optimizer.state.{k}.step")
+        require(float(x["optimizer"][f"param_groups.{k}.lr"]) == (rates[k] if per_parameter else rates))
+        moment_dtype = dtype if kind in _MUON_TYPES else _moment_dtype(dtype, info.get("schedule"))
         for name in _moments(kind):
             key = f"optimizer.state.{k}.{name}"
             expected.add(key)
@@ -864,21 +1055,86 @@ def _history(data, info, events, calibration, auto, base, attempt=None):
     return attempt
 
 
-def verify(path, *, full=False):
+def _validate_hash_workers(hash_workers):
+    if type(hash_workers) is not int or not 1 <= hash_workers <= 8:
+        raise ValueError("Grain hash_workers must be an integer between 1 and 8")
+
+
+def _hash_checkpoint_files(path, names, hash_workers, *, operation):
+    def hash_file(name):
+        return read_checkpoint_hash(path / name)[1]
+
+    files = {name: hash_file(name) for name in names if not name.endswith(".distcp")}
+    shards = [name for name in names if name.endswith(".distcp")]
+    workers = min(hash_workers, len(shards))
+    started = time.perf_counter()
+    paths = [path / name for name in shards]
+    if workers > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(read_checkpoint_hash, paths))
+    else:
+        results = [read_checkpoint_hash(p) for p in paths]
+    for name, (_, sha) in zip(shards, results, strict=True):
+        files[name] = sha
+    logging.getLogger(__name__).info(
+        "Grain checkpoint hash operation=%s shards=%d readers=%d bytes=%d seconds=%.6f path=%s",
+        operation,
+        len(shards),
+        workers,
+        sum(n for n, _ in results),
+        time.perf_counter() - started,
+        path,
+    )
+    return {name: files[name] for name in names}
+
+
+def _file_stamps(path, names):
+    return {name: _fingerprint((path / name).lstat()) for name in names}
+
+
+def _write_ready(path, *, hash_workers):
+    _validate_hash_workers(hash_workers)
+    names = tuple(file.name for file in path.iterdir())
+    stamps = _file_stamps(path, names)
+    receipt = _hash_checkpoint_files(path, names, hash_workers, operation="seal")
+    if {file.name for file in path.iterdir()} != set(names) or _file_stamps(path, names) != stamps:
+        raise ValueError(f"Grain checkpoint {path} changed while sealing READY")
+    (path / "READY").write_text(json.dumps(receipt))
+
+
+def verify(path, *, full=False, hash_workers=_DEFAULT_HASH_WORKERS):
+    _validate_hash_workers(hash_workers)
+    stamps = _file_stamps(path, ("READY",)) if full else None
     receipt = json.loads((path / "READY").read_text())
-    for name, sha in receipt.items():
+    for name in receipt:
         require(Path(name).name == name)
-        if full or not name.endswith(".distcp"):
+    shard_names = {file.name for file in path.glob("*.distcp")}
+    require({name for name in receipt if name.endswith(".distcp")} == shard_names)
+    if full:
+        stamps.update(_file_stamps(path, receipt))
+    # Check small files before starting shard readers. Full verification
+    # retains the same digest and inventory as the lightweight receipt check.
+    for name, sha in receipt.items():
+        if not name.endswith(".distcp"):
             require(checksum(path / name) == sha)
-    require(set(receipt) == {".metadata", "steps.jsonl", *(f.name for f in path.glob("*.distcp"))})
+    required = {".metadata", "steps.jsonl", *shard_names}
+    if plan := read_override(path):
+        required.update((MANIFEST, *plan["files"]))
+    require(set(receipt) == required)
+    if full:
+        shards = tuple(name for name in receipt if name in shard_names)
+        actual = _hash_checkpoint_files(path, shards, hash_workers, operation="verify")
+        require(all(actual[name] == receipt[name] for name in shards))
+        if {file.name for file in path.glob("*.distcp")} != shard_names or _file_stamps(path, stamps) != stamps:
+            raise ValueError(f"Grain checkpoint {path} changed while verifying READY")
     return digest(receipt)
 
 
-def check_directory(path, *, grain=False, expected_next=None):
+def check_directory(path, *, grain=False, expected_next=None, hash_workers=_DEFAULT_HASH_WORKERS):
     try:
         keys = extents(path)
         if grain or "dataloader.data_plan" in keys or (path / "READY").exists():
-            verify(path, full=True)
+            verify(path, full=True, hash_workers=hash_workers)
             _, info = header(path)
             if info["step"] < info["end"]:
                 require(expected_next == info["next"])
@@ -916,10 +1172,11 @@ class Selection:
     model_only: bool = False
     hf: bool = False
     folder: bool = False
+    hash_workers: int = _DEFAULT_HASH_WORKERS
 
     def verify(self, path):
         if self.info:
-            require(verify(path, full=True) == self.receipt)
+            require(verify(path, full=True, hash_workers=self.hash_workers) == self.receipt)
         elif self.receipt:
             require(seed_receipt(path) == self.receipt)
 
@@ -954,7 +1211,7 @@ def candidate(path, train):
         and (data["main"] if "main" in data else data)["size"] == train.seq_len
         and info["calibration"] == getattr(train.moe_bias_schedule, "calibration_steps", 0)
     )
-    return Selection(path, seal, data, info)
+    return Selection(path, seal, data, info, hash_workers=train.grain_checkpoint_hash_workers)
 
 
 def discover(fn):
@@ -1042,7 +1299,11 @@ def select(train, setup):
     return candidate(path, train)
 
 
-def phase(trainer):
+def _group_rates(schedule):
+    return bool(schedule and (schedule.get("layer_lr_overrides") or schedule.get("vision_training")))
+
+
+def phase(trainer, schedule=None):
     engine = trainer.engine
     step = engine.num_completed_steps
     schedulers = engine.optim.lr_schedulers
@@ -1058,6 +1319,11 @@ def phase(trainer):
                 rates[names[param]] = host
                 following[names[param]] = next_rate
         if step:
+            if type(s.optimizer).__qualname__ == _FLEX_MUON:
+                require(set(s.optimizer.state) == {p for g in s.optimizer.param_groups for p in g["params"]})
+                for param, state in s.optimizer.state.items():
+                    _validate_flex_state(state, param, schedule)
+                continue
             encoders = _text_encoders(model, trainer.dataloader)
             optional = {p for name, p in model.named_parameters() if name in encoders}
             require(
@@ -1066,7 +1332,9 @@ def phase(trainer):
                     for p, v in s.optimizer.state.items()
                 )
             )
-    if any(type(s.optimizer).__qualname__ == "Muon" for s in schedulers.schedulers):
+    if _group_rates(schedule) or any(
+        type(s.optimizer).__qualname__ in _MUON_TYPES for s in schedulers.schedulers
+    ):
         return dict(lr=rates, next_lr=following, metrics=schedulers.get_metrics())
     (rate,) = set(rates.values())
     (next_rate,) = set(following.values())
@@ -1083,9 +1351,13 @@ class Transaction:
         loader = phases.main if phases else trainer.dataloader
         self.group = g = loader.group
         self.root = Path(m.folder).resolve()
+        selection = replace(selection, hash_workers=train.grain_checkpoint_hash_workers)
         self.selection = selection
-        g.agree(
+        self.assets = getattr(trainer.config, "hf_assets_path", None)
+        self.vocab_override, saved, *_ = g.agree(
             lambda: (
+                read_override(self.assets),
+                read_override(selection.source or selection.path),
                 self.root,
                 selection.path,
                 selection.receipt,
@@ -1095,6 +1367,8 @@ class Transaction:
                 selection.source,
             )
         )
+        if selection.path and self.vocab_override != saved:
+            raise ValueError("checkpoint and training vocabulary overrides differ")
         self.run = selection.info["run"] if selection.info else g.leader(lambda: trainer.output.identity.run_id)
         self.prefix = selection.path / "steps.jsonl" if selection.info else None
         self.ancestors = tuple((selection.info or {}).get("ancestors", ()))
@@ -1106,15 +1380,23 @@ class Transaction:
             scheduler=asdict(trainer.config.optim.lr_scheduler),
             recipe=[getattr(train, field) for field in _RECIPE_FIELDS],
         )
+        if getattr(train, "deterministic_training", False):
+            self.schedule["deterministic_training"] = {"seed": train.seed}
+        # Preserve historical headers by recording only an enabled shape change.
+        if (alignment := getattr(train, "grain_trim_alignment", None)) is not None:
+            self.schedule["grain_trim_alignment"] = alignment
         if (
             getattr(getattr(loader, "cfg", None), "moe", False)
             and (ep := trainer.config.parallelism.expert_parallel_degree) > 1
         ):
             self.schedule["expert_parallel_degree"] = ep
         if getattr(train, "optimizer_name", None) == "MuonAdamW":
-            self.schedule["recipe"].append({k: v for k, v in vars(train).items() if k.startswith("muon_")})
+            self.schedule["recipe"].append(_muon_recipe(train))
+        if getattr(train, "dist_muon_compile_ns", None) is not None:
+            self.schedule["mini_dist_muon"] = _mini_dist_muon_recipe(train, _source_mesh(trainer, loader))
         if getattr(train, "chunked_loss", False):
             self.schedule["recipe"].append({"loss_num_chunks": train.loss_num_chunks})
+        self.schedule.update(_layer_schedule(getattr(trainer.config, "model", None), train))
         if hasattr(trainer.engine, "model_parts"):
             routing = _bias_schedule(trainer.engine.model_parts[0], train, self.schedule["end"])
             if routing:
@@ -1187,7 +1469,14 @@ class Transaction:
             return set(states)
 
         self.group.agree(check)
+        # The manager times request resolution. Grain defers actual I/O until
+        # ranks have agreed on the request, so measure this call separately.
+        started = time.perf_counter()
         self.reader(states, checkpoint_id, **kwargs)
+        if self.group.rank == 0:
+            logging.getLogger(__name__).info(
+                "Grain checkpoint read rank=0 seconds=%.6f path=%s", time.perf_counter() - started, checkpoint_id
+            )
         self.loaded = True
 
     def validate(self, result):
@@ -1198,7 +1487,7 @@ class Transaction:
             info = self.selection.info
             require(self.snapshot and pickle.loads(self.snapshot) == info)
             require(verify(self.selection.path) == self.selection.receipt)
-            require(t.engine.num_completed_steps == info["step"] and phase(t) == info["phase"])
+            require(t.engine.num_completed_steps == info["step"] and phase(t, self.schedule) == info["phase"])
             require(_plans(t.dataloader.state_dict()) == self.selection.data)
             if isinstance(t.dataloader, GrainPhases):
                 require(peek(t) == info["next"])
@@ -1254,7 +1543,7 @@ class Transaction:
             run=self.run,
             model=set(m.states["model"].state_dict()),
             params=set(self.contract[1]),
-            phase=phase(t),
+            phase=phase(t, self.schedule),
             plan=_plan_hash(t.dataloader.state_dict()),
             schedule=self.schedule,
             end=self.schedule["end"],
@@ -1284,8 +1573,16 @@ class Transaction:
         if not g.agree(lambda: m._should_save(curr_step, last_step)):
             return False
 
-        info = g.agree(lambda: self.prepare(curr_step))
         loader = t.dataloader.main if isinstance(t.dataloader, GrainPhases) else t.dataloader
+
+        def physical_mesh():
+            mesh = _source_mesh(t, loader)
+            if mesh is not None:
+                _validate_source_mesh({"source_mesh": mesh, "dp": loader.dp_size, "schedule": self.schedule})
+            return mesh
+
+        source_mesh = g.agree(physical_mesh)
+        info = g.agree(lambda: self.prepare(curr_step))
         info.update(boundaries=self.boundaries.copy(), auto=loader.auto)
         require(g.agree(lambda: live(t, curr_step, self.schedule)) == self.contract)
         history = g.leader(
@@ -1300,6 +1597,8 @@ class Transaction:
             history=hashlib.sha256(history).hexdigest(),
             next=peek(t),
         )
+        if source_mesh is not None:
+            info["source_mesh"] = source_mesh
         if g.size != info["dp"]:
             info["world_size"] = g.size
         frozen = {owner for owner, _, _ in self.contract[0].values() if owner is not None} - set(self.contract[1])
@@ -1329,12 +1628,17 @@ class Transaction:
                         )
 
         def write(tmp):
+            started = time.perf_counter()
             dcp.save(states, checkpoint_id=tmp)
 
             def seal():
+                logging.getLogger(__name__).info(
+                    "Grain checkpoint write rank=0 seconds=%.6f path=%s", time.perf_counter() - started, tmp
+                )
                 (tmp / "steps.jsonl").write_bytes(history)
+                copy_override(self.assets, tmp, self.vocab_override)
                 require(header(tmp)[1] == info)
-                (tmp / "READY").write_text(json.dumps({f.name: checksum(f) for f in tmp.iterdir()}))
+                _write_ready(tmp, hash_workers=self.selection.hash_workers)
 
                 return verify(tmp)
 

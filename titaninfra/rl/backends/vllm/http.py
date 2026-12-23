@@ -49,7 +49,7 @@ class Transport(Protocol):
 class UrllibTransport:
     """Default ``Transport``; one instance per client is sufficient."""
 
-    def __init__(self, base_url: str, timeout_seconds: float):
+    def __init__(self, base_url: str, timeout_seconds: float | None):
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout_seconds
         self._active_sockets: dict[object, http.client.HTTPConnection] = {}

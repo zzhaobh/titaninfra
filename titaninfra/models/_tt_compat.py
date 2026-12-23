@@ -14,6 +14,53 @@ from torchtitan.models.common.decoder import Decoder
 
 logger = logging.getLogger(__name__)
 
+DEEPEP_HIDDEN_DIM_MULTIPLE = 256
+"""Hidden-size multiple required by DeepEP and HybridEP combine kernels.
+
+Both ``deep_ep/include/deep_ep/impls/combine.cuh`` and ``hybrid_combine.cuh``
+static-assert ``kHidden % (32 * sizeof(int4) / sizeof(nv_bfloat16)) == 0``,
+which is 256. GPT-OSS uses hidden_size=2880 (2880 % 256 == 64), so it must use
+``ep_backend="standard"`` (NCCL AllToAll) instead of DeepEP/HybridEP.
+"""
+
+
+def _validate_deepep_hidden_dim(hidden_dim: int, comm_backend: str) -> None:
+    """Reject expert hidden dimensions the DeepEP combine kernel cannot compile."""
+    if hidden_dim % DEEPEP_HIDDEN_DIM_MULTIPLE != 0:
+        raise ValueError(
+            f"ep_backend={comm_backend!r} requires the MoE hidden dimension to "
+            f"be a multiple of {DEEPEP_HIDDEN_DIM_MULTIPLE}: the DeepEP combine "
+            "kernel static-asserts kHidden % 256 == 0 (combine.cuh). GPT-OSS "
+            f"uses hidden_dim=2880 (2880 % 256 == 64), so it must use "
+            "ep_backend='standard' (NCCL AllToAll). "
+            f"Got hidden_dim={hidden_dim}."
+        )
+
+
+def _group_uniform_deepep_config(
+    *,
+    num_experts: int,
+    top_k: int,
+    hidden_dim: int,
+    num_max_tokens_per_rank: int,
+):
+    """Build the DeepEP dispatcher config with a group-uniform layout stride.
+
+    Upstream's dispatcher passes the local token count as DeepEP's per-rank
+    layout stride, which requires every EP rank to hold the same number of
+    tokens. TitanInfra's dispatcher keeps the stride at the configured
+    (group-uniform) bound instead, which DeepEP v2 accepts as an upper bound
+    and which needs no dummy tokens.
+    """
+    from titaninfra.models._deepep_group_uniform import GroupUniformDeepEPTokenDispatcher
+
+    return GroupUniformDeepEPTokenDispatcher.Config(
+        num_experts=num_experts,
+        top_k=top_k,
+        hidden_dim=hidden_dim,
+        num_max_tokens_per_rank=num_max_tokens_per_rank,
+    )
+
 
 def make_token_dispatcher_config(
     *,
@@ -42,19 +89,23 @@ def make_token_dispatcher_config(
       requirement as DeepEP, plus the optional
       ``non_blocking_capacity_factor`` knob.
 
+    DeepEP and HybridEP additionally require the model hidden dimension to be
+    a multiple of 256 (``combine.cuh`` / ``hybrid_combine.cuh`` static assert);
+    disallowed sizes raise ``ValueError`` before buffer construction.
+
     Raises ``ValueError`` for an unrecognized ``comm_backend`` string (no
     silent fallback to a different backend — a typo must not quietly
     degrade a training run's communication pattern).
     """
     from torchtitan.models.common.moe.token_dispatcher import (
         AllToAllTokenDispatcher,
-        DeepEPTokenDispatcher,
         HybridEPTokenDispatcher,
     )
 
     if comm_backend == "standard":
         return AllToAllTokenDispatcher.Config(num_experts=num_experts, top_k=top_k)
     if comm_backend == "deepep":
+        _validate_deepep_hidden_dim(hidden_dim, comm_backend)
         if num_max_tokens_per_rank is None:
             raise ValueError(
                 "ep_backend='deepep' requires num_max_tokens_per_rank (DeepEP "
@@ -64,13 +115,14 @@ def make_token_dispatcher_config(
                 "and threaded through by the caller — model-definition time "
                 "alone cannot know it."
             )
-        return DeepEPTokenDispatcher.Config(
+        return _group_uniform_deepep_config(
             num_experts=num_experts,
             top_k=top_k,
             hidden_dim=hidden_dim,
             num_max_tokens_per_rank=num_max_tokens_per_rank,
         )
     if comm_backend == "hybridep":
+        _validate_deepep_hidden_dim(hidden_dim, comm_backend)
         if num_max_tokens_per_rank is None:
             raise ValueError(
                 "ep_backend='hybridep' requires num_max_tokens_per_rank for "

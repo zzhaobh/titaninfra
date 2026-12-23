@@ -397,7 +397,7 @@ def _batcher(*, num_tokens: int = 16, per_sample_pad_multiple: int = 1):
         dp_degree=1,
         pad_id=0,
         temperature=1.0,
-        register_rdma_microbatch=None,
+        num_topk_logprobs=0, replays_kept_sets=False,
     )
 
 
@@ -580,7 +580,7 @@ def _combined_batcher(*, num_tokens: int = 16, per_sample_pad_multiple: int = 1)
         dp_degree=1,
         pad_id=0,
         temperature=1.0,
-        register_rdma_microbatch=None,
+        num_topk_logprobs=0, replays_kept_sets=False,
     )
 
 

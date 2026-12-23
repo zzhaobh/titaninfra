@@ -29,7 +29,16 @@ _PARALLELISM_CONTEXTS: dict[tuple[Any, ...], Any] = {}
 
 
 def _share_parallelism_context(context):
-    """Reuse mesh objects when sequential trainers use the same topology."""
+    """Reuse mesh objects when sequential trainers use the same topology and storage config."""
+    import dataclasses
+
+    storage = context.storage_sharding
+    storage_fields = (
+        tuple(sorted(dataclasses.asdict(storage).items())) if dataclasses.is_dataclass(storage) else repr(storage)
+    )
+    pg_options = tuple(
+        sorted((axis, repr(options)) for axis, options in context.process_group_options.items())
+    )
     key = (
         context.dp_replicate,
         context.dp_shard,
@@ -40,6 +49,9 @@ def _share_parallelism_context(context):
         context.world_size,
         context.enable_sequence_parallel,
         context._real_pp_group_for_fake_spmd,
+        type(storage),
+        storage_fields,
+        pg_options,
     )
     if key not in _PARALLELISM_CONTEXTS:
         _PARALLELISM_CONTEXTS[key] = context

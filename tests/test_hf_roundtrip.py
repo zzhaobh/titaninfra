@@ -75,7 +75,7 @@ def run_roundtrip(
             model = model_config.build()
         adapter_cls = getattr(model, "state_dict_adapter_cls", None) or getattr(model_spec, "state_dict_adapter", None)
         model = ModelWrapper(model)
-        state_dict = model._get_state_dict()
+        state_dict = model.snapshot_state_dict()
 
         if adapter_cls is None:
             raise RuntimeError(f"No state dict adapter for {model_name}")
@@ -105,7 +105,7 @@ def run_roundtrip(
         with torch.device("cpu"):
             model2 = model_config.build()
         model2 = ModelWrapper(model2)
-        state_dict2 = model2._get_state_dict()
+        state_dict2 = model2.snapshot_state_dict()
 
         dcp.load(state_dict2, checkpoint_id=dcp_dir)
 
@@ -200,7 +200,7 @@ def run_roundtrip_random_init(model_name: str, work_dir: str | None = None) -> d
             model = model_config.build()
         adapter_cls = getattr(model, "state_dict_adapter_cls", None) or getattr(model_spec, "state_dict_adapter", None)
         model = ModelWrapper(model)
-        state_dict = model._get_state_dict()
+        state_dict = model.snapshot_state_dict()
 
         result["num_params"] = sum(
             t.numel() for t in state_dict.values() if isinstance(t, torch.Tensor)
@@ -214,7 +214,7 @@ def run_roundtrip_random_init(model_name: str, work_dir: str | None = None) -> d
         with torch.device("cpu"):
             model2 = model_config.build()
         model2 = ModelWrapper(model2)
-        state_dict2 = model2._get_state_dict()
+        state_dict2 = model2.snapshot_state_dict()
         dcp.load(state_dict2, checkpoint_id=dcp_dir)
 
         max_diff, num_mismatched = _compare_state_dicts(

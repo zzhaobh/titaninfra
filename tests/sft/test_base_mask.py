@@ -5,7 +5,7 @@ base_mask is the pure structural half of loss_scale:
     loss_scale = base_mask(kind, role) × scale_factor
 
 It returns 1.0 only for tokens the MODEL autonomously emits (assistant
-turns whose kind is STOP_MARKER / CONTENT / THINKING / TOOL_CALL) and
+turns whose kind is STOP_MARKER / CONTENT / ACTION / THINKING / TOOL_CALL) and
 0.0 for everything the inference framework injects. This table is the
 single source of truth for "which token may carry loss"; pinning every
 cell prevents the audit #2/#3 bug class from regressing.
@@ -29,10 +29,11 @@ _ROLES: tuple[Role, ...] = (
     "latest_reminder",
 )
 
-# The four assistant kinds that the model autonomously decodes → mask 1.
+# The assistant kinds that the model autonomously decodes → mask 1.
 _ASSISTANT_LOSS_KINDS = frozenset({
     SegKind.STOP_MARKER,
     SegKind.CONTENT,
+    SegKind.ACTION,
     SegKind.THINKING,
     SegKind.TOOL_CALL,
 })
@@ -44,6 +45,7 @@ def test_all_segkinds_covered() -> None:
         SegKind.MARKER,
         SegKind.STOP_MARKER,
         SegKind.CONTENT,
+        SegKind.ACTION,
         SegKind.THINKING,
         SegKind.TOOL_CALL,
         SegKind.TOOL_RESULT,

@@ -38,9 +38,20 @@ def check_train_result(result, *, expected_stage: str, min_steps: int | None = N
 # =========================================================================
 # =========================================================================
 def check_checkpoint_dir(
-    ckpt_dir: str, *, expect_dataloader_state: bool = True, checkpoint_format=None, expected_next=None,
+    ckpt_dir: str,
+    *,
+    expect_dataloader_state: bool = True,
+    checkpoint_format=None,
+    expected_next=None,
+    include_exports: bool = False,
 ):
-    """Check checkpoint dir."""
+    """Check checkpoint dir.
+
+    Root ``step-*`` directories are always searched. When ``include_exports``
+    is True (explicit export inspection only; never changes auto-resume),
+    ``<ckpt_dir>/exports/step-*`` model-only export directories are also
+    considered and the highest step number wins.
+    """
     rank = int(os.environ.get("RANK", os.environ.get("LOCAL_RANK", "0")))
     if rank != 0:
         return
@@ -55,10 +66,14 @@ def check_checkpoint_dir(
         assert target is not None, f"No published Grain checkpoint: {ckpt_dir}"
         return check_directory(target, grain=True, expected_next=expected_next)
 
-    step_dirs = sorted(
-        [d for d in ckpt_path.iterdir() if d.is_dir() and d.name.startswith("step-")],
-        key=lambda d: int(d.name.split("-")[1]),
-    )
+    step_dirs = [d for d in ckpt_path.iterdir() if d.is_dir() and d.name.startswith("step-")]
+    if include_exports:
+        exports_dir = ckpt_path / "exports"
+        if exports_dir.is_dir():
+            step_dirs.extend(
+                d for d in exports_dir.iterdir() if d.is_dir() and d.name.startswith("step-")
+            )
+    step_dirs = sorted(step_dirs, key=lambda d: int(d.name.split("-")[1]))
     assert len(step_dirs) > 0, f"checkpoint 目录下无 step-* 子目录: {ckpt_dir}"
 
     target = None

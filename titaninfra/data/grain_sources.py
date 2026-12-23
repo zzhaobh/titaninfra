@@ -23,6 +23,45 @@ from titaninfra.data import grain_jsonl
 from titaninfra.data.grain_cache import Media, Remote
 
 MAX_WINDOW = 1024
+JSONL_MEDIA_ERROR = (
+    "JSONL supports plain text only; store multimodal rows in Parquet or Lance "
+    "binary columns (images or media.media_bytes), not inline base64 images"
+)
+_MEDIA_BLOCK_TYPES = ("image", "image_url", "input_image", "video", "media")
+_MEDIA_BLOCK_KEYS = ("image", "image_url", "media_bytes", "image_base64")
+
+
+def _messages_media(messages) -> bool:
+    if isinstance(messages, str):
+        try:
+            messages = json.loads(messages)
+        except json.JSONDecodeError:
+            return False
+    if not isinstance(messages, list):
+        return False
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        for key in ("blocks", "content"):
+            parts = message.get(key)
+            if not isinstance(parts, list):
+                continue
+            for part in parts:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") in _MEDIA_BLOCK_TYPES:
+                    return True
+                if any(part.get(k) is not None for k in _MEDIA_BLOCK_KEYS):
+                    return True
+    return False
+
+
+def row_has_media(data: dict, config) -> bool:
+    """Return whether a row carries image/video/media content."""
+    messages_key = getattr(config, "messages_key", "messages")
+    if getattr(config, "data_type", "text") == "messages" and _messages_media(data.get(messages_key)):
+        return True
+    return any(data.get(key) for key in ("images", "media", "image_refs"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,6 +70,7 @@ class RawRow:
     index: int
     data: dict
     fields: frozenset[str] = frozenset()
+    source_format: str | None = None
 
 
 def _location(path: str | Path, split: str | None) -> str:
@@ -312,8 +352,11 @@ class IndexedSource:
             _remote=Remote(config, manifest) if config.remote is not None else None,
         )
         if source._json is not None and config.resolution_policy is not None:
-            if config.data_type != "messages" or (config.family or config.tokenizer_name) != "inkling2_loop":
-                raise ValueError("JSONL media requires Inkling messages with inline images")
+            if config.data_type != "messages":
+                raise ValueError(JSONL_MEDIA_ERROR)
+            probe = min(len(source), MAX_WINDOW)
+            if probe and any(row_has_media(row.data, config) for row in source.take(list(range(probe)))):
+                raise ValueError(JSONL_MEDIA_ERROR)
         if config.data_type == "messages":
             kinds = {config.messages_key: "messages"}
             if config.family == "qwen3" and "rl_replay" in source._fields:
@@ -437,7 +480,7 @@ class IndexedSource:
                         raise ValueError(f"{path}: line {line}, offset {start}: short JSONL read")
                     row = grain_jsonl.decode(raw, path, line, start)
                     data = {k: v for k, v in row.items() if k in self._projection}
-                    rows[pos] = RawRow(self.digest, indices[pos], data, frozenset(row))
+                    rows[pos] = RawRow(self.digest, indices[pos], data, frozenset(row), "jsonl")
         self._verify_snapshot()
         return rows
 
@@ -525,4 +568,8 @@ class IndexedSource:
                         if name not in payloads:
                             payloads[name] = self._media.get(name)
                 row["images"] = None if refs is None else [payloads[name] for name in refs]
-        return [RawRow(self.digest, i, data, self._fields) for i, data in zip(indices, records, strict=True)]
+        source_format = "lance" if self._version is not None else "parquet"
+        return [
+            RawRow(self.digest, i, data, self._fields, source_format)
+            for i, data in zip(indices, records, strict=True)
+        ]

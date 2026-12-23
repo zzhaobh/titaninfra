@@ -85,6 +85,7 @@ import ast
 import asyncio
 import inspect
 import os
+import pickle
 import signal
 import sys
 from pathlib import Path
@@ -96,6 +97,7 @@ from monarch._src.actor.concurrent import _ConcurrentEndpointProperty
 
 from titaninfra.rl.environments.actor import EnvRemoteError
 from titaninfra.rl.environments.message import EnvInit, EnvStep
+from titaninfra.rl.errors import RolloutPolicyError, RolloutPolicyFailure
 from titaninfra.rl.runtime.actors import (
     EnvironmentActor,
     GeneratorActor,
@@ -595,6 +597,7 @@ _TRAINER_ENDPOINTS = frozenset(
 )
 _GENERATOR_ENDPOINTS = frozenset(
     {
+        "health",
         "start",
         "generate",
         "probe",
@@ -750,6 +753,55 @@ def test_trainer_actor_close_is_idempotent():
     _run(_call(actor, "close"))
     _run(_call(actor, "close"))
     assert service.close_calls == 1
+
+
+@pytest.mark.parametrize("owned", [False, True])
+def test_trainer_close_timing_preserves_pg_ownership(monkeypatch, caplog, owned):
+    import torch.distributed as dist
+
+    caplog.set_level("INFO", logger="titaninfra.rl.runtime.actors")
+    service = _FakeTrainerService()
+    actor = TrainerActor(service)
+    actor._owns_process_group = owned
+    calls = []
+
+    def destroy():
+        assert service.close_calls == 1
+        calls.append("pg")
+
+    def close_monitor():
+        assert calls == (["pg"] if owned else [])
+        calls.append("monitor")
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "destroy_process_group", destroy)
+    actor._worker_output = SimpleNamespace(monitor=None, close=close_monitor)
+    _run(_call(actor, "close"))
+    assert calls == (["pg", "monitor"] if owned else ["monitor"])
+    assert f"pid={os.getpid()} outcome=returned pg_owned={owned}" in caplog.text
+    assert ("pg_destroy_s=not_attempted" in caplog.text) is not owned
+    assert "RL trainer monitoring close timing" in caplog.text
+
+
+def test_trainer_close_failure_keeps_primary_exception_and_reports_phase(monkeypatch, caplog):
+    import torch.distributed as dist
+
+    caplog.set_level("INFO", logger="titaninfra.rl.runtime.actors")
+    failure = RuntimeError("trainer resource close failed")
+    service = _FakeTrainerService()
+
+    async def fail_close():
+        raise failure
+
+    service.close = fail_close
+    actor = TrainerActor(service)
+    actor._owns_process_group = True
+    monkeypatch.setattr(dist, "is_initialized", lambda: pytest.fail("service failure must precede PG inspection"))
+    with pytest.raises(RuntimeError) as caught:
+        _run(_call(actor, "close"))
+    assert caught.value is failure
+    assert "outcome=error pg_owned=True" in caplog.text
+    assert "pg_destroy_s=not_attempted" in caplog.text
 
 
 # ---------------------------------------------------------------------------
@@ -1275,6 +1327,9 @@ def test_generator_actor_start_spawns_once_and_waits_for_readiness(process_group
     assert all(url == "http://127.0.0.1:18090/weight_info" for url in probe.urls)
     # The service's version-0 born evidence commits only after the process is ready.
     assert service.start_calls == 1
+    assert _run(_call(actor, "health")) == {
+        "actor_pid": os.getpid(), "server_pid": process.pid, "server_exit": None,
+    }
 
 
 def test_generator_actor_start_raises_when_server_never_becomes_ready(process_groups):
@@ -1357,6 +1412,63 @@ def test_generator_actor_forwards_service_exceptions_unchanged(process_groups):
     with pytest.raises(RuntimeError) as exc_info:
         _run(_call(actor, "generate", "req-1", [1]))
     assert exc_info.value is failure
+
+
+def test_policy_failure_roundtrips_through_generator_and_rollout_actor_replies(process_groups):
+    from titaninfra.rl.services.generator_pool import GeneratorPool
+    from titaninfra.rl.services.rollout_router import RolloutGroupRouter
+
+    async def exercise():
+        reason = "generation weight-version drift: request r used policy 1, expected 0"
+        service = _FakeGeneratorService(fail=("generate",), exception=RolloutPolicyError(reason))
+        generator, _, _ = _make_generator(service, groups=process_groups)
+
+        class ActorWire:
+            def flatten(self, dimension):
+                assert dimension == "rank"
+                return self
+
+            def slice(self, *, rank):
+                assert rank == 0
+                return self
+
+            @staticmethod
+            async def roundtrip(actor, method, *args, **kwargs):
+                result = await _call(actor, method, *args, **kwargs)
+                assert result == RolloutPolicyFailure(reason)
+                return pickle.loads(pickle.dumps(result))
+
+            @property
+            def generate(self):
+                async def call_one(*args, **kwargs):
+                    return await self.roundtrip(generator, "generate", *args, **kwargs)
+
+                return SimpleNamespace(call_one=call_one)
+
+            @property
+            def run_group(self):
+                async def call_one(*args, **kwargs):
+                    return await self.roundtrip(rollout, "run_group", *args, **kwargs)
+
+                return SimpleNamespace(call_one=call_one)
+
+        wire = ActorWire()
+        pool = GeneratorPool.from_actors(wire)
+
+        async def run_group(sample, group_id, group_size, policy_version):
+            try:
+                return await pool.generate("r", (1,))
+            finally:
+                pool.release_session("r")
+
+        rollout = RolloutWorkerActor(SimpleNamespace(run_group=run_group))
+        router = RolloutGroupRouter.from_actor(wire, 1)
+        with pytest.raises(RolloutPolicyError, match="request r used policy 1, expected 0"):
+            await router.run_group(object(), "g1-0", 1, 0)
+        assert router.active_groups == ()
+        assert pool.active_session_leases == ()
+
+    _run(exercise())
 
 
 def test_generator_actor_delegates_commit_seam_verbatim(process_groups):
@@ -1890,6 +2002,41 @@ def test_trainer_actor_builds_its_service_from_a_factory_per_actor():
     assert service.close_calls == 2  # the shared fake records both actors
 
 
+def test_parallel_workers_stagger_session_leases(monkeypatch):
+    from types import SimpleNamespace
+
+    import monarch.actor
+
+    from examples.rl.inkling2_mini_grpo import build_config
+
+    handles = [_FakeGeneratorHandle() for _ in range(8)]
+    workers = []
+    for rank in range(4):
+        monkeypatch.setattr(monarch.actor, "current_rank", lambda rank=rank: SimpleNamespace(rank=rank))
+        factory = _RecordingRolloutFactory(_FakeRolloutService())
+        factory.config = build_config()
+        RolloutWorkerActor(factory, generator=handles)
+        workers.append(factory.received_generator)
+
+    async def exercise():
+        for step in range(2):
+            for rank, worker in enumerate(workers):
+                for sibling in range(4):
+                    session = f"g{step + 1}-{rank}-{sibling}"
+                    await worker.generate(session + "-turn-0", (7,))
+                    await worker.generate(session + "-turn-1", (8,))
+                    worker.release_session(session)
+                assert not worker.active_session_leases
+            # Every physical replica gets two sessions of two turns in each wave.
+            for handle in handles:
+                calls = handle.generate.calls
+                assert len(calls) == (step + 1) * 4
+                for a, b in zip(calls[::2], calls[1::2], strict=True):
+                    assert a[0][0].removesuffix("-turn-0") == b[0][0].removesuffix("-turn-1")
+
+    _run(exercise())
+
+
 def test_rollout_actor_builds_its_service_from_a_factory_with_generator_handle():
     service = _FakeRolloutService(result="group")
     factory = _RecordingRolloutFactory(service)
@@ -2056,3 +2203,17 @@ def test_real_vllm_server_process_remote_case():
       ignored, escalates to kill, leaving no server process behind.
     """
     raise AssertionError("reserved remote case must be implemented and run on the node")
+
+
+def test_one_global_worker_shares_generation_capacity_across_replicas():
+    from types import SimpleNamespace
+
+    handles = [_FakeGeneratorHandle() for _ in range(3)]
+    factory = _RecordingRolloutFactory(_FakeRolloutService())
+    factory.config = SimpleNamespace(
+        resources=SimpleNamespace(rollout_workers=1, global_rollout_pool=True, max_concurrent_rollouts=7)
+    )
+    RolloutWorkerActor(factory, generator=handles)
+    pool = factory.received_generator._pool
+    assert pool.num_generators == 3
+    assert pool._max_inflight == 7 and pool._replica_limit == 3

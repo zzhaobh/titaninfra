@@ -434,8 +434,10 @@ class _FakeEngineBase:
         self.precision = SimpleNamespace(dtype="float32", param_dtype="float32", reduce_dtype="float32")
         self.config = SimpleNamespace(
             parallelism=SimpleNamespace(
-                fsdp_enable_cpu_offloading=False,
-                fsdp_reshard_after_forward="default",
+                storage_sharding=SimpleNamespace(
+                    enable_cpu_offloading=False,
+                    reshard_after_forward="default",
+                ),
             )
         )
         self.device = torch.device("cpu")
@@ -518,7 +520,9 @@ def test_value_head_fsdp_config_mirrors_the_decoder_policy():
         dtype="float32", param_dtype="bfloat16", reduce_dtype="float32"
     )
     parallelism = SimpleNamespace(
-        fsdp_enable_cpu_offloading=False, fsdp_reshard_after_forward="default"
+        storage_sharding=SimpleNamespace(
+            enable_cpu_offloading=False, reshard_after_forward="default"
+        )
     )
     config = _value_head_fsdp_config(
         parallelism_context=_MeshContext(), precision=precision, parallelism=parallelism
@@ -538,7 +542,9 @@ def test_value_head_fsdp_config_mirrors_the_decoder_policy():
         parallelism_context=_MeshContext(),
         precision=precision,
         parallelism=SimpleNamespace(
-            fsdp_enable_cpu_offloading=True, fsdp_reshard_after_forward="default"
+            storage_sharding=SimpleNamespace(
+                enable_cpu_offloading=True, reshard_after_forward="default"
+            )
         ),
     )
     assert isinstance(offloaded["offload_policy"], CPUOffloadPolicy)
@@ -859,7 +865,8 @@ def test_engine_module_wires_the_real_fsdp_helpers():
         if isinstance(node, ast.Constant) and isinstance(node.value, str)
     }
     assert "reshard_after_forward" in string_constants
-    assert "fsdp_enable_cpu_offloading" in names
+    assert "storage_sharding" in names
+    assert "enable_cpu_offloading" in names
 
 
 # ---------------------------------------------------------------------------
@@ -1423,7 +1430,7 @@ def test_three_turn_artifact_chain_flows_from_bridge_to_packing_to_engine():
         dp_degree=1,
         pad_id=0,
         temperature=1.0,
-        register_rdma_microbatch=None,
+        num_topk_logprobs=0, replays_kept_sets=False,
     )
     microbatch = batcher._pack_training_samples([sample])
     container = microbatch.model_kwargs["routed_experts"]

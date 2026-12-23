@@ -135,6 +135,69 @@ class DiagnosticsConfig(BaseModel):
     weight_ulp_sample_size: int = Field(default=1024, strict=True, ge=1)
     """Deterministic per-tensor sample budget for served-weight ULP metrics."""
     parity: RolloutParityConfig = Field(default_factory=RolloutParityConfig)
+    inkling2_forward_probe: bool = Field(
+        default=False,
+        strict=True,
+        exclude_if=lambda enabled: not enabled,
+        description=(
+            "Optional deterministic Mini GRPO + MTP diagnostic, off by default. For the first microbatch "
+            "of each update hash input and Flex mask tensors, first-layer R3 routes and scores, and up to "
+            "128 hidden rows per stage through layer 4. Uses pinned host copies and stream synchronization. "
+            "Sampled hidden digests locate divergence but cannot establish full-tensor equality."
+        ),
+    )
+    inkling2_router_probe: bool = Field(
+        default=False,
+        strict=True,
+        exclude_if=lambda enabled: not enabled,
+        description=(
+            "Optional first-layer Mini MoE diagnostics. Requires inkling2_forward_probe. "
+            "In the first microbatch of each update, copy complete layer-0 attention and router inputs, "
+            "gate weights, logits and scores for hashing on the host. Compare valid rows and padding "
+            "separately. Pinned host memory and copy time grow with the local packed token count."
+        ),
+    )
+    inkling2_mix_probe: bool = Field(
+        default=False,
+        strict=True,
+        exclude_if=lambda enabled: not enabled,
+        description=(
+            "Optional deterministic Mini layer-0 block-mix diagnostics. Requires inkling2_router_probe. "
+            "Hash the first microbatch's full residual input, short convolution and mixture operands "
+            "before the FFN norm. This adds pinned host copies proportional to tokens times hidden size. "
+            "Use only for paired replay diagnosis. Leave false for throughput measurements."
+        ),
+    )
+    inkling2_mtp_loss_probe: bool = Field(
+        default=False,
+        strict=True,
+        exclude_if=lambda enabled: not enabled,
+        description=(
+            "Independently recompute DSpark cross entropy with chunked FP64 logsumexp for acceptance tests. "
+            "Requires Mini RL draft training. Adds synchronization and two reductions per update. "
+            "The normal mtp/loss curve is automatic and does not use this probe."
+        ),
+    )
+    inkling2_muon_expert_probe: bool = Field(
+        default=False,
+        strict=True,
+        exclude_if=lambda enabled: not enabled,
+        description=(
+            "Optional layer-0 local W13/W2 Muon update stage digests for deterministic Mini GRPO with MTP, "
+            "R3 and inkling2_forward_probe. Requires BF16 Newton-Schulz without gather mode. "
+            "Device-to-host copies add diagnostic overhead. Leave disabled for performance measurements."
+        ),
+    )
+    packed_extent_shadow: bool = Field(
+        default=False,
+        strict=True,
+        exclude_if=lambda enabled: not enabled,
+        description=(
+            "Default false. Observe host GRPO padding widths without TIS (TP/CP/PP=1). "
+            "DP rank zero scans the full packed grid on a background thread. This costs host CPU "
+            "and can temporarily retain one batch. Training tensors and sequence widths are unchanged."
+        ),
+    )
     logprob_ulp: bool = Field(default=False, strict=True)
     """Recompute per-token logprobs from existing logits for ULP diagnostics."""
     record_gae_evidence: bool = Field(default=False, strict=True)
@@ -154,7 +217,13 @@ class DiagnosticsConfig(BaseModel):
     @model_serializer(mode="wrap")
     def _serialize(self, handler):
         data = handler(self)
-        for key in TRAIN_OPTIONS | {"resources", "block_metrics", "rollout_parquet", "rollout_parquet_queue_size"}:
+        for key in TRAIN_OPTIONS | {
+            "resources",
+            "block_metrics",
+            "rollout_parquet",
+            "rollout_parquet_queue_size",
+            "rollout_parquet_prompt_mode",
+        }:
             if key not in self.model_fields_set:
                 data.pop(key, None)
         return data

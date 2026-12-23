@@ -94,6 +94,25 @@ def _compute_layer_load_metrics(
     )
 
 
+def route_assignment_metrics(counts: torch.Tensor, *, valid_tokens: int, top_k: int) -> dict[str, float | int | None]:
+    """Summarize one visit using the same valid-token and assignment denominator."""
+    assignments = valid_tokens * top_k
+    if counts.ndim != 1 or counts.numel() < 2 or valid_tokens < 0 or not 0 < top_k <= counts.numel():
+        raise ValueError("invalid expert assignment dimensions")
+    if int(counts.sum()) != assignments or (counts < 0).any():
+        raise ValueError("expert assignment counts do not match valid_tokens * top_k")
+    health = _compute_layer_load_metrics([counts.double()], counts.numel())
+    probabilities = counts[counts > 0].double() / assignments if assignments else None
+    return {
+        "expert_load_cv": health.expert_load_cv if health is not None else None,
+        "dead_expert_ratio": health.dead_expert_ratio if health is not None else None,
+        "zero_assignment_experts": int((counts == 0).sum()) if assignments else None,
+        "routing_entropy_nats": float(-(probabilities * probabilities.log()).sum())
+        if probabilities is not None
+        else None,
+    }
+
+
 def _find_moe_layers(model_parts: list[nn.Module]) -> list[nn.Module]:
     """Collect MoE submodules from moe_enabled transformer blocks."""
     moe_layers: list[nn.Module] = []
@@ -109,6 +128,7 @@ def _try_wandb_histogram(values: torch.Tensor):
     """Return a wandb.Histogram, or None when WandB is unavailable."""
     try:
         import wandb
+
         return wandb.Histogram(values.cpu().numpy())
     except Exception:
         return None
@@ -130,7 +150,18 @@ class MoEHealthPlugin:
         ep_reduce_interval: int = 0,
         parallel_dims: Any = None,
     ) -> None:
-        self._moe_layers = _find_moe_layers(model_parts)
+        self._inkling = None
+        if len(model_parts) == 1 and hasattr(model_parts[0], "loop"):
+            from titaninfra.models.inkling2_loop.model import Inkling2Mini
+            from titaninfra.monitoring.inkling_route_health import InklingRouteHealth
+
+            if isinstance(model_parts[0], Inkling2Mini):
+                if any(getattr(parallel_dims, f"{axis}_enabled", False) for axis in ("tp", "cp", "pp")):
+                    raise ValueError("Inkling route health requires TP1, CP1 and PP1")
+                if ep_reduce_interval > 0:
+                    logger.warning("Inkling per-pass route health is rank-local; ep_reduce_interval is not applied")
+                self._inkling = InklingRouteHealth(model_parts[0])
+        self._moe_layers = [] if self._inkling is not None else _find_moe_layers(model_parts)
         self._has_ac = has_ac
         self._counters: list[torch.Tensor] = []
         self._hooks: list[torch.utils.hooks.RemovableHook] = []
@@ -143,7 +174,7 @@ class MoEHealthPlugin:
         self._ep_reduce_interval = ep_reduce_interval
         self._loss_pg = None
         self._rank = 0
-        if ep_reduce_interval > 0 and parallel_dims is not None:
+        if self._inkling is None and ep_reduce_interval > 0 and parallel_dims is not None:
             loss_mesh = parallel_dims.get_optional_mesh("loss")
             if loss_mesh is not None:
                 self._loss_pg = loss_mesh.get_group()
@@ -163,8 +194,7 @@ class MoEHealthPlugin:
         if self._moe_layers:
             ep_info = f", ep_reduce_interval={ep_reduce_interval}" if self._loss_pg else ""
             logger.info(
-                f"MoEHealthPlugin: 监控 {len(self._moe_layers)} 个 MoE 层, "
-                f"dead_window={dead_window_size}{ep_info}"
+                f"MoEHealthPlugin: 监控 {len(self._moe_layers)} 个 MoE 层, dead_window={dead_window_size}{ep_info}"
             )
 
     def _make_router_hook(self, counter: torch.Tensor):
@@ -176,9 +206,7 @@ class MoEHealthPlugin:
             # relying on the optimizer-owned buffer.
             topk_expert_ids_BLK = output[1]
             scores_BLE = output[2]
-            routing_map_BLE = torch.zeros_like(scores_BLE, dtype=torch.bool).scatter_(
-                -1, topk_expert_ids_BLK, True
-            )
+            routing_map_BLE = torch.zeros_like(scores_BLE, dtype=torch.bool).scatter_(-1, topk_expert_ids_BLK, True)
             reduce_dims = tuple(range(routing_map_BLE.ndim - 1))
             num_tokens_per_expert = routing_map_BLE.sum(dim=reduce_dims).detach().float()
             if hasattr(num_tokens_per_expert, "to_local"):
@@ -189,7 +217,7 @@ class MoEHealthPlugin:
 
     @property
     def has_moe(self) -> bool:
-        return len(self._moe_layers) > 0
+        return self._inkling is not None or bool(self._moe_layers)
 
     def _maybe_reduce_global(self, step: int) -> dict[str, Any]:
         """Periodically reduce expert counts and compute rank-0 global metrics."""
@@ -253,6 +281,8 @@ class MoEHealthPlugin:
         return all_counts
 
     def collect(self, step: int, trainer: Any) -> dict[str, Any]:  # noqa: ARG002
+        if self._inkling is not None:
+            return self._inkling.collect()
         if not self._moe_layers:
             return {}
 
@@ -286,6 +316,8 @@ class MoEHealthPlugin:
 
     def remove_hooks(self) -> None:
         """Remove all registered forward hooks."""
+        if self._inkling is not None:
+            self._inkling.remove_hooks()
         for hook in self._hooks:
             hook.remove()
         self._hooks.clear()

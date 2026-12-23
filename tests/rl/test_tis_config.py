@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import pytest
 from pydantic import ValidationError
 
-from tests.rl.test_actor_critic_service import _config, _gae_algorithm, _model, _ppo_algorithm
+from tests.rl.actor_critic_fixtures import _config, _gae_algorithm, _model, _ppo_algorithm
 from titaninfra.rl import GRPOConfig, TISConfig
 from titaninfra.rl.services.trainer import _select_engine_base
 
@@ -66,9 +66,14 @@ def test_tis_with_expert_replay(tis):
 def test_incompatible_arms():
     with pytest.raises(ValidationError, match="algorithm.advantage_estimator"):
         _config(algorithm=_gae_algorithm(tis={}))
+    replay = _ppo_algorithm(tis={}, expert_replay={"enabled": True})
+    automatic = _config(algorithm=replay)
+    assert automatic.generator.enable_prefix_caching
+    disabled = automatic.generator.model_copy(update={"enable_prefix_caching": False})
     with pytest.raises(ValidationError, match="enable_prefix_caching"):
-        _config(algorithm=_ppo_algorithm(tis={}, expert_replay={"enabled": True}))
+        _config(algorithm=replay, generator=disabled)
     cfg = _config(algorithm=_ppo_algorithm(tis={}))
+    assert cfg.algorithm.expert_replay.enabled
     with pytest.raises(ValueError, match="mtp_layers"):
         _select_engine_base(cfg, SimpleNamespace(mtp_layers=[object()]))
 
