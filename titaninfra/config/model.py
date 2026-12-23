@@ -31,20 +31,26 @@ Required algorithm fields are dtype, param_dtype, attn_backend,
 attn_mask_type, ac_mode, and compile. Parallel degrees default to non-enabled
 except dp_shard=-1 for automatic FSDP sharding."""
 
-    name: str = Field(..., description="模型注册名 'family/flavor'，如 'kimi_k2_7/Kimi-VL-A3B'")
+    name: str = Field(
+        ...,
+        description="Registered model name in 'family/flavor' form, such as 'kimi_k2_7/Kimi-VL-A3B'.",
+    )
 
-    dp_shard: int = Field(default=-1, description="FSDP sharding 度，-1 表示自动（全量 sharding）")
-    dp_replicate: int = Field(default=1, description="HSDP/DDP 复制度，通常为 1")
+    dp_shard: int = Field(
+        default=-1,
+        description="FSDP shard count. Use -1 to shard across all available data-parallel ranks.",
+    )
+    dp_replicate: int = Field(default=1, description="HSDP or DDP replication degree, usually 1.")
 
-    tp: int = Field(default=1, ge=1, description="Tensor parallelism 度")
-    pp: int = Field(default=1, ge=1, description="Pipeline parallelism 度")
-    cp: int = Field(default=1, ge=1, description="Context parallelism 度（长序列）")
-    ep: int = Field(default=1, ge=1, description="Expert parallelism 度（MoE 模型）")
+    tp: int = Field(default=1, ge=1, description="Tensor parallelism degree.")
+    pp: int = Field(default=1, ge=1, description="Pipeline parallelism degree.")
+    cp: int = Field(default=1, ge=1, description="Context parallelism degree for long sequences.")
+    ep: int = Field(default=1, ge=1, description="Expert parallelism degree for MoE models.")
     ep_backend: Literal["standard", "deepep", "hybridep"] = Field(
         default="standard",
         description=(
-            "Expert parallelism 通信后端。deepep/hybridep 需要 H100+ GPU 和安装 DeepEP 库，"
-            "且要求模型 hidden size 是 256 的倍数；gpt_oss（hidden_size=2880）只能使用 standard"
+            "Expert communication backend. deepep and hybridep require DeepEP, an H100 or newer GPU and a "
+            "hidden size divisible by 256. Use standard for gpt_oss with hidden size 2880."
         ),
     )
 
@@ -53,20 +59,17 @@ except dp_shard=-1 for automatic FSDP sharding."""
     fsdp_reshard_after_forward: Literal["default", "always", "never"] = Field(
         default="default",
         description=(
-            "FSDP reshard 策略，控制 forward 后参数行为。\n"
-            "- 'default': 智能默认（推荐）\n"
-            "- 'always': 总是 reshard，最省显存但通信多\n"
-            "- 'never': 从不 reshard，显存占用高但通信少"
+            "Control FSDP parameter sharding after the forward pass. 'default' uses the framework policy. "
+            "'always' saves memory at the cost of more communication. 'never' keeps full parameters to reduce "
+            "communication."
         ),
     )
     fsdp_explicit_prefetch: bool = Field(
         default=False,
         description=(
-            "启用 FSDP2 显式 fwd/bwd prefetch 链（set_modules_to_forward/backward_prefetch）。\n"
-            "默认 False（用 FSDP2 隐式预取）。开启后在 deepseek_v3 的 apply_fsdp 末尾按层链式 prefetch，\n"
-            "治 host-bound（CPU launch 跟不上致隐式预取来不及）+ 提升 compute-comm overlap。\n"
-            "代价：多持有 1 层完整参数，显存峰值升。仅 ep_degree>1 + pp=1 生效。\n"
-            "设计：docs/superpowers/specs/2026-06-30-fsdp2-fwd-bwd-overlap-design.md §3.1"
+            "Chain forward and backward FSDP2 prefetches in deepseek_v3 when ep > 1 and pp = 1. This overlaps "
+            "communication with computation when host launches lag, at the cost of holding one additional layer "
+            "of full parameters. False uses implicit prefetching."
         ),
     )
 
@@ -75,10 +78,8 @@ except dp_shard=-1 for automatic FSDP sharding."""
     pipeline_parallel_schedule: str = Field(
         default="1F1B",
         description=(
-            "Pipeline 并行调度策略。\n"
-            "- '1F1B': 标准 1F1B 调度\n"
-            "- 'dualpipev': DualPipeV（支持 EP + PP 重叠，需要 pp>1, ep>1）\n"
-            "- 'Interleaved1F1B': 交错 1F1B（需要虚拟流水线）"
+            "Pipeline schedule. Use '1F1B' for standard execution, 'dualpipev' to overlap pipeline and expert "
+            "parallelism with pp > 1 and ep > 1, or 'Interleaved1F1B' for virtual pipeline stages."
         ),
     )
     # ============================================================
@@ -86,10 +87,8 @@ except dp_shard=-1 for automatic FSDP sharding."""
     context_parallel_load_balancer: Literal["headtail", "ptrr"] | None = Field(
         default="ptrr",
         description=(
-            "CP 负载均衡器类型。\n"
-            "- 'headtail': 适用于 SDPA\n"
-            "- 'ptrr': 适用于 FlexInnerAttention（推荐）\n"
-            "- None: 禁用负载均衡"
+            "Context parallelism load balancer. Use 'headtail' for SDPA, 'ptrr' for FlexInnerAttention or None "
+            "to disable balancing."
         ),
     )
 
@@ -98,8 +97,7 @@ except dp_shard=-1 for automatic FSDP sharding."""
     enable_async_tensor_parallel: bool = Field(
         default=False,
         description=(
-            "是否启用异步 TP。\n"
-            "注意：必须同时启用 compile=True"
+            "Enable asynchronous tensor parallelism. Requires compile=True."
         ),
     )
 
@@ -109,21 +107,18 @@ except dp_shard=-1 for automatic FSDP sharding."""
     dtype: Literal["bf16", "fp16", "fp32", "mxfp8"] = Field(
         ...,
         description=(
-            "计算精度 / 量化模式轴（不是参数存储精度！）。决定 fwd/bwd 计算 dtype 以及"
-            "是否启用 MXFP8 量化（use_mxfp8）。mxfp8 的计算基底仍是 bf16。"
-            "参数 master 存储精度由 param_dtype 控制；二者解耦——标准混合精度是 "
-            "dtype=bf16 + param_dtype=fp32。mxfp8 需要 Hopper+ GPU。"
+            "Forward and backward compute precision and quantization mode. 'mxfp8' uses a BF16 compute base and "
+            "requires Hopper or newer hardware. Set param_dtype separately for master weights. Standard mixed "
+            "precision pairs dtype='bf16' with param_dtype='fp32'."
         ),
     )
     param_dtype: Literal["fp32", "bf16"] = Field(
         ...,
         description=(
-            "参数 / master weight 存储精度（optimizer 更新落点）。\n"
-            "- fp32（默认，标准混合精度）：master 存 fp32，FSDP2 前向反向 cast 到 dtype"
-            " 计算。对齐 Megatron --bf16 / DeepSeek-V3。sub-ULP 的小更新能在 fp32 上累加。\n"
-            "- bf16（纯低精度训练）：无 fp32 master copy。warmup 期 lr~1e-6 ≪ bf16 "
-            "ULP(~1e-4) → weight+=update 被 round 掉 → 权重学不动、loss plateau。"
-            "仅 SFT / 短训可接受，长训预训练务必用 fp32。"
+            "Storage precision of the master weights updated by the optimizer. The default 'fp32' lets small "
+            "updates accumulate while FSDP2 casts weights to the compute dtype. With 'bf16' there is no FP32 "
+            "copy, so rounding can erase small warmup updates and stall training. Prefer FP32 for long "
+            "pretraining runs."
         ),
     )
     ac_mode: Literal["none", "selective", "full", "memory_budget"] = Field(
@@ -149,47 +144,43 @@ except dp_shard=-1 for automatic FSDP sharding."""
         ge=0.0,
         le=1.0,
         description=(
-            "Activation checkpointing 内存预算系数（仅当 ac_mode='memory_budget' 时生效）。\n"
-            "- 0.0: 最省显存（接近 full 模式，重计算最多）\n"
-            "- 1.0: 最快（接近 selective 模式，显存占用最高）\n"
-            "- 0.5: 默认平衡点\n"
-            "注意：需要同时启用 compile=True，因为该模式依赖 torch.compile 的分区器"
+            "Activation checkpointing budget for ac_mode='memory_budget'. Zero minimizes memory through "
+            "recomputation, one favors speed and 0.5 balances both. Requires compile=True for the graph "
+            "partitioner."
         ),
     )
-    compile: bool = Field(..., description="是否启用 torch.compile")
-    cpu_offload: bool = Field(default=False, description="是否将 optimizer states offload 到 CPU")
+    compile: bool = Field(..., description="Enable torch.compile.")
+    cpu_offload: bool = Field(default=False, description="Offload optimizer states to the CPU.")
 
     kernel_impls: list[str] = Field(
         default_factory=list,
         description=(
-            "启用自定义 kernel 的算子名 list（registry 注册后填，如 ['hc_pre','hc_post']）。\n"
-            "空 list（默认）= 全部走 pytorch 参考实现，保持灵活性。list 里的算子名才被\n"
-            "模块化替换为 Triton / Helion / torch.compile kernel；titaninfra 负责替换控制\n"
-            "（见 titaninfra/kernels/）。算子名必须已在 registry 注册（拼错会 fail-loud）；\n"
-            "硬件算力不足时自动回退 pytorch。tilelang 已弃用（2026-07）。\n"
-            "设计文档：docs/tilelang_kernel_library_research.md"
+            "Registered operations to replace with custom kernels, for example ['hc_pre', 'hc_post']. An empty "
+            "list keeps the PyTorch reference implementations. Unknown names raise an error. Unsupported "
+            "hardware falls back to PyTorch."
         ),
     )
 
     attn_backend: Literal["flex", "varlen"] = Field(
         ...,
         description=(
-            "Attention 计算后端。\n"
-            "- flex: Flex Attention（支持 packing + block_causal + Context Parallel）\n"
-            "- varlen: 变长注意力（Kimi K3 的 KDA 层等场景必需；gpt_oss 可选，"
-            "但训练时 sinks 梯度需要 FA4 硬件或 torch nightly 20261125+）"
+            "Attention backend. 'flex' supports packing, block_causal masks and context parallelism. 'varlen' "
+            "handles variable lengths and is required for Kimi K3 KDA layers. Training gpt_oss with varlen and "
+            "attention sink gradients requires FA4 hardware or a PyTorch nightly from 2026-11-25 or later."
         ),
     )
     attn_mask_type: Literal["causal", "block_causal"] = Field(
         ...,
         description=(
-            "Attention 掩码类型。\n"
-            "- causal: 标准 causal mask（每个 token 只能 attend to 之前 tokens）\n"
-            "- block_causal: 块级 causal mask（支持 packing，每个文档内部 causal，文档间隔离）"
+            "Use 'causal' to attend within the prefix or 'block_causal' to isolate packed documents and apply "
+            "causal attention inside each document."
         ),
     )
 
-    freeze_expert_bias: bool = Field(default=False, description="保留已加载的专家选择偏置，禁用优化器偏置更新")
+    freeze_expert_bias: bool = Field(
+        default=False,
+        description="Keep the loaded expert selection bias fixed during optimizer updates.",
+    )
     freeze_router: bool = Field(
         default=False, strict=True, exclude_if=lambda value: not value,
         description=(
@@ -201,23 +192,18 @@ except dp_shard=-1 for automatic FSDP sharding."""
         default=None,
         ge=0,
         description=(
-            "覆盖家族声明的 expert_bias 更新步长 γ（仅当家族已声明 bias 均衡）。\n"
-            "均衡算法由 model spec 的 MoEBalanceSpec 决定，此处仅调数值。\n"
-            "家族未声明 bias 时此值被忽略并 warn-loud。\n"
-            "- None: 使用家族声明的默认值\n"
-            "- 1e-3 ~ 1e-2: 推荐范围\n"
-            "注意：仅对已声明 bias 均衡的 MoE 家族有效"
+            "Override the expert bias update step size for a family with bias balancing. MoEBalanceSpec selects "
+            "the algorithm. None uses the family default. Typical values range from 1e-3 to 1e-2. Families "
+            "without bias balancing ignore this setting and issue a warning."
         ),
     )
     moe_top_k: int | None = Field(
         default=None,
         ge=1,
         description=(
-            "MoE 每个 token 选择的专家数量。\n"
-            "- None: 使用模型默认值（通常为 2 或 8）\n"
-            "- 1: 每个 token 只选择 1 个专家（分布最不均匀）\n"
-            "- 2~8: 推荐，分布更均衡\n"
-            "注意：仅对 MoE 模型有效，dense 模型会忽略此配置"
+            "Number of experts selected per token. None uses the model default, typically 2 or 8. Selecting one "
+            "expert concentrates routing. Values from 2 to 8 typically spread the load more evenly. Dense "
+            "models ignore this option."
         ),
     )
 
@@ -225,12 +211,10 @@ except dp_shard=-1 for automatic FSDP sharding."""
         default=None,
         ge=0,
         description=(
-            "覆盖家族声明的 aux-loss 权重 α（仅当家族已声明 aux 均衡）。\n"
-            "sequence/global 作用域由 MoEBalanceSpec.aux_scope 决定。\n"
-            "家族未声明 aux 时此值被忽略并 warn-loud。\n"
-            "- None: 使用家族声明的默认值\n"
-            "- 1e-4 ~ 1e-2: 推荐范围\n"
-            "可与 expert_bias（moe_load_balance_coeff）耦合（DeepSeek V3/V4 方案）。"
+            "Override the auxiliary loss weight from the model family. MoEBalanceSpec.aux_scope selects "
+            "sequence or global scope. None uses the family default. Typical weights range from 1e-4 to 1e-2. "
+            "Can be combined with moe_load_balance_coeff. Families without auxiliary balancing ignore this "
+            "setting and issue a warning."
         ),
     )
 
@@ -238,40 +222,36 @@ except dp_shard=-1 for automatic FSDP sharding."""
         default=None,
         gt=0,
         description=(
-            "LoRA 秩（启用 PEFT 时必填）。\n"
-            "- None: 不启用 LoRA（默认，全量训练）\n"
-            "- >0: 启用 LoRA，冻结 base 权重，只训练 adapter\n"
-            "GroupedLinear 要求 rank % 8 == 0。\n"
-            "启用后必须提供 initial_load_path 或 initial_load_in_hf 作为 base 权重来源。"
+            "Set a positive rank to freeze base weights and train LoRA adapters. None enables full training. "
+            "GroupedLinear requires a multiple of 8. Provide a base checkpoint for the frozen weights."
         ),
     )
     lora_alpha: float = Field(
         default=16.0,
-        description="LoRA 缩放因子，输出乘 alpha/rank。常用值 16~64。",
+        description=(
+            "LoRA scaling numerator. The adapter output is multiplied by lora_alpha / lora_rank. Typical values "
+            "range from 16 to 64."
+        ),
     )
     lora_target_modules: list[str] | None = Field(
         default=None,
         description=(
-            "LoRA 目标模块（FQN 后缀匹配，非 glob）。\n"
-            "- None: 所有支持的 projection（默认）\n"
-            "- 示例: ['wqkv', 'wo', 'w13', 'w2']（attention + MoE experts）\n"
-            "注意: 空 list [] 表示不匹配任何层（通常无意义）。"
+            "LoRA targets matched by fully qualified name suffix. None selects all supported projections and an "
+            "empty list selects none. For attention and MoE experts, try ['wqkv', 'wo', 'w13', 'w2']."
         ),
     )
     lora_trainable_modules: list[str] = Field(
         default_factory=list,
         description=(
-            "保持全量可训练的模块路径（config 路径匹配）。\n"
-            "这些模块下的所有 config 保持全量可训练，不做 Frozen。\n"
-            "示例: ['vision_encoder']（VLM 场景视觉塔全量训练 + 语言塔 LoRA）。"
+            "Module configuration paths to keep fully trainable with LoRA. For example, ['vision_encoder'] "
+            "trains the entire vision tower while applying adapters to the language model."
         ),
     )
     lora_expert_adapter_layout: Literal["per_expert", "shared_outer"] = Field(
         default="per_expert",
         description=(
-            "MoE routed expert 的 LoRA adapter 布局。\n"
-            "- per_expert: 每个 expert 独立的 A/B 因子（默认）\n"
-            "- shared_outer: 共享模型维侧的因子（w13 的 A、w2 的 B），EP 上 replicate"
+            "Adapter layout for routed MoE experts. 'per_expert' gives each expert its own A and B factors. "
+            "'shared_outer' replicates the model-side factors across EP ranks, sharing A for w13 and B for w2."
         ),
     )
 

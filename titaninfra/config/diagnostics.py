@@ -52,83 +52,87 @@ class DiagnosticsConfig(BaseModel):
     enable_sv_entropy_monitor: bool = Field(
         default=False,
         description=(
-            "启用奇异值熵监控。\n"
-            "低频采样 Muon 管理的 2D 权重矩阵，在 CPU 上计算 SVD 熵，\n"
-            "上报 sv_entropy/ namespace 指标到 WandB。\n"
-            "熵趋近 1.0 表示权重矩阵接近正交（Muon 目标），趋近 0 表示低秩塌缩。"
+            "Sample 2D Muon weights, compute singular-value entropy on the CPU and report it under sv_entropy/ "
+            "in W&B. Values near 1 indicate a flatter spectrum. Values near 0 indicate concentration in a few "
+            "singular values."
         ),
     )
     sv_entropy_interval: int = Field(
         default=100,
         ge=1,
         description=(
-            "奇异值熵采样间隔（每 N 个训练步计算一次）。推荐 50-200。\n必须能被 log_interval 整除（否则永远不会触发）。"
+            "Training steps between singular-value entropy samples. A typical interval is 50 to 200 steps. With "
+            "the legacy logging schedule, use a multiple of log_interval."
         ),
     )
     sv_entropy_max_layers: int = Field(
         default=4,
         ge=1,
-        description="每次采样的最大层数（从 Muon 参数中随机选取），控制 CPU 开销",
+        description="Maximum number of Muon layers sampled at random per measurement. Lower this to limit CPU work.",
     )
 
     enable_moe_health_monitor: bool = Field(
         default=False,
         description=(
-            "启用 MoE 专家负载健康度监控。\n"
-            "开启后通过 forward hook 采集每层 tokens_per_expert 分布，\n"
-            "上报 moe/ namespace 指标到 WandB（负载 CV、死 expert 比例等）。\n"
-            "开销极低（每层每步 ~0.5μs），但默认关闭以避免非 MoE 模型的无效 hook。"
+            "Collect per-layer token counts with forward hooks and report load variation and the fraction of "
+            "inactive experts under moe/ in W&B. Disabled by default to avoid unnecessary hooks on dense "
+            "models."
         ),
     )
     moe_health_ep_reduce_interval: int = Field(
         default=0,
         ge=0,
         description=(
-            "EP 全局统计频率（每 N 个训练步 reduce 一次到 rank-0 计算全局指标）。\n"
-            "必须能被 log_interval 整除（否则永远不会触发）。\n"
-            "0 = 禁用全局统计（方案C local-only）。推荐 50。\n"
-            "需要 enable_moe_health_monitor=True 且 EP > 1 才生效。"
+            "Steps between expert-parallel reductions to rank 0. Zero keeps statistics local. Requires "
+            "enable_moe_health_monitor and EP greater than one. A typical interval is 50 steps. With the legacy "
+            "schedule, use a multiple of log_interval."
         ),
     )
     enable_profiling: bool = Field(
         default=False,
-        description="启用 torch.profiler 采集。生产训练关闭；开发调试打开。",
+        description="Collect torch.profiler traces for debugging. Leave disabled in production.",
     )
     profile_freq: int = Field(
         default=100,
         ge=1,
-        description="每 N 步采集一次 trace cycle（cycle = wait + warmup + active）。",
+        description="Steps per profiler cycle, including wait, warmup and active phases.",
     )
     profile_active: int = Field(
         default=2,
         ge=1,
-        description="连续采集步数。2 步可看 GAS 内 microbatch pipeline。",
+        description=(
+            "Consecutive steps to trace. Two steps can show the microbatch pipeline during gradient "
+            "accumulation."
+        ),
     )
     profile_warmup: int = Field(
         default=3,
         ge=0,
-        description="预热步数。排除 torch.compile JIT 编译噪声。",
+        description="Profiler warmup steps to exclude initial torch.compile work from traces.",
     )
     profile_skip_first: int = Field(
         default=5,
         ge=0,
-        description="跳过前 N 步。排除 NCCL init + DeepEP AllToAll startup。",
+        description="Initial steps to skip so traces exclude NCCL initialization and DeepEP all-to-all startup.",
     )
     profile_export_dir: str = Field(
         default="profile_traces",
-        description="trace 导出子目录（相对于 dump_folder）。",
+        description="Trace output directory relative to dump_folder.",
     )
     profile_memory: bool = Field(
         default=False,
-        description="启用 memory snapshot。重度 I/O，仅诊断 OOM 时使用。",
+        description="Capture memory snapshots to diagnose out-of-memory failures. This generates substantial I/O.",
     )
     profile_with_stack: bool = Field(
         default=False,
-        description="记录 Python callstack。+20% overhead，仅定位 Python 瓶颈时开。",
+        description="Record Python call stacks to locate bottlenecks. This can add about 20% overhead.",
     )
     profile_with_flops: bool = Field(
         default=True,
-        description="估算 FLOPS（GEMM + Conv）。零 overhead，可直接算 kernel 级 MFU。",
+        description=(
+            "Estimate floating-point operations for matrix multiplications and convolutions to measure kernel "
+            "utilization."
+        ),
     )
 
     metric_queue: MetricQueueConfig | None = Field(

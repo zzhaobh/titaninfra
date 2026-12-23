@@ -39,27 +39,25 @@ class MoEBiasSchedule(BaseModel):
         default=0,
         ge=0,
         description=(
-            "冷启动校准步数。0 = 不启用。\n"
-            "校准期间所有参数 lr=0（不更新），expert_bias 以加速 γ 收敛。\n"
-            "推荐：bias 冷启动用 100-200 步（γ×50 时约 20-50 步即可收敛）。"
+            "Cold-start calibration steps. Zero disables calibration. During calibration all parameter learning "
+            "rates are zero while expert bias updates use an accelerated step size. Allow 100 to 200 steps for "
+            "a cold start. A 50x multiplier may reduce this to 20 to 50 steps."
         ),
     )
     calibration_multiplier: float = Field(
         default=50.0,
         gt=0,
         description=(
-            "校准期间 γ (load_balance_coeff) 的加速倍率。\n"
-            "γ_calibration = moe_load_balance_coeff × calibration_multiplier。\n"
-            "默认 50× → γ=0.05，约 20-50 步收敛。领域迁移推荐 5-10×。"
+            "Multiplier applied to moe_load_balance_coeff during calibration. The default 50x gives 0.05 for a "
+            "base step size of 0.001. For domain adaptation, try 5x to 10x."
         ),
     )
     freeze_after: int | None = Field(
         default=None,
         ge=1,
         description=(
-            "≥ 此训练步停止更新 expert_bias（γ→0，硬截断）。1-based。\n"
-            "recipe 自行 token→step 换算（如 DeepSeek-V3 末 500B token）。\n"
-            "None = 全程更新（DCP resume 续训无需设置）。"
+            "First optimizer step at which expert bias updates stop, counting from 1. Convert token budgets to "
+            "steps in the recipe. None keeps updating throughout training, including after a DCP resume."
         ),
     )
 
@@ -105,38 +103,35 @@ class TrainConfig(BaseModel):
         ),
     )
     grain_end_policy: Literal["strict", "drop_last", "infinite", "cycle"] = Field(
-        default="strict", description="Grain 全局尾批策略：严格对齐、丢弃有限尾批、按指定步数跨轮续读或逐流循环"
+        default="strict", description=(
+            "Grain end-of-stream policy. Require exact alignment, drop a partial final batch, cycle through "
+            "epochs for a fixed step count or repeat each stream independently."
+        )
     )
     grain_max_bytes: int | None = Field(
         default=None,
         ge=0,
         description=(
-            "Grain 单个窗口可读取的原始字节上限（None/0 = 按数据自动）。\n"
-            "自动策略：含多模态流时 32 GiB，纯文本时 1 GiB。\n"
-            "这是坏行保险丝，不是内存控制器：在途窗口数由 prefetch_depth 独立限制，"
-            "预算不再按 depth 分摊，因此调整预取深度不会改变窗口上限。\n"
-            "真实训练场景内存充足，默认值偏保守；显式设置可放大窗口、减少 admission 拒绝。"
+            "Maximum raw input bytes per Grain window. None or zero selects 32 GiB for multimodal streams and 1 "
+            "GiB for text only. This limit guards against oversized records. It applies independently to each "
+            "window, so increasing prefetch_depth increases the data in flight without shrinking the window."
         ),
     )
     grain_max_pixels: int | None = Field(
         default=None,
         ge=0,
         description=(
-            "Grain 单个窗口可占用的解码像素上限（None/0 = 按数据自动）。\n"
-            "自动策略：含多模态流时 1 Gi 像素，纯文本时 64 Mi 像素。\n"
-            "与 grain_max_bytes 同为窗口级保险丝，不受 prefetch_depth 影响。"
+            "Maximum decoded pixels per Grain window. None or zero selects 1 Gi pixels for multimodal streams "
+            "and 64 Mi pixels for text only. Like grain_max_bytes, this limit is independent of prefetch_depth."
         ),
     )
     grain_device_memory_budget: int = Field(
         default=DEFAULT_DEVICE_MEMORY_BUDGET,
         ge=1,
         description=(
-            "单个 rank 本步 local batches 进入 GPU 显存的字节上限（独立于管道预算）。\n"
-            "按真实占用核算：vision patch 的 float32 字节 + token 张量字节。\n"
-            "默认 256 MiB：基于 Honey 300 行/400 图 fixture 在 seq_len=2048 的实测"
-            "（最大单条 packed 序列 6596 patch ≈ 20.3 MB；4 行 microbatch ≈ 81 MB）。\n"
-            "管道预算（grain_max_bytes / grain_max_pixels）只负责坏行保险丝，"
-            "不能承担 OOM 防护，因此两者必须分开配置。"
+            "Maximum bytes of local batches transferred to the GPU per rank and step, counting FP32 vision "
+            "patches and token tensors. The 256 MiB default is separate from the per-window byte and pixel "
+            "limits. In the Honey fixture at seq_len=2048, four rows with 6,596 patches each used about 81 MB."
         ),
     )
     logging: LoggingConfig = Field(default_factory=LoggingConfig, frozen=True)
@@ -157,8 +152,9 @@ class TrainConfig(BaseModel):
     global_batch_size: int = Field(
         ..., ge=-1,
         description=(
-            "全局批量，-1 按初始数据并行度和每卡批量自动确定。"
-            "Grain 将解析后的批量乘以 seq_len 作为每步真实输入 token 预算，恢复时沿用保存的预算。"
+            "Global batch size in rows. Use -1 to derive it from the initial data parallelism degree and local "
+            "batch size. Grain multiplies the resolved size by seq_len for the input token budget per step and "
+            "reuses the saved budget on resume."
         ),
     )
     seq_len: int = Field(
@@ -176,42 +172,36 @@ class TrainConfig(BaseModel):
     optimizer_name: Literal["AdamW", "MuonAdamW", "DistMuon"] = Field(
         ...,
         description=(
-            "优化器类型。\n"
-            "- 'AdamW': AdamW with decoupled weight decay\n"
-            "- 'MuonAdamW': 混合优化器（Muon for 2D linear params + AdamW for rest）\n"
-            "- 'DistMuon': 分布式 Muon（FlexShard 重分布 + Newton-Schulz；"
-            "K3 with TP=1, or the explicit Mini Grain text SFT candidate on HSDP 2x4 and EP4)."
+            "AdamW uses decoupled weight decay. MuonAdamW applies Muon to eligible matrices and AdamW to other "
+            "parameters. DistMuon uses FlexShard and Newton-Schulz for K3 with TP=1 or the explicit Mini Grain "
+            "text SFT configuration with HSDP 2x4 and EP4."
         ),
     )
-    lr: float = Field(..., gt=0, description="学习率（AdamW 部分，MuonAdamW 模式下用于 non-2D params）")
-    beta1: float = Field(..., ge=0, le=1, description="Adam beta1（一阶矩衰减率）")
-    beta2: float = Field(..., ge=0, le=1, description="Adam beta2（二阶矩衰减率）")
-    eps: float = Field(..., gt=0, description="Adam epsilon（数值稳定性）")
-    weight_decay: float = Field(..., ge=0, description="权重衰减")
+    lr: float = Field(
+        ..., gt=0,
+        description="Base learning rate for AdamW, including non-matrix parameters in MuonAdamW.",
+    )
+    beta1: float = Field(..., ge=0, le=1, description="Adam decay rate for the first moment.")
+    beta2: float = Field(..., ge=0, le=1, description="Adam decay rate for the second moment.")
+    eps: float = Field(..., gt=0, description="Adam denominator constant for numerical stability.")
+    weight_decay: float = Field(..., ge=0, description="Weight decay coefficient.")
     optimizer_implementation: Literal[
         "fused", "foreach", "for-loop", "fused_opt_states_bf16"
     ] = Field(
         default="fused",
         description=(
-            "优化器实现方式（仅 Adam/AdamW 部分）。\n"
-            "- 'fused': CUDA 融合实现（最快，推荐）；优化器状态精度跟随参数 dtype\n"
-            "- 'foreach': 水平融合实现（较快）\n"
-            "- 'for-loop': 默认实现（最慢）\n"
-            "- 'fused_opt_states_bf16': fp32 参数 + bf16 优化器状态（省 ~1/3 优化器显存，"
-            "DeepSeek-V3 671B 同款）。**前提：参数必须是 fp32**（即 mixed_precision，"
-            "ModelConfig.dtype 决定计算精度，参数 master copy 始终 fp32）。"
-            "若参数本身是 bf16，此选项退化为纯 bf16、无效果。"
+            "Adam or AdamW implementation. 'fused' combines CUDA operations with state precision matching the "
+            "parameters. 'foreach' batches operations across tensors. 'for-loop' iterates over tensors. "
+            "'fused_opt_states_bf16' keeps FP32 parameters and BF16 states to reduce optimizer memory by about "
+            "a third."
         ),
     )
     optimizer_state_dtype: Literal["fp32", "bf16"] = Field(
         ...,
         description=(
-            "Adam/AdamW 优化器状态(exp_avg/exp_avg_sq)存储精度。\n"
-            "- fp32（默认，标准）：动量/方差全精度。\n"
-            "- bf16：省 ~1/3 优化器显存（DeepSeek-V3 671B 同款）。**要求 "
-            "ModelConfig.param_dtype=fp32**（否则 params+states 全 bf16 = 退化纯 bf16、"
-            "无效，会被校验拒绝）。内部翻译为 optimizer_implementation='fused_opt_states_bf16'，"
-            "仅 Adam/AdamW 支持。"
+            "Storage precision for the Adam or AdamW first and second moments. 'fp32' keeps full precision. "
+            "'bf16' requires ModelConfig.param_dtype='fp32' and selects fused_opt_states_bf16, saving about a "
+            "third of optimizer memory."
         ),
     )
 
@@ -233,19 +223,22 @@ class TrainConfig(BaseModel):
 
     muon_lr: float = Field(
         default=0.02, gt=0,
-        description="Muon 学习率（2D linear params），通常比 AdamW lr 高 10-100x",
+        description=(
+            "Base learning rate for eligible 2D Muon weights. The original Muon scaling convention typically "
+            "uses 10 to 100 times the AdamW rate."
+        ),
     )
     muon_momentum: float = Field(
         default=0.95, ge=0, lt=1,
-        description="Muon 动量衰减因子（EMA beta）",
+        description="Exponential decay factor for Muon momentum.",
     )
     muon_nesterov: bool = Field(
         default=True,
-        description="Muon 是否使用 Nesterov 动量",
+        description="Use Nesterov momentum for Muon.",
     )
     muon_ns_steps: int = Field(
         default=5, ge=1, le=20,
-        description="Newton-Schulz 迭代次数（5 通常足够收敛）",
+        description="Number of Newton-Schulz iterations. Five is typically sufficient.",
     )
     dist_muon_ns_backend: Literal["titaninfra", "torchtitan"] | None = Field(
         default=None,
@@ -284,73 +277,59 @@ class TrainConfig(BaseModel):
     )
     muon_weight_decay: float = Field(
         default=0.0, ge=0,
-        description="Muon 解耦权重衰减系数",
+        description="Decoupled weight decay coefficient for Muon.",
     )
     muon_min_ndim_size: int = Field(
         default=4096, ge=1,
-        description="2D 参数最小 numel 阈值，低于此值的小矩阵使用 AdamW",
+        description="Minimum element count for an eligible 2D Muon parameter. Smaller matrices use AdamW.",
     )
     muon_include_router: bool = Field(
         default=False,
         description=(
-            "是否让 MoE router/gate 走 Muon（默认 False = 走 AdamW）。\n"
-            "- False（默认）：router gate 走 AdamW（KellerJordan 小模型经验：\n"
-            "  正交化会扰乱 softmax routing）。\n"
-            "- True：router gate 走 Muon。Moonlight（arXiv 2502.16982）实测大模型\n"
-            "  上 router 走 Muon 的 SVD-entropy 更高（更新更多样）→ 对 MoE 有益。\n"
-            "  仅在 16B+ MoE 上验证过；小模型慎开。"
+            "Use Muon for MoE router gates. The default AdamW avoids disrupting softmax routing on small "
+            "models. Moonlight (arXiv 2502.16982) reports higher singular-value entropy with Muon on large "
+            "models. Evidence is limited to MoE models with at least 16B parameters."
         ),
     )
     muon_ns_dtype: Literal["bf16", "fp32"] = Field(
         default="bf16",
         description=(
-            "Newton-Schulz 迭代的计算精度。\n"
-            "- 'bf16'（默认）：BFloat16，与 PyTorch 官方和 NVIDIA 实现一致\n"
-            "- 'fp32'：Float32，更高精度但更慢"
+            "Compute precision for Newton-Schulz iterations. The default 'bf16' matches the PyTorch and NVIDIA "
+            "implementations. 'fp32' increases precision and compute cost."
         ),
     )
     muon_scale_factor: float = Field(
         default=1.0, gt=0,
         description=(
-            "Muon 更新缩放因子，乘以 sqrt(max(m,n))。\n"
-            "- 1.0（默认）：KellerJordan 原始设定，搭配 muon_lr=0.02\n"
-            "- 0.2：Moonlight/Kimi K2 设定，可共享 AdamW 学习率"
+            "Scale the Muon update by this factor times sqrt(max(m, n)). The original setting is 1.0 with "
+            "muon_lr=0.02. Moonlight and Kimi K2 use 0.2 to allow the same base learning rate as AdamW."
         ),
     )
     muon_gather_mode: bool = Field(
         default=False,
         description=(
-            "Mini DistMuon requires True for complete matrices. FlexShard redistributes each dense matrix to "
-            "its owner and preserves whole expert projections. The following switch applies to legacy MuonAdamW.\n"
-            "是否对 2D 权重（router/attention/dense）做精确全矩阵 Newton-Schulz。\n"
-            "- False（默认）：per-shard NS（BlockMuon 近似），零行为变更。\n"
-            "- True：FSDP 维 all-gather 还原全矩阵做精确 NS，再切回。\n"
-            "  3D expert 由 skip-guard 跳过（EP 下整专家分布已精确）。\n"
-            "  额外显存峰值 <0.1%（瞬时、逐参数、不累积）。\n"
-            "  见 docs/superpowers/specs/2026-06-16-muon-gather-mode-design.md。"
+            "Mini DistMuon requires True for full logical matrices. FlexShard assigns each dense matrix to one "
+            "owner and preserves whole expert projections. In legacy MuonAdamW, True gathers 2D router, "
+            "attention and dense weights across FSDP ranks before Newton-Schulz, then reshards the result. "
+            "False uses the per-shard BlockMuon approximation. Expert parallelism already keeps complete 3D "
+            "expert projections."
         ),
     )
     muon_qk_clip_tau: float | None = Field(
         default=None, gt=0,
         description=(
-            "QK-Clip 阈值 τ（仅 MuonAdamW 模式）。None = 禁用。\n"
-            "每步 optimizer.step 后检查 Q/K 权重的最大注意力 logit，\n"
-            "超过 τ 时按 head 缩放 Q/K 权重。参考 Kimi K2 QK-Clip。\n"
-            "推荐值：30-100。"
+            "QK-Clip threshold for MuonAdamW. None disables clipping. After each optimizer update, rescale "
+            "per-head query and key weights when the maximum attention logit exceeds this threshold. Typical "
+            "values range from 30 to 100."
         ),
     )
 
     layer_lr_overrides: dict[str, float] | None = Field(
         default=None,
         description=(
-            "为不同层的参数设置独立学习率倍数（相对于 base_lr 的比例）。\n"
-            "\n"
-            "格式：{\"参数名模式\": 倍数}\n"
-            "- 参数名模式：支持部分匹配（如 \"router\" 匹配所有包含 router 的参数）\n"
-            "- 倍数：随 LR scheduler 缩放；Inkling Mini 使用 MuonAdamW 时分别乘以 Muon 和 AdamW 的当步 lr\n"
-            "\n"
-            "示例（将 router 降为 1/10）：\n"
-            "  {\"router\": 0.1, \"embed\": 0.01}\n"
+            "Map parameter name patterns to learning rate multipliers. For example, {'router': 0.1, 'embed': "
+            "0.01} matches names containing those terms. Mini MuonAdamW applies each multiplier to the "
+            "scheduled rate of the owning optimizer."
         ),
     )
     vision_training: VisionTrainingConfig | None = Field(
@@ -366,35 +345,34 @@ class TrainConfig(BaseModel):
     freeze_params: list[str] | None = Field(
         default=None,
         description=(
-            "冻结指定参数（lr_multiplier=0，参数不更新）。\n"
-            "\n"
-            "格式：参数名模式列表，支持部分匹配。\n"
-            "示例：\n"
-            "  [\"router\"]          — 冻结所有 router 参数（SFT 推荐，防止路由分布漂移）\n"
-            "  [\"router\", \"embed\"] — 同时冻结 router 和 embedding\n"
+            "Freeze parameters matching any name pattern by setting their learning rate multiplier to zero. For "
+            "example, ['router'] prevents routing drift during SFT and ['router', 'embed'] also freezes "
+            "embeddings."
         ),
     )
 
-    warmup_steps: int = Field(default=200, ge=0, description="学习率 warmup 步数（与 warmup_ratio 二选一）")
+    warmup_steps: int = Field(
+        default=200, ge=0,
+        description="Number of learning rate warmup steps. Choose either warmup_steps or warmup_ratio.",
+    )
     warmup_ratio: float | None = Field(
         default=None,
         gt=0,
         le=1,
         description=(
-            "Warmup 占总训练步数的比例（与 warmup_steps 二选一）。\n"
-            "设值后自动计算 warmup_steps = int(warmup_ratio × steps)，覆盖 warmup_steps。\n"
-            "推荐 0.05~0.1"
+            "Fraction of total training steps for warmup, typically 0.05 to 0.1. When supplied, "
+            "int(warmup_ratio * steps) takes precedence over warmup_steps."
         ),
     )
-    min_lr_ratio: float = Field(..., ge=0, le=1, description="最小学习率比例（相对于初始 lr）")
+    min_lr_ratio: float = Field(
+        ..., ge=0, le=1,
+        description="Minimum learning rate as a fraction of the initial rate.",
+    )
     lr_decay_type: Literal["cosine", "linear", "sqrt", "constant"] = Field(
         ...,
         description=(
-            "LR 衰减类型。\n"
-            "- 'cosine': warmup 后余弦衰减到 min_lr_ratio × lr（默认）\n"
-            "- 'linear': warmup 后线性衰减\n"
-            "- 'sqrt': warmup 后平方根衰减\n"
-            "- 'constant': warmup 后保持 lr 不变（LIMO paper 使用此模式）"
+            "Learning rate schedule after warmup. 'cosine' decays to min_lr_ratio times the base rate. 'linear' "
+            "and 'sqrt' use linear and square-root decay. 'constant' keeps the base rate fixed."
         ),
     )
     decay_ratio: float | None = Field(
@@ -402,10 +380,9 @@ class TrainConfig(BaseModel):
         ge=0,
         le=1,
         description=(
-            "LR 衰减阶段占总训练步数的比例（Warmup-Stable-Decay 调度）。\n"
-            "None（默认）：warmup 后立即进入 cosine decay（标准 cosine 调度）。\n"
-            "设值后（如 0.2）：warmup → 稳定期（lr 不变）→ 最后 20% 步数衰减。\n"
-            "推荐 CPT 场景使用 0.1~0.3，参考 https://arxiv.org/abs/2404.06395"
+            "Fraction of steps reserved for the final decay phase. None starts decay immediately after warmup. "
+            "With 0.2, the rate stays constant after warmup and decays over the final 20% of steps. Typical CPT "
+            "settings range from 0.1 to 0.3 (arXiv 2404.06395)."
         ),
     )
     max_grad_norm: float = Field(
@@ -415,19 +392,17 @@ class TrainConfig(BaseModel):
     chunked_loss: bool = Field(
         default=False,
         description=(
-            "是否启用分块交叉熵 loss（显存优化，upstream 原生 ChunkedLossWrapper）。\n"
-            "启用后模型最后一段以 _skip_lm_head=True 运行，forward 返回隐藏态 "
-            "[B,L,D]，loss 逐段应用 lm_head 并计算 CE，避免一次性物化 [B,L,V] "
-            "logits（V≈150K）。峰值 logits 显存降到 1/loss_num_chunks。"
+            "Use TorchTitan's ChunkedLossWrapper to apply the language model head and cross-entropy loss to "
+            "chunks of the final hidden states [B, L, D]. This avoids materializing all [B, L, V] logits at "
+            "once and reduces peak logit memory by a factor of loss_num_chunks."
         ),
     )
     loss_num_chunks: int = Field(
         default=1,
         ge=1,
         description=(
-            "chunked_loss=True 时沿序列维（L）切分的段数。\n"
-            "1（默认）退化为不分块。典型 4~8：段数越多峰值显存越低但 kernel "
-            "启动开销略增。仅 chunked_loss=True 时生效。"
+            "Number of sequence chunks when chunked_loss is enabled. One keeps the sequence intact. Four to "
+            "eight chunks typically reduce peak memory at the cost of more kernel launches."
         ),
     )
     # === NEFTune（Noisy Embedding Fine-Tuning）===
@@ -435,18 +410,18 @@ class TrainConfig(BaseModel):
         default=None,
         gt=0,
         description=(
-            "NEFTune 噪声强度。None（默认）表示不启用。\n"
-            "训练时在 embedding 输出上注入均匀噪声 α/√(L×d)，缓解 SFT 过拟合。\n"
-            "推荐值 5~15，参考 https://arxiv.org/abs/2310.05914"
+            "NEFTune noise strength. None disables noise. Training adds uniform noise scaled by alpha / sqrt(L "
+            "* d) to embedding outputs to limit SFT overfitting. Typical values range from 5 to 15 (arXiv "
+            "2310.05914)."
         ),
     )
 
     # === Checkpoint ===
     ckpt_subdir: str = Field(
         default="checkpoints",
-        description="Checkpoint 子目录名（相对于 dump_folder，实际路径为 dump_folder/ckpt_subdir/step-N）",
+        description="Checkpoint directory relative to dump_folder. Each save goes to dump_folder/ckpt_subdir/step-N.",
     )
-    ckpt_interval: int = Field(default=500, ge=1, description="每隔多少步保存一次 checkpoint")
+    ckpt_interval: int = Field(default=500, ge=1, description="Optimizer steps between periodic checkpoint saves.")
     grain_checkpoint_hash_workers: int = Field(
         default=4,
         strict=True,
@@ -462,47 +437,45 @@ class TrainConfig(BaseModel):
     resume_from: str | None = Field(
         default=None,
         description=(
-            "从指定 checkpoint 路径断点续训。\n"
-            "支持两种用法：\n"
-            "1. 断点续训（推荐）：不设置，自动从 dump_folder/ckpt_subdir 加载最新\n"
-            "2. Checkpoint 迁移：设置 resume_from 指向其他路径的 checkpoint"
+            "Checkpoint path to resume from. Omit to pick up the latest checkpoint under "
+            "dump_folder/ckpt_subdir. Set an explicit path to resume from another location."
         ),
     )
     initial_load_path: str | None = Field(
         default=None,
         description=(
-            "显式初始权重路径，优先于 Trainer 的 hf_ckpt_path。"
-            "支持 HF 目录、DCP checkpoint 根目录或具体 step-N；"
-            "LoRA 必须提供包含 BASE 权重的 checkpoint。"
+            "Initial weights from a Hugging Face directory, a DCP checkpoint root or a specific step-N "
+            "directory. Takes precedence over the Trainer's hf_ckpt_path. LoRA requires a checkpoint containing "
+            "base weights."
         ),
     )
     initial_load_in_hf: bool = Field(
         default=False,
         description=(
-            "initial_load_path 是否为 HF safetensors；DCP 保持 False。"
-            "仅用于显式 initial_load_path，hf_ckpt_path 仍自动识别格式。"
+            "Set True for Hugging Face safetensors at initial_load_path and False for DCP. The Trainer still "
+            "detects the format of hf_ckpt_path automatically."
         ),
     )
     initial_load_model_only: bool | None = Field(
         default=None,
         description=(
-            "初始加载是否只恢复模型。None 保持旧行为：HF 为 True，DCP 为 False。"
-            "LoRA 必须为 True，避免把 base optimizer 状态载入新优化器。"
+            "Restore only model weights on initial load. None defaults to True for Hugging Face and False for "
+            "DCP. LoRA requires True to keep the base optimizer state out of the adapter optimizer."
         ),
     )
     keep_latest_k: int = Field(
         default=3,
         ge=0,
         description=(
-            "保留最近的 k 个 checkpoint，自动清理旧的。\n"
-            "0 表示保留所有。不能设置为 1。"
+            "Number of recent checkpoints to retain. Zero keeps all checkpoints. Positive values must be at "
+            "least two."
         ),
     )
     exclude_from_loading: list[str] = Field(
         default_factory=list,
         description=(
-            "从 checkpoint 加载时排除的状态键列表。\n"
-            "可选值：'optimizer', 'lr_scheduler', 'dataloader', 'train_state'。"
+            "State keys to skip on checkpoint load. Supported keys are 'optimizer', 'lr_scheduler', "
+            "'dataloader' and 'train_state'."
         ),
     )
 
@@ -530,37 +503,37 @@ class TrainConfig(BaseModel):
 
     async_checkpoint: str = Field(
         default="disabled",
-        description="异步 checkpoint 写入模式：'disabled'（同步）, 'async'（异步）, 'async_with_pinned_mem'",
+        description=(
+            "Checkpoint write mode. Use 'disabled' for synchronous writes, 'async' for asynchronous writes or "
+            "'async_with_pinned_mem' for asynchronous writes with pinned memory."
+        ),
     )
     last_save_model_only: bool = Field(
         default=False,
-        description="训练结束时是否只保存 model weights（不含 optimizer 状态）",
+        description="Save only model weights at the end of training, omitting optimizer state.",
     )
     last_save_in_hf: bool = Field(
         default=False,
         description=(
-            "训练结束时是否额外把最终权重导出为 HF safetensors（可直接推理）。\n"
-            "torchtitan 约束：要求 last_save_model_only=True 且 dump_folder 为本地路径。\n"
-            "开启后无需再单独跑 convert.py。"
+            "Also export final weights as Hugging Face safetensors for direct inference. Requires "
+            "last_save_model_only=True and a local dump_folder."
         ),
     )
     export_dtype: str = Field(
         default="float32",
-        description="last_save_in_hf 导出的权重精度：'float16' / 'bfloat16' / 'float32'。",
+        description="Weight precision for the final Hugging Face export. Choose 'float16', 'bfloat16' or 'float32'.",
     )
     enable_first_step_checkpoint: bool = Field(
         default=False,
         description=(
-            "是否在 step 1 就保存一次 checkpoint。\n"
-            "用于长跑前验证 checkpoint 路径/存储可写，避免跑几小时才发现存不了盘。"
+            "Save a checkpoint after the first step to verify that storage is writable before a long run."
         ),
     )
     seed: int | None = Field(
         default=None,
         description=(
-            "全局训练 RNG 基础种子（torchtitan DebugConfig.seed）。\n"
-            "None 表示不固定种子。设定后模型初始化/数据打乱等可复现。\n"
-            "注意：与 shuffle_seed（数据流打乱种子）是不同层级的种子。"
+            "Base training seed passed to TorchTitan DebugConfig.seed for initialization and other random "
+            "operations. None leaves it unset. Stream shuffling uses a separate shuffle_seed."
         ),
     )
 
@@ -569,160 +542,158 @@ class TrainConfig(BaseModel):
         description="Enable TorchTitan's strict deterministic training algorithms. Requires an explicit training seed.",
     )
 
-    log_interval: int = Field(default=10, ge=1, description="每隔多少步打印一次日志")
-    dump_folder: str = Field(default="./outputs", description="训练产物保存目录")
+    log_interval: int = Field(default=10, ge=1, description="Training steps between log reports.")
+    dump_folder: str = Field(default="./outputs", description="Directory for training outputs.")
 
     task_name: str | None = Field(
         default=None,
-        description="任务名称，用作 checkpoint 和输出目录的后缀。None 时使用默认名称",
+        description="Task name appended to checkpoint and output directories. None uses the default name.",
     )
 
     comm_init_timeout_seconds: int = Field(
         default=3600,
         gt=0,
-        description="进程组初始化超时（秒）。透传到 torchtitan CommConfig.init_timeout_seconds。",
+        description=(
+            "Process group initialization timeout in seconds, passed to TorchTitan "
+            "CommConfig.init_timeout_seconds."
+        ),
     )
     comm_train_timeout_seconds: int = Field(
         default=3600,
         gt=0,
         description=(
-            "训练期集合通信 PG 超时（秒）。透传到 torchtitan CommConfig.train_timeout_seconds，"
-            "覆盖 launcher 的 NCCL_TIMEOUT。256-rank 首步含 compile 需 ≥1800；默认 3600。"
+            "Training collective timeout in seconds. TorchTitan CommConfig.train_timeout_seconds overrides the "
+            "launcher's NCCL_TIMEOUT. The default is 3600. Allow at least 1800 for first-step compilation on "
+            "256 ranks."
         ),
     )
 
-    shuffle: bool = Field(default=False, description="是否打乱各流内的记录顺序")
+    shuffle: bool = Field(default=False, description="Shuffle records within each stream.")
     shuffle_seed: int = Field(
-        default=9176, description="数据种子；Grain 即使关闭 shuffle 也用它确定打包行的混流顺序"
+        default=9176, description=(
+            "Data seed. Grain uses it to order streams in packed rows even when record shuffling is disabled."
+        )
     )
-    num_workers: int = Field(default=1, ge=0, description="DataLoader worker 进程数（0=主进程）")
+    num_workers: int = Field(
+        default=1, ge=0,
+        description="DataLoader worker processes. Zero runs loading in the main process.",
+    )
     persistent_workers: bool = Field(
         default=False,
-        description="是否跨 epoch 保持 worker 进程存活（仅在 num_workers > 0 时有效）",
+        description="Keep worker processes alive between epochs when num_workers is positive.",
     )
     pin_memory: bool = Field(
         default=True,
-        description="将数据复制到 CUDA pinned memory，加速 CPU→GPU 传输。GPU 训练默认启用。",
+        description=(
+            "Stage batches in CUDA pinned memory to accelerate host-to-device transfers. Enabled by default for "
+            "GPU training."
+        ),
     )
     prefetch_factor: int | None = Field(
         default=None,
         ge=1,
-        description="每个 worker 预取的批次数（仅在 num_workers > 0 时有效）",
+        description="Number of batches prefetched per worker when num_workers is positive.",
     )
     prefetch_depth: int = Field(
         default=2,
         ge=1,
         le=64,
         description=(
-            "Grain 数据管道预取深度：每个 rank 同时提交给 worker 的任务/文档窗口数。\n"
-            "默认 2（与 GrainLoader.Config.prefetch 原默认一致），范围 1~64。\n"
-            "显式设置时优先于 prefetch_factor；未显式设置时沿用 prefetch_factor，\n"
-            "否则使用默认 2。内存与像素预算按 2×depth 分摊，增大可掩盖 decode/tokenize 延迟。"
+            "Grain task or document windows in flight per rank, from 1 to 64. An explicit depth takes "
+            "precedence over prefetch_factor. If both are omitted, use 2. Increasing depth can hide decoding "
+            "and tokenization latency."
         ),
     )
     multimodal_worker_cpu_ratio: float = Field(
         default=1.0,
         gt=0.0,
         description=(
-            "多模态图片解码任务与 tokenization 任务的绑定 CPU 核数比例。\n"
-            "调度按 CPU 任务类型而非 stream 划分：任何 stream 的 tokenization 任务\n"
-            "（文本渲染、模板/label 构造、文本 pack）进 tokenization 池，任何 stream 的\n"
-            "图片/视频解码任务（preprocess_image）进多模态解码池；任务来自哪个 stream\n"
-            "不影响算力分配。纯文本 stream 只产生 tokenization 任务，可拆分的 VLM stream\n"
-            "同时产生两类任务并在样本级汇合，输出与串行路径逐位相同；不可拆分多模态路径\n"
-            "（结构化 interleaved、kimi_vl _kimi_chat）保持整 job 走多模态池。\n"
-            "默认 1.0；rank 同时有 tokenization 与解码任务时按 ratio 切分 CPU 域：\n"
-            "multimodal_cores = floor(rank_cores × ratio / (1 + ratio))，其余给 tokenization。\n"
-            "例如 4 卡 84 核自动每个 rank 21 核，ratio=1.0 → tokenization 11 核 / 解码 10 核，\n"
-            "ratio=2.0 → tokenization 7 核 / 解码 14 核。\n"
-            "纯文本 rank 使用全部核心；仅含不可拆分多模态流的 rank 使用全部核心。\n"
-            "所有多模态解码任务共享同一多模态解码池，绑核域互不重叠。"
+            "Ratio of CPU cores for media decoding to cores for tokenization. When both run on a rank, decoding "
+            "gets floor(rank_cores * ratio / (1 + ratio)) cores and tokenization gets the remainder. With 21 "
+            "cores and the default 1.0, this gives 10 and 11 cores respectively. Streams share these disjoint "
+            "pools by task type. Split tasks rejoin per sample. Interleaved inputs and kimi_vl _kimi_chat jobs "
+            "stay in the media pool. A single active pool gets all cores."
         ),
     )
     worker_cpu_cores: int | None = Field(
         default=None,
         ge=1,
         description=(
-            "显式覆盖每个 rank（每 GPU）数据 worker 绑定的 CPU 核数。\n"
-            "None（默认）：自动按 host 可用 CPU 核数 ÷ 同机 dp rank / GPU 数推算；\n"
-            "显式设置时各 rank 仍按互不重叠的连续切片分配，\n"
-            "要求 worker_cpu_cores × 同机 dp rank 数 ≤ 可用 CPU 核数，\n"
-            "且 Grain 路径需满足 num_workers ≤ worker_cpu_cores（否则报错，不静默超订）；\n"
-            "各任务池实际进程数按 min(num_workers, 池绑核数) 裁剪并逐 worker 绑定互不重叠核子束。"
+            "CPU cores per rank for data workers. None divides available host cores among local data-parallel "
+            "ranks. Each rank gets a disjoint contiguous slice. The total must fit the host, and Grain requires "
+            "num_workers <= worker_cpu_cores. Each pool runs at most one worker per assigned core."
         ),
     )
     image_decode_workers: int | None = Field(
         default=None,
         ge=1,
         description=(
-            "多模态图 decode 线程池大小（仅旧文档迭代器/通用 token 路径生效）。\n"
-            "None → min(8, cpu-2)。torchvision decode/resize 释 GIL，8 线程实测 7× 加速。\n"
-            "Grain 路径的图片解码在 Workers 进程池中执行，由 num_workers、\n"
-            "multimodal_worker_cpu_ratio、worker_cpu_cores 与 prefetch_depth 控制。\n"
-            "纯文本训练忽略此字段。"
+            "Image decoding threads for the legacy document iterator and generic token path. None uses min(8, "
+            "cpu_count - 2). Grain uses worker processes controlled by num_workers, "
+            "multimodal_worker_cpu_ratio, worker_cpu_cores and prefetch_depth. Text-only training ignores this "
+            "setting."
         ),
     )
     image_decode_prefetch: int | None = Field(
         default=None,
         ge=1,
         description=(
-            "多模态图 decode future 队列深度（仅旧文档迭代器路径生效）。\n"
-            "None → 2×image_decode_workers。Grain 路径预取深度见 prefetch_depth。\n"
-            "纯文本训练忽略。"
+            "Maximum outstanding image decoding jobs for the legacy document iterator. Defaults to twice "
+            "image_decode_workers. Grain uses prefetch_depth. Text-only training ignores this setting."
         ),
     )
     fsdp_gas_no_sync: bool = Field(
         default=False,
         description=(
-            "兼容旧配置。TorchTitan 0.5 在启用 DP replica 时自动仅在最后一个梯度累积组"
-            "做跨 replica all-reduce。该字段不改变同步时机，也不关闭分片组内的 reduce-scatter。"
+            "Legacy compatibility setting. TorchTitan 0.5 automatically reduces gradients across data-parallel "
+            "replicas on the final accumulation group. This field leaves that schedule and intra-shard "
+            "reduce-scatter unchanged."
         ),
     )
     skip_corrupted_samples: bool = Field(
         default=True,
-        description="是否跳过损坏样本（True = 跳过并 warn，False = raise）",
+        description="Warn and skip corrupt samples when True. Raise an error when False.",
     )
     max_consecutive_errors: int = Field(
         default=10,
         ge=1,
-        description="连续错误上限，超过后终止训练",
+        description="Maximum consecutive data errors tolerated before training stops.",
     )
 
     val_streams: list[StreamConfig] | None = Field(
         default=None,
-        description="验证集的 StreamConfig 列表，使用训练所选的数据后端和独立的验证游标。",
+        description="Validation streams using the training data backend and an independent validation cursor.",
     )
-    eval_freq: int = Field(default=500, ge=1, description="每隔多少步做一次 eval")
+    eval_freq: int = Field(default=500, ge=1, description="Training steps between evaluations.")
     eval_steps: int = Field(
         default=-1,
-        description="每次 eval 跑多少步。val_streams 模式必须设正数。",
+        description="Steps per evaluation. Use a positive value with val_streams.",
     )
 
     # === Tokenizer ===
     tokenizer_path: str | None = Field(
         default=None,
-        description="Tokenizer 路径。None 时需配合 hf_ckpt_path 传入 Trainer",
+        description="Local tokenizer path. If omitted, pass hf_ckpt_path to the Trainer.",
     )
 
-    enable_wandb: bool = Field(default=False, description="是否启用 Weights & Biases 日志记录")
-    wandb_project: str | None = Field(default=None, description="WandB 项目名")
-    wandb_entity: str | None = Field(default=None, description="WandB 团队名")
-    wandb_run_name: str | None = Field(default=None, description="WandB 运行名称")
-    wandb_run_id: str | None = Field(default=None, description="WandB 运行 ID（用于恢复运行）")
-    wandb_tags: str | None = Field(default=None, description="WandB 标签（逗号分隔）")
-    wandb_notes: str | None = Field(default=None, description="WandB 运行备注")
+    enable_wandb: bool = Field(default=False, description="Enable Weights & Biases logging.")
+    wandb_project: str | None = Field(default=None, description="W&B project name.")
+    wandb_entity: str | None = Field(default=None, description="W&B team or account name.")
+    wandb_run_name: str | None = Field(default=None, description="Display name for the W&B run.")
+    wandb_run_id: str | None = Field(default=None, description="W&B run identifier used when resuming.")
+    wandb_tags: str | None = Field(default=None, description="Comma-separated tags for the W&B run.")
+    wandb_notes: str | None = Field(default=None, description="Notes for the W&B run.")
     wandb_mode: str | None = Field(
         default="offline",
-        description="WandB 模式：offline, dryrun, online",
+        description="W&B mode. Select 'offline', 'dryrun' or 'online'.",
     )
 
     moe_bias_schedule: MoEBiasSchedule | None = Field(
         default=None,
         description=(
-            "MoE bias 生命周期调度（校准 + 末期冻结）。\n"
-            "Continue pretrain / 领域迁移时校准让 expert_bias 冷启动收敛；\n"
-            "训练末期 freeze_after 冻结 bias 贴近推理固定路由。\n"
-            "None = 不启用。"
+            "MoE bias schedule for calibration and final freezing. Calibration adapts expert bias during "
+            "continued pretraining or domain transfer. freeze_after fixes routing biases near the end of "
+            "training to match inference. None disables the schedule."
         ),
     )
 

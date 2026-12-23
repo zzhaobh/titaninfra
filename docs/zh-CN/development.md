@@ -58,7 +58,7 @@ bash scripts/verify_install.sh
 
 `tests/test_public_snapshot.py` 检查必需文档、本地 Markdown 链接、内部目录清理、私有信息残留、BSD 元数据和原生 RL 公共接口（独立的 `titaninfra.rl` API，根包不 re-export，且无 legacy externally backed RL engine）。`tests/test_public_examples.py` 使用真实配置模型和调度校验器验证完整 Pretrain/SFT 配置和可安全导入的原生 RL recipe（GRPO、PPO、工具/消息环境、RLGym 与 IF gym）。
 
-公开树由内部开发树确定性推导：公开树恰好等于内部源提交减去根目录 `CLAUDE.md` 工程指南和 `internal/` 目录，由内部发布工具落地，逐文件校验 `(path, mode, blob)` 一致，发布时不改写任何内容。快照门禁是双视图的——在开发树上扫描推导出的公开视图，在发布树上扫描全部已跟踪文件——因此同一组测试命令在两棵树中保持不变。
+公开版包含仓库根目录下除 `internal/` 以外的所有已跟踪文件。发布工具根据同一个源提交逐一核对路径、文件模式和 Git 对象。快照测试在开发时检查待公开的文件，在发布后检查全部已跟踪文件。
 
 ## 文档修改
 
@@ -71,7 +71,7 @@ bash scripts/verify_install.sh
 - `docs/en/rl.md` ↔ `docs/zh-CN/rl.md`
 - `docs/en/development.md` ↔ `docs/zh-CN/development.md`
 
-示例必须可执行且与当前源码一致。Python 注释和 docstring 使用英文。
+示例必须可执行且与当前源码一致。代码注释、Python 文档字符串和 Pydantic 字段说明统一使用英文，内外版本共用同一份源码。
 
 ## 提交前
 

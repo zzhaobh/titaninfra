@@ -24,8 +24,8 @@ from titaninfra.data.schema import HistoryPolicy
 class ResolutionPolicy(BaseModel):
     """Resolution policy configuration and behavior."""
 
-    min_pixels: int = Field(default=65536, ge=1, description="最小像素预算（低于则放大）")
-    max_pixels: int = Field(default=16777216, ge=1, description="最大像素预算（高于则缩小）")
+    min_pixels: int = Field(default=65536, ge=1, description="Minimum pixel count. Upscale smaller images.")
+    max_pixels: int = Field(default=16777216, ge=1, description="Maximum pixel count. Downscale larger images.")
 
     @model_validator(mode="after")
     def _check_order(self) -> "ResolutionPolicy":
@@ -59,45 +59,49 @@ class StreamConfig(BaseModel):
     model_config = {"arbitrary_types_allowed": True}
 
     local: str = Field(description="Local data or a dedicated writable cache for a remote Grain source.")
-    remote: str | None = Field(default=None, description="Grain 远程数据源路径")
-    split: str | None = Field(default=None, description="数据集分片名称")
+    remote: str | None = Field(default=None, description="Remote path to the Grain data source.")
+    split: str | None = Field(default=None, description="Dataset split name.")
     cache_limit: str | None = Field(
         default=None,
         description=(
-            "Grain：每流远程源文件的 local 缓存上限，默认 1 GiB；不含训练输出目录下的元数据。"
+            "Local cache limit per remote Grain stream. Defaults to 1 GiB and excludes metadata in the training "
+            "output directory."
         ),
     )
     resolution_policy: ResolutionPolicy | None = Field(
         default=None,
         description=(
-            "启用图文 pretrain / messages 解码和混批，须配 full_sample。None 为纯文本。\n"
-            "Qwen 按 min/max pixels 缩放；inkling2_loop 保持原尺寸并补齐 40×40 网格。"
+            "Enable image decoding and mixed batches for pretraining or messages. Requires full_sample. None "
+            "selects text only. Qwen resizes images within the pixel limits. inkling2_loop preserves the "
+            "original size and pads to a grid of 40-by-40-pixel patches."
         ),
     )
 
     image_budget: ImageBudgetConfig | None = Field(
         default=None,
-        description="可选的图像尺寸、单图和整条样本视觉 token 预算；目前仅支持启用图像的 Mini messages。",
+        description=(
+            "Optional limits on image dimensions and visual tokens per image and per sample. Supported only for "
+            "Mini message streams with images enabled."
+        ),
     )
 
     data_type: Literal["text", "messages"] = Field(
         default="text",
         description=(
-            "数据类型。\n"
-            "- 'text': 从 text_key 读取纯文本，移位前 label=input。\n"
-            "- 'messages': 从 messages_key 读取对话，由原生编码器生成角色掩码。"
-            "Grain 支持 JSON 字符串和结构化消息列表。"
+            "Use 'text' to read text_key and copy input tokens to labels before shifting. Use 'messages' to "
+            "read messages_key and derive role masks with the native encoder. Grain accepts JSON strings and "
+            "structured message lists."
         ),
     )
-    text_key: str = Field(default="text", description="text 模式下的文本字段名")
-    messages_key: str = Field(default="messages", description="messages 模式下的对话字段名")
+    text_key: str = Field(default="text", description="Field containing plain text for text streams.")
+    messages_key: str = Field(default="messages", description="Field containing conversations for message streams.")
 
     family: str | None = Field(
         default=None,
         description=(
-            "数据编码家族名（如 Kimi-VL 的 'kimi_vl'），区别于模型注册名。\n"
-            "决定 SFT pipeline 路由到哪一个 segment encoder（titaninfra/data/sft/encoders/）。\n"
-            "None 时回退到 tokenizer_name。两者都为 None 时 fail-loud。"
+            "Encoding family used to select the SFT segment encoder, such as 'kimi_vl' for Kimi-VL. This is "
+            "separate from the model registry name. Falls back to tokenizer_name. Supply at least one of the "
+            "two."
         ),
     )
     thinking_scale: float | None = Field(
@@ -105,34 +109,26 @@ class StreamConfig(BaseModel):
         ge=0.0,
         le=1.0,
         description=(
-            "<think>...</think> 内部 token 的 loss 权重缩放因子 (0.0~1.0)。\n"
-            "None = 不缩放（thinking 和 answer 同等权重）。\n"
-            "0.3 = thinking token loss 乘以 0.3。\n"
-            "0.0 = thinking token 完全不参与 loss。\n"
-            "覆盖 per-sample loss_config.type_overrides.thinking（StreamConfig 级优先）。\n\n"
-            "⚠ 多轮对话注意事项（Qwen3）：HF Jinja 模板只保留最后一轮的 <think>，\n"
-            "历史轮次的 reasoning_content 会被静默丢弃。因此 thinking_scale 仅作用于\n"
-            "最后一轮 assistant 的 thinking 内容，历史轮次不受影响。\n"
-            "thinking marker 从 ChatTemplate.thought_words 自动解析，支持 DeepSeek R1 等不同词表。"
+            "Scale loss on tokens inside the reasoning markers defined by ChatTemplate.thought_words. None "
+            "gives reasoning and answer tokens equal weight, 0 excludes reasoning and 0.3 gives it 30% weight. "
+            "Overrides the sample's loss_config.type_overrides.thinking. For Qwen3 multi-turn templates that "
+            "discard earlier reasoning_content, only the last assistant turn is affected."
         ),
     )
     thinking_mode: Literal["on", "off"] | None = Field(
         default=None,
         description=(
-            "覆盖 per-sample thinking_intent.mode（StreamConfig 级优先）。\n"
-            "None=用 per-sample 或 family 默认；on/off=强制整个 stream 的 thinking 分支。\n"
-            "仅 data_type='messages' 有效。effort 维度不在 StreamConfig 暴露（per-sample only，\n"
-            "gpt_oss 和 inkling2_loop 在模板中渲染 effort）。\n"
-            "优先级与 thinking_scale 一致：StreamConfig > per-sample。"
+            "Override thinking_intent.mode for all messages in this stream. Use 'on' or 'off' to force a "
+            "branch, or None to inherit the sample or family default. Reasoning effort stays per sample for "
+            "gpt_oss and inkling2_loop."
         ),
     )
     validate_template_alignment: bool = Field(
         default=False,
         description=(
-            "数据管道层对齐检查：前 N 个样本验证 titaninfra tokenize 结果与 HF "
-            "apply_chat_template(tokenize=True) 完全一致。\n"
-            "True = 启用（推荐在 GPU test case 中使用）。\n"
-            "False = 关闭（生产训练无需开启，已有离线测试覆盖）。"
+            "Check the first N samples for exact token agreement with Hugging Face "
+            "apply_chat_template(tokenize=True). Useful for GPU tests. Leave disabled during production "
+            "training when offline tests cover alignment."
         ),
     )
 
@@ -140,28 +136,24 @@ class StreamConfig(BaseModel):
     sft_mask_mode: Literal["auto", "manual"] = Field(
         default="auto",
         description=(
-            "SFT loss mask 模式。\n"
-            "- auto: 所有 assistant 轮次算 loss，非 assistant 不算（默认）\n"
-            "- manual: 完全使用数据中的 message.weight 标注"
+            "In 'auto' mode, compute loss on all assistant turns only. In 'manual' mode, use the message.weight "
+            "annotations from the data."
         ),
     )
     max_turns: int | None = Field(
         default=None,
         ge=1,
         description=(
-            "最大对话轮数（None=不限制）。超过时从头部整轮丢弃，system 永远保留。\n"
-            "截断按轮次粒度，不在消息中间硬切。"
+            "Maximum conversation turns to retain. None keeps all turns. Drop the oldest complete turns first "
+            "and always keep the system message."
         ),
     )
     truncate_at_last_segment: bool = Field(
         default=False,
         description=(
-            "SFT-style segment-aligned truncation（仅 data_type='messages' 有效）。\n"
-            "False（默认）：样本超过 max_length 时 fail-loud（ValueError），\n"
-            "  推荐模式 — 超长样本应在离线转换阶段过滤。\n"
-            "True：在最后一个完整 segment 边界处截断，并 emit warnings.warn。\n"
-            "  适用于无法离线预过滤的数据，或需要强制适配固定 seq_len 的场景。\n"
-            "  注意：截断会丢弃超长部分的 assistant 内容，影响 loss 分布。"
+            "For messages exceeding max_length, raise ValueError by default so overlong samples can be filtered "
+            "offline. Enable to warn and truncate at the last complete segment. Discarding assistant tokens "
+            "changes the loss distribution."
         ),
     )
 
@@ -169,14 +161,10 @@ class StreamConfig(BaseModel):
     add_bos_eos: bool = Field(
         default=True,
         description=(
-            "Runtime pretrain tokenize 时是否在每条样本首尾分别插入 BOS / EOS token（仅 data_type='text' 有效）。\n"
-            "False：token 流为 [t1, ..., tN]，不注入任何特殊 token。\n"
-            "True（默认）：词表定义 BOS 时在篇首加一次 BOS，篇末追加一次 EOS；超长语料中间截断不补标记。\n\n"
-            "重要不变量（两种模式均成立）：\n"
-            "  - 文档边界**始终**仅由 positions==0 信号传递给 FlexInnerAttention，与 BOS/EOS **无关**。\n"
-            "  - Packer / mask / loss 不识别 BOS / EOS 作为任何特殊标记。\n"
-            "  - SFT (data_type='messages') 由 chat template / segment encoder 控制特殊 token，\n"
-            "    此字段对 messages 流无效，设置非 False 会 fail-loud。"
+            "For text, add BOS when defined and EOS at each document end by default. Splitting a long document "
+            "adds no extra markers. False leaves the token stream unchanged. FlexInnerAttention uses positions "
+            "== 0 for document boundaries. Packing, masking and loss give BOS and EOS no special treatment. "
+            "Message encoders manage their own markers, so message streams reject explicit True."
         ),
     )
 
@@ -184,28 +172,26 @@ class StreamConfig(BaseModel):
     pack_strategy: PackStrategy = Field(
         default=PackStrategy.HARD_TRUNCATE,
         description=(
-            "打包策略。\n"
-            "- hard_truncate: 固定长度硬切（默认，最高效）\n"
-            "- sentence_boundary: 标点/句子边界切分\n"
-            "- full_sample: 保留完整样本，超长跨 batch（推荐 COT）\n"
-            "- no_pack: 不打包，每个样本独立 pad/truncate（必须用 sdpa+causal）"
+            "Use hard_truncate for fixed-length chunks, sentence_boundary to split at punctuation, full_sample "
+            "to preserve complete examples across batches, or no_pack to pad or truncate each sample separately "
+            "with SDPA and a causal mask."
         ),
     )
     sentence_end_tokens: list[str] = Field(
         default_factory=list,
         description=(
-            "句子边界 token 字符串列表（仅 sentence_boundary 策略使用）。\n"
-            "示例：['。', '\\n', '.', '！', '？']"
+            "Token strings marking sentence boundaries for sentence_boundary packing, such as a period, a "
+            "newline or a question mark."
         ),
     )
 
     proportion: float | None = Field(
         default=None, ge=0.0, le=1.0,
-        description="比例权重（与 repeat/choose 互斥）",
+        description="Relative sampling weight. Mutually exclusive with repeat and choose.",
     )
     repeat: float | None = Field(
         default=None, gt=0.0,
-        description="绝对倍数（与 proportion/choose 互斥）",
+        description="Number of passes through this stream. Mutually exclusive with proportion and choose.",
     )
     choose: int | None = Field(
         default=None, gt=0,
@@ -214,26 +200,23 @@ class StreamConfig(BaseModel):
 
     stream_id: str | None = Field(
         default=None,
-        description="数据流 ID（metrics/日志用）。None 时从 local 路径推断。",
+        description="Stream identifier for metrics and logs. Defaults to the last component of the local path.",
     )
     tokenizer_name: str | None = Field(
         default=None,
         description=(
-            "分词器身份标签。Grain Trainer 省略时使用模型家族和本地 tokenizer_path；\n"
-            "显式设置时须与训练分词器一致。"
+            "Tokenizer identity. Grain uses the model family and local tokenizer_path when omitted. An explicit "
+            "name must match the training tokenizer."
         ),
     )
 
     history_policy: HistoryPolicy | None = Field(
         default=None,
         description=(
-            "历史轮（最后一个 user turn / keep_last_n 之前）的处理策略。\n"
-            "None（默认）：走 family native 默认（qwen3/gpt_oss/gemma4 drop 历史\n"
-            "  thinking 对齐推理；qwen2_5/dsv3/llama3 keep）。\n"
-            "设置时：keep_last_n（保留最近 N 个 assistant 回合为 current）与\n"
-            "  per_type（每类 block keep/drop）必须一起给（全或无防呆）。\n"
-            "推荐压缩配置：{keep_last_n:1, per_type:{thinking:keep, tool_use:drop,\n"
-            "  tool_result:drop}} — think 已含 tool 语义，丢 tool JSON 省 token。"
+            "Control blocks in earlier turns. By default qwen3, gpt_oss and gemma4 drop historical reasoning to "
+            "match inference, while qwen2_5, dsv3 and llama3 keep it. Set keep_last_n and per_type together. "
+            "For example, retain the latest assistant turn and keep earlier reasoning while dropping tool_use "
+            "and tool_result blocks to save tokens."
         ),
     )
 

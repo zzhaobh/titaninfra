@@ -1,7 +1,7 @@
 """Executable checks for the public open-source snapshot contract.
 
 Dual-view: on the internal development tree the public surface is the tracked
-tree minus ``CLAUDE.md`` and ``internal/**`` (exactly what
+tree minus ``internal/**`` (exactly what
 ``internal/release/sync_public_tree.py`` publishes); on a generated public
 tree every tracked file is scanned. The same pytest command works in both
 trees because the view is derived from the tree itself.
@@ -42,7 +42,7 @@ REQUIRED_PUBLIC_DOCS = (
 )
 
 # Paths that must never appear on the published surface. On the internal tree
-# the view already excludes CLAUDE.md and internal/** by construction, so the
+# the view already excludes internal/** by construction, so the
 # remaining entries guard against internal material reappearing at the root;
 # on a generated public tree every entry is a live release blocker.
 FORBIDDEN_PUBLIC_PATHS = (
@@ -70,21 +70,15 @@ def _tracked_files() -> list[str]:
 
 
 def _is_internal_layout(tracked: list[str]) -> bool:
-    """The internal development tree tracks both CLAUDE.md and internal/**."""
-    return "CLAUDE.md" in tracked and any(path.startswith("internal/") for path in tracked)
+    """Use the private guide as the development tree marker."""
+    return "internal/CLAUDE.md" in tracked
 
 
 def _derive_public_view(tracked: list[str]) -> list[str]:
-    """Mirror of the sync tool's derivation: on the internal layout the view
-    drops root CLAUDE.md, a root entry named ``internal`` (file or directory)
-    and everything under internal/; on a public tree it is the whole list."""
+    """Exclude only the internal root on development trees. Scan public trees in full."""
     if not _is_internal_layout(tracked):
         return tracked
-    return [
-        path
-        for path in tracked
-        if path != "CLAUDE.md" and path != "internal" and not path.startswith("internal/")
-    ]
+    return [path for path in tracked if path.partition("/")[0] != "internal"]
 
 
 def _public_view_files() -> list[str]:
@@ -93,7 +87,7 @@ def _public_view_files() -> list[str]:
 
 
 def test_public_view_derivation() -> None:
-    """The scanned public view is exactly source - CLAUDE.md - internal/**."""
+    """The scanned public view is exactly the source tree outside internal/."""
     # One snapshot only: deriving the view from a second listing races with
     # tests that transiently create untracked files (e.g. the probe below).
     tracked = _tracked_files()
@@ -101,8 +95,7 @@ def test_public_view_derivation() -> None:
     if _is_internal_layout(tracked):
         assert "CLAUDE.md" not in view
         assert not any(path.startswith("internal/") for path in view)
-        excluded = [path for path in tracked if path not in set(view)]
-        assert all(path == "CLAUDE.md" or path == "internal" or path.startswith("internal/") for path in excluded)
+        assert set(tracked) - set(view) == {path for path in tracked if path.startswith("internal/")}
         # The deterministic sync tool that derives the public tree is itself
         # internal-only and must never enter the view it publishes.
         assert "internal/release/sync_public_tree.py" in tracked
@@ -178,11 +171,11 @@ def test_public_view_includes_untracked_commit_candidates() -> None:
         probe.unlink()
 
 
-def test_public_view_excludes_a_root_file_named_internal() -> None:
-    """The view mirrors the sync tool exactly: root CLAUDE.md, a root entry
-    named ``internal`` (file or directory), and internal/** are all excluded."""
-    tracked = ["CLAUDE.md", "internal", "internal/x.py", "src/ok.py", "docs/CLAUDE.md"]
-    assert _derive_public_view(tracked) == ["src/ok.py", "docs/CLAUDE.md"]
+def test_only_the_top_level_internal_directory_is_private() -> None:
+    shared = ["src/ok.py", "docs/internal/guide.md", "internalize.py"]
+    assert _derive_public_view(["internal/CLAUDE.md", "internal/x.py", *shared]) == shared
+    # A stray internal file in a public checkout must remain visible to the gate.
+    assert _derive_public_view(["internal/x.py", *shared]) == ["internal/x.py", *shared]
 
 
 def test_no_forbidden_release_content() -> None:
@@ -687,7 +680,7 @@ _CJK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 def _python_comment_findings(files: list[str]) -> list[str]:
     findings = []
     for relative in files:
-        if not relative.endswith(".py"):
+        if not relative.endswith((".py", ".pyi")):
             continue
         path = REPO_ROOT / relative
         if not path.is_file():
@@ -696,12 +689,23 @@ def _python_comment_findings(files: list[str]) -> list[str]:
         try:
             tokens = list(tokenize.generate_tokens(io.StringIO(text).readline))
             tree = ast.parse(text)
-        except (tokenize.TokenError, SyntaxError):
+        except (tokenize.TokenError, SyntaxError) as exc:
+            findings.append(f"{relative}: cannot check Python documentation: {exc}")
             continue
         for token in tokens:
             if token.type == tokenize.COMMENT and _CJK.search(token.string):
                 findings.append(f"{relative}:{token.start[0]}: {token.string.strip()[:100]}")
         for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and (
+                isinstance(node.func, ast.Name) and node.func.id == "Field"
+                or isinstance(node.func, ast.Attribute) and node.func.attr == "Field"
+            ):
+                for keyword in node.keywords:
+                    if keyword.arg == "description" and any(
+                        isinstance(part, ast.Constant) and isinstance(part.value, str) and _CJK.search(part.value)
+                        for part in ast.walk(keyword.value)
+                    ):
+                        findings.append(f"{relative}:{keyword.lineno}: Field description contains CJK")
             # Covers module/class/function docstrings and standalone attribute
             # documentation strings after dataclass/Pydantic field declarations.
             if (
@@ -715,9 +719,9 @@ def _python_comment_findings(files: list[str]) -> list[str]:
 
 
 def test_python_comments_and_docstrings_are_english() -> None:
-    """Check Python comments and docstrings throughout the public tree."""
+    """Check comments, docstrings and Pydantic field descriptions in the public tree."""
     findings = _python_comment_findings(_public_view_files())
-    assert not findings, "non-English Python comments/docstrings:\n" + "\n".join(findings[:30])
+    assert not findings, "non-English Python documentation:\n" + "\n".join(findings[:30])
 
 
 def _hash_comment(line: str, suffix: str = ".sh") -> str:
@@ -765,12 +769,16 @@ def _script_comment_findings(files: list[str]) -> list[str]:
     findings = []
     for relative in files:
         path = REPO_ROOT / relative
-        docker = path.name.startswith("Dockerfile") or path.name.endswith(".dockerfile")
-        if not docker and path.suffix not in (".sh", ".bash", ".toml", ".yaml", ".yml"):
+        name = path.name.lower()
+        docker = name.startswith("dockerfile") or name.endswith(".dockerfile")
+        git_config = name in {".gitignore", ".gitattributes", ".dockerignore"}
+        if not (docker or git_config) and path.suffix not in (".sh", ".bash", ".toml", ".yaml", ".yml"):
             continue
         if not path.is_file():
             continue
         for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if git_config and not line.startswith("#"):
+                continue
             comment = _hash_comment(line, ".dockerfile" if docker else path.suffix)
             if _CJK.search(comment):
                 findings.append(f"{relative}:{lineno}: {comment[:100]}")
@@ -788,4 +796,24 @@ def test_internal_comments_and_docstrings_are_english() -> None:
         return
     files = [path for path in tracked if path.startswith("internal/")]
     findings = _python_comment_findings(files) + _script_comment_findings(files)
-    assert not findings, "non-English internal comments/docstrings:\n" + "\n".join(findings[:30])
+    assert not findings, "non-English internal documentation:\n" + "\n".join(findings[:30])
+
+
+def test_english_source_documentation_scope(tmp_path: Path) -> None:
+    """Check source documentation while preserving multilingual data and runtime messages."""
+    source = tmp_path / "config.py"
+    source.write_text(
+        'limit: int = Field(1, description="中文")\n'
+        'mode: str = pd.Field(description=("mode " "中文"))\n'
+        'item = Tool(description="中文")\n'
+        'raise ValueError("中文")\n',
+        encoding="utf-8",
+    )
+    assert _python_comment_findings([str(source)]) == [
+        f"{source}:1: Field description contains CJK",
+        f"{source}:2: Field description contains CJK",
+    ]
+    for name in (".gitignore", ".gitattributes", ".dockerignore", "train.Dockerfile"):
+        path = tmp_path / name
+        path.write_text("# 中文\n", encoding="utf-8")
+        assert _script_comment_findings([str(path)]) == [f"{path}:1: # 中文"]

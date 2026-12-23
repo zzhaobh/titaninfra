@@ -16,7 +16,7 @@ Thank you for improving TitanInfra.
 - `README.md` is English; `README.zh-CN.md` is its Chinese counterpart.
 - Every guide in `docs/en/` has a same-named guide in `docs/zh-CN/`.
 - Use neutral paths such as `/data/...` and `/models/...`; never commit private endpoints, local credentials, generated checkpoints, datasets, or agent-specific files.
-- Write all source code comments, including those in shell scripts, Dockerfiles, and configuration files, and all Python docstrings in English. Chinese is allowed only in Chinese user documentation (`README.zh-CN.md` and `docs/zh-CN/`) and multilingual test data.
+- Write source comments, Python docstrings and Pydantic field descriptions in English. This includes shell scripts, Dockerfiles and configuration files. Keep the same wording in the development and public trees. Preserve translated guides and multilingual examples.
 - TitanInfra publicly supports Pretrain, SFT, CPT, and RL. Use `titaninfra.rl` for RL.
 - Preserve BSD 3-Clause and applicable third-party notices in derived files.
 
