@@ -388,6 +388,21 @@ class _Endpoint:
         return value
 
 
+def _publish_receipt(version, rank=0):
+    from titaninfra.rl.services.trainer import WeightPublishReceipt
+
+    return WeightPublishReceipt(
+        policy_version=version, weight_version=str(version), backend="nccl",
+        num_parameters=1, sender_rank=rank, timings={"send_weights_s": float(rank)},
+    )
+
+
+class _PublishEndpoint(_Endpoint):
+    async def call(self, version):
+        await super().call(version)
+        return _FakeValueMesh([_publish_receipt(version, rank) for rank in range(self._num_actors)])
+
+
 class _FakeActor:
     """Mirrors the thin actor surface the runtime adapts into controller services.
 
@@ -407,9 +422,7 @@ class _FakeActor:
         restore_result=None,
     ):
         self.train = _Endpoint(events, f"{name}.train", returns=train_result, num_actors=num_actors)
-        self.publish_weights = _Endpoint(
-            events, f"{name}.publish_weights", returns={"receipt": name}, num_actors=num_actors
-        )
+        self.publish_weights = _PublishEndpoint(events, f"{name}.publish_weights", num_actors=num_actors)
         self.save_checkpoint = _Endpoint(events, f"{name}.save_checkpoint", num_actors=num_actors)
         self.resume_state = _Endpoint(events, f"{name}.resume_state", returns=resume_state, num_actors=num_actors)
         self.run_group = _Endpoint(events, f"{name}.run_group", returns=None)
@@ -1883,7 +1896,7 @@ def test_trainer_adapter_returns_all_rank_training_metrics():
         )
 
     actor.train_with_metrics = type("Endpoint", (), {"call": staticmethod(call)})()
-    service = _TrainerServiceAdapter(actor)
+    service = _TrainerServiceAdapter(actor, trainer_ranks=2)
 
     result = _run(service.train_with_metrics(("groups",), 3))
 
@@ -1908,7 +1921,54 @@ def test_trainer_adapter_rejects_inconsistent_rank_versions():
     actor.train_with_metrics = type("Endpoint", (), {"call": staticmethod(call)})()
 
     with pytest.raises(RuntimeError, match="policy_version"):
-        _run(_TrainerServiceAdapter(actor).train_with_metrics(("groups",), 3))
+        _run(_TrainerServiceAdapter(actor, trainer_ranks=2).train_with_metrics(("groups",), 3))
+
+
+@pytest.mark.parametrize("ranks", [1, 3])
+def test_trainer_adapter_rejects_wrong_rank_count_before_using_any_reply(ranks):
+    actor = _FakeActor([], "trainer", num_actors=ranks, train_result=4, resume_state=_FRESH_RESUME_STATE)
+    actor.train_with_metrics = _Endpoint(
+        [], "train_with_metrics", returns=SimpleNamespace(policy_version=4, metrics={}), num_actors=ranks,
+    )
+    actor.save_checkpoint = _Endpoint([], "save_checkpoint", returns=True, num_actors=ranks)
+    service = _TrainerServiceAdapter(actor, trainer_ranks=2)
+    for method, args, kwargs in (
+        ("train", ((), 3), {}),
+        ("train_with_metrics", ((), 3), {}),
+        ("publish_weights", (4,), {}),
+        ("save_checkpoint", ({"policy_version": 4},), {"optimizer_updated": True, "force": True}),
+        ("resume_state", (), {}),
+    ):
+        with pytest.raises(RuntimeError, match=f"expected 2 rank results, got {ranks}"):
+            _run(getattr(service, method)(*args, **kwargs))
+        assert len(getattr(actor, method).calls) == 1
+
+
+def test_trainer_adapter_rejects_rank_drift_before_forwarding_rank_zero():
+    from dataclasses import replace
+    from unittest.mock import AsyncMock
+
+    actor = _FakeActor([], "trainer", num_actors=2)
+    service = _TrainerServiceAdapter(actor, trainer_ranks=2)
+    actor.train.call = AsyncMock(return_value=_FakeValueMesh([4, 5]))
+    with pytest.raises(RuntimeError, match="policy_version"):
+        _run(service.train((), 3))
+    actor.resume_state.call = AsyncMock(return_value=_FakeValueMesh([
+        _FRESH_RESUME_STATE, {**_FRESH_RESUME_STATE, "data_cursor": 8},
+    ]))
+    with pytest.raises(RuntimeError, match="resume_state"):
+        _run(service.resume_state())
+    first, second = _publish_receipt(1), _publish_receipt(1, 1)
+    for receipts in (
+        [first, first], [second, first], [first, _publish_receipt(1, 2)], [first, _publish_receipt(2, 1)],
+        [first, replace(second, weight_version="2")], [first, replace(second, policy_version=True)],
+        [first, replace(second, sender_rank=True)], [_publish_receipt(2), _publish_receipt(2, 1)],
+    ):
+        actor.publish_weights.call = AsyncMock(return_value=_FakeValueMesh(receipts))
+        with pytest.raises(RuntimeError, match="publish_weights"):
+            _run(service.publish_weights(1))
+    actor.publish_weights.call = AsyncMock(return_value=_FakeValueMesh([first, second]))
+    assert _run(service.publish_weights(1)) is first
 
 
 def test_trainer_adapter_release_unused_memory_fans_out_and_returns_rank0_mapping():
@@ -1938,7 +1998,7 @@ def test_trainer_adapter_release_unused_memory_fans_out_and_returns_rank0_mappin
         return _FakeValueMesh([rank0_stats, rank1_stats])
 
     actor.release_unused_memory = type("Endpoint", (), {"call": staticmethod(call)})()
-    service = _TrainerServiceAdapter(actor)
+    service = _TrainerServiceAdapter(actor, trainer_ranks=2)
 
     result = _run(service.release_unused_memory())
 
@@ -2003,7 +2063,7 @@ def test_colocated_startup_releases_cache_after_version_read_and_before_all_gene
         publish = seams.events.index("trainer.publish_weights")
         assert all(seams.events.index(f"generator_{i}.start") < publish for i in range(2))
         assert seams.trainer_actor.publish_weights.calls == [((3,), {})]
-        assert all(actor.restore.calls == [((3, {"receipt": "trainer"}), {})] for actor in seams.generator_actors)
+        assert all(actor.restore.calls == [((3, _publish_receipt(3)), {})] for actor in seams.generator_actors)
     else:
         assert seams.trainer_actor.publish_weights.calls == []
     runtime.close()
@@ -2070,7 +2130,7 @@ def test_resume_replays_weights_without_training_and_passes_initial_state():
     # swap, publish the committed version N, restore with the receipt.
     assert seams.generator_actor.pause.calls == [(("wait",), {"clear_cache": True})]
     assert seams.trainer_actor.publish_weights.calls == [((3,), {})]
-    assert seams.generator_actor.restore.calls == [((3, {"receipt": "trainer"}), {})]
+    assert seams.generator_actor.restore.calls == [((3, _publish_receipt(3)), {})]
     assert seams.generator_actor.restore.results == [evidence]
 
     # No optimizer step and no N-1 replay: the run resumes at N directly.
@@ -2107,7 +2167,7 @@ def test_two_generator_resume_publishes_and_restores_every_replica():
     for actor in seams.generator_actors:
         assert actor.start.calls == [((), {})]
         assert actor.pause.calls == [(("wait",), {"clear_cache": True})]
-        assert actor.restore.calls == [((3, {"receipt": "trainer"}), {})]
+        assert actor.restore.calls == [((3, _publish_receipt(3)), {})]
         assert actor.verify_and_resume.calls == []
 
 
@@ -2856,7 +2916,7 @@ def test_controller_services_reach_actor_endpoints_verbatim():
     assert seams.rollout_actor.run_group.calls == [(("sample", "g-0", 2, 0), {})]
     assert seams.generator_actor.pause.calls == [(("wait",), {"clear_cache": True})]
     assert seams.trainer_actor.publish_weights.calls == [((8,), {})]
-    assert seams.generator_actor.verify_and_resume.calls == [((8, {"receipt": "trainer"}), {})]
+    assert seams.generator_actor.verify_and_resume.calls == [((8, _publish_receipt(8)), {})]
     assert seams.generator_actor.probe.calls == [((8,), {})]
     assert seams.trainer_actor.save_checkpoint.calls == [
         (
@@ -2866,7 +2926,7 @@ def test_controller_services_reach_actor_endpoints_verbatim():
     ]
     # One read at runtime startup, then the explicit adapter round-trip.
     assert seams.trainer_actor.resume_state.calls == [((), {}), ((), {})]
-    assert seams.generator_actor.restore.calls == [((9, {"receipt": "trainer"}), {})]
+    assert seams.generator_actor.restore.calls == [((9, _publish_receipt(8)), {})]
     assert seams.generator_actor.hibernate.calls == [((), {})]
     assert seams.generator_actor.wake_for_publish.calls == [((), {})]
     assert seams.generator_actor.complete_wakeup.calls == [((), {})]
@@ -2961,7 +3021,7 @@ def test_two_steps_propagate_versions_groups_and_completions_as_bare_values():
     # The receipt fan-out returned a per-rank ValueMesh; the controller's
     # verify call received the bare rank-0 receipt.
     receipts = [args[1] for args, _ in seams.generator_actor.verify_and_resume.calls]
-    assert receipts == [{"receipt": "trainer"}, {"receipt": "trainer"}]
+    assert receipts == [_publish_receipt(1), _publish_receipt(2)]
 
     # Group/completion propagation: what the rollout endpoint returned is a
     # real RolloutGroup carrying the completion stamped with the policy

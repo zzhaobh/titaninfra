@@ -435,6 +435,16 @@ class TestResolveCheckpointConfigResume:
 class TestResolveCheckpointConfigStage:
     """Tests for test resolve checkpoint config stage."""
 
+    def test_explicit_initial_load_does_not_warn_about_random_weights(self, tmp_path, caplog):
+        source = tmp_path / "step-2"
+        source.mkdir()
+        setup = resolve_checkpoint_config(
+            resume_from=None, ckpt_subdir="ckpt", dump_folder=str(tmp_path / "output"),
+            hf_ckpt_path=None, initial_load_path=str(source), task_name=None, stage="sft",
+        )
+        assert setup.initial_load_path == str(source)
+        assert "随机权重" not in caplog.text
+
     def test_sft_no_weights_logs_warning(self, tmp_path, caplog):
         """Verify sft no weights logs warning."""
         import logging

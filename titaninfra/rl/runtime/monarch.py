@@ -1326,35 +1326,47 @@ async def _default_setup_elastic_env(mesh: Any) -> None:
 class _TrainerServiceAdapter:
     """``SyncController`` trainer seam over the TrainerActor endpoints.
 
-    The calls fan out to all trainer ranks (collective participation) and
-    unwrap rank 0's value from the returned ``ValueMesh``; the all-rank
-    metric consistency checks of ``train_with_metrics`` are the exception
-    and are documented there.
+    Check the returned ``ValueMesh`` against the configured trainer allocation
+    before reducing metrics or accepting progress and recovery receipts.
+    No second RPC or distributed collective is needed.
     """
 
-    def __init__(self, actor: Any) -> None:
+    def __init__(self, actor: Any, *, trainer_ranks: int) -> None:
+        if type(trainer_ranks) is not int or trainer_ranks < 1:
+            raise ValueError("trainer_ranks must be a positive integer")
+        self._trainer_ranks = trainer_ranks
         self._actor = actor
         if not hasattr(actor, "train_with_metrics"):
             # Preserve old injected controller fakes; the production actor
             # always exposes the structured endpoint.
             self.train_with_metrics = None
 
-    async def train(self, groups: Any, expected_version: int) -> int:
-        result_mesh = await self._actor.train.call(groups, expected_version)
-        return result_mesh.get(0)
+    def _rank_results(self, operation: str, mesh: Any) -> list[Any]:
+        results = list(mesh.values())
+        if len(results) != self._trainer_ranks:
+            raise RuntimeError(
+                f"trainer {operation} expected {self._trainer_ranks} rank results, got {len(results)}"
+            )
+        return results
 
-    async def train_with_metrics(self, groups: Any, expected_version: int) -> Any:
-        result_mesh = await self._actor.train_with_metrics.call(groups, expected_version)
-        results = list(result_mesh.values())
-        if not results:
-            raise RuntimeError("trainer train_with_metrics returned no rank results")
-        versions = [getattr(result, "policy_version", None) for result in results]
+    @staticmethod
+    def _agreed_version(versions: list[Any]) -> int:
         if any(isinstance(version, bool) or not isinstance(version, int) for version in versions):
             raise TypeError(f"trainer rank policy_version values must be integers, got {versions!r}")
         if len(set(versions)) != 1:
             raise RuntimeError(
                 f"trainer ranks returned inconsistent policy_version values: {versions!r}"
             )
+        return versions[0]
+
+    async def train(self, groups: Any, expected_version: int) -> int:
+        result_mesh = await self._actor.train.call(groups, expected_version)
+        return self._agreed_version(self._rank_results("train", result_mesh))
+
+    async def train_with_metrics(self, groups: Any, expected_version: int) -> Any:
+        result_mesh = await self._actor.train_with_metrics.call(groups, expected_version)
+        results = self._rank_results("train_with_metrics", result_mesh)
+        version = self._agreed_version([getattr(result, "policy_version", None) for result in results])
         rank_metrics = [getattr(result, "metrics", None) for result in results]
         if any(not isinstance(metrics, Mapping) for metrics in rank_metrics):
             raise TypeError(
@@ -1364,12 +1376,30 @@ class _TrainerServiceAdapter:
         from titaninfra.rl.services.trainer import TrainStepResult
 
         return TrainStepResult(
-            policy_version=versions[0],
+            policy_version=version,
             metrics=combine_rank_metrics(rank_metrics),
         )
 
     async def publish_weights(self, version: int) -> Any:
         receipt_mesh = await self._actor.publish_weights.call(version)
+        receipts = self._rank_results("publish_weights", receipt_mesh)
+        # Timings, ULP samples and draft exports can legitimately vary by rank.
+        senders = [getattr(receipt, "sender_rank", None) for receipt in receipts]
+        if (
+            any(type(rank) is not int for rank in senders)
+            or set(senders) != set(range(self._trainer_ranks))
+            or receipt_mesh.get(0).sender_rank != 0
+        ):
+            raise RuntimeError(f"trainer publish_weights returned invalid sender ranks: {senders!r}")
+        for receipt in receipts:
+            if (
+                type(getattr(receipt, "policy_version", None)) is not int
+                or receipt.policy_version != version
+                or getattr(receipt, "weight_version", None) != str(version)
+            ):
+                raise RuntimeError(
+                    f"trainer publish_weights rank {receipt.sender_rank} did not attest version {version}"
+                )
         return receipt_mesh.get(0)
 
     async def save_checkpoint(self, state: Any, *, optimizer_updated: bool, force: bool = False) -> bool | None:
@@ -1378,9 +1408,7 @@ class _TrainerServiceAdapter:
         result_mesh = await self._actor.save_checkpoint.call(
             state, optimizer_updated=optimizer_updated
         )
-        results = list(result_mesh.values())
-        if not results:
-            raise RuntimeError("trainer checkpoint returned no rank results")
+        results = self._rank_results("checkpoint", result_mesh)
         # Older service implementations do not attest to persistence.
         if all(value is None for value in results):
             return None
@@ -1390,6 +1418,9 @@ class _TrainerServiceAdapter:
 
     async def resume_state(self) -> Any:
         result_mesh = await self._actor.resume_state.call()
+        states = self._rank_results("resume_state", result_mesh)
+        if any(state != states[0] for state in states[1:]):
+            raise RuntimeError("trainer ranks returned inconsistent resume_state records")
         return result_mesh.get(0)
 
     async def release_unused_memory(self) -> Mapping[str, int | float]:
@@ -2098,7 +2129,7 @@ class MonarchRuntime:
         else:
             self._phase = "initializing trainer"
             await self._trainer_actor.initialize.call()
-            trainer_service = _TrainerServiceAdapter(self._trainer_actor)
+            trainer_service = _TrainerServiceAdapter(self._trainer_actor, trainer_ranks=resources.trainer_gpus)
             self._phase = "reading trainer resume state"
             resumed = await trainer_service.resume_state()
             if not isinstance(resumed, Mapping):

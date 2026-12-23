@@ -1025,7 +1025,11 @@ def dense_step(trainer, it, u, lr):
     if options is not None and options.enabled:
         from titaninfra.data.block_metrics import BlockWindow
 
-        if not hasattr(trainer, "_grain_blocks"):
+        # Validation ends the native throughput window even if no training
+        # report was due. Block statistics must use the same token interval.
+        if not hasattr(trainer, "_grain_blocks") or (
+            metrics.step_last_log == completed and trainer._grain_blocks.sums is not None
+        ):
             trainer._grain_blocks = BlockWindow(options)
         blocks = trainer._grain_blocks
         with blocks.capture():

@@ -5,7 +5,7 @@ import pytest
 from tests.rl.test_pipelined_controller import _SAMPLES, _ZERO_VARIANCE_REWARDS, _controller, _run, _services
 from titaninfra.rl import AsyncConfig
 from titaninfra.rl.errors import RolloutPolicyError
-from titaninfra.rl.scheduling.async_controller import AsyncController
+from titaninfra.rl.scheduling.async_controller import AsyncController, AsyncDrainError
 from titaninfra.rl.scheduling.controller import ControllerStateError, RunState
 
 
@@ -132,13 +132,89 @@ def test_drain_failure_cancels_remaining():
         s.rollout.run_group = failing
         for _ in range(3):
             await c.submit_step(_SAMPLES)
-        with pytest.raises(RuntimeError, match="broken rollout"):
+        with pytest.raises(AsyncDrainError, match="broken rollout") as failure:
             await c.commit_next()
+        result = failure.value.result
+        assert isinstance(failure.value.__cause__, RuntimeError)
+        assert result.state is RunState.FAILED and result.trained_version == 1
+        assert result.published_version is result.checkpoint_saved is None
+        assert result.training_metrics == {"loss": 1.5}
+        assert result.committed_version == 0 and not result.optimizer_updated
+        assert (result.accepted, result.excluded, result.pending) == (4, 0, 0)
         assert cancelled.is_set() and c.in_flight_count == 0
         assert not any(e[0] == "pause" for e in s.events)
         await c.aclose()
 
     _run(scenario())
+
+
+@pytest.mark.parametrize("base", [0, 1], ids=["fresh", "restored"])
+def test_drain_failure_journals_the_trained_head_once(tmp_path, base):
+    import json
+    from collections import defaultdict
+
+    from tests.rl.test_rl_trainer import _FakeRuntime, _make_config, _only_run_dir, _run_trainer, _train
+
+    config = _make_config(tmp_path, schedule=AsyncConfig(), train=_train(tmp_path, steps=base + 2))
+    state = dict(
+        policy_version=base,
+        step_serial=base,
+        data_cursor=base * 2,
+        totals=dict(accepted=base * 3, excluded=base, pending=0),
+    )
+    services = _services(defaultdict(lambda: (1.0, 0.0)))
+    services.trainer.train_entered = asyncio.Event()
+    original = services.rollout.run_group
+
+    async def failing(sample, gid, *args):
+        if gid == f"g{base + 2}-0":
+            await services.trainer.train_entered.wait()
+            raise RuntimeError("next batch unavailable")
+        return await original(sample, gid, *args)
+
+    services.rollout.run_group = failing
+    controller = AsyncController(
+        services.rollout, services.trainer, services.generator, config.algorithm,
+        initial_state=state, config=config.schedule,
+    )
+
+    class Runtime(_FakeRuntime):
+        @property
+        def in_flight_count(self):
+            return controller.in_flight_count
+
+        def submit_step(self, samples):
+            return loop.run(controller.submit_step(samples))
+
+        def commit_next(self, **options):
+            return loop.run(asyncio.wait_for(controller.commit_next(**options), timeout=5))
+
+        def aclose(self):
+            loop.run(controller.aclose())
+
+    with asyncio.Runner() as loop, pytest.raises(AsyncDrainError, match="next batch unavailable") as failure:
+        _run_trainer(config, Runtime([], initial_state=state))
+
+    assert isinstance(failure.value.__cause__, RuntimeError)
+    root = _only_run_dir(tmp_path)
+    manifest = json.loads((root / "manifest.json").read_text())
+    assert manifest["final_policy_version"] == base
+    assert manifest["trained_version"] == base + 1
+    assert manifest["published_version"] == manifest["last_durable_checkpoint"] == (base or None)
+    assert manifest["totals"] == {"accepted": 4 + base * 3, "excluded": base, "pending": 0}
+    assert len(manifest["failures"]) == 1
+    step, = manifest["step_results"]
+    events = [json.loads(line) for line in (root / "metrics.jsonl").read_text().splitlines()]
+    event, = [row for row in events if row["event"] == "rl_step"]
+    assert event["rl/step_serial"] == step["index"] == base
+    assert event["state"] == step["state"] == "failed"
+    assert event["admission"] == {"accepted": 4, "excluded": 0, "pending": 0}
+    assert event["policy_age"] == step["policy_age"] == 0
+    assert event["error"] == step["error"] == manifest["failures"][0]["error"]
+    assert event["trained_version"] == step["trained_version"] == base + 1
+    assert event["training_metrics"] == step["training_metrics"] == {"loss": 1.5}
+    assert "trainer/step" not in event and "published_version" not in event
+    assert not any(e[0] in ("pause", "publish", "save_checkpoint_start") for e in services.events)
 
 
 def test_freeze_before_and_after_update():

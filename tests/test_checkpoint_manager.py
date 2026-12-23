@@ -471,6 +471,23 @@ def test_logs_only_config_and_identity():
     assert cfg.load_only and cfg.keep_latest_k == 0 and cfg.async_mode == "disabled"
 
 
+@pytest.mark.parametrize("load_only", [True, False])
+def test_rank_write_disagreement_precedes_async_setup(manager_type, monkeypatch, load_only):
+    import torch.distributed as dist
+
+    def disagree(modes, local):
+        assert local is load_only
+        modes[:] = [local, not local]
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 2)
+    monkeypatch.setattr(dist, "all_gather_object", disagree)
+    cfg = manager_type.Config(load_only=load_only, async_mode="async")
+    with patch.object(CheckpointManager, "__init__", side_effect=AssertionError("backend initialized")):
+        with pytest.raises(ValueError, match="save_weights differs across ranks"):
+            manager_type(config=cfg)
+
+
 def test_logs_only_source_and_no_backend_calls(manager_type, tmp_path):
     from titaninfra.checkpointing.grain import Transaction
     from titaninfra.utils.resume import resolve_checkpoint_config

@@ -1889,6 +1889,8 @@ def test_resume_already_complete_runs_zero_updates_without_touching_data(tmp_pat
     assert manifest["initial_policy_version"] == 2
     assert manifest["initial_data_cursor"] == 3
     assert manifest["step_results"] == []
+    assert manifest["trained_version"] == manifest["published_version"] == 2
+    assert manifest["last_durable_checkpoint"] == 2
     assert manifest["final_policy_version"] == 2
     assert manifest["totals"] == {"accepted": 8, "excluded": 0, "pending": 0}
     assert manifest["failure_rate"] is None
@@ -1910,6 +1912,9 @@ def test_fresh_run_records_zero_initial_state_and_keeps_existing_behavior(tmp_pa
     assert manifest["initial_policy_version"] == 0
     assert manifest["initial_data_cursor"] == 0
     assert [record["index"] for record in manifest["step_results"]] == [0, 1]
+    # The legacy fake reports no separate train, publication or disk receipts.
+    assert manifest["trained_version"] is manifest["published_version"] is None
+    assert manifest["last_durable_checkpoint"] is None
 
 
 @pytest.mark.parametrize(
@@ -3543,8 +3548,18 @@ def test_fixed_evaluation_pairs_versions(tmp_path):
     assert ids == evaluate(2, snapshot[::-1]) == evaluate(1, snapshot[::-1])
 
 
-@pytest.mark.parametrize("logging", [{}, {"save_weights": True}, {"save_weights": False}])
-def test_force_final_barrier(tmp_path, logging):
+@pytest.mark.parametrize(
+    ("logging", "steps_count", "saved", "force_last"),
+    [
+        ({}, 6, [4, 6], True),
+        ({"save_weights": True}, 6, [4, 6], True),
+        ({"save_weights": False}, 6, [], False),
+        ({"checkpoint": {"save_last": False}}, 6, [4], False),
+        ({"checkpoint": {"save_last": False}}, 4, [4], False),
+        ({"checkpoint": {"enabled": False}}, 4, [], False),
+    ],
+)
+def test_force_final_barrier(tmp_path, logging, steps_count, saved, force_last):
     flags = []
 
     class Runtime(_FakeRuntime):
@@ -3552,20 +3567,27 @@ def test_force_final_barrier(tmp_path, logging):
             flags.append(force_checkpoint)
             return super().run_step(samples, **kwargs)
 
-    config = _make_config(tmp_path, train=_train(tmp_path, steps=6, log_interval=2, ckpt_interval=4, logging=logging))
-    enabled = logging.get("save_weights", True)
+    config = _make_config(
+        tmp_path, train=_train(tmp_path, steps=steps_count, log_interval=2, ckpt_interval=4, logging=logging),
+    )
     steps = [
         dataclasses.replace(
-            _committed(i), trained_version=i, published_version=i, checkpoint_saved=enabled and i in (4, 6)
-        ) for i in range(1, 7)
+            _committed(i), trained_version=i, published_version=i, checkpoint_saved=i in saved,
+            phase_seconds={"train": 0.25},
+        ) for i in range(1, steps_count + 1)
     ]
     result, _ = _run_trainer(config, Runtime(steps))
-    assert flags == [False] * 5 + [enabled]
+    assert flags == [False] * (steps_count - 1) + [force_last]
     manifest = json.loads((Path(result.run_dir) / "manifest.json").read_text())
-    assert manifest["final_policy_version"] == manifest["trained_version"] == manifest["published_version"] == 6
+    assert manifest["final_policy_version"] == manifest["trained_version"] == manifest["published_version"] == steps_count
     assert [s["checkpoint_saved"] for s in manifest["step_results"]] == [s.checkpoint_saved for s in steps]
-    assert manifest["last_durable_checkpoint"] == (6 if enabled else None)
-    if not enabled:
+    assert manifest["last_durable_checkpoint"] == (saved[-1] if saved else None)
+    journal = (Path(result.run_dir) / "metrics.jsonl").read_text().splitlines()
+    events = [row for row in map(json.loads, journal) if row.get("event") == "rl_step"]
+    assert [row["trainer/step"] for row in events] == list(range(1, steps_count + 1))
+    assert [row["trainer/step"] for row in events if row["checkpoint_saved"]] == saved
+    assert all(row["phase_seconds"]["train"] == 0.25 for row in events)
+    if not saved:
         assert result.ckpt_dir is None
         assert manifest["last_durable_checkpoint"] is None
         assert manifest["save_weights"] is False

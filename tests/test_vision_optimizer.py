@@ -276,3 +276,68 @@ def test_vision_adamw_dcp_next_update_matches_and_changed_freeze_is_rejected(
     assert _equal_tree(restored.state_dict(), expected_model)
     assert _equal_tree(restored_optim.optimizers.state_dict(), expected_optimizer)
     assert _equal_tree(restored_optim.lr_schedulers.state_dict(), expected_scheduler)
+
+
+@pytest.mark.parametrize("change", ["connector", "shared"])
+def test_full_rejects_lr_only_drift_before_load(tmp_path, monkeypatch, change):
+    from torchtitan.components.optim import LRSchedulersContainer
+
+    from titaninfra.checkpointing import grain
+
+    # Disk inventory and history are outside this schedule-only test.
+    monkeypatch.setattr(grain.Selection, "verify", lambda *_: None)
+    monkeypatch.setattr(grain, "reconcile", lambda _: {})
+    group = NS(agree=lambda fn: fn(), leader=lambda fn: fn())
+
+    def start(selection, *, connector=2.0, shared=0.5):
+        train = recipe(
+            steps=4,
+            optimizer_implementation="for-loop",
+            layer_lr_overrides={r"^layers\.6\.": shared},
+            vision_training={
+                "backbone": {"freeze": False, "lr_multiplier": 0.25},
+                "connector": {"freeze": False, "lr_multiplier": connector},
+            },
+        )
+        model, spec = _parts(nested=True)
+        optim = _build(train, model, spec)
+        cfg = LRSchedulersContainer.Config(warmup_steps=1, decay_type="cosine", min_lr_factor=0.1)
+        optim.lr_schedulers = cfg.build(optimizers=optim.optimizers, training_steps=4)
+        manager = NS(
+            folder=tmp_path, states={}, _load_checkpoint=lambda *_a, **_k: pytest.fail("read before admission")
+        )
+        trainer = NS(
+            engine=NS(checkpointer=manager, model_parts=[model], optim=optim, num_completed_steps=0),
+            dataloader=NS(group=group, cfg=NS(calibration=0), main_steps=4, mm=True),
+            grain_key="same",
+            output=NS(identity=NS(run_id="same")),
+            config=NS(training=NS(steps=4), optim=NS(lr_scheduler=cfg), model=spec),
+        )
+        return grain.Transaction(trainer, selection, train)
+
+    initial = start(grain.Selection())
+    saved = grain.Selection(
+        tmp_path / "step-1",
+        "receipt",
+        info=dict(
+            run="same",
+            step=1,
+            schedule=initial.schedule,
+            contract=initial.contract,
+            cuda=torch.cuda.is_available(),
+            boundaries={},
+        ),
+        data=dict(planner=dict(key="same"), steps=4),
+    )
+    assert start(saved).schedule == initial.schedule
+    changed = {change: 0.75}
+    other = start(grain.Selection(), **changed)
+    assert other.contract[0] == initial.contract[0]
+    assert other.contract[1].keys() == initial.contract[1].keys()
+    assert {k for k in initial.schedule if initial.schedule[k] != other.schedule[k]} == {
+        "vision_training" if change == "connector" else "layer_lr_overrides"
+    }
+    # A later failure comparing restored optimizer settings would mask a lost schedule check.
+    monkeypatch.setattr(grain, "live", lambda *_: pytest.fail("passed schedule preflight"))
+    with pytest.raises(ValueError, match="inconsistent Grain FULL"):
+        start(saved, **changed)

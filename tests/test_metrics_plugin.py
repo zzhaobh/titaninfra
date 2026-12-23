@@ -366,3 +366,184 @@ class TestIndependentDiagnosticConsumer:
                     tx._save_committed_step.assert_called_once_with(1)
             finally:
                 manager.close()
+
+    def test_torchtitan_pending_loss_final_flush_and_sv_update_parity(self, monkeypatch, tmp_path):
+        from dataclasses import replace
+        from time import monotonic, sleep
+        from types import SimpleNamespace as NS
+
+        import torch
+        from torchtitan import trainer as native
+        from torchtitan.observability import metrics
+
+        from tests.conftest import make_test_train_config
+        from tests.test_checkpoint_state_audit import TestCheckpointConfigMapping
+        from titaninfra.monitoring.sv_entropy import SVEntropyPlugin
+        from titaninfra.monitoring.update_dispatch import install_dispatch
+
+        # Keep the actual Trainer.train loop and MetricsProcessor, with CPU counters
+        # in place of accelerator statistics and no process group or profiler.
+        monkeypatch.setattr(native, "torch", NS(distributed=NS(get_rank=lambda: 1)))
+        monkeypatch.setattr(native, "dist_utils", NS(set_pg_timeouts=MagicMock()))
+        monkeypatch.setattr(native, "sl", MagicMock())
+        monkeypatch.setattr(metrics.utils, "get_peak_flops", lambda name: None)
+        monkeypatch.setattr(metrics, "sl", MagicMock())
+
+        class DelayedDelivery(SVEntropyPlugin):
+            draining = False
+
+            def poll(self, step):
+                if self.draining:
+                    return super().poll(step)
+                if step != 2:
+                    return []
+                # Hold sample 1 until loss 2 is pending. Sample 3 stays until close.
+                deadline = monotonic() + 5
+                while monotonic() < deadline:
+                    if rows := super().poll(step):
+                        return rows
+                    sleep(0.001)
+                raise AssertionError("first SV sample never completed")
+
+            def close(self, step):
+                self.draining = True
+                return super().close(step)
+
+        def run(enabled, save_weights=False):
+            root = tmp_path / f"sv-{enabled}-save-{save_weights}"
+            options = dict(
+                steps=4,
+                warmup_steps=0,
+                async_checkpoint="disabled",
+                logging={
+                    "metrics": {"interval": 2},
+                    "diagnostics": {
+                        "sv_entropy": {"enabled": enabled, "asynchronous": True, "interval": 2, "offset": 1}
+                    },
+                    "checkpoint": {"interval": 3, "save_first": True, "save_last": True, "keep_latest_k": 0},
+                },
+            )
+            if save_weights is not None:
+                options["logging"]["save_weights"] = save_weights
+            train = make_test_train_config(**options)
+            memory = MagicMock(device_name="cpu")
+            memory.get_peak_stats.return_value = metrics.DeviceMemStats(0, 0, 0, 0, 0, 0)
+            processor = metrics.MetricsProcessor(
+                metrics.MetricsProcessor.Config(log_freq=2, loggers=[]),
+                parallelism_context=NS(non_data_parallel_size=1),
+                device_memory_monitor=memory,
+            )
+            events, states = [], []
+            model = torch.nn.Module()
+            model.weight = torch.nn.Parameter(torch.eye(4))
+            optim = torch.optim.SGD(model.parameters(), lr=0.01, momentum=0.9)
+            scheduler = torch.optim.lr_scheduler.ExponentialLR(optim, gamma=0.9)
+            cfg = TestCheckpointConfigMapping._build_config(**options)
+            manager = replace(cfg, folder=str(root)).build(
+                model_parts=[model], optimizers=optim, lr_schedulers=scheduler,
+                ema=None, extra_states={}, sd_adapter=None,
+            )
+            if save_weights is False:
+                assert manager.load_only and manager.stager is None
+                manager._save = MagicMock(side_effect=AssertionError("checkpoint writer called in logs-only run"))
+            engine = MagicMock(num_completed_steps=0, model_parts=[model])
+            saves = []
+
+            def save(*, last_step):
+                step = engine.num_completed_steps
+                events.append(("boundary", step))
+                if manager.save(step, last_step=last_step):
+                    saves.append(step)
+
+            engine.save_checkpoint.side_effect = save
+
+            def log(values, step):
+                if "sv_entropy/mean" in values:
+                    assert values["diagnostics/sv_lag"] == 1
+                    if step == 1:
+                        assert processor._pending.step == 2
+                    else:
+                        assert processor._pending is None
+                    events.append(("sv", step))
+                else:
+                    events.append(("loss", step))
+                    assert values["loss_metrics/global_avg_loss"] == states[step - 1][0]
+                    assert values["throughput(tps)"] > 0
+
+            processor.loggers.append(NS(log=log, close=lambda: events.append(("closed", 4))))
+
+            def update(_):
+                step = engine.num_completed_steps + 1
+                report = processor.should_log(step)
+                if processor.step_last_log == step - 1:
+                    processor.reset()
+                mask = (torch.arange(16).reshape(4, 4) + step) % 3 != 0
+                processor.ntokens_since_last_log += int(mask.sum())
+                processor.data_loading_times.append(0.0)
+                optim.zero_grad()
+                loss = (model.weight[mask] * step).square().mean()
+                loss.backward()
+                processor.flush()
+                optim.step()
+                scheduler.step()
+                engine.num_completed_steps = step
+                states.append(
+                    (
+                        loss.item(),
+                        model.weight.grad.clone(),
+                        model.weight.detach().clone(),
+                        optim.state[model.weight]["momentum_buffer"].clone(),
+                        mask,
+                        scheduler.get_last_lr(),
+                        scheduler.last_epoch,
+                        processor.ntokens_since_last_log,
+                    )
+                )
+                if report:
+                    processor.log_async(step, loss, loss, model.weight.grad.norm(), num_flops=32)
+
+            trainer = NS(
+                engine=engine,
+                train_step=update,
+                metrics_processor=processor,
+                config=NS(training=NS(steps=4), validator=None, comm=NS(train_timeout_seconds=60)),
+                should_continue_training=lambda: engine.num_completed_steps < 4,
+                microbatch_generator=iter,
+                dataloader=[],
+            )
+            sv = DelayedDelivery([model], interval=2, offset=1, asynchronous=True, min_ndim_size=1) if enabled else None
+            install_dispatch(trainer, train, sv=sv)
+            try:
+                native.Trainer.train(trainer)
+                assert processor._pending is None
+                assert events[-1] == ("loss", 4)
+            finally:
+                processor.close()
+                manager.close()
+            expected = [] if save_weights is False else [1, 3, 4]
+            assert saves == expected
+            assert sorted(int(p.parent.name[5:]) for p in root.glob("step-*/.metadata")) == expected
+            if save_weights is False:
+                manager._save.assert_not_called()
+                assert not list(root.rglob("*"))
+            return events, states
+
+        baseline, expected = run(False)
+        observed, actual = run(True)
+        assert observed == [
+            ("boundary", 1),
+            ("sv", 1),
+            ("boundary", 2),
+            ("loss", 2),
+            ("boundary", 3),
+            ("boundary", 4),
+            ("loss", 4),
+            ("sv", 3),
+            ("closed", 4),
+        ]
+        assert baseline == [event for event in observed if event[0] != "sv"]
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        for write in (None, True):
+            events, states = run(False, save_weights=write)
+            assert events == baseline
+            torch.testing.assert_close(states, expected, rtol=0, atol=0)

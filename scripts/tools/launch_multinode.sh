@@ -1,16 +1,16 @@
 #!/bin/bash
-# Multi-node torchrun launcher for JoyBuilder clusters
+# Multi-node torchrun launcher and single-host controller entry point
 #
 # Usage:
 #   bash scripts/tools/launch_multinode.sh <train_script.py> [additional arguments]
-#   bash scripts/tools/launch_multinode.sh scripts/train/pretrain_qwen3_30b_2node16gpu.py
+#   bash scripts/tools/launch_multinode.sh --controller <controller.py> [additional arguments]
 #
 # Fault tolerance:
 #   ELASTIC=1 (default)  Use c10d rendezvous and restart automatically.
 #   ELASTIC=0            Use static rendezvous for faster startup without restarts.
 #
 # Debugging:
-#   CLEANUP_STALE=0    Skip host-wide cache removal and process cleanup on shared workers.
+#   CLEANUP_STALE=1    Opt into host-wide cache and process cleanup on a dedicated worker.
 #   DEBUG=0 (default)  Maximize throughput: async CUDA, no distributed logs, NCCL WARN.
 #   DEBUG=1            Sync CUDA for precise stacks at much lower TPS; distributed and NCCL logs at INFO.
 #
@@ -32,9 +32,13 @@ set -euo pipefail
 # ─────────────────────────────────────────────
 # 0. Parse training script arguments
 # ─────────────────────────────────────────────
+controller=0
+if [[ ${1:-} == --controller ]]; then
+    controller=1
+    shift
+fi
 if [[ $# -lt 1 ]]; then
-    echo "Usage: bash $0 <train_script.py> [additional arguments]"
-    echo "Example:   bash $0 scripts/train/pretrain_qwen3_30b_2node16gpu.py"
+    echo "Usage: bash $0 [--controller] <train_script.py> [additional arguments]"
     exit 1
 fi
 
@@ -49,11 +53,50 @@ fi
 # ─────────────────────────────────────────────
 # 1. Read the JoyBuilder environment
 # ─────────────────────────────────────────────
-NNODES="${PET_NNODES:-1}"
-NODE_RANK="${PET_NODE_RANK:-0}"
-MASTER_ADDR="${PET_MASTER_ADDR:-127.0.0.1}"
+if [[ -n ${LOCAL_RANK+x} ]]; then
+    echo "[error] Run the launcher once per pod, outside torchrun"
+    exit 1
+fi
+export PYTHONPATH="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONUNBUFFERED=1
+# At pod entry WORLD_SIZE and RANK may describe pods. torchrun sets worker ranks later.
+NNODES="${PET_NNODES:-${NNODES:-${WORLD_SIZE:-1}}}"
+NODE_RANK="${PET_NODE_RANK:-${NODE_RANK:-${RANK:-}}}"
+if [[ $NNODES != 1 && $NNODES != *:* && ${ELASTIC:-1} == 0 && -z $NODE_RANK ]]; then
+    echo "[error] Static multi-pod jobs require NODE_RANK"
+    exit 1
+fi
+NODE_RANK="${NODE_RANK:-0}"
+MASTER_ADDR="${PET_MASTER_ADDR:-${MASTER_ADDR:-127.0.0.1}}"
 MASTER_PORT="${PET_MASTER_PORT:-${MASTER_PORT:-29500}}"           # Prefer the platform-provided port.
-NPROC_PER_NODE="${PET_NPROC_PER_NODE:-${CHOGORI_VGPU:-${NPROC_PER_NODE:-8}}}"  # Prefer the platform-provided GPU count.
+NPROC_PER_NODE="${PET_NPROC_PER_NODE:-${CHOGORI_VGPU:-${NPROC_PER_NODE:-${GPUS_PER_NODE:-gpu}}}}"
+JOB_ID="${JOB_ID:-${PET_RDZV_ID:-}}"
+
+if [[ ! $NNODES =~ ^[1-9][0-9]*(:[1-9][0-9]*)?$ || ! $NODE_RANK =~ ^(0|[1-9][0-9]*)$ ]]; then
+    echo "[error] Expected NNODES=N or MIN:MAX and a non-negative NODE_RANK"
+    exit 1
+fi
+if (( controller )); then
+    if [[ $NNODES != 1 || $NODE_RANK != 0 ]]; then
+        echo "[error] A single controller requires one host at rank zero"
+        exit 1
+    fi
+    # Preserve downloaded datasets before redirecting the build caches.
+    export HF_HUB_CACHE="${HF_HUB_CACHE:-${HF_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/huggingface}/hub}"
+    ELASTIC=0
+elif [[ $NNODES == *:* ]]; then
+    if [[ ${ELASTIC:-1} != 1 || -z $JOB_ID ]] || (( ${NNODES%:*} > ${NNODES#*:} )); then
+        echo "[error] A node range requires MIN <= MAX, ELASTIC=1 and a unique JOB_ID"
+        exit 1
+    fi
+elif (( NODE_RANK >= NNODES )); then
+    echo "[error] NODE_RANK must be smaller than NNODES"
+    exit 1
+fi
+if [[ $NNODES != 1 && ( $MASTER_ADDR == localhost || $MASTER_ADDR == 127.* ) ]]; then
+    echo "[error] Multi-pod jobs require a shared MASTER_ADDR"
+    exit 1
+fi
 
 echo "[launch] nnodes=${NNODES}  node_rank=${NODE_RANK}  master=${MASTER_ADDR}:${MASTER_PORT}"
 
@@ -74,7 +117,7 @@ echo "[launch] nnodes=${NNODES}  node_rank=${NODE_RANK}  master=${MASTER_ADDR}:$
 # ─────────────────────────────────────────────
 ELASTIC="${ELASTIC:-1}"
 DEBUG="${DEBUG:-0}"
-CLEANUP_STALE="${CLEANUP_STALE:-1}"
+CLEANUP_STALE="${CLEANUP_STALE:-0}"
 
 if [[ "$ELASTIC" == "1" ]]; then
     MAX_RESTARTS="${MAX_RESTARTS:-3}"
@@ -227,7 +270,14 @@ echo "[launch] Local cache (builds/file locks/HF) → ${LOCAL_CACHE_ROOT} (node-
 # For a permanent fix, cherry-pick pytorch#180422 or upgrade to a version containing it.
 export TORCHINDUCTOR_FX_GRAPH_CACHE="${TORCHINDUCTOR_FX_GRAPH_CACHE:-0}"
 
-# Submitted jobs lack interactive SSH access, so remove stale files automatically:
+if (( controller )); then
+    # The controller creates its own worker group and rendezvous.
+    unset RANK WORLD_SIZE LOCAL_WORLD_SIZE MASTER_ADDR MASTER_PORT GROUP_RANK GROUP_WORLD_SIZE
+    unset ROLE_NAME ROLE_RANK ROLE_WORLD_SIZE "${!TORCHELASTIC_@}"
+    exec python3 "$TRAIN_SCRIPT" "$@"
+fi
+
+# Dedicated workers may opt into removing stale files at startup:
 # Triton and torchelastic files in /tmp, plus old locks in TMPDIR.
 if [[ "$CLEANUP_STALE" == "1" ]]; then
     rm -rf /tmp/torchinductor_* /tmp/triton_* /tmp/*_cache_filelock \

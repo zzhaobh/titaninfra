@@ -373,3 +373,55 @@ def test_schedule_invalid_inputs(invalid):
         train(logging=invalid)
     with pytest.raises(ValueError):
         train(logging={"metrics": {"interval": 1}}).model_copy(update={"logging": invalid})
+
+
+@pytest.mark.parametrize("probe", ["moe_health", "sv_entropy", "weight_norm"])
+def test_model_schedule_rejects_pipeline_probes_before_model_build(probe):
+    from tests.conftest import make_test_model_config
+    from titaninfra.monitoring.schedule import validate_model_schedule
+
+    model = make_test_model_config(name="deepseek_v3/16B", pp=2)
+    with pytest.raises(ValueError, match=rf"{probe}.*PP1"):
+        validate_model_schedule(model, train(logging={"diagnostics": {probe: {"enabled": True}}}))
+    validate_model_schedule(model, train(logging={"diagnostics": {probe: {"enabled": False}}}))
+
+
+def test_model_schedule_keeps_legacy_and_metrics_only_pipeline_paths():
+    from tests.conftest import make_test_model_config
+    from titaninfra.monitoring.schedule import validate_model_schedule
+
+    model = make_test_model_config(name="deepseek_v3/16B", pp=2)
+    validate_model_schedule(model, train(enable_moe_health_monitor=True))
+    validate_model_schedule(model, train(logging={"checkpoint": {"interval": 5}}, enable_sv_entropy_monitor=True))
+    validate_model_schedule(model, train(logging={"metrics": {"interval": 2}}))
+    with pytest.raises(ValueError, match="moe_health.*PP1"):
+        validate_model_schedule(model, train(logging={"metrics": {"interval": 2}}, enable_moe_health_monitor=True))
+
+
+@pytest.mark.parametrize("tp,ep", [(1, 8), (2, 1), (2, 4)])
+def test_model_schedule_allows_non_pipeline_sharding(tp, ep):
+    from tests.conftest import make_test_model_config
+    from titaninfra.monitoring.schedule import validate_model_schedule
+
+    model = make_test_model_config(name="deepseek_v3/16B", tp=tp, ep=ep)
+    probes = {key: {"enabled": True} for key in ("moe_health", "sv_entropy", "weight_norm")}
+    validate_model_schedule(model, train(logging={"diagnostics": probes}))
+
+
+def test_model_schedule_inkling_global_request_is_rank_local(caplog):
+    from tests.conftest import make_test_model_config
+    from titaninfra.monitoring.schedule import validate_model_schedule
+
+    model = make_test_model_config(name="inkling2_loop/Mini", ep=8)
+    cfg = train(logging={"diagnostics": {"moe_health": {"enabled": True, "ep_reduce_interval": 10}}})
+    before = cfg.model_dump()
+    validate_model_schedule(model, cfg)
+    assert "rank-local on EP8" in caplog.text and "ep_reduce_interval=10" in caplog.text
+    assert cfg.model_dump() == before
+    caplog.clear()
+    local = cfg.model_copy(update={"logging": {"diagnostics": {"moe_health": {"ep_reduce_interval": 0}}}})
+    validate_model_schedule(model, local)
+    assert "rank-local" not in caplog.text
+    for axis in ("tp", "cp"):
+        with pytest.raises(ValueError, match="TP1, CP1 and PP1"):
+            validate_model_schedule(model.model_copy(update={axis: 2}), cfg)

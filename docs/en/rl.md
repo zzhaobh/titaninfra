@@ -467,8 +467,9 @@ The runtime has two sides on the same NCCL world:
 - **Checkpoints.** Every update publishes weights, verifies checksums and probes
   the new version with fresh requests before commit. `train.ckpt_interval >= 1`
   counts policy versions independently of evaluation. Keep `train.async_checkpoint`
-  set to `"disabled"`. At multiples of the interval, at step 1 if
-  `enable_first_step_checkpoint` is enabled, and on the final committed update,
+  set to `"disabled"`. With writes enabled, at multiples of the interval,
+  at step 1 if `enable_first_step_checkpoint` is enabled, and by default
+  on the final committed update,
   the trainer saves a full DCP (model, optimizer, scheduler, RNG and mirrored
   joint state), then writes `step-N/rl_state.json` atomically. Other updates
   stay in memory without creating a directory. Empty steps advance the cursor
@@ -534,7 +535,7 @@ other combinations:
 | Loss | `kl_coef=0`, `loss_reduction="token_mean"` |
 | Sampling | `top_p=1`, `top_k=0`, `0.01 ≤ temperature ≤ 2` (shared default 0.5, the generator derives from the rollout); `generator.structured_outputs` is evaluation/client-only and rejected for RL training |
 | Consistency | `stability.mode="strict_native"` only |
-| Checkpoints | `ckpt_interval >= 1`, `async_checkpoint="disabled"`; forced final save, resume from the latest complete DCP and sidecar |
+| Checkpoints | `ckpt_interval >= 1`, `async_checkpoint="disabled"`. By default the last update is saved. Restore requires a complete DCP and sidecar. |
 
 Anything else — prefill/decode (PD) disaggregation, partial rollouts,
 overlapping weight transfer with training, worker or generator failover,
@@ -723,6 +724,34 @@ workflow.
 
 ## Checkpoint and verification costs
 
+For a short run that needs logs but no new recovery point, pass
+`logging=LoggingConfig(save_weights=False)` to `TrainConfig`. Import
+`LoggingConfig` and `CheckpointSchedule` from `titaninfra.monitoring.config`.
+This skips the first, periodic and final writes. Weight publication,
+verification and metric reporting continue. `async_checkpoint="disabled"`
+selects synchronous I/O. It leaves the write policy unchanged.
+
+To keep periodic saves, use `LoggingConfig(checkpoint=CheckpointSchedule(interval=10, save_first=False, save_last=True))`.
+A 12-update run saves versions 10 and 12. Setting `save_last=False`
+removes only the extra final save. Version 10 remains due even if the run
+ends there. Avoid conflicting [checkpoint settings](config.md#validation-data-loading-and-checkpoint).
+
+Read `manifest.json` after shutdown to distinguish progress from recovery.
+
+| Field | Last confirmed event |
+|---|---|
+| `trained_version` | The trainer reported a successful optimizer update. |
+| `published_version` | The serving replicas verified the expected version. |
+| `final_policy_version` | The controller committed the update. |
+| `last_durable_checkpoint` | The runtime confirmed a recoverable checkpoint or restored one at startup. |
+
+If version 12 trained but publication failed after version 11 committed,
+and the last complete checkpoint is 10, the four values are 12, 11, 11
+and 10. Resume from 10. A fresh run with no checkpoint reports `null` for
+`last_durable_checkpoint`. In `metrics.jsonl`, `checkpoint_saved=false`
+means the step skipped a write. A missing field means there was no storage
+receipt. A failed step can retain training metrics without a `trainer/step` point.
+
 The Geometry3K, generated image grid, GSM8K calculator and SQuAD search recipes
 record `task_pair.json` in the attempt directory. Use the pinned local
 safetensors snapshot. At startup each actor checks its dataset order, recipe,
@@ -733,8 +762,9 @@ metadata. Saving and restoring each require a full verification read. Giving
 a checkpoint root selects its highest step and stops startup if that step is
 incomplete, pruned or damaged. To recover an older retained step, set
 `train.resume_from` to its explicit `step-N` directory and choose a fresh
-checkpoint root. The driver copies and verifies the selected files again
-before starting trainers. Bound resumes require the task binding and the full
+checkpoint root. With writes enabled the driver copies and verifies the
+selected files before starting trainers. A logs-only resume verifies and
+reads the source in place. Bound resumes require the task binding and the full
 training state. Leave `train.exclude_from_loading` empty.
 
 An empty batch advances the input cursor and preserves the last publication
@@ -749,7 +779,7 @@ rank-zero trainer records worker process IDs, GPU UUIDs and communicator
 coordinates in `run.json` after publication. Sampled checks additionally use
 the checksum middleware described below.
 
-On a 16B MoE, each synchronous DCP save wrote about 125 GB and each full CPU SHA-256 check took about 34 s including device copies. For production, try `train.ckpt_interval=10`, `train.keep_latest_k=2` (1 is invalid). A crash can lose updates since the last save; the final update forces a save. Keep per-update saves for strict recovery tests.
+On a 16B MoE, each synchronous DCP save wrote about 125 GB and each full CPU SHA-256 check took about 34 s including device copies. For production, try `train.ckpt_interval=10`, `train.keep_latest_k=2` (1 is invalid). A crash can lose updates since the last save. Keep per-update saves for strict recovery tests.
 
 `weights.verification_mode="full"` is the default. When `"sampled"` is selected, the TitanInfra launcher automatically loads the bundled worker/middleware extension (`titaninfra.rl.backends.vllm.digest_extension`) via vLLM's `--worker-extension-cls` and `--middleware`, so full responses advertise `supports_tensor_names: true` and `tensor_names` are filtered on the worker before CPU hashing. An external server without that capability fails loudly on the first sampled request. Startup, recovery, every `weights.full_verify_interval` versions (default 20) and the final update use full checks. Other versions compare 16 rotating tensors across replicas; unsampled drift may go undetected. With Kimi-VL-A3B on a two-trainer/two-generator GPU split, combining `ckpt_interval=10` with sampled checks improved 12-update throughput from 18.52 to **46.60 updates/hour (2.52x)**, cutting normal-step median time to 32.96 s and checksum RPC from ~33 s to 0.03–1.73 s. Changed counts compare against each tensor’s last observation.
 

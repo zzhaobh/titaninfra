@@ -20,6 +20,7 @@ class DiagnosticEvent:
 def weight_norm(model_parts):
     """Compute the trainable L2 norm once per shared parameter on its native mesh."""
     import torch
+    import torch.distributed as dist
     from torch.distributed.tensor import DTensor
 
     # Sum only tensors with identical sharding. Redistribute each scalar
@@ -31,12 +32,22 @@ def weight_norm(model_parts):
                 if not p.requires_grad or id(p) in seen:
                     continue
                 seen.add(id(p))
-                square = torch.linalg.vector_norm(p.detach(), dtype=torch.float32).square()
-                key = (square.device_mesh, square.placements) if isinstance(square, DTensor) else square.device
+                local = p.detach()
+                key = (None, ())
+                if isinstance(local, DTensor):
+                    if any(placement.is_partial() for placement in local.placements):
+                        raise ValueError("weight norm requires materialized weights")
+                    axes = tuple(i for i, placement in enumerate(local.placements) if placement.is_shard())
+                    key = local.device_mesh, axes
+                    local = local.to_local()
+                square = torch.linalg.vector_norm(local, dtype=torch.float32).square()
                 totals[key] = totals[key] + square if key in totals else square
         if not totals:
             return {}
-        total = sum(v.full_tensor() if isinstance(v, DTensor) else v for v in totals.values())
+        for (mesh, axes), value in totals.items():
+            for axis in axes:
+                dist.all_reduce(value, group=mesh.get_group(axis))
+        total = sum(totals.values())
         return {"diagnostics/weight_norm": total.sqrt().item()}
 
 
@@ -104,21 +115,35 @@ class UpdateDispatch:
 
 
 def install_dispatch(trainer, train, *, moe=None, sv=None):
+    from titaninfra.monitoring.mtp_builtin import BuiltinMTPMetrics
     from titaninfra.monitoring.schedule import resolve_schedule
 
     schedule = resolve_schedule(train)
     processor = trainer.metrics_processor
+    if callable(getattr(sv, "bind_consumer", None)):
+        sv.bind_consumer(any(not isinstance(logger, BuiltinMTPMetrics) for logger in processor.loggers))
     engine = trainer.engine
     horizon = trainer.config.training.steps
 
-    def emit(event):
-        # MTP adapters enrich only completed loss windows.
-        from titaninfra.monitoring.mtp_builtin import BuiltinMTPMetrics
+    failed_sinks = set()
+    first_failure = None
 
+    def emit(event):
+        nonlocal first_failure
+        # MTP adapters enrich only completed loss windows.
         for logger in processor.loggers:
             if isinstance(logger, BuiltinMTPMetrics):
                 continue
-            logger.log(dict(event.values), event.step)
+            if id(logger) in failed_sinks:
+                continue
+            try:
+                logger.log(dict(event.values), event.step)
+            except Exception as error:
+                # One rank owns the sink. Never strand its peers at the next
+                # collective or interrupt the save that follows train_step.
+                failed_sinks.add(id(logger))
+                if first_failure is None:
+                    first_failure = (event.attempt, event.step, error.with_traceback(None))
 
     dispatcher = UpdateDispatch(
         schedule,
@@ -152,10 +177,21 @@ def install_dispatch(trainer, train, *, moe=None, sv=None):
 
     def close():
         try:
-            dispatcher.close(engine.num_completed_steps)
+            try:
+                # TorchTitan normally drains this after the next forward or
+                # at successful exhaustion. A failed forward/save bypasses both.
+                pending = getattr(processor, "_pending", None)
+                if pending is not None and pending.step <= engine.num_completed_steps:
+                    processor.flush()
+            finally:
+                dispatcher.close(engine.num_completed_steps)
         finally:
             original_close()
+        if first_failure is not None:
+            attempt, source, error = first_failure
+            raise RuntimeError(f"diagnostic export failed at attempt {attempt}, update {source}") from error
 
-    processor.should_log = should_log
+    if train.logging.metrics is not None or not hasattr(processor, "should_log"):
+        processor.should_log = should_log
     trainer.train_step = train_step
     processor.close = close

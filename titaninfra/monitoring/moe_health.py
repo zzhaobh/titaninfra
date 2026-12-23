@@ -201,7 +201,7 @@ class MoEHealthPlugin:
             loss_mesh = parallel_dims.get_optional_mesh("loss")
             if loss_mesh is not None:
                 self._loss_pg = loss_mesh.get_group()
-                self._rank = dist.get_rank()
+                self._rank = dist.get_rank(self._loss_pg)
 
         for moe in self._moe_layers:
             tokens_buffer = _resolve_tokens_buffer(moe)
@@ -324,10 +324,8 @@ class MoEHealthPlugin:
             if not due:
                 continue
             del self._windows[prefix]
-            if prefix == "moe_global":
-                dist.reduce(window.counts, dst=0, group=self._loss_pg, op=dist.ReduceOp.SUM)
-                if self._rank != 0:
-                    continue
+            if prefix == "moe_global" and not self._reduce_to_loss_owner(window.counts):
+                continue
             snapshot = window.counts.cpu()
             if self._inkling is not None:
                 metrics.update(self._inkling.summarize(snapshot))
@@ -347,8 +345,13 @@ class MoEHealthPlugin:
             metrics.update(window.coverage(prefix, step, assignments))
         return metrics
 
+    def _reduce_to_loss_owner(self, counts: torch.Tensor) -> bool:
+        # Loss groups need not contain world rank zero. Only the group's owner publishes.
+        dist.reduce(counts, group_dst=0, group=self._loss_pg, op=dist.ReduceOp.SUM)
+        return self._rank == 0
+
     def _maybe_reduce_global(self, step: int) -> dict[str, Any]:
-        """Periodically reduce expert counts and compute rank-0 global metrics."""
+        """Periodically reduce expert counts to each loss group's first rank."""
         if self._loss_pg is None or self._ep_reduce_interval <= 0:
             return {}
         if step % self._ep_reduce_interval != 0:
@@ -358,9 +361,7 @@ class MoEHealthPlugin:
         if self._has_ac:
             stacked = stacked / 2.0
 
-        dist.reduce(stacked, dst=0, group=self._loss_pg, op=dist.ReduceOp.SUM)
-
-        if self._rank != 0:
+        if not self._reduce_to_loss_owner(stacked):
             return {}
 
         metrics: dict[str, Any] = {}

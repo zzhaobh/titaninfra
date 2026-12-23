@@ -379,7 +379,7 @@ loss mask 逐 token 对齐。
   默认静态调度下 trainer 与 generator GPU 是不相交集合。
 - **Checkpoint。** 每次更新在提交前都要发布权重、核对校验和并用新请求探测新版本。
   `train.ckpt_interval >= 1` 按策略版本计，与是否评估无关；`train.async_checkpoint` 必须为 `"disabled"`。
-  版本为间隔的整数倍、启用 `enable_first_step_checkpoint` 时的第 1 步以及末次提交更新，
+  开启写入后，版本为间隔的整数倍时、启用 `enable_first_step_checkpoint` 时的第 1 步，以及默认配置下的末次提交更新，
   均保存完整 DCP（模型、优化器、调度器、RNG 和联合状态镜像），再原子写入 `step-N/rl_state.json`。
   其余更新仅改变内存状态，不创建目录。空步只推进数据游标与步序号，当前版本已有持久屏障时才改写 sidecar。
   恢复时加载最近完整的 DCP 与 sidecar，恢复计数并在新 rollout 前重新发布权重，
@@ -434,7 +434,7 @@ loss mask 逐 token 对齐。
 | Loss | `kl_coef=0`，`loss_reduction="token_mean"` |
 | 采样 | `top_p=1`、`top_k=0`、`0.01 ≤ temperature ≤ 2`（共享默认 0.5，generator 由 rollout 派生），`generator.structured_outputs` 仅限评估/客户端，RL 训练显式拒绝 |
 | 一致性 | 仅 `stability.mode="strict_native"` |
-| Checkpoint | `ckpt_interval >= 1`，`async_checkpoint="disabled"`，末次提交强制保存，从最近完整 DCP 与 sidecar 恢复 |
+| Checkpoint | `ckpt_interval >= 1`，`async_checkpoint="disabled"`，默认保存末次更新。恢复需要完整的 DCP 和 sidecar。 |
 
 其余一切——prefill/decode（PD）分离、部分 rollout（partial rollout）、
 换权与训练重叠、worker 或 generator 故障转移、跨节点路由、
@@ -585,14 +585,38 @@ checkpoint/导出流程见[训练指南](training.md)。
 
 ## 检查点和权重校验开销
 
+短跑只需要日志时，构建 `TrainConfig` 时传入 `logging=LoggingConfig(save_weights=False)`。
+`LoggingConfig` 和 `CheckpointSchedule` 都从 `titaninfra.monitoring.config` 导入。
+该设置跳过首步、周期和末步写入，仍会发布权重、校验版本和记录指标。
+`async_checkpoint="disabled"` 只指定同步写入方式，不会关闭保存。
+
+若要保留周期存档，可用 `LoggingConfig(checkpoint=CheckpointSchedule(interval=10, save_first=False, save_last=True))`。
+训练 12 次更新会保存版本 10 和 12。设为 `save_last=False` 只取消额外的末步保存。
+如果正好在版本 10 结束，仍按周期保存。注意避免与[检查点配置](config.md#验证数据加载与-checkpoint)中的兼容字段冲突。
+
+运行结束后，在 `manifest.json` 中分别查看训练进度和恢复位置。
+
+| 字段 | 最近确认的进度 |
+|---|---|
+| `trained_version` | 训练器确认优化器更新完成的版本。 |
+| `published_version` | 所有推理副本已按校验策略确认的版本。 |
+| `final_policy_version` | 控制器已提交的版本。 |
+| `last_durable_checkpoint` | 已确认能恢复的检查点版本，包含启动时成功恢复的版本。 |
+
+例如，版本 11 已提交，版本 12 已训练但发布失败，最近完整检查点是版本 10。
+上表四个值依次为 12、11、11 和 10，应从版本 10 恢复。全新运行未产生检查点时，
+`last_durable_checkpoint` 为 `null`。在 `metrics.jsonl` 中，`checkpoint_saved=false`
+表示本步跳过写入，字段缺失表示未收到保存回执。失败步可以保留训练指标，但不会新增 `trainer/step` 数据点。
+
 Geometry3K、合成图格、GSM8K 计算器和 SQuAD 检索配方会在本次运行目录写入
 `task_pair.json`。请使用固定版本的本地 safetensors 快照。启动时，各个 actor 都会用
 控制器的指纹核对数据顺序、配方、软件版本和模型文件哈希。训练器的镜像状态和
 `rl_state.json` 会同时保存指纹。后者还记录 DCP 元数据和各分片的大小与 SHA-256。
 保存和恢复时各需完整读取一次这些文件。指定检查点根目录时会选择编号最大的一步。
 若该步缺少分片、已清理或校验失败，启动会停止。要恢复保留的较早步骤，请将
-`train.resume_from` 指向具体的 `step-N` 目录，并使用新的检查点根目录。控制器
-会在启动训练进程前复制所选步骤并再次校验。恢复需要任务指纹和完整训练状态，
+`train.resume_from` 指向具体的 `step-N` 目录，并使用新的检查点根目录。开启写入时，
+控制器会在启动训练进程前复制所选步骤并再次校验。只记录日志时，直接校验并读取源检查点。
+恢复需要任务指纹和完整训练状态，
 请将 `train.exclude_from_loading` 留空。
 
 空批次会推进输入游标并保留最近的发布回执。恢复时会把回执与 DCP 中的镜像逐项核对。
@@ -603,7 +627,7 @@ Geometry3K、合成图格、GSM8K 计算器和 SQuAD 检索配方会在本次运
 两种校验模式都会加载 worker 扩展。权重发布后，训练 rank 0 在 `run.json` 中记录
 各接收进程的 PID、GPU UUID 和通信组坐标。抽样校验还会加载下文所述的校验中间件。
 
-实测 16B MoE 每次同步 DCP 保存写入约 125 GB，每次全量 CPU SHA-256 校验含设备拷贝约 34 秒。生产长跑可设 `train.ckpt_interval=10`、`train.keep_latest_k=2`（不允许 1）。故障时可能丢失上次保存后的更新；末步强制保存。严格恢复验收仍应每步保存。
+实测 16B MoE 每次同步 DCP 保存写入约 125 GB，每次全量 CPU SHA-256 校验含设备拷贝约 34 秒。生产长跑可设 `train.ckpt_interval=10`、`train.keep_latest_k=2`（不允许 1）。故障时可能丢失上次保存后的更新。严格恢复验收仍应每步保存。
 
 `weights.verification_mode` 默认为 `"full"`。选择 `"sampled"` 时，TitanInfra 启动器会通过 vLLM 的 `--worker-extension-cls` 与 `--middleware` 自动加载内置扩展（`titaninfra.rl.backends.vllm.digest_extension`），使全量响应声明 `supports_tensor_names: true`，并在 worker 端先按 `tensor_names` 过滤再做 CPU 哈希；未具备该能力的外部服务端会在首次采样时响亮报错。启动、恢复、每隔 `weights.full_verify_interval` 个版本（默认 20）和末步均全量校验。普通步跨副本对比轮换抽取的 16 个张量，可能漏检未采样的差异。在 Kimi-VL-A3B 双训练卡/双推理卡布局上，组合 `ckpt_interval=10` 与采样校验将 12 次更新吞吐从 18.52 提升至 **46.60 updates/hour（2.52×）**，普通步中位耗时降至 32.96 秒，checksum RPC 从约 33 秒降至 0.03–1.73 秒。变化数量以各张量上次观测值为基准。
 

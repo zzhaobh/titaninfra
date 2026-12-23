@@ -26,6 +26,15 @@ class CheckpointSetup:
     initial_load_path: str | None
     initial_load_in_hf: bool
 
+    @classmethod
+    def for_output(cls, *, ckpt_subdir: str, dump_folder: str, task_name: str | None) -> "CheckpointSetup":
+        """Normalize output paths without probing or choosing a checkpoint."""
+        folder = os.path.normpath(dump_folder)
+        if task_name:
+            folder = f"{folder}_{task_name}"
+            logger.info("使用 task_name '%s'，dump_folder：%s", task_name, folder)
+        return cls(os.path.normpath(ckpt_subdir), folder, None, False)
+
 
 def resolve_checkpoint_config(
     *,
@@ -46,15 +55,9 @@ def resolve_checkpoint_config(
     ValueError for missing checkpoints and FileNotFoundError for missing HF
     assets. stage controls initialization logging only.
     """
-    # Normalize paths before resolving checkpoint locations.
-    ckpt_subdir = os.path.normpath(ckpt_subdir)
-    dump_folder = os.path.normpath(dump_folder)
-
-    # Append task_name only to dump_folder; ckpt_subdir remains explicit.
-    effective_ckpt_subdir = ckpt_subdir
-    effective_dump_folder = f"{dump_folder}_{task_name}" if task_name else dump_folder
-    if task_name:
-        logger.info(f"使用 task_name '{task_name}'，dump_folder：{effective_dump_folder}")
+    output = CheckpointSetup.for_output(ckpt_subdir=ckpt_subdir, dump_folder=dump_folder, task_name=task_name)
+    effective_ckpt_subdir = output.ckpt_subdir
+    effective_dump_folder = output.dump_folder
 
     # Handle resume or fresh initialization.
     if resume_from and not save_weights:
@@ -71,6 +74,7 @@ def resolve_checkpoint_config(
             ckpt_subdir=effective_ckpt_subdir,
             dump_folder=effective_dump_folder,
             hf_ckpt_path=hf_ckpt_path,
+            initial_load_path=initial_load_path,
             stage=stage,
         )
 
@@ -206,6 +210,7 @@ def _handle_no_resume(
     ckpt_subdir: str,
     dump_folder: str,
     hf_ckpt_path: str | None,
+    initial_load_path: str | None,
     stage: str,
 ) -> None:
     """Log initialization behavior when resume_from is not supplied."""
@@ -225,34 +230,24 @@ def _handle_no_resume(
     if has_checkpoint:
         return
 
-    # With no existing checkpoint, log stage-appropriate initialization hints.
-    if hf_ckpt_path is None:
-        if stage == "sft":
-            # SFT usually expects pretrained weights, so warn about random init.
-            logger.warning(
-                "SFT 通常需要从预训练权重初始化。\n"
-                f"当前配置：\n"
-                f"  - hf_ckpt_path: None\n"
-                f"  - resume_from: None\n"
-                f"  - checkpoint 目录: {full_ckpt_dir} (不存在或为空)\n"
-                f"将从随机权重开始训练。如需从预训练权重开始，请设置 hf_ckpt_path。"
-            )
-        else:
-            # Pretrain can legitimately start from random weights.
-            logger.info(
-                "Pretrain 初始化配置：\n"
-                f"  - hf_ckpt_path: None\n"
-                f"  - resume_from: None\n"
-                f"  - checkpoint 目录: {full_ckpt_dir} (不存在或为空)\n"
-                f"将从随机权重开始预训练。如需从已有权重继续训练，请设置 hf_ckpt_path 或 resume_from。"
-            )
+    if initial_load_path:
+        logger.info("已指定初始权重路径 initial_load_path=%s", initial_load_path)
+    elif hf_ckpt_path is None:
+        log_random_initialization(stage, full_ckpt_dir)
+    elif stage == "pretrain":
+        logger.info("将从 HuggingFace 权重初始化 %s，checkpoint 目录为 %s", hf_ckpt_path, full_ckpt_dir)
+
+
+def log_random_initialization(stage: str, directory: str | os.PathLike) -> None:
+    """Report a fresh start only after the backend has resolved its input."""
+    if stage == "sft":
+        logger.warning(
+            "SFT 通常需要从预训练权重初始化。%s 中没有可用的 checkpoint，将从随机权重开始训练。"
+            "如需加载已有权重，请设置 initial_load_path 或 hf_ckpt_path。",
+            directory,
+        )
     else:
-        if stage == "pretrain":
-            logger.info(
-                f"Pretrain 初始化配置：\n"
-                f"  - 将从 HuggingFace 权重初始化: {hf_ckpt_path}\n"
-                f"  - checkpoint 目录: {full_ckpt_dir}"
-            )
+        logger.info("%s 中没有可用的 checkpoint，将从随机权重开始预训练。", directory)
 
 
 def read_only_checkpoint_root(resume_from: str) -> str:

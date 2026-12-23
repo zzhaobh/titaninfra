@@ -96,14 +96,19 @@ def build_and_inject_data_metrics(
         if len(streams) == 1 and not stream_proportions:
             stream_proportions[streams[0].resolve_stream_id()] = 1.0
     tokens_per_step = max(0, int(train_config.global_batch_size)) * train_config.seq_len
+    logging_config = getattr(train_config, "logging", None)
     plugins: list = [
         DataMetricsPlugin(
             tokens_per_step=tokens_per_step,
             stream_proportions=stream_proportions,
+            enable_wandb_chart=(
+                getattr(train_config, "enable_wandb", False)
+                and not getattr(logging_config, "scheduled", False)
+                and getattr(logging_config, "archive_project", None) is None
+            ),
         )
     ]
 
-    logging_config = getattr(train_config, "logging", None)
     policy = None
     if any(getattr(logging_config, key, None) is not None for key in ("metrics", "diagnostics")):
         from titaninfra.monitoring.schedule import resolve_schedule

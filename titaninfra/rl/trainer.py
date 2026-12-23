@@ -127,6 +127,7 @@ from pathlib import Path
 from typing import Any
 
 from titaninfra.rl.config import AsyncConfig, PipelinedConfig, RLConfig
+from titaninfra.rl.diagnostics.metrics_projection import step_receipts
 from titaninfra.rl.diagnostics.rollouts import (
     paired_prompt_metrics,
     rollout_json_records,
@@ -1048,10 +1049,7 @@ def _step_record(
         "training_metrics": getattr(result, "training_metrics", None),
         "weight_ulp_metrics": getattr(result, "weight_ulp_metrics", None),
     }
-    for key in ("trained_version", "published_version", "checkpoint_saved"):
-        value = getattr(result, key, None)
-        if value is not None:
-            record[key] = value
+    record.update(step_receipts(result))
     if result.phase_seconds is not None:
         record["phase_seconds"] = result.phase_seconds
     if result.policy_age is not None:
@@ -1561,9 +1559,8 @@ class RLTrainer:
                     )
                 for key in totals:
                     totals[key] += getattr(step_result, key)
-                # Export after the step is fully recorded: pipeline steps
-                # reach here only after the durable checkpoint wait, so the
-                # exporter never reports a commit that is not durable.
+                # Deferred saves have resolved by now. Only a positive storage
+                # receipt certifies a checkpoint, even on a committed step.
                 exporter.export_step(serial=index, result=step_result)
                 return step_result
 
@@ -1914,6 +1911,8 @@ class RLTrainer:
             def run_async() -> None:
                 from collections import deque
 
+                from titaninfra.rl.scheduling.async_controller import AsyncDrainError
+
                 nonlocal step_index, updates, samples, consecutive_empty
                 queue = deque()
                 while initial_version + updates < train.steps:
@@ -1933,7 +1932,16 @@ class RLTrainer:
                         runtime.submit_step(batch)
                         queue.append(batch)
                     samples = queue[0]
-                    result = record_step_result(step_index, samples, runtime.commit_next(**checkpoint_options()))
+                    try:
+                        result = runtime.commit_next(**checkpoint_options())
+                    except AsyncDrainError as exc:
+                        # Record the resolved head, never the uncommitted lookahead.
+                        try:
+                            record_step_result(step_index, samples, exc.result)
+                        except Exception as record_error:
+                            exc.add_note(f"Recording the failed async step also failed: {record_error}")
+                        raise
+                    record_step_result(step_index, samples, result)
                     queue.popleft()
                     if result.state is not RunState.COMMITTED:
                         raise RuntimeError(result.error or "async commit failed")
@@ -2164,19 +2172,18 @@ def _write_manifest(
         "failures": list(failures),
         "step_results": list(step_records),
     }
-    if not config.train.logging.save_weights or any(
-        "trained_version" in row or "checkpoint_saved" in row for row in step_records
-    ):
-        manifest["save_weights"] = config.train.logging.save_weights
-        for key in ("trained_version", "published_version"):
-            manifest[key] = next(
-                (row[key] for row in reversed(step_records) if key in row),
-                initial_policy_version or None,
-            )
-        manifest["last_durable_checkpoint"] = next(
-            (row["committed_version"] for row in reversed(step_records) if row.get("checkpoint_saved") is True),
+    # A positive initial version is a restored checkpoint replayed to the
+    # generators before the runtime is ready. A cold start has no receipts.
+    manifest["save_weights"] = config.train.logging.save_weights
+    for key in ("trained_version", "published_version"):
+        manifest[key] = next(
+            (row[key] for row in reversed(step_records) if key in row),
             initial_policy_version or None,
         )
+    manifest["last_durable_checkpoint"] = next(
+        (row["committed_version"] for row in reversed(step_records) if row.get("checkpoint_saved") is True),
+        initial_policy_version or None,
+    )
     if interrupted is not None:
         manifest["interrupted"] = interrupted
     if evaluation_records is not None:

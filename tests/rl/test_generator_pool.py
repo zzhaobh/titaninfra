@@ -168,6 +168,42 @@ def test_pool_restore_uses_the_same_per_replica_evidence_contract():
     assert len(verification.replicas) == 2
 
 
+@pytest.mark.parametrize("method", ["verify_and_resume", "restore"])
+@pytest.mark.parametrize("replicas", [1, 2])
+@pytest.mark.parametrize("fault", ["stale", "label", "previous", "bool", "missing"])
+def test_pool_binds_even_unanimous_evidence_to_the_requested_transition(method, replicas, fault):
+    from unittest.mock import AsyncMock
+
+    version = 1 if fault == "bool" else 3
+    previous = version - 1 if method == "verify_and_resume" else 0
+    expected = replace(_verification(version), previous_policy_version=previous)
+    wrong = {
+        "stale": _verification(version - 1),
+        "label": replace(expected, weight_version="other"),
+        "previous": replace(expected, previous_policy_version=previous + 1),
+        "bool": replace(expected, policy_version=True),
+        "missing": None,
+    }[fault]
+    generators = [_FakeGenerator(str(i)) for i in range(replicas)]
+    for generator in generators:
+        setattr(generator, method, AsyncMock(return_value=wrong))
+    with pytest.raises((TypeError, RuntimeError), match="generator-0"):
+        asyncio.run(getattr(_pool(generators), method)(version, object()))
+    for generator in generators:
+        getattr(generator, method).assert_awaited_once()
+
+
+@pytest.mark.parametrize("method", ["verify_and_resume", "restore"])
+def test_pool_rejects_incomplete_publication_before_resuming(method):
+    from types import SimpleNamespace
+
+    generators = [_FakeGenerator("a"), _FakeGenerator("b")]
+    pool = _pool(generators)
+    with pytest.raises(RuntimeError, match="covers 1 generators, expected 2"):
+        asyncio.run(getattr(pool, method)(3, SimpleNamespace(num_generators=1)))
+    assert all(not generator.calls for generator in generators)
+
+
 def test_pool_verification_failure_is_terminal_and_names_the_failed_replica():
     generators = [_FakeGenerator("g0"), _FakeGenerator("g1", fail_verify=True)]
 

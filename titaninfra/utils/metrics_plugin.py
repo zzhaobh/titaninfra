@@ -44,8 +44,10 @@ class DataMetricsPlugin:
         tokens_per_step: int,
         stream_total_tokens: dict[str, int] | None = None,
         stream_proportions: dict[str, float] | None = None,
+        enable_wandb_chart: bool = True,
     ) -> None:
         """Configure tokens per step, stream totals, and stream proportions."""
+        self._enable_wandb_chart = enable_wandb_chart
         self._tokens_per_step = tokens_per_step
         self._stream_total_tokens = stream_total_tokens or {}
         self._stream_proportions = stream_proportions or {}
@@ -65,7 +67,7 @@ class DataMetricsPlugin:
             if total > 0:
                 metrics[f"data/{sid}/epoch_progress"] = stream_tokens / total
 
-        if per_stream_tokens:
+        if per_stream_tokens and self._enable_wandb_chart:
             bar_chart = _try_wandb_bar(per_stream_tokens)
             if bar_chart is not None:
                 metrics["data/stream_tokens_dist"] = bar_chart
@@ -117,6 +119,7 @@ def inject_metrics_plugins(trainer: Any, plugins: list[MetricsPlugin]) -> None:
         return
 
     original_log = getattr(processor, target)
+    rich_enabled = all(p._enable_wandb_chart for p in plugins if isinstance(p, DataMetricsPlugin))
 
     def log_with_plugins(
         step: int,
@@ -135,17 +138,23 @@ def inject_metrics_plugins(trainer: Any, plugins: list[MetricsPlugin]) -> None:
             except Exception as e:
                 logger.warning(f"Metrics 插件 {type(plugin).__name__} 失败：{e}")
 
+        import torch
+
         scalar_metrics = {}
         rich_metrics = {}
         for k, v in merged_metrics.items():
-            if isinstance(v, (int, float)) and not isinstance(v, bool):
+            # Native distributed token and auxiliary-loss scalars are tensors.
+            # Let TorchTitan stage them with the other pending device copies.
+            if (isinstance(v, (int, float)) and not isinstance(v, bool)) or (
+                target == "log_async" and isinstance(v, torch.Tensor) and v.numel() == 1
+            ):
                 scalar_metrics[k] = v
             else:
                 rich_metrics[k] = v
 
         original_log(step, global_avg_loss, global_max_loss, grad_norm, scalar_metrics, **kwargs)
 
-        if rich_metrics:
+        if rich_metrics and rich_enabled:
             try:
                 import wandb
                 if wandb.run is not None:

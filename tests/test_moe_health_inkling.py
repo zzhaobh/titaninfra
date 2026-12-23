@@ -254,6 +254,54 @@ def test_non_aligned_moe_windows_with_unequal_rank_padding(tmp_path):
     torch.multiprocessing.spawn(_gloo_moe, args=((tmp_path / "moe").as_uri(),), nprocs=2)
 
 
+def _gloo_loss_subgroups(rank, rendezvous):
+    from datetime import timedelta
+    from unittest.mock import patch
+
+    from torch import distributed as dist
+
+    from titaninfra.monitoring import moe_health
+
+    timeout = timedelta(seconds=30)
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=4, timeout=timeout)
+    try:
+        groups = [dist.new_group(ranks, timeout=timeout) for ranks in ([0, 2], [1, 3])]
+        owner = rank % 2
+        group = groups[owner]
+        dims = SimpleNamespace(get_optional_mesh=lambda name: SimpleNamespace(get_group=lambda: group))
+        # Even ranks jointly cover four experts. Odd ranks leave two experts idle.
+        ids = torch.tensor([[2, 3]] if rank == 2 else [[0, 1]] * (2 if rank == 3 else 1))
+        mask = torch.zeros(len(ids), dtype=torch.bool)
+        for mode in (None, "sample", "window"):
+            plugin, moe = _ordinary_moe(mode, dims)
+            try:
+                with patch.object(dist, "reduce", wraps=dist.reduce) as reduce:
+                    if mode is not None:
+                        plugin.begin_update(3, moe_health=False, ep_reduce=True)
+                    moe.router(ids, padding_mask_T=mask)
+                    if mode is None:
+                        with patch.object(moe_health, "_try_wandb_histogram", return_value=None):
+                            result = plugin.collect(3, None)
+                    else:
+                        result = plugin.finish_update(True)
+                    assert reduce.call_count == 1
+                    assert reduce.call_args.kwargs["group"] is group
+                if rank == owner:
+                    assert result["moe_global/dead_expert_ratio"] == (0.5 if owner else 0)
+                    if mode is not None:
+                        assert result["moe_global/valid_assignments"] == (6 if owner else 4)
+                else:
+                    assert not any(key.startswith("moe_global/") for key in result)
+            finally:
+                plugin.remove_hooks()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_moe_loss_subgroups_publish_only_on_each_group_owner(tmp_path):
+    torch.multiprocessing.spawn(_gloo_loss_subgroups, args=((tmp_path / "loss").as_uri(),), nprocs=4)
+
+
 def test_scheduled_routes_reach_dispatch_on_non_reporting_steps(monkeypatch):
     from unittest.mock import Mock
 

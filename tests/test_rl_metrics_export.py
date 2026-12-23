@@ -684,6 +684,7 @@ def test_failed_but_trained_step_keeps_metrics_available_but_not_durable(tmp_pat
         pending=0,
         optimizer_updated=False,
         error="publish died after the optimizer step",
+        trained_version=2,
         rewards={},
         training_metrics={
             **_TRAINING_METRICS,
@@ -705,6 +706,9 @@ def test_failed_but_trained_step_keeps_metrics_available_but_not_durable(tmp_pat
     # Failed-but-trained: the training manifest stays available in the
     # journal, but the event carries no durable trainer/step axis.
     assert failed_event["state"] == "failed"
+    assert failed_event["trained_version"] == 2
+    assert "published_version" not in failed_event
+    assert "checkpoint_saved" not in failed_event
     assert failed_event["optimizer_updated"] is False
     assert "trainer/step" not in failed_event
     assert "mtp/loss" not in failed_event
@@ -883,6 +887,8 @@ def test_pipeline_deferred_dcp_failure_is_not_reported_durable(tmp_path):
         pending=0,
         optimizer_updated=False,
         error="deferred dcp save failed",
+        trained_version=1,
+        published_version=1,
         rewards={},
         training_metrics=dict(_TRAINING_METRICS),
     )
@@ -894,6 +900,12 @@ def test_pipeline_deferred_dcp_failure_is_not_reported_durable(tmp_path):
 
     events = [event for event in _read_jsonl(attempt) if event.get("event") == "rl_step"]
     assert len(events) == 1
+    assert events[0]["trained_version"] == events[0]["published_version"] == 1
+    assert "checkpoint_saved" not in events[0]
+    manifest = json.loads((attempt / "manifest.json").read_text())
+    assert manifest["trained_version"] == manifest["published_version"] == 1
+    assert manifest["last_durable_checkpoint"] is None
+    assert manifest["final_policy_version"] == 0
     event = events[0]
     assert event["state"] == "failed"
     assert "trainer/step" not in event

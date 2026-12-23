@@ -283,6 +283,52 @@ def test_engine_constructor_failure_keeps_original_and_resolved_checkpoint(tmp_p
     assert state["status"] == "failed" and state["checkpoint"]["ckpt_subdir"] == str(tmp_path / "ckpt")
 
 
+@pytest.mark.parametrize("source", ["fresh", "model_only", "hf", "folder"])
+def test_grain_initialization_log_follows_selection(tmp_path, monkeypatch, caplog, source):
+    from titaninfra.checkpointing import grain
+    from titaninfra.engine import pretrain
+
+    path = tmp_path / "step-2"
+    path.mkdir()
+    config = make_test_train_config(
+        data_backend="grain", dump_folder=str(tmp_path / "out"), ckpt_subdir="ckpt",
+        initial_load_path=str(path) if source in ("model_only", "hf") else None,
+        initial_load_model_only=True if source == "model_only" else None,
+        initial_load_in_hf=source == "hf",
+    )
+    selected = grain.Selection(
+        path=None if source == "fresh" else path, folder=source == "folder",
+        hf=source == "hf", model_only=source in ("model_only", "hf"),
+    )
+    observed = []
+
+    def choose(train, setup):
+        assert train is config
+        assert setup.dump_folder == str(tmp_path / "out_recipe")
+        assert setup.initial_load_path == config.initial_load_path
+        assert "随机权重" not in caplog.text
+        return selected
+
+    def stop(*args, **kwargs):
+        raise RuntimeError("after selection")
+
+    monkeypatch.setattr(pretrain, "build_model_spec", lambda *args: SimpleNamespace())
+    monkeypatch.setattr(grain, "select", choose)
+    monkeypatch.setattr(pretrain, "validate_initial_checkpoint", observed.append)
+    monkeypatch.setattr(pretrain, "setup_wandb_env", stop)
+    with caplog.at_level(logging.INFO), pytest.raises(RuntimeError, match="after selection"):
+        pretrain._run_train(
+            make_test_model_config(name="qwen3/8B"), config, _streams("sft"),
+            task_name="recipe", _run_output=SimpleNamespace(resume_folders=()),
+        )
+    assert len(observed) == 1
+    assert observed[0].initial_load_path == (None if source == "folder" else config.initial_load_path)
+    assert ("SFT 通常需要从预训练权重初始化" in caplog.text) == (source == "fresh")
+    if source != "fresh":
+        assert "随机权重" not in caplog.text
+        assert f"source={path} model_only={selected.model_only} hf={selected.hf}" in caplog.text
+
+
 def test_checkpoint_config_failure_still_has_attempt(tmp_path):
     from titaninfra.engine import pretrain
 

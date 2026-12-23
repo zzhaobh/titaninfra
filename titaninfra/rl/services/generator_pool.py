@@ -339,14 +339,27 @@ class GeneratorPool:
         A single replica returns its evidence unchanged; multiple replicas
         return the aggregated :class:`PoolWeightVerification`.
         """
-        return self._aggregate(
-            await self._fan_out("verify_and_resume", version, receipt)
-        )
+        return await self._verify_transition("verify_and_resume", version, receipt, previous=version - 1)
 
     async def restore(self, version: int, receipt: Any) -> WeightVerification:
         """Restore a checkpoint version on every replica (recovery twin of
         ``verify_and_resume``); same aggregation contract."""
-        return self._aggregate(await self._fan_out("restore", version, receipt))
+        return await self._verify_transition("restore", version, receipt, previous=0)
+
+    async def _verify_transition(
+        self, method: str, version: int, receipt: Any, *, previous: int
+    ) -> WeightVerification:
+        """Agreement among replicas cannot detect a unanimously stale reply."""
+        if type(version) is not int or version < 1:
+            raise ValueError(f"{method} requires a positive integer policy version, got {version!r}")
+        expected = len(self._generators)
+        recipients = getattr(receipt, "num_generators", expected)
+        if type(recipients) is not int or recipients != expected:
+            raise RuntimeError(f"{method} publish receipt covers {recipients!r} generators, expected {expected}")
+        replies = await self._fan_out(method, version, receipt)
+        if len(replies) != expected:
+            raise RuntimeError(f"{method} returned {len(replies)} verifications, expected {expected}")
+        return self._aggregate(replies, transition=(previous, version))
 
     async def verified_checksums(self) -> dict[str, str]:
         """Read back every replica and require exact key and value parity."""
@@ -414,7 +427,9 @@ class GeneratorPool:
                 ) from result
         return results
 
-    def _aggregate(self, verifications: list[WeightVerification]) -> WeightVerification:
+    def _aggregate(
+        self, verifications: list[WeightVerification], *, transition: tuple[int, int] | None = None
+    ) -> WeightVerification:
         """Reduce per-replica verification evidence to the pool-level record.
 
         A single replica keeps its exact original record and type. Multiple
@@ -429,6 +444,18 @@ class GeneratorPool:
                 raise TypeError(
                     f"generator-{index} expected WeightVerification, got {type(current).__name__}"
                 )
+            if transition is not None:
+                previous, version = transition
+                if (
+                    type(current.policy_version) is not int or current.policy_version != version
+                    or type(current.previous_policy_version) is not int or current.previous_policy_version != previous
+                    or current.weight_version != str(version)
+                ):
+                    raise RuntimeError(
+                        f"generator-{index} expected policy transition {previous} -> {version}, "
+                        f"got {current.previous_policy_version!r} -> {current.policy_version!r} "
+                        f"with weight label {current.weight_version!r}"
+                    )
         first = verifications[0]
         for index, current in enumerate(verifications):
             if (

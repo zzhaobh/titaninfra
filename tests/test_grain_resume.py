@@ -153,6 +153,65 @@ def test_initial(tmp_path):
         ck.select(recipe(resume_from=str(seed(tmp_path / "other/step-0", 2))), setup(tmp_path))
 
 
+def _seed_transaction(root, group):
+    tx = object.__new__(ck.Transaction)
+    tx.group = group
+    tx.root = root / "checkpoints"
+    tx.manager = NS(_find_load_step=lambda: -1, _is_resumable_checkpoint=lambda path: True)
+    tx.selection = ck.discover(lambda: ck.select(
+        recipe(initial_load_model_only=True, grain_checkpoint_hash_workers=2),
+        setup(root, root / "src/step-1"),
+    ))
+    return tx
+
+
+@pytest.mark.parametrize("fault", ["overwrite", "removed", "added", "resealed", "unsealed", "metadata"])
+def test_sealed_model_seed_drift_fails_before_load(tmp_path, fault):
+    from titaninfra.data.grain_workers import Group
+
+    path = full(tmp_path / "src")
+    tx = _seed_transaction(tmp_path, Group())
+    assert tx.selection.model_only and not tx.selection.info
+    assert tx.selection.receipt == ck.seed_receipt(path)
+    assert tx.selection.seed_seal == ck.verify(path)
+    tx.selection.verify(path)
+    shard = next(path.glob("*.distcp"))
+    if fault == "removed":
+        shard.unlink()
+    elif fault == "added":
+        (path / "extra.distcp").write_bytes(b"extra")
+    elif fault == "unsealed":
+        (path / "READY").unlink()
+    elif fault == "metadata":
+        (path / ".metadata").write_bytes(b"invalid")
+    elif fault == "resealed":
+        with (path / "steps.jsonl").open("ab") as stream:
+            stream.write(b"\n")
+        (path / "READY").unlink()
+        ck._write_ready(path, hash_workers=1)
+        assert ck.seed_receipt(path) == tx.selection.receipt
+    else:
+        with shard.open("r+b") as stream:
+            first = stream.read(1)[0]
+            stream.seek(0)
+            stream.write(bytes([first ^ 1]))
+    with pytest.raises((ValueError, FileNotFoundError)):
+        tx.load(lambda: pytest.fail("a changed model seed reached the loader"))
+
+
+def test_unsealed_model_seed_still_rehashes_before_load(tmp_path):
+    from titaninfra.data.grain_workers import Group
+
+    path = seed(tmp_path / "src/step-1")
+    tx = _seed_transaction(tmp_path, Group())
+    assert tx.selection.receipt == ck.seed_receipt(path) and tx.selection.seed_seal is None
+    tx.preload()
+    with next(path.glob("*.distcp")).open("ab") as stream:
+        stream.write(b"extra")
+    with pytest.raises(ValueError):
+        tx.load(lambda: pytest.fail("an altered legacy seed reached the loader"))
+
+
 def full(root, step=1, parents=(), run="run", fault=None, loader=None, *, budget=None, topology=None):
     path = root / f"step-{step}"
     model = {k: torch.ones(1) for k in ["layers.weight", "lm_head.weight", "tok_embeddings.weight", "norm.weight"]}
@@ -440,6 +499,31 @@ def peer(rank, root):
         group = Group()
         from contextlib import nullcontext
         from unittest.mock import patch
+
+        # Reuse this two-rank Gloo group. Discovery reads only the small
+        # committed files. Each payload shard must be read exactly once.
+        reads = []
+        original = ck.read_checkpoint_hash
+
+        def observe(path):
+            if path.suffix == ".distcp":
+                reads.append(path.name)
+            return original(path)
+
+        with patch.object(ck, "read_checkpoint_hash", observe):
+            seed_tx = _seed_transaction(root, group)
+            assert not reads
+            seed_tx.preload()
+        shards = sorted(p.name for p in seed_tx.selection.path.glob("*.distcp"))
+        assert sorted(name for names in group.collect(lambda: reads) for name in names) == shards
+        assert bool(reads) == (rank == 0)
+        assert seed_tx.selection.hash_workers == 2
+        with patch.object(ck, "_verified_files", side_effect=OSError("manifest fault")) if rank else nullcontext():
+            with pytest.raises(ValueError, match="rank 1: OSError: manifest fault"):
+                seed_tx.load(lambda: pytest.fail("failed manifest verification reached tensor load"))
+        with patch.object(ck, "read_checkpoint_hash", side_effect=OSError("shard fault")) if rank == 0 else nullcontext():
+            with pytest.raises(ValueError, match="rank 0: OSError: shard fault"):
+                seed_tx.load(lambda: pytest.fail("failed seed verification reached tensor load"))
 
         train = recipe(resume_from=str(root / "src"))
         choice = ck.discover(lambda: ck.select(train, setup(root)))

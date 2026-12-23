@@ -188,7 +188,9 @@ MuonAdamW 将符合条件的 2D linear 权重交给 Muon，其余参数交给 Ad
 | `pin_memory` | `True` | 使用 CUDA pinned memory 加速主机到 GPU 拷贝。 |
 | `skip_corrupted_samples` | `True` | 对损坏样本警告并跳过，而不是立即失败。 |
 | `max_consecutive_errors` | `10` | 连续样本错误达到该值后停止。 |
-| `ckpt_interval` | `500` | checkpoint 保存间隔。 |
+| `logging.save_weights` | `True` | 只保留日志时设为 `False`，跳过所有检查点写入，包括末步。此时须关闭 `last_save_model_only` 和 `last_save_in_hf`。 |
+| `logging.checkpoint` | `None` | 可用 `CheckpointSchedule` 指定 `enabled`、`interval`、`save_first`、`save_last` 和 `keep_latest_k`。同一选项只需设置一次，与兼容字段冲突时会报错。 |
+| `ckpt_interval` | `500` | 按优化器更新次数计算的检查点保存间隔。[RL](rl.md#检查点和权重校验开销) 的空批次不计入间隔。 |
 | `keep_latest_k` | `3` | 保留最近 k 个 checkpoint；`0` 全保留，不支持 `1`。 |
 | `resume_from` | `None` | 用于迁移的可选 checkpoint 路径，而不是默认加载最新 checkpoint。 |
 | `exclude_from_loading` | `[]` | 跳过的状态类别：`optimizer`、`lr_scheduler`、`dataloader`、`train_state`。 |

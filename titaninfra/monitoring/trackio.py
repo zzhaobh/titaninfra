@@ -76,10 +76,23 @@ class TrackioLogger:
     """Start the optional SDK on first use in the queue consumer. ACK one fragment at a time."""
 
     def __init__(
-        self, *, directory: Path, project: str, run_id: str, attempt: int, config: dict, timeout_seconds: float = 7.0
+        self,
+        *,
+        directory: Path,
+        project: str,
+        run_id: str,
+        attempt: int,
+        config: dict,
+        task: str | None = None,
+        timeout_seconds: float = 7.0,
     ):
         self._directory = Path(directory).absolute()
-        name = f"{validate_run_id(run_id)}-attempt-{attempt:04d}"
+        # Trackio has no task directory. Keep independently claimed runs in
+        # different tasks distinct even when the run ID and attempt coincide.
+        if task is not None and task not in {"pretrain", "sft", "cpt", "rl"}:
+            raise ValueError("invalid Trackio task")
+        suffix = f"-{task}" if task is not None else ""
+        name = f"{validate_run_id(run_id)}{suffix}-attempt-{attempt:04d}"
         self._header = json.dumps([validate_run_id(project), name, config], allow_nan=False).encode() + b"\n"
         self._timeout = timeout_seconds
         self._process = None

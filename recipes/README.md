@@ -1,39 +1,44 @@
 # Training recipes
 
-A recipe combines a typed Python configuration, an entry point, a Bash
-launcher and a guide to interpreting the run. Run these from a source checkout
-after [installation](../README.md#installation). The factories in
-[examples](../examples/) own model defaults. These launchers show which
-settings to change for a particular experiment.
+Open a Python file, edit its Pydantic objects and run it with the matching
+allocation. Each recipe ends with a direct call to the trainer under a main
+guard. You can also import the objects to inspect them on CPU after
+[installation](../README.md#installation).
 
-| Start here | Workload | First check |
+| Stage | Python entry point | Configuration |
 | --- | --- | --- |
-| [Inkling-2-Mini](inkling2_mini/README.md) · [中文指南](../docs/zh-CN/recipes.md) | Continued pretraining, text and image SFT, single-host math GRPO | `NPROC_PER_NODE=4 bash recipes/inkling2_mini/run.sh sft plan` |
+| Continued pretraining | [pretrain.py](inkling2_mini/pretrain.py) | Text streams, exact budgets and AdamW |
+| Text and image SFT | [sft.py](inkling2_mini/sft.py) | Complete conversations, cumulative budgets and frozen vision encoder |
+| Math GRPO | [grpo.py](inkling2_mini/grpo.py) | Policy, sampling, reward, colocated vLLM and diagnostics |
 
-Try an offline layout calculation from the repository root with Python 3.9+
-before installing the training stack. Compare the rows with a fixed global
-budget and with the default budget that follows the initial worker count.
+```python
+from recipes.inkling2_mini.sft import model, streams, train
 
-```bash
-R=recipes/inkling2_mini/run.sh
-NNODES=2:4 NPROC_PER_NODE=8 bash "$R" pretrain plan --global-batch-size 48
-NNODES=2:4 NPROC_PER_NODE=8 bash "$R" pretrain plan
+print(model.name, streams[0].local, train.lr, train.ckpt_interval)
 ```
 
-Use [the Mini guide](inkling2_mini/README.md#plan-the-mesh-before-reserving-gpus)
-to interpret these numbers and move on to real data checks.
+Read [Inkling-2-Mini](inkling2_mini/README.md) or the
+[Chinese guide](../docs/zh-CN/recipes.md) for inputs, launch commands and recovery.
 
 ## Launch convention
 
-Run the recipe once per pod. Use the [standard Bash launcher](../scripts/tools/launch_multinode.sh)
-for torchrun, the PyTorch allocator, node-local caches, networking and recovery.
+Call the [shared launcher](../scripts/tools/launch_multinode.sh) once per pod.
+It starts one Grain worker per GPU. For single-host GRPO, `--controller`
+lets Monarch create the worker groups.
+
+```bash
+bash scripts/tools/launch_multinode.sh recipes/inkling2_mini/sft.py
+bash scripts/tools/launch_multinode.sh --controller recipes/inkling2_mini/grpo.py
+```
+
 Read the [Kubernetes setup](inkling2_mini/README.md#kubernetes-and-local-launch)
 before selecting the mesh. Keep launchable recipes here at the project root.
 
 ## How to read and extend a recipe
 
-1. **Inspect** the config and its upstream factory. Keep site paths in the
-   environment and put the optimizer, data budget and mesh in reviewable code.
+1. **Inspect** the typed configuration. Keep each experiment's defaults in one
+   Python module. Give paths and schedules named arguments. Derive placement
+   at launch and keep the import free of training, data reads and CLI parsing.
 2. **Check** real data without provisioning GPUs. State exactly what the
    check covers. Capture the resolved settings and checkpoint location.
 3. **Train** a short run in a fresh directory. Verify a real optimizer update

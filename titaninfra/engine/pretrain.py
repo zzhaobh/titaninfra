@@ -19,7 +19,7 @@ from titaninfra.engine._pretrain_helpers import (
     setup_training_hooks,
     validate_initial_checkpoint,
 )
-from titaninfra.utils.resume import resolve_checkpoint_config
+from titaninfra.utils.resume import CheckpointSetup, log_random_initialization, resolve_checkpoint_config
 from titaninfra.utils.wandb import setup_wandb_env
 
 if TYPE_CHECKING:
@@ -122,6 +122,10 @@ def run_train(
 
 def _launch(model_config, train_config, streams, hf_ckpt_path=None, task_name=None,
             _batch_validator=None, *, mini_mode=None):
+    if getattr(getattr(train_config, "logging", None), "scheduled", False):
+        from titaninfra.monitoring.schedule import validate_model_schedule
+
+        validate_model_schedule(model_config, train_config)
     if mini_mode is not None:
         _validate_mini(model_config, train_config, streams, hf_ckpt_path, mini_mode)
     if getattr(train_config, "data_backend", None) == "grain":
@@ -197,6 +201,19 @@ def _log_training_start(model_config, train_config):
     )
 
 
+def _resume_metrics(train, setup, *, selection=None):
+    """Continue an archived run only when training state follows the weights."""
+    initial_dcp = setup.initial_load_path is not None and not setup.initial_load_in_hf
+    if getattr(train.logging, "archive_project", None) is None:
+        return bool(train.resume_from) or initial_dcp
+    if selection is not None:
+        # Automatic Grain recovery clears initial_load_path after resolving a folder.
+        return selection.info is not None and not selection.model_only
+    if {"optimizer", "train_state"}.intersection(train.exclude_from_loading):
+        return False
+    return bool(train.resume_from) or (initial_dcp and not train.initial_load_model_only)
+
+
 def _run_train(
     model_config,
     train_config,
@@ -261,16 +278,12 @@ def _run_train(
             model_config, train_config, streams, hf_ckpt_path, task_name, _batch_validator,
             _run_output, model_spec, hf_assets_path, stage,
         )
-    ckpt_setup = resolve_checkpoint_config(
-        resume_from=None,
+    # Grain resolves seeds, automatic resumes and source migrations in select().
+    # Do not scan the output or infer random initialization before rank agreement.
+    ckpt_setup = CheckpointSetup.for_output(
         ckpt_subdir=train_config.ckpt_subdir,
         dump_folder=train_config.dump_folder,
-        hf_ckpt_path=None,
         task_name=task_name,
-        stage=stage,
-        is_hf_path_fn=_is_hf_path,
-        initial_load_path=None,
-        initial_load_in_hf=train_config.initial_load_in_hf,
     )
     from dataclasses import replace
 
@@ -297,6 +310,13 @@ def _run_train(
     ckpt_setup = selection.setup(ckpt_setup)
     ckpt_subdir = ckpt_setup.ckpt_subdir
     dump_folder = ckpt_setup.dump_folder
+    if selection.path is None:
+        log_random_initialization(stage, Path(dump_folder) / ckpt_subdir)
+    else:
+        logger.info(
+            "Grain checkpoint source=%s model_only=%s hf=%s",
+            selection.source or selection.path, selection.model_only, selection.hf,
+        )
 
     logger.info(
         f"Checkpoint 配置详情：\n"
@@ -306,9 +326,7 @@ def _run_train(
         f"  - checkpoint 目录: {ckpt_subdir}\n"
         f"  - dump_folder: {dump_folder}"
     )
-    is_resume = bool(train_config.resume_from) or (
-        ckpt_setup.initial_load_path is not None and not ckpt_setup.initial_load_in_hf
-    )
+    is_resume = _resume_metrics(train_config, ckpt_setup, selection=selection)
     setup_wandb_env(train_config, dump_folder=dump_folder, is_resume=is_resume,
                     resume_folders=tuple(path for path in (
                         ckpt_setup.initial_load_path, ckpt_subdir, train_config.resume_from,
@@ -504,9 +522,7 @@ def _run_torchtitan_token_backend(
     ckpt_subdir = ckpt_setup.ckpt_subdir
     dump_folder = ckpt_setup.dump_folder
 
-    is_resume = bool(train_config.resume_from) or (
-        ckpt_setup.initial_load_path is not None and not ckpt_setup.initial_load_in_hf
-    )
+    is_resume = _resume_metrics(train_config, ckpt_setup)
     setup_wandb_env(
         train_config,
         dump_folder=dump_folder,
@@ -585,7 +601,7 @@ def _run_torchtitan_token_backend(
 
     builtin_mtp = bind_builtin_mtp_metrics(trainer)
     archived = getattr(getattr(_run_output, "paths", None), "project", None) is not None
-    scheduled = getattr(getattr(train_config, "logging", None), "metrics", None) is not None
+    scheduled = getattr(getattr(train_config, "logging", None), "scheduled", False)
     if (builtin_mtp or archived or scheduled) and hasattr(_run_output, "connect_metrics"):
         if archived or scheduled:
             _run_output.connect_metrics(effective_train=train_config)

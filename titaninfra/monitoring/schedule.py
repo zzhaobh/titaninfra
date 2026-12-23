@@ -1,5 +1,6 @@
 """Resolve legacy training controls once and plan work by absolute optimizer update."""
 
+import logging
 from dataclasses import dataclass
 
 from pydantic import BaseModel, ConfigDict
@@ -101,6 +102,35 @@ def resolve_schedule(train) -> Schedule:
             keep_latest_k=_choose(save, "keep_latest_k", train, "keep_latest_k"),
         ),
     )
+
+
+def validate_model_schedule(model, train) -> None:
+    """Validate only the independent dispatcher, before building distributed model parts."""
+    log = getattr(train, "logging", None)
+    if getattr(log, "metrics", None) is None and getattr(log, "diagnostics", None) is None:
+        return
+
+    probes = resolve_schedule(train).diagnostics
+    active = [name for name in ("moe_health", "sv_entropy", "weight_norm") if getattr(probes, name).enabled]
+    if not active:
+        return
+    # Heterogeneous pipeline stages do not share the WORLD sample inventory,
+    # complete parameter set or a single owner for all routed layers.
+    if model.pp > 1:
+        raise ValueError(
+            f"Scheduled diagnostics {', '.join(active)} require PP1 (got pp={model.pp}). "
+            "Pipeline stages have different model parts and cannot produce these whole-model observations."
+        )
+    if probes.moe_health.enabled and model.family == "inkling2_loop":
+        if model.tp > 1 or model.cp > 1:
+            raise ValueError("Inkling route health requires TP1, CP1 and PP1")
+        if probes.moe_health.ep_reduce_interval:
+            logging.getLogger(__name__).warning(
+                "Inkling per-pass MoE health is rank-local on EP%d. "
+                "ep_reduce_interval=%d will not produce global reductions.",
+                model.ep,
+                probes.moe_health.ep_reduce_interval,
+            )
 
 
 def apply_schedule(train):

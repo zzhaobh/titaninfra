@@ -194,7 +194,9 @@ The [Mini recipe](training.md#inkling-2-mini) uses the family default `bias_gamm
 | `pin_memory` | `True` | Use CUDA pinned memory for host-to-GPU copies. |
 | `skip_corrupted_samples` | `True` | Warn and skip corrupt samples instead of failing immediately. |
 | `max_consecutive_errors` | `10` | Stop after this many consecutive sample errors. |
-| `ckpt_interval` | `500` | Checkpoint interval in steps. |
+| `logging.save_weights` | `True` | Set to `False` for logs-only runs. This skips all checkpoint writes, including the last one. Leave `last_save_model_only` and `last_save_in_hf` off. |
+| `logging.checkpoint` | `None` | Optional `CheckpointSchedule` with `enabled`, `interval`, `save_first`, `save_last` and `keep_latest_k`. Set each control once. Conflicting legacy values are rejected. |
+| `ckpt_interval` | `500` | Checkpoint interval in optimizer updates. For [RL](rl.md#checkpoint-and-verification-costs), empty draws do not advance it. |
 | `keep_latest_k` | `3` | Keep the latest k checkpoints; `0` keeps all, `1` is not supported. |
 | `resume_from` | `None` | Optional checkpoint path for migration instead of the normal latest checkpoint. |
 | `exclude_from_loading` | `[]` | State categories to skip: `optimizer`, `lr_scheduler`, `dataloader`, `train_state`. |

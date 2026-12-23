@@ -34,7 +34,7 @@ class GrainThroughput:
 
 
 def _metrics_rank(model, train):
-    if train.logging.archive_project is None or getattr(model, "pp", 1) == 1:
+    if getattr(model, "pp", 1) == 1 or (train.logging.archive_project is None and not train.logging.scheduled):
         return 0
     import os
     from types import SimpleNamespace
@@ -140,25 +140,35 @@ class OrdinaryRunOutput(RunOutput):
 
         train = effective_train if effective_train is not None else getattr(self, "_train", None)
         archived = getattr(self.paths, "project", None) is not None
-        metrics = getattr(getattr(train, "logging", None), "metrics", None)
-        if metrics is not None or archived:
+        config = getattr(train, "logging", None)
+        metrics = getattr(config, "metrics", None)
+        if archived or getattr(config, "scheduled", False):
             from torchtitan.observability.metrics import TensorBoardLogger
 
             from titaninfra.config.diagnostics import MetricQueueConfig
+            from titaninfra.monitoring.experiment import (
+                OrdinaryProjection,
+                finite_scalars,
+                selected_hparams,
+                trackio_enabled,
+            )
             from titaninfra.rl.diagnostics.metric_queue import QueuedLogger
+
+            class ScalarTensorBoard(QueuedLogger):
+                def log(self, metrics, step):
+                    if values := finite_scalars(metrics):
+                        super().log(values, step)
 
             for i, item in enumerate(processor.loggers):
                 if isinstance(item, TensorBoardLogger):
-                    processor.loggers[i] = QueuedLogger(
+                    processor.loggers[i] = ScalarTensorBoard(
                         item, MetricQueueConfig(),
                         flush_interval_seconds=metrics.flush_interval_seconds if metrics else 5.0,
                     )
-        if archived:
-            from titaninfra.monitoring.experiment import OrdinaryProjection, selected_hparams, trackio_enabled
 
             if train.enable_wandb and not owners:
                 raise RuntimeError("archive metrics owner is missing its W&B logger")
-            hparams = selected_hparams(self._model, train)
+            hparams = selected_hparams(self._model, train) if trackio_enabled(train) else {}
             self._archive_wandb = owners[0] if owners else None
             if owners:
                 processor.loggers.remove(owners[0])

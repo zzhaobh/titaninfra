@@ -1104,6 +1104,10 @@ def _write_ready(path, *, hash_workers):
 
 
 def verify(path, *, full=False, hash_workers=_DEFAULT_HASH_WORKERS):
+    return digest(_verified_files(path, full=full, hash_workers=hash_workers))
+
+
+def _verified_files(path, *, full, hash_workers):
     _validate_hash_workers(hash_workers)
     stamps = _file_stamps(path, ("READY",)) if full else None
     receipt = json.loads((path / "READY").read_text())
@@ -1128,7 +1132,7 @@ def verify(path, *, full=False, hash_workers=_DEFAULT_HASH_WORKERS):
         require(all(actual[name] == receipt[name] for name in shards))
         if {file.name for file in path.glob("*.distcp")} != shard_names or _file_stamps(path, stamps) != stamps:
             raise ValueError(f"Grain checkpoint {path} changed while verifying READY")
-    return digest(receipt)
+    return receipt
 
 
 def check_directory(path, *, grain=False, expected_next=None, hash_workers=_DEFAULT_HASH_WORKERS):
@@ -1162,6 +1166,13 @@ def seed_receipt(path):
     return digest({f.name: checksum(f) for f in [path / ".metadata", *path.glob("*.distcp")]})
 
 
+def _sealed_seed(path, *, full, hash_workers):
+    """Preserve the model-only identity and separately pin the whole Grain commit."""
+    files = _verified_files(path, full=full, hash_workers=hash_workers)
+    seed = {name: sha for name, sha in files.items() if name == ".metadata" or name.endswith(".distcp")}
+    return digest(seed), digest(files)
+
+
 @dataclass(frozen=True)
 class Selection:
     path: Path | None = None
@@ -1174,12 +1185,19 @@ class Selection:
     hf: bool = False
     folder: bool = False
     hash_workers: int = _DEFAULT_HASH_WORKERS
+    seed_seal: str | None = None
 
     def verify(self, path):
-        if self.info:
+        if self.seed_seal is not None:
+            self.verify_seed(path, full=True)
+        elif self.info:
             require(verify(path, full=True, hash_workers=self.hash_workers) == self.receipt)
         elif self.receipt:
             require(seed_receipt(path) == self.receipt)
+
+    def verify_seed(self, path, *, full):
+        require(self.model_only and not self.hf and self.info is None)
+        require(_sealed_seed(path, full=full, hash_workers=self.hash_workers) == (self.receipt, self.seed_seal))
 
     def migrate(self):
         if self.source is None:
@@ -1231,6 +1249,7 @@ def discover(fn):
             choice.path,
             choice.source,
             choice.receipt,
+            choice.seed_seal,
             choice.folder,
             choice.model_only,
             choice.hf,
@@ -1296,6 +1315,11 @@ def select(train, setup):
         return Selection(path, model_only=True, hf=True)
     path = latest(path) or path
     if train.initial_load_model_only:
+        if os.path.lexists(path / "READY"):
+            workers = train.grain_checkpoint_hash_workers
+            receipt, seal = _sealed_seed(path, full=False, hash_workers=workers)
+            require(extents(path))
+            return Selection(path, receipt, model_only=True, hash_workers=workers, seed_seal=seal)
         return Selection(path, seed_receipt(path), model_only=True)
     return candidate(path, train)
 
@@ -1362,6 +1386,7 @@ class Transaction:
                 self.root,
                 selection.path,
                 selection.receipt,
+                selection.seed_seal,
                 selection.folder,
                 selection.hf,
                 selection.model_only,
@@ -1445,7 +1470,10 @@ class Transaction:
         g.leader(selection.migrate)
         if selection.info:
             self.prefix = selection.path / "steps.jsonl"
-        g.leader(lambda: selection.verify(selection.path))
+        # Sealed model-only inputs are verified once at the last barrier
+        # before loading. No optimizer, cursor or run lineage is inherited.
+        if selection.seed_seal is None:
+            g.leader(lambda: selection.verify(selection.path))
         g.agree(self.check_folder)
 
     def check_folder(self):
@@ -1511,6 +1539,11 @@ class Transaction:
                 if choice.info:
                     require(verify(choice.path) == choice.receipt)
                     require(header(choice.path) == (choice.data, choice.info))
+                elif choice.seed_seal is not None:
+                    # Shared POSIX directory. Every rank checks the manifest,
+                    # rank zero hashes all shards with the bounded reader pool.
+                    # agree() propagates any failure before any tensor is read.
+                    choice.verify_seed(choice.path, full=self.group.rank == 0)
                 else:
                     choice.verify(choice.path)
             return step

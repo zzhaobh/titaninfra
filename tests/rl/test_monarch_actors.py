@@ -2233,9 +2233,11 @@ def test_checkpoint_receipt_survives_actor_and_rank_consensus(saved):
     receipt = _run(_call(actor, "save_checkpoint", state, optimizer_updated=True))
     assert receipt is saved
     call = AsyncMock(return_value={0: receipt, 1: receipt})
-    adapter = _TrainerServiceAdapter(SimpleNamespace(save_checkpoint=SimpleNamespace(call=call)))
+    adapter = _TrainerServiceAdapter(SimpleNamespace(save_checkpoint=SimpleNamespace(call=call)), trainer_ranks=2)
     assert _run(adapter.save_checkpoint(state, optimizer_updated=True)) is saved
-    for ranks in ({}, {0: saved, 1: not saved}, {0: saved, 1: None}, {0: int(saved)}):
+    call.return_value = {0: None, 1: None}
+    assert _run(adapter.save_checkpoint(state, optimizer_updated=True)) is None
+    for ranks in ({}, {0: saved}, {0: saved, 1: not saved}, {0: saved, 1: None}, {0: int(saved), 1: int(saved)}):
         call.return_value = ranks
         with pytest.raises(RuntimeError, match="checkpoint"):
             _run(adapter.save_checkpoint(state, optimizer_updated=True))

@@ -43,11 +43,12 @@ class RunOutput:
             # RLConfig.schedule is the rollout pipeline. Keep its replay payload
             # and digest intact and expose the complete monitoring policy here.
             self.state["logging_schedule"] = resolve_schedule(train).model_dump(mode="json")
-        if self.paths.project is not None:
+        if self.paths.project is not None or "logging_schedule" in self.state:
+            self.state["metrics_rank"] = metrics_rank
             if metrics_rank:
                 self.state["console_coverage"] = f"metrics rank {metrics_rank} Python logging only"
+        if self.paths.project is not None:
             self.state.update(
-                metrics_rank=metrics_rank,
                 project=self.paths.project,
                 experiment_name=train.logging.experiment_name or self.identity.task,
                 paths={

@@ -1,6 +1,6 @@
 """Pure scalar projection of RL run evidence onto the unified panel axes.
 
-Maps durable ``StepResult`` / evaluation evidence to the bounded scalar keys
+Maps recorded ``StepResult`` / evaluation evidence to the bounded scalar keys
 of the unified RL monitor panels (the 2026-12-06 panel/export contract).
 Pure stdlib over plain mappings and frozen domain records: the driver-side
 exporter (``titaninfra.rl.metrics_export``) feeds the raw payloads and
@@ -54,6 +54,7 @@ from typing import Any
 from titaninfra.rl.types import RolloutGroup, RolloutStatus
 
 __all__ = [
+    "step_receipts",
     "EVAL_AXIS",
     "MISSING_COUNT_KEY",
     "NAMESPACE_AXIS",
@@ -169,6 +170,20 @@ _TRAIN_RANK_LIST_MEAN_KEYS = frozenset(
         "correction/old_policy_logprob_abs_diff_mean",
     }
 )
+
+
+def step_receipts(result: Any) -> dict[str, int | bool]:
+    """Share the observed transaction outcomes between the journal and manifest.
+
+    A skipped save is False. A missing reply stays absent, including on
+    legacy runtimes that acknowledge completion without reporting storage.
+    """
+    receipts = {}
+    for key in ("trained_version", "published_version", "checkpoint_saved"):
+        value = getattr(result, key, None)
+        if value is not None:
+            receipts[key] = value
+    return receipts
 
 
 def _aggregate_rank_value(value, key):

@@ -8,6 +8,7 @@ import importlib.util
 import json
 import logging
 import os
+import re
 import tempfile
 from typing import TYPE_CHECKING
 
@@ -18,6 +19,26 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 WANDB_STATE_FILE = "wandb_state.json"
+# Track only optional metadata written by this helper. Do not erase the
+# launcher's settings or values changed by the caller between invocations.
+_metadata_overrides: dict[str, tuple[str | None, str]] = {}
+
+
+def _set_metadata(key: str, value: str | None, *, archived: bool) -> None:
+    current = os.environ.get(key)
+    last = _metadata_overrides.get(key)
+    if last is not None and current != last[1]:
+        _metadata_overrides.pop(key)
+        last = None
+    if value is not None:
+        _metadata_overrides[key] = (last[0] if last else current, value)
+        os.environ[key] = value
+    elif archived and last is not None:
+        original, _ = _metadata_overrides.pop(key)
+        if original is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = original
 
 
 def setup_wandb_env(
@@ -44,17 +65,30 @@ def setup_wandb_env(
         )
 
     run_id = config.wandb_run_id
+    archived = isinstance(getattr(getattr(config, "logging", None), "archive_project", None), str)
 
-    # Restore the previous run ID during resume.
     if is_resume and run_id is None:
-        for folder in (dump_folder, *resume_folders):
+        folders = (dump_folder, *resume_folders)
+        if archived:
+            # Prefer newest-first archive attempts over checkpoint directories,
+            # and never infer an archived ID from a shared legacy dump folder.
+            attempts, sources = [], []
+            for folder in resume_folders:
+                if not folder:
+                    continue
+                if re.fullmatch(r"attempt-\d+", os.path.basename(os.path.normpath(folder))):
+                    attempts.append(folder)
+                elif not dump_folder or os.path.abspath(folder) != os.path.abspath(dump_folder):
+                    sources.append(folder)
+            folders = (*attempts, *sources)
+        for folder in folders:
             if folder:
                 run_id = _load_wandb_run_id(folder)
                 if run_id is not None:
                     logger.info(f"从 {WANDB_STATE_FILE} 恢复 WandB run_id={run_id}")
                     break
 
-    if getattr(getattr(config, "logging", None), "project", None) is not None and run_id is None:
+    if archived and run_id is None:
         # A previous experiment in the same interpreter may have resumed an SDK run.
         os.environ.pop("WANDB_RUN_ID", None)
         os.environ.pop("WANDB_RESUME", None)
@@ -74,7 +108,9 @@ def setup_wandb_env(
         "WANDB_MODE": config.wandb_mode,
     }
     for env_key, value in env_mappings.items():
-        if value is not None:
+        if env_key in {"WANDB_TEAM", "WANDB_RUN_NAME", "WANDB_RUN_TAGS", "WANDB_RUN_NOTES"}:
+            _set_metadata(env_key, value, archived=archived)
+        elif value is not None:
             os.environ[env_key] = value
 
     resume_hint = f"，续写 run_id={run_id}" if run_id else ""
@@ -165,7 +201,9 @@ def build_metrics_config(train_config: "TrainConfig", *, run_paths: "RunPaths | 
         loggers = [RunTensorBoardConfig(output_dir=str(run_paths.tensorboard))]
         if train_config.enable_wandb:
             selected = None
-            if getattr(run_paths, "project", None) is not None:
+            if getattr(run_paths, "project", None) is not None or (
+                model_config is not None and getattr(getattr(train_config, "logging", None), "scheduled", False)
+            ):
                 from titaninfra.monitoring.experiment import selected_hparams
 
                 selected = selected_hparams(model_config, train_config)

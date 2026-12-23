@@ -392,7 +392,9 @@ def _grpo_loss_metrics_worker(rank, rendezvous):
             assert expected_version == 0
             return dict(enumerate(rank_results))
 
-        adapter = _TrainerServiceAdapter(SimpleNamespace(train_with_metrics=SimpleNamespace(call=train_with_metrics)))
+        adapter = _TrainerServiceAdapter(
+            SimpleNamespace(train_with_metrics=SimpleNamespace(call=train_with_metrics)), trainer_ranks=world_size,
+        )
         result = asyncio.run(adapter.train_with_metrics(None, 0))
         assert result.policy_version == 1
         assert result.metrics["batch/num_loss_tokens"] == [4, 4, 4]

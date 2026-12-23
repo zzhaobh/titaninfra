@@ -25,6 +25,14 @@ class AsyncStepResult(StepResult):
     dropped_stale: bool = False
 
 
+class AsyncDrainError(ControllerStateError):
+    """A later rollout failed after the head trained, before weight publication."""
+
+    def __init__(self, result: StepResult):
+        super().__init__(result.error)
+        self.result = result
+
+
 @dataclass(frozen=True, slots=True)
 class _Batch:
     batch_serial: int
@@ -53,7 +61,7 @@ class AsyncController(SyncController):
         self._closed = False
         self._owner = None
         self._drop = False
-        self._drain_error = None
+        self._drain_failure = None
         saved = (initial_state or {}).get("async_state", {})
         if saved.get("committed_batch_serial", self._step_serial) != self._step_serial:
             raise ControllerStateError("async checkpoint serial mismatch")
@@ -137,7 +145,9 @@ class AsyncController(SyncController):
         try:
             await asyncio.gather(*(b.task for b in self._queue))
         except Exception as exc:
-            self._drain_error = exc
+            # The base transaction cannot see the trainer reply when this
+            # coroutine raises. Preserve it until the failed head is assembled.
+            self._drain_failure = exc, result
             raise
         return result
 
@@ -165,8 +175,11 @@ class AsyncController(SyncController):
                 rollout_window=rollout_window,
                 force_checkpoint=force_checkpoint,
             )
-            if self._drain_error is not None:
-                raise self._drain_error
+            if self._drain_failure is not None:
+                cause, (trained, metrics) = self._drain_failure
+                raise AsyncDrainError(
+                    replace(result, policy_age=age, trained_version=trained, training_metrics=metrics)
+                ) from cause
             if result.state is RunState.FAILED:
                 await self.aclose()
                 return replace(result, policy_age=age)
@@ -194,6 +207,7 @@ class AsyncController(SyncController):
             raise
         finally:
             self._owner = None
+            self._drain_failure = None
             self._drop = False
             self._committing_batch_serial = None
 

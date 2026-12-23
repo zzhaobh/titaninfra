@@ -1,7 +1,17 @@
 """Shared local experiment projections. Never pass raw recipes to optional SDKs."""
 
 import logging
+import math
 import shlex
+
+
+def finite_scalars(metrics):
+    """Project only host scalars. Never call item() on an accelerator tensor."""
+    return {
+        key: value
+        for key, value in metrics.items()
+        if isinstance(value, (int, float)) and math.isfinite(value)
+    }
 
 
 def selected_hparams(model, train, *, rl=None):
@@ -60,6 +70,7 @@ class TrackioProjection:
         writer = TrackioLogger(
             directory=paths.trackio_dir,
             project=paths.project,
+            task=identity.task,
             run_id=identity.run_id,
             attempt=identity.attempt,
             config=hparams,
@@ -125,9 +136,12 @@ class OrdinaryProjection:
                 "run_id": identity.run_id,
                 "attempt": identity.attempt,
                 "trainer/step": step,
-                "scalars": dict(metrics),
+                "scalars": {key: value for key, value in metrics.items() if isinstance(value, (int, float))},
             }
         )
+        metrics = finite_scalars(metrics)
+        if not metrics:
+            return
         if self.wandb is not None:
             self.wandb.log({"system": False, "metrics": metrics}, step)
         if self.trackio is not None:

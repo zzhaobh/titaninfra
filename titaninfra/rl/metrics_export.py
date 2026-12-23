@@ -95,11 +95,11 @@ class RLRunWandBConfig(RunWandBConfig):
 
 
 class RLMetricsExporter:
-    """Projects durable RL evidence events to JSONL + TensorBoard + W&B.
+    """Projects RL transaction evidence to JSONL + TensorBoard + W&B.
 
     The driver calls :meth:`export_step` once per executed step (after the
-    step is recorded, so pipeline exports land only after the durable
-    checkpoint wait) and :meth:`export_evaluation` once per evaluation
+    step is recorded, so pipeline exports include the storage decision)
+    and :meth:`export_evaluation` once per evaluation
     record. The JSONL journal is emitted first; the TB/W&B scalar
     projections derive from the same event.
     """
@@ -195,8 +195,8 @@ class RLMetricsExporter:
             "rollout_metrics": rollout_metrics,
             "training_metrics": training_metrics,
         }
-        if getattr(result, "checkpoint_saved", None) is not None:
-            event["checkpoint_saved"] = result.checkpoint_saved
+        # Preserve partial progress on failure without emitting a training scalar.
+        event.update(projection.step_receipts(result))
         if updated:
             # The training commit axis is present only when the
             # optimizer update really committed; empty/failed steps never

@@ -2655,6 +2655,26 @@ def test_length_trajectory_all_excluded_ppo_skips_training(algorithm_factory):
     assert not result.optimizer_updated and not services.trainer.received_groups
 
 
+@pytest.mark.parametrize("bad_version", [0, 2, True])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_unexpected_trainer_version_cannot_be_published(bad_version, legacy):
+    from unittest.mock import AsyncMock
+
+    services = _services({"s1": (1.0, 0.0), "s2": (1.0, 0.0)})
+    if legacy:
+        services.trainer.train_with_metrics = None
+        services.trainer.train = AsyncMock(return_value=bad_version)
+    else:
+        services.trainer.train_metrics_result = SimpleNamespace(policy_version=bad_version, metrics={})
+    result = _run(_controller(services).run_step(_SAMPLES))
+    assert result.state is RunState.FAILED
+    assert result.committed_version == 0
+    assert result.trained_version is result.published_version is result.checkpoint_saved is None
+    assert "policy_version" in result.error
+    assert not services.trainer.saved_states
+    assert not any(event[0] in ("publish", "probe") for event in services.events)
+
+
 @pytest.mark.parametrize("saved", [True, False, None])
 def test_checkpoint_receipt_and_training_scalars(saved):
     from unittest.mock import AsyncMock, Mock
@@ -2678,6 +2698,8 @@ def test_checkpoint_receipt_and_training_scalars(saved):
     )
     assert events[0]["trainer/step"] == 1
     assert events[0]["rl/step_serial"] == 7
+    assert events[0]["trained_version"] == 1
+    assert "published_version" not in events[0]  # Legacy verifier returned no receipt.
     assert events[0].get("checkpoint_saved") is saved
     assert logger.log.call_args.args[0]["train/loss"] == 0.25
     assert logger.log.call_args.args[1] == 1

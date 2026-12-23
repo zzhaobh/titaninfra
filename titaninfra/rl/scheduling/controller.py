@@ -1007,17 +1007,17 @@ class SyncController:
         silently dropped manifest.
         """
         train_with_metrics = getattr(self._trainer_service, "train_with_metrics", None)
-        if not callable(train_with_metrics):
-            new_version = await self._trainer_service.train(admitted, self._version)
-            return new_version, None
-        result = await train_with_metrics(admitted, self._version)
-        policy_version = getattr(result, "policy_version", None)
-        if isinstance(policy_version, bool) or not isinstance(policy_version, int):
-            raise TypeError(
-                "trainer train_with_metrics must return a record with an integer "
-                f"policy_version, got {policy_version!r}"
-            )
-        manifest = getattr(result, "metrics", None)
+        if callable(train_with_metrics):
+            result = await train_with_metrics(admitted, self._version)
+            policy_version = getattr(result, "policy_version", None)
+            manifest = getattr(result, "metrics", None)
+        else:
+            policy_version = await self._trainer_service.train(admitted, self._version)
+            manifest = None
+        expected = self._version + 1
+        if type(policy_version) is not int or policy_version != expected:
+            method = "train_with_metrics" if callable(train_with_metrics) else "train"
+            raise RuntimeError(f"trainer {method} expected policy_version {expected}, got {policy_version!r}")
         if manifest is not None and not isinstance(manifest, Mapping):
             raise TypeError(
                 "trainer train_with_metrics metrics must be a mapping or None, "

@@ -86,6 +86,24 @@ def _consume(jobs):
         del job
 
 
+def _world_sharded(param: nn.Parameter, world: int) -> bool:
+    """Prove one gather covers WORLD. Replicas and partial/subgroup meshes stay independent."""
+    from torch.distributed.tensor import DTensor, Shard
+
+    if not isinstance(param, DTensor):
+        return False
+    mesh = param.device_mesh
+    if mesh.size() != world:
+        return False
+    # FSDP can retain singleton DP/TP axes in the metadata of a full-world shard.
+    for axis, placement in enumerate(param.placements):
+        if mesh.size(axis) == world and type(placement) is Shard:
+            continue
+        if mesh.size(axis) != 1 or not placement.is_replicate():
+            return False
+    return mesh.mesh.reshape(-1).tolist() == list(range(world))
+
+
 class SVEntropyPlugin:
     """MetricsPlugin for singular value entropy monitoring.
 
@@ -137,18 +155,29 @@ class SVEntropyPlugin:
         self._max_bytes = max_snapshot_bytes
         self._groups = (("layer", self._params), ("router_layer", self._router_params))
         tensors = [
-            (kind, n, tuple(p.shape), str(p.dtype), p.numel() * p.element_size())
+            (
+                kind,
+                n,
+                tuple(p.shape),
+                str(p.dtype),
+                str(getattr(p, "placements", ())),
+                getattr(getattr(p, "device_mesh", None), "shape", ()),
+                p.numel() * p.element_size(),
+            )
             for kind, group in self._groups
             for n, p in group
         ]
         self._snapshot_bytes = sum(row[-1] for row in tensors)
         self._signature = int.from_bytes(hashlib.blake2b(repr(tensors).encode(), digest_size=7).digest(), "big")
+        self._consumer = None
+        self._gather_only = False
         self._pending = deque()
         self._worker = None
         self._jobs = Queue(maxsize=max_pending + 1) if asynchronous else None
         self._closed = False
         self._stats = dict(
             submitted=0,
+            gather_only=0,
             completed=0,
             failed=0,
             skipped_busy=0,
@@ -181,18 +210,36 @@ class SVEntropyPlugin:
     def due(self, step: int) -> bool:
         return step > 0 and step % self._interval == self._offset
 
+    def bind_consumer(self, has_output: bool) -> None:
+        """Opt in only if the entire sample, including every gate, is globally shared."""
+        self._consumer = None
+        if type(has_output) is bool and dist.is_initialized() and dist.get_world_size() > 1 and self._snapshot_bytes:
+            world = dist.get_world_size()
+            if all(_world_sharded(p, world) for _, group in self._groups for _, p in group):
+                self._consumer = has_output
+
     def _admit(self, attempt: int, step: int, saving: bool) -> bool:
         # One training-thread producer owns reservations until poll consumes the result.
         size = (len(self._pending) + 1) * self._snapshot_bytes
         reason = 3 if saving else 2 if len(self._pending) >= self._max_pending else 1 if size > self._max_bytes else 0
+        self._gather_only = False
         if dist.is_initialized() and dist.get_world_size() > 1:
             # All ranks call sample, including those with no local candidates. Check
             # order and source before the first DTensor gather, even on a busy rank.
             device = torch.device("cuda", torch.cuda.current_device()) if dist.get_backend() == "nccl" else "cpu"
             sig = self._signature
-            vote = torch.tensor([sig, -sig, attempt, -attempt, step, -step, reason], device=device, dtype=torch.int64)
+            # Fold eligibility and the extrema of all writer ranks into the same
+            # MAX vote. Missing, ambiguous or unbound writers retain local results.
+            writer = dist.get_rank() if self._consumer is True else -1
+            inverse = -writer if writer >= 0 else -dist.get_world_size()
+            vote = torch.tensor(
+                [sig, -sig, attempt, -attempt, step, -step, reason, int(self._consumer is None), writer, inverse],
+                device=device,
+                dtype=torch.int64,
+            )
             dist.all_reduce(vote, op=dist.ReduceOp.MAX)
-            high, low, a, b, u, v, reason = vote.tolist()
+            high, low, a, b, u, v, reason, unbound, last, neg_first = vote.tolist()
+            self._gather_only = not unbound and last >= 0 and last == -neg_first and self._consumer is False
             if high != -low or a != -b or u != -v:
                 raise RuntimeError("SV entropy requires identical ordered samples, attempt and update on all ranks")
         if reason:
@@ -206,6 +253,14 @@ class SVEntropyPlugin:
             raise RuntimeError("SV entropy sampler is closed")
         if not self.due(step) or not self._admit(attempt, step, saving):
             return False
+        if self._gather_only:
+            # Preserve collective order and lifetime on the training stream, but
+            # avoid host copies, queue reservations and SVD on non-writer ranks.
+            for _, group in self._groups:
+                for _, param in group:
+                    param.detach().full_tensor()
+            self._stats["gather_only"] += 1
+            return True
         result = Future()
         self._pending.append((attempt, step, result))
         self._stats["submitted"] += 1

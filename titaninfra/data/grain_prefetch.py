@@ -1,12 +1,22 @@
 """Single-update, bounded CPU lookahead for flat Grain message batches."""
 
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+import logging
+import sys
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import asdict, dataclass
 from time import perf_counter
 
 from titaninfra.data.grain_loader import GrainLoader, Update, _batch_id
+from titaninfra.data.grain_packing import digest
 from titaninfra.data.grain_trim import trim_microbatch_groups
 from titaninfra.data.grain_workers import Group
+
+
+def _report_secondary(primary, error):
+    if hasattr(primary, "add_note"):
+        primary.add_note(f"Grain cleanup failed: {error!r}")
+    else:
+        logging.getLogger(__name__).exception("Grain cleanup failed")
 
 
 @dataclass(frozen=True)
@@ -66,7 +76,7 @@ class GrainStepPipeline:
         self._alignment = alignment
         self._budget = max_batch_bytes
         self._pool = ThreadPoolExecutor(1, thread_name_prefix="grain-step") if prefetch else None
-        self._future = self._active = None
+        self._gate = self._future = self._active = None
         self._closed = False
         self._committed = loader.state_dict()["data_plan"]
         self._index = loader.index
@@ -101,7 +111,7 @@ class GrainStepPipeline:
             trimmed_seals.extend(map(_batch_id, trimmed))
 
         loader.group.collect(trim)
-        seals = tuple(loader.seals), tuple(trimmed_seals)
+        seals = tuple(loader.seals), tuple(trimmed_seals), digest(asdict(update))
         loader.commit(update.step)
         ready = perf_counter()
         step = PreparedStep(update, full, tuple(trimmed), self._reserved, ready - begin, ready)
@@ -123,7 +133,16 @@ class GrainStepPipeline:
             raise
 
     def acquire(self):
-        self._action("acquire")
+        # Submit inside the existing control agreement. A single rejected
+        # submission must stop peers before any producer collective starts.
+        def schedule():
+            nonlocal queued
+            if self._pool is not None and self._active is None and self._index + 1 < self._loader.main_steps:
+                self._gate = gate = Future()
+                queued = self._pool.submit(lambda: self._produce(True) if gate.result() else None)
+
+        queued = None
+        self._action("acquire", schedule)
         if self._active is not None:
             raise ValueError("commit required")
         if self._index == self._loader.main_steps:
@@ -133,23 +152,29 @@ class GrainStepPipeline:
                 result = self._produce()
             else:
                 requested = perf_counter()
-                result = self._future.result()
-                self._future = None
+                result = self._take_future()
                 self.ready_wait_seconds += max(0, requested - result[0].ready_at)
         except BaseException:
             self._shutdown()
             raise
         step, _, _ = self._active = result
-        if self._pool is not None and self._index + 1 < self._loader.main_steps:
+        if queued is not None:
             self.peak_entries = 1
-            self._future = self._pool.submit(self._produce, True)
+            self._future = queued
+            self._gate.set_result(True)
+            self._gate = None
         return step
 
     def commit(self, step: PreparedStep):
         def check():
             if self._active is None or step is not self._active[0] or step.update.step != self._index:
                 raise ValueError("stale or missing CPU update")
-            if (tuple(map(_batch_id, step.full)), tuple(map(_batch_id, step.trimmed))) != self._active[1]:
+            # The private commit precedes delivery. Update.per_stream remains
+            # mutable, so validate the consumer's metadata as well as tensors.
+            full, trimmed, update = self._active[1]
+            if digest(asdict(step.update)) != update:
+                raise ValueError("consumer update drift")
+            if tuple(map(_batch_id, step.full)) != full or tuple(map(_batch_id, step.trimmed)) != trimmed:
                 raise ValueError("consumer batch drift")
 
         self._action("commit", check)
@@ -160,12 +185,15 @@ class GrainStepPipeline:
     def state_dict(self):
         return {"data_plan": self._committed}
 
+    def _take_future(self):
+        future, self._future = self._future, None
+        return future.result()
+
     def load_state_dict(self, state):
         self._action("restore")
         try:
             if self._future is not None:
-                self._future.result()
-                self._future = None
+                self._take_future()
             self._active = None
             self._loader.load_state_dict(state)
         except BaseException:
@@ -177,12 +205,39 @@ class GrainStepPipeline:
 
     def _shutdown(self):
         self._closed = True
+        if self._gate is not None:
+            self._gate.set_result(False)
+            self._gate = None
+        # closing(pipe) calls close even while a consumer exception is
+        # unwinding. Report secondary failures without masking that error.
+        primary = error = sys.exc_info()[1]
+        cleanup = []
         if self._pool is not None:
-            self._pool.shutdown(wait=True)
+            cleanup.append(self._pool.shutdown)
+        if self._future is not None:
+            cleanup.append(self._future.result)
+        # A suspended draw keeps the final full-width wave alive.
+        cleanup.extend((self._batches.close, self._loader.close))
         self._active = self._future = None
-        self._loader.close()
+        for release in cleanup:
+            try:
+                release()
+            except BaseException as exc:
+                if error is None:
+                    error = exc
+                elif error is not exc:
+                    _report_secondary(error, exc)
+        if primary is None and error is not None:
+            raise error
 
     def close(self):
         if not self._closed:
-            self._action("close")
+            primary = sys.exc_info()[1]
+            try:
+                self._action("close")
+            except BaseException as exc:
+                if primary is None:
+                    raise
+                _report_secondary(primary, exc)
+                return
             self._shutdown()
