@@ -2653,3 +2653,31 @@ def test_length_trajectory_all_excluded_ppo_skips_training(algorithm_factory):
     assert result.state is RunState.COMMITTED
     assert (result.accepted, result.excluded, result.pending) == (0, 4, 0)
     assert not result.optimizer_updated and not services.trainer.received_groups
+
+
+@pytest.mark.parametrize("saved", [True, False, None])
+def test_checkpoint_receipt_and_training_scalars(saved):
+    from unittest.mock import AsyncMock, Mock
+
+    from titaninfra.rl.metrics_export import RLMetricsExporter
+
+    services = _services({"s1": (1.0, 0.0), "s2": (1.0, 0.0)})
+    services.trainer.save_checkpoint = AsyncMock(return_value=saved)
+    result = _run(_controller(services).run_step(_SAMPLES))
+    assert result.checkpoint_saved is saved
+    assert result.trained_version == result.committed_version == 1
+    assert result.optimizer_updated
+    events = []
+    logger = Mock()
+    exporter = RLMetricsExporter(
+        sink=SimpleNamespace(emit=events.append), loggers=[logger], task="rl", run_id="trial", attempt=1
+    )
+    exporter.export_step(
+        serial=7,
+        result=dataclasses.replace(result, training_metrics={"loss": 0.25}, rollout_metrics=None),
+    )
+    assert events[0]["trainer/step"] == 1
+    assert events[0]["rl/step_serial"] == 7
+    assert events[0].get("checkpoint_saved") is saved
+    assert logger.log.call_args.args[0]["train/loss"] == 0.25
+    assert logger.log.call_args.args[1] == 1

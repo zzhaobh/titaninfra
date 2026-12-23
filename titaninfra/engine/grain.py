@@ -4,6 +4,7 @@ import json
 import logging
 import math
 import os
+from contextlib import ExitStack, nullcontext
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from titaninfra.data.grain_loader import GrainLoader
 from titaninfra.data.grain_packing import digest
 from titaninfra.engine._pretrain_helpers import _loss_vocab_size, apply_calibration_schedule
 from titaninfra.engine.train_step import TitanInfraTrainer, TitanInfraTrainingEngine
+from titaninfra.profiling import grain_nsys
 
 
 class Text:
@@ -767,13 +769,66 @@ def bind_schedule(config, train, loader):
     config.optim.lr_scheduler.warmup_steps = resolve_warmup_steps(train, loader.main_steps)
 
 
+class _GrainCapture:
+    """Bridge TorchTitan's consecutive train_step and save_checkpoint calls."""
+
+    _capture_stack = None
+    _moe_markers = None
+
+    def grain_train_step(self, fn, *args):
+        step = self.num_completed_steps + 1
+        if not grain_nsys.capturing(step):
+            return fn(*args)
+        self._input_wave = self._compute_wave = 0
+        with ExitStack() as stack:
+            stack.enter_context(grain_nsys.capture_step(step))
+            if os.environ.get(grain_nsys.MOE_ENV) == "1":
+                from titaninfra.profiling.grain_moe import attach_moe_markers
+
+                self._moe_markers = stack.enter_context(attach_moe_markers(self.model_parts, enabled=True))
+                stack.callback(setattr, self, "_moe_markers", None)
+            self._capture_stack = stack
+            try:
+                result = fn(*args)
+            except BaseException:
+                self._capture_stack = None
+                raise
+            self._capture_stack = stack.pop_all()
+            return result
+
+    def save_checkpoint(self, *, last_step=False):
+        stack, self._capture_stack = self._capture_stack, None
+        if stack is None:
+            return super().save_checkpoint(last_step=last_step)
+        with stack, grain_nsys.phase("checkpoint"):
+            return super().save_checkpoint(last_step=last_step)
+
+    def _preprocess_microbatch_group(self, *args, **kwargs):
+        if self._capture_stack is None:
+            return super()._preprocess_microbatch_group(*args, **kwargs)
+        # Eager preprocessing visits all waves before the first forward.
+        with grain_nsys.phase("h2d_preprocess", wave=self._input_wave):
+            self._input_wave += 1
+            return super()._preprocess_microbatch_group(*args, **kwargs)
+
+    def _non_pp_forward_backward_microbatch(self, **kwargs):
+        if self._capture_stack is None:
+            return super()._non_pp_forward_backward_microbatch(**kwargs)
+        wave = self._compute_wave
+        markers = self._moe_markers
+        with grain_nsys.phase("forward_backward", wave=wave), markers.wave(wave) if markers else nullcontext():
+            self._compute_wave += 1
+            return super()._non_pp_forward_backward_microbatch(**kwargs)
+
+
 def build(config, train, output, selection=None):
     from titaninfra.checkpointing.grain import GrainPhases, Transaction
     from titaninfra.data.grain_loader import _trainer_cp
 
+    grain_nsys.check_kineto(train.enable_profiling)
     token = None
 
-    class Engine(TitanInfraTrainingEngine):
+    class Engine(_GrainCapture, TitanInfraTrainingEngine):
         def __init__(self, *args, **kwargs):
             nonlocal token
             super().__init__(*args, **kwargs)
@@ -801,7 +856,7 @@ def build(config, train, output, selection=None):
         engine_cls = Engine
 
         def train_step(self, data_iterator):
-            return update(self, dense_step, data_iterator)
+            return self.engine.grain_train_step(update, self, dense_step, data_iterator)
 
     try:
         trainer = Trainer(config)
@@ -932,7 +987,8 @@ def dense_step(trainer, it, u, lr):
         return log
 
     log = group.agree(begin)
-    batches = [[next(it)] for _ in range(u.gas)]
+    with grain_nsys.phase("draw"):
+        batches = [[next(it)] for _ in range(u.gas)]
     alignment = getattr(trainer, "grain_trim_alignment", None)
     executed_slots = u.physical_slots
 
@@ -960,6 +1016,10 @@ def dense_step(trainer, it, u, lr):
 
     # Errors in distributed model execution escape to torchrun. Never try a
     # recovery collective against a peer still inside forward/backward.
+    def prepared_inputs():
+        with grain_nsys.phase("validate_trim"):
+            return local(group, prepare)
+
     options = getattr(getattr(dl, "cfg", None), "block_metrics", None)
     blocks = None
     if options is not None and options.enabled:
@@ -969,9 +1029,9 @@ def dense_step(trainer, it, u, lr):
             trainer._grain_blocks = BlockWindow(options)
         blocks = trainer._grain_blocks
         with blocks.capture():
-            result = engine.forward_backward(**local(group, prepare))
+            result = engine.forward_backward(**prepared_inputs())
     else:
-        result = engine.forward_backward(**local(group, prepare))
+        result = engine.forward_backward(**prepared_inputs())
 
     optim = engine.optim
 
@@ -979,8 +1039,11 @@ def dense_step(trainer, it, u, lr):
         # TorchTitan queues device copies at log_async. Flush the previous
         # window after this forward/backward, including on non-logging steps.
         # Reuse the existing rank agreement before entering gradient clipping.
-        metrics.flush()
-        engine.checkpointer.maybe_wait_for_staging()
+        with grain_nsys.phase("metrics_flush"):
+            metrics.flush()
+        if not getattr(engine.checkpointer, "load_only", False):
+            with grain_nsys.phase("staging_wait"):
+                engine.checkpointer.maybe_wait_for_staging()
         if optim._is_first_step_call and engine.device.type == "cuda":
             torch.cuda.synchronize(engine.device)
             torch.cuda.empty_cache()
@@ -988,23 +1051,28 @@ def dense_step(trainer, it, u, lr):
         return torch.isfinite(engine.loss).all().int(), optim.parallelism_context.get_optional_mesh("loss")
 
     # Dense eager Optim._update: propagate distributed failures directly to torchrun.
-    finite, mesh = local(group, preflight)
-    norm = optim.gradient_clipper.clip_grad_norm_(
-        optim.parameters, optim.config.max_norm, parallelism_context=optim.parallelism_context
-    )
-    finite = finite.logical_and(torch.isfinite(norm).all()).int()
-    if mesh is not None:
-        torch.distributed.all_reduce(finite, op=torch.distributed.ReduceOp.MIN, group=mesh.get_group())
+    with grain_nsys.phase("preflight"):
+        finite, mesh = local(group, preflight)
+    with grain_nsys.phase("clip"):
+        norm = optim.gradient_clipper.clip_grad_norm_(
+            optim.parameters, optim.config.max_norm, parallelism_context=optim.parallelism_context
+        )
+    with grain_nsys.phase("finite_consensus"):
+        finite = finite.logical_and(torch.isfinite(norm).all()).int()
+        if mesh is not None:
+            torch.distributed.all_reduce(finite, op=torch.distributed.ReduceOp.MIN, group=mesh.get_group())
 
     def optimize():
-        if not bool(finite):
-            raise RuntimeError("Nonfinite loss or gradient norm")
+        with grain_nsys.phase("finite_read"):
+            if not bool(finite):
+                raise RuntimeError("Nonfinite loss or gradient norm")
         optim.optimizers.step()
         optim.lr_schedulers.step()
         if optim.ema is not None:
             optim.ema.step(completed + 1)
 
-    local(group, optimize)
+    with grain_nsys.phase("optimizer"):
+        local(group, optimize)
     engine.num_completed_steps = completed + 1
 
     def accumulate():
@@ -1020,9 +1088,11 @@ def dense_step(trainer, it, u, lr):
         window["inputs"] += u.global_input_tokens
         window["labels"] += u.global_loss_tokens
         trainer._local_num_flops_since_last_log += result.num_flops
-        return float(result.loss), dp_rank, trainer._local_num_flops_since_last_log
+        with grain_nsys.phase("loss_read"):
+            return float(result.loss), dp_rank, trainer._local_num_flops_since_last_log
 
-    parts = group.collect(accumulate)
+    with grain_nsys.phase("metrics_collect"):
+        parts = group.collect(accumulate)
     # CP shards contribute partial loss but share one pre-shard DP label count.
     by_dp = [0.0] * len(u.rank_losses)
     for loss, owner, _ in parts:
@@ -1050,7 +1120,8 @@ def dense_step(trainer, it, u, lr):
                 trace_scalars={"global_valid_tokens": torch.tensor(u.global_loss_tokens, device="cpu")},
             )
 
-        local(group, report)
+        with grain_nsys.phase("metrics_report"):
+            local(group, report)
 
 
 def update(trainer, step, it):
@@ -1066,7 +1137,8 @@ def update(trainer, step, it):
         if dl is None:
             raise RuntimeError("Grain exhausted early or out of step")
         expected = dl.index
-    u = dl.prepare_step()
+    with grain_nsys.phase("prepare_step"):
+        u = dl.prepare_step()
     if u is None or u.step != expected:
         raise RuntimeError("Grain exhausted early or out of step")
     trainer.gradient_accumulation_steps = u.gas
@@ -1087,8 +1159,10 @@ def update(trainer, step, it):
     for row in dl.pending.rows:
         rows[row.stream_id] += 1
     refs = dl.planner.refs if dl.group.rank == 0 else ()
-    dl.commit(u.step)
-    dl.group.leader(lambda: record(trainer, u, weight, lr, rows, refs))
+    with grain_nsys.phase("commit"):
+        dl.commit(u.step)
+    with grain_nsys.phase("record"):
+        dl.group.leader(lambda: record(trainer, u, weight, lr, rows, refs))
     trainer.grain_failed = False
 
 
@@ -1163,7 +1237,8 @@ def record(trainer, u, weight, lr, rows, refs):
     remember(tx.seen, step_id, event["logical"])
     trainer.events.write(json.dumps(event, allow_nan=False) + "\n")
     trainer.events.flush()
-    os.fsync(trainer.events.fileno())
+    with grain_nsys.phase("fsync"):
+        os.fsync(trainer.events.fileno())
 
 
 def eval_loss(model, batch, loss_fn, context, parallelism, group=None):

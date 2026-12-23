@@ -38,6 +38,7 @@ def resolve_checkpoint_config(
     initial_load_in_hf: bool = False,
     stage: str = "pretrain",
     is_hf_path_fn=None,
+    save_weights: bool = True,
 ) -> CheckpointSetup:
     """Resolve checkpoint setup and return an immutable CheckpointSetup.
 
@@ -56,7 +57,10 @@ def resolve_checkpoint_config(
         logger.info(f"使用 task_name '{task_name}'，dump_folder：{effective_dump_folder}")
 
     # Handle resume or fresh initialization.
-    if resume_from:
+    if resume_from and not save_weights:
+        effective_ckpt_subdir = read_only_checkpoint_root(resume_from)
+        _validate_has_checkpoints(effective_ckpt_subdir)
+    elif resume_from:
         _handle_resume(
             resume_from=resume_from,
             ckpt_subdir=effective_ckpt_subdir,
@@ -249,6 +253,14 @@ def _handle_no_resume(
                 f"  - 将从 HuggingFace 权重初始化: {hf_ckpt_path}\n"
                 f"  - checkpoint 目录: {full_ckpt_dir}"
             )
+
+
+def read_only_checkpoint_root(resume_from: str) -> str:
+    """Keep a logs-only restore on its input filesystem."""
+    root = os.path.abspath(_resolve_resume_parent(resume_from))
+    if not os.path.isdir(root) or not os.path.exists(resume_from):
+        raise ValueError(f"missing checkpoint source: {resume_from}")
+    return root
 
 
 def _resolve_resume_parent(resume_from: str) -> str:

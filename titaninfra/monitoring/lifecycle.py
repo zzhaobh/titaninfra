@@ -6,11 +6,11 @@ import os
 import threading
 import time
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from titaninfra.monitoring.config import LoggingConfig
+from titaninfra.monitoring.config import LoggingConfig, validate_run_id
 from titaninfra.monitoring.run import RunPaths, claim_run_paths, resolve_run_paths
 
 
@@ -26,17 +26,19 @@ class RunIdentity:
 
     def to_json(self) -> str:
         payload = dataclasses.asdict(self)
-        payload["paths"] = {key: str(value) for key, value in payload["paths"].items()}
+        payload["paths"] = {key: str(value) for key, value in payload["paths"].items() if value is not None}
         return json.dumps(payload, sort_keys=True)
 
     @classmethod
     def from_json(cls, value: str) -> "RunIdentity":
         payload = json.loads(value)
-        paths = RunPaths(**{key: Path(path) for key, path in payload.pop("paths").items()})
+        raw = payload.pop("paths")
+        project = raw.pop("project", None)
+        paths = RunPaths(project=project, **{key: Path(path) for key, path in raw.items()})
         identity = cls(paths=paths, **payload)
         checked = resolve_run_paths(
             LoggingConfig(task=identity.task, run_id=identity.run_id, attempt=identity.attempt,
-                          log_root=str(paths.attempt_root.parent.parent.parent)),
+                          log_root=str(paths.log_root), project=paths.project),
             dump_folder="", inferred_task=identity.task, run_id=identity.run_id, attempt=identity.attempt,
         )
         if paths != checked:
@@ -67,9 +69,35 @@ def _configuration(
     return config, root, digest
 
 
+def _resume_config(config: LoggingConfig, train: Any, task: str) -> LoggingConfig:
+    if (config.archive_project is None or config.run_id is not None or task == "rl"
+            or getattr(train, "data_backend", None) != "grain" or not getattr(train, "resume_from", None)):
+        return config
+
+    from titaninfra.checkpointing.grain import latest
+
+    # Follow the same parent selection as Grain. Read only the first event on
+    # the owner. The checkpoint loader verifies the receipt and every event.
+    source = Path(train.resume_from).resolve()
+    parent = source.parent if source.name.startswith(("step-", "step_")) else source
+    checkpoint = latest(parent)
+    if checkpoint is None or checkpoint.name == "step-0" or not (checkpoint / "READY").is_file():
+        return config
+    with (checkpoint / "steps.jsonl").open("rb") as events:
+        run_id = validate_run_id(json.loads(events.readline())["run_id"])
+    return config.model_copy(update={"run_id": run_id})
+
+
 def _claim(config: LoggingConfig, root: str, task: str, digest: str, lineage: str | None,
-           restart: int) -> RunIdentity:
-    run_id = config.run_id or uuid.uuid4().hex
+           restart: int, train: Any) -> RunIdentity:
+    config = _resume_config(config, train, task)
+    fresh = config.archive_project is not None and config.run_id is None
+    if fresh:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        base = f"{config.experiment_name or config.task or task}_{stamp}"
+        run_id = base
+    else:
+        run_id = config.run_id or uuid.uuid4().hex
     attempt = config.attempt or 1
     while True:
         paths = resolve_run_paths(
@@ -77,8 +105,14 @@ def _claim(config: LoggingConfig, root: str, task: str, digest: str, lineage: st
             dump_folder="", inferred_task=task, run_id=run_id, attempt=attempt,
         )
         try:
-            claim_run_paths(paths)
+            if fresh:
+                claim_run_paths(paths, require_new_run=True)
+            else:
+                claim_run_paths(paths)
         except FileExistsError:
+            if fresh:
+                run_id = f"{base}_{uuid.uuid4().hex}"
+                continue
             if config.attempt is not None:
                 raise
             attempt += 1
@@ -109,7 +143,7 @@ def resolve_lifecycle(train_config: Any, *, inferred_task: str, timeout_seconds:
     identity = RunIdentity.from_json(launcher) if launcher is not None else None
     config, root, digest = _configuration(
         train_config, inferred_task,
-        launcher_root=identity.paths.attempt_root.parent.parent.parent if identity is not None else None,
+        launcher_root=identity.paths.log_root if identity is not None else None,
     )
     if identity is not None:
         expected = resolve_run_paths(config.model_copy(update={"log_root": root}), dump_folder="",
@@ -133,7 +167,7 @@ def resolve_lifecycle(train_config: Any, *, inferred_task: str, timeout_seconds:
     if world < 1 or not 0 <= rank < world or restart < 0:
         raise ValueError("invalid bootstrap rank/world/restart")
     if world == 1:
-        return _claim(config, root, inferred_task, digest, lineage, restart)
+        return _claim(config, root, inferred_task, digest, lineage, restart, train_config)
     if os.environ.get("TORCHELASTIC_USE_AGENT_STORE") != "True":
         raise RuntimeError("shared run identity requires launcher identity or an existing agent-owned Store")
     host, port = os.environ.get("MASTER_ADDR"), os.environ.get("MASTER_PORT")
@@ -183,7 +217,7 @@ def resolve_lifecycle(train_config: Any, *, inferred_task: str, timeout_seconds:
                     if config.run_id is not None and config.run_id != previous.run_id:
                         raise ValueError("restart run_id conflicts with stored run lineage")
                     lineage_config = config.model_copy(update={"run_id": previous.run_id})
-                identity = _claim(lineage_config, root, inferred_task, digest, lineage, restart)
+                identity = _claim(lineage_config, root, inferred_task, digest, lineage, restart, train_config)
                 lineage_store.set("identity", identity.to_json())
                 store.set("identity", identity.to_json())
                 for index in range(world):

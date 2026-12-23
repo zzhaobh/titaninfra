@@ -22,10 +22,15 @@ file pins the conversion contract itself, independent of any engine fake:
 
 from __future__ import annotations
 
+import asyncio
 import json
+from dataclasses import dataclass
+from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
 
 from titaninfra.rl.diagnostics.train_metrics import (
     NONFINITE_KEYS_METRIC,
@@ -189,8 +194,6 @@ def test_sum_token_count_accepts_ints_and_tensors():
     assert sum_token_count(torch.tensor([3.0, 5.0])) == 8
 
 
-
-
 def test_combine_rank_metrics_aggregates_only_known_suffixes_and_keeps_raw_ranks():
     ranks = [
         {
@@ -283,3 +286,126 @@ def test_combine_rank_metrics_rejects_empty_input_and_reserved_collision():
         combine_rank_metrics([])
     with pytest.raises(ValueError, match="reserved"):
         combine_rank_metrics([{"per_rank": "not an upstream aggregate"}])
+
+
+
+@dataclass(frozen=True)
+class _GRPOBatchCounts:
+    global_loss_token_counts: torch.Tensor
+    global_routing_token_counts: torch.Tensor
+
+
+def _grpo_loss_metrics_worker(rank, rendezvous):
+    from titaninfra.rl.config import GRPOConfig, TISConfig
+    from titaninfra.rl.diagnostics.metrics_projection import train_scalars
+    from titaninfra.rl.runtime.monarch import _TrainerServiceAdapter
+    from titaninfra.rl.services.old_policy import run_tis_correction_writeback
+    from titaninfra.rl.services.trainer import TrainerService, TrainStepResult, _default_loss_config
+
+    # Rows hold (current, old, behavior) label probabilities, advantage and original mask.
+    # Rank 0 has one eligible action, rank 1 has three across two microbatches, and
+    # rank 2 is padding only. TIS rejects rank 1's last action (old / behavior = 4).
+    rows = (
+        ([(0.60, 0.40, 0.20, 1.0, True), (0.90, 0.25, 0.10, 80.0, False)],),
+        (
+            [(0.20, 0.40, 0.32, -2.0, True), (0.44, 0.40, 0.50, 1.0, True)],
+            [(0.52, 0.40, 0.40, -1.0, True), (0.40, 0.40, 0.10, 50.0, True)],
+        ),
+        ([(0.90, 0.25, 0.10, 90.0, False)],),
+    )
+    world_size = len(rows)
+    tis = TISConfig(cap=1.5, mask_low=0.5, mask_high=3.0, replace_denominator=True)
+    config = GRPOConfig(
+        group_size=2,
+        num_prompts_per_step=1,
+        clip_epsilon=0.2,
+        kl_coef=0.0,
+        normalize_advantage=True,
+        advantage_epsilon=1e-6,
+        loss_reduction="token_mean",
+        tis=tis,
+    )
+    # Use the configured token objective directly with known logits. The wrapper
+    # exists to run the model head, which these fixed probabilities replace.
+    loss_fn = _default_loss_config(config, global_vocab_size=2).loss_fn.build()
+    dist.init_process_group(
+        "gloo", init_method=rendezvous, rank=rank, world_size=world_size, timeout=timedelta(seconds=30)
+    )
+    try:
+        mesh = SimpleNamespace(size=lambda: world_size, get_group=lambda: dist.group.WORLD)
+        groups, old_scores, known_logits = [], [], []
+        for microbatch_rows in rows[rank]:
+            current, old, behavior, advantage, mask = zip(*microbatch_rows, strict=True)
+            current = torch.tensor(current, dtype=torch.float32)
+            known_logits.append(torch.stack((current, 1 - current), dim=-1).log())
+            old_scores.append([torch.tensor(old, dtype=torch.float32).log()])
+            loss_mask = torch.tensor(mask)
+            groups.append(
+                [
+                    SimpleNamespace(
+                        generator_logprobs=torch.tensor(behavior, dtype=torch.float32).log(),
+                        advantages=torch.tensor(advantage, dtype=torch.float32),
+                        loss_mask=loss_mask,
+                        loss_token_counts=loss_mask.sum().reshape(1),
+                    )
+                ]
+            )
+        engine = SimpleNamespace(
+            device=torch.device("cpu"),
+            forward_old_logprobs=lambda **_: old_scores,
+            parallelism_context=SimpleNamespace(dp_enabled=True, get_optional_mesh=lambda _: mesh),
+        )
+        # The uncorrected global count is already replicated. Recount must reduce
+        # retained local actions (1 + 3 + 0), rather than adding those copies.
+        batch = _GRPOBatchCounts(torch.tensor([5]), torch.tensor([7]))
+        corrected, _ = run_tis_correction_writeback(engine, groups, batch, tis)
+        assert corrected.global_loss_token_counts.item() == 4
+        assert sum(group[0].loss_token_counts.item() for group in groups) == (1, 3, 0)[rank]
+
+        # Independent hand calculation of -min(r*A*w, clip(r)*A*w), with
+        # r = current / old and w = min(old / behavior, 1.5). Total actions = 4.
+        expected_terms = ((-1.2 * 1.5,), (0.8 * 2 * 1.25 - 1.1 * 0.8, 1.3), (0.0,))
+        microbatch_metrics = []
+        for [mb], logits, term in zip(groups, known_logits, expected_terms[rank], strict=True):
+            loss, loss_metrics = loss_fn(
+                logits,
+                torch.zeros(len(logits), dtype=torch.long),
+                global_loss_token_counts=corrected.global_loss_token_counts,
+                generator_logprobs=mb.generator_logprobs,
+                temperature=torch.ones(len(logits)),
+                advantages=mb.advantages,
+                loss_mask=mb.loss_mask,
+            )
+            assert loss.item() == pytest.approx(term / 4, abs=1e-6)
+            assert loss_metrics["loss/mean"].item() == loss.item()
+            microbatch_metrics.append([loss_metrics])
+        metrics, nonfinite, per_microbatch = combine_microbatch_scalars(microbatch_metrics)
+        assert nonfinite == per_microbatch == []
+        metrics[PRENORMALIZED_KEYS_METRIC] = sorted(metrics)
+        TrainerService._extract_batch_metrics(None, corrected, metrics, nonfinite)
+        assert metrics["loss/mean"] == pytest.approx(sum(expected_terms[rank]) / 4, abs=1e-6)
+
+        rank_results = [None] * world_size
+        dist.all_gather_object(rank_results, TrainStepResult(policy_version=1, metrics=metrics))
+
+        async def train_with_metrics(_groups, expected_version):
+            assert expected_version == 0
+            return dict(enumerate(rank_results))
+
+        adapter = _TrainerServiceAdapter(SimpleNamespace(train_with_metrics=SimpleNamespace(call=train_with_metrics)))
+        result = asyncio.run(adapter.train_with_metrics(None, 0))
+        assert result.policy_version == 1
+        assert result.metrics["batch/num_loss_tokens"] == [4, 4, 4]
+        assert result.metrics["loss/mean"] == pytest.approx(0.155, abs=1e-6)
+        exported = train_scalars(result.metrics)
+        assert exported["train/loss_mean"] == pytest.approx(0.155, abs=1e-6)
+        assert exported["train/num_loss_tokens"] == 4
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_available() or not dist.is_gloo_available(), reason="requires distributed Gloo")
+def test_grpo_loss_mean_uses_one_global_token_denominator(tmp_path):
+    torch.multiprocessing.spawn(
+        _grpo_loss_metrics_worker, args=((tmp_path / "grpo-metrics").as_uri(),), nprocs=3
+    )

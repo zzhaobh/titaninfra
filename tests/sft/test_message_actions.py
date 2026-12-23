@@ -14,7 +14,7 @@ from safetensors.torch import load_file, save_file
 from transformers import AutoTokenizer
 
 from tests.multimodal.test_inkling2_loop import image
-from tests.rl.test_vllm_backend import _config, _FakeTransport, _tokens_response
+from tests.rl.vllm_response_support import _config, _FakeTransport, _tokens_response
 from tests.sft.test_inkling2_loop import roundtrip
 from titaninfra import MessageCenter, MessageMaskConfig, StreamConfig
 from titaninfra.config.data import ResolutionPolicy

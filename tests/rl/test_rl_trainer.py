@@ -3543,7 +3543,8 @@ def test_fixed_evaluation_pairs_versions(tmp_path):
     assert ids == evaluate(2, snapshot[::-1]) == evaluate(1, snapshot[::-1])
 
 
-def test_force_final_barrier(tmp_path):
+@pytest.mark.parametrize("logging", [{}, {"save_weights": True}, {"save_weights": False}])
+def test_force_final_barrier(tmp_path, logging):
     flags = []
 
     class Runtime(_FakeRuntime):
@@ -3551,9 +3552,23 @@ def test_force_final_barrier(tmp_path):
             flags.append(force_checkpoint)
             return super().run_step(samples, **kwargs)
 
-    config = _make_config(tmp_path, train=_train(tmp_path, steps=6, ckpt_interval=4))
-    _run_trainer(config, Runtime([_committed(i) for i in range(1, 7)]))
-    assert flags == [False] * 5 + [True]
+    config = _make_config(tmp_path, train=_train(tmp_path, steps=6, log_interval=2, ckpt_interval=4, logging=logging))
+    enabled = logging.get("save_weights", True)
+    steps = [
+        dataclasses.replace(
+            _committed(i), trained_version=i, published_version=i, checkpoint_saved=enabled and i in (4, 6)
+        ) for i in range(1, 7)
+    ]
+    result, _ = _run_trainer(config, Runtime(steps))
+    assert flags == [False] * 5 + [enabled]
+    manifest = json.loads((Path(result.run_dir) / "manifest.json").read_text())
+    assert manifest["final_policy_version"] == manifest["trained_version"] == manifest["published_version"] == 6
+    assert [s["checkpoint_saved"] for s in manifest["step_results"]] == [s.checkpoint_saved for s in steps]
+    assert manifest["last_durable_checkpoint"] == (6 if enabled else None)
+    if not enabled:
+        assert result.ckpt_dir is None
+        assert manifest["last_durable_checkpoint"] is None
+        assert manifest["save_weights"] is False
 
 
 @pytest.mark.parametrize("jsonl", [False, True])

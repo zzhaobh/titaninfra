@@ -198,3 +198,20 @@ def test_wrong_version():
             await c.submit_step(_SAMPLES)
 
     _run(scenario())
+
+
+@pytest.mark.parametrize("saved", [True, False])
+def test_async_checkpoint_receipt(saved):
+    from unittest.mock import AsyncMock
+
+    async def scenario():
+        services = _services()
+        services.trainer.save_checkpoint = AsyncMock(return_value=saved)
+        controller = make(services, window_size=2)
+        await controller.submit_step(_SAMPLES)
+        result = await controller.commit_next()
+        assert result.checkpoint_saved is saved
+        assert result.trained_version == result.committed_version == 1
+        await controller.aclose()
+
+    _run(scenario())

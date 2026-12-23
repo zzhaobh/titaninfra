@@ -15,7 +15,7 @@ import pytest
 import torch
 from pydantic import ValidationError
 
-from titaninfra.rl import CISPOConfig, DPPOConfig, IcePopConfig, PipelinedConfig, TISConfig
+from titaninfra.rl import AsyncConfig, CISPOConfig, DPPOConfig, IcePopConfig, PipelinedConfig, TISConfig
 from titaninfra.rl.algorithms import advantages_for_groups
 from titaninfra.rl.services.trainer import _default_loss_config
 
@@ -271,7 +271,17 @@ def test_nonfinite_generator_logprobs_excluded_from_loss_and_gradient():
 
 
 @pytest.mark.parametrize("cls,_,loss_mod,loss_name,defaults,custom", _LOSS_META)
-def test_rl_config_union_and_sync_schedule_gate(cls, _, loss_mod, loss_name, defaults, custom):
+@pytest.mark.parametrize(
+    "schedule",
+    [
+        PipelinedConfig(max_policy_age=0, overlap="dcp_save"),
+        AsyncConfig(stale_policy="wait"),
+        AsyncConfig(stale_policy="drop"),
+        AsyncConfig(stale_policy="correct"),
+    ],
+    ids=["pipeline-age0", "fifo-wait", "fifo-drop", "fifo-correct"],
+)
+def test_rl_config_union_and_sync_schedule_gate(cls, _, loss_mod, loss_name, defaults, custom, schedule):
     from examples.rl.kimi_dr_grpo import build_config
     from titaninfra.rl import RLConfig
 
@@ -289,6 +299,10 @@ def test_rl_config_union_and_sync_schedule_gate(cls, _, loss_mod, loss_name, def
     assert type(restored.algorithm) is cls
 
     bad_schedule = dict(data)
-    bad_schedule["schedule"] = PipelinedConfig(max_policy_age=0, overlap="dcp_save")
-    with pytest.raises(ValueError, match="synchronous"):
+    bad_schedule["schedule"] = schedule
+    reason = f"{algorithm.name} requires a synchronous schedule"
+    if isinstance(schedule, AsyncConfig) and schedule.stale_policy == "correct":
+        reason = "stale_policy='correct' requires algorithm.off_policy_correction or algorithm.tis"
+    with pytest.raises(ValidationError) as error:
         RLConfig(**bad_schedule)
+    assert [(item["loc"], item["msg"]) for item in error.value.errors()] == [((), f"Value error, {reason}")]

@@ -1,10 +1,14 @@
 """Regression coverage for explicitly selecting a committed bound checkpoint."""
 
+import errno
 import json
+import shutil
+from collections import Counter
 from types import SimpleNamespace
 
 import pytest
 
+from titaninfra.rl import checkpoint_integrity as integrity
 from titaninfra.rl.checkpoint_integrity import CheckpointIntegrityError, build_checkpoint_integrity
 from titaninfra.rl.runtime.monarch import _bound_checkpoint_step
 
@@ -42,12 +46,12 @@ def _config(destination, source, *, exclude=()):
             exclude_from_loading=list(exclude),
             logging=SimpleNamespace(run_id=None),
             wandb_run_id=None,
-        )
+        ),
     )
 
 
 @pytest.mark.parametrize("later_commit", [True, False])
-def test_explicit_step_is_selected_and_copied_to_fresh_root(tmp_path, later_commit):
+def test_explicit_step_is_selected_and_copied_to_fresh_root(tmp_path, monkeypatch, later_commit):
     source = tmp_path / "source"
     requested = _commit(source, 2)
     if later_commit:
@@ -55,10 +59,184 @@ def test_explicit_step_is_selected_and_copied_to_fresh_root(tmp_path, later_comm
     else:
         (source / "step-10").mkdir()
     target = tmp_path / "destination"
+    final = target / requested.name
+    original_files = _checkpoint_bytes(requested)
+    receipt = json.loads(original_files[integrity.SIDECAR_NAME])[integrity.CHECKPOINT_INTEGRITY_KEY]["files"]
+    read_hash = integrity.read_checkpoint_hash
+    observations = []
+
+    def observe(path, **options):
+        assert not final.exists()
+        if path.name == integrity.SIDECAR_NAME:
+            return read_hash(path, **options)
+        source_read = path.parent == requested
+        assert (options.get("sink") is not None) == source_read
+        assert options["expected_size"] == receipt[path.name]["size_bytes"]
+        assert options["expected_sha256"] == receipt[path.name]["sha256"]
+        observations.append((source_read, path.name))
+        result = read_hash(path, **options)
+        assert not final.exists()
+        return result
+
+    monkeypatch.setattr(integrity, "read_checkpoint_hash", observe)
 
     assert _bound_checkpoint_step(_config(target, requested), _DIGEST) == 2
-    assert [path.name for path in target.iterdir()] == ["step-2"]
-    assert (target / "step-2" / "__0_0.distcp").read_bytes() == b"weights-2"
+    assert Counter(observations) == Counter((source_read, name) for source_read in (True, False) for name in receipt)
+    assert [path.name for path in target.iterdir()] == [requested.name]
+    assert _checkpoint_bytes(final) == original_files == _checkpoint_bytes(requested)
+
+
+def _checkpoint_bytes(path):
+    return {member.name: member.read_bytes() for member in path.iterdir()}
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["sidecar", "shard-replaced", "pruned", "copy-write", "target-readback", "same-step-race", "other-history-race"],
+)
+def test_explicit_step_copy_rejects_fault_without_publishing(tmp_path, monkeypatch, fault):
+    requested = _commit(tmp_path / "source", 2)
+    other = _commit(tmp_path / "other", 1) if fault == "other-history-race" else None
+    target = tmp_path / "destination"
+    final = target / requested.name
+    original = _checkpoint_bytes(requested)
+    expected_source = original.copy()
+    expected_target = {}
+    read_hash = integrity.read_checkpoint_hash
+    injected = False
+    shard_name = "__0_0.distcp"
+
+    def observe(path, **options):
+        nonlocal injected
+        if path.name != shard_name or injected:
+            return read_hash(path, **options)
+        if path.parent == requested:
+            if fault == "copy-write":
+                sink = options["sink"]
+
+                def fail_write(data):
+                    nonlocal injected
+                    sink.write(data[:1])
+                    injected = True
+                    raise OSError(errno.ENOSPC, "injected destination write failure")
+
+                return read_hash(path, **(options | {"sink": SimpleNamespace(write=fail_write)}))
+            result = read_hash(path, **options)
+            if fault == "sidecar":
+                sidecar = integrity.SIDECAR_NAME
+                state = json.loads(original[sidecar])
+                expected_source[sidecar] = json.dumps(dict(state, data_cursor=4)).encode()
+                replace_file(requested / sidecar, expected_source[sidecar])
+            elif fault == "shard-replaced":
+                replace_file(path, original[shard_name])
+            elif fault == "pruned":
+                marker = "PRUNED_NOT_RESUMABLE.json"
+                expected_source[marker] = b"{}"
+                (requested / marker).write_bytes(expected_source[marker])
+            else:
+                return result
+        else:
+            assert not final.exists()
+            if fault == "target-readback":
+                # Retain the size so the independent checksum must catch the change.
+                path.write_bytes(b"!" * len(original[shard_name]))
+                injected = True
+                return read_hash(path, **options)
+            result = read_hash(path, **options)
+            if fault == "same-step-race":
+                final.mkdir(parents=True)
+                expected_target[final.name] = {}
+            elif fault == "other-history-race":
+                target.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(other, target / other.name)
+                expected_target[other.name] = _checkpoint_bytes(other)
+            else:
+                return result
+        injected = True
+        return result
+
+    def replace_file(path, payload):
+        replacement = tmp_path / "replacement"
+        replacement.write_bytes(payload)
+        replacement.replace(path)
+
+    monkeypatch.setattr(integrity, "read_checkpoint_hash", observe)
+    with pytest.raises(CheckpointIntegrityError):
+        _bound_checkpoint_step(_config(target, requested), _DIGEST)
+
+    assert injected
+    assert _checkpoint_bytes(requested) == expected_source
+    actual_target = {path.name: _checkpoint_bytes(path) for path in target.iterdir()} if target.exists() else {}
+    assert actual_target == expected_target
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_restore_preserves_private_modes_and_unrelated_files(tmp_path, existing):
+    requested = _commit(tmp_path / "source", 2)
+    for path in requested.iterdir():
+        path.chmod(0o600)
+    target = tmp_path / "destination"
+    if existing:
+        target.mkdir()
+        (target / "note").write_bytes(b"keep")
+    assert _bound_checkpoint_step(_config(target, requested), _DIGEST) == 2
+    assert all(path.stat().st_mode & 0o777 == 0o600 for path in (target / "step-2").iterdir())
+    if existing:
+        assert (target / "note").read_bytes() == b"keep"
+
+
+def test_fresh_history_rejects_concurrent_install_of_different_step(tmp_path, monkeypatch):
+    requested = _commit(tmp_path / "source", 2)
+    target = tmp_path / "destination"
+    install = integrity.install
+
+    def concurrent_install(stage, destination):
+        _commit(target, 3)
+        install(stage, destination)
+
+    monkeypatch.setattr(integrity, "install", concurrent_install)
+    with pytest.raises(CheckpointIntegrityError):
+        _bound_checkpoint_step(_config(target, requested), _DIGEST)
+    assert [p.name for p in target.iterdir()] == ["step-3"]
+    assert (target / "step-3" / "__0_0.distcp").read_bytes() == b"weights-3"
+
+
+@pytest.mark.parametrize("failure", [None, "occupied", "interrupted", "populated"])
+def test_checkpoint_publish_on_mount_without_exclusive_rename(tmp_path, monkeypatch, failure):
+    from titaninfra.utils import atomic_directory
+
+    requested = _commit(tmp_path / "source", 2)
+    target = tmp_path / "destination"
+    original = atomic_directory._install_reserved
+    rename = type(target).rename
+
+    def reserve(stage, dst):
+        if failure == "occupied":
+            dst.mkdir()
+        original(stage, dst)
+
+    def interrupted(stage, dst):
+        if failure == "populated":
+            (dst / "other").write_bytes(b"keep")
+        if failure in ("interrupted", "populated"):
+            raise OSError(errno.EIO, "injected rename failure")
+        return rename(stage, dst)
+
+    monkeypatch.setattr(integrity, "install", reserve)
+    monkeypatch.setattr(type(target), "rename", interrupted)
+    if failure is None:
+        assert _bound_checkpoint_step(_config(target, requested), _DIGEST) == 2
+        assert _checkpoint_bytes(target / requested.name) == _checkpoint_bytes(requested)
+        return
+    with pytest.raises(CheckpointIntegrityError):
+        _bound_checkpoint_step(_config(target, requested), _DIGEST)
+    assert not (target / requested.name).exists()
+    if failure == "interrupted":
+        assert not target.exists()
+    elif failure == "occupied":
+        assert list(target.iterdir()) == []
+    else:
+        assert (target / "other").read_bytes() == b"keep"
 
 
 def test_explicit_missing_step_cannot_fall_back_to_latest(tmp_path):
@@ -131,3 +309,20 @@ def test_explicit_step_restores_its_own_logging_lineage(tmp_path):
 
     restore_logging_lineage(train, bound=True)
     assert train.logging.run_id == "step-2"
+
+
+def test_logs_only_verifies_source_without_copy(tmp_path):
+    source = tmp_path / "source"
+    requested = _commit(source, 2)
+    _commit(source, 10)
+    target = tmp_path / "destination"
+    cfg = _config(target, requested)
+    cfg.train.logging.save_weights = False
+    before = _checkpoint_bytes(requested)
+    assert _bound_checkpoint_step(cfg, _DIGEST) == 2
+    assert not target.exists()
+    assert _checkpoint_bytes(requested) == before
+    (requested / "__0_0.distcp").write_bytes(b"corrupted")
+    with pytest.raises(CheckpointIntegrityError):
+        _bound_checkpoint_step(cfg, _DIGEST)
+    assert not target.exists()

@@ -171,5 +171,52 @@ def test_eight_joint_receipts_gate_controller_commit(tmp_path, failure):
             assert {row["draft_resident_sha256"] for row in rows} == {"c" * 64}
             assert all(row["target_scan_seconds"] == 0 for row in rows)
             assert all(row["checksum_rpc_seconds"] == row["joint_rpc_wall_seconds"] for row in rows)
+            _check_persisted_pair(binding, trainer.saved[0])
 
     asyncio.run(run())
+
+
+def _check_persisted_pair(binding, state):
+    """A full label cannot certify a partial scan, even with the original inventory digest."""
+    saved = json.loads(json.dumps(state))
+    proof = saved["weight_verification"]
+    rows = proof["replicas"]
+    saved["inkling2_mtp"] = saved["weight_receipt"]["draft_export"]["draft_receipt"]
+    assert binding.validate_barrier(saved, 8) == rows[0]["draft_pair"]
+
+    def reject(changed, replicas=8):
+        with pytest.raises(ValueError):
+            binding.validate_barrier(dict(saved, weight_verification=changed), replicas)
+
+    for defect in (
+        {"checksum_count": 0},
+        {"total_tensor_count": 2},
+        {"changed": -1, "unchanged": 2},
+        {"checksum_count": True},
+        {"last_full_verified_version": True},
+    ):
+        partial = dict(rows[-1], **defect)
+        reject(dict(proof, replicas=[*rows[:-1], partial]))
+    reject(dict(proof, replicas=rows[:-1]))
+    reject(dict(proof, checksum_count=7, total_tensor_count=7, changed=7, unchanged=0))
+    reject(dict(proof, verification_mode="sampled"))
+    reject(dict(proof, weight_version="0"))
+    reject(dict(proof, replicas=[*rows[:-1], dict(rows[-1], generator_index=6)]))
+    with pytest.raises(ValueError, match="generator count"):
+        binding.validate_barrier(dict(saved, weight_receipt=dict(saved["weight_receipt"], num_generators=7)), 8)
+    larger = dict(rows[-1], total_tensor_count=2, checksum_count=2, unchanged=1)
+    reject(dict(proof, replicas=[*rows[:-1], larger], total_tensor_count=9, checksum_count=9, unchanged=1))
+    for key in ("weight_receipt", "weight_verification"):
+        with pytest.raises(ValueError):
+            binding.validate_barrier({**saved, key: None}, 8)
+    fresh_rows = [dict(row, changed=0, unchanged=1) for row in rows]
+    fresh = dict(proof, replicas=fresh_rows, changed=0, unchanged=8)
+    binding.validate_restored_pair(saved, dict(saved, weight_verification=fresh), 8)
+    complete_rows = [dict(row, total_tensor_count=2, checksum_count=2, changed=1, unchanged=1) for row in rows]
+    complete = dict(proof, replicas=complete_rows, total_tensor_count=16, checksum_count=16, changed=8, unchanged=8)
+    with pytest.raises(ValueError, match="committed checkpoint"):
+        binding.validate_restored_pair(saved, dict(saved, weight_verification=complete), 8)
+    drift = [dict(row, draft_resident_sha256="f" * 64) for row in rows]
+    with pytest.raises(ValueError, match="committed checkpoint"):
+        binding.validate_restored_pair(saved, dict(saved, weight_verification=dict(proof, replicas=drift)), 8)
+    assert binding.validate_barrier(saved, 8) == rows[0]["draft_pair"]

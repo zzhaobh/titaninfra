@@ -54,6 +54,11 @@ def setup_wandb_env(
                     logger.info(f"从 {WANDB_STATE_FILE} 恢复 WandB run_id={run_id}")
                     break
 
+    if getattr(getattr(config, "logging", None), "project", None) is not None and run_id is None:
+        # A previous experiment in the same interpreter may have resumed an SDK run.
+        os.environ.pop("WANDB_RUN_ID", None)
+        os.environ.pop("WANDB_RESUME", None)
+
     # Continue an existing run when an ID is available.
     if run_id is not None:
         os.environ["WANDB_RUN_ID"] = run_id
@@ -140,7 +145,7 @@ def _load_wandb_run_id(dump_folder: str) -> str | None:
         return None
 
 
-def build_metrics_config(train_config: "TrainConfig", *, run_paths: "RunPaths | None" = None):
+def build_metrics_config(train_config: "TrainConfig", *, run_paths: "RunPaths | None" = None, model_config=None):
     """Build the existing metrics processor, optionally routing exporters to an attempt."""
     from torchtitan.observability.metrics import (
         MetricsProcessor,
@@ -159,7 +164,16 @@ def build_metrics_config(train_config: "TrainConfig", *, run_paths: "RunPaths | 
 
         loggers = [RunTensorBoardConfig(output_dir=str(run_paths.tensorboard))]
         if train_config.enable_wandb:
-            loggers.append(RunWandBConfig(output_dir=str(run_paths.attempt_root)))
+            selected = None
+            if getattr(run_paths, "project", None) is not None:
+                from titaninfra.monitoring.experiment import selected_hparams
+
+                selected = selected_hparams(model_config, train_config)
+            loggers.append(RunWandBConfig(
+                output_dir=str(run_paths.attempt_root), selected_config=selected,
+                display_name=(train_config.wandb_run_name or run_paths.attempt_root.parent.name)
+                if selected is not None else None,
+            ))
 
     return MetricsProcessor.Config(
         log_freq=train_config.log_interval,

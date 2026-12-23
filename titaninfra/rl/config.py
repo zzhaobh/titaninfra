@@ -1978,6 +1978,11 @@ class RLConfig(BaseModel):
         if self.model.ac_offload_block_input:
             raise ValueError("ac_offload_block_input requires ordinary Grain training and is unsupported in RL")
         _validate_rl_vision_training(self.model, self.train)
+        periodic = getattr(self.train.logging, "diagnostics", None)
+        if periodic is not None:
+            for name in ("moe_health", "sv_entropy", "weight_norm"):
+                if getattr(periodic, name).enabled:
+                    raise ValueError(f"unsupported RL diagnostics: {name}")
         inner = self.train.diagnostics
         outer = self.diagnostics
         defaults = DiagnosticsConfig()
@@ -2158,9 +2163,10 @@ class RLConfig(BaseModel):
             self.mtp is None or self.model.name != "inkling2_loop/Mini"
         ):
             raise ValueError("diagnostics.inkling2_mtp_loss_probe requires Mini MTP training")
-        if self.diagnostics.inkling2_muon_expert_probe and not (
-            self.diagnostics.inkling2_forward_probe
-            and self.deterministic_training
+        runtime_probe = self.diagnostics.inkling2_muon_runtime_probe
+        expert_probe = self.diagnostics.inkling2_muon_expert_probe
+        if (expert_probe or runtime_probe) and not (
+            self.deterministic_training
             and self.model.name == "inkling2_loop/Mini"
             and self.mtp is not None
             and isinstance(self.algorithm, GRPOConfig)
@@ -2170,9 +2176,17 @@ class RLConfig(BaseModel):
             and not self.train.muon_gather_mode
         ):
             raise ValueError(
-                "diagnostics.inkling2_muon_expert_probe requires inkling2_forward_probe, deterministic "
+                "inkling2_muon_expert_probe and inkling2_muon_runtime_probe require deterministic "
                 "Mini GRPO with MTP and R3, and MuonAdamW with BF16 Newton-Schulz and gather mode disabled"
             )
+        if expert_probe and not self.diagnostics.inkling2_forward_probe:
+            raise ValueError("inkling2_muon_expert_probe requires inkling2_forward_probe")
+        if runtime_probe and not (
+            self.model.ep == self.model.dp_shard == 8
+            and self.model.dp_replicate == self.model.tp == self.model.pp == self.model.cp == 1
+            and self.train.muon_ns_inductor_deterministic is False
+        ):
+            raise ValueError("inkling2_muon_runtime_probe requires DP8/EP8 and muon_ns_inductor_deterministic=False")
         if self.diagnostics.inkling2_mix_probe and not self.diagnostics.inkling2_router_probe:
             raise ValueError("diagnostics.inkling2_mix_probe requires diagnostics.inkling2_router_probe")
         if self.diagnostics.inkling2_router_probe and not self.diagnostics.inkling2_forward_probe:
@@ -2194,7 +2208,7 @@ class RLConfig(BaseModel):
             raise ValueError(
                 f"generator.{'inkling2_dspark' if self.generator.inkling2_dspark else 'inkling2_single_decode_split'} "
                 "requires Inkling-2-Mini TP1, synchronous GRPO, "
-                "dense NCCL, expert replay (R3) and co-located level-1 sleep"
+                "dense NCCL, expert replay (R3) and supported co-located sleep"
             )
         if self.generator.inkling2_dspark == "online" and (
             self.mtp is None or self.weights.verification_mode != "full"
@@ -2377,13 +2391,13 @@ class RLConfig(BaseModel):
                     "schedule.mode='colocated_sleep' requires "
                     "generator.enable_sleep_mode=True"
                 )
-            if self.generator.sleep_level != 1:
+            if self.generator.sleep_level != 1 and not (
+                self.generator.factory_sleep_retention and self.weights.verification_mode == "full"
+            ):
                 raise ValueError(
                     "P2 schedule.mode='colocated_sleep' requires "
-                    "generator.sleep_level=1: the current weight source publishes "
-                    "only the LM scope, while level 2 discards frozen "
-                    "inference-only weights too; full-weight restore support is "
-                    "required before enabling level 2"
+                    "generator.sleep_level=1 unless Mini factory DSpark retains visual.* and draft.* "
+                    "with full target verification"
                 )
             if self.resources.generator_gpus < self.resources.trainer_gpus:
                 raise ValueError(

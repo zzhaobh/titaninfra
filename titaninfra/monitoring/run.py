@@ -18,6 +18,15 @@ class RunPaths:
     tensorboard: Path
     wandb: Path
     profiles: Path
+    project: str | None = None
+
+    @property
+    def log_root(self) -> Path:
+        return self.attempt_root.parents[3 if self.project is not None else 2]
+
+    @property
+    def trackio_dir(self) -> Path:
+        return self.log_root / "trackio"
 
 
 def resolve_run_paths(
@@ -33,13 +42,16 @@ def resolve_run_paths(
     if type(number) is not int or number < 1:
         raise ValueError("attempt must be a positive integer")
     root = Path(logging_config.log_root) if logging_config.log_root is not None else Path(dump_folder) / "logs"
+    project = logging_config.archive_project
+    if project is not None:
+        root = root / validate_run_id(project)
     root = Path(os.path.abspath(root)) / task / identity / f"attempt-{number:04d}"
     return RunPaths(root, root / "run.json", root / "resolved_config.json", root / "console.log",
                     root / "metrics.jsonl", root / "workers", root / "resources", root / "failures",
-                    root / "tensorboard", root / "wandb", root / "profiles")
+                    root / "tensorboard", root / "wandb", root / "profiles", project)
 
 
-def claim_run_paths(paths: RunPaths) -> None:
+def claim_run_paths(paths: RunPaths, *, require_new_run: bool = False) -> None:
     root = paths.attempt_root
     if not root.is_absolute() or ".." in root.parts:
         raise ValueError("attempt_root must be absolute and normalized")
@@ -49,7 +61,7 @@ def claim_run_paths(paths: RunPaths) -> None:
             try:
                 os.mkdir(part, dir_fd=fd)
             except FileExistsError:
-                if index == len(root.parts) - 2:
+                if index == len(root.parts) - 2 or (require_new_run and index == len(root.parts) - 3):
                     raise
             try:
                 child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)

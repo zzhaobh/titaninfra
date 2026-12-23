@@ -26,6 +26,16 @@ class RolloutParityConfig(BaseModel):
     max_exceed_fraction: float = Field(default=0.1, ge=0, le=1)
 
 
+class MetricQueueConfig(BaseModel):
+    """Limits per RL scalar sink, including the payload currently being sent."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, allow_inf_nan=False)
+
+    max_items: int = Field(default=64, ge=1, description="Maximum outstanding scalar batches per sink.")
+    max_bytes: int = Field(default=1048576, ge=1, description="Maximum outstanding encoded payload bytes per sink.")
+    timeout_seconds: float = Field(default=10.0, gt=0, description="Maximum admission or shutdown wait per sink.")
+
+
 class DiagnosticsConfig(BaseModel):
     """Switches for optional heavy diagnostics artifacts.
 
@@ -121,6 +131,10 @@ class DiagnosticsConfig(BaseModel):
         description="估算 FLOPS（GEMM + Conv）。零 overhead，可直接算 kernel 级 MFU。",
     )
 
+    metric_queue: MetricQueueConfig | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+        description="Opt in to ordered background RL scalar export. The local journal stays synchronous.",
+    )
     record_rollouts: bool = Field(default=False, strict=True)
     rollout_parquet: bool = Field(default=False, strict=True)
     rollout_parquet_prompt_mode: Literal["full", "delta"] = "full"
@@ -176,6 +190,15 @@ class DiagnosticsConfig(BaseModel):
             "Independently recompute DSpark cross entropy with chunked FP64 logsumexp for acceptance tests. "
             "Requires Mini RL draft training. Adds synchronization and two reductions per update. "
             "The normal mtp/loss curve is automatic and does not use this probe."
+        ),
+    )
+    inkling2_muon_runtime_probe: bool = Field(
+        default=False,
+        strict=True,
+        exclude_if=lambda enabled: not enabled,
+        description=(
+            "Record the effective Inductor deterministic option of the first matrix and batched expert "
+            "Newton-Schulz calls per update in the Mini EP8 MTP replay comparison. No tensor copies."
         ),
     )
     inkling2_muon_expert_probe: bool = Field(

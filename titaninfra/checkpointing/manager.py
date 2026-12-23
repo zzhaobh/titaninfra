@@ -78,6 +78,8 @@ def _heartbeat_failure():
 def _with_save_heartbeat(method):
     @wraps(method)
     def call(self, *args, **kwargs):
+        if getattr(self, "load_only", False):
+            return False
         if not self.heartbeat_enabled:
             return method(self, *args, **kwargs)
         stopped = None
@@ -136,6 +138,10 @@ class TitanInfraCheckpointManager(CheckpointManager):
         heartbeat_join_timeout_seconds: float = 5.0
 
         def __post_init__(self):
+            if self.load_only:
+                self.async_mode = "disabled"
+                self.keep_latest_k = 0
+                self.enable_first_step_checkpoint = False
             CheckpointManager.Config.__post_init__(self)
             if not isinstance(self.heartbeat_enabled, bool):
                 raise ValueError("heartbeat_enabled must be a boolean")
@@ -151,10 +157,26 @@ class TitanInfraCheckpointManager(CheckpointManager):
     heartbeat_join_timeout_seconds: float = 5.0
 
     def __init__(self, config: Config, **kwargs):
+        # Resolve this before the upstream constructor can create an async subgroup.
+        import torch.distributed as dist
+
+        if dist.is_initialized() and dist.get_world_size() > 1:
+            modes = [None] * dist.get_world_size()
+            dist.all_gather_object(modes, config.load_only)
+            if len(set(modes)) != 1:
+                raise ValueError("logging.save_weights differs across ranks")
         self.heartbeat_enabled = config.heartbeat_enabled
         self.heartbeat_interval_seconds = config.heartbeat_interval_seconds
         self.heartbeat_join_timeout_seconds = config.heartbeat_join_timeout_seconds
         super().__init__(config=config, **kwargs)
+
+    def maybe_wait_for_staging(self):
+        if not getattr(self, "load_only", False):
+            super().maybe_wait_for_staging()
+
+    def maybe_wait_for_saving(self):
+        if not getattr(self, "load_only", False):
+            super().maybe_wait_for_saving()
 
     save = _with_save_heartbeat(_observed(CheckpointManager.save))
     load = _observed(CheckpointManager.load)

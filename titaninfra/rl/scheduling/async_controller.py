@@ -121,7 +121,7 @@ class AsyncController(SyncController):
             "committed_batch_serial": state["step_serial"],
             "in_flight": [b.snapshot() for b in self._queue if b.batch_serial != state["step_serial"]],
         }
-        await super()._persist_barrier(
+        return await super()._persist_barrier(
             {**state, "async_state": snapshot}, optimizer_updated=optimizer_updated, force=force
         )
 

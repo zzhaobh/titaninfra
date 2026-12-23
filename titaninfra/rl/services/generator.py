@@ -38,11 +38,9 @@ explicit phase — ``awake`` / ``sleeping`` / ``weights_awake`` /
 ``ready_to_commit`` — instead of boolean combinations. ``hibernate()`` requires
 the paused state and ``config.enable_sleep_mode`` (a loud
 :class:`GeneratorStateError` before any HTTP otherwise), and — as defense in
-depth for direct assembly that bypasses the root RLConfig validation — refuses
-``config.sleep_level != 1`` with a loud :class:`GeneratorStateError` before any
-HTTP: the current partial LM publish path only supports level-1 sleep, and
-level 2 (which discards the weights and always requires a full-weight restore)
-is not safe to sleep under. Only then it calls
+depth for direct assembly that bypasses the root RLConfig validation — requires
+level 1 except for full dense Mini factory publication with verified
+retention of the frozen visual tower and private draft. Only then it calls
 ``sleep_client.sleep(level=config.sleep_level, mode="wait")`` and requires
 ``is_sleeping()`` to read ``True`` — a 200 no-op from a server started without
 sleep support fails closed with :class:`GeneratorVerificationError` and
@@ -209,6 +207,7 @@ class GeneratorService:
         self._expert_replay = expert_replay
         self._request_namespace = request_namespace
         self._dspark_identity: tuple[str, int, str] | None = None
+        self._retained_sha256: str | None = None
         self._dspark_raw_path: Path | None = None
         self._dspark_source: dict | None = None
         self._draft_binding = draft_binding
@@ -463,10 +462,8 @@ class GeneratorService:
         ``config.enable_sleep_mode`` must be enabled, otherwise a loud
         :class:`GeneratorStateError` is raised before any HTTP. Defense in
         depth for direct service/runtime assembly (which bypasses the root
-        RLConfig validation): ``config.sleep_level`` must be 1, because the
-        current partial LM publish path only supports level-1 sleep — level 2
-        discards the weights and would require a full-weight restore — so any
-        other level is a loud :class:`GeneratorStateError` before any HTTP.
+        RLConfig validation) requires an initial retention digest for
+        level 2 and complete dense target verification after wake.
         Calls ``sleep_client.sleep(level=config.sleep_level, mode="wait")``
         and then requires ``is_sleeping()`` to read ``True``: a server started
         without ``--enable-sleep-mode`` answers the sleep request with a 200
@@ -489,12 +486,14 @@ class GeneratorService:
                 "server was started without sleep support, so no sleep request "
                 "was sent"
             )
-        if self._config.sleep_level != 1:
+        if self._config.sleep_level != 1 and not (
+            self._config.factory_sleep_retention and self._retained_sha256 is not None
+            and self._weights is not None and self._weights.backend == "nccl"
+            and self._weights.verification_mode == "full"
+        ):
             raise GeneratorStateError(
-                "hibernate refuses VLLMConfig.sleep_level=2: the current "
-                "partial LM publish path only supports level-1 sleep (weights "
-                "offloaded to host memory); level 2 discards the weights and "
-                "would require a full-weight restore, so no sleep request was sent"
+                "hibernate refuses VLLMConfig.sleep_level=2 without a full-weight restore "
+                "or verified factory DSpark retention and dense publication"
             )
         try:
             await self._sleep_client.sleep(level=self._config.sleep_level, mode="wait")
@@ -933,6 +932,13 @@ class GeneratorService:
             evidence = await self._weight_client.inkling2_dspark_identity()
             identity = verify_production_worker(evidence, self._dspark_raw_path, self._dspark_source)
             self._verify_dspark_schedule(evidence)
+            if self._config.factory_sleep_retention:
+                from titaninfra.rl.backends.vllm.inkling2_dspark import _is_sha256
+
+                digest = evidence.get("retained_sha256")
+                if not _is_sha256(digest) or self._retained_sha256 not in (None, digest):
+                    raise ValueError("Missing or changed retained visual and private draft weights")
+                self._retained_sha256 = digest
             if self._dspark_identity is not None and self._dspark_identity != identity:
                 raise ValueError("Factory DSpark worker changed after born verification")
             if await self._weight_client.current_version() != expected_label:

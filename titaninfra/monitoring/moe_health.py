@@ -134,6 +134,21 @@ def _try_wandb_histogram(values: torch.Tensor):
         return None
 
 
+@dataclass
+class _CountWindow:
+    first: int
+    counts: torch.Tensor
+    updates: int = 1
+
+    def coverage(self, prefix, step, assignments):
+        return {
+            f"{prefix}/first_update": self.first,
+            f"{prefix}/last_update": step,
+            f"{prefix}/sampled_updates": self.updates,
+            f"{prefix}/valid_assignments": assignments,
+        }
+
+
 class MoEHealthPlugin:
     """Monitor MoE load through router forward hooks.
 
@@ -149,7 +164,14 @@ class MoEHealthPlugin:
         dead_window_size: int = 100,
         ep_reduce_interval: int = 0,
         parallel_dims: Any = None,
+        mode: str | None = None,
     ) -> None:
+        if mode not in (None, "sample", "window"):
+            raise ValueError("invalid MoE health mode")
+        self.mode = mode
+        self._candidate = None
+        self._active = False
+        self._windows: dict[str, _CountWindow] = {}
         self._inkling = None
         if len(model_parts) == 1 and hasattr(model_parts[0], "loop"):
             from titaninfra.models.inkling2_loop.model import Inkling2Mini
@@ -161,6 +183,7 @@ class MoEHealthPlugin:
                 if ep_reduce_interval > 0:
                     logger.warning("Inkling per-pass route health is rank-local; ep_reduce_interval is not applied")
                 self._inkling = InklingRouteHealth(model_parts[0])
+                self._inkling.enabled = mode is None
         self._moe_layers = [] if self._inkling is not None else _find_moe_layers(model_parts)
         self._has_ac = has_ac
         self._counters: list[torch.Tensor] = []
@@ -183,12 +206,17 @@ class MoEHealthPlugin:
         for moe in self._moe_layers:
             tokens_buffer = _resolve_tokens_buffer(moe)
             num_experts = tokens_buffer.shape[0]
-            counter = torch.zeros(num_experts, dtype=torch.float32, device=tokens_buffer.device)
+            counter = torch.zeros(
+                num_experts, dtype=torch.float32 if mode is None else torch.int64, device=tokens_buffer.device
+            )
             self._counters.append(counter)
             self._load_history.append(collections.deque(maxlen=dead_window_size))
 
             router = moe.router
-            hook = router.register_forward_hook(self._make_router_hook(counter))
+            if mode is None:
+                hook = router.register_forward_hook(self._make_router_hook(counter))
+            else:
+                hook = router.register_forward_hook(self._scheduled_hook(counter), with_kwargs=True)
             self._hooks.append(hook)
 
         if self._moe_layers:
@@ -218,6 +246,106 @@ class MoEHealthPlugin:
     @property
     def has_moe(self) -> bool:
         return self._inkling is not None or bool(self._moe_layers)
+
+    def _scheduled_hook(self, counter):
+        import torch_remat as remat
+
+        def observe(module, args, kwargs, output):
+            if not self._active or not module.training or not torch.is_grad_enabled() or remat.is_recomputing():
+                return
+            ids = output[1]
+            mask = kwargs.get("padding_mask_T")
+            if hasattr(ids, "to_local"):
+                ids = ids.to_local()
+            if hasattr(mask, "to_local"):
+                mask = mask.to_local()
+            self._count_routes(counter, ids, mask)
+
+        return observe
+
+    @staticmethod
+    @torch.no_grad()
+    def _count_routes(counter, ids, mask):
+        # Accumulate K assignments per valid token without building a token x expert matrix.
+        if mask is None:
+            weights = torch.ones_like(ids, dtype=torch.int64)
+        else:
+            if mask.dtype != torch.bool or mask.shape != ids.shape[:-1]:
+                raise ValueError("MoE router padding mask mismatch")
+            weights = (~mask).to(torch.int64).unsqueeze(-1).expand_as(ids)
+            ids = ids.masked_fill(mask.unsqueeze(-1), 0)
+        counter.scatter_add_(0, ids.reshape(-1).long(), weights.reshape(-1))
+
+    def begin_update(self, step: int, *, moe_health: bool, ep_reduce: bool) -> None:
+        """Arm one candidate update, including all its microbatches."""
+        if self.mode is None or self._candidate is not None:
+            raise RuntimeError("expected an idle scheduled MoE health probe")
+        if type(step) is not int or step < 1 or type(moe_health) is not bool or type(ep_reduce) is not bool:
+            raise ValueError("expected a positive step and boolean MoE due flags")
+        global_due = ep_reduce and self._loss_pg is not None
+        self._candidate = step, moe_health, global_due
+        self._active = self.has_moe and (self.mode == "window" or moe_health or global_due)
+        if self._inkling is not None:
+            self._inkling.enabled = self._active
+        elif self._active:
+            for counter in self._counters:
+                counter.zero_()
+
+    def finish_update(self, committed: bool) -> dict[str, int | float]:
+        """Publish successful updates only. Each destination owns its own interval."""
+        if self._candidate is None or type(committed) is not bool:
+            raise RuntimeError("expected a pending MoE update and boolean commit status")
+        step, local_due, global_due = self._candidate
+        self._candidate = None
+        active, self._active = self._active, False
+        if self._inkling is not None:
+            self._inkling.enabled = False
+            counts = self._inkling.take_counts()
+        else:
+            counts = torch.stack(self._counters) if active and committed else None
+        if not committed or counts is None:
+            return {}
+
+        metrics = {}
+        destinations = [("moe_local" if self._inkling is not None else "moe", local_due)]
+        if self._loss_pg is not None:
+            destinations.append(("moe_global", global_due))
+        for prefix, due in destinations:
+            if self.mode == "sample" and not due:
+                continue
+            if prefix in self._windows:
+                window = self._windows[prefix]
+                window.counts.add_(counts)
+                window.updates += 1
+            else:
+                # An in-place global reduction must never mutate a partial local window.
+                window = _CountWindow(step, counts.clone() if prefix == "moe_global" else counts)
+                self._windows[prefix] = window
+            if not due:
+                continue
+            del self._windows[prefix]
+            if prefix == "moe_global":
+                dist.reduce(window.counts, dst=0, group=self._loss_pg, op=dist.ReduceOp.SUM)
+                if self._rank != 0:
+                    continue
+            snapshot = window.counts.cpu()
+            if self._inkling is not None:
+                metrics.update(self._inkling.summarize(snapshot))
+                assignments = int(snapshot[:, :-2].sum())
+            else:
+                assignments = int(snapshot.sum())
+                values = snapshot.double()
+                health = _compute_layer_load_metrics(list(values), values.shape[1])
+                if health is not None:
+                    metrics.update(health.to_dict(prefix))
+                    if prefix == "moe":
+                        for i, row in enumerate(values):
+                            if row.sum() > 0:
+                                metrics[f"moe/layer_{i}/expert_load_cv"] = (row.std() / row.mean()).item()
+                                self._load_history[i].append(row / row.sum())
+                        metrics["moe/dead_expert_ratio"] = self._sliding_window_dead_ratio(values.shape[1])
+            metrics.update(window.coverage(prefix, step, assignments))
+        return metrics
 
     def _maybe_reduce_global(self, step: int) -> dict[str, Any]:
         """Periodically reduce expert counts and compute rank-0 global metrics."""
@@ -281,6 +409,8 @@ class MoEHealthPlugin:
         return all_counts
 
     def collect(self, step: int, trainer: Any) -> dict[str, Any]:  # noqa: ARG002
+        if self.mode is not None:
+            raise RuntimeError("scheduled MoE health uses finish_update")
         if self._inkling is not None:
             return self._inkling.collect()
         if not self._moe_layers:

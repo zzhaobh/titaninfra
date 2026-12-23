@@ -167,6 +167,9 @@ class StepResult:
     weight_verification: WeightVerification | None = None
     probe: Completion | tuple[Completion, ...] | None = None
     phase_seconds: dict[str, float] | None = field(default=None, compare=False, kw_only=True)
+    checkpoint_saved: bool | None = field(default=None, kw_only=True)
+    trained_version: int | None = field(default=None, kw_only=True)
+    published_version: int | None = field(default=None, kw_only=True)
     rollout_metrics: dict | None = None
     rollout_groups: tuple[RolloutGroup, ...] | None = None
     training_metrics: dict | None = None
@@ -174,6 +177,8 @@ class StepResult:
     policy_age: int | None = None
 
     def __post_init__(self) -> None:
+        if self.checkpoint_saved is not None and type(self.checkpoint_saved) is not bool:
+            raise TypeError("checkpoint_saved must be a boolean or None")
         if self.policy_age is None:
             return
         # bool first: True is an int subclass, never a policy age; floats and
@@ -945,7 +950,7 @@ class SyncController:
         force_checkpoint: bool = False,
         receipt: Any = None,
         verification: WeightVerification | None = None,
-    ) -> None:
+    ) -> bool | None:
         # The complete committed-barrier snapshot is built synchronously here:
         # every controller-state read (the barrier serial through
         # _barrier_step_serial above all) happens at commit time, so a
@@ -968,13 +973,14 @@ class SyncController:
                 "selected_ids": list(self._prompt_filter["selected_ids"]),
             }
         if force_checkpoint:
-            await self._persist_barrier(
+            return await self._persist_barrier(
                 state, optimizer_updated=optimizer_updated, force=True
             )
-        else:
-            await self._persist_barrier(state, optimizer_updated=optimizer_updated)
+        return await self._persist_barrier(state, optimizer_updated=optimizer_updated)
 
-    async def _persist_barrier(self, state: Mapping[str, Any], *, optimizer_updated: bool, force: bool = False) -> None:
+    async def _persist_barrier(
+        self, state: Mapping[str, Any], *, optimizer_updated: bool, force: bool = False
+    ) -> bool | None:
         """Persist one committed-barrier snapshot built by ``_save_barrier``.
 
         The sync path awaits this inline. A pipelined subclass may defer the
@@ -982,7 +988,7 @@ class SyncController:
         ``_save_barrier`` — implementations must never rebuild it from later
         controller state.
         """
-        await self._trainer_service.save_checkpoint(
+        return await self._trainer_service.save_checkpoint(
             state, optimizer_updated=optimizer_updated, **({"force": True} if force else {})
         )
 
@@ -1058,7 +1064,7 @@ class SyncController:
             # update only the small sidecar instead of rewriting the model.
             save_start = time.monotonic()
             try:
-                await self._save_barrier(
+                saved = await self._save_barrier(
                     version=self._version,
                     data_cursor=candidate_cursor,
                     totals=candidate_totals,
@@ -1098,6 +1104,7 @@ class SyncController:
                     False,
                     None,
                     rewards,
+                    checkpoint_saved=saved,
                     phase_seconds=finish(),
                 ),
                 groups,
@@ -1125,6 +1132,7 @@ class SyncController:
             # sleeps, and publish only ever sees a weights-partially-awake
             # generator.
             new_version: int | None = None
+            published_version = None
             receipt: Any = None
             for phase in weight_swap_phases(self._schedule):
                 phase_start = time.monotonic()
@@ -1162,6 +1170,8 @@ class SyncController:
                     phases[f"publish/{key[:-2]}"] = seconds
             verify_start = time.monotonic()
             verification = await self._generator_service.verify_and_resume(new_version, receipt)
+            if verification is not None:
+                published_version = new_version
             phases["verify_and_resume"] = time.monotonic() - verify_start
             phases["weight_sync"] += phases["verify_and_resume"]
             if getattr(verification, "total_tensor_count", 0):
@@ -1172,7 +1182,7 @@ class SyncController:
             if probe is None:
                 raise RuntimeError("missing born-fresh probe")
             save_start = time.monotonic()
-            await self._save_barrier(
+            saved = await self._save_barrier(
                 version=new_version,
                 data_cursor=candidate_cursor,
                 totals=candidate_totals,
@@ -1205,6 +1215,8 @@ class SyncController:
                     False,
                     _describe(exc),
                     rewards,
+                    trained_version=new_version,
+                    published_version=published_version,
                     training_metrics=training_metrics,
                     weight_ulp_metrics=weight_ulp_metrics,
                 ),
@@ -1229,6 +1241,9 @@ class SyncController:
                 verification,
                 probe,
                 phase_seconds=finish(),
+                trained_version=new_version,
+                published_version=published_version,
+                checkpoint_saved=saved,
                 training_metrics=training_metrics,
                 weight_ulp_metrics=weight_ulp_metrics,
             ),

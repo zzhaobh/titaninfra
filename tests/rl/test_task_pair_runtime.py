@@ -194,20 +194,33 @@ def test_bound_restore_uses_same_integrity_budget_for_source_and_copy(monkeypatc
 
     data = build_config().model_dump()
     source = tmp_path / "source"
-    (source / "step-1").mkdir(parents=True)
+    step = source / "step-1"
+    step.mkdir(parents=True)
+    (step / ".metadata").write_bytes(b"metadata")
+    for rank in range(8):
+        (step / f"__{rank}_0.distcp").write_bytes(bytes([rank]))
+    (step / "rl_state.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "state": "committed",
+                "policy_version": 1,
+                "task_pair_digest": "1" * 64,
+                "checkpoint_integrity": checkpoint_integrity.build_checkpoint_integrity(step),
+            }
+        )
+    )
     data["train"].update(ckpt_subdir=str(tmp_path / "new"), resume_from=str(source))
     data["resources"]["checkpoint_hash_workers"] = 6
     config = RLConfig(**data)
     calls = []
 
-    def preflight(path, **options):
-        calls.append(("verify", options["hash_workers"]))
-        return 1
+    scan = checkpoint_integrity._receipt_files
 
-    def copy(path, target, step, **options):
-        calls.append(("copy", options["hash_workers"]))
+    def observe(path, *args, **options):
+        calls.append((path == step, options.get("copy_to") is not None, options["hash_workers"]))
+        return scan(path, *args, **options)
 
-    monkeypatch.setattr(checkpoint_integrity, "preflight_checkpoint", preflight)
-    monkeypatch.setattr(checkpoint_integrity, "copy_bound_checkpoint", copy)
+    monkeypatch.setattr(checkpoint_integrity, "_receipt_files", observe)
     assert _bound_checkpoint_step(config, "1" * 64) == 1
-    assert calls == [("verify", 6), ("copy", 6)]
+    assert calls == [(True, True, 6), (False, False, 6)]

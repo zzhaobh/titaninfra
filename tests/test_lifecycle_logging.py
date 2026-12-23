@@ -39,6 +39,8 @@ def forbidden(*a, **kw):
 dist.TCPStore = client
 dist.init_process_group = forbidden
 config = SimpleNamespace(logging=LoggingConfig(), dump_folder=str(root / 'outputs'))
+if mode == 'archive':
+    config.logging = LoggingConfig(experiment_name='test-run')
 if mode == 'mismatch' and rank == 1:
     config.logging.task = 'sft'
 if mode == 'owner_failure':
@@ -52,7 +54,7 @@ try:
     first = resolve_lifecycle(config, inferred_task='pretrain', timeout_seconds=2)
     assert pickle.loads(pickle.dumps(first)) == first
     result['first'] = first.to_json()
-    if mode == 'success':
+    if mode in ('success', 'archive'):
         second = resolve_lifecycle(config, inferred_task='pretrain', timeout_seconds=2)
         result['second'] = second.to_json()
         os.environ['TORCHELASTIC_RESTART_COUNT'] = '1'
@@ -117,7 +119,7 @@ def test_missing_agent_store_fails_without_infrastructure(tmp_path, monkeypatch)
     assert not (tmp_path / "outputs").exists()
 
 
-@pytest.mark.parametrize("mode", ["success", "mismatch", "owner_failure", "missing"])
+@pytest.mark.parametrize("mode", ["success", "archive", "mismatch", "owner_failure", "missing"])
 def test_real_static_torchrun_clients_and_failures(tmp_path, mode):
     worker = tmp_path / "worker.py"
     worker.write_text(_WORKER)
@@ -140,13 +142,19 @@ def test_real_static_torchrun_clients_and_failures(tmp_path, mode):
     records = [json.loads((tmp_path / f"{rank}.json").read_text()) for rank in range(1 if mode == "missing" else 2)]
     assert all(record["rdzv"] == "none" and record["clients"] for record in records)
     assert all(not any(record["clients"]) and not record["cuda_initialized"] for record in records)
-    if mode == "success":
+    if mode in ("success", "archive"):
         assert records[0]["pid"] != records[1]["pid"]
         for key in ("first", "second", "restart"):
             assert records[0][key] == records[1][key]
         assert len({records[0][key] for key in ("first", "second", "restart")}) == 3
         assert all(record["gloo"] for record in records)
-        assert len(list((tmp_path / "outputs/logs/pretrain").glob("*/attempt-*"))) == 3
+        root = tmp_path / "outputs/logs"
+        if mode == "archive":
+            root /= "titaninfra"
+            first, second, restart = (json.loads(records[0][key]) for key in ("first", "second", "restart"))
+            assert first["run_id"] != second["run_id"]
+            assert first["run_id"] == restart["run_id"] and restart["attempt"] == 2
+        assert len(list((root / "pretrain").glob("*/attempt-*"))) == 3
     else:
         assert all("error" in record for record in records), records
         expected = {"mismatch": "configuration", "owner_failure": "FileExistsError", "missing": "bootstrap"}[mode]
@@ -655,3 +663,107 @@ def test_ordinary_training_memory_config_reaches_engine_observer(tmp_path, monke
         assert install.call_count == int(enabled)
         if enabled:
             install.assert_called_once_with(engine, output.monitor)
+
+
+def test_archive_atomic_collision_and_resume(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import datetime, timezone
+
+    from titaninfra.monitoring import lifecycle
+
+    class FixedClock:
+        @staticmethod
+        def now(tz):
+            assert tz is timezone.utc
+            return datetime(2026, 12, 23, 14, 30, 25, tzinfo=tz)
+
+    monkeypatch.setattr(lifecycle, "datetime", FixedClock)
+    cfg = _train(tmp_path, project="lab", experiment_name="test", log_root=str(tmp_path))
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        runs = list(pool.map(lambda _: lifecycle.resolve_lifecycle(cfg, inferred_task="sft"), range(4)))
+    base = "test_20261223_143025"
+    assert len({run.run_id for run in runs}) == 4
+    assert all(run.run_id.startswith(base) and run.attempt == 1 for run in runs)
+    first = next(run for run in runs if run.run_id == base)
+    assert first.paths.attempt_root == tmp_path / "lab" / "sft" / base / "attempt-0001"
+    assert first.paths.trackio_dir == tmp_path / "trackio"
+    first.paths.console.write_text("retain")
+    monkeypatch.setenv("TITANINFRA_RUN_IDENTITY", first.to_json())
+    assert lifecycle.resolve_lifecycle(cfg, inferred_task="sft") == first
+    monkeypatch.delenv("TITANINFRA_RUN_IDENTITY")
+    cfg.logging.run_id = base
+    resumed = lifecycle.resolve_lifecycle(cfg, inferred_task="sft")
+    assert resumed.paths.attempt_root == first.paths.attempt_root.with_name("attempt-0002")
+    cfg.logging.attempt = 1
+    with pytest.raises(FileExistsError):
+        lifecycle.resolve_lifecycle(cfg, inferred_task="sft")
+    assert first.paths.console.read_text() == "retain"
+
+
+def test_archive_grain_resume_uses_source_lineage(tmp_path):
+    from titaninfra.monitoring.lifecycle import resolve_lifecycle
+
+    train = _train(tmp_path, experiment_name="probe")
+    train.data_backend = "grain"
+    first = resolve_lifecycle(train, inferred_task="sft")
+    source = tmp_path / "source"
+    for step, run in ((1, "older"), (2, first.run_id)):
+        path = source / f"step-{step}"
+        path.mkdir(parents=True)
+        (path / ".metadata").touch()
+        (path / "READY").touch()
+        (path / "steps.jsonl").write_text(json.dumps({"run_id": run}) + "\n")
+    train.resume_from = str(source / "step-1")
+    resumed = resolve_lifecycle(train, inferred_task="sft")
+    assert resumed.run_id == first.run_id and resumed.attempt == 2
+    assert train.logging.run_id is None
+    train.logging.run_id = "explicit"
+    assert resolve_lifecycle(train, inferred_task="sft").run_id == "explicit"
+
+
+@pytest.mark.parametrize("stage", ["pretrain", "sft", "rl"])
+def test_schedule_resolved_recipe_and_digest(tmp_path, stage):
+    import hashlib
+
+    from tests.conftest import make_test_train_config
+    from titaninfra.monitoring.ordinary import OrdinaryRunOutput
+    from titaninfra.monitoring.output import RunOutput
+    from titaninfra.monitoring.schedule import resolve_schedule
+
+    logging_options = {"metrics": {"interval": 3}, "checkpoint": {"save_last": False}}
+    if stage == "rl":
+        from tests.rl.test_public_config import _make_config, _train
+
+        recipe = _make_config(train=_train(dump_folder=str(tmp_path), logging=logging_options))
+        train = recipe.train
+        expected = recipe.model_dump(mode="json")
+        output = RunOutput(train, recipe.model_dump, inferred_task="rl", role="driver")
+    else:
+        logging_options["diagnostics"] = {"interval": 7, "moe_health": {"enabled": True}}
+        train = make_test_train_config(dump_folder=str(tmp_path), logging=logging_options)
+        model = SimpleNamespace(model_dump=lambda **kw: {"name": "tiny"})
+        expected = {"model": {"name": "tiny"}, "train": train.model_dump(mode="json"),
+                    "streams": [], "hf_ckpt_path": None, "task_name": None}
+        output = OrdinaryRunOutput(model, train, [], stage=stage, hf_ckpt_path=None, task_name=None)
+    with output:
+        paths = output.paths
+    payload = json.loads(paths.resolved_config.read_text())
+    manifest = json.loads(paths.run_manifest.read_text())
+    digest = payload.pop("sha256")
+    assert payload == expected
+    canonical = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+    assert digest == manifest["resolved_config_sha256"] == canonical
+    schedule = resolve_schedule(train).model_dump(mode="json")
+    assert manifest["logging_schedule"] == schedule
+    assert payload["train"]["ckpt_interval"] == schedule["checkpoint"]["interval"]
+    assert payload["train"]["enable_first_step_checkpoint"] == schedule["checkpoint"]["save_first"]
+    assert payload["train"]["log_interval"] == schedule["metrics"]["interval"]
+    for key in logging_options:
+        assert payload["train"]["logging"][key] == schedule[key]
+    if stage == "rl":
+        assert payload["schedule"] == recipe.schedule.model_dump(mode="json")
+        restored = type(recipe).model_validate(payload)
+        assert restored.model_dump(mode="json") == payload
+    else:
+        assert payload["train"]["logging"]["diagnostics"]["moe_health"]["interval"] == 7
+        assert type(train).model_validate(payload["train"]).model_dump(mode="json") == payload["train"]

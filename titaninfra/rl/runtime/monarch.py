@@ -364,11 +364,19 @@ def _bound_checkpoint_step(config: RLConfig, digest: str | None) -> int:
         from titaninfra.rl.inkling2_draft import draft_recipe_sha256
 
         binding["draft_recipe_sha256"] = draft_recipe_sha256(config.mtp)
-    step = preflight_checkpoint(source, require_checkpoint=bool(train.resume_from), step=explicit_step, **binding)
+    save_weights = getattr(getattr(train, "logging", None), "save_weights", True)
+    if in_place or not save_weights:
+        step = preflight_checkpoint(source, require_checkpoint=bool(train.resume_from), step=explicit_step, **binding)
+    else:
+        step = explicit_step if explicit_step is not None else latest_checkpoint_step(source)
+        if step is None:
+            raise CheckpointIntegrityError(f"checkpoint root {source} has no checkpoint to resume")
     if step is None:
         return 0
     if train.exclude_from_loading:
         raise CheckpointIntegrityError("train.exclude_from_loading is incompatible with bound checkpoint resume")
+    if not save_weights:
+        return step
     if in_place:
         newest = latest_checkpoint_step(target)
         if newest != step:
@@ -376,8 +384,6 @@ def _bound_checkpoint_step(config: RLConfig, digest: str | None) -> int:
                 f"recovering step-{step} when the root's highest step is {newest} requires a fresh checkpoint root"
             )
     else:
-        if latest_checkpoint_step(target) is not None:
-            raise CheckpointIntegrityError("resume destination already contains another checkpoint history")
         copy_bound_checkpoint(source, target, step, **binding)
     return step
 
@@ -1366,13 +1372,21 @@ class _TrainerServiceAdapter:
         receipt_mesh = await self._actor.publish_weights.call(version)
         return receipt_mesh.get(0)
 
-    async def save_checkpoint(self, state: Any, *, optimizer_updated: bool, force: bool = False) -> None:
+    async def save_checkpoint(self, state: Any, *, optimizer_updated: bool, force: bool = False) -> bool | None:
         if force:
             state = {**state, "_force_checkpoint": True}
         result_mesh = await self._actor.save_checkpoint.call(
             state, optimizer_updated=optimizer_updated
         )
-        return result_mesh.get(0)
+        results = list(result_mesh.values())
+        if not results:
+            raise RuntimeError("trainer checkpoint returned no rank results")
+        # Older service implementations do not attest to persistence.
+        if all(value is None for value in results):
+            return None
+        if any(type(value) is not bool or value is not results[0] for value in results):
+            raise RuntimeError(f"inconsistent trainer checkpoint receipts: {results!r}")
+        return results[0]
 
     async def resume_state(self) -> Any:
         result_mesh = await self._actor.resume_state.call()
@@ -2138,19 +2152,12 @@ class MonarchRuntime:
             receipt = await trainer_service.publish_weights(version)
             verification = await generator_service.restore(version, receipt)
             if draft_binding is not None:
-                saved = draft_binding.validate_barrier(self._initial_state, len(self._generator_actors))
                 restored = dict(
                     self._initial_state,
                     weight_receipt=dataclasses.asdict(receipt),
                     weight_verification=dataclasses.asdict(verification),
                 )
-                current = draft_binding.validate_barrier(restored, len(self._generator_actors))
-                def resident(state):
-                    proof = state["weight_verification"]
-                    return (proof.get("replicas") or [proof])[0]["draft_resident_sha256"]
-
-                if current != saved or resident(restored) != resident(self._initial_state):
-                    raise ValueError("restored target and online draft differ from the committed checkpoint")
+                draft_binding.validate_restored_pair(self._initial_state, restored, len(self._generator_actors))
             if task_binding is not None or draft_binding is not None:
                 await _record_restored_policy(
                     self._run_identity.paths.attempt_root if self._run_identity else None,

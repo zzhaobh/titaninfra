@@ -23,6 +23,7 @@ class InklingRouteHealth:
     """
 
     def __init__(self, model):
+        self.enabled = True
         layers = model.get_submodule("layers")
         loop = model.loop
         if not 0 < loop.start < loop.end <= len(layers) or loop.passes != 3:
@@ -48,7 +49,7 @@ class InklingRouteHealth:
 
     @spmd.no_typecheck()
     def _start(self, model, _args, kwargs):
-        if not model.training or not torch.is_grad_enabled() or remat.is_recomputing():
+        if not self.enabled or not model.training or not torch.is_grad_enabled() or remat.is_recomputing():
             return
         if self._pending is not None:
             raise ValueError("nested Inkling training forward cannot be assigned a router pass")
@@ -101,13 +102,17 @@ class InklingRouteHealth:
         self._committed.add_(pending)
 
     @torch.no_grad()
-    def collect(self):
+    def take_counts(self):
         if self._pending is not None:
             raise ValueError("cannot collect an unfinished Inkling router forward")
-        if self._committed is None:
-            return {}
-        counts = self._committed.to("cpu", copy=True)
-        self._committed.zero_()
+        counts, self._committed = self._committed, None
+        return counts
+
+    def collect(self):
+        counts = self.take_counts()
+        return {} if counts is None else self.summarize(counts.cpu())
+
+    def summarize(self, counts):
         if counts[:, -1].any() or not torch.equal(counts[:, -2], counts[0, -2].expand_as(counts[:, -2])):
             raise ValueError("router visits do not share the same native padding mask and denominator")
         metrics = {}

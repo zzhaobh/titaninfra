@@ -117,3 +117,175 @@ def test_native_inkling_model_selects_the_public_plugin_path():
         assert monitor.collect(step=1, trainer=None) == {}
     finally:
         monitor.remove_hooks()
+
+
+def _ordinary_moe(mode, dims=None):
+    from titaninfra.monitoring.moe_health import MoEHealthPlugin
+
+    model = nn.Module()
+    model.layers = nn.ModuleDict({"0": nn.Module()})
+    layer = model.layers["0"]
+    layer.moe_enabled = True
+    layer.moe = nn.Module()
+    layer.moe.router = _Router()
+    layer.moe.register_buffer("tokens_per_expert_E", torch.ones(4))
+    plugin = MoEHealthPlugin([model], has_ac=True, ep_reduce_interval=3, parallel_dims=dims, mode=mode)
+    return plugin, layer.moe
+
+
+@pytest.mark.parametrize("mode", ["sample", "window"])
+def test_independent_router_intervals(mode, monkeypatch):
+    from unittest.mock import Mock
+
+    import torch_remat
+    from torch import distributed as dist
+
+    plugin, moe = _ordinary_moe(mode)
+    plugin._loss_pg = object()
+    observe = Mock(wraps=plugin._count_routes)
+    reduce = Mock(side_effect=lambda tensor, **kwargs: tensor.mul_(2))
+    monkeypatch.setattr(plugin, "_count_routes", observe)
+    monkeypatch.setattr(dist, "reduce", reduce)
+    ids = torch.tensor([[0, 1], [1, 2], [2, 3]])
+    mask = torch.tensor([False, True, False])
+    try:
+        # Resume after update 13. An aborted candidate must not enter either window.
+        reports = {}
+        for step, commit in [(14, True), (15, False), *[(s, True) for s in range(15, 19)]]:
+            plugin.begin_update(step, moe_health=step % 2 == 0, ep_reduce=step % 3 == 0)
+            before = observe.call_count
+            for _ in range(2):
+                moe.router(ids, padding_mask_T=mask)
+            with monkeypatch.context() as m:
+                m.setattr(torch_remat, "is_recomputing", lambda: True)
+                moe.router(ids, padding_mask_T=mask)
+            active = mode == "window" or step % 2 == 0 or step % 3 == 0
+            assert observe.call_count - before == (2 if active else 0)
+            result = plugin.finish_update(commit)
+            if not commit:
+                assert result == {} and not reduce.called
+            elif result:
+                reports[step] = result
+        assert list(reports) == [14, 15, 16, 18]
+        assert reduce.call_count == 2
+        for prefix, boundaries, multiplier in (("moe", [14, 16, 18], 1), ("moe_global", [15, 18], 2)):
+            start = 14
+            assert [s for s, v in reports.items() if f"{prefix}/sampled_updates" in v] == boundaries
+            for step in boundaries:
+                row = reports[step]
+                first = step if mode == "sample" else start
+                updates = step - first + 1
+                assert row[f"{prefix}/first_update"] == first
+                assert row[f"{prefix}/last_update"] == step
+                assert row[f"{prefix}/sampled_updates"] == updates
+                assert row[f"{prefix}/valid_assignments"] == 8 * updates * multiplier
+                assert row[f"{prefix}/expert_load_cv"] == 0
+                start = step + 1
+        assert torch.equal(moe.tokens_per_expert_E, torch.ones(4))
+    finally:
+        plugin.remove_hooks()
+
+
+@pytest.mark.parametrize("mode", ["sample", "window"])
+def test_inkling_candidate_failure_preserves_previous_visits(monkeypatch, mode):
+    from unittest.mock import Mock
+
+    from titaninfra.models.inkling2_loop import model as native
+    from titaninfra.monitoring.moe_health import MoEHealthPlugin
+
+    monkeypatch.setattr(native, "Inkling2Mini", _Loop)
+    model = _Loop()
+    monitor = MoEHealthPlugin([model], mode=mode, ep_reduce_interval=3)
+    mask = torch.tensor([False, True, False])
+    summarize = Mock(wraps=monitor._inkling.summarize)
+    monkeypatch.setattr(monitor._inkling, "summarize", summarize)
+    try:
+        monitor.begin_update(3, moe_health=False, ep_reduce=True)
+        model(padding_mask=mask)
+        assert (monitor._inkling._committed is None) == (mode == "sample")
+        assert monitor.finish_update(True) == {}
+        monitor.begin_update(4, moe_health=True, ep_reduce=False)
+        model(padding_mask=mask)
+        assert monitor.finish_update(False) == {}
+        assert not summarize.called
+        monitor.begin_update(4, moe_health=True, ep_reduce=False)
+        model(padding_mask=mask)
+        model(padding_mask=mask)
+        metrics = monitor.finish_update(True)
+        assert summarize.call_count == 1
+        assert not any(key.startswith("moe_global/") for key in metrics)
+        n = 2 if mode == "sample" else 3
+        assert metrics["moe_local/sampled_updates"] == n - 1
+        assert metrics["moe_local/valid_assignments"] == 5 * n * 4
+        for visit in range(3):
+            assert metrics[f"moe_local/layer_1/pass_{visit}/expert_assignments"] == n * 4
+    finally:
+        monitor.remove_hooks()
+
+
+def _gloo_moe(rank, rendezvous):
+    from datetime import timedelta
+
+    from torch import distributed as dist
+
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30))
+    try:
+        dims = SimpleNamespace(get_optional_mesh=lambda name: SimpleNamespace(get_group=lambda: dist.group.WORLD))
+        plugin, moe = _ordinary_moe("window", dims)
+        ids = torch.tensor([[0, 1], [2, 3]])
+        for step in range(1, 7):
+            plugin.begin_update(step, moe_health=step % 2 == 0, ep_reduce=step % 3 == 0)
+            moe.router(ids, padding_mask_T=torch.tensor([False, rank == 0]))
+            result = plugin.finish_update(True)
+            if step % 2 == 0:
+                assert result["moe/valid_assignments"] == (4 if rank == 0 else 8)
+            if step % 3 == 0 and rank == 0:
+                assert result["moe_global/sampled_updates"] == 3
+                assert result["moe_global/valid_assignments"] == 18
+                assert result["moe_global/expert_util_min"] == pytest.approx(2 / 3)
+            else:
+                assert not any(key.startswith("moe_global/") for key in result)
+        plugin.remove_hooks()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_non_aligned_moe_windows_with_unequal_rank_padding(tmp_path):
+    torch.multiprocessing.spawn(_gloo_moe, args=((tmp_path / "moe").as_uri(),), nprocs=2)
+
+
+def test_scheduled_routes_reach_dispatch_on_non_reporting_steps(monkeypatch):
+    from unittest.mock import Mock
+
+    from titaninfra.monitoring.schedule import Schedule
+    from titaninfra.monitoring.update_dispatch import UpdateDispatch
+
+    schedule = Schedule(
+        metrics={"interval": 3},
+        diagnostics={"moe_health": {"enabled": True, "interval": 7, "ep_reduce_interval": 11}},
+        checkpoint={"interval": 13, "save_last": False},
+    )
+    plugin, moe = _ordinary_moe(schedule.diagnostics.moe_health.mode)
+    plugin._loss_pg = object()
+    count = Mock(wraps=plugin._count_routes)
+    reduce = Mock()
+    monkeypatch.setattr(plugin, "_count_routes", count)
+    monkeypatch.setattr(torch.distributed, "reduce", reduce)
+    events = []
+    dispatch = UpdateDispatch(schedule, attempt=2, horizon=26, emit=events.append, moe=plugin)
+    try:
+        for step in range(1, 27):
+            due = dispatch.begin_update(step)
+            assert due.metrics == (step % 3 == 0)
+            moe.router(torch.tensor([[0, 1], [2, 3]]), padding_mask_T=torch.tensor([True, False]))
+            dispatch.finish_update(True)
+        dispatch.close(26)
+        assert count.call_count == 5
+        assert reduce.call_count == 2
+        assert [event.step for event in events] == [7, 11, 14, 21, 22]
+        for event in events:
+            prefix = "moe" if event.step % 7 == 0 else "moe_global"
+            assert event.attempt == 2
+            assert dict(event.values)[f"{prefix}/valid_assignments"] == 2
+    finally:
+        plugin.remove_hooks()

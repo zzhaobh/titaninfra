@@ -150,6 +150,28 @@ def _is_sha256(value: object) -> bool:
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
 
 
+def retained_digest(worker, target, draft) -> str:
+    """Verify native vLLM discard decisions against the two untransmitted scopes."""
+    from titaninfra.rl.backends.vllm.full_checksum import _checksum_items
+
+    if worker.get_draft_model() is not draft:
+        raise ValueError("Native sleep cannot enumerate the active factory draft")
+    discardable = worker._discardable_parameters(target)
+    retained = {name: p for name, p in target.named_parameters() if name.startswith("visual.")}
+    target_storage = {p.untyped_storage().data_ptr() for p in target.parameters()}
+    private = {
+        f"draft.{name}": p for name, p in draft.named_parameters()
+        if p.untyped_storage().data_ptr() not in target_storage
+    }
+    if not retained or not private or not discardable:
+        raise ValueError("Missing visual, private draft or replaceable target storage")
+    retained.update(private)
+    if any(p.untyped_storage().data_ptr() in discardable for p in retained.values()):
+        raise ValueError("Native sleep would discard a retained parameter")
+    checksums, _ = _checksum_items(retained.items(), mode="pinned")
+    return hashlib.sha256(json.dumps(checksums, sort_keys=True).encode()).hexdigest()
+
+
 class DSparkDigestWorker(DigestWorker):
     def titaninfra_benchmark_dspark(self):
         """Read the loaded native draft through the pinned 0.35 MRV2 worker."""
@@ -238,6 +260,8 @@ class DSparkDigestWorker(DigestWorker):
         runner = self.model_runner
         target = runner.get_model().get_language_model()
         draft = runner.speculator.model
+        if getattr(self.model_config, "sleep_preserve_parameter_names", ()) == ["visual.*", "draft.*"]:
+            receipt["retained_sha256"] = retained_digest(self, runner.get_model(), draft)
         device = torch.cuda.get_device_properties(self.device)
         receipt.update(
             host=socket.gethostname(),

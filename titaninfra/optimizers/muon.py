@@ -19,11 +19,42 @@ References:
 """
 
 import math
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 from types import FunctionType
 
 import torch
 from torch.optim import Optimizer
+
+_ns_runtime_observation: ContextVar[dict[str, bool | None] | None] = ContextVar(
+    "muon_ns_runtime_observation", default=None
+)
+
+
+@contextmanager
+def observe_muon_ns_runtime():
+    """Read the first callable used for each NS path in one optimizer update.
+
+    Wrap the update in the calling context. The mapping starts empty and
+    records a boolean per path, or None if the callable cannot report it.
+    An absent path did not run in the observation scope.
+    """
+    observed: dict[str, bool | None] = {}
+    token = _ns_runtime_observation.set(observed)
+    try:
+        yield observed
+    finally:
+        _ns_runtime_observation.reset(token)
+
+
+def _record_ns_runtime(observed, path, kernel):
+    try:
+        config = kernel.get_compiler_config()
+        value = config.get("deterministic") if isinstance(config, dict) else None
+    except Exception:
+        value = None
+    observed[path] = value if type(value) is bool else None
 
 
 def _should_gather(update) -> bool:
@@ -270,6 +301,7 @@ class Muon(Optimizer):
         nesterov = group["nesterov"]
         ns_steps = group["ns_steps"]
         sf = group["scale_factor"]
+        observed = _ns_runtime_observation.get()
         deterministic = self._ns_inductor_deterministic
         ns_matrix, ns_batch = _newton_schulz_compiled, _batched_newton_schulz_compiled
         if deterministic is not None:
@@ -296,6 +328,8 @@ class Muon(Optimizer):
                 full_local = full_local.mT
             ns_input = full_local.to(self._ns_dtype)
             full_local = ns_matrix(ns_input, steps=ns_steps).to(full_local.dtype)
+            if observed is not None and "matrix" not in observed:
+                _record_ns_runtime(observed, "matrix", ns_matrix)
             if transposed:
                 full_local = full_local.mT
 
@@ -323,6 +357,8 @@ class Muon(Optimizer):
                     local = local.transpose(-2, -1)
                 ns_input = local.to(self._ns_dtype)
                 ns_output = ns_batch(ns_input, steps=ns_steps)
+                if observed is not None and "batched_experts" not in observed:
+                    _record_ns_runtime(observed, "batched_experts", ns_batch)
                 if (observer := getattr(self, "_batched_ns_observer", None)) is not None:
                     observer.observe_ns(p, buf, grad, group, ns_input, ns_output)
                 local = ns_output.to(local.dtype)
@@ -338,6 +374,8 @@ class Muon(Optimizer):
 
                 ns_input = local.to(self._ns_dtype)
                 local = ns_matrix(ns_input, steps=ns_steps).to(local.dtype)
+                if observed is not None and "matrix" not in observed:
+                    _record_ns_runtime(observed, "matrix", ns_matrix)
 
                 if transposed:
                     local = local.mT

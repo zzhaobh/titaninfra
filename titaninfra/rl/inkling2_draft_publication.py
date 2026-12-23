@@ -21,6 +21,32 @@ def _digest(value: object) -> bool:
     return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None
 
 
+def _full_target_counts(row: dict, version: int, owner: str) -> tuple[int, int, int]:
+    """Validate one online target scan or the sum across its replicas."""
+    fields = (
+        "policy_version",
+        "last_full_verified_version",
+        "checksum_count",
+        "total_tensor_count",
+        "changed",
+        "unchanged",
+    )
+    if (
+        not isinstance(row, dict)
+        or any(type(row.get(key)) is not int or row[key] < 0 for key in fields)
+        or row["policy_version"] != version
+        or row["last_full_verified_version"] != version
+        or row.get("weight_version") != str(version)
+        or row.get("verification_mode") != "full"
+        or not row["checksum_count"] == row["total_tensor_count"] > 0
+        or row["changed"] + row["unchanged"] != row["checksum_count"]
+        or row.get("added")
+        or row.get("removed")
+    ):
+        raise ValueError(f"{owner} did not verify the complete online target")
+    return row["checksum_count"], row["changed"], row["unchanged"]
+
+
 def warm_target_pair_sha256(model_sha256: str, target_inventory_sha256: str) -> str:
     """Bind an independently calibrated converted target and born worker inventory."""
     if not _digest(model_sha256) or not _digest(target_inventory_sha256):
@@ -164,31 +190,57 @@ class DraftBinding:
 
     def validate_barrier(self, state: dict, replicas: int) -> dict:
         """Require each replica's verified pair in addition to the trainer's export."""
-        version = state["policy_version"]
-        proof = state["weight_verification"]
-        export = state["weight_receipt"]["draft_export"]
-        request = self.request(export, version, proof.get("inventory_sha256"))
-        if request["draft_receipt"] != state["inkling2_mtp"] or proof.get("policy_version") != version:
+        version = state.get("policy_version")
+        proof = state.get("weight_verification")
+        sender = state.get("weight_receipt")
+        if (
+            type(replicas) is not int
+            or replicas < 1
+            or not isinstance(sender, dict)
+            or not isinstance(proof, dict)
+            or type(sender.get("num_generators")) is not int
+            or sender["num_generators"] != replicas
+            or type(sender.get("policy_version")) is not int
+            or sender["policy_version"] != version
+            or sender.get("weight_version") != str(version)
+        ):
+            raise ValueError("online draft publication disagrees with the policy or generator count")
+        request = self.request(sender.get("draft_export"), version, proof.get("inventory_sha256"))
+        if request["draft_receipt"] != state.get("inkling2_mtp"):
             raise ValueError("draft publication disagrees with the committed DCP pair")
+        if replicas == 1 and "replicas" in proof:
+            raise ValueError("unexpected pool receipt for a single online draft replica")
         rows = proof.get("replicas") if replicas > 1 else (proof,)
-        if not rows or len(rows) != replicas:
+        if not isinstance(rows, (tuple, list)) or len(rows) != replicas or not all(isinstance(r, dict) for r in rows):
             raise ValueError("missing online draft replica acknowledgements")
         first = rows[0].get("draft_resident_sha256")
         if not _digest(first):
             raise ValueError("missing online draft resident digest")
+        counts = []
         for index, row in enumerate(rows):
+            counts.append(_full_target_counts(row, version, f"generator-{index}"))
             if (
-                (replicas > 1 and row.get("generator_index") != index)
-                or row.get("policy_version") != version
-                or row.get("weight_version") != str(version)
-                or row.get("verification_mode") != "full"
-                or row.get("last_full_verified_version") != version
+                (replicas > 1 and (type(row.get("generator_index")) is not int or row["generator_index"] != index))
+                or counts[-1][0] != counts[0][0]
                 or row.get("inventory_sha256") != request["target_inventory_sha256"]
                 or row.get("draft_pair") != request
                 or row.get("draft_resident_sha256") != first
             ):
                 raise ValueError(f"generator-{index} did not verify the committed online draft pair")
+        if replicas > 1 and _full_target_counts(proof, version, "pool") != tuple(map(sum, zip(*counts, strict=True))):
+            raise ValueError("online draft pool counts differ from replica receipts")
         return request
+
+    def validate_restored_pair(self, saved: dict, restored: dict, replicas: int) -> None:
+        """Compare complete scans across restarts, allowing different starting weights."""
+        def identity(state):
+            pair = self.validate_barrier(state, replicas)
+            proof = state["weight_verification"]
+            first = proof["replicas"][0] if replicas > 1 else proof
+            return pair, first["draft_resident_sha256"], proof["total_tensor_count"]
+
+        if identity(saved) != identity(restored):
+            raise ValueError("restored target and online draft differ from the committed checkpoint")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

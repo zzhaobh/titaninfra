@@ -190,9 +190,9 @@ def test_checkpoint_operations_use_the_same_bounded_readback_pool(tmp_path, monk
         pool_sizes.append(max_workers)
         return original_pool(max_workers=max_workers)
 
-    def track_read(file, expected):
+    def track_read(file, expected, **kwargs):
         reads.append(file.name)
-        return original_receipt(file, expected)
+        return original_receipt(file, expected, **kwargs)
 
     monkeypatch.setattr(integrity, "ThreadPoolExecutor", track_pool)
     monkeypatch.setattr(integrity, "_file_receipt", track_read)
@@ -202,11 +202,12 @@ def test_checkpoint_operations_use_the_same_bounded_readback_pool(tmp_path, monk
     verify_checkpoint_integrity(path, receipt, **options)
     assert preflight_checkpoint(path.parent, task_pair_digest=_PAIR, **options) == 7
     integrity.copy_bound_checkpoint(path.parent, target, 7, task_pair_digest=_PAIR, **options)
-    assert pool_sizes == [effective] * 4
+    # Build, verify, preflight, copy with source verification, independent destination readback.
+    assert pool_sizes == [effective] * 5
     expected_names = sorted(receipt["files"])
     for index in range(0, len(reads), len(expected_names)):
         assert sorted(reads[index : index + len(expected_names)]) == expected_names
-    assert len(reads) == 4 * len(expected_names)
+    assert len(reads) == 5 * len(expected_names)
     assert (target / path.name / SIDECAR_NAME).read_bytes() == sidecar_path.read_bytes()
 
 

@@ -131,9 +131,15 @@ def test_async_return_does_not_wait_or_claim_durability(manager_type):
     manager.save_future.set_result(None)
 
 
-def test_waits_and_backend_methods_are_inherited(manager_type):
+def test_enabled_waits_delegate_and_backend_methods_are_inherited(manager_type):
+    manager = object.__new__(manager_type)
+    manager.load_only = False
+    for name in ("maybe_wait_for_saving", "maybe_wait_for_staging"):
+        with patch.object(CheckpointManager, name) as wait:
+            getattr(manager, name)()
+            wait.assert_called_once_with()
     for name in ("_save", "_load_checkpoint", "dcp_save", "_close",
-                 "maybe_wait_for_saving", "maybe_wait_for_staging", "_wait_for_saving",
+                 "_wait_for_saving",
                  "_maybe_wait_for_staging", "_purge_stale_checkpoints"):
         assert getattr(manager_type, name) is getattr(CheckpointManager, name)
 
@@ -154,7 +160,7 @@ def test_factories_select_subclass_without_changing_config_fields(relative, func
     assert len(calls) == 1
     assert calls[0].func.attr == "Config"
     assert {kw.arg for kw in calls[0].keywords} == {
-        "folder", "interval", "keep_latest_k", "initial_load_path", "initial_load_in_hf",
+        "folder", "load_only", "interval", "keep_latest_k", "initial_load_path", "initial_load_in_hf",
         "initial_load_model_only", "load_step", "exclude_from_loading", "async_mode",
         "last_save_model_only", "last_save_in_hf", "export_dtype", "enable_first_step_checkpoint",
         "model_param_checkpoint_type_map",
@@ -442,3 +448,71 @@ def test_blocked_heartbeat_handler_has_bounded_join(manager_type, fails, caplog)
 def test_heartbeat_join_timeout_validation(manager_type, value):
     with pytest.raises(ValueError, match="heartbeat_join_timeout_seconds"):
         manager_type.Config(heartbeat_join_timeout_seconds=value)
+
+
+def test_logs_only_config_and_identity():
+    from tests.conftest import make_test_train_config
+    from tests.test_checkpoint_state_audit import TestCheckpointConfigMapping
+
+    default = make_test_train_config()
+    explicit = make_test_train_config(logging={"save_weights": True})
+    assert default.model_dump_json() == explicit.model_dump_json()
+    assert "save_weights" not in default.model_dump()["logging"]
+    disabled = default.model_copy(update={"logging": {"save_weights": False}})
+    assert disabled.model_dump()["logging"]["save_weights"] is False
+    assert not disabled.model_copy(update={"log_interval": 3}).logging.save_weights
+    for bad in (1, 0, "false", None):
+        with pytest.raises(ValueError):
+            make_test_train_config(logging={"save_weights": bad})
+    for flag in ("last_save_model_only", "last_save_in_hf"):
+        with pytest.raises(ValueError, match="save_weights"):
+            disabled.model_copy(update={flag: True})
+    cfg = TestCheckpointConfigMapping._build_config(logging={"save_weights": False})
+    assert cfg.load_only and cfg.keep_latest_k == 0 and cfg.async_mode == "disabled"
+
+
+def test_logs_only_source_and_no_backend_calls(manager_type, tmp_path):
+    from titaninfra.checkpointing.grain import Transaction
+    from titaninfra.utils.resume import resolve_checkpoint_config
+
+    source = tmp_path / "source"
+    model = torch.nn.Linear(2, 1)
+    expected = model.weight.detach().clone()
+    kwargs = dict(model_parts=[model], optimizers=torch.optim.SGD(model.parameters(), lr=0.1),
+                  lr_schedulers=torch.nn.Linear(1, 1), ema=None, extra_states={}, sd_adapter=None)
+    writer = manager_type.Config(folder=str(source), interval=3, keep_latest_k=0,
+                                 last_save_model_only=False, enable_first_step_checkpoint=True).build(**kwargs)
+    try:
+        assert writer.save(1)
+        assert not writer.save(2)
+        assert writer.save(3)
+        assert writer.save(4, last_step=True)
+    finally:
+        writer.close()
+    before = {p: p.read_bytes() for p in source.rglob("*") if p.is_file()}
+    setup = resolve_checkpoint_config(resume_from=str(source), dump_folder=str(tmp_path), ckpt_subdir="new",
+                                      hf_ckpt_path=None, task_name=None, save_weights=False)
+    assert setup.ckpt_subdir == str(source)
+    assert not (tmp_path / "new").exists()
+    config = manager_type.Config(folder=setup.ckpt_subdir, interval=3, keep_latest_k=2, load_only=True,
+                                 async_mode="async", enable_first_step_checkpoint=True, last_save_model_only=False)
+    reader = config.build(**kwargs)
+    assert reader.pg is reader.stager is reader.purge_thread is None
+    model.weight.data.zero_()
+    assert reader.load(step=4)
+    torch.testing.assert_close(model.weight, expected, rtol=0, atol=0)
+    tx = object.__new__(Transaction)
+    tx.manager = reader
+    tx.group = Mock()
+    events = []
+    reader.event_observer = events.append
+    with patch.object(CheckpointManager, "save", side_effect=AssertionError("write")), \
+         patch.object(CheckpointManager, "maybe_wait_for_staging", side_effect=AssertionError("stage")), \
+         patch.object(CheckpointManager, "maybe_wait_for_saving", side_effect=AssertionError("wait")):
+        for step in range(1, 5):
+            assert reader.save(step, last_step=step == 4) is False
+            assert tx.save(step, last_step=step == 4) is False
+        assert not events
+        assert not tx.group.mock_calls
+        reader.close()
+    assert {p: p.read_bytes() for p in source.rglob("*") if p.is_file()} == before

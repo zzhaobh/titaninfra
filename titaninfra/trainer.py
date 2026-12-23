@@ -13,7 +13,7 @@ class TrainResult:
     """Result returned after a training run finishes."""
 
     stage: str
-    ckpt_dir: str
+    ckpt_dir: str | None
     steps: int
     model_name: str
 

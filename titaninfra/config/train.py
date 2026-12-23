@@ -14,6 +14,8 @@ from titaninfra.config.diagnostics import RL_OPTIONS, TRAIN_OPTIONS, BlockMetric
 from titaninfra.config.vision_training import VisionTrainingConfig
 from titaninfra.monitoring.config import LoggingConfig
 
+_SCHEDULE_FIELDS = {"log_interval", "ckpt_interval", "enable_first_step_checkpoint", "keep_latest_k"}
+
 RETIRED_DATA_OPTIONS = frozenset({"predownload", "shuffle_block_size", "shuffle_algo", "epoch_size_margin"})
 
 _MUON_REQUIRED_FIELDS = (
@@ -69,6 +71,8 @@ class _TrainLogging(LoggingConfig):
     """Keep run identity editable, but update resource settings through diagnostics."""
 
     def __setattr__(self, name, value):
+        if name == "save_weights":
+            raise AttributeError("update logging.save_weights via TrainConfig.model_copy")
         if name == "resources":
             raise AttributeError("update diagnostics.resources via TrainConfig.model_copy")
         super().__setattr__(name, value)
@@ -736,9 +740,14 @@ class TrainConfig(BaseModel):
         # dependent setting changes but the option itself stays fixed.
         validated_fields = TRAIN_OPTIONS | {
             "diagnostics", "block_metrics", "logging", "deterministic_training",
+            "last_save_model_only", "last_save_in_hf",
             "vision_training", "muon_ns_inductor_deterministic", "dist_muon_compile_ns", "grain_trim_alignment",
             "adamw_moment_cpu_offload_fraction", "dist_muon_ns_backend",
         }
+        if self.logging.scheduled:
+            validated_fields |= _SCHEDULE_FIELDS
+        if self.logging.archive_project is not None:
+            validated_fields |= {"enable_wandb", "wandb_mode", "wandb_project"}
         if self.adamw_moment_cpu_offload_fraction:
             validated_fields |= {"data_backend", "optimizer_name", "optimizer_implementation", "use_torchtitan_npu"}
         if self.grain_trim_alignment is not None:
@@ -760,6 +769,22 @@ class TrainConfig(BaseModel):
         data = {k: getattr(self,k) for k in self.model_fields_set}
         data["diagnostics"] = self.diagnostics.model_dump(exclude_unset=True)
         data["logging"] = self.logging.model_dump(exclude={"resources"})
+        if self.logging.scheduled:
+            # A full resolved recipe carries legacy mirrors for replay tools.
+            # Do not let those mirrors block a nested override after reload.
+            controls = data["logging"].get("checkpoint", {})
+            if "enabled" in controls or "save_weights" not in self.logging.model_fields_set:
+                data["logging"].pop("save_weights", None)
+            if "interval" in data["logging"].get("metrics", {}):
+                data.pop("log_interval", None)
+            for field, key in (("interval", "ckpt_interval"), ("save_first", "enable_first_step_checkpoint"),
+                               ("keep_latest_k", "keep_latest_k")):
+                if field in controls:
+                    data.pop(key, None)
+            if isinstance(update.get("logging"), dict):
+                from titaninfra.monitoring.schedule import _merge
+
+                update = {**update, "logging": _merge(data["logging"], update["logging"])}
         if "diagnostics" not in update:
             for key in update.keys() & (TRAIN_OPTIONS | {"block_metrics"}):
                 data.get("diagnostics", {}).pop(key, None)
@@ -771,7 +796,7 @@ class TrainConfig(BaseModel):
         return copied.model_copy(deep=True) if deep else copied
 
     @model_serializer(mode="wrap")
-    def _serialize_recipe(self, handler):
+    def _serialize_recipe(self, handler, info):
         values = handler(self)
         if "diagnostics" in values:
             for field in RL_OPTIONS:
@@ -779,6 +804,17 @@ class TrainConfig(BaseModel):
         if "logging" in values:
             values["logging"].pop("resources", None)
         sensitive = {"steps", "warmup_steps", "warmup_ratio"}
+        if self.logging.scheduled:
+            # Keep the full resolved recipe replayable as TrainConfig. In
+            # particular, do not enable independent dispatch for checkpoint-only
+            # recipes, and keep sparse exports suitable for nested overrides.
+            filtered = info.exclude_unset or info.exclude_defaults or info.exclude or info.include
+            if "logging" in values and not filtered:
+                from titaninfra.monitoring.schedule import resolve_schedule
+
+                resolved = resolve_schedule(self).model_dump(mode=info.mode)
+                for key in resolved.keys() & values["logging"].keys():
+                    values["logging"][key] = resolved[key]
         if self.grain_trim_alignment is None:
             values.pop("grain_trim_alignment", None)
         for key in sensitive - self.model_fields_set:
@@ -819,12 +855,26 @@ class TrainConfig(BaseModel):
                     raise ValueError("conflicting diagnostics.resources and logging.resources")
             if duplicate := legacy.keys() & diagnostics.keys():
                 raise ValueError(f"duplicate diagnostics: {sorted(duplicate)}")
+            if log.scheduled:
+                for key in _SCHEDULE_FIELDS & values.keys():
+                    expected = bool if key == "enable_first_step_checkpoint" else int
+                    if type(values[key]) is not expected:
+                        raise ValueError(f"invalid schedule input {key}")
+                for key, value in (diagnostics | legacy).items():
+                    if key in {"enable_sv_entropy_monitor", "enable_moe_health_monitor"} and type(value) is not bool:
+                        raise ValueError(f"invalid schedule input {key}")
+                    if key in {"sv_entropy_interval", "sv_entropy_max_layers", "moe_health_ep_reduce_interval"}:
+                        if type(value) is not int:
+                            raise ValueError(f"invalid schedule input {key}")
             diag = DiagnosticsConfig.model_validate(diagnostics | legacy)
             defaults = DiagnosticsConfig()
             if any(getattr(diag, k) != getattr(defaults, k) for k in RL_OPTIONS):
                 raise ValueError("RL diagnostics belong on RLConfig")
             values["diagnostics"] = diag
-            values["logging"] = _TrainLogging(**log.model_dump(exclude={"resources"}), resources=diag.resources)
+            inputs = log.model_dump(exclude={"resources"})
+            if log.scheduled and "save_weights" in log.model_fields_set:
+                inputs["save_weights"] = log.save_weights
+            values["logging"] = _TrainLogging(**inputs, resources=diag.resources)
             # ckpt_dir → ckpt_subdir
             if "ckpt_dir" in values and "ckpt_subdir" not in values:
                 values["ckpt_subdir"] = values.pop("ckpt_dir")
@@ -850,6 +900,29 @@ class TrainConfig(BaseModel):
     def _validate_train_config(self) -> "TrainConfig":
         """Validate the supplied configuration."""
         explicit = self.model_fields_set
+
+        if self.logging.archive_project is not None:
+            # Keep legacy consumers on the same resolved settings without making
+            # derived defaults explicit inputs to subsequent model_copy calls.
+            mirrors = {"wandb_project": self.logging.archive_project}
+            if self.logging.wandb is not None:
+                mirrors.update(enable_wandb=self.logging.wandb.enabled, wandb_mode=self.logging.wandb.mode)
+            for key, value in mirrors.items():
+                current = getattr(self, key)
+                if key in explicit and current is not None and current != value:
+                    raise ValueError(f"conflicting logging configuration and {key}")
+                object.__setattr__(self, key, value)
+
+        if self.logging.scheduled:
+            from titaninfra.monitoring.schedule import apply_schedule
+
+            apply_schedule(self)
+            if (self.logging.checkpoint is not None and not self.logging.checkpoint.save_last
+                    and (self.last_save_model_only or self.last_save_in_hf)):
+                raise ValueError("save_last=False conflicts with explicit final checkpoint export")
+
+        if not self.logging.save_weights and (self.last_save_model_only or self.last_save_in_hf):
+            raise ValueError("logging.save_weights=False conflicts with explicit final checkpoint export")
 
         if self.adamw_moment_cpu_offload_fraction and (
             self.data_backend != "grain"
@@ -987,7 +1060,8 @@ class TrainConfig(BaseModel):
             )
 
         if (
-            self.enable_sv_entropy_monitor
+            self.logging.metrics is None and self.logging.diagnostics is None
+            and self.enable_sv_entropy_monitor
             and self.sv_entropy_interval % self.log_interval != 0
         ):
             raise ValueError(
@@ -997,7 +1071,8 @@ class TrainConfig(BaseModel):
             )
 
         if (
-            self.moe_health_ep_reduce_interval > 0
+            self.logging.metrics is None and self.logging.diagnostics is None
+            and self.moe_health_ep_reduce_interval > 0
             and self.moe_health_ep_reduce_interval % self.log_interval != 0
         ):
             raise ValueError(

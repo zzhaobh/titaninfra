@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import json
+import os
 import re
-import shutil
 import stat
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
 from pathlib import Path
-from typing import TypedDict
+from typing import BinaryIO, TypedDict
 
+from titaninfra.utils.atomic_directory import install
 from titaninfra.utils.checkpoint_hash import CheckpointHashError, read_checkpoint_hash
 from titaninfra.utils.checkpoint_hash import _fingerprint as _fingerprint
 
@@ -48,13 +51,14 @@ def _checkpoint_files(step_dir: Path) -> set[str]:
     return {name for name in entries if name == _METADATA or name.endswith(".distcp")}
 
 
-def _file_receipt(path: Path, expected: FileReceipt | None) -> FileReceipt:
+def _file_receipt(path: Path, expected: FileReceipt | None, *, sink: BinaryIO | None = None) -> FileReceipt:
     try:
         size, sha256 = read_checkpoint_hash(
             path,
             expected_size=expected["size_bytes"] if expected is not None else None,
             expected_sha256=expected["sha256"] if expected is not None else None,
             nonempty=path.name == _METADATA,
+            sink=sink,
         )
     except CheckpointHashError as exc:
         raise CheckpointIntegrityError(str(exc)) from exc
@@ -105,16 +109,24 @@ def _receipt_files(
     *,
     hash_workers: int,
     scan_stats: dict | None = None,
+    copy_to: Path | None = None,
 ) -> dict[str, FileReceipt]:
+    def read_file(name: str) -> FileReceipt:
+        path = step_dir / name
+        if copy_to is None:
+            return _file_receipt(path, expected.get(name))
+        with (copy_to / name).open("xb") as sink:
+            return _file_receipt(path, expected[name], sink=sink)
+
     scan_start = _scan_clock() if scan_stats is not None else None
     io_before = _read_io_counters() if scan_start is not None else {}
     # Filter metadata first so a failure there avoids reading any large shards.
-    files = {_METADATA: _file_receipt(step_dir / _METADATA, expected.get(_METADATA))}
+    files = {_METADATA: read_file(_METADATA)}
     shards = sorted(names - {_METADATA})
 
     def read_shard(name: str) -> tuple[FileReceipt, dict[str, float] | None]:
         started = _scan_clock() if scan_start is not None else None
-        receipt = _file_receipt(step_dir / name, expected.get(name))
+        receipt = read_file(name)
         finished = _scan_clock() if started is not None else None
         timing = None
         if scan_start is not None and started is not None and finished is not None:
@@ -162,9 +174,16 @@ def build_checkpoint_integrity(
     return {"schema_version": 1, "files": files}
 
 
-def verify_checkpoint_integrity(step_dir: Path, manifest: object, *, hash_workers: int = 4) -> None:
+def verify_checkpoint_integrity(
+    step_dir: Path, manifest: object, *, hash_workers: int = 4, scan_stats: dict | None = None
+) -> None:
     """Verify DCP bytes and filenames against the portable committed receipt."""
     _validate_hash_workers(hash_workers)
+    files = _validated_inventory(step_dir, manifest)
+    _receipt_files(step_dir, set(files), files, hash_workers=hash_workers, scan_stats=scan_stats)
+
+
+def _validated_inventory(step_dir: Path, manifest: object) -> dict[str, FileReceipt]:
     if not isinstance(manifest, dict) or type(manifest.get("schema_version")) is not int:
         raise CheckpointIntegrityError(f"checkpoint {step_dir} has no valid integrity manifest")
     files = manifest.get("files")
@@ -188,7 +207,7 @@ def verify_checkpoint_integrity(step_dir: Path, manifest: object, *, hash_worker
         raise CheckpointIntegrityError(
             f"checkpoint {step_dir} file inventory mismatch (missing={missing}, unexpected={unexpected})"
         )
-    _receipt_files(step_dir, names, files, hash_workers=hash_workers)
+    return files
 
 
 def bound_resume_location(path: Path) -> tuple[Path, int | None]:
@@ -228,13 +247,21 @@ def preflight_checkpoint(
             raise CheckpointIntegrityError(f"checkpoint root {root} has no checkpoint to resume")
         return None
     step_dir = root / f"step-{step}"
+    _, sidecar = _bound_sidecar(step_dir, step, task_pair_digest, draft_recipe_sha256)
+    verify_checkpoint_integrity(step_dir, sidecar.get(CHECKPOINT_INTEGRITY_KEY), hash_workers=hash_workers)
+    return step
+
+
+def _bound_sidecar(
+    step_dir: Path, step: int, task_pair_digest: str | None, draft_recipe_sha256: str | None
+) -> tuple[bytes, dict]:
     _checkpoint_files(step_dir)
     sidecar_path = step_dir / SIDECAR_NAME
     try:
-        if not stat.S_ISREG(sidecar_path.lstat().st_mode):
-            raise CheckpointIntegrityError(f"committed sidecar {sidecar_path} must be a regular file")
-        sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raw = BytesIO()
+        read_checkpoint_hash(sidecar_path, sink=raw)
+        sidecar = json.loads(raw.getvalue().decode("utf-8"))
+    except (CheckpointHashError, UnicodeError, json.JSONDecodeError) as exc:
         raise CheckpointIntegrityError(f"cannot read committed sidecar {sidecar_path}: {exc}") from exc
     if (
         not isinstance(sidecar, dict)
@@ -263,8 +290,38 @@ def preflight_checkpoint(
         raise CheckpointIntegrityError(f"checkpoint {step_dir} requires a matching draft or task binding")
     if sidecar.get("task_pair_digest") != task_pair_digest:
         raise CheckpointIntegrityError(f"checkpoint {step_dir} belongs to a different task pair")
-    verify_checkpoint_integrity(step_dir, sidecar.get(CHECKPOINT_INTEGRITY_KEY), hash_workers=hash_workers)
-    return step
+    return raw.getvalue(), sidecar
+
+
+def _snapshot(step_dir: Path) -> dict:
+    # An empty draw can advance just the sidecar. Check the entire selected
+    # generation again after the independently verified copy is complete.
+    names = _checkpoint_files(step_dir)
+    try:
+        return {name: _fingerprint((step_dir / name).lstat()) for name in names | {".", SIDECAR_NAME}}
+    except FileNotFoundError as exc:
+        if exc.filename == str(step_dir / SIDECAR_NAME):
+            raise CheckpointIntegrityError(f"cannot read committed sidecar {step_dir / SIDECAR_NAME}") from exc
+        raise
+
+
+def _publish_copy(stage: Path, target: Path, *, new_root: bool) -> None:
+    if new_root:
+        # Claim the entire fresh history in one operation, including its step name.
+        install(stage.parent, target)
+        return
+    # Pre-created roots may contain unrelated files. Serialize cooperating
+    # restorers across step names without adding files to the checkpoint root.
+    import fcntl
+
+    fd = os.open(target, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if latest_checkpoint_step(target) is not None or not os.path.samestat(os.fstat(fd), target.stat()):
+            raise CheckpointIntegrityError(f"resume destination {target} changed during copy")
+        install(stage, target / stage.name)
+    finally:
+        os.close(fd)
 
 
 def copy_bound_checkpoint(
@@ -276,29 +333,38 @@ def copy_bound_checkpoint(
     draft_recipe_sha256: str | None = None,
     hash_workers: int = 4,
 ) -> None:
-    """Copy a verified checkpoint to a new directory before creating trainer ranks."""
+    """Verify while copying, then independently read back the staged checkpoint."""
     _validate_hash_workers(hash_workers)
     src = source / f"step-{step}"
     dst = target / src.name
-    files = _checkpoint_files(src)
     try:
-        target.mkdir(parents=True, exist_ok=True)
-        dst.mkdir()
+        if latest_checkpoint_step(target) is not None:
+            raise CheckpointIntegrityError(f"resume destination {target} already contains a checkpoint history")
+        before = _snapshot(src)
+        raw, sidecar = _bound_sidecar(src, step, task_pair_digest, draft_recipe_sha256)
+        files = _validated_inventory(src, sidecar.get(CHECKPOINT_INTEGRITY_KEY))
+        new_root = not target.exists()
+        parent = target.parent if new_root else target
+        parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=parent, prefix=".resume-") as scratch:
+            stage = Path(scratch) / "history" / src.name
+            stage.parent.mkdir(mode=0o700)
+            stage.mkdir(mode=0o700)
+            _receipt_files(src, set(files), files, hash_workers=hash_workers, copy_to=stage)
+            with (stage / SIDECAR_NAME).open("xb") as stream:
+                if stream.write(raw) != len(raw):
+                    raise CheckpointIntegrityError(f"short write of checkpoint sidecar at {stage}")
+            for name in (*files, SIDECAR_NAME):
+                (stage / name).chmod((src / name).lstat().st_mode & 0o777)
+            copied = _snapshot(stage)
+            staged_raw, _ = _bound_sidecar(stage, step, task_pair_digest, draft_recipe_sha256)
+            if staged_raw != raw:
+                raise CheckpointIntegrityError(f"checkpoint sidecar changed during copy to {dst}")
+            verify_checkpoint_integrity(stage, sidecar[CHECKPOINT_INTEGRITY_KEY], hash_workers=hash_workers)
+            if before != _snapshot(src) or copied != _snapshot(stage):
+                raise CheckpointIntegrityError(f"checkpoint {src} or its copy changed during verification")
+            if latest_checkpoint_step(target) is not None:
+                raise CheckpointIntegrityError(f"resume destination {target} received another checkpoint")
+            _publish_copy(stage, target, new_root=new_root)
     except OSError as exc:
-        raise CheckpointIntegrityError(f"cannot reserve checkpoint destination {dst}: {exc}") from exc
-    try:
-        for name in sorted(files):
-            shutil.copy2(src / name, dst / name, follow_symlinks=False)
-        shutil.copy2(src / SIDECAR_NAME, dst / SIDECAR_NAME, follow_symlinks=False)
-        if latest_checkpoint_step(target) != step:
-            raise CheckpointIntegrityError(f"resume destination {target} received a later checkpoint")
-        preflight_checkpoint(
-            target,
-            task_pair_digest=task_pair_digest,
-            step=step,
-            draft_recipe_sha256=draft_recipe_sha256,
-            hash_workers=hash_workers,
-        )
-    except BaseException:
-        shutil.rmtree(dst)
-        raise
+        raise CheckpointIntegrityError(f"cannot copy checkpoint {src} to destination {dst}: {exc}") from exc

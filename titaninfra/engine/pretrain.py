@@ -289,6 +289,10 @@ def _run_train(
         validate_initial_checkpoint(choice.setup(ckpt_setup))
         return choice
 
+    if train_config.resume_from and not train_config.logging.save_weights:
+        from titaninfra.utils.resume import read_only_checkpoint_root
+
+        ckpt_setup = replace(ckpt_setup, ckpt_subdir=read_only_checkpoint_root(train_config.resume_from))
     selection = discover(choose)
     ckpt_setup = selection.setup(ckpt_setup)
     ckpt_subdir = ckpt_setup.ckpt_subdir
@@ -340,6 +344,7 @@ def _run_train(
     trainer_cfg.checkpointer.initial_load_model_only = selection.model_only
     trainer = grain.build(trainer_cfg, train_config, _run_output, selection)
     _run_output.trainer = trainer
+    trainer._monitoring_attempt = getattr(getattr(_run_output, "identity", None), "attempt", 1)
     trainer.engine.checkpointer.event_observer = _run_output.observe_checkpoint
     if hasattr(trainer.engine, 'model_parts'):
         from titaninfra.monitoring.evidence import bind_engine_evidence
@@ -408,7 +413,7 @@ def _run_train(
     from titaninfra.trainer import TrainResult
     return TrainResult(
         stage=stage,
-        ckpt_dir=ckpt_subdir,
+        ckpt_dir=ckpt_subdir if train_config.logging.save_weights else None,
         steps=trainer.config.training.steps,
         model_name=model_config.name,
     )
@@ -485,6 +490,7 @@ def _run_torchtitan_token_backend(
 
     ckpt_setup = resolve_checkpoint_config(
         resume_from=train_config.resume_from,
+        save_weights=train_config.logging.save_weights,
         ckpt_subdir=train_config.ckpt_subdir,
         dump_folder=train_config.dump_folder,
         hf_ckpt_path=hf_ckpt_path,
@@ -570,14 +576,21 @@ def _run_torchtitan_token_backend(
         trainer.engine.checkpointer.event_observer = _run_output.observe_checkpoint
     if _batch_validator is not None:
         trainer._batch_validator = _batch_validator
+    trainer._monitoring_attempt = getattr(getattr(_run_output, "identity", None), "attempt", 1)
     setup_training_hooks(trainer, train_config, model_config=model_config)
     apply_calibration_schedule(trainer, train_config)
     build_and_inject_data_metrics(trainer, train_config, streams, model_config=model_config)
 
     from titaninfra.monitoring.mtp_builtin import bind_builtin_mtp_metrics
 
-    if bind_builtin_mtp_metrics(trainer) and hasattr(_run_output, "connect_metrics"):
-        _run_output.connect_metrics()
+    builtin_mtp = bind_builtin_mtp_metrics(trainer)
+    archived = getattr(getattr(_run_output, "paths", None), "project", None) is not None
+    scheduled = getattr(getattr(train_config, "logging", None), "metrics", None) is not None
+    if (builtin_mtp or archived or scheduled) and hasattr(_run_output, "connect_metrics"):
+        if archived or scheduled:
+            _run_output.connect_metrics(effective_train=train_config)
+        else:
+            _run_output.connect_metrics()
 
     # Upstream Trainer.train() closes metrics processors and finishes the W&B run
     # on return, so persist run identity BEFORE training (same as Grain branch).
@@ -590,7 +603,7 @@ def _run_torchtitan_token_backend(
 
     return TrainResult(
         stage=stage,
-        ckpt_dir=ckpt_subdir,
+        ckpt_dir=ckpt_subdir if train_config.logging.save_weights else None,
         steps=trainer.config.training.steps,
         model_name=model_config.name,
     )

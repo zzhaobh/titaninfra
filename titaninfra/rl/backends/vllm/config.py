@@ -169,8 +169,8 @@ class VLLMConfig(BaseModel):
         description=(
             "Native sleep level, either integer 1 or 2. Level 1 (default) backs up weights to host memory "
             "and discards the KV cache. Level 2 discards model weights as well and requires a complete reload. "
-            "Standalone callers can use either level. Co-located RL requires level 1 because the trainer "
-            "publishes only the trainable weight scope."
+            "Co-located level 2 is experimental and requires Mini factory DSpark with explicit retention "
+            "of visual.* and draft.* and complete dense target verification."
         ),
     )
     sleep_preserve_parameter_names: list[str] = Field(
@@ -383,6 +383,14 @@ class VLLMConfig(BaseModel):
                 )
         return self
 
+    @property
+    def factory_sleep_retention(self) -> bool:
+        """The two scopes omitted from Mini's dense target update."""
+        return (
+            self.sleep_level == 2 and self.inkling2_dspark == "factory"
+            and self.sleep_preserve_parameter_names == ["visual.*", "draft.*"]
+        )
+
     @model_validator(mode="after")
     def _validate_factory_dspark(self):
         if self.inkling2_dspark_verify_cap is not None and self.inkling2_dspark is None:
@@ -396,12 +404,12 @@ class VLLMConfig(BaseModel):
             or self.async_scheduling
             or not self.enable_prefix_caching
             or not self.enable_sleep_mode
-            or self.sleep_level != 1
+            or (self.sleep_level != 1 and not self.factory_sleep_retention)
         ):
             raise ValueError(
                 f"generator.{'inkling2_dspark' if self.inkling2_dspark else 'inkling2_single_decode_split'} "
                 "requires eager execution, synchronous vLLM scheduling, "
-                "prefix caching and level-1 sleep"
+                "prefix caching and level-1 sleep or factory level-2 retention of visual.* and draft.*"
             )
         return self
 

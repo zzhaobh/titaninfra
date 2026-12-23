@@ -6,7 +6,7 @@ from examples.rl.kimi_math import make_kimi_math_config
 from titaninfra.rl import EvaluationConfig, FunctionRubricConfig, MessageEnvironmentConfig, RLConfig
 
 _DATASET = "titaninfra.rl.datasets.geometry3k:tasks"
-# With expanded vision tokens on H20, the pinned train and validation prompts peaked at 976 and 659 tokens.
+# After vision token expansion, the longest pinned training and validation prompts had 976 and 659 tokens.
 _MAX_PROMPT_TOKENS = 1024
 
 

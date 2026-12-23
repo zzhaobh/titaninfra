@@ -286,6 +286,7 @@ class _FakeActorCriticEngine:
 
     def save_checkpoint(self, *, last_step: bool = False):
         self.calls.append(("save_checkpoint", last_step))
+        return True
 
     def close(self):
         self.calls.append(("close",))

@@ -42,7 +42,8 @@ def test_relative_paths_resolved_once(tmp_path, monkeypatch):
     paths = resolve_run_paths(LoggingConfig(), dump_folder="outputs", inferred_task="cpt", run_id="a", attempt=2)
     monkeypatch.chdir(tmp_path.parent)
     assert paths.attempt_root == tmp_path / "outputs/logs/cpt/a/attempt-0002"
-    assert all(getattr(paths, f.name).is_absolute() for f in fields(paths))
+    assert paths.project is None
+    assert all(getattr(paths, f.name).is_absolute() for f in fields(paths) if f.name != "project")
 
 
 def test_explicit_config_identity_overrides_fallback(tmp_path):
@@ -418,3 +419,18 @@ def test_local_sink_batch_is_ordered_and_flushes_once(tmp_path):
     assert counting.flushes == 1
     assert [json.loads(line) for line in paths.metrics.read_text().splitlines()] == [{"step": 1}, {"step": 2}]
     sink.close()
+
+
+def test_archive_manifest(tmp_path):
+    from titaninfra.monitoring.output import RunOutput
+
+    cfg = make_test_train_config(logging={"log_root": str(tmp_path), "experiment_name": "probe"})
+    with RunOutput(cfg, lambda: {}, inferred_task="pretrain", role="trainer") as output:
+        paths = output.paths
+    manifest = json.loads(paths.run_manifest.read_text())
+    assert manifest["project"] == "titaninfra" and manifest["experiment_name"] == "probe"
+    assert manifest["run_id"] == output.identity.run_id and manifest["attempt"] == 1
+    assert manifest["paths"]["metrics"] == str(paths.metrics)
+    assert manifest["paths"]["trackio_dir"] == str(tmp_path / "trackio")
+    assert manifest["paths"]["log_root"] == str(tmp_path)
+    assert not paths.trackio_dir.exists()

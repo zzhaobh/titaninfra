@@ -884,6 +884,10 @@ def _checkpoint_root(config: RLConfig) -> Path:
     (the engine's CheckpointManager folder layout); an absolute path is used
     unchanged.
     """
+    if getattr(config.train, "resume_from", None) and not getattr(config.train.logging, "save_weights", True):
+        from titaninfra.utils.resume import read_only_checkpoint_root
+
+        return Path(read_only_checkpoint_root(config.train.resume_from))
     ckpt_subdir = Path(config.train.ckpt_subdir)
     if ckpt_subdir.is_absolute():
         return ckpt_subdir
@@ -1673,7 +1677,11 @@ def _default_engine_factory(
 
     ckpt_setup = resolve_checkpoint_config(
         resume_from=train_config.resume_from if checkpoint_step is None else None,
-        ckpt_subdir=train_config.ckpt_subdir,
+        save_weights=train_config.logging.save_weights,
+        ckpt_subdir=(
+            str(_checkpoint_root(config)) if train_config.resume_from and not train_config.logging.save_weights
+            else train_config.ckpt_subdir
+        ),
         dump_folder=train_config.dump_folder,
         hf_ckpt_path=hf_ckpt_path,
         task_name=None,
@@ -1743,6 +1751,7 @@ def _default_engine_factory(
         ),
         checkpointer=TitanInfraCheckpointManager.Config(
             folder=ckpt_setup.ckpt_subdir,
+            load_only=not train_config.logging.save_weights,
             interval=train_config.ckpt_interval,
             keep_latest_k=train_config.keep_latest_k,
             initial_load_path=ckpt_setup.initial_load_path,
@@ -2699,9 +2708,15 @@ class TrainerService:
                 metrics["compute/mtp_s"] = time.monotonic() - draft_start
             optimizer_start = time.monotonic()
             probe = self._muon_expert_probe
+            runtime_scope = contextlib.nullcontext()
+            if self._config.diagnostics.inkling2_muon_runtime_probe:
+                from titaninfra.optimizers.muon import observe_muon_ns_runtime
+
+                runtime_scope = observe_muon_ns_runtime()
             with (
                 phase("trainer.optimizer", policy_version=expected_version),
                 probe.observe() if probe is not None else contextlib.nullcontext(),
+                runtime_scope as ns_runtime,
             ):
                 grad_norm_raw = self._engine.optim_step()
             metrics["compute/optimizer_s"] = time.monotonic() - optimizer_start
@@ -2736,6 +2751,10 @@ class TrainerService:
             if batch is not None:
                 await batcher.maybe_release_oldest_batch()
         self._version = self._engine.num_completed_steps
+        if ns_runtime is not None:
+            metrics["diagnostics/muon_ns_runtime"] = json.dumps(
+                {"rank": _trainer_rank(), "version": self._version, **ns_runtime}, sort_keys=True
+            )
         if self._muon_expert_probe is not None:
             metrics.update(self._muon_expert_probe.require_complete())
         if gae_evidence is not None:
@@ -3100,7 +3119,8 @@ class TrainerService:
                 terminated.append(bool(record["terminated"]))
                 rewards.append(float(record["reward"]))
                 digests.append(hashlib.sha256(stream.tobytes()).hexdigest())
-            directory = _checkpoint_root(self._config) / "gae_evidence"
+            train = self._config.train
+            directory = Path(train.dump_folder) / train.ckpt_subdir / "gae_evidence"
             directory.mkdir(parents=True, exist_ok=True)
             path = directory / f"step-{version}-rank-{_trainer_rank()}.npz"
             payload = {
@@ -3223,6 +3243,9 @@ class TrainerService:
         # Monarch's save endpoint accepts only state and optimizer_updated.
         force = payload.pop("_force_checkpoint", False) or force
         logging = self._config.train.logging
+        save_weights = getattr(logging, "save_weights", True)
+        if force and not save_weights:
+            raise TrainerStateError("force_checkpoint conflicts with logging.save_weights=False")
         if logging.run_id is not None and logging.attempt is not None:
             payload["logging_lineage"] = {
                 "run_id": logging.run_id,
@@ -3268,7 +3291,9 @@ class TrainerService:
             raise TrainerStateError("online draft receipt requires online serving")
         step_dir = _checkpoint_root(self._config) / f"step-{policy_version}"
         sidecar = step_dir / _SIDECAR_NAME
-        if optimizer_updated:
+        if not save_weights:
+            durable = False
+        elif optimizer_updated:
             manager = getattr(self._engine, "checkpointer", None)
             due = policy_version % self._config.train.ckpt_interval == 0 or (
                 policy_version == 1 and getattr(manager, "enable_first_step_checkpoint", False)
@@ -3316,7 +3341,9 @@ class TrainerService:
                     raise TrainerStateError("renderer_effort presence changed before an empty checkpoint refresh")
         # An empty update may refresh a legacy sidecar but cannot upgrade
         # its mirror, which only changes when DCP is written.
-        if renderer_effort is not None and (optimizer_updated or on_disk_bound):
+        if renderer_effort is not None and (optimizer_updated or on_disk_bound or (
+            not save_weights and previous_state and _RENDERER_EFFORT_KEY in previous_state
+        )):
             payload[_RENDERER_EFFORT_KEY] = renderer_effort
         else:
             payload.pop(_RENDERER_EFFORT_KEY, None)
@@ -3368,7 +3395,8 @@ class TrainerService:
                     if self._muon_expert_probe is not None:
                         self._muon_expert_probe.readback("before_save", self._version, _trainer_rank())
                     with measure("dcp_save"):
-                        self._engine.save_checkpoint(last_step=False)
+                        if self._engine.save_checkpoint(last_step=False) is not True:
+                            raise TrainerStateError("engine did not confirm the requested checkpoint")
                 finally:
                     if override:
                         manager.interval = interval

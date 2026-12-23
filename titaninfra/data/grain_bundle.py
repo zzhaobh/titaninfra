@@ -1,10 +1,7 @@
 """Local RecordV1 bundle codecs and exclusive directory installation."""
 
-import ctypes
 import json
-import os
 import stat as stat_module
-import sys
 from base64 import b64decode, b64encode
 from dataclasses import dataclass
 from hashlib import sha256
@@ -16,6 +13,7 @@ import pyarrow.parquet as pq
 
 from titaninfra.data.grain_cache import Media
 from titaninfra.data.grain_sources import IndexedSource, _canonical, _stamp
+from titaninfra.utils.atomic_directory import install as install
 
 FORMATS = ("jsonl", "parquet", "lance")
 
@@ -294,17 +292,3 @@ def emit(batches, path, fmt, encoding, schema):
         else:
             lance.write_dataset(pa.RecordBatchReader.from_batches(schema, chunks()), str(path))
     return count
-
-
-def install(stage, dst):
-    libc = ctypes.CDLL(None, use_errno=True)
-    a, b = os.fsencode(stage), os.fsencode(dst)
-    if sys.platform == "linux":
-        status = libc.renameat2(-100, a, -100, b, 1)
-    elif sys.platform == "darwin":
-        status = libc.renamex_np(a, b, 4)
-    else:
-        raise NotImplementedError("exclusive directory rename requires Linux or macOS")
-    if status:
-        code = ctypes.get_errno()
-        raise OSError(code, os.strerror(code), dst)

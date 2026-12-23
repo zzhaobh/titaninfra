@@ -15,7 +15,7 @@ from titaninfra.monitoring.logging import LocalLoggingSink
 
 
 class RunOutput:
-    def __init__(self, train, payload_factory, *, inferred_task, role, hf_ckpt_path=None, rank=None):
+    def __init__(self, train, payload_factory, *, inferred_task, role, hf_ckpt_path=None, rank=None, metrics_rank=0):
         self.identity = resolve_lifecycle(train, inferred_task=inferred_task)
         self.paths = self.identity.paths
         self.rank = int(os.environ.get("RANK", "0")) if rank is None else rank
@@ -23,6 +23,7 @@ class RunOutput:
         self.resource = None
         self.monitor = None
         self.monitor_config = train.logging.resources
+        self.metrics_rank = metrics_rank
         self.metrics_sink = None
         self.native_console = None
         self.stack = ExitStack()
@@ -36,6 +37,25 @@ class RunOutput:
                       "wandb": {"configured_run_id": train.wandb_run_id,
                                 "owner_records": f"workers/*/{role}/*/run.json"},
                       "console_coverage": coverage}
+        if getattr(train.logging, "scheduled", False):
+            from titaninfra.monitoring.schedule import resolve_schedule
+
+            # RLConfig.schedule is the rollout pipeline. Keep its replay payload
+            # and digest intact and expose the complete monitoring policy here.
+            self.state["logging_schedule"] = resolve_schedule(train).model_dump(mode="json")
+        if self.paths.project is not None:
+            if metrics_rank:
+                self.state["console_coverage"] = f"metrics rank {metrics_rank} Python logging only"
+            self.state.update(
+                metrics_rank=metrics_rank,
+                project=self.paths.project,
+                experiment_name=train.logging.experiment_name or self.identity.task,
+                paths={
+                    "log_root": str(self.paths.log_root),
+                    "trackio_dir": str(self.paths.trackio_dir),
+                    **{key: str(path) for key, path in vars(self.paths).items() if isinstance(path, Path)},
+                },
+            )
         worker = self.paths.workers / socket.gethostname() / role / f"{self.rank}-{os.getpid()}"
         self.worker_state = worker / "run.json"
         try:
@@ -70,6 +90,7 @@ class RunOutput:
             self.stack.callback(root.removeHandler, handler)
             if self.rank == 0:
                 self.paths.resolved_config.write_text(json.dumps({**payload, "sha256": digest}, indent=2) + "\n")
+            if self.rank == metrics_rank:
                 self.metrics_sink = self.stack.enter_context(LocalLoggingSink(self.paths, logger=root))
             from titaninfra.monitoring.adapters import open_structured_logging
 

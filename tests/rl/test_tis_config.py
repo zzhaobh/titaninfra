@@ -4,7 +4,7 @@ import pytest
 from pydantic import ValidationError
 
 from tests.rl.actor_critic_fixtures import _config, _gae_algorithm, _model, _ppo_algorithm
-from titaninfra.rl import GRPOConfig, TISConfig
+from titaninfra.rl import DAPOConfig, GRPOConfig, TISConfig
 from titaninfra.rl.services.trainer import _select_engine_base
 
 
@@ -17,6 +17,26 @@ def test_optional_tis():
         assert _config(algorithm=enabled).algorithm.tis == TISConfig(sequence_mask="upper_only")
     with pytest.raises(ValidationError):
         TISConfig().cap = 3
+
+
+@pytest.mark.parametrize("replay_enabled", [False, True], ids=["r3-off", "r3-on"])
+def test_dapo_tis_preserves_explicit_replay_choice(replay_enabled):
+    ppo = _ppo_algorithm()
+    tis = TISConfig(sequence_mask="upper_only")
+    algorithm = DAPOConfig(
+        name="dapo",
+        group_size=ppo.group_size,
+        num_prompts_per_step=ppo.num_prompts_per_step,
+        tis=tis,
+        expert_replay={"enabled": replay_enabled},
+    )
+    cfg = _config(algorithm=algorithm)
+    for recipe in (cfg, type(cfg).model_validate_json(cfg.model_dump_json())):
+        assert isinstance(recipe.algorithm, DAPOConfig)
+        assert recipe.algorithm.tis == tis
+        assert recipe.algorithm.expert_replay.enabled is replay_enabled
+        if replay_enabled:
+            assert recipe.generator.enable_prefix_caching
 
 
 @pytest.mark.parametrize(

@@ -4,6 +4,7 @@ import hashlib
 import os
 import stat
 from pathlib import Path
+from typing import BinaryIO
 
 
 class CheckpointHashError(ValueError):
@@ -15,9 +16,14 @@ def _fingerprint(info: os.stat_result) -> tuple[int, int, int, int, int]:
 
 
 def read_checkpoint_hash(
-    path: Path, *, expected_size: int | None = None, expected_sha256: str | None = None, nonempty: bool = False
+    path: Path,
+    *,
+    expected_size: int | None = None,
+    expected_sha256: str | None = None,
+    nonempty: bool = False,
+    sink: BinaryIO | None = None,
 ) -> tuple[int, str]:
-    """Hash a regular file and reject replacement or modification during the read."""
+    """Hash a stable regular file. Discard any streamed copy if verification fails."""
     digest = hashlib.sha256()
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -31,6 +37,8 @@ def read_checkpoint_hash(
                 raise CheckpointHashError(f"checkpoint file {path} has a size mismatch")
             while chunk := stream.read(1024 * 1024):
                 digest.update(chunk)
+                if sink is not None and sink.write(chunk) != len(chunk):
+                    raise CheckpointHashError(f"short write while copying checkpoint file {path}")
             signature = _fingerprint(info)
             if signature != _fingerprint(os.fstat(stream.fileno())) or signature != _fingerprint(path.lstat()):
                 raise CheckpointHashError(f"checkpoint file {path} changed while being read")

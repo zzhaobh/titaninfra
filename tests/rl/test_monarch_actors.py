@@ -2217,3 +2217,28 @@ def test_one_global_worker_shares_generation_capacity_across_replicas():
     pool = factory.received_generator._pool
     assert pool.num_generators == 3
     assert pool._max_inflight == 7 and pool._replica_limit == 3
+
+
+@pytest.mark.parametrize("saved", [True, False])
+def test_checkpoint_receipt_survives_actor_and_rank_consensus(saved):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from titaninfra.rl.runtime.monarch import _TrainerServiceAdapter
+
+    service = _FakeTrainerService()
+    service.save_checkpoint = AsyncMock(return_value=saved)
+    actor = TrainerActor(service)
+    state = {"policy_version": 2}
+    receipt = _run(_call(actor, "save_checkpoint", state, optimizer_updated=True))
+    assert receipt is saved
+    call = AsyncMock(return_value={0: receipt, 1: receipt})
+    adapter = _TrainerServiceAdapter(SimpleNamespace(save_checkpoint=SimpleNamespace(call=call)))
+    assert _run(adapter.save_checkpoint(state, optimizer_updated=True)) is saved
+    for ranks in ({}, {0: saved, 1: not saved}, {0: saved, 1: None}, {0: int(saved)}):
+        call.return_value = ranks
+        with pytest.raises(RuntimeError, match="checkpoint"):
+            _run(adapter.save_checkpoint(state, optimizer_updated=True))
+    service.save_checkpoint.side_effect = RuntimeError("save failed")
+    with pytest.raises(RuntimeError, match="save failed"):
+        _run(_call(actor, "save_checkpoint", state, optimizer_updated=True))

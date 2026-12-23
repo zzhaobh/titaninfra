@@ -169,7 +169,7 @@ class RLResult:
     """
 
     stage: str
-    ckpt_dir: str
+    ckpt_dir: str | None
     steps: int
     model_name: str
     run_dir: str
@@ -1048,6 +1048,10 @@ def _step_record(
         "training_metrics": getattr(result, "training_metrics", None),
         "weight_ulp_metrics": getattr(result, "weight_ulp_metrics", None),
     }
+    for key in ("trained_version", "published_version", "checkpoint_saved"):
+        value = getattr(result, key, None)
+        if value is not None:
+            record[key] = value
     if result.phase_seconds is not None:
         record["phase_seconds"] = result.phase_seconds
     if result.policy_age is not None:
@@ -1608,7 +1612,13 @@ class RLTrainer:
                     raise RuntimeError(f"RL step {index + 1}: {error_text}")
 
             def checkpoint_options() -> dict[str, bool]:
-                if initial_version + updates + 1 == train.steps and train.steps % train.ckpt_interval:
+                schedule = getattr(train.logging, "checkpoint", None)
+                if (
+                    train.logging.save_weights
+                    and (schedule is None or schedule.save_last)
+                    and initial_version + updates + 1 == train.steps
+                    and train.steps % train.ckpt_interval
+                ):
                     return {"force_checkpoint": True}
                 return {}
 
@@ -2025,7 +2035,7 @@ class RLTrainer:
             )
             return RLResult(
                 stage="rl",
-                ckpt_dir=train.ckpt_subdir,
+                ckpt_dir=train.ckpt_subdir if train.logging.save_weights else None,
                 steps=updates,
                 model_name=config.model.name,
                 run_dir=str(run_dir),
@@ -2154,6 +2164,19 @@ def _write_manifest(
         "failures": list(failures),
         "step_results": list(step_records),
     }
+    if not config.train.logging.save_weights or any(
+        "trained_version" in row or "checkpoint_saved" in row for row in step_records
+    ):
+        manifest["save_weights"] = config.train.logging.save_weights
+        for key in ("trained_version", "published_version"):
+            manifest[key] = next(
+                (row[key] for row in reversed(step_records) if key in row),
+                initial_policy_version or None,
+            )
+        manifest["last_durable_checkpoint"] = next(
+            (row["committed_version"] for row in reversed(step_records) if row.get("checkpoint_saved") is True),
+            initial_policy_version or None,
+        )
     if interrupted is not None:
         manifest["interrupted"] = interrupted
     if evaluation_records is not None:

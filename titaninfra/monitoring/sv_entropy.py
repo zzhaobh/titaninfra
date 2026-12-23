@@ -16,11 +16,18 @@ Design constraints:
 Reference: Su Jianlin blog (kexue.fm/archives/10592).
 """
 
+import hashlib
 import logging
 import math
 import re
+from collections import deque
+from concurrent.futures import Future
+from dataclasses import dataclass, replace
+from queue import Empty, Queue
+from threading import Thread
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 
 logger = logging.getLogger(__name__)
@@ -47,6 +54,38 @@ def _compute_sv_entropy(weight_cpu: torch.Tensor) -> float:
     return entropy / max_entropy
 
 
+@dataclass(frozen=True)
+class SVEntropyResult:
+    attempt: int
+    step: int
+    scalars: dict[str, float]
+    lag: int = 0
+    error: str | None = None
+
+
+def _evaluate(attempt, step, matrices, result):
+    try:
+        scalars = {}
+        for kind, group in matrices:
+            scalars.update(SVEntropyPlugin._collect_group(group, kind))
+        output = SVEntropyResult(attempt, step, scalars)
+    except Exception as exc:
+        # A traceback would retain all of the snapshot tensors.
+        output = SVEntropyResult(attempt, step, {}, error=f"{type(exc).__name__}: {exc}")
+    matrices.clear()
+    result.set_result(output)
+
+
+def _consume(jobs):
+    # Never hand the worker a trainer, live parameter, or distributed tensor.
+    while True:
+        job = jobs.get()
+        if job is None:
+            return
+        _evaluate(*job)
+        del job
+
+
 class SVEntropyPlugin:
     """MetricsPlugin for singular value entropy monitoring.
 
@@ -60,7 +99,17 @@ class SVEntropyPlugin:
         interval: int = 100,
         max_layers: int = 4,
         min_ndim_size: int = 4096,
+        *,
+        offset: int = 0,
+        asynchronous: bool = False,
+        max_pending: int = 1,
+        max_snapshot_bytes: int = 256 << 20,
+        on_busy: str = "skip",
     ):
+        if interval < 1 or not 0 <= offset < interval or max_layers < 1:
+            raise ValueError("Invalid SV entropy schedule")
+        if max_pending < 1 or max_snapshot_bytes < 1 or on_busy != "skip":
+            raise ValueError("Invalid SV entropy queue policy")
         candidates: list[tuple[str, nn.Parameter]] = []
         router_candidates: list[tuple[str, nn.Parameter]] = []
         for model in model_parts:
@@ -82,6 +131,32 @@ class SVEntropyPlugin:
         self._router_params = self._subsample(router_candidates, max_layers)
 
         self._interval = interval
+        self._offset = offset
+        self._asynchronous = asynchronous
+        self._max_pending = max_pending
+        self._max_bytes = max_snapshot_bytes
+        self._groups = (("layer", self._params), ("router_layer", self._router_params))
+        tensors = [
+            (kind, n, tuple(p.shape), str(p.dtype), p.numel() * p.element_size())
+            for kind, group in self._groups
+            for n, p in group
+        ]
+        self._snapshot_bytes = sum(row[-1] for row in tensors)
+        self._signature = int.from_bytes(hashlib.blake2b(repr(tensors).encode(), digest_size=7).digest(), "big")
+        self._pending = deque()
+        self._worker = None
+        self._jobs = Queue(maxsize=max_pending + 1) if asynchronous else None
+        self._closed = False
+        self._stats = dict(
+            submitted=0,
+            completed=0,
+            failed=0,
+            skipped_busy=0,
+            skipped_bytes=0,
+            skipped_save=0,
+            timed_out=0,
+            peak_snapshot_bytes=0,
+        )
 
         if self._params:
             names = [n for n, _ in self._params]
@@ -91,9 +166,7 @@ class SVEntropyPlugin:
             logger.info(f"SVEntropyPlugin: monitoring {len(self._router_params)} router layers: {rnames}")
 
     @staticmethod
-    def _subsample(
-        candidates: list[tuple[str, nn.Parameter]], max_layers: int
-    ) -> list[tuple[str, nn.Parameter]]:
+    def _subsample(candidates: list[tuple[str, nn.Parameter]], max_layers: int) -> list[tuple[str, nn.Parameter]]:
         """Evenly subsample at most ``max_layers`` entries from candidates."""
         if len(candidates) > max_layers:
             step_size = len(candidates) / max_layers
@@ -101,20 +174,109 @@ class SVEntropyPlugin:
             return [candidates[i] for i in indices]
         return candidates
 
-    def collect(self, step: int, trainer) -> dict:
-        if step % self._interval != 0:
-            return {}
-        if not self._params and not self._router_params:
-            return {}
+    @property
+    def stats(self) -> dict[str, int]:
+        return {**self._stats, "pending": len(self._pending)}
 
+    def due(self, step: int) -> bool:
+        return step > 0 and step % self._interval == self._offset
+
+    def _admit(self, attempt: int, step: int, saving: bool) -> bool:
+        # One training-thread producer owns reservations until poll consumes the result.
+        size = (len(self._pending) + 1) * self._snapshot_bytes
+        reason = 3 if saving else 2 if len(self._pending) >= self._max_pending else 1 if size > self._max_bytes else 0
+        if dist.is_initialized() and dist.get_world_size() > 1:
+            # All ranks call sample, including those with no local candidates. Check
+            # order and source before the first DTensor gather, even on a busy rank.
+            device = torch.device("cuda", torch.cuda.current_device()) if dist.get_backend() == "nccl" else "cpu"
+            sig = self._signature
+            vote = torch.tensor([sig, -sig, attempt, -attempt, step, -step, reason], device=device, dtype=torch.int64)
+            dist.all_reduce(vote, op=dist.ReduceOp.MAX)
+            high, low, a, b, u, v, reason = vote.tolist()
+            if high != -low or a != -b or u != -v:
+                raise RuntimeError("SV entropy requires identical ordered samples, attempt and update on all ranks")
+        if reason:
+            self._stats[("", "skipped_bytes", "skipped_busy", "skipped_save")[reason]] += 1
+            return False
+        return bool(self._snapshot_bytes)
+
+    def sample(self, step: int, *, attempt: int, saving: bool = False) -> bool:
+        """After a successful update, reserve before copying. Poll on the same thread."""
+        if self._closed:
+            raise RuntimeError("SV entropy sampler is closed")
+        if not self.due(step) or not self._admit(attempt, step, saving):
+            return False
+        result = Future()
+        self._pending.append((attempt, step, result))
+        self._stats["submitted"] += 1
+        self._stats["peak_snapshot_bytes"] = max(
+            self._stats["peak_snapshot_bytes"], len(self._pending) * self._snapshot_bytes
+        )
+        try:
+            matrices = [
+                (kind, [(name, _materialize_full_cpu(p, copy=True)) for name, p in group])
+                for kind, group in self._groups
+            ]
+            if self._asynchronous:
+                if self._worker is None:
+                    worker = Thread(target=_consume, args=(self._jobs,), name="sv-entropy", daemon=True)
+                    worker.start()
+                    self._worker = worker
+                self._jobs.put_nowait((attempt, step, matrices, result))
+            else:
+                _evaluate(attempt, step, matrices, result)
+        except Exception as exc:
+            result.set_result(SVEntropyResult(attempt, step, {}, error=f"{type(exc).__name__}: {exc}"))
+            # A collective failure cannot safely be handled as a local optional skip.
+            if dist.is_initialized() and dist.get_world_size() > 1:
+                raise
+        return True
+
+    def poll(self, step: int) -> list[SVEntropyResult]:
+        ready = []
+        while self._pending and self._pending[0][2].done():
+            _, source, future = self._pending.popleft()
+            result = future.result()
+            self._stats["failed" if result.error else "completed"] += 1
+            ready.append(replace(result, lag=step - source))
+        return ready
+
+    def close(self, step: int, *, timeout_seconds: float = 5.0) -> list[SVEntropyResult]:
+        """Bound shutdown. A running CPU SVD cannot be interrupted, so account for it once."""
+        if self._closed:
+            return []
+        self._closed = True
+        if self._worker is not None:
+            self._jobs.put_nowait(None)
+            self._worker.join(timeout_seconds)
+            if self._worker.is_alive():
+                # Drop queued snapshots immediately and leave only a stop signal.
+                try:
+                    while True:
+                        self._jobs.get_nowait()
+                except Empty:
+                    self._jobs.put_nowait(None)
+        results = self.poll(step)
+        while self._pending:
+            attempt, source, _ = self._pending.popleft()
+            self._stats["timed_out"] += 1
+            results.append(SVEntropyResult(attempt, source, {}, lag=step - source, error="SV entropy close timed out"))
+        return results
+
+    def collect(self, step: int, trainer) -> dict:
+        """Legacy scalar callback, intentionally synchronous and independent of sample()."""
+        if step % self._interval != self._offset:
+            return {}
         entropies = {}
-        entropies.update(self._collect_group(self._params, "layer"))
-        entropies.update(self._collect_group(self._router_params, "router_layer"))
+        for kind, group in self._groups:
+            matrices = ((name, _materialize_full_cpu(p)) for name, p in group)
+            if group:
+                entropies.update(self._collect_group(matrices, kind))
         return entropies
 
+    @staticmethod
     def _collect_group(
-        self,
-        params: list[tuple[str, nn.Parameter]],
+        params,
         label_kind: str,
     ) -> dict:
         """Compute SV-entropy for one param group + its mean/min/max aggregates.
@@ -129,8 +291,7 @@ class SVEntropyPlugin:
 
         out = {}
         for i, (name, param) in enumerate(params):
-            weight_cpu = _materialize_full_cpu(param)
-            h = _compute_sv_entropy(weight_cpu)
+            h = _compute_sv_entropy(param)
             # Use the real layer number from the parameter name rather than the
             # sampling index, which can point to a different transformer layer.
             m = re.search(r"\.?layers\.(\d+)\.", name)
@@ -145,7 +306,7 @@ class SVEntropyPlugin:
         return out
 
 
-def _materialize_full_cpu(param: torch.Tensor) -> torch.Tensor:
+def _materialize_full_cpu(param: torch.Tensor, *, copy: bool = False) -> torch.Tensor:
     """Move param to CPU as a full local tensor.
 
     In FSDP2 setups, ``param`` is a ``DTensor`` whose local shard contains
@@ -159,8 +320,8 @@ def _materialize_full_cpu(param: torch.Tensor) -> torch.Tensor:
     for a 2048×2048 weight) — negligible vs. total model footprint, and
     released as soon as ``.cpu()`` returns.
 
-    For plain tensors (e.g. unit tests on a single-device model), this is
-    a no-op aside from ``.detach().cpu()``.
+    A queued CPU snapshot must own storage even when the source already lives
+    on CPU. Device copies finish on the producer before the next update.
     """
     detached = param.detach()
     try:
@@ -170,4 +331,4 @@ def _materialize_full_cpu(param: torch.Tensor) -> torch.Tensor:
 
     if DTensor is not None and isinstance(detached, DTensor):
         detached = detached.full_tensor()
-    return detached.cpu()
+    return detached.to(device="cpu", copy=True, memory_format=torch.contiguous_format) if copy else detached.cpu()

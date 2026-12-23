@@ -111,6 +111,7 @@ class RLMetricsExporter:
         self._run_id = run_id
         self._attempt = attempt
         self._closed = False
+        self._report_interval = 1
         self.resource_reader = None
         self.next_resource_drain = 0.0
 
@@ -171,7 +172,7 @@ class RLMetricsExporter:
         state_value = state.value if isinstance(state, RunState) else str(state)
         committed_version = result.committed_version
         optimizer_updated = bool(result.optimizer_updated)
-        durable = state is RunState.COMMITTED and optimizer_updated
+        updated = state is RunState.COMMITTED and optimizer_updated
         rollout_metrics = getattr(result, "rollout_metrics", None)
         training_metrics = getattr(result, "training_metrics", None)
         groups = getattr(result, "rollout_groups", None)
@@ -194,8 +195,10 @@ class RLMetricsExporter:
             "rollout_metrics": rollout_metrics,
             "training_metrics": training_metrics,
         }
-        if durable:
-            # The durable training commit axis is present only when the
+        if getattr(result, "checkpoint_saved", None) is not None:
+            event["checkpoint_saved"] = result.checkpoint_saved
+        if updated:
+            # The training commit axis is present only when the
             # optimizer update really committed; empty/failed steps never
             # fabricate it.
             event["trainer/step"] = committed_version
@@ -210,7 +213,7 @@ class RLMetricsExporter:
             event["status_counts"] = counts
         train_scalars = {}
         try:
-            if durable and training_metrics is not None:
+            if updated and training_metrics is not None:
                 train_scalars = projection.train_scalars(training_metrics)
                 if "mtp/loss" in train_scalars:
                     event["mtp/loss"] = train_scalars["mtp/loss"]
@@ -234,7 +237,7 @@ class RLMetricsExporter:
             )
         if serial_scalars:
             self._log(serial_scalars, serial)
-        if train_scalars:
+        if train_scalars and committed_version % self._report_interval == 0:
             self._log(train_scalars, committed_version)
 
     def export_evaluation(self, record) -> None:
@@ -306,10 +309,14 @@ def build_rl_metrics_exporter(config, output) -> RLMetricsExporter:
     A setup failure closes any partially built logger and raises before the
     runtime is provisioned.
     """
+    from titaninfra.monitoring.experiment import TrackioProjection, selected_hparams, trackio_enabled
     from titaninfra.utils.wandb import save_wandb_run_id, setup_wandb_env
 
     train = config.train
     paths = output.paths
+    archived = getattr(paths, "project", None) is not None
+    hparams = selected_hparams(config.model, train, rl=config) if archived else None
+    queue_config = getattr(getattr(config, "diagnostics", None), "metric_queue", None)
     loggers = []
     stack = ExitStack()
     try:
@@ -326,9 +333,12 @@ def build_rl_metrics_exporter(config, output) -> RLMetricsExporter:
                 is_resume=bool(train.resume_from),
                 resume_folders=output.resume_folders,
             )
-            wandb_logger = RLRunWandBConfig(output_dir=str(paths.attempt_root)).build(
+            wandb_logger = RLRunWandBConfig(
+                output_dir=str(paths.attempt_root),
+                display_name=(train.wandb_run_name or output.identity.run_id) if archived else None,
+            ).build(
                 log_dir=str(paths.attempt_root),
-                config_dict=config.model_dump(mode="json"),
+                config_dict=hparams if archived else config.model_dump(mode="json"),
                 tag=None,
             )
             stack.callback(wandb_logger.close)
@@ -339,6 +349,10 @@ def build_rl_metrics_exporter(config, output) -> RLMetricsExporter:
                 mode=train.wandb_mode,
                 effective_run_id=run.id if run is not None else None,
             )
+        trackio = None
+        if trackio_enabled(train):
+            trackio = TrackioProjection(output, hparams, queue_config, rl=True)
+            stack.callback(trackio.close)
         output.state["wandb"].update(wandb_state)
         train.logging.run_id = output.identity.run_id
         train.logging.attempt = output.identity.attempt
@@ -358,6 +372,20 @@ def build_rl_metrics_exporter(config, output) -> RLMetricsExporter:
                 pass
         raise
     identity = output.identity
+    metrics = getattr(train.logging, "metrics", None)
+    if (archived or metrics is not None) and queue_config is None:
+        from titaninfra.config.diagnostics import MetricQueueConfig
+
+        queue_config = MetricQueueConfig()
+    if queue_config is not None:
+        from titaninfra.rl.diagnostics.metric_queue import QueuedLogger
+
+        flush = metrics.flush_interval_seconds if metrics is not None else (5.0 if archived else None)
+        loggers = [
+            QueuedLogger(metric_logger, queue_config, flush_interval_seconds=flush) for metric_logger in loggers
+        ]
+    if trackio is not None:
+        loggers.append(trackio)
     exporter = RLMetricsExporter(
         sink=output.metrics_sink,
         loggers=loggers,
@@ -367,6 +395,8 @@ def build_rl_metrics_exporter(config, output) -> RLMetricsExporter:
     )
     from titaninfra.monitoring.resources import ResourceEventReader
 
+    if getattr(train.logging, "metrics", None) is not None:
+        exporter._report_interval = train.log_interval
     exporter.resource_reader = ResourceEventReader(paths.resources)
 
     def finish_resources():

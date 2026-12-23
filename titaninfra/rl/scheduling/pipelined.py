@@ -210,7 +210,7 @@ class PipelineCommit:
     ``result`` is the inherited transaction's terminal record — on success
     already COMMITTED at the new version, with the DCP save still in flight —
     carrying the consumption-time ``policy_age`` computed before the trainer
-    ran. ``pre_commit_version`` is the last durable version before this
+    ran. ``pre_commit_version`` is the previous in-memory version before this
     commit; a failed deferred save is reconstructed as FAILED at exactly this
     version. ``save_started_ns`` is the monotonic timestamp at which the
     deferred save task was scheduled, or ``None`` when no save was deferred
@@ -633,12 +633,13 @@ class PipelinedController(SyncController):
                 probe=None,
             )
         self._clear_pending_save()
-        seconds = (pending.task.result() - pending.save_started_ns) / 1e9
+        finished_ns, saved = pending.task.result()
+        seconds = (finished_ns - pending.save_started_ns) / 1e9
         phases = commit.result.phase_seconds
         if phases is not None:
             phases["total_step"] += seconds - phases["checkpoint"]
             phases["checkpoint"] = seconds
-        return commit.result
+        return commit.result if saved is None else replace(commit.result, checkpoint_saved=saved)
 
     async def aclose(self, timeout_seconds: float) -> None:
         """Bounded teardown: no prepared task, commit, save or lease survives.
@@ -740,7 +741,9 @@ class PipelinedController(SyncController):
     # Persistence seam and internal helpers
     # ------------------------------------------------------------------
 
-    async def _persist_barrier(self, state: Mapping[str, Any], *, optimizer_updated: bool, force: bool = False) -> None:
+    async def _persist_barrier(
+        self, state: Mapping[str, Any], *, optimizer_updated: bool, force: bool = False
+    ) -> bool | None:
         """Defer only real optimizer-update persistence; vacuous stays inline.
 
         ``state`` is the complete commit-time snapshot synchronously built by
@@ -756,8 +759,7 @@ class PipelinedController(SyncController):
                 "pipelined controller is closed; refusing to schedule a new checkpoint save"
             )
         if not optimizer_updated:
-            await super()._persist_barrier(state, optimizer_updated=optimizer_updated)
-            return
+            return await super()._persist_barrier(state, optimizer_updated=optimizer_updated)
         if self._pending_save is not None:
             raise RuntimeError(
                 "a deferred checkpoint save is already in flight; "
@@ -776,11 +778,11 @@ class PipelinedController(SyncController):
 
     async def _persist_deferred(
         self, state: Mapping[str, Any], *, batch_serial: int, version: int, force: bool
-    ) -> int:
-        await super()._persist_barrier(state, optimizer_updated=True, force=force)
+    ) -> tuple[int, bool | None]:
+        saved = await super()._persist_barrier(state, optimizer_updated=True, force=force)
         finished_ns = time.monotonic_ns()
         _log_event("save_done", batch=batch_serial, version=version, ts_ns=finished_ns)
-        return finished_ns
+        return finished_ns, saved
 
     async def _train_admitted(self, admitted: Sequence[RolloutGroup]) -> tuple[int, dict[str, Any] | None]:
         """Inherited trainer seam: train timing plus the age-1 lookahead window.

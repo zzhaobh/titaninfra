@@ -21,6 +21,7 @@ import torch
 import torch.distributed.checkpoint as dcp
 
 from titaninfra.data.grain_packing import digest
+from titaninfra.profiling import grain_nsys
 from titaninfra.recipes.action.assets import MANIFEST, copy_override, read_override
 from titaninfra.utils.checkpoint_hash import _fingerprint, read_checkpoint_hash
 
@@ -1365,6 +1366,7 @@ class Transaction:
                 selection.hf,
                 selection.model_only,
                 selection.source,
+                getattr(m, "load_only", False),
             )
         )
         if selection.path and self.vocab_override != saved:
@@ -1568,11 +1570,14 @@ class Transaction:
 
     def save(self, curr_step, last_step=False):
         m = self.manager
-        t = self.trainer
         g = self.group
-        if not g.agree(lambda: m._should_save(curr_step, last_step)):
+        if getattr(m, "load_only", False) or not g.agree(lambda: m._should_save(curr_step, last_step)):
             return False
+        with grain_nsys.phase("save"):
+            return self._save_committed_step(curr_step)
 
+    def _save_committed_step(self, curr_step):
+        m, t, g = self.manager, self.trainer, self.group
         loader = t.dataloader.main if isinstance(t.dataloader, GrainPhases) else t.dataloader
 
         def physical_mesh():
@@ -1629,7 +1634,8 @@ class Transaction:
 
         def write(tmp):
             started = time.perf_counter()
-            dcp.save(states, checkpoint_id=tmp)
+            with grain_nsys.phase("dcp_write"):
+                dcp.save(states, checkpoint_id=tmp)
 
             def seal():
                 logging.getLogger(__name__).info(
@@ -1638,7 +1644,8 @@ class Transaction:
                 (tmp / "steps.jsonl").write_bytes(history)
                 copy_override(self.assets, tmp, self.vocab_override)
                 require(header(tmp)[1] == info)
-                _write_ready(tmp, hash_workers=self.selection.hash_workers)
+                with grain_nsys.phase("dcp_seal"):
+                    _write_ready(tmp, hash_workers=self.selection.hash_workers)
 
                 return verify(tmp)
 

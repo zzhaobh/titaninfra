@@ -185,7 +185,8 @@ class RunWandBLogger(WandBLogger):
         os.makedirs(log_dir, exist_ok=True)
         tags = [item.strip() for item in os.getenv('WANDB_RUN_TAGS', '').split(',') if item.strip()] or None
         wandb.init(entity=os.getenv('WANDB_TEAM'), project=os.getenv('WANDB_PROJECT', 'torchtitan'),
-                   name=os.getenv('WANDB_RUN_NAME'), id=os.getenv('WANDB_RUN_ID'), notes=os.getenv('WANDB_RUN_NOTES'),
+                   name=getattr(config, "display_name", None) or os.getenv('WANDB_RUN_NAME'),
+                   id=os.getenv('WANDB_RUN_ID'), notes=os.getenv('WANDB_RUN_NOTES'),
                    tags=tags, group=os.getenv('WANDB_RUN_GROUP'), job_type=os.getenv('WANDB_RUN_JOB_TYPE'),
                    resume_from=os.getenv('WANDB_RESUME_FROM'), fork_from=os.getenv('WANDB_FORK_FROM'),
                    dir=log_dir, config=config_dict)
@@ -211,6 +212,10 @@ class RunWandBLogger(WandBLogger):
 @dataclass(kw_only=True, slots=True)
 class RunWandBConfig(WandBLogger.Config):
     output_dir: str
+    selected_config: dict | None = None
+    display_name: str | None = None
 
     def build(self, *, log_dir: str, **kwargs):
+        if self.selected_config is not None:
+            kwargs["config_dict"] = self.selected_config
         return RunWandBLogger(self, log_dir=_output_directory(self.output_dir), **kwargs)

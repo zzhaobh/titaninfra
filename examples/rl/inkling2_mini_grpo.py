@@ -226,6 +226,7 @@ def build_mtp_config(
     ep: int | None = None,
     max_num_documents: int | None = None,
     rollout_draft: Literal["factory", "online"] | None = None,
+    sleep_level: Literal[1, 2] = 1,
     dspark_verify_cap: int | None = None,
     single_decode_split: bool = False,
     inkling2_warm_target_pair_sha256: str | None = None,
@@ -286,6 +287,11 @@ def build_mtp_config(
         freeze_router=freeze_router,
     ).model_dump()
     data["generator"]["inkling2_dspark"] = rollout_draft
+    data["generator"]["sleep_level"] = sleep_level
+    if sleep_level == 2:
+        if rollout_draft != "factory":
+            raise ValueError("level-2 sleep requires the factory rollout draft")
+        data["generator"]["sleep_preserve_parameter_names"] = ["visual.*", "draft.*"]
     data["generator"]["inkling2_single_decode_split"] = single_decode_split
     if dspark_verify_cap is not None:
         data["generator"]["inkling2_dspark_verify_cap"] = dspark_verify_cap

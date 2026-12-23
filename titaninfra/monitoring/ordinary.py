@@ -33,14 +33,36 @@ class GrainThroughput:
         pass
 
 
+def _metrics_rank(model, train):
+    if train.logging.archive_project is None or getattr(model, "pp", 1) == 1:
+        return 0
+    import os
+    from types import SimpleNamespace
+
+    from torchtitan.observability.metrics import _get_metrics_rank
+
+    # The launcher has already resolved world size, but the trainer has
+    # not constructed its process groups when the journal is claimed.
+    world = int(os.environ["WORLD_SIZE"])
+    if world < model.pp or world % model.pp:
+        raise ValueError("world size must be divisible by pipeline stages")
+    return _get_metrics_rank(
+        parallelism_context=SimpleNamespace(pp_enabled=True, world_size=world, pp=model.pp),
+        pp_schedule=model.pipeline_parallel_schedule,
+    )
+
+
 class OrdinaryRunOutput(RunOutput):
     def __init__(self, model, train, streams, *, stage, hf_ckpt_path, task_name):
+        self._train = train
+        self._model = model
+        self._logs_only = not train.logging.save_weights
         self.system_exporter = None
         super().__init__(train, lambda: {
             "model": model.model_dump(mode="json"), "train": train.model_dump(mode="json"),
             "streams": [stream.model_dump(mode="json") for stream in streams],
             "hf_ckpt_path": hf_ckpt_path, "task_name": task_name,
-        }, inferred_task=stage, role="trainer", hf_ckpt_path=hf_ckpt_path)
+        }, inferred_task=stage, role="trainer", hf_ckpt_path=hf_ckpt_path, metrics_rank=_metrics_rank(model, train))
 
     @property
     def trainer(self):
@@ -63,6 +85,8 @@ class OrdinaryRunOutput(RunOutput):
 
         processor = self.trainer.metrics_processor
         exporters = [exporter for exporter in processor.loggers if isinstance(exporter, WandBLogger)]
+        if getattr(self, "_archive_wandb", None) is not None:
+            exporters.append(self._archive_wandb)
         if not exporters:
             return
         if len(exporters) != 1:
@@ -81,6 +105,9 @@ class OrdinaryRunOutput(RunOutput):
     def observe_checkpoint(self, event):
         from titaninfra.monitoring.evidence import CheckpointEvidence
 
+        if self._logs_only and event.operation == "load" and event.stage == "returned":
+            step = self.trainer.engine.num_completed_steps
+            self.state["last_durable_checkpoint"] = step if event.result and step > 0 else None
         if not hasattr(self, 'checkpoint_evidence'):
             self.checkpoint_evidence = CheckpointEvidence(self)
             self.stack.callback(self.checkpoint_evidence.deactivate)
@@ -98,8 +125,8 @@ class OrdinaryRunOutput(RunOutput):
             self.checkpoint_evidence.record_failure('structured_observer')
             raise
 
-    def connect_metrics(self):
-        if self.rank != 0 or self.system_exporter is not None:
+    def connect_metrics(self, effective_train=None):
+        if self.rank != getattr(self, "metrics_rank", 0) or self.system_exporter is not None:
             return
         from titaninfra.monitoring.mtp_builtin import BuiltinMTPMetrics
         from titaninfra.monitoring.mtp_loss import MTPJournal
@@ -110,6 +137,39 @@ class OrdinaryRunOutput(RunOutput):
         owners = [item for item in processor.loggers if hasattr(item, 'log_system')]
         if len(owners) > 1:
             raise ValueError('ordinary system metrics require one W&B owner')
+
+        train = effective_train if effective_train is not None else getattr(self, "_train", None)
+        archived = getattr(self.paths, "project", None) is not None
+        metrics = getattr(getattr(train, "logging", None), "metrics", None)
+        if metrics is not None or archived:
+            from torchtitan.observability.metrics import TensorBoardLogger
+
+            from titaninfra.config.diagnostics import MetricQueueConfig
+            from titaninfra.rl.diagnostics.metric_queue import QueuedLogger
+
+            for i, item in enumerate(processor.loggers):
+                if isinstance(item, TensorBoardLogger):
+                    processor.loggers[i] = QueuedLogger(
+                        item, MetricQueueConfig(),
+                        flush_interval_seconds=metrics.flush_interval_seconds if metrics else 5.0,
+                    )
+        if archived:
+            from titaninfra.monitoring.experiment import OrdinaryProjection, selected_hparams, trackio_enabled
+
+            if train.enable_wandb and not owners:
+                raise RuntimeError("archive metrics owner is missing its W&B logger")
+            hparams = selected_hparams(self._model, train)
+            self._archive_wandb = owners[0] if owners else None
+            if owners:
+                processor.loggers.remove(owners[0])
+            projection = OrdinaryProjection(self, hparams, self._archive_wandb, trackio_enabled(train))
+            self.stack.callback(projection.finish)
+            # The built-in MTP adapter must finish its projection before any archive copy.
+            position = next((i for i, item in enumerate(processor.loggers)
+                             if not isinstance(item, BuiltinMTPMetrics)), len(processor.loggers))
+            processor.loggers.insert(position, projection)
+            owners = [projection]
+            self.persist()
 
         class BorrowedSystemLogger:
             def log(self, metrics, step):
@@ -138,6 +198,10 @@ class OrdinaryRunOutput(RunOutput):
 
     def __exit__(self, exc_type, exc, tb):
         primary = exc
+        if self._logs_only and self.trainer is not None:
+            self.state["save_weights"] = False
+            self.state["latest_effective_update"] = self.trainer.engine.num_completed_steps
+            self.state.setdefault("last_durable_checkpoint", None)
         try:
             if self.system_exporter is not None:
                 if self.monitor is not None:

@@ -704,8 +704,8 @@ class TrainerActor(Actor):
 
     @concurrent_endpoint
     @_worker_call
-    async def save_checkpoint(self, state: Any, *, optimizer_updated: bool) -> None:
-        await self._service.save_checkpoint(state, optimizer_updated=optimizer_updated)
+    async def save_checkpoint(self, state: Any, *, optimizer_updated: bool) -> bool:
+        return await self._service.save_checkpoint(state, optimizer_updated=optimizer_updated)
 
     @concurrent_endpoint
     @_worker_call

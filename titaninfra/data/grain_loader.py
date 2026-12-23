@@ -852,7 +852,7 @@ class GrainLoader(BaseDataLoader):
             if payload is None:
                 self.batches.append(TokenizedTrainingMicrobatch(**tree_unflatten(leaves, spec)))
 
-    def prepare_step(self):
+    def prepare_step(self, *, reserve_batch: Callable[[int], None] | None = None):
         g = self.group
         self._transition("prepare")
         if self.closed:
@@ -870,6 +870,8 @@ class GrainLoader(BaseDataLoader):
             nonlocal payload
             if g.rank != owner:
                 return None
+            if reserve_batch is not None:
+                reserve_batch(len(grid[self.dp_rank]))
             report = self._local(plan, refs, grid)
             if self.cp_group is not None:
                 payload = self._cp_payload()

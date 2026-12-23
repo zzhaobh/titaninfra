@@ -19,6 +19,7 @@ import numpy as np
 import pytest
 from pydantic import ValidationError
 
+from tests.rl.vllm_response_support import _config, _FakeTransport, _tokens_response
 from titaninfra.rl import ExpertReplayConfig
 from titaninfra.rl.backends.vllm.client import VLLMGenerateClient
 from titaninfra.rl.backends.vllm.config import VLLMConfig
@@ -32,48 +33,11 @@ from titaninfra.rl.backends.vllm.errors import (
 )
 
 
-def _config(**overrides):
-    kwargs = dict(base_url="http://127.0.0.1:23931")
-    kwargs.update(overrides)
-    return VLLMConfig(**kwargs)
-
-
 def _routed_experts_payload(rows=4, dtype=np.uint8, layers=27, top_k=6, value=3):
     array = np.full((rows, layers, top_k), value, dtype=dtype)
     buffer = io.BytesIO()
     np.save(buffer, array)
     return base64.b64encode(buffer.getvalue()).decode("ascii")
-
-
-def _tokens_response(
-    token_ids=(11, 12),
-    logprobs=(-0.1, -0.2),
-    finish_reason="stop",
-    request_id="req-1",
-    weight_versions=None,
-    output_mode="tokens",
-    stop_reason=None,
-):
-    content = [
-        {
-            "token_id": token_ids[i] if i < len(token_ids) else -1,
-            "logprob": lp,
-            "rank": 1,
-            "top_logprobs": [],
-        }
-        for i, lp in enumerate(logprobs)
-    ]
-    choice = {
-        "index": 0,
-        "finish_reason": finish_reason,
-        "stop_reason": stop_reason,
-        "token_ids": list(token_ids),
-        "logprobs": {"content": content},
-    }
-    if weight_versions is not None:
-        choice["weight_versions"] = weight_versions
-    body = {"request_id": request_id, "output_mode": output_mode, "choices": [choice]}
-    return body
 
 
 class _RecordingHandler(BaseHTTPRequestHandler):
@@ -1283,16 +1247,6 @@ def test_generate_ignores_weight_version_spans_when_no_expectation(server):
 # ---------------------------------------------------------------------------
 # Transport injection (no socket)
 # ---------------------------------------------------------------------------
-
-
-class _FakeTransport:
-    def __init__(self, response):
-        self.response = response
-        self.requests = []
-
-    async def request(self, method, path, *, json_body=None, query=None):
-        self.requests.append({"method": method, "path": path, "json_body": json_body, "query": query})
-        return self.response
 
 
 def test_generate_supports_injected_transport():

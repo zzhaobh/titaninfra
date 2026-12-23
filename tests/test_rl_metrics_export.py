@@ -526,11 +526,12 @@ def _run(config, runtime):
     return RLTrainer(config, runtime_factory=lambda config, path: runtime).run()
 
 
-def test_committed_steps_export_same_event_to_jsonl_tb_and_offline_wandb(tmp_path):
+@pytest.mark.parametrize("queued", [False, True], ids=["inline", "queued"])
+def test_committed_steps_export_same_event_to_jsonl_tb_and_offline_wandb(tmp_path, queued):
     config = _make_config(
         tmp_path,
-        train=_train(tmp_path, steps=2, enable_wandb=True),
-        diagnostics=DiagnosticsConfig(record_rollouts=True),
+        train=_train(tmp_path, steps=2, enable_wandb=True, logging={"save_weights": not queued}),
+        diagnostics=DiagnosticsConfig(record_rollouts=True, metric_queue={} if queued else None),
     )
     thinking = {"thinking/observed_turns": _SLOTS, "thinking/closure_rate": 0.5}
 

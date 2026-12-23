@@ -166,3 +166,203 @@ class TestDataMetricsPlugin:
 
         assert "data/a/epoch_progress" in metrics
         assert "data/b/epoch_progress" not in metrics
+
+
+class TestIndependentDiagnosticConsumer:
+    """Assert the observed output against fixed expectations, independent of Schedule.due()."""
+
+    def test_grain_windows_survive_diagnostic_only_steps_and_delayed_results(self, monkeypatch):
+        import json
+        from types import SimpleNamespace as NS
+
+        import pytest
+        import torch
+
+        from tests.conftest import make_test_train_config
+        from titaninfra.data.grain_workers import Group
+        from titaninfra.engine._pretrain_helpers import build_and_inject_data_metrics
+        from titaninfra.engine.grain import dense_step
+        from titaninfra.monitoring import sv_entropy
+        from titaninfra.monitoring.experiment import OrdinaryProjection
+
+        # The worker tests exercise actual SVD. Here release the step-7 result only
+        # after step 9 has already reported loss, independent of thread timing.
+        submissions = []
+
+        class Delayed:
+            def __init__(self, **kw):
+                assert kw["asynchronous"] and kw["interval"] == 7
+                self.pending = False
+
+            def sample(self, step, *, attempt, saving):
+                submissions.append((attempt, step, saving))
+                self.pending = True
+                return True
+
+            def poll(self, step):
+                if step == 10 and self.pending:
+                    self.pending = False
+                    return [sv_entropy.SVEntropyResult(4, 7, {"sv_entropy/mean": 0.75}, lag=3)]
+                return []
+
+            def close(self, step):
+                assert step == 10 and not self.pending
+                return []
+
+        monkeypatch.setattr(sv_entropy, "SVEntropyPlugin", Delayed)
+        train = make_test_train_config(
+            steps=10,
+            warmup_steps=0,
+            logging={
+                "metrics": {"interval": 3},
+                "diagnostics": {
+                    "weight_norm": {"enabled": True, "interval": 2},
+                    "sv_entropy": {"enabled": True, "interval": 7, "asynchronous": True},
+                },
+                "checkpoint": {"enabled": False},
+            },
+        )
+        journal = []
+        output = NS(identity=NS(task="sft", run_id="tiny", attempt=4), metrics_sink=NS(emit=journal.append))
+        projection = OrdinaryProjection(output, {}, wandb=None, trackio=False)
+        processor = NS(
+            step_last_log=None, flush=MagicMock(), reset=MagicMock(), close=MagicMock(), loggers=[projection]
+        )
+        reports = []
+
+        def report(step, avg, maximum, norm, extra_metrics, *, num_flops, trace_scalars):
+            assert float(avg) == float(maximum) == step
+            assert float(norm) == 1.0
+            reports.append(
+                (
+                    step,
+                    extra_metrics["grain/window_steps"],
+                    extra_metrics["grain/window_labels"],
+                    extra_metrics["grain/window_inputs"],
+                    extra_metrics["grain/window_slots"],
+                    int(trace_scalars["global_valid_tokens"]),
+                    num_flops,
+                )
+            )
+            processor.step_last_log = step
+            projection.log({"train/loss": float(avg)}, step)
+
+        processor.log_async = report
+        optim = MagicMock(ema=None, _is_first_step_call=False)
+        optim.gradient_clipper.clip_grad_norm_.return_value = torch.tensor(1.0)
+        optim.parallelism_context.get_optional_mesh.return_value = None
+        model = torch.nn.Linear(2, 2, bias=False)
+        torch.nn.init.ones_(model.weight)
+        engine = NS(
+            num_completed_steps=0,
+            optim=optim,
+            model_parts=[model],
+            loss=torch.tensor(1.0),
+            device=torch.device("cpu"),
+            checkpointer=MagicMock(load_only=True),
+            forward_backward=lambda **kw: NS(loss=kw["global_loss_token_counts"].float(), num_flops=1),
+        )
+        loader = NS(group=Group(), state_dict=lambda: {"data_plan": json.dumps({"planner": {"trained": {}}}).encode()})
+        trainer = NS(
+            engine=engine,
+            dataloader=loader,
+            metrics_processor=processor,
+            _monitoring_attempt=4,
+            config=NS(training=NS(steps=10)),
+        )
+
+        def train_step(kind="real"):
+            if kind == "empty":
+                return
+            if kind == "failed":
+                raise RuntimeError("injected failure")
+            n = engine.num_completed_steps + 1
+            update = NS(
+                step=n - 1,
+                gas=1,
+                global_input_tokens=n + 1,
+                global_loss_tokens=n,
+                rank_inputs=[n + 1],
+                rank_losses=[n],
+                physical_slots=16,
+            )
+            batch = NS(loss_token_counts=n, routing_token_counts=torch.tensor([n + 1]))
+            dense_step(trainer, iter([batch]), update, {})
+
+        trainer.train_step = train_step
+        build_and_inject_data_metrics(trainer, train)
+        for step in range(1, 11):
+            if step in (2, 7):
+                before = list(journal)
+                trainer.train_step("empty")
+                with pytest.raises(RuntimeError, match="injected failure"):
+                    trainer.train_step("failed")
+                assert engine.num_completed_steps == step - 1
+                assert journal == before and not submissions
+            trainer.train_step()
+        processor.close()
+        projection.finish()
+        assert reports == [(3, 3, 6, 9, 48, 3, 3), (6, 3, 15, 18, 48, 6, 3), (9, 3, 24, 27, 48, 9, 3)]
+        assert processor.reset.call_count == 4 and processor.flush.call_count == 10
+        assert optim.optimizers.step.call_count == optim.lr_schedulers.step.call_count == 10
+        engine.checkpointer.maybe_wait_for_staging.assert_not_called()
+        assert submissions == [(4, 7, False)]
+        assert all(row["attempt"] == 4 for row in journal)
+        assert [r["trainer/step"] for r in journal if "train/loss" in r["scalars"]] == [3, 6, 9]
+        assert [r["trainer/step"] for r in journal if "diagnostics/weight_norm" in r["scalars"]] == [2, 4, 6, 8, 10]
+        (late,) = [r for r in journal if "sv_entropy/mean" in r["scalars"]]
+        assert late["trainer/step"] == 7 and late["scalars"]["sv_entropy/mean"] == 0.75
+        assert late["scalars"]["diagnostics/sv_lag"] == 3
+        assert journal.index(late) > next(i for i, row in enumerate(journal) if row["trainer/step"] == 9)
+
+    def test_first_periodic_final_collision_at_grain_write_boundary(self, tmp_path):
+        from dataclasses import replace
+        from types import SimpleNamespace as NS
+
+        import torch
+
+        from tests.conftest import make_test_train_config
+        from tests.test_checkpoint_state_audit import TestCheckpointConfigMapping
+        from titaninfra.checkpointing.grain import Transaction
+        from titaninfra.data.grain_workers import Group
+        from titaninfra.engine._pretrain_helpers import build_and_inject_data_metrics
+
+        # Execute the real trigger decision but stop before staging any DCP.
+        for i, (enabled, interval, first, last, count) in enumerate(
+            (
+                (True, 1, True, True, 1),
+                (True, 9, True, True, 1),
+                (True, 9, False, True, 1),
+                (True, 9, True, False, 1),
+                (True, 9, False, False, 0),
+                (False, 1, True, True, 0),
+            )
+        ):
+            checkpoint = dict(enabled=enabled, interval=interval, save_first=first, save_last=last, keep_latest_k=0)
+            options = dict(steps=1, warmup_steps=0, logging={"checkpoint": checkpoint})
+            train = make_test_train_config(**options)
+            cfg = TestCheckpointConfigMapping._build_config(**options)
+            model = torch.nn.Linear(2, 1)
+            manager = replace(cfg, folder=str(tmp_path / str(i))).build(
+                model_parts=[model],
+                optimizers=torch.optim.SGD(model.parameters(), lr=0.1),
+                lr_schedulers=torch.nn.Linear(1, 1),
+                ema=None,
+                extra_states={},
+                sd_adapter=None,
+            )
+            try:
+                tx = object.__new__(Transaction)
+                tx.group, tx.manager = Group(), manager
+                tx._save_committed_step = MagicMock(return_value=True)
+                trainer = NS(
+                    engine=NS(save_checkpoint=lambda *, last_step=False, tx=tx: tx.save(1, last_step=last_step)),
+                    metrics_processor=NS(log_async=MagicMock()),
+                )
+                build_and_inject_data_metrics(trainer, train)
+                trainer.engine.save_checkpoint(last_step=True)
+                assert tx._save_committed_step.call_count == count, checkpoint
+                if count:
+                    tx._save_committed_step.assert_called_once_with(1)
+            finally:
+                manager.close()

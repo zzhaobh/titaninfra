@@ -103,16 +103,30 @@ def build_and_inject_data_metrics(
         )
     ]
 
-    if getattr(train_config, "enable_moe_health_monitor", False) and model_config is not None:
+    logging_config = getattr(train_config, "logging", None)
+    policy = None
+    if any(getattr(logging_config, key, None) is not None for key in ("metrics", "diagnostics")):
+        from titaninfra.monitoring.schedule import resolve_schedule
+
+        policy = resolve_schedule(train_config)
+    moe_plugin = sv_plugin = None
+    enable_moe = policy.diagnostics.moe_health.enabled if policy else getattr(
+        train_config, "enable_moe_health_monitor", False
+    )
+    if enable_moe and model_config is not None:
         from titaninfra.monitoring.moe_health import MoEHealthPlugin
 
         moe_plugin = MoEHealthPlugin(
             model_parts=trainer.engine.model_parts,
             has_ac=model_config.ac_mode != "none",
-            ep_reduce_interval=train_config.moe_health_ep_reduce_interval,
+            ep_reduce_interval=(
+                policy.diagnostics.moe_health.ep_reduce_interval
+                if policy else train_config.moe_health_ep_reduce_interval
+            ),
+            **({"mode": policy.diagnostics.moe_health.mode} if policy else {}),
             parallel_dims=getattr(trainer.engine, "parallelism_context", None),
         )
-        if moe_plugin.has_moe:
+        if moe_plugin.has_moe and policy is None:
             plugins.append(moe_plugin)
 
     if model_config is not None and hasattr(trainer.engine, "loss_fn"):
@@ -135,16 +149,20 @@ def build_and_inject_data_metrics(
                 trainer.engine._moe_aux_plugin = aux_plugin
                 plugins.append(aux_plugin)
 
-    if getattr(train_config, "enable_sv_entropy_monitor", False):
+    sv = policy.diagnostics.sv_entropy if policy else None
+    enable_sv = sv.enabled if sv is not None else getattr(train_config, "enable_sv_entropy_monitor", False)
+    if enable_sv:
         from titaninfra.monitoring.sv_entropy import SVEntropyPlugin
 
         sv_plugin = SVEntropyPlugin(
             model_parts=trainer.engine.model_parts,
-            interval=train_config.sv_entropy_interval,
-            max_layers=train_config.sv_entropy_max_layers,
+            interval=sv.interval if sv else train_config.sv_entropy_interval,
+            max_layers=sv.max_layers if sv else train_config.sv_entropy_max_layers,
+            **(dict(offset=sv.offset, asynchronous=sv.asynchronous, max_pending=sv.max_pending,
+                    max_snapshot_bytes=sv.max_snapshot_bytes, on_busy=sv.on_busy) if sv else {}),
             min_ndim_size=train_config.muon_min_ndim_size,
         )
-        if sv_plugin._params or sv_plugin._router_params:
+        if policy is None and (sv_plugin._params or sv_plugin._router_params):
             plugins.append(sv_plugin)
 
     if getattr(train_config, "muon_qk_clip_tau", None) is not None and hasattr(trainer.engine, "optim"):
@@ -153,6 +171,21 @@ def build_and_inject_data_metrics(
         plugins.append(QKClipMetricsPlugin(trainer.engine.optim.optimizers))
 
     inject_metrics_plugins(trainer, plugins)
+    if policy is not None:
+        from titaninfra.monitoring.update_dispatch import install_dispatch
+
+        install_dispatch(trainer, train_config, moe=moe_plugin, sv=sv_plugin)
+
+    checkpoint = getattr(logging_config, "checkpoint", None)
+    if checkpoint is not None and not checkpoint.save_last:
+        # Both Grain and ordinary engines forward last_step to the manager.
+        # Preserve first/periodic saves and suppress only the final override.
+        save = trainer.engine.save_checkpoint
+
+        def save_without_final_override(*, last_step=False):
+            return save(last_step=False)
+
+        trainer.engine.save_checkpoint = save_without_final_override
 
 
 def setup_training_hooks(trainer, train_config, model_config=None) -> None:
@@ -707,6 +740,7 @@ def build_torchtitan_trainer_config(
         ),
         checkpointer=TitanInfraCheckpointManager.Config(
             folder=ckpt_dir,
+            load_only=not train_config.logging.save_weights,
             interval=train_config.ckpt_interval,
             keep_latest_k=train_config.keep_latest_k,
             initial_load_path=ckpt_setup.initial_load_path,
@@ -729,7 +763,7 @@ def build_torchtitan_trainer_config(
         activation_remat=model_config.to_torchtitan_activation_checkpoint_config(
             allow_block_input_offload=allow_block_offload
         ),
-        metrics=build_metrics_config(train_config, run_paths=run_paths),
+        metrics=build_metrics_config(train_config, run_paths=run_paths, model_config=model_config),
         profiler=build_profiler_config(train_config, run_paths=run_paths),
         comm=CommConfig(
             init_timeout_seconds=train_config.comm_init_timeout_seconds,

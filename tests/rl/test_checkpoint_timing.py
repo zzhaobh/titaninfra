@@ -28,6 +28,7 @@ def _service(monkeypatch, root, monitor=None, *, omit=None, rank=0, interval=1):
         for name, data in _SHARDS.items():
             if name != omit:
                 (step / name).write_bytes(data)
+        return True
 
     monkeypatch.setattr(trainer, "_trainer_rank", lambda: rank)
     monkeypatch.setattr(dist, "is_initialized", lambda: True)
@@ -245,3 +246,29 @@ def test_checkpoint_binds_opt_in_dynamic_flex_and_refuses_an_empty_mode_change(m
         _save(service, optimizer_updated=False, serial=3)
     assert sidecar.read_bytes() == committed
     assert service._engine.save_checkpoint.call_count == 1
+
+
+@pytest.mark.parametrize("receipt", [False, None])
+def test_unconfirmed_engine_save_never_writes_sidecar(monkeypatch, tmp_path, receipt):
+    service, step = _service(monkeypatch, tmp_path)
+    service._engine.save_checkpoint = Mock(return_value=receipt)
+    with pytest.raises(trainer.TrainerStateError, match="did not confirm"):
+        _save(service)
+    assert not (step / "rl_state.json").exists()
+
+
+def test_logs_only_bound_skips_scan_writer_and_empty_refresh(monkeypatch, tmp_path):
+    from titaninfra.rl import checkpoint_integrity
+
+    events = []
+    monitor = SimpleNamespace(safe_emit=events.append)
+    service, step = _service(monkeypatch, tmp_path, monitor)
+    service._config.train.logging.save_weights = False
+    monkeypatch.setattr(checkpoint_integrity, "build_checkpoint_integrity", Mock(side_effect=AssertionError("scan")))
+    monkeypatch.setattr(trainer, "_write_sidecar_atomically", Mock(side_effect=AssertionError("write")))
+    assert _save(service) is False
+    assert _save(service, optimizer_updated=False, serial=2) is False
+    assert service._joint_state["data_cursor"] == 2
+    assert service._joint_state["policy_version"] == 1
+    service._engine.save_checkpoint.assert_not_called()
+    assert not step.exists() and not events

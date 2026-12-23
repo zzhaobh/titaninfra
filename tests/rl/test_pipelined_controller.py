@@ -2068,3 +2068,24 @@ def test_age1_commit_cancelled_at_the_drain_never_commits_a_swallowed_lookahead(
         await controller.aclose(5)
 
     _run(scenario())
+
+
+@pytest.mark.parametrize("saved", [True, False])
+@pytest.mark.parametrize("empty", [True, False])
+def test_checkpoint_receipt_after_wait(saved, empty):
+    from unittest.mock import AsyncMock
+
+    async def scenario():
+        services = _services(_ZERO_VARIANCE_REWARDS if empty else _ADMITTED_REWARDS)
+        services.trainer.save_checkpoint = AsyncMock(return_value=saved)
+        controller = _controller(services)
+        commit = await controller.commit_prepared(await controller.prepare_step(_SAMPLES))
+        if not empty:
+            assert commit.result.checkpoint_saved is None
+        result = await controller.wait_checkpoint(commit)
+        assert result.checkpoint_saved is saved
+        assert result.trained_version == (None if empty else 1)
+        assert result.optimizer_updated is (not empty)
+        assert result.state is RunState.COMMITTED
+
+    _run(scenario())

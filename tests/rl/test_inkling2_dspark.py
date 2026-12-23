@@ -88,7 +88,7 @@ class _Client:
         self.calls.append("resume")
 
     async def sleep(self, *, level, mode):
-        assert level == 1 and mode == "wait"
+        assert level == getattr(self, "sleep_level", 1) and mode == "wait"
         self.sleeping = True
 
     async def is_sleeping(self):
@@ -102,10 +102,13 @@ class _Client:
         return True
 
 
-def _service(path, binding=None, *, joint=False, cap=None):
+def _service(path, binding=None, *, joint=False, cap=None, level=1):
     source = _source()
     client = _Client(_worker(path, source))
+    client.sleep_level = level
     config = VLLMConfig(
+        sleep_level=level,
+        sleep_preserve_parameter_names=["visual.*", "draft.*"] if level == 2 else ["visual.*"],
         base_url="http://127.0.0.1:18091",
         inkling2_dspark="factory" if binding is None else "online",
         inkling2_joint_verification=joint,
@@ -125,6 +128,7 @@ def _service(path, binding=None, *, joint=False, cap=None):
         dspark_raw_path=str(path),
         dspark_source=source,
         draft_binding=binding,
+        weights=SimpleNamespace(verification_mode="full", backend="nccl") if level == 2 else None,
     )
     return service, client
 
@@ -302,11 +306,22 @@ def test_online_pair_is_bound_across_pause_reuse_restore_and_all_replicas(monkey
         aggregate = pool._aggregate([proof, restored])
         state = {
             "policy_version": 2,
-            "weight_receipt": vars(receipt),
+            "weight_receipt": dict(vars(receipt), num_generators=2),
             "weight_verification": asdict(aggregate),
             "inkling2_mtp": receipt.draft_export["draft_receipt"],
         }
         assert binding.validate_barrier(state, 2) == proof.draft_pair
+        single = dict(state, weight_receipt=dict(vars(receipt), num_generators=1), weight_verification=asdict(restored))
+        assert binding.validate_barrier(single, 1) == restored.draft_pair
+        original = single["weight_verification"]
+        larger = dict(original, total_tensor_count=2, checksum_count=2, changed=1, unchanged=1)
+        with pytest.raises(ValueError, match="committed checkpoint"):
+            binding.validate_restored_pair(single, dict(single, weight_verification=larger), 1)
+        with pytest.raises(ValueError, match="pool receipt"):
+            binding.validate_barrier(dict(single, weight_verification=dict(original, replicas=[original])), 1)
+        single["weight_verification"]["checksum_count"] = 0
+        with pytest.raises(ValueError, match="generator-0"):
+            binding.validate_barrier(single, 1)
         for bad in (replace(proof, draft_resident_sha256="e" * 64), replace(proof, draft_pair={})):
             with pytest.raises(RuntimeError, match="mismatch"):
                 pool._aggregate([proof, bad])
@@ -474,3 +489,55 @@ def test_unrequested_schedule_rejected_at_startup(tmp_path):
     client.worker["num_speculative_tokens_per_batch_size"] = [[1, 8, 1]]
     with pytest.raises(GeneratorVerificationError, match="schedule"):
         asyncio.run(service.start())
+
+
+def test_factory_retention_recipe(tmp_path):
+    from examples.rl.inkling2_mini_grpo import build_mtp_config
+    from titaninfra.rl.config import Inkling2MTPConfig, RLConfig
+
+    mtp = Inkling2MTPConfig(raw_model_path=str(tmp_path))
+    cfg = build_mtp_config(mtp=mtp, rollout_draft="factory", sleep_level=2)
+    assert cfg.generator.factory_sleep_retention
+    assert RLConfig.model_validate_json(cfg.model_dump_json()).generator.sleep_level == 2
+    for patterns in (["visual.*"], ["draft.*"], ["*"], ["visual.*", "draft.*", "model.*"]):
+        data = cfg.model_dump()
+        data["generator"]["sleep_preserve_parameter_names"] = patterns
+        with pytest.raises(ValueError, match="level-2 retention"):
+            RLConfig.model_validate(data)
+    data = cfg.model_dump()
+    data["weights"]["verification_mode"] = "sampled"
+    with pytest.raises(ValueError):
+        RLConfig.model_validate(data)
+    with pytest.raises(ValueError, match="factory"):
+        build_mtp_config(mtp=mtp, rollout_draft="online", sleep_level=2)
+
+
+@pytest.mark.parametrize("digest", ["a" * 64, "b" * 64, None])
+def test_factory_retention_rechecked_before_commit(tmp_path, digest):
+    async def run():
+        service, client = _service(tmp_path, level=2)
+        client.worker["retained_sha256"] = "a" * 64
+        await service.start()
+        await service.pause(mode="wait", clear_cache=True)
+        await service.hibernate()
+        await service.wake_for_publish()
+        client.label = "1"
+        client.worker["retained_sha256"] = digest
+        client.checksums = {"only-target-weight": "new"}
+        await service.complete_wakeup()
+        if digest == "a" * 64:
+            result = await service.verify_and_resume(1, _receipt(1))
+            assert result.changed == 1
+        else:
+            with pytest.raises(GeneratorVerificationError, match="retained"):
+                await service.verify_and_resume(1, _receipt(1))
+            assert service._quarantined
+
+    asyncio.run(run())
+
+
+def test_factory_retention_missing_at_birth(tmp_path):
+    service, _ = _service(tmp_path, level=2)
+    with pytest.raises(GeneratorVerificationError, match="retained"):
+        asyncio.run(service.start())
+    assert service._quarantined

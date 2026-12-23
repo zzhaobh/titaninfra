@@ -155,6 +155,7 @@ import json
 import logging
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -642,6 +643,7 @@ class _FakeEngine:
             (Path(self._ckpt_root) / f"step-{self.num_completed_steps}").mkdir(
                 exist_ok=True
             )
+        return True
 
     def close(self):
         self.calls.append(("close",))
@@ -1586,6 +1588,73 @@ def test_train_with_metrics_returns_a_frozen_json_safe_manifest(monkeypatch, tmp
     assert result.policy_version == 1 == fakes.engine.num_completed_steps
     # The manifest is JSON-safe by construction (nulls, numbers, string keys).
     json.dumps(result.metrics)
+
+
+@pytest.mark.parametrize("enabled", [False, True], ids=["default", "enabled"])
+def test_train_with_metrics_scopes_muon_runtime_probe_to_optimizer(monkeypatch, tmp_path, enabled):
+    from titaninfra.optimizers import muon
+
+    fakes = _make_service(monkeypatch, tmp_path, dp_size=2, dp_rank=1)
+    if enabled:
+        # Exercise the probe lifetime on the recording engine. The fake policy
+        # is not a valid Mini recipe, so leave production recipe validation intact.
+        monkeypatch.setitem(fakes.service._config.diagnostics.__dict__, "inkling2_muon_runtime_probe", True)
+    engine = fakes.engine
+    events = []
+    active = None
+    forward_backward = engine.forward_backward
+    optim_step = engine.optim_step
+    release = fakes.batcher.maybe_release_oldest_batch
+
+    @contextmanager
+    def observe():
+        nonlocal active
+        events.append("probe_enter")
+        active = {}
+        try:
+            yield active
+        finally:
+            active = None
+            events.append("probe_exit")
+
+    def forward(*args, **kwargs):
+        assert active is None
+        events.append("forward_backward")
+        return forward_backward(*args, **kwargs)
+
+    def optimize():
+        events.append("optim_step")
+        assert (active is not None) is enabled
+        if active is not None:
+            active.update(matrix=False, batched_experts=True)
+        return optim_step()
+
+    async def release_batch():
+        assert active is None
+        events.append("release")
+        await release()
+
+    monkeypatch.setattr(muon, "observe_muon_ns_runtime", observe)
+    monkeypatch.setattr(engine, "forward_backward", forward)
+    monkeypatch.setattr(engine, "optim_step", optimize)
+    monkeypatch.setattr(fakes.batcher, "maybe_release_oldest_batch", release_batch)
+    monkeypatch.setenv("RANK", "3")
+    fakes = _initialize(fakes)
+
+    result = _run(fakes.service.train_with_metrics(_admitted_groups(fakes), expected_version=0))
+    assert result.policy_version == engine.num_completed_steps == 1
+    key = "diagnostics/muon_ns_runtime"
+    if enabled:
+        assert events == ["forward_backward", "probe_enter", "optim_step", "probe_exit", "release"]
+        assert json.loads(result.metrics[key]) == {
+            "rank": 3,
+            "version": 1,
+            "matrix": False,
+            "batched_experts": True,
+        }
+    else:
+        assert events == ["forward_backward", "optim_step", "release"]
+        assert key not in result.metrics
 
 
 def test_train_with_metrics_extracts_loss_microbatch_metrics_and_grad_norm(monkeypatch, tmp_path):
@@ -3450,6 +3519,7 @@ def test_interval_barrier(monkeypatch, tmp_path):
         assert engine.num_completed_steps % engine.checkpointer.interval == 0
         save(last_step=last_step)
         (root / f"step-{engine.num_completed_steps}" / ".metadata").touch()
+        return True
 
     monkeypatch.setattr(engine, "save_checkpoint", gated_save)
     state = _run(service.resume_state())
@@ -3685,6 +3755,7 @@ def test_task_pair_written_to_checkpoint_and_sidecar(monkeypatch, tmp_path):
         step = Path(fakes.ckpt_root) / "step-1"
         (step / ".metadata").write_bytes(b"model metadata")
         (step / "__0_0.distcp").write_bytes(b"model and optimizer")
+        return True
     monkeypatch.setattr(fakes.engine, "save_checkpoint", save_shards)
     _run(fakes.service.train(_admitted_groups(fakes), expected_version=0))
     publication = _bound_publication()
@@ -3889,6 +3960,7 @@ def test_unbound_mini_draft_commit_and_empty_cursor_keep_the_same_dcp(monkeypatc
         step = Path(fakes.ckpt_root) / "step-1"
         (step / ".metadata").write_bytes(b"model metadata")
         (step / "__0_0.distcp").write_bytes(b"model, draft and both optimizers")
+        return True
 
     monkeypatch.setattr(fakes.engine, "save_checkpoint", save_shards)
     _run(fakes.service.train(_admitted_groups(fakes), expected_version=0))
@@ -4114,3 +4186,25 @@ def test_plain_sync_refresh_checks_physical_cursor_before_mutation(monkeypatch, 
     assert (path.read_bytes() if path.exists() else None) == disk_before
     assert _run(fakes.service.resume_state()) == issued
     assert fakes.service._resume_state.value == issued
+
+
+def test_logs_only_mirrors_update_and_empty_without_sidecar(monkeypatch, tmp_path):
+    root = tmp_path / "rl-ckpt"
+    config = _config(train=_train(ckpt_subdir=str(root), logging={"save_weights": False}))
+    fakes = _initialize(_make_service(monkeypatch, tmp_path, config=config))
+    service = fakes.service
+    _run(service.train(_admitted_groups(fakes), expected_version=0))
+    first = _barrier_state(1, 2, 1)
+    assert _run(service.save_checkpoint(first, optimizer_updated=True)) is False
+    assert _run(service.resume_state()) == first
+    assert not (root / "step-1").exists()
+    path = root / "step-1" / "rl_state.json"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"read-only sentinel")
+    empty = dict(_barrier_state(1, 4, 2), totals={"accepted": 4, "excluded": 4, "pending": 0})
+    assert _run(service.save_checkpoint(empty, optimizer_updated=False)) is False
+    assert _run(service.resume_state()) == empty
+    assert path.read_bytes() == b"read-only sentinel"
+    with pytest.raises(TrainerStateError, match="save_weights"):
+        _run(service.save_checkpoint(empty, optimizer_updated=False, force=True))
+    assert not any(c[0] == "save_checkpoint" for c in fakes.engine.calls)
