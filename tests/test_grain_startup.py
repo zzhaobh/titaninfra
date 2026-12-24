@@ -49,7 +49,8 @@ def _probe(root):
 
     from tests.conftest import make_test_model_config
     from tests.grain_train_support import recipe
-    from titaninfra import StreamConfig, Trainer
+    from titaninfra import Trainer
+    from titaninfra.config import StreamConfig
 
     train = root / "train.jsonl"
     train.write_text('{"text":"' + 'hello world ' * 100 + '"}\n')

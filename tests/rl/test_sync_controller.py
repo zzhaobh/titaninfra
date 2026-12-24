@@ -72,7 +72,7 @@ Agreed service seams (faked below, real ones land in ``services/``):
   ``probe(version)`` (born-fresh generation under the committed version).
 * co-located train/infer mode (``schedule=ScheduleMode.COLOCATED_SLEEP``,
   trailing keyword-only, strictly a
-  :class:`titaninfra.rl.config.ScheduleMode`): the generator additionally
+  :class:`titaninfra.config.ScheduleMode`): the generator additionally
   exposes async ``hibernate()`` (deep sleep between the quiesce and the
   optimizer step), ``wake_for_publish()`` (partial wake for the weight
   transfer only) and ``complete_wakeup()`` (full wake after publish, before
@@ -98,9 +98,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from titaninfra.rl.algorithms.grpo import GRPOConfig
+from titaninfra.config import GRPOConfig, MessageEnvironmentConfig, PPOConfig, ScheduleMode
 from titaninfra.rl.backends.vllm.errors import VLLMHTTPError
-from titaninfra.rl.config import MessageEnvironmentConfig, PPOConfig, ScheduleMode
 from titaninfra.rl.environments.message import EnvInit, EnvStep
 from titaninfra.rl.errors import RolloutPolicyError
 from titaninfra.rl.scheduling.controller import (
@@ -558,6 +557,12 @@ def test_zero_variance_group_is_excluded_from_training_and_step_does_not_hang():
     assert services.events[-1][2] is True
 
 
+def test_legacy_selection_cannot_be_reinterpreted_as_a_raw_cursor():
+    state = {"policy_version": 0, "data_cursor": 2, "step_serial": 1, "prompt_filter": {"selected_ids": ["s1", "s3"]}}
+    with pytest.raises(ValueError, match="prompt_filter"):
+        _controller(_services({}), initial_state=state)
+
+
 def test_resume_state_drives_versions_cursor_serial_and_cumulative_counts():
     services = _services({"s1": (1.0, 0.0), "s2": (1.0, 0.0)})
     controller = _controller(
@@ -603,6 +608,25 @@ def test_empty_step_advances_only_cursor_and_sidecar():
     assert state["totals"] == {"accepted": 0, "excluded": 4, "pending": 0}
     event = next(event for event in services.events if event[0] == "save_checkpoint")
     assert event[2] is False
+
+
+def test_exited_generator_keeps_the_previous_update_and_durable_cursor():
+    async def exercise():
+        services = _services({"s1": (1.0, 0.0), "s2": (1.0, 0.0)})
+        controller = _controller(services)
+        first = await controller.run_step(_SAMPLES)
+        assert first.optimizer_updated and first.committed_version == 1
+        services.rollout.fail = RolloutPolicyError("owned vLLM server pid=42 exited with code 0")
+        with pytest.raises(RolloutPolicyError, match="g2-0.*s1.*exited with code 0"):
+            await controller.run_step(_SAMPLES)
+        assert controller._data_cursor == 2
+        assert services.trainer.metrics_train_calls == 1
+        saved, = services.trainer.saved_states
+        assert (saved["policy_version"], saved["data_cursor"], saved["step_serial"]) == (1, 2, 1)
+        with pytest.raises(ControllerStateError):
+            await controller.run_step(_SAMPLES)
+
+    _run(exercise())
 
 
 def test_checkpoint_failure_does_not_commit_version_or_allow_another_step():
@@ -1126,7 +1150,7 @@ def test_grpo_admitted_groups_also_carry_their_group_advantages():
 
 
 def _gae_algorithm(**overrides):
-    from titaninfra.rl import CriticConfig
+    from titaninfra.config import CriticConfig
 
     kwargs = dict(
         group_size=_GROUP_SIZE,
@@ -1328,12 +1352,52 @@ def test_frozen_diagnostic_does_not_advance_persistent_step_serial():
     assert rollout_ids == ["diagnostic1-0", "diagnostic1-1", "g1-0", "g1-1"]
 
 
+@pytest.mark.parametrize("error", [TypeError, ValueError])
+def test_prompt_input_failure_identifies_sample_without_recording_raw_content(error, caplog):
+    import traceback
+
+    services = _services({})
+    private = "private prompt and image details"
+    calls = []
+
+    def render(messages):
+        calls.append(messages)
+        raise error(private)
+
+    services.rollout = RolloutService(
+        renderer=SimpleNamespace(render=render),
+        generator=SimpleNamespace(generate=lambda *args: pytest.fail("unexpected generation")),
+        reward_fn=lambda *args: pytest.fail("unexpected scoring"),
+    )
+    controller = _controller(services)
+    with pytest.raises(error, match="g1-0.*s1.*prompt rendering failed") as result:
+        _run(controller.run_step(_SAMPLES, force_checkpoint=True))
+    assert private not in "".join(traceback.format_exception(result.value))
+    assert private not in caplog.text
+    assert controller._version == controller._data_cursor == services.rollout._request_serial == 0
+    assert services.trainer.received_groups == services.trainer.saved_states == services.events == []
+    with pytest.raises(ControllerStateError):
+        _run(controller.run_step(_SAMPLES))
+    assert calls == [_SAMPLES[0].messages]
+
+
+def test_missing_rollout_sibling_identifies_the_exact_group_and_aborts():
+    services = _services({"s1": (1.0, 0.0), "s2": (1.0, 0.0)})
+    services.rollout.sibling_count = 1
+    controller = _controller(services)
+    with pytest.raises(ValueError, match="g1-0.*s1.*received 1, expected group_size=2"):
+        _run(controller.run_step(_SAMPLES, force_checkpoint=True))
+    assert len(services.events) == 1
+    assert services.trainer.received_groups == services.trainer.saved_states == []
+    assert controller._version == controller._data_cursor == 0
+
+
 def test_rollout_group_sibling_count_mismatch_fails_loud_and_latches():
     services = _services({"s1": (1.0, 0.0), "s2": (1.0, 0.0)})
     services.rollout.sibling_count = 3  # service ignored algorithm.group_size
     controller = _controller(services)
 
-    with pytest.raises(ValueError, match="group_size"):
+    with pytest.raises(ValueError, match="g1-0.*s1.*group_size"):
         _run(controller.run_step(_SAMPLES))
 
     with pytest.raises(ControllerStateError):

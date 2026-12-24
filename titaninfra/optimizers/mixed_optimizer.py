@@ -20,7 +20,7 @@ Param-group support:
   Parameters with requires_grad=False are excluded before matching.
 
 This module is imported lazily from _pretrain_helpers.py only when
-optimizer_name="MuonAdamW", so it has zero import cost for regular AdamW training.
+train.optimizer.name="MuonAdamW", so it has zero import cost for regular AdamW training.
 """
 
 import functools

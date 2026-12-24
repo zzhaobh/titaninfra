@@ -97,7 +97,18 @@ def test_stop_honors_shared_shutdown_deadline_even_when_cancellation_is_slow():
 
 
 @pytest.mark.parametrize("failure", ["exception", "timeout"])
-def test_teardown_closes_generator_replicas_concurrently_in_role_order(caplog, failure):
+def test_teardown_closes_generator_replicas_concurrently_in_role_order(caplog, failure, monkeypatch):
+    import sys
+    from datetime import timedelta
+
+    def get_duration(name):
+        assert name == "proc_stop_max_idle"
+        if failure == "timeout":
+            raise KeyError(name)
+        return timedelta(seconds=17.5)
+
+    monkeypatch.setitem(sys.modules, "monarch.config", SimpleNamespace(get_duration=get_duration))
+
     async def run():
         events = []
         sibling_started = asyncio.Event()
@@ -129,6 +140,7 @@ def test_teardown_closes_generator_replicas_concurrently_in_role_order(caplog, f
             raise RuntimeError("mesh stop failed")
 
         runtime = SimpleNamespace(
+            _plan=SimpleNamespace(enabled=False),
             _serving_health=None,
             _rollout_actors=[actor(lambda: record("rollout"))],
             _environment_actor=actor(lambda: record("environment")),
@@ -150,3 +162,27 @@ def test_teardown_closes_generator_replicas_concurrently_in_role_order(caplog, f
     assert "role=generator[1]" in caplog.text
     assert "mesh stop failed (isolated): role=trainer" in caplog.text
     assert "mesh_budget_s=" in caplog.text
+    expected = "unavailable" if failure == "timeout" else "17.5"
+    assert f"proc_stop_max_idle_s={expected}" in caplog.text
+    assert "origin=mesh error_type=RuntimeError" in caplog.text
+
+
+def test_stop_meshes_distinguishes_backend_timeout_from_driver_deadline():
+    async def backend():
+        raise TimeoutError("backend stopped")
+
+    async def run():
+        stalled = SimpleNamespace(stop=asyncio.Event().wait)
+        failed = SimpleNamespace(stop=backend)
+        errors = await monarch.stop_meshes([stalled, failed], deadline=asyncio.get_running_loop().time() + 0.05)
+        assert len(errors) == 2
+        assert isinstance(errors[0][1], monarch._TeardownDeadlineExpired)
+        assert type(errors[1][1]) is TimeoutError
+
+    asyncio.run(run())
+
+
+def test_proc_stop_idle_matches_installed_monarch():
+    config = pytest.importorskip("monarch.config")
+    expected = config.get_duration("proc_stop_max_idle").total_seconds()
+    assert float(monarch._proc_stop_idle_seconds()) == expected

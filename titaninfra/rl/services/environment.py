@@ -10,8 +10,8 @@ with a running step. Every environment failure travels as an
 never depend on remote exception wrapper types.
 
 Structured lifecycle events (``rl_env ready|started|stepped|closed|closed_all``)
-are the evidence source for session/step closure. Construction configures the
-service's own logger through the shared
+are the evidence source for session/step closure. When session logging is
+enabled, construction configures the service logger through the shared
 :func:`~titaninfra.rl.services.worker_logging.configure_worker_logging` seam
 (once per service, never at import), so the events reach the worker's stderr
 exactly once while existing handler setups stay untouched. Cancellation of a
@@ -67,16 +67,16 @@ class EnvironmentSessionService:
     failures, continues clearing and returns the number of removed sessions.
     """
 
-    def __init__(self, factory: Callable[[], MessageEnv]) -> None:
+    def __init__(self, factory: Callable[[], MessageEnv], *, log_sessions: bool = True) -> None:
         if not callable(factory):
             raise TypeError(f"factory must be callable, got {type(factory).__name__}")
         self._factory = factory
         self._sessions: dict[str, _SessionState] = {}
         self._starting: set[str] = set()
-        # Worker log configuration is idempotent and preserves any existing
-        # handler setup; the ready event fires exactly once per service.
-        configure_worker_logging(logger)
-        logger.info("rl_env ready pid=%d", os.getpid())
+        self._log_sessions = log_sessions
+        if self._log_sessions:
+            configure_worker_logging(logger)
+            logger.info("rl_env ready pid=%d", os.getpid())
 
     @observed("env.start_session")
     async def start_session(
@@ -114,7 +114,8 @@ class EnvironmentSessionService:
         finally:
             self._starting.discard(session_id)
         self._sessions[session_id] = _SessionState(env=env)
-        logger.info("rl_env started session=%s pid=%d", session_id, os.getpid())
+        if self._log_sessions:
+            logger.info("rl_env started session=%s pid=%d", session_id, os.getpid())
         return result
 
     @observed("env.step_session")
@@ -145,14 +146,15 @@ class EnvironmentSessionService:
                     type_name="ValueError",
                     message=f"unknown environment session {session_id!r}",
                 )
-            step_index = state.steps
-            state.steps += 1
-            logger.info(
-                "rl_env stepped session=%s step=%d pid=%d",
-                session_id,
-                step_index,
-                os.getpid(),
-            )
+            if self._log_sessions:
+                step_index = state.steps
+                state.steps += 1
+                logger.info(
+                    "rl_env stepped session=%s step=%d pid=%d",
+                    session_id,
+                    step_index,
+                    os.getpid(),
+                )
             try:
                 return await state.env.step(assistant_message)
             except Exception as exc:
@@ -175,12 +177,13 @@ class EnvironmentSessionService:
                 await state.env.close()
             except Exception as exc:
                 return _error_envelope(exc)
-        logger.info(
-            "rl_env closed session=%s steps=%d pid=%d",
-            session_id,
-            state.steps,
-            os.getpid(),
-        )
+        if self._log_sessions:
+            logger.info(
+                "rl_env closed session=%s steps=%d pid=%d",
+                session_id,
+                state.steps,
+                os.getpid(),
+            )
         return None
 
     async def close_all_sessions(self) -> int:
@@ -202,7 +205,8 @@ class EnvironmentSessionService:
                 logger.exception(
                     "rl_env close_all close failed session=%s", session_id
                 )
-        logger.info("rl_env closed_all remaining=%d pid=%d", remaining, os.getpid())
+        if self._log_sessions:
+            logger.info("rl_env closed_all remaining=%d pid=%d", remaining, os.getpid())
         return remaining
 
     @staticmethod

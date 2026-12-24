@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, patch
 import torch
 import torch.nn as nn
 
-from titaninfra.distributed.compile import CompileConfig
+from titaninfra.distributed.compile import apply_compile_moe_safe
 
 
 def _make_mock_model(blocks):
@@ -31,16 +31,11 @@ def _make_block(submodule_names):
 
 
 class TestApplyCompileMoeSafe:
-    def setup_method(self):
-        self.compile_config = CompileConfig(backend="inductor")
-
     def test_skips_moe_when_not_fp8(self):
         block, subs = _make_block(["attention", "attention_norm", "ffn_norm", "moe"])
         model = _make_mock_model([block])
 
-        from titaninfra.distributed.compile import apply_compile_moe_safe
-
-        apply_compile_moe_safe(model, self.compile_config)
+        apply_compile_moe_safe(model)
 
         subs["attention"].compile.assert_called_once()
         subs["attention_norm"].compile.assert_called_once()
@@ -51,9 +46,7 @@ class TestApplyCompileMoeSafe:
         block, subs = _make_block(["attention", "attention_norm", "ffn_norm", "feed_forward"])
         model = _make_mock_model([block])
 
-        from titaninfra.distributed.compile import apply_compile_moe_safe
-
-        apply_compile_moe_safe(model, self.compile_config)
+        apply_compile_moe_safe(model)
 
         for name, sub in subs.items():
             sub.compile.assert_called_once(), f"{name} should be compiled"
@@ -65,9 +58,7 @@ class TestApplyCompileMoeSafe:
         with patch(
             "titaninfra.distributed.compile._is_fp8_quantized", return_value=True
         ):
-            from titaninfra.distributed.compile import apply_compile_moe_safe
-
-            apply_compile_moe_safe(model, self.compile_config)
+            apply_compile_moe_safe(model)
 
         subs["attention"].compile.assert_called_once()
         subs["moe"].compile.assert_called_once()
@@ -79,9 +70,7 @@ class TestApplyCompileMoeSafe:
         torch._dynamo.config.capture_scalar_outputs = False
         torch._dynamo.config.skip_fwd_side_effects_in_bwd_under_checkpoint = False
 
-        from titaninfra.distributed.compile import apply_compile_moe_safe
-
-        apply_compile_moe_safe(model, self.compile_config)
+        apply_compile_moe_safe(model)
 
         assert torch._dynamo.config.capture_scalar_outputs is True
         assert torch._dynamo.config.skip_fwd_side_effects_in_bwd_under_checkpoint is True
@@ -92,9 +81,7 @@ class TestApplyCompileMoeSafe:
         block_dense, subs_dense = _make_block(["attention", "attention_norm", "ffn_norm", "feed_forward"])
         model = _make_mock_model([block_moe, block_dense])
 
-        from titaninfra.distributed.compile import apply_compile_moe_safe
-
-        apply_compile_moe_safe(model, self.compile_config)
+        apply_compile_moe_safe(model)
 
         subs_moe["moe"].compile.assert_not_called()
         subs_moe["attention"].compile.assert_called_once()
@@ -125,9 +112,7 @@ class TestApplyCompileMoeSafe:
         ]
         model = _make_mock_model([block])
 
-        from titaninfra.distributed.compile import apply_compile_moe_safe
-
-        apply_compile_moe_safe(model, self.compile_config)
+        apply_compile_moe_safe(model)
 
         subs["feed_forward"].compile.assert_not_called()
         subs["attention"].compile.assert_called_once()
@@ -141,20 +126,15 @@ class TestApplyCompileMoeSafe:
         block, subs = _make_block(["attention", "feed_forward"])
         model = _make_mock_model([block])
 
-        from titaninfra.distributed.compile import apply_compile_moe_safe
-
-        apply_compile_moe_safe(model, self.compile_config)
+        apply_compile_moe_safe(model)
 
         subs["feed_forward"].compile.assert_called_once()
 
     def test_backend_passed_through(self):
         block, subs = _make_block(["attention"])
         model = _make_mock_model([block])
-        config = CompileConfig(backend="aot_eager")
 
-        from titaninfra.distributed.compile import apply_compile_moe_safe
-
-        apply_compile_moe_safe(model, config)
+        apply_compile_moe_safe(model, backend="aot_eager")
 
         subs["attention"].compile.assert_called_once_with(backend="aot_eager", fullgraph=False)
 

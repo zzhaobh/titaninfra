@@ -18,12 +18,11 @@ Topology (single node, one host):
   before the rollout actor that holds its handle; inline recipes spawn no
   env mesh at all;
 * trainer mesh — ``resources.trainer_gpus`` GPU procs;
-* generator mesh — ``resources.generator_gpus`` GPU procs (P2: one
-  generator).
+* generator meshes — one GPU proc per TP1 generator replica.
 
-GPU devices are planned by the pure :func:`plan_device_ids` and handed out by
-upstream :class:`PerHostProvisioner`, so a recipe can pin the run off GPU 0
-(default single-node planning still starts at device 0). The GPU meshes get
+The recipe selects logical ordinals in the controller's visible allocation.
+:func:`resolve_device_ids` maps them once to host IDs for the upstream
+:class:`PerHostProvisioner`. The GPU meshes get
 the torch-elastic rendezvous env from upstream ``setup_torch_elastic_env``.
 The real spawn helpers live in ``torchtitan.rl.actors.monarch.provisioning``
 (Config-free parts only) and ``...torch_elastic``; nothing from the TitanRL
@@ -77,17 +76,21 @@ import hashlib
 import importlib
 import json
 import logging
+import os
+import re
+import sys
 import threading
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit, urlunsplit
 
-from titaninfra.monitoring.lifecycle import RunIdentity
-from titaninfra.rl.backends.vllm.config import DEFAULT_SERVER_MAX_MODEL_LEN
-from titaninfra.rl.config import (
+from titaninfra.config import (
     ActorEnvironmentConfig,
     AsyncConfig,
+    ColocatedGPUConfig,
+    DisjointGPUConfig,
+    ExpertReplayConfig,
     FunctionRubricConfig,
     MessageEnvironmentConfig,
     PipelinedConfig,
@@ -96,11 +99,16 @@ from titaninfra.rl.config import (
     ScheduleMode,
     SyncConfig,
     VLLMConfig,
-    _reject_unverified_rl_image_budget,
 )
+from titaninfra.config._pipeline import validate_rl_mesh
+from titaninfra.config.gpu import plan_role_device_ids, resolve_generator_slots, validate_device_ids
+from titaninfra.config.gym import normalize_trusted_path
+from titaninfra.config.rl import _reject_unverified_rl_image_budget
+from titaninfra.config.schedule import resolve_schedule
+from titaninfra.config.task_pair import uses_bound_checkpoint
+from titaninfra.config.vllm import DEFAULT_SERVER_MAX_MODEL_LEN
+from titaninfra.monitoring.lifecycle import RunIdentity
 from titaninfra.rl.diagnostics.train_metrics import combine_rank_metrics
-from titaninfra.rl.expert_replay import ExpertReplayConfig
-from titaninfra.rl.gym.config import normalize_trusted_path
 from titaninfra.rl.rubrics.composed import (
     ComposedRewardFn,
     GroupRewardFn,
@@ -110,13 +118,16 @@ from titaninfra.rl.rubrics.composed import (
 from titaninfra.rl.scheduling.async_controller import AsyncController
 from titaninfra.rl.scheduling.controller import (
     ControllerStateError,
-    StepResult,
     SyncController,
     _validate_evaluation_samples,
 )
 from titaninfra.rl.scheduling.pipelined import PipelinedController
-from titaninfra.rl.task_pair import TaskPairBinding, bind_task_pair
+from titaninfra.rl.task_pair import TaskPairBinding, bind_task_pair, mini_dist_muon_digest
 from titaninfra.rl.types import Sample
+
+if TYPE_CHECKING:
+    from titaninfra.planning.shapes import ShapeReport
+    from titaninfra.rl.inkling2_draft_publication import DraftBinding
 
 __all__ = [
     "EnvironmentActorFactory",
@@ -127,6 +138,7 @@ __all__ = [
     "build_runtime",
     "plan_device_ids",
     "plan_role_device_ids",
+    "resolve_device_ids",
     "stop_meshes",
 ]
 
@@ -180,42 +192,65 @@ def plan_device_ids(total_gpus: int, device_ids: Sequence[str] | None = None) ->
         raise ValueError(f"total_gpus must be an integer, got {total_gpus!r}")
     if total_gpus < 1:
         raise ValueError(f"total_gpus must be >= 1, got {total_gpus!r}")
-    if device_ids is None:
+    ids = validate_device_ids(device_ids)
+    if ids is None:
         return [str(index) for index in range(total_gpus)]
-    ids = list(device_ids)
     if len(ids) < total_gpus:
         raise ValueError(f"need {total_gpus} device ids, got {len(ids)}: {device_ids!r}")
-    for device_id in ids:
-        if not isinstance(device_id, str) or not device_id:
-            raise ValueError(f"device ids must be non-empty strings, got {device_ids!r}")
-    return ids[:total_gpus]
+    return list(ids[:total_gpus])
 
 
-def plan_role_device_ids(
-    device_ids: Sequence[str],
-    trainer_gpus: int,
-    generator_gpus: int,
+def _cuda_device_count() -> int:
+    import torch
+
+    return torch.cuda.device_count()
+
+
+def _visible_devices(mask: str) -> list[str]:
+    """Accept complete GPU UUIDs or numeric ordinals, never ambiguous aliases."""
+    ids = mask.split(",")
+    if all(re.fullmatch(r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", item) for item in ids):
+        if len({item.lower() for item in ids}) != len(ids):
+            raise ValueError("CUDA_VISIBLE_DEVICES contains duplicate GPU UUIDs")
+    else:
+        try:
+            validate_device_ids(ids)
+        except ValueError as exc:
+            raise ValueError("CUDA_VISIBLE_DEVICES requires unique numeric IDs or full GPU UUIDs") from exc
+    return ids
+
+
+def resolve_device_ids(
+    resources: ColocatedGPUConfig | DisjointGPUConfig,
     *,
-    colocate_generators: bool = False,
-) -> tuple[list[str], list[str]]:
-    """Split a validated device plan into trainer and one-GPU replica assignments."""
-    ids = list(device_ids)
-    required = max(trainer_gpus, generator_gpus) if colocate_generators else trainer_gpus + generator_gpus
-    if len(ids) != required:
+    check_available: bool = False,
+    device_ids: Sequence[str] | None = None,
+) -> list[str]:
+    """Resolve recipe ordinals against the launch mask, querying CUDA only for a real launch."""
+    count = resources.allocated_gpu_count
+    chosen = validate_device_ids(device_ids, expected=count)
+    configured = validate_device_ids(resources.device_ids, expected=count)
+    if chosen is not None and configured is not None and chosen != configured:
+        raise ValueError("device_ids must agree with resources.device_ids")
+    logical = list(chosen or configured or plan_device_ids(count))
+    mask = os.environ.get("CUDA_VISIBLE_DEVICES")
+    visible = _visible_devices(mask) if mask is not None else None
+    available = len(visible) if visible is not None else None
+    if check_available:
+        actual = _cuda_device_count()
+        if available is not None and actual != available:
+            raise ValueError(f"CUDA_VISIBLE_DEVICES lists {available} GPUs but CUDA reports {actual} visible devices")
+        available = actual
+    if available is not None and any(int(item) >= available for item in logical):
         raise ValueError(
-            f"role planning needs exactly {required} devices, got {len(ids)}"
+            f"resources.device_ids={logical} must index the {available} GPUs visible to the controller "
+            "(CUDA_VISIBLE_DEVICES)"
         )
-    trainer_ids = ids[:trainer_gpus]
-    generator_ids = ids[:generator_gpus] if colocate_generators else ids[trainer_gpus:]
-    if len(generator_ids) != generator_gpus:
-        raise ValueError(
-            f"generator plan needs {generator_gpus} devices, got {generator_ids!r}"
-        )
-    return trainer_ids, generator_ids
+    return logical if visible is None else [visible[int(item)] for item in logical]
 
 
 def _merge_role_bootstrap_env(
-    device_mask: Mapping[str, str], *, colocate_generators: bool
+    device_mask: Mapping[str, str], *, is_colocated: bool
 ) -> dict[str, str]:
     """Merge a provisioned device mask with the co-located NCCL switch.
 
@@ -236,7 +271,7 @@ def _merge_role_bootstrap_env(
     that publish succeeds.
     """
     env = dict(device_mask)
-    if colocate_generators:
+    if is_colocated:
         env[_NCCL_MULTI_RANK_GPU_ENV[0]] = _NCCL_MULTI_RANK_GPU_ENV[1]
     return env
 
@@ -273,6 +308,22 @@ server answers its readiness probe).
 """
 
 
+class _TeardownDeadlineExpired(asyncio.TimeoutError):
+    """The driver exhausted its budget while waiting for an unfinished task."""
+
+
+def _proc_stop_idle_seconds() -> str:
+    # Read only an already loaded runtime. Diagnostics must not start Monarch
+    # during abort, or substitute a default for an unobservable configuration.
+    if "monarch" in sys.modules or "monarch.config" in sys.modules:
+        try:
+            config = importlib.import_module("monarch.config")
+            return str(config.get_duration("proc_stop_max_idle").total_seconds())
+        except Exception:
+            pass
+    return "unavailable"
+
+
 async def _await_with_deadline(awaitable: Awaitable[Any], deadline: float | None) -> Any:
     """Await ``awaitable`` bounded by an absolute loop-time ``deadline``.
 
@@ -295,7 +346,7 @@ async def _await_with_deadline(awaitable: Awaitable[Any], deadline: float | None
             await asyncio.wait((task,), timeout=remaining)
         if task.done():
             return task.result()
-        raise asyncio.TimeoutError("teardown deadline exhausted")
+        raise _TeardownDeadlineExpired("teardown deadline exhausted")
     finally:
         if not task.done():
             task.cancel()
@@ -360,6 +411,8 @@ def _bound_checkpoint_step(config: RLConfig, digest: str | None) -> int:
     source, explicit_step = bound_resume_location(Path(train.resume_from)) if train.resume_from else (target, None)
     in_place = source.resolve() == target.resolve()
     binding = {"task_pair_digest": digest, "hash_workers": config.resources.checkpoint_hash_workers}
+    if (optimizer_digest := mini_dist_muon_digest(config)) is not None:
+        binding["mini_dist_muon_sha256"] = optimizer_digest
     if getattr(config, "mtp", None) is not None:
         from titaninfra.rl.inkling2_draft import draft_recipe_sha256
 
@@ -479,6 +532,8 @@ class TrainerServiceFactory:
     task_binding: TaskPairBinding | None = None
     checkpoint_step: int | None = None
     draft_binding: Any = None
+    trainer_device_ids: tuple[str, ...] | None = None
+    planned_shapes: ShapeReport | None = None
 
     def __post_init__(self) -> None:
         _require_ckpt_path(self.hf_ckpt_path)
@@ -491,6 +546,8 @@ class TrainerServiceFactory:
             self.config,
             self.hf_ckpt_path,
             generator_configs=_generator_configs(self.config),
+            trainer_device_ids=self.trainer_device_ids,
+            **({"planned_shapes": self.planned_shapes} if self.planned_shapes is not None else {}),
             **({"task_pair_digest": digest} if digest else {}),
             **({"checkpoint_step": self.checkpoint_step} if self.checkpoint_step is not None else {}),
             **({"draft_binding": self.draft_binding} if self.draft_binding is not None else {}),
@@ -585,28 +642,21 @@ def _build_renderer(
 
 def _replica_generator_config(config: RLConfig, index: int) -> VLLMConfig:
     """Derive one replica's client config from the recipe's base URL."""
-    parts = urlsplit(config.generator.base_url)
+    generator = config.generator_for_replica(index)
+    parts = urlsplit(generator.base_url)
     if parts.port is None:
         raise ValueError(
             "generator.base_url must carry an explicit port for the runtime's "
-            f"default server spec, got {config.generator.base_url!r}"
+            f"default server spec, got {generator.base_url!r}"
         )
     port = parts.port + index
     if port > 65535:
         raise ValueError(f"generator replica port {port} exceeds 65535")
     netloc = f"{parts.netloc.rsplit(':', 1)[0]}:{port}"
     base_url = urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
-    update: dict[str, object] = {"base_url": base_url}
-    if config.generator.inkling2_dspark_verify_cap is not None and config.generator.max_num_seqs is None:
-        # The service verifies the resolved schedule against the worker's own readback.
-        update["max_num_seqs"] = _generator_max_num_seqs(config)
-    return config.generator.model_copy(update=update)
-
-
-def _generator_max_num_seqs(config: RLConfig) -> int:
-    replica_count = config.resources.generator_gpus
-    max_concurrent = config.resources.max_concurrent_rollouts
-    return config.generator.max_num_seqs or (max_concurrent + replica_count - 1) // replica_count
+    resources = config.resources
+    max_num_seqs = resolve_generator_slots(resources, generator, replicas=resources.generator_gpus)
+    return generator.model_copy(update={"base_url": base_url, "max_num_seqs": max_num_seqs})
 
 
 def _generator_configs(config: RLConfig) -> tuple[VLLMConfig, ...]:
@@ -616,7 +666,34 @@ def _generator_configs(config: RLConfig) -> tuple[VLLMConfig, ...]:
     )
 
 
-def _resolve_rubric_callables(config: RLConfig, *, screening_only: bool = False) -> tuple[Any, Any]:
+def _gpu_topology(
+    config: RLConfig,
+    trainer_ids: list[str],
+    generator_ids: list[str],
+    servers: tuple[VLLMConfig, ...],
+) -> dict[str, Any]:
+    """Describe the exact masks and per-replica settings passed to Monarch."""
+    result: dict[str, Any] = {
+        "trainer_device_ids": trainer_ids,
+        "generator_device_ids": generator_ids,
+        "allocated_gpu_count": len(set(trainer_ids + generator_ids)),
+        "generator_gpus": len(servers),
+        "gpu_memory_utilization": [server.gpu_memory_utilization for server in servers],
+        "enable_sleep_mode": [server.enable_sleep_mode for server in servers],
+    }
+    if trainer_ids:
+        result.update(
+            placement=config.resources.placement,
+            trainer_gpus=len(trainer_ids),
+            **validate_rl_mesh(config, worker_world_size=len(trainer_ids)),
+            sleep_level=servers[0].sleep_level if config.resources.is_colocated else None,
+            physical_schedule=config.physical_schedule.value,
+            max_policy_age=0 if isinstance(config.schedule, SyncConfig) else config.schedule.max_policy_age,
+        )
+    return result
+
+
+def _resolve_rubric_callables(config: RLConfig) -> tuple[Any, Any]:
     """Resolve the recipe's rubric into ``(reward_fn, group_reward_fn)``.
 
     A legacy :class:`FunctionRubricConfig` keeps the exact existing
@@ -630,10 +707,6 @@ def _resolve_rubric_callables(config: RLConfig, *, screening_only: bool = False)
     rubric = config.rubric
     if isinstance(rubric, FunctionRubricConfig):
         reward = _resolve_trusted_path(rubric.fn, what="rubric.fn")
-        if screening_only:
-            from titaninfra.rl.prompt_filter import timed_screening_rubric
-
-            reward = timed_screening_rubric(reward)
         return reward, None
     terms = tuple(
         ResolvedRewardTerm(
@@ -682,7 +755,6 @@ class RolloutServiceFactory:
     hf_ckpt_path: str
     run_identity: RunIdentity | None = None
     task_binding: TaskPairBinding | None = None
-    screening_only: bool = False
 
     def __post_init__(self) -> None:
         _require_ckpt_path(self.hf_ckpt_path)
@@ -694,30 +766,25 @@ class RolloutServiceFactory:
         if self.task_binding:
             self.task_binding.verify(self.config, self.hf_ckpt_path)
         environment_config = self.config.environment
+        plan = resolve_schedule(self.config.train, rl=True)
         resources = self.config.resources
-        # A synchronous Mini math draw has fixed prompt and sibling slots.
-        # Rebuild their logical IDs from the committed draw serial, while the
-        # generator's run identity continues to scope each transport request.
-        stable_math_requests = (
+        # A refill can vary the width of each draw. Its group positions
+        # already include the restored stream cursor, even without a seed.
+        # Use the configured logical workers, even if only one group is
+        # active. The serving replica is assigned later and can change.
+        stable_training_requests = (
             self.run_identity is not None
-            and not self.screening_only
-            and self.config.model.name == "inkling2_loop/Mini"
             and self.config.algorithm.name == "grpo"
             and isinstance(self.config.schedule, SyncConfig)
-            and resources.global_rollout_pool
-            and resources.rollout_workers == 1
             and self.config.generator.seed is not None
             and not isinstance(environment_config, MessageEnvironmentConfig)
             and environment_config.max_turns == 1
-            and environment_config.rollout_fn == "examples.rl.math_env:rollout"
-            and isinstance(self.config.rubric, FunctionRubricConfig)
-            and self.config.rubric.fn == "titaninfra.rl.rubrics.math:boxed_math_reward"
         )
-        request_topology = (
-            (self.config.algorithm.num_prompts_per_step, resources.rollout_workers)
-            if self.task_binding or stable_math_requests
-            else None
-        )
+        request_topology: tuple[int | None, int] | None = None
+        if getattr(self.config.algorithm, "max_candidate_groups", None) is not None:
+            request_topology = (None, resources.rollout_workers)
+        elif self.task_binding or stable_training_requests:
+            request_topology = (self.config.algorithm.num_prompts_per_step, resources.rollout_workers)
         actor_mode = isinstance(environment_config, ActorEnvironmentConfig)
         if actor_mode and environment is None:
             raise ValueError(
@@ -760,7 +827,8 @@ class RolloutServiceFactory:
                 message_mask=self.config.rollout.message_mask,
                 repetition_detection=self.config.rollout.repetition_detection,
                 request_topology=request_topology,
-                block_metrics=self.config.diagnostics.block_metrics,
+                block_metrics=plan.rl.block_metrics,
+                log_sessions=plan.enabled,
                 environment_factory=environment_factory,
                 group_reward_fn=group_reward_fn,
             )
@@ -768,7 +836,7 @@ class RolloutServiceFactory:
             environment_factory = _resolve_trusted_path(
                 environment_config.factory, what="environment.factory"
             )
-            reward_fn, group_reward_fn = _resolve_rubric_callables(self.config, screening_only=self.screening_only)
+            reward_fn, group_reward_fn = _resolve_rubric_callables(self.config)
             return RolloutService(
                 renderer,
                 generator,
@@ -780,12 +848,13 @@ class RolloutServiceFactory:
                 message_mask=self.config.rollout.message_mask,
                 repetition_detection=self.config.rollout.repetition_detection,
                 request_topology=request_topology,
-                block_metrics=self.config.diagnostics.block_metrics,
+                block_metrics=plan.rl.block_metrics,
+                log_sessions=plan.enabled,
                 environment_factory=environment_factory,
                 group_reward_fn=group_reward_fn,
             )
         rollout_fn = _resolve_trusted_path(self.config.environment.rollout_fn, what="environment.rollout_fn")
-        reward_fn, group_reward_fn = _resolve_rubric_callables(self.config, screening_only=self.screening_only)
+        reward_fn, group_reward_fn = _resolve_rubric_callables(self.config)
         return RolloutService(
             renderer,
             generator,
@@ -797,7 +866,8 @@ class RolloutServiceFactory:
             message_mask=self.config.rollout.message_mask,
             repetition_detection=self.config.rollout.repetition_detection,
             request_topology=request_topology,
-            block_metrics=self.config.diagnostics.block_metrics,
+            block_metrics=plan.rl.block_metrics,
+            log_sessions=plan.enabled,
             group_reward_fn=group_reward_fn,
         )
 
@@ -838,7 +908,7 @@ class EnvironmentActorFactory:
                 f"environment, got {type(environment).__name__}"
             )
         factory = _resolve_trusted_path(environment.factory, what="environment.factory")
-        return EnvironmentSessionService(factory)
+        return EnvironmentSessionService(factory, log_sessions=resolve_schedule(self.config.train, rl=True).enabled)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -866,6 +936,7 @@ class GeneratorServiceFactory:
     run_identity: RunIdentity | None = None
     task_binding: TaskPairBinding | None = None
     replica_index: int | None = None
+    device_id: str | None = None
     monitor_config: Any = None
     weights: Any = None
     final_version: int | None = None
@@ -883,6 +954,7 @@ class GeneratorServiceFactory:
     dspark_raw_path: str | None = None
     dspark_source: dict[str, Any] | None = None
     draft_binding: Any = None
+    logging_enabled: bool = True
 
     def __post_init__(self) -> None:
         _require_ckpt_path(self.hf_ckpt_path)
@@ -901,6 +973,20 @@ class GeneratorServiceFactory:
             )
 
     def build(self) -> tuple[Any, Any]:
+        server_env = dict(self.server_env)
+        if self.device_id is not None:
+            actual = os.environ.get("CUDA_VISIBLE_DEVICES")
+            if actual != self.device_id or server_env.get("CUDA_VISIBLE_DEVICES", actual) != actual:
+                raise ValueError(
+                    f"generator replica {self.replica_index} expected CUDA_VISIBLE_DEVICES={self.device_id}, "
+                    f"got worker mask {actual!r} and server mask {server_env.get('CUDA_VISIBLE_DEVICES', actual)!r}"
+                )
+            if _cuda_device_count() != 1:
+                raise ValueError(f"generator replica {self.replica_index} requires exactly one visible CUDA device")
+            server_env["CUDA_VISIBLE_DEVICES"] = actual
+            if self.logging_enabled:
+                logger.info("RL generator replica=%s CUDA_VISIBLE_DEVICES=%s", self.replica_index, actual)
+
         from titaninfra.rl.runtime.actors import VLLMServerProcess
         from titaninfra.rl.services.generator import GeneratorService
 
@@ -922,7 +1008,6 @@ class GeneratorServiceFactory:
             dspark_kwargs = {"dspark_raw_path": self.dspark_raw_path, "dspark_source": self.dspark_source}
         elif self.dspark_raw_path is not None or self.dspark_source is not None:
             raise ValueError("factory DSpark provisioning requires generator.inkling2_dspark='factory'")
-        server_env = dict(self.server_env)
         if vllm_config.inkling2_dspark is not None:
             from titaninfra.rl.inkling2_draft_publication import ROOT_ENV, WARM_BOOTSTRAP_ENV, WARM_TARGET_PAIR_ENV
 
@@ -965,8 +1050,6 @@ class GeneratorServiceFactory:
 
 
 def _factory_dspark_inputs(hf_ckpt_path: str) -> tuple[Path, dict[str, Any]]:
-    import os
-
     from titaninfra.recipes.action.assets import read_override
     from titaninfra.rl.backends.vllm.inkling2_dspark import source_receipt
 
@@ -989,14 +1072,13 @@ def _default_generator_server_spec(
     replica_index: int = 0,
     *,
     factory_draft: tuple[Path, dict[str, Any]] | None = None,
-    screening_only: bool = False,
 ) -> tuple[tuple[str, ...], int, tuple[tuple[str, str], ...]]:
     """Default dev-mode ``vllm serve`` launch spec for the P2 generator.
 
-    The flags follow the locked vLLM 0.33.1 server build; the pinned HF
+    The flags follow the locked vLLM 0.35 server build; the pinned HF
     snapshot doubles as the served model path and the client ``base_url``
-    port as the server port. The CUDA mask is NOT set here — it comes from the generator proc
-    mesh's bootstrap env, and the server subprocess inherits it. Co-located
+    port as the server port. The factory verifies the generator proc's
+    bootstrap mask before passing it to the server subprocess. Co-located
     runs additionally set ``NCCL_MULTI_RANK_GPU_ENABLE=1`` on this launch
     contract (the same switch as the role bootstrap envs): the server joins
     the weight-publish communicator that shares its card with a trainer
@@ -1008,29 +1090,17 @@ def _default_generator_server_spec(
     port = urlsplit(generator_config.base_url).port
     if port is None:  # The replica helper already enforces this contract.
         raise ValueError("generator replica requires an explicit HTTP port")
-    max_num_seqs = _generator_max_num_seqs(config)
-    shares_trainer_card = (
-        config.resources.colocate_generators
-        and replica_index < config.resources.trainer_gpus
-    )
-    gpu_memory_utilization = (
-        config.resources.colocated_gpu_memory_utilization
-        if shares_trainer_card
-        else config.generator.gpu_memory_utilization
-    )
+    max_num_seqs = generator_config.max_num_seqs
     executable = "vllm"
     model_args = ()
     trust_args = ("--trust-remote-code",)
     startup_env = ()
-    dspark_mode = config.generator.inkling2_dspark
+    dspark_mode = generator_config.inkling2_dspark
     if dspark_mode is not None and config.model.name != "inkling2_loop/Mini":
         raise ValueError("factory DSpark requires the built-in Inkling-2-Mini server")
     if factory_draft is not None and dspark_mode is None:
         raise ValueError("factory DSpark launch receipt requires generator.inkling2_dspark='factory'")
     if config.model.family == "inkling2_loop":
-        import os
-        from pathlib import Path
-
         from titaninfra.recipes.action.assets import read_override
         from titaninfra.rl.weights.inkling_hf import CONFIG_ENV, SOURCE_ENV
 
@@ -1085,40 +1155,40 @@ def _default_generator_server_spec(
         "--logprobs-mode",
         "processed_logprobs",
         "--max-model-len",
-        str(config.generator.max_model_len or DEFAULT_SERVER_MAX_MODEL_LEN),
+        str(generator_config.max_model_len or DEFAULT_SERVER_MAX_MODEL_LEN),
         "--gpu-memory-utilization",
-        str(gpu_memory_utilization),
+        str(generator_config.gpu_memory_utilization),
         "--max-num-seqs",
         str(max_num_seqs),
+        "--weight-transfer-config",
+        f'{{"backend":"{config.weights.backend}"}}',
     ) + (
-        () if screening_only else ("--weight-transfer-config", f'{{"backend":"{config.weights.backend}"}}')
-    ) + (
-        ("--enforce-eager",) if config.generator.enforce_eager else ()
+        ("--enforce-eager",) if generator_config.enforce_eager else ()
     ) + (
         ("--enable-prefix-caching",)
-        if config.generator.enable_prefix_caching
+        if generator_config.enable_prefix_caching
         else ("--disable-prefix-caching",)
     ) + (
         ("--enable-prompt-tokens-details",) if generator_config.inkling2_r3_cache_isolation else ()
     ) + (
         ("--async-scheduling",)
-        if config.generator.async_scheduling
+        if generator_config.async_scheduling
         else ("--no-async-scheduling",)
     ) + (
-        ("--max-num-batched-tokens", str(config.generator.max_num_batched_tokens))
-        if config.generator.max_num_batched_tokens is not None
+        ("--max-num-batched-tokens", str(generator_config.max_num_batched_tokens))
+        if generator_config.max_num_batched_tokens is not None
         else ()
     ) + (
-        ("--enable-sleep-mode",) if config.generator.enable_sleep_mode else ()
+        ("--enable-sleep-mode",) if generator_config.enable_sleep_mode else ()
     ) + (
         ("--sleep-mode-offload-cudagraph",)
-        if config.generator.sleep_mode_offload_cudagraph
+        if generator_config.sleep_mode_offload_cudagraph
         else ()
     ) + (
         # The frozen inference-only weights are not resent, so the server
         # has to be told to keep them.
-        ("--sleep-preserve-parameter-names", *config.generator.sleep_preserve_parameter_names)
-        if config.generator.sleep_preserve_parameter_names
+        ("--sleep-preserve-parameter-names", *generator_config.sleep_preserve_parameter_names)
+        if generator_config.sleep_preserve_parameter_names
         else ()
     ) + (
         # Derived from the single algorithm-owned switch; there is no second
@@ -1129,9 +1199,12 @@ def _default_generator_server_spec(
         if config.algorithm.expert_replay.enabled
         else ()
     )
+    autotune = generator_config.enable_flashinfer_autotune
+    if autotune is not None:
+        command += ("--enable-flashinfer-autotune" if autotune else "--disable-flashinfer-autotune",)
     module = "titaninfra.rl.backends.vllm.digest_extension"
     mode = config.weights.full_checksum_mode
-    if config.generator.inkling2_single_decode_split:
+    if generator_config.inkling2_single_decode_split:
         extension = "SingleSplitDSparkWorker" if dspark_mode is not None else "SingleSplitDigestWorker"
         command += ("--worker-extension-cls", f"titaninfra.rl.backends.vllm.inkling2_split_worker.{extension}")
     elif dspark_mode is not None:
@@ -1144,7 +1217,7 @@ def _default_generator_server_spec(
     ):
         command += ("--worker-extension-cls", f"{module}.DigestWorker")
     env = (("VLLM_SERVER_DEV_MODE", "1"),) + (
-        (_NCCL_MULTI_RANK_GPU_ENV,) if config.resources.colocate_generators else ()
+        (_NCCL_MULTI_RANK_GPU_ENV,) if config.resources.is_colocated else ()
     )
     if config.weights.verification_mode == "sampled":
         command += ("--middleware", f"{module}.digest_middleware")
@@ -1179,9 +1252,7 @@ def _inkling2_plugin_pythonpath() -> str:
     every vLLM server process (API server, EngineCore, worker) without touching
     site-packages.
     """
-    import os
     import tempfile
-    from pathlib import Path
 
     import titaninfra
 
@@ -1227,61 +1298,26 @@ def _default_spawn_rollout_mesh(num_workers: int) -> Any:
     return spawn_cpu_procs(num_workers)
 
 
-def _make_default_spawn_gpu_meshes(
-    trainer_gpus: int,
-    generator_gpus: int,
-    *,
-    colocate_generators: bool = False,
-) -> Callable[[list[str]], tuple[Any, list[Any]]]:
-    """Build the real GPU-mesh spawn for the given role sizes.
+def _spawn_trainer_mesh(device_ids: Sequence[str], *, is_colocated: bool) -> Any:
+    """Use the whole ordered trainer mask for torch-elastic local ranks."""
+    from monarch.actor import default_bootstrap_cmd, this_host
+    from torchtitan.rl.actors.monarch.provisioning import PerHostProvisioner, _preimport_torch
 
-    Mirrors upstream ``spawn_proc_mesh``'s single-node path (same
-    provisioner, bootstrap helpers and bootstrap command), but the device
-    list comes from :func:`plan_device_ids` instead of the launch
-    environment, so a recipe can pin the run off GPU 0. Every role's
-    bootstrap env is merged through :func:`_merge_role_bootstrap_env`, so a
-    co-located run adds the experimental ``NCCL_MULTI_RANK_GPU_ENABLE=1``
-    switch to the trainer and every generator mesh uniformly (see there for
-    the safety contract).
-    """
+    from titaninfra.rl.weights.inkling_readback import OPT_IN
 
-    def spawn(device_ids: list[str]) -> tuple[Any, list[Any]]:
-        import os
-
-        from monarch.actor import default_bootstrap_cmd, this_host
-        from torchtitan.rl.actors.monarch.provisioning import (
-            PerHostProvisioner,
-            _preimport_torch,
-        )
-
-        from titaninfra.rl.weights.inkling_readback import OPT_IN
-
-        trainer_ids, generator_ids = plan_role_device_ids(
-            device_ids,
-            trainer_gpus,
-            generator_gpus,
-            colocate_generators=colocate_generators,
-        )
-        host_mesh = this_host()
-        trainer_provisioner = PerHostProvisioner(trainer_ids)
-        trainer_env = _merge_role_bootstrap_env(
-            trainer_provisioner.allocate(trainer_gpus),
-            colocate_generators=colocate_generators,
-        )
-        if os.environ.get(OPT_IN) == "1":
-            trainer_env[OPT_IN] = "1"
-        trainer_mesh = host_mesh.spawn_procs(
-            per_host={"gpus": trainer_gpus},
-            bootstrap=_preimport_torch,
-            bootstrap_command=default_bootstrap_cmd().with_env(trainer_env),
-        )
-        generator_meshes = list(_spawn_generator_meshes(generator_ids, colocate_generators=colocate_generators))
-        return trainer_mesh, generator_meshes
-
-    return spawn
+    trainer_env = _merge_role_bootstrap_env(
+        PerHostProvisioner(device_ids).allocate(len(device_ids)), is_colocated=is_colocated
+    )
+    if os.environ.get(OPT_IN) == "1":
+        trainer_env[OPT_IN] = "1"
+    return this_host().spawn_procs(
+        per_host={"gpus": len(device_ids)},
+        bootstrap=_preimport_torch,
+        bootstrap_command=default_bootstrap_cmd().with_env(trainer_env),
+    )
 
 
-def _spawn_generator_meshes(device_ids: Sequence[str], *, colocate_generators: bool = False) -> Iterable[Any]:
+def _spawn_generator_meshes(device_ids: Sequence[str], *, is_colocated: bool = False) -> Iterable[Any]:
     from monarch.actor import default_bootstrap_cmd, this_host
     from torchtitan.rl.actors.monarch.provisioning import PerHostProvisioner, _bootstrap_generator
 
@@ -1292,7 +1328,7 @@ def _spawn_generator_meshes(device_ids: Sequence[str], *, colocate_generators: b
             bootstrap=_bootstrap_generator,
             bootstrap_command=default_bootstrap_cmd().with_env(
                 _merge_role_bootstrap_env(
-                    PerHostProvisioner([device_id]).allocate(1), colocate_generators=colocate_generators
+                    PerHostProvisioner([device_id]).allocate(1), is_colocated=is_colocated
                 )
             ),
         )
@@ -1349,6 +1385,21 @@ class _TrainerServiceAdapter:
             )
         return results
 
+    async def initialize(self, config: RLConfig) -> dict[str, Any] | None:
+        from titaninfra.monitoring.experiment import validate_trainer_performance
+
+        results = self._rank_results("initialize", await self._actor.initialize.call())
+        # Older services and runs without worker logging return no receipt.
+        if all(value is None for value in results):
+            return None
+        try:
+            receipts = [validate_trainer_performance(config, value) for value in results]
+        except ValueError as error:
+            raise RuntimeError("trainer ranks returned invalid or missing performance receipts") from error
+        if any(receipt != receipts[0] for receipt in receipts[1:]):
+            raise RuntimeError("trainer ranks returned inconsistent performance receipts")
+        return receipts[0]
+
     @staticmethod
     def _agreed_version(versions: list[Any]) -> int:
         if any(isinstance(version, bool) or not isinstance(version, int) for version in versions):
@@ -1391,6 +1442,11 @@ class _TrainerServiceAdapter:
             or receipt_mesh.get(0).sender_rank != 0
         ):
             raise RuntimeError(f"trainer publish_weights returned invalid sender ranks: {senders!r}")
+        # The pool checks the rank-zero receipt against its live replicas.
+        # A dissenting sender would otherwise be hidden by reduction to rank zero.
+        counts = [getattr(receipt, "num_generators", None) for receipt in receipts]
+        if any(type(count) is not int or count < 1 for count in counts) or len(set(counts)) != 1:
+            raise RuntimeError(f"trainer publish_weights returned invalid receiver counts: {counts!r}")
         for receipt in receipts:
             if (
                 type(getattr(receipt, "policy_version", None)) is not int
@@ -1433,6 +1489,38 @@ class _TrainerServiceAdapter:
         return result_mesh.get(0)
 
 
+async def _start_generator_actors(actors: Sequence[Any], version: int, draft_binding: DraftBinding | None) -> None:
+    """Verify every warm acknowledgement before releasing the first replica."""
+    bootstrap = None
+    if version == 0 and draft_binding is not None and draft_binding.warm_manifest_sha256 is not None:
+        bootstrap = draft_binding.bootstrap_export()
+
+    async def start_replica(actor: Any) -> Any:
+        if bootstrap is not None:
+            return await actor.start.call_one(bootstrap_draft=bootstrap)
+        if draft_binding is not None and version > 0:
+            return await actor.start.call_one(admission_version=version)
+        return await actor.start.call()
+
+    starts = [asyncio.create_task(start_replica(actor)) for actor in actors]
+    try:
+        started = await asyncio.gather(*starts)
+        if bootstrap is not None:
+            draft_binding.validate_bootstrap(bootstrap, started, len(actors))
+            path = draft_binding.root.parent / "warm-start-v0.json"
+            with path.open("x", encoding="utf-8") as stream:
+                json.dump({"policy_version": 0, "replicas": started}, stream, sort_keys=True, allow_nan=False)
+                stream.write("\n")
+            pair = (0, started[0]["target_inventory_sha256"], started[0]["resident_draft_sha256"])
+            starts = [asyncio.ensure_future(actor.activate_pair.call_one(*pair)) for actor in actors]
+            await asyncio.gather(*starts)
+    except BaseException:
+        for task in starts:
+            task.cancel()
+        await asyncio.gather(*starts, return_exceptions=True)
+        raise
+
+
 class _GeneratorServiceAdapter:
     """Controller seam over one generator or a synchronous replica pool."""
 
@@ -1460,8 +1548,10 @@ class _GeneratorServiceAdapter:
     async def verify_and_resume(self, version: int, receipt: Any) -> Any:
         return await self._pool.verify_and_resume(version, receipt)
 
-    async def restore(self, version: int, receipt: Any) -> Any:
-        return await self._pool.restore(version, receipt)
+    async def restore(
+        self, version: int, receipt: Any, *, check_pair: Callable[[Any], None] | None = None
+    ) -> Any:
+        return await self._pool.restore(version, receipt, check_pair=check_pair)
 
     async def probe(self, version: int) -> Any:
         return await self._pool.probe(version)
@@ -1534,10 +1624,8 @@ class MonarchRuntime:
     Keyword-only seams (``device_ids``, ``spawn_rollout_mesh``,
     ``spawn_env_mesh``, ``spawn_gpu_meshes``, ``setup_elastic_env``,
     ``controller_factory``, ``loop``) are internal test hooks, not a user
-    plugin API. ``device_ids`` overrides the recipe's
-    ``resources.device_ids``; when both are unset the plan is the zero-based
-    range. ``spawn_env_mesh`` is consulted only for an
-    :class:`~titaninfra.rl.config.ActorEnvironmentConfig` recipe: the
+    plugin API. A test device list must agree with any configured IDs.
+    For an :class:`~titaninfra.config.ActorEnvironmentConfig` recipe: the
     environment actor runs on its own CPU mesh sized by the config's
     ``workers``, spawned before the rollout actor that holds its handle; the
     same count is passed to that actor as ``environment_workers``. An inline
@@ -1557,8 +1645,7 @@ class MonarchRuntime:
         controller_factory: Callable[[Any, Any, Any, Any], Any] | None = None,
         loop: Any | None = None,
         run_identity: RunIdentity | None = None,
-        screening_only: bool = False,
-        screening_root: Path | None = None,
+        planned_shapes: ShapeReport | None = None,
     ) -> None:
         if not isinstance(config, RLConfig):
             raise TypeError(f"MonarchRuntime expects an RLConfig recipe, got {type(config).__name__}")
@@ -1567,43 +1654,15 @@ class MonarchRuntime:
             raise TypeError(f"hf_ckpt_path must be a string or None, got {hf_ckpt_path!r}")
         if run_identity is not None and not isinstance(run_identity, RunIdentity):
             raise TypeError("run_identity must be a RunIdentity or None")
-        if type(screening_only) is not bool:
-            raise TypeError("screening_only must be a Boolean")
-        if screening_root is not None and (not screening_only or not isinstance(screening_root, Path)):
-            raise ValueError("screening_root requires a Path and a screening-only runtime")
-        self._screening_root = screening_root
-        if screening_only:
-            settings = config.prompt_filter
-            if (
-                run_identity is not None
-                or settings is None
-                or not settings.enabled
-                or not isinstance(config.schedule, SyncConfig)
-                or config.algorithm.name != "grpo"
-                or config.environment.max_turns != 1
-                or config.resources.colocate_generators
-                or not config.resources.global_rollout_pool
-                or isinstance(config.environment, ActorEnvironmentConfig)
-                or getattr(config.environment, "turn_ledger", None) is not None
-                or config.generator.inkling2_dspark not in (None, "factory")
-                or spawn_gpu_meshes is not None
-                or controller_factory is not None
-            ):
-                raise ValueError("screening_only requires an unbound synchronous generator-only prompt filter")
-        self._screening_only = screening_only
-        self._screening_closed_cleanly = False
+        # Direct callers can bypass the RLTrainer launch validation.
+        config = RLConfig.model_validate(config)
+        validate_rl_mesh(config)
+        self._planned_shapes = planned_shapes
         self._run_identity = run_identity
         self._config = config
+        self._plan = resolve_schedule(config.train, rl=True)
         self._hf_ckpt_path = hf_ckpt_path
-        # Explicit device plan: the keyword seam wins over the recipe's
-        # ``resources.device_ids`` (None at both layers keeps automatic
-        # zero-based planning).
-        if device_ids is not None:
-            self._explicit_device_ids: list[str] | None = list(device_ids)
-        elif config.resources.device_ids is not None:
-            self._explicit_device_ids = list(config.resources.device_ids)
-        else:
-            self._explicit_device_ids = None
+        self._explicit_device_ids = validate_device_ids(device_ids)
         self._spawn_rollout_mesh = spawn_rollout_mesh
         self._spawn_env_mesh = spawn_env_mesh
         self._spawn_gpu_meshes = spawn_gpu_meshes
@@ -1613,6 +1672,7 @@ class MonarchRuntime:
         self._closed = False
         self._step_lock = asyncio.Lock()
         self._initial_state: dict[str, Any] | None = None
+        self.trainer_performance: dict[str, Any] | None = None
         # Last provisioning phase reached by ``_start``; read by the
         # constructor's timeout path to name the wedge in the RuntimeError.
         self._phase = "queued"
@@ -1666,20 +1726,21 @@ class MonarchRuntime:
             raise RuntimeError("MonarchRuntime has not restored its initial state")
         return dict(self._initial_state)
 
-    def run_step(self, samples: Sequence[Sample], *, force_checkpoint: bool = False) -> Any:
+    def run_step(
+        self, samples: Sequence[Sample], *, force_checkpoint: bool = False,
+        refill: Callable[[int], Sequence[Sample]] | None = None,
+    ) -> Any:
         """Run one synchronous controller step on the runtime's event loop.
 
-        When ``config.diagnostics.needs_rollout_groups`` is set, the controller
+        When ``plan.rl.needs_rollout_groups`` is set, the controller
         also attaches the raw resolved rollout groups to the result; the
         lightweight metrics dict is filled either way once groups resolve.
         """
-        if self._screening_only:
-            raise ControllerStateError("screening-only runtime cannot train")
         if self._closed:
             raise RuntimeError("MonarchRuntime is closed; run_step is refused")
         if isinstance(self._config.schedule, PipelinedConfig):
             raise ControllerStateError(_PIPELINE_SYNC_API_REFUSAL)
-        return self._submit(self._run_step_async(samples, force_checkpoint=force_checkpoint)).result()
+        return self._submit(self._run_step_async(samples, force_checkpoint=force_checkpoint, refill=refill)).result()
 
     def _async_controller(self) -> AsyncController:
         if self._closed or not isinstance(self._config.schedule, AsyncConfig):
@@ -1689,7 +1750,7 @@ class MonarchRuntime:
     def submit_step(self, samples: Sequence[Sample]) -> int:
         controller = self._async_controller()
         return self._submit(
-            controller.submit_step(samples, include_groups=self._config.diagnostics.needs_rollout_groups)
+            controller.submit_step(samples, include_groups=self._plan.rl.needs_rollout_groups)
         ).result()
 
     def commit_next(self, *, force_checkpoint: bool = False, timeout: float | None = None) -> Any:
@@ -1717,13 +1778,13 @@ class MonarchRuntime:
         only non-blocking bridge — the concurrency between this prepare and
         the previous commit's deferred save IS the pipeline — and it is
         refused on a synchronous schedule, where no such operation exists.
-        ``include_groups`` is bridged from ``config.diagnostics.needs_rollout_groups``
+        ``include_groups`` is bridged from ``plan.rl.needs_rollout_groups``
         exactly like ``run_step``.
         """
         if self._closed:
             raise RuntimeError("MonarchRuntime is closed; prepare_step is refused")
         self._require_pipelined_schedule("prepare_step")
-        if self._config.diagnostics.needs_rollout_groups:
+        if self._plan.rl.needs_rollout_groups:
             return self._submit(self._controller.prepare_step(samples, include_groups=True))
         # Legacy shape, mirroring ``_run_step_async``: no keyword is forwarded
         # so controller fakes without the opt-in parameter keep working.
@@ -1774,66 +1835,20 @@ class MonarchRuntime:
                 "the synchronous schedule drives run_step/run_rollout_test only"
             )
 
-    async def _run_step_async(self, samples: Sequence[Sample], *, force_checkpoint: bool = False) -> Any:
-        options = {"force_checkpoint": True} if force_checkpoint else {}
+    async def _run_step_async(
+        self, samples: Sequence[Sample], *, force_checkpoint: bool = False,
+        refill: Callable[[int], Sequence[Sample]] | None = None,
+    ) -> Any:
+        options: dict[str, Any] = {"force_checkpoint": True} if force_checkpoint else {}
+        if refill is not None:
+            options["refill"] = refill
         async with self._step_lock:
-            if self._config.diagnostics.needs_rollout_groups:
+            if self._plan.rl.needs_rollout_groups:
                 return await self._controller.run_step(samples, include_groups=True, **options)
             # Legacy shape: no keyword is forwarded so existing controller
             # fakes (and any custom controller without the opt-in parameter)
             # keep working unchanged.
             return await self._controller.run_step(samples, **options)
-
-    def bind_prompt_filter(self, binding: Mapping[str, Any]) -> None:
-        """Install a frozen selection on the controller loop before training begins."""
-        settings = self._config.prompt_filter
-        if self._screening_only or self._closed or settings is None or not settings.enabled:
-            raise RuntimeError("prompt filtering requires an active, enabled runtime")
-
-        async def bind():
-            async with self._step_lock:
-                self._controller.bind_prompt_filter(binding)
-
-        self._submit(bind()).result()
-
-    def run_prompt_screening(self, samples: Sequence[Sample]) -> tuple[StepResult, ...]:
-        """Run one bounded window of logical screening batches on the frozen pool."""
-        if self._closed:
-            raise RuntimeError("MonarchRuntime is closed; run_prompt_screening is refused")
-        return self._submit(self._run_prompt_screening_async(samples)).result()
-
-    async def _run_prompt_screening_async(self, samples: Sequence[Sample]) -> tuple[StepResult, ...]:
-        async with self._step_lock:
-            settings = self._config.prompt_filter
-            if (
-                not self._screening_only
-                or not self._config.resources.global_rollout_pool
-                or settings is None
-                or not settings.enabled
-            ):
-                raise ValueError("prompt screening requires a dedicated enabled frozen batch")
-            siblings = self._config.algorithm.group_size
-            rounds = (settings.samples_per_prompt or siblings) // siblings
-            width = settings.resolve_prompts_per_batch(
-                authorized_gpu_count=self._config.resources.generator_gpus, group_size=siblings
-            )
-            window_batches = getattr(settings, "streaming_window_batches", 1)
-            if type(window_batches) is not int or window_batches < 1 or (window_batches > 1 and not settings.streaming):
-                raise ValueError("multi-batch prompt screening requires enabled streaming")
-            window_width = width * window_batches
-            count = len(samples)
-            if (
-                count > settings.sample_count
-                or not count
-                or count not in (window_width, settings.sample_count % window_width)
-            ):
-                raise ValueError(
-                    "prompt screening requires one complete window or the configured short final batch window"
-                )
-            seeds = tuple(settings.seed + index for index in range(rounds))
-            if window_batches > 1:
-                return await self._controller.freeze_screening(samples, request_seeds=seeds, batch_width=width)
-            return await self._controller.freeze_screening(samples, request_seeds=seeds)
 
     def run_rollout_test(
         self,
@@ -1842,7 +1857,6 @@ class MonarchRuntime:
         include_groups: bool = False,
         request_seed: int | None = None,
         global_evaluation: bool = False,
-        prompt_screening: bool = False,
     ) -> Any:
         """Run one synchronous frozen-policy rollout test on the runtime's loop.
 
@@ -1855,12 +1869,10 @@ class MonarchRuntime:
         """
         if self._closed:
             raise RuntimeError("MonarchRuntime is closed; run_rollout_test is refused")
-        if self._screening_only and global_evaluation:
-            raise ControllerStateError("screening-only runtime cannot run global evaluation")
         return self._submit(
             self._run_rollout_test_async(
                 samples, include_groups=include_groups, request_seed=request_seed,
-                global_evaluation=global_evaluation, prompt_screening=prompt_screening,
+                global_evaluation=global_evaluation,
             )
         ).result()
 
@@ -1871,37 +1883,11 @@ class MonarchRuntime:
         include_groups: bool = False,
         request_seed: int | None = None,
         global_evaluation: bool = False,
-        prompt_screening: bool = False,
     ) -> Any:
         async with self._step_lock:
             options = {} if request_seed is None else {"request_seed": request_seed}
             if type(global_evaluation) is not bool:
                 raise TypeError("global_evaluation must be a Boolean")
-            if type(prompt_screening) is not bool:
-                raise TypeError("prompt_screening must be a Boolean")
-            if prompt_screening:
-                settings = self._config.prompt_filter
-                if (
-                    not self._screening_only
-                    or global_evaluation
-                    or not include_groups
-                    or not self._config.resources.global_rollout_pool
-                    or settings is None
-                    or not settings.enabled
-                ):
-                    raise ValueError("global prompt screening requires a dedicated enabled frozen batch")
-                siblings = self._config.algorithm.group_size
-                rounds = (settings.samples_per_prompt or siblings) // siblings
-                if type(request_seed) is not int or not settings.seed <= request_seed < settings.seed + rounds:
-                    raise ValueError("request seed is outside the configured prompt screening rounds")
-                width = settings.resolve_prompts_per_batch(
-                    authorized_gpu_count=self._config.resources.generator_gpus, group_size=siblings
-                )
-                count = len(samples)
-                if not count or count not in (width, settings.sample_count % width):
-                    raise ValueError("prompt screening requires one complete batch or the configured short final batch")
-                samples = _validate_evaluation_samples(samples, count)
-                options["evaluation_prompts"] = count
             if global_evaluation:
                 if not self._config.resources.global_rollout_pool:
                     raise ValueError("global evaluation requires resources.global_rollout_pool")
@@ -1931,8 +1917,6 @@ class MonarchRuntime:
         loop stop. Teardown errors are logged, never raised.
         """
         if self._closed:
-            if self._screening_only and not self._screening_closed_cleanly:
-                raise RuntimeError("screening runtime did not confirm GPU teardown")
             return
         self._closed = True
         budget = self._config.resources.shutdown_timeout_seconds
@@ -1942,8 +1926,6 @@ class MonarchRuntime:
                 future.result(timeout=budget + _TEARDOWN_GRACE_SECONDS)
             except concurrent.futures.TimeoutError:
                 future.cancel()
-                if self._screening_only:
-                    raise RuntimeError("screening runtime timed out before confirming GPU teardown") from None
                 logger.error(
                     "close exceeded the shutdown budget (%.3fs); continuing with loop stop",
                     budget,
@@ -1963,28 +1945,26 @@ class MonarchRuntime:
         config = self._config
         resources = config.resources
 
-        required_gpus = resources.generator_gpus
-        if not self._screening_only:
-            required_gpus = (
-                max(resources.trainer_gpus, resources.generator_gpus)
-                if resources.colocate_generators
-                else resources.trainer_gpus + resources.generator_gpus
-            )
-        planned_ids = plan_device_ids(required_gpus, self._explicit_device_ids)
-        if self._screening_only and (
-            len(set(planned_ids)) != required_gpus
-            or (self._explicit_device_ids is not None and len(self._explicit_device_ids) != required_gpus)
-        ):
-            raise ValueError("screening_only requires exactly generator_gpus unique device IDs")
+        self._phase = "resolving GPU allocation"
+        planned_ids = resolve_device_ids(
+            resources,
+            check_available=self._spawn_gpu_meshes is None,
+            device_ids=self._explicit_device_ids,
+        )
+        trainer_ids, generator_ids = plan_role_device_ids(planned_ids, resources)
+        servers = _generator_configs(config)
+        self.gpu_topology = _gpu_topology(config, trainer_ids, generator_ids, servers)
+        if self._plan.enabled:
+            logger.info("RL GPU topology %s", json.dumps(self.gpu_topology, sort_keys=True))
 
         self._phase = "resolving task identity"
-        task_binding = checkpoint_step = None
-        if not self._screening_only:
-            task_binding = bind_task_pair(
-                config, self._hf_ckpt_path or "", self._run_identity.paths.attempt_root if self._run_identity else None
-            )
-            if task_binding or getattr(config, "mtp", None) is not None:
-                checkpoint_step = _bound_checkpoint_step(config, task_binding.digest if task_binding else None)
+        checkpoint_step = None
+        task_binding = bind_task_pair(
+            config, self._hf_ckpt_path or "", self._run_identity.paths.attempt_root if self._run_identity else None
+        )
+        bound_checkpoint = uses_bound_checkpoint(config)
+        if bound_checkpoint:
+            checkpoint_step = _bound_checkpoint_step(config, task_binding.digest if task_binding else None)
         factory_draft = None
         draft_binding = None
         dspark_kwargs = {}
@@ -2023,22 +2003,29 @@ class MonarchRuntime:
             spawn_env = self._spawn_env_mesh or _default_spawn_rollout_mesh
             self._environment_mesh = spawn_env(config.environment.workers)
 
-        if self._screening_only:
-            # Keep each handle even if the next replica fails to provision.
-            self._generator_meshes.extend(_spawn_generator_meshes(planned_ids))
-        else:
-            spawn_gpu = self._spawn_gpu_meshes or _make_default_spawn_gpu_meshes(
-                resources.trainer_gpus,
-                resources.generator_gpus,
-                colocate_generators=resources.colocate_generators,
+        if self._spawn_gpu_meshes is None:
+            # Retain every handle immediately so a later spawn failure closes
+            # the trainer and all successfully started replicas.
+            self._trainer_mesh = _spawn_trainer_mesh(trainer_ids, is_colocated=resources.is_colocated)
+            self._generator_meshes.extend(
+                _spawn_generator_meshes(generator_ids, is_colocated=resources.is_colocated)
             )
-            self._trainer_mesh, self._generator_meshes = spawn_gpu(planned_ids)
+        else:
+            self._trainer_mesh, self._generator_meshes = self._spawn_gpu_meshes(planned_ids)
 
-            setup_elastic = self._setup_elastic_env or _default_setup_elastic_env
-            self._phase = "setting up elastic env"
-            await setup_elastic(self._trainer_mesh)
-            for mesh in self._generator_meshes:
-                await setup_elastic(mesh)
+        meshes = [self._trainer_mesh, *self._generator_meshes]
+        if (
+            len(self._generator_meshes) != len(generator_ids)
+            or any(mesh is None for mesh in meshes)
+            or len({id(mesh) for mesh in meshes}) != len(meshes)
+        ):
+            raise ValueError("Monarch must provide a distinct mesh for every GPU role and generator replica")
+
+        setup_elastic = self._setup_elastic_env or _default_setup_elastic_env
+        self._phase = "setting up elastic env"
+        await setup_elastic(self._trainer_mesh)
+        for mesh in self._generator_meshes:
+            await setup_elastic(mesh)
 
         from titaninfra.rl.runtime.actors import (
             EnvironmentActor,
@@ -2052,22 +2039,22 @@ class MonarchRuntime:
         identity_kwargs = {"run_identity": self._run_identity} if self._run_identity is not None else {}
         if task_binding is not None:
             identity_kwargs["task_binding"] = task_binding
-        if not self._screening_only:
-            self._trainer_actor = self._trainer_mesh.spawn(
-                "trainer", TrainerActor, TrainerServiceFactory(
-                    config, ckpt_path, **identity_kwargs,
-                    **({"checkpoint_step": checkpoint_step} if checkpoint_step is not None else {}),
-                    **({"draft_binding": draft_binding} if draft_binding is not None else {}),
-                )
+        self._trainer_actor = self._trainer_mesh.spawn(
+            "trainer", TrainerActor, TrainerServiceFactory(
+                config, ckpt_path, trainer_device_ids=tuple(trainer_ids), **identity_kwargs,
+                planned_shapes=self._planned_shapes,
+                **({"checkpoint_step": checkpoint_step} if checkpoint_step is not None else {}),
+                **({"draft_binding": draft_binding} if draft_binding is not None else {}),
             )
+        )
         for index, mesh in enumerate(self._generator_meshes):
             name = "generator" if len(self._generator_meshes) == 1 else f"generator_{index}"
             server_options = {"factory_draft": factory_draft} if factory_draft is not None else {}
-            if self._screening_only:
-                server_options["screening_only"] = True
             command, port, env = _default_generator_server_spec(config, ckpt_path, index, **server_options)
             factory = GeneratorServiceFactory(
-                vllm_config=_replica_generator_config(config, index),
+                vllm_config=servers[index],
+                replica_index=index,
+                device_id=generator_ids[index],
                 hf_ckpt_path=ckpt_path,
                 model_family=config.model.family,
                 renderer_family=_resolve_renderer_family(config),
@@ -2080,9 +2067,9 @@ class MonarchRuntime:
                     config.resources.startup_timeout_seconds, _MIN_VLLM_READINESS_TIMEOUT_SECONDS
                 ),
                 expert_replay=config.algorithm.expert_replay,
+                logging_enabled=self._plan.enabled,
                 **dspark_kwargs,
-                **({**identity_kwargs, "replica_index": index,
-                    "monitor_config": config.train.logging.resources} if identity_kwargs else {}),
+                **({**identity_kwargs, "monitor_config": self._plan.diagnostics.resources} if identity_kwargs else {}),
             )
             self._generator_actors.append(mesh.spawn(name, GeneratorActor, factory))
         if actor_environment:
@@ -2096,6 +2083,12 @@ class MonarchRuntime:
                 else self._generator_actors
             ),
         }
+        if not self._plan.enabled:
+            rollout_spawn_kwargs["log_sessions"] = False
+        elif resources.global_rollout_pool and (
+            self._plan.rl.needs_rollout_groups or self._plan.diagnostics.resources.vllm_scrape
+        ):
+            rollout_spawn_kwargs["trace_credits"] = True
         if actor_environment:
             # Monarch ships the handle out-of-band as a remote reference,
             # exactly like the generator handle above. The configured mesh
@@ -2107,7 +2100,7 @@ class MonarchRuntime:
             self._rollout_mesh.spawn(
                 "rollout_worker",
                 RolloutWorkerActor,
-                RolloutServiceFactory(config, ckpt_path, screening_only=self._screening_only, **identity_kwargs),
+                RolloutServiceFactory(config, ckpt_path, **identity_kwargs),
                 **rollout_spawn_kwargs,
             )
         )
@@ -2117,79 +2110,55 @@ class MonarchRuntime:
         # brings the vLLM server up and commits the born evidence. Both fan
         # out over ``.call`` (all ranks must run them); a failure here aborts
         # provisioning via the constructor's cleanup path.
-        trainer_service = None
-        if self._screening_only:
-            version = 0
-            self._initial_state = {
-                "policy_version": version,
-                "data_cursor": 0,
-                "step_serial": 0,
-                "totals": {"accepted": 0, "excluded": 0, "pending": 0},
-            }
-        else:
-            self._phase = "initializing trainer"
-            await self._trainer_actor.initialize.call()
-            trainer_service = _TrainerServiceAdapter(self._trainer_actor, trainer_ranks=resources.trainer_gpus)
-            self._phase = "reading trainer resume state"
-            resumed = await trainer_service.resume_state()
-            if not isinstance(resumed, Mapping):
-                raise TypeError(f"trainer resume_state must be a mapping, got {type(resumed).__name__}")
-            self._initial_state = dict(resumed)
-            ledger_path = getattr(config.environment, 'turn_ledger', None)
-            if ledger_path or 'turn_ledger' in resumed:
-                from titaninfra.rl.agent.ledger import TurnLedger
+        self._phase = "initializing trainer"
+        trainer_service = _TrainerServiceAdapter(self._trainer_actor, trainer_ranks=resources.trainer_gpus)
+        self.trainer_performance = await trainer_service.initialize(config)
+        self._phase = "reading trainer resume state"
+        resumed = await trainer_service.resume_state()
+        if not isinstance(resumed, Mapping):
+            raise TypeError(f"trainer resume_state must be a mapping, got {type(resumed).__name__}")
+        self._initial_state = dict(resumed)
+        ledger_path = getattr(config.environment, 'turn_ledger', None)
+        if ledger_path or 'turn_ledger' in resumed:
+            from titaninfra.rl.agent.ledger import TurnLedger
 
-                self._initial_state['turn_ledger'] = TurnLedger.resume(ledger_path, resumed).identity
-            version = self._initial_state.get("policy_version")
-            if isinstance(version, bool) or not isinstance(version, int) or version < 0:
-                raise ValueError(f"resume policy_version must be a nonnegative integer, got {version!r}")
+            self._initial_state['turn_ledger'] = TurnLedger.resume(ledger_path, resumed).identity
+        version = self._initial_state.get("policy_version")
+        if isinstance(version, bool) or not isinstance(version, int) or version < 0:
+            raise ValueError(f"resume policy_version must be a nonnegative integer, got {version!r}")
 
-            if resources.release_trainer_cache_before_generator_start:
-                # Initialization includes checkpoint restoration. Only the validated
-                # committed policy is live, and no generator has started yet.
-                self._phase = "releasing trainer CUDA cache before generator startup"
-                await trainer_service.release_unused_memory()
+        if isinstance(resources, ColocatedGPUConfig) and resources.release_trainer_cache_before_generator_start:
+            # Initialization includes checkpoint restoration. Only the validated
+            # committed policy is live, and no generator has started yet.
+            self._phase = "releasing trainer CUDA cache before generator startup"
+            await trainer_service.release_unused_memory()
 
         self._phase = "starting generators"
 
-        bootstrap = None
-        if version == 0 and draft_binding is not None and draft_binding.warm_manifest_sha256 is not None:
-            bootstrap = draft_binding.bootstrap_export()
-
-        async def start_replica(actor: Any) -> Any:
-            if bootstrap is not None:
-                return await actor.start.call_one(bootstrap_draft=bootstrap)
-            return await actor.start.call()
-
-        starts = [asyncio.create_task(start_replica(actor)) for actor in self._generator_actors]
-        try:
-            started = await asyncio.gather(*starts)
-            if bootstrap is not None:
-                draft_binding.validate_bootstrap(bootstrap, started, len(self._generator_actors))
-                path = draft_binding.root.parent / "warm-start-v0.json"
-                with path.open("x", encoding="utf-8") as stream:
-                    json.dump({"policy_version": 0, "replicas": started}, stream, sort_keys=True, allow_nan=False)
-                    stream.write("\n")
-        except BaseException:
-            for task in starts:
-                task.cancel()
-            await asyncio.gather(*starts, return_exceptions=True)
-            raise
+        await _start_generator_actors(self._generator_actors, version, draft_binding)
 
         if version > 0:
             self._phase = "replaying committed weights"
             generator_service = _GeneratorServiceAdapter(self._generator_actors)
-            await generator_service.pause(mode="wait", clear_cache=True)
+            # Online replicas already paused inside start, before becoming callable.
+            if draft_binding is None:
+                await generator_service.pause(mode="wait", clear_cache=True)
             receipt = await trainer_service.publish_weights(version)
-            verification = await generator_service.restore(version, receipt)
-            if draft_binding is not None:
+
+            def check_pair(proof: Any) -> None:
+                assert draft_binding is not None
                 restored = dict(
                     self._initial_state,
                     weight_receipt=dataclasses.asdict(receipt),
-                    weight_verification=dataclasses.asdict(verification),
+                    weight_verification=dataclasses.asdict(proof),
                 )
                 draft_binding.validate_restored_pair(self._initial_state, restored, len(self._generator_actors))
-            if task_binding is not None or draft_binding is not None:
+
+            if draft_binding is not None:
+                verification = await generator_service.restore(version, receipt, check_pair=check_pair)
+            else:
+                verification = await generator_service.restore(version, receipt)
+            if bound_checkpoint:
                 await _record_restored_policy(
                     self._run_identity.paths.attempt_root if self._run_identity else None,
                     self._initial_state, receipt, verification, len(self._generator_actors),
@@ -2217,43 +2186,34 @@ class MonarchRuntime:
             controller_kwargs["rollout_timeout"] = config.environment.timeout_seconds
         if pipelined:
             controller_kwargs["max_policy_age"] = config.schedule.max_policy_age
+            if controller_factory is PipelinedController:
+                controller_kwargs["log_events"] = self._plan.enabled
         if pipelined or config.physical_schedule is not ScheduleMode.STATIC_DISJOINT:
             controller_kwargs["schedule"] = config.physical_schedule
         from titaninfra.rl.services.rollout_router import RolloutGroupRouter
 
         self._controller = controller_factory(
             RolloutGroupRouter.from_actor(
-                self._rollout_actors[0], resources.rollout_workers
+                self._rollout_actors[0], resources.rollout_workers, log_sessions=self._plan.enabled
             ),
             trainer_service,
             _GeneratorServiceAdapter(self._generator_actors),
             config.algorithm,
             **controller_kwargs,
         )
-        monitor = config.train.logging.resources
-        root = self._run_identity.paths.attempt_root if self._run_identity else self._screening_root
+        monitor = self._plan.diagnostics.resources
+        root = self._run_identity.paths.attempt_root if self._run_identity else None
         if root is not None and monitor.enabled and monitor.vllm_scrape:
             from titaninfra.rl.backends.vllm.http import UrllibTransport
-            from titaninfra.rl.runtime.serving_health import ScreeningProgress, watch_replicas
+            from titaninfra.rl.runtime.serving_health import watch_replicas
 
-            servers = _generator_configs(config)
             replicas = [
                 (actor, UrllibTransport(generator.base_url, monitor.scrape_timeout_seconds))
                 for actor, generator in zip(self._generator_actors, servers, strict=True)
             ]
-            # Training workers own their metrics readers. A frozen screening
-            # pool has no RunIdentity or worker logs, so the driver samples it.
-            options = {}
-            name = "serving_health.jsonl"
-            if self._screening_only:
-                name = "screening_health.jsonl"
-                options["progress"] = [
-                    ScreeningProgress(server.base_url, max_bytes=monitor.scrape_max_bytes) for server in servers
-                ]
             self._serving_health = asyncio.create_task(watch_replicas(
-                replicas, root / name,
+                replicas, root / "serving_health.jsonl",
                 interval=monitor.interval_seconds, timeout=monitor.scrape_timeout_seconds,
-                **options,
             ))
         self._phase = "ready"
 
@@ -2312,7 +2272,6 @@ class MonarchRuntime:
             if mesh is not None
         }
         health_seconds = controller_seconds = actor_seconds = 0.0
-        actor_failures = []
         try:
             if self._serving_health is not None:
                 self._serving_health.cancel()
@@ -2323,37 +2282,40 @@ class MonarchRuntime:
             await self._close_controller(deadline)
             controller_seconds = now() - controller_started
             actors_started = now()
-            actor_failures = await self._close_actors(deadline)
+            await self._close_actors(deadline)
             actor_seconds = now() - actors_started
         finally:
+            proc_idle = _proc_stop_idle_seconds()
             mesh_started = now()
             remaining = max(0.0, deadline - mesh_started)
             failures = await stop_meshes((mesh for _, mesh in meshes.values()), deadline=deadline)
             mesh_seconds = now() - mesh_started
             for mesh, exc in failures:
                 logger.error(
-                    "mesh stop failed (isolated): role=%s mesh=%r: %s",
+                    "mesh stop failed (isolated): role=%s origin=%s error_type=%s mesh=%r: %s",
                     meshes[id(mesh)][0],
+                    "driver_deadline" if isinstance(exc, _TeardownDeadlineExpired) else "mesh",
+                    type(exc).__name__,
                     mesh,
                     exc,
                 )
-            log = logger.warning if failures else logger.info
-            log(
-                "RL teardown timings: budget_s=%.3f health_s=%.3f controller_s=%.3f actors_s=%.3f "
-                "mesh_budget_s=%.3f mesh_s=%.3f mesh_failures=%d",
-                budget,
-                health_seconds,
-                controller_seconds,
-                actor_seconds,
-                remaining,
-                mesh_seconds,
-                len(failures),
-            )
+            if self._plan.enabled or failures:
+                log = logger.warning if failures else logger.info
+                log(
+                    "RL teardown timings: budget_s=%.3f health_s=%.3f controller_s=%.3f actors_s=%.3f "
+                    "mesh_budget_s=%.3f mesh_s=%.3f proc_stop_max_idle_s=%s mesh_failures=%d",
+                    budget,
+                    health_seconds,
+                    controller_seconds,
+                    actor_seconds,
+                    remaining,
+                    mesh_seconds,
+                    proc_idle,
+                    len(failures),
+                )
             # Let cancellations of abandoned close/stop tasks settle before
             # the loop is stopped behind us.
             await asyncio.sleep(0)
-        if getattr(self, "_screening_only", False) and (actor_failures or failures):
-            raise RuntimeError("screening runtime did not confirm actor shutdown and mesh stop")
 
     async def _close_controller(self, deadline: float) -> None:
         """Bounded controller close before any actor teardown.
@@ -2379,7 +2341,7 @@ class MonarchRuntime:
         except Exception:
             logger.exception("RL controller close failed (isolated; continuing teardown)")
 
-    async def _close_actors(self, deadline: float) -> list[str]:
+    async def _close_actors(self, deadline: float) -> None:
         """Close every spawned actor, including partially started replicas.
 
         Consumers first: rollout workers, then the environment actor (so no
@@ -2389,8 +2351,6 @@ class MonarchRuntime:
         still attempted.
         """
 
-        failures = []
-
         async def close_one(role, actor):
             if actor is None:
                 return
@@ -2398,18 +2358,17 @@ class MonarchRuntime:
             started = now()
             try:
                 await _await_with_deadline(actor.close.call(), deadline)
-            except asyncio.TimeoutError:
-                failures.append(role)
+            except TimeoutError:
                 logger.error(
                     "RL actor close timed out (isolated; continuing teardown): role=%s actor=%r",
                     role,
                     actor,
                 )
             except Exception:
-                failures.append(role)
                 logger.exception("RL actor close failed (isolated; continuing teardown): role=%s", role)
             finally:
-                logger.info("RL actor close timing: role=%s elapsed_s=%.3f", role, now() - started)
+                if self._plan.enabled:
+                    logger.info("RL actor close timing: role=%s elapsed_s=%.3f", role, now() - started)
 
         for i, actor in enumerate(self._rollout_actors):
             await close_one(f"rollout[{i}]", actor)
@@ -2418,7 +2377,6 @@ class MonarchRuntime:
         # phase before starting trainer close, but let servers drain together.
         await asyncio.gather(*(close_one(f"generator[{i}]", actor) for i, actor in enumerate(self._generator_actors)))
         await close_one("trainer", self._trainer_actor)
-        return failures
 
     async def _close_async(self) -> None:
         # Consumers first: rollout workers, then the environment actor, then
@@ -2429,8 +2387,6 @@ class MonarchRuntime:
         self._rollout_actors, self._generator_actors = [], []
         self._environment_actor = None
         self._trainer_actor = None
-        if self._screening_only:
-            self._screening_closed_cleanly = True
 
 
 def build_runtime(config: RLConfig, hf_ckpt_path: str | None = None, **seams: Any) -> MonarchRuntime:

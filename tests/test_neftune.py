@@ -185,10 +185,10 @@ class TestNeftuneConfig:
 
     def test_train_config_accepts_decay_ratio(self):
         """Verify train config accepts decay ratio."""
-        config = make_test_train_config(decay_ratio=0.2)
-        assert config.decay_ratio == 0.2
+        config = make_test_train_config(scheduler={"decay_ratio": 0.2})
+        assert config.scheduler.decay_ratio == 0.2
 
     def test_train_config_decay_ratio_default_none(self):
         """Verify train config decay ratio default none."""
         config = make_test_train_config()
-        assert config.decay_ratio is None
+        assert config.scheduler.decay_ratio is None

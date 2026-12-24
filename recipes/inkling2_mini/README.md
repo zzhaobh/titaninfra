@@ -4,12 +4,16 @@
 
 Choose one file. Edit its paths and Pydantic objects in place. Run the
 [shared launcher](../../scripts/tools/launch_multinode.sh) from the repository root.
+These three recipes reject arguments after the script path. The launcher
+forwards arguments to custom scripts that define their own command line.
+
+Import all configuration types from `titaninfra.config`. Your IDE can show the available fields and jump to their definitions. Use `Trainer` from `titaninfra` for stream training and `RLTrainer` from `titaninfra.rl` for GRPO.
 
 | Recipe | Edit first | Short run |
 | --- | --- | --- |
 | [pretrain.py](pretrain.py) | `hf`, `streams[0].local`, `train.dump_folder` | 20 AdamW updates on text, exact input budget |
 | [sft.py](sft.py) | `hf`, `streams[0].local`, `train.dump_folder` | 15 AdamW updates on conversations, cumulative input budget |
-| [grpo.py](grpo.py) | `hf`, `raw`, `output`, `algorithm`, `rollout` | 2 math GRPO updates with colocated vLLM |
+| [grpo.py](grpo.py) | `hf`, `raw`, `output`, `resources`, `algorithm`, `rollout` | 2 math GRPO updates with colocated vLLM |
 
 ```bash
 bash scripts/tools/launch_multinode.sh recipes/inkling2_mini/pretrain.py
@@ -24,17 +28,29 @@ revision with each run.
 
 ## Inspect the configuration on CPU
 
-Imports construct the same typed objects that the trainers receive. They
-do not read training data, initialize CUDA or launch workers. With no
-allocation the preview uses one Grain rank or four logical GRPO GPUs.
+Set `preview = ClusterConfig(nodes=..., gpus_per_node=...)` in the recipe
+to the allocation you want to check. The defaults describe one Grain rank
+or four logical GRPO GPUs. Importing the recipe builds the typed configuration
+without reading training data, initializing CUDA or launching workers.
 
 ```python
-from recipes.inkling2_mini.sft import model, streams, train
-from recipes.inkling2_mini.grpo import config
+from recipes.inkling2_mini import grpo, sft
+from titaninfra.config import preflight
 
-print(model.name, streams[0].local, train.lr, train.logging.checkpoint.interval)
-print(config.algorithm.group_size, config.rollout.max_response_tokens)
+training = preflight(cluster=sft.cluster, model=sft.model, train=sft.train)
+sampling = preflight(cluster=grpo.cluster, rl=grpo.config)
+for report in (training, sampling):
+    print(report.summary())
+    report.require_valid()
 ```
+
+At launch, the recipes derive the topology from the actual allocation.
+The Grain examples use one replica per node. GRPO uses a single host and
+draws one group per two GPUs. Changing the allocation can therefore
+change the recipe itself. Regenerate a [saved plan](../../docs/en/training.md#launch-with-a-saved-plan)
+after editing the recipe or changing its preview. For an elastic sweep,
+keep the same model and training settings for every candidate, as in the
+[fixed-replica example](../../docs/en/config.md#plan-a-gpu-allocation-on-cpu).
 
 ## Weights and inputs
 
@@ -67,8 +83,7 @@ inputs for the full schedule. For SFT, use one complete conversation per row.
 For image conversations, replace the `streams` assignment in [sft.py](sft.py).
 
 ```python
-from titaninfra import StreamConfig
-from titaninfra.config.data import ResolutionPolicy
+from titaninfra.config import ResolutionPolicy, StreamConfig
 
 streams = [
     StreamConfig(
@@ -91,7 +106,11 @@ The SFT recipe freezes the vision encoder.
 
 Start the shared launcher once per pod. Mount the same code, inputs, weights
 and output across workers. Keep local GPU counts uniform. The launcher
-configures NCCL and node-local caches. Host-wide cleanup is opt-in.
+configures NCCL and node-local caches. The launcher flags `ELASTIC`, `DEBUG`
+and `CLEANUP_STALE` accept only `0` or `1`. For torchrun jobs, the launcher
+defaults to `1`, `0` and `0`, respectively. With `DEBUG=1`, set
+`TORCHRUN_LOG_DIR` on persistent storage for torchrun logs.
+Enable host-wide cleanup only on dedicated workers.
 
 - **Pretraining and SFT** use one torchrun worker per allocated GPU.
   The launcher prefers `PET_NPROC_PER_NODE`, then `CHOGORI_VGPU`,
@@ -104,10 +123,18 @@ configures NCCL and node-local caches. Host-wide cleanup is opt-in.
   fallbacks. Pod-level `WORLD_SIZE` and `RANK` also work. For an elastic
   range such as `2:4`, supply a shared leader, a unique `JOB_ID` or
   `PET_RDZV_ID` and the same rendezvous port on every pod.
-- **GRPO** uses one controller on a single host with four or eight visible
-  GPUs. `--controller` lets Monarch create the worker groups. The recipe
-  derives the prompt count from visible devices and requests four responses
-  per prompt. The default `hard_math` pool contains eight distinct prompts.
+- **GRPO** uses one controller on a single host. `--controller` lets
+  Monarch create the worker groups. Allocate an even number of GPUs.
+  `ColocatedGPUConfig(gpus=gpus, shared_gpu_memory_utilization=0.45)`
+  shares each GPU between a trainer and a vLLM replica. The 45% target
+  applies to vLLM. With `SyncConfig()`, replicas sleep before training
+  and wake for weight updates. Keep `visual.*` on the server because
+  the trainer publishes only language weights.
+  Each pair of trainer ranks adds one prompt with four responses per step.
+  The EP degree is the greatest common divisor of the trainer count and
+  128 experts. Six ranks therefore use EP2. Check memory for the full
+  training and serving workload before choosing a smaller allocation.
+  The default `hard_math` pool contains eight distinct prompts.
   On eight GPUs the two updates consume all eight. Choose a larger dataset
   in `environment` for longer runs. Check for mixed rewards, eligible actions
   and a committed policy version before scaling.
@@ -121,7 +148,7 @@ This example records loss every update, samples MoE health every 50
 updates and saves weights every 500 updates.
 
 ```python
-from titaninfra.monitoring.config import (
+from titaninfra.config import (
     CheckpointSchedule,
     LoggingConfig,
     MetricsConfig,
@@ -139,9 +166,18 @@ logging = LoggingConfig(
 )
 ```
 
-For a quick run without weight saves, set `logging = LoggingConfig.preset("smoke")`.
-For math GRPO, keep rollout diagnostics in `config.diagnostics` and change
-checkpoint frequency independently in `logging.checkpoint`.
+With this schedule, compare `moe_local/loop_set_drift_0_1` and
+`moe_local/loop_set_drift_1_2` every 50 updates. These rank-local curves
+show the fraction of experts replaced between adjacent passes. Check
+`moe_local/loop_sampled_tokens` for coverage. See the
+[sampling rules](../../docs/en/training-settings.md) before comparing runs.
+
+To skip optional monitoring while keeping the recipe's save cadence, add
+`enabled=False` to its `LoggingConfig(...)` and keep `checkpoint` unchanged.
+To skip only saves, use `checkpoint=CheckpointSchedule(enabled=False)`.
+For GRPO, set rollout recording under `logging.rl` and resource sampling
+under `logging.diagnostics.resources`. Use `config.resources` for GPU
+placement and runtime budgets.
 
 For a new Grain run, `global_batch_size=-1` uses one row per data rank.
 A restart reuses the saved token budget. Use a positive row count to

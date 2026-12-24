@@ -56,7 +56,7 @@ Run-loop contract pinned here:
   unique batch and reuses it with fresh rollouts on every update; resume does
   not skip that fixed batch. The trusted
   target resolves in this order: a dataset **class** (the
-  ``ArithmeticDataset.Config`` shape) is instantiated with defaults first —
+  ``ArithmeticDatasetConfig`` shape) is instantiated with defaults first —
   calling ``build`` on the raw class would miss ``self``; a config object
   carrying ``build() -> Iterator[Sample]`` is built; a plain callable factory
   is invoked exactly once per run; an already-built dataset is used as-is.
@@ -162,7 +162,7 @@ Fixed evaluation (``config.evaluation``, pinned here):
   datasets, iterators and semantics; ``data_cursor``, ``updates`` and the
   accepted/excluded/pending totals come only from training ``run_step``.
 
-Training rollout diagnostics (``config.diagnostics.record_rollouts``):
+Training rollout diagnostics (``config.train.logging.rl.record_rollouts``):
 
 * With ``record_rollouts=True`` every training ``StepResult`` must carry
   ``rollout_groups`` (the runtime bridges ``include_groups`` from the
@@ -216,25 +216,26 @@ from pydantic import BaseModel, ConfigDict
 
 import titaninfra.rl
 from tests.conftest import make_test_model_config, make_test_train_config
-from titaninfra.rl import (
-    DiagnosticsConfig,
+from titaninfra.config import (
+    ArithmeticDatasetConfig,
+    DisjointGPUConfig,
     EvaluationConfig,
     ExpertReplayConfig,
     FunctionEnvConfig,
     FunctionRubricConfig,
     GRPOConfig,
-    MonarchConfig,
+    LoggingConfig,
     PipelinedConfig,
     RLConfig,
-    RLResult,
-    RLTrainer,
+    RLDiagnosticsConfig,
+    RLGeneratorConfig,
     RolloutConfig,
+    RolloutTestConfig,
     StabilityConfig,
     SyncConfig,
-    VLLMConfig,
     VLLMWeightConfig,
 )
-from titaninfra.rl.datasets.arithmetic import ArithmeticDataset
+from titaninfra.rl import RLResult, RLTrainer
 from titaninfra.rl.diagnostics.rollouts import summarize_rollout_groups
 from titaninfra.rl.scheduling.controller import RunState, StepResult
 from titaninfra.rl.scheduling.pipelined import PipelineCommit
@@ -255,7 +256,7 @@ _NUM_PROMPTS = 2
 # adapter below lives in this module so it is resolvable through the same
 # "module:attr" mechanism while the real ArithmeticDataset stays the source
 # of sample identity and order.
-_DATASET_PATH = "titaninfra.rl.datasets.arithmetic:ArithmeticDataset.Config"
+_DATASET_PATH = "titaninfra.config:ArithmeticDatasetConfig"
 _ROLLOUT_FN_PATH = "examples.rl.math_env:rollout"
 _REWARD_FN_PATH = "examples.rl.math_env:reward"
 # A nonexistent path on purpose: the facade must pass it through to the
@@ -275,7 +276,7 @@ class _RecordingDataset:
         num_samples: int = 16
 
         def build(self):
-            inner = ArithmeticDataset.Config(seed=self.seed, num_samples=self.num_samples).build()
+            inner = ArithmeticDatasetConfig(seed=self.seed, num_samples=self.num_samples).build()
             for sample in inner:
                 _RECORDED_PULLS.append(sample.sample_id)
                 yield sample
@@ -290,10 +291,10 @@ _FRESH_STATE = {"policy_version": 0, "data_cursor": 0, "step_serial": 0}
 def _dataset_factory():
     """Trusted-path shape: a plain callable factory (invoked once per run)."""
     _FACTORY_CALLS.append("called")
-    return ArithmeticDataset.Config(seed=0, num_samples=16).build()
+    return ArithmeticDatasetConfig(seed=0, num_samples=16).build()
 
 
-_ITERABLE_DATASET = tuple(ArithmeticDataset.Config(seed=0, num_samples=16).build())
+_ITERABLE_DATASET = tuple(ArithmeticDatasetConfig(seed=0, num_samples=16).build())
 """Trusted-path shape: an already-built, directly iterable dataset."""
 
 _KWARG_CAPTURES: list[dict] = []
@@ -312,7 +313,7 @@ class _KwargCapturingConfig(BaseModel):
         super().__init__(**data)
 
     def build(self):
-        return ArithmeticDataset.Config(seed=self.seed, num_samples=self.num_samples).build()
+        return ArithmeticDatasetConfig(seed=self.seed, num_samples=self.num_samples).build()
 
 
 _FACTORY_KWARG_CALLS: list[dict] = []
@@ -321,7 +322,7 @@ _FACTORY_KWARG_CALLS: list[dict] = []
 def _dataset_factory_with_kwargs(*, seed=0, num_samples=16):
     """Trusted-path shape: a plain callable factory accepting dataset kwargs."""
     _FACTORY_KWARG_CALLS.append({"seed": seed, "num_samples": num_samples})
-    return ArithmeticDataset.Config(seed=seed, num_samples=num_samples).build()
+    return ArithmeticDatasetConfig(seed=seed, num_samples=num_samples).build()
 
 
 def _committed(version: int, rewards: Mapping[str, tuple[float, ...]] | None = None) -> StepResult:
@@ -348,7 +349,7 @@ class _FakeRuntime:
 
     Mirrors the real runtime's ``include_groups`` bridge: the facade never
     passes the kwarg to ``run_step`` (the runtime derives it from
-    ``config.diagnostics.record_rollouts``), so ``record_rollouts=True``
+    ``config.train.logging.rl.record_rollouts``), so ``record_rollouts=True``
     here attaches real :class:`RolloutGroup` evidence built from the actual
     batch. ``run_rollout_test`` attaches groups only when the caller passes
     ``include_groups=True`` (the facade always does for evaluations), and
@@ -619,7 +620,7 @@ def _resources(**overrides):
         max_concurrent_rollouts=8,
     )
     kwargs.update(overrides)
-    return MonarchConfig(**kwargs)
+    return DisjointGPUConfig(**kwargs)
 
 
 def _generator(**overrides):
@@ -631,7 +632,7 @@ def _generator(**overrides):
         seed=42,
     )
     kwargs.update(overrides)
-    return VLLMConfig(**kwargs)
+    return RLGeneratorConfig(**kwargs)
 
 
 def _make_config(tmp_path: Path, dataset_path=_DATASET_PATH, **overrides) -> RLConfig:
@@ -778,7 +779,7 @@ def test_fixed_batch_repeats_the_same_samples_on_every_update(tmp_path):
     batches = runtime.received_sample_batches
     assert len(batches) == 2
     assert batches[0] == batches[1]
-    expected = tuple(ArithmeticDataset.Config(seed=0, num_samples=16).build())[: config.algorithm.num_prompts_per_step]
+    expected = tuple(ArithmeticDatasetConfig(seed=0, num_samples=16).build())[: config.algorithm.num_prompts_per_step]
     assert batches[0] == expected
 
 
@@ -801,7 +802,7 @@ def test_fixed_batch_resume_does_not_skip_the_fixed_samples(tmp_path):
 
     assert result.steps == 1
     assert len(runtime.received_sample_batches) == 1
-    expected = tuple(ArithmeticDataset.Config(seed=0, num_samples=16).build())[: config.algorithm.num_prompts_per_step]
+    expected = tuple(ArithmeticDatasetConfig(seed=0, num_samples=16).build())[: config.algorithm.num_prompts_per_step]
     assert runtime.received_sample_batches[0] == expected
 
 
@@ -891,7 +892,7 @@ def test_dataset_resolution_supports_factory_and_iterable_shapes(tmp_path, datas
 # dataset_kwargs: construction args must reach the dataset, not just the config
 # ---------------------------------------------------------------------------
 
-_ARITHMETIC_CONFIG_PATH = "titaninfra.rl.datasets.arithmetic:ArithmeticDataset.Config"
+_ARITHMETIC_CONFIG_PATH = "titaninfra.config:ArithmeticDatasetConfig"
 
 
 def test_dataset_kwargs_instantiate_dataset_config_once_and_reach_samples(tmp_path):
@@ -1417,8 +1418,6 @@ def test_empty_steps_without_rewards_do_not_claim_the_dataset_is_too_easy(tmp_pa
 
 
 def test_rollout_test_high_accuracy_warns_and_stops_before_training(tmp_path, caplog):
-    from titaninfra.rl import RolloutTestConfig
-
     config = _make_config(
         tmp_path,
         rollout_test=RolloutTestConfig(sample_count=2, max_accuracy=0.99),
@@ -1445,8 +1444,6 @@ def test_rollout_test_high_accuracy_warns_and_stops_before_training(tmp_path, ca
 
 
 def test_rollout_test_rejects_incomplete_reward_evidence(tmp_path):
-    from titaninfra.rl import RolloutTestConfig
-
     config = _make_config(
         tmp_path,
         rollout_test=RolloutTestConfig(sample_count=2, max_accuracy=0.99),
@@ -1467,8 +1464,6 @@ def test_rollout_test_rejects_incomplete_reward_evidence(tmp_path):
 
 
 def test_rollout_test_passage_does_not_advance_training_data_cursor(tmp_path):
-    from titaninfra.rl import RolloutTestConfig
-
     config = _make_config(
         tmp_path,
         rollout_test=RolloutTestConfig(sample_count=2, max_accuracy=0.99),
@@ -1496,8 +1491,6 @@ def test_rollout_test_passage_does_not_advance_training_data_cursor(tmp_path):
 
 
 def test_rollout_test_resume_checks_the_next_training_window(tmp_path):
-    from titaninfra.rl import RolloutTestConfig
-
     config = _make_config(
         tmp_path,
         rollout_test=RolloutTestConfig(sample_count=2, max_accuracy=0.99),
@@ -1587,8 +1580,6 @@ _MIXED_REWARDS = {"g-test-0": (0.0, 1.0), "g-test-1": (0.0, 1.0)}
 
 
 def _truncation_config(tmp_path, **overrides):
-    from titaninfra.rl import RolloutTestConfig
-
     kwargs = dict(
         sample_count=2,
         max_accuracy=0.99,
@@ -2391,7 +2382,6 @@ def test_evaluation_runs_single_final_eval_on_already_complete_resume(tmp_path):
 def test_rollout_test_preflight_and_evaluation_coexist_with_independent_iterators(tmp_path):
     """The saturation preflight and fixed evaluation use separate datasets and
     semantics; training data/totals come only from run_step."""
-    from titaninfra.rl import RolloutTestConfig
 
     config = _make_config(
         tmp_path,
@@ -2436,7 +2426,7 @@ def test_rollout_test_preflight_and_evaluation_coexist_with_independent_iterator
 
 
 # ---------------------------------------------------------------------------
-# Training rollout diagnostics (config.diagnostics.record_rollouts):
+# Training rollout diagnostics (config.train.logging.rl.record_rollouts):
 # raw rollout JSONL under run_dir, step-record metrics evidence
 # ---------------------------------------------------------------------------
 
@@ -2444,8 +2434,7 @@ def test_rollout_test_preflight_and_evaluation_coexist_with_independent_iterator
 def test_record_rollouts_preserves_pre_resolution_rollout_failure(tmp_path):
     config = _make_config(
         tmp_path,
-        train=_train(tmp_path, steps=1),
-        diagnostics=DiagnosticsConfig(record_rollouts=True),
+        train=_train(tmp_path, steps=1, logging=LoggingConfig(rl=RLDiagnosticsConfig(record_rollouts=True))),
     )
     failed = StepResult(
         state=RunState.FAILED,
@@ -2485,7 +2474,7 @@ def test_record_rollouts_default_writes_no_rollouts_jsonl(tmp_path):
 def test_record_rollouts_true_appends_full_rollout_records_per_step(tmp_path):
     config = _make_config(
         tmp_path,
-        diagnostics=DiagnosticsConfig(record_rollouts=True),
+        train=_train(tmp_path, logging=LoggingConfig(rl=RLDiagnosticsConfig(record_rollouts=True))),
     )
     runtime = _FakeRuntime(
         [_committed(1), _committed(2)],
@@ -2527,8 +2516,7 @@ def test_record_rollouts_true_appends_full_rollout_records_per_step(tmp_path):
 def test_evaluation_raw_records_never_land_in_training_rollouts_jsonl(tmp_path):
     config = _make_config(
         tmp_path,
-        train=_train(tmp_path, steps=1),
-        diagnostics=DiagnosticsConfig(record_rollouts=True),
+        train=_train(tmp_path, steps=1, logging=LoggingConfig(rl=RLDiagnosticsConfig(record_rollouts=True))),
         evaluation=_evaluation(sample_count=2, interval=1, before_training=True),
     )
     runtime = _FakeRuntime(
@@ -3006,7 +2994,7 @@ def test_pipeline_fixed_batch_reuses_one_materialized_batch(tmp_path):
     batches = runtime.received_sample_batches
     assert len(batches) == 2
     assert batches[0] == batches[1]
-    expected = tuple(ArithmeticDataset.Config(seed=0, num_samples=16).build())[: config.algorithm.num_prompts_per_step]
+    expected = tuple(ArithmeticDatasetConfig(seed=0, num_samples=16).build())[: config.algorithm.num_prompts_per_step]
     assert batches[0] == expected
 
 
@@ -3035,6 +3023,49 @@ def test_pipeline_resume_continues_from_the_persisted_cursor_and_serial(tmp_path
     assert manifest["step_results"][0]["committed_version"] == 2
     assert manifest["totals"] == {"accepted": 8, "excluded": 0, "pending": 0}
     assert runtime.close_calls == 1
+
+
+def test_pipeline_logs_only_resume_keeps_last_durable_version_after_deferred_skip(tmp_path):
+    config = _pipeline_config(
+        tmp_path,
+        train=_train(tmp_path, steps=2, ckpt_interval=3, logging={"save_weights": False}),
+    )
+    initial_state = {
+        "policy_version": 1,
+        "data_cursor": 2,
+        "step_serial": 1,
+        "totals": {"accepted": 4, "excluded": 0, "pending": 0},
+    }
+    # An empty draw resolves inline. Only the wait settles the next update's save.
+    empty = dataclasses.replace(_empty_step(1), checkpoint_saved=False)
+    pending = dataclasses.replace(
+        _committed(2), trained_version=2, published_version=2, training_metrics={"loss": 0.25}
+    )
+    runtime = _FakePipelineRuntime(
+        [empty, pending],
+        initial_state=initial_state,
+        wait_results={1: dataclasses.replace(pending, checkpoint_saved=False)},
+    )
+
+    result, _ = _run_trainer(config, runtime)
+
+    assert runtime.commits[1].result.checkpoint_saved is None
+    assert runtime.waited_commits == runtime.commits
+    assert result.steps == 1 and result.final_policy_version == 2
+    assert result.ckpt_dir is None
+    manifest = json.loads(Path(result.manifest_path).read_text(encoding="utf-8"))
+    assert manifest["save_weights"] is False
+    assert manifest["trained_version"] == manifest["published_version"] == 2
+    assert manifest["last_durable_checkpoint"] == 1
+    records = manifest["step_results"]
+    journal = (Path(result.run_dir) / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+    events = [row for row in map(json.loads, journal) if row.get("event") == "rl_step"]
+    assert [row["index"] for row in records] == [1, 2]
+    assert [row["rl/step_serial"] for row in events] == [1, 2]
+    assert all(row["checkpoint_saved"] is False for row in (*records, *events))
+    assert "trainer/step" not in events[0]
+    assert events[1]["trainer/step"] == 2
+    assert events[1]["training_metrics"]["loss"] == 0.25
 
 
 def test_pipeline_resume_already_complete_prepares_nothing(tmp_path):
@@ -3111,7 +3142,7 @@ def test_pipeline_commit_must_be_a_pipeline_commit(tmp_path):
 def test_pipeline_record_rollouts_appends_the_durable_step_evidence(tmp_path):
     config = _pipeline_config(
         tmp_path,
-        diagnostics=DiagnosticsConfig(record_rollouts=True),
+        train=_train(tmp_path, logging=LoggingConfig(rl=RLDiagnosticsConfig(record_rollouts=True))),
     )
     runtime = _FakePipelineRuntime(
         [_committed(1), _committed(2)],
@@ -3406,7 +3437,7 @@ def test_age1_dataset_exhaustion_before_the_commit_is_deferred_and_attributed(tm
 def test_age1_record_rollouts_appends_the_lookahead_step_evidence(tmp_path):
     config = _age1_config(
         tmp_path,
-        diagnostics=DiagnosticsConfig(record_rollouts=True),
+        train=_train(tmp_path, logging=LoggingConfig(rl=RLDiagnosticsConfig(record_rollouts=True))),
     )
     runtime = _FakePipelineRuntime(
         [_aged(_committed(1), 0), _aged(_committed(2), 1)],
@@ -3599,7 +3630,12 @@ def test_rollout_parquet_trainer(tmp_path, jsonl, mode):
     pq = pytest.importorskip("pyarrow.parquet")
     config = _make_config(
         tmp_path,
-        diagnostics=DiagnosticsConfig(rollout_parquet=True, rollout_parquet_prompt_mode=mode, record_rollouts=jsonl),
+        train=_train(
+            tmp_path,
+            logging=LoggingConfig(
+                rl=RLDiagnosticsConfig(rollout_parquet=True, rollout_parquet_prompt_mode=mode, record_rollouts=jsonl),
+            ),
+        ),
     )
     runtime = _FakeRuntime([_committed(1), _committed(2)], record_rollouts=True)
     result, _ = _run_trainer(config, runtime)
@@ -3675,7 +3711,10 @@ def test_rollout_parquet_failure(tmp_path, monkeypatch):
         raise PermissionError("denied")
 
     monkeypatch.setattr(pq, "write_table", broken)
-    config = _make_config(tmp_path, diagnostics=DiagnosticsConfig(rollout_parquet=True))
+    config = _make_config(
+        tmp_path,
+        train=_train(tmp_path, logging=LoggingConfig(rl=RLDiagnosticsConfig(rollout_parquet=True))),
+    )
     with pytest.raises(RuntimeError, match="denied"):
         _run_trainer(config, _FakeRuntime([_committed(1), _committed(2)], record_rollouts=True))
     root = _only_run_dir(tmp_path)
@@ -3708,7 +3747,10 @@ def test_rollout_parquet_training_progress_and_abort(tmp_path, monkeypatch, brok
                 raise RuntimeError("training aborted")
             return super().run_step(*args, **kwargs)
 
-    config = _make_config(tmp_path, diagnostics=DiagnosticsConfig(rollout_parquet=True))
+    config = _make_config(
+        tmp_path,
+        train=_train(tmp_path, logging=LoggingConfig(rl=RLDiagnosticsConfig(rollout_parquet=True))),
+    )
     with pytest.raises(RuntimeError, match="training aborted"):
         _run_trainer(config, Runtime([_committed(1)], record_rollouts=True))
     root = _only_run_dir(tmp_path)
@@ -3724,12 +3766,12 @@ def test_rollout_parquet_training_progress_and_abort(tmp_path, monkeypatch, brok
 
 
 def test_rollout_parquet_config():
-    assert DiagnosticsConfig().rollout_parquet_queue_size == 8
-    assert not DiagnosticsConfig().needs_rollout_groups
-    assert DiagnosticsConfig(rollout_parquet=True).needs_rollout_groups
+    assert RLDiagnosticsConfig().rollout_parquet_queue_size == 8
+    assert not RLDiagnosticsConfig().needs_rollout_groups
+    assert RLDiagnosticsConfig(rollout_parquet=True).needs_rollout_groups
     for bad in (0, -1, True, 1.5):
         with pytest.raises(ValueError):
-            DiagnosticsConfig(rollout_parquet_queue_size=bad)
+            RLDiagnosticsConfig(rollout_parquet_queue_size=bad)
 
 
 def test_rollout_parquet_delivery(tmp_path):
@@ -3793,7 +3835,7 @@ def test_rollout_parquet_delta(tmp_path):
     from titaninfra.rl.types import BridgeAction, Completion, Rollout, RolloutGroup, RolloutStatus, Turn
 
     pq = pytest.importorskip("pyarrow.parquet")
-    assert DiagnosticsConfig(rollout_parquet_prompt_mode="delta").rollout_parquet_prompt_mode == "delta"
+    assert RLDiagnosticsConfig(rollout_parquet_prompt_mode="delta").rollout_parquet_prompt_mode == "delta"
     c = Completion(
         (3, 4), (-0.5, -0.75), "stop", 0, dict(role="assistant", content="A", weight=0.25), "r", stop_reason=4
     )
@@ -3836,8 +3878,6 @@ def test_rollout_parquet_delta(tmp_path):
 
 
 def test_global_pool_config_keeps_legacy_identity_and_limits_admission(tmp_path):
-    from titaninfra.rl import RolloutTestConfig
-
     assert "global_rollout_pool" not in _resources().model_dump()
     controls = dict(global_rollout_pool=True, generator_gpus=2, max_concurrent_rollouts=5)
     shared = _resources(**controls, max_concurrent_rollout_groups=7)
@@ -3854,6 +3894,75 @@ def test_global_pool_config_keeps_legacy_identity_and_limits_admission(tmp_path)
         _make_config(tmp_path, evaluation=_evaluation(sample_count=7))
     with pytest.raises(ValueError, match="rollout_test.sample_count"):
         _make_config(tmp_path, resources=_resources(**controls), rollout_test=RolloutTestConfig(sample_count=3, max_accuracy=0.99))
+
+
+@pytest.mark.parametrize(
+    ("global_pool", "initial", "steps", "interval", "empty_first", "commit_depths", "eval_versions"),
+    [
+        (True, 0, 2, 1, False, [1, 1], [1, 2]),
+        (True, 0, 4, 2, True, [2, 2, 1, 2, 1], [2, 4]),
+        (True, 1, 6, 3, False, [2, 1, 3, 2, 1], [3, 6]),
+        (True, 0, 5, 4, False, [3, 3, 2, 1, 1], [4, 5]),
+        (True, 0, 4, None, False, [3, 3, 2, 1], []),
+        (False, 0, 4, 1, False, [3, 3, 2, 1], [1, 2, 3, 4]),
+    ],
+)
+def test_async_window_respects_global_evaluation_boundaries(
+    tmp_path, global_pool, initial, steps, interval, empty_first, commit_depths, eval_versions
+):
+    from collections import deque
+
+    from titaninfra.config import AsyncConfig
+
+    pending = deque()
+    depths = []
+
+    class Runtime(_FakeRuntime):
+        @property
+        def in_flight_count(self):
+            return len(pending)
+
+        def submit_step(self, samples):
+            pending.append(samples)
+
+        def commit_next(self, **options):
+            depths.append(len(pending))
+            return self.run_step(pending.popleft())
+
+        def run_rollout_test(self, samples, *, include_groups, global_evaluation=False):
+            assert global_evaluation is global_pool
+            if global_evaluation:
+                assert not pending
+            return super().run_rollout_test(samples, include_groups=include_groups)
+
+        def aclose(self):
+            pass
+
+    config = _make_config(
+        tmp_path,
+        train=_train(tmp_path, steps=steps),
+        schedule=AsyncConfig(window_size=3, max_policy_age=2),
+        resources=_resources(global_rollout_pool=global_pool),
+        evaluation=_evaluation(sample_count=2, interval=interval, before_training=False) if interval else None,
+    )
+    state = {
+        "policy_version": initial,
+        "data_cursor": initial * _NUM_PROMPTS,
+        "step_serial": initial,
+        "totals": {"accepted": initial * _NUM_PROMPTS * _GROUP_SIZE, "excluded": 0, "pending": 0},
+    }
+    results = [_committed(version) for version in range(initial + 1, steps + 1)]
+    if empty_first:
+        results.insert(0, _empty_step(initial))
+    runtime = Runtime(results, initial_state=state, rollout_test_results=[_empty_step(v) for v in eval_versions])
+    result, _ = _run_trainer(config, runtime)
+
+    assert not pending and depths == commit_depths
+    assert result.steps == steps - initial and result.final_policy_version == steps
+    assert len(runtime.rollout_test_batches) == len(eval_versions)
+    assert [sample.sample_id for batch in runtime.received_sample_batches for sample in batch] == [
+        f"arith-0-{i}" for i in range(initial * _NUM_PROMPTS, (initial + len(results)) * _NUM_PROMPTS)
+    ]
 
 
 @pytest.mark.parametrize("seed", [None, 7])

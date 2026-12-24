@@ -56,7 +56,7 @@ python -m build
 bash scripts/verify_install.sh
 ```
 
-`tests/test_public_snapshot.py` 检查必需文档、本地 Markdown 链接、内部目录清理、私有信息残留、BSD 元数据和原生 RL 公共接口（独立的 `titaninfra.rl` API，根包不 re-export，且无 legacy externally backed RL engine）。`tests/test_public_examples.py` 使用真实配置模型和调度校验器验证完整 Pretrain/SFT 配置和可安全导入的原生 RL recipe（GRPO、PPO、工具/消息环境、RLGym 与 IF gym）。
+`tests/test_public_snapshot.py` 检查必需文档、本地 Markdown 链接、内部目录清理、私有信息残留、BSD 元数据和原生 RL 公共接口（配置类型由 `titaninfra.config` 导出，控制器由 `titaninfra.rl` 导出）。`tests/test_public_examples.py` 使用真实配置模型和调度校验器验证完整 Pretrain/SFT 配置和可安全导入的原生 RL recipe（GRPO、PPO、工具/消息环境、RLGym 与 IF gym）。
 
 公开版包含仓库根目录下除 `internal/` 以外的所有已跟踪文件。发布工具根据同一个源提交逐一核对路径、文件模式和 Git 对象。快照测试在开发时检查待公开的文件，在发布后检查全部已跟踪文件。
 

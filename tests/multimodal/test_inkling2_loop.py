@@ -7,12 +7,12 @@ from PIL import Image
 
 from tests.sft.test_inkling2_loop import FAMILY, HISTORY, QA, TOOLS, native, oracle, roundtrip
 from tests.sft.test_inkling2_loop import hf as hf_fixture
-from titaninfra.config.data import ResolutionPolicy, StreamConfig
+from titaninfra.config import ResolutionPolicy, StreamConfig
 from titaninfra.data.multimodal.image_processor import estimate_image_tokens, preprocess_image, sft_images_of
 from titaninfra.data.multimodal.mm_collate import MMCollator
+from titaninfra.data.native_documents import _make_messages_doc_iter
 from titaninfra.data.packer import MMDoc, PackMode, StreamingPacker
 from titaninfra.data.sft.dispatch import tokenize_sample
-from titaninfra.data.native_documents import _make_messages_doc_iter
 
 hf = hf_fixture
 

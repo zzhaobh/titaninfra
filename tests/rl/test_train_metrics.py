@@ -178,6 +178,72 @@ def test_combine_rejects_non_scalar_metric_loudly():
         combine_microbatch_scalars([[{"loss/mean": object()}]])
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.cuda)])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
+def test_combine_batches_one_loss_read_without_changing_scalar_results(monkeypatch, device, dtype):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    # Seven scalars per loss call, with cancellation in lower precision and
+    # a float64 value that must not be narrowed in transit.
+    keys = ("loss/mean", "gap/max", "rate_frac", "probe/mean", "local", "order", "precision")
+    large = 2**14 if dtype == torch.float16 else 2**24
+    rows = (
+        (large, -4, float("nan"), 1, 1, 3, 1 + 2**-40),
+        (1, -2, 2, float("inf"), 2, 1, 1),
+        (-large, -3, 3, 3, float("-inf"), 2, 1),
+    )
+    batches = [dict(zip(keys, torch.tensor(row, dtype=dtype, device=device).unbind(), strict=True)) for row in rows]
+    groups = [batches[:2], batches[2:]]
+    reference = combine_microbatch_scalars(iter(groups))
+    reads = []
+    original_cpu = torch.Tensor.cpu
+
+    def read(tensor):
+        reads.append((tensor.dtype, tensor.shape))
+        return original_cpu(tensor)
+
+    with monkeypatch.context() as guard:
+        if device == "cpu":
+            # Exercise the same packing and ordered conversion without a GPU.
+            guard.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
+        guard.setattr(torch.Tensor, "cpu", read)
+        guard.setattr(torch.Tensor, "item", lambda _: pytest.fail("unexpected individual scalar read"))
+        actual = combine_microbatch_scalars(groups)
+    assert reads == [(dtype, (21,))]
+    assert actual == reference
+    metrics, nonfinite, local = actual
+    assert metrics["loss/mean"] == 1 and metrics["gap/max"] == -2
+    assert metrics["order"] == [3, 1, 2]
+    assert nonfinite == ["local", "probe/mean", "rate_frac"]
+    assert local == ["local", "order", "precision"]
+    json.dumps(metrics, allow_nan=False)
+
+
+def test_combine_leaves_other_inputs_on_the_scalar_path(monkeypatch):
+    a = torch.tensor(1.0)
+    b = torch.tensor(2.0)
+    monkeypatch.setattr(torch, "stack", lambda *a, **kw: pytest.fail("ineligible scalar batch"))
+    assert combine_microbatch_scalars([[{"a": a, "b": b}]])[0] == {"a": [1], "b": [2]}
+
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
+    assert combine_microbatch_scalars([[{"a": a}]])[0] == {"a": [1]}
+    with monkeypatch.context() as devices:
+        # Distinct CUDA indices must never be stacked or copied to each other.
+        devices.setattr(torch.Tensor, "device", property(lambda t: torch.device("cuda", int(t is b))))
+        assert combine_microbatch_scalars([[{"a": a, "b": b}]])[0] == {"a": [1], "b": [2]}
+    for other in (b.double(), b.reshape(1), torch.nn.Parameter(b, requires_grad=False), b.clone().requires_grad_(), 2):
+        assert combine_microbatch_scalars([[{"a": a, "b": other}]])[0] == {"a": [1], "b": [2]}
+    with pytest.raises(TypeError, match="not a scalar"):
+        combine_microbatch_scalars([[{"a": a, "b": b, "bad": torch.ones(2)}]])
+
+    def groups():
+        yield [{"a": a, "b": b, "bad": object()}]
+        pytest.fail("read past an invalid metric")
+
+    with pytest.raises(TypeError, match="not a JSON-safe scalar"):
+        combine_microbatch_scalars(groups())
+
+
 def test_reserved_manifest_key_names_are_distinct():
     assert NONFINITE_KEYS_METRIC != PER_MICROBATCH_KEYS_METRIC
 
@@ -296,7 +362,7 @@ class _GRPOBatchCounts:
 
 
 def _grpo_loss_metrics_worker(rank, rendezvous):
-    from titaninfra.rl.config import GRPOConfig, TISConfig
+    from titaninfra.config import GRPOConfig, TISConfig
     from titaninfra.rl.diagnostics.metrics_projection import train_scalars
     from titaninfra.rl.runtime.monarch import _TrainerServiceAdapter
     from titaninfra.rl.services.old_policy import run_tis_correction_writeback

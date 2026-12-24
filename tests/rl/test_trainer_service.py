@@ -156,6 +156,7 @@ import logging
 import subprocess
 import sys
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -163,18 +164,18 @@ import pytest
 import torch
 
 from tests.conftest import make_test_model_config, make_test_train_config
-from titaninfra.rl import (
+from titaninfra.config import (
+    DisjointGPUConfig,
     ExpertReplayConfig,
     FunctionEnvConfig,
     FunctionRubricConfig,
     GRPOConfig,
-    MonarchConfig,
     PPOConfig,
     RLConfig,
+    RLGeneratorConfig,
     RolloutConfig,
     StabilityConfig,
     SyncConfig,
-    VLLMConfig,
     VLLMWeightConfig,
 )
 from titaninfra.rl.services.trainer import (
@@ -199,7 +200,7 @@ from titaninfra.rl.weights.hf_source import KimiHFWeightSource
 _GROUP_SIZE = 2
 _NUM_PROMPTS = 2
 
-_DATASET_PATH = "titaninfra.rl.datasets.arithmetic:ArithmeticDataset.Config"
+_DATASET_PATH = "titaninfra.config:ArithmeticDatasetConfig"
 _ROLLOUT_FN_PATH = "examples.rl.math_env:rollout"
 _REWARD_FN_PATH = "examples.rl.math_env:reward"
 
@@ -283,13 +284,13 @@ def _config(**overrides):
             logprobs_mode="processed_logprobs",
             seed=42,
         ),
-        resources=MonarchConfig(
+        resources=DisjointGPUConfig(
             trainer_gpus=2,
             generator_gpus=1,
             rollout_workers=1,
             max_concurrent_rollouts=8,
         ),
-        generator=VLLMConfig(
+        generator=RLGeneratorConfig(
             base_url="http://127.0.0.1:18090",
             stop_token_ids=(163586,),
             policy_version=0,
@@ -555,9 +556,7 @@ class _FakeEngine:
         self._grad_norm_return = torch.tensor(0.5) if grad_norm is None else grad_norm
         self.state_dict_adapter = object()
         self._ckpt_root = ckpt_root
-        self._restored_resume = (
-            restored_resume if restored_resume is not None else {"committed_step": 7}
-        )
+        self._restored_resume = restored_resume
         self.model_parts = [
             _FakeModelPart(
                 {"layers.0.attn.weight": object()},
@@ -584,8 +583,8 @@ class _FakeEngine:
             for part in self.model_parts
             for fqn, param in part.named_parameters()
         }
-        for stateful in self.extra_states.values():
-            stateful.loaded = dict(self._restored_resume)
+        if self._restored_resume is not None:
+            self.extra_states["resume"].loaded = dict(self._restored_resume)
 
     def load_checkpoint(self):
         self.calls.append(("load_checkpoint",))
@@ -865,7 +864,6 @@ def _make_service(
     dp_size: int = 1,
     dp_rank: int = 0,
     transfer_fail: Exception | None = None,
-    qk_clip: bool = False,
     real_bridge: bool = False,
     named_parameters: dict | None = None,
     weight_client: object | None = None,
@@ -885,14 +883,6 @@ def _make_service(
     ckpt_root = str(tmp_path / "rl-ckpt")
     if config is None:
         config = _config(train=_train(ckpt_subdir=ckpt_root))
-    if qk_clip:
-        config = _config(
-            train=_train(
-                optimizer_name="MuonAdamW",
-                muon_qk_clip_tau=0.5,
-                ckpt_subdir=ckpt_root,
-            ),
-        )
 
     ckpt_dir = tmp_path / "hf-ckpt"
     ckpt_dir.mkdir(exist_ok=True)
@@ -925,13 +915,14 @@ def _make_service(
         loss_fn=engine_loss_fn,
         pp=engine_pp,
     )
-    batcher = _FakeBatcher(
-        config.algorithm.num_prompts_per_step,
+    make_batcher = partial(
+        _FakeBatcher,
         dp_degree=dp_size,
         batch_metrics=batch_metrics,
         batch_token_counts=batch_token_counts,
         microbatch_payloads=microbatch_payloads,
     )
+    batcher = make_batcher(config.algorithm.num_prompts_per_step)
     transfer = _FakeTransferEngine(fail=transfer_fail)
     client = weight_client if weight_client is not None else object()
     bridge_calls: list[tuple] = []
@@ -948,7 +939,9 @@ def _make_service(
 
     def batcher_factory(**kwargs):
         batcher_factory_calls.append(kwargs)
-        return batcher
+        # A short draw uses its own batcher sized to the admitted groups.
+        prompts = kwargs["num_prompts_per_train_step"]
+        return batcher if prompts == batcher.num_prompts_per_train_step else make_batcher(prompts)
 
     def weight_client_factory(generator_config):
         client_factory_calls.append(generator_config)
@@ -1239,7 +1232,7 @@ def _expert_replay_config(ckpt_root: str) -> RLConfig:
     vLLM prerequisite pinned by RLConfig)."""
     return _config(
         algorithm=_algorithm(expert_replay=ExpertReplayConfig(enabled=True)),
-        generator=VLLMConfig(
+        generator=RLGeneratorConfig(
             base_url="http://127.0.0.1:18090",
             stop_token_ids=(163586,),
             policy_version=0,
@@ -1319,7 +1312,7 @@ def test_initialize_constructs_engine_and_loads_checkpoint_in_order(monkeypatch,
     assert "forward_backward" not in kinds and "optim_step" not in kinds
     # The controller resume state rides the trainer checkpoint upstream-style.
     assert list(fakes.engine.extra_states) == ["resume"]
-    assert isinstance(fakes.engine.extra_states["resume"].loaded, dict)
+    assert fakes.engine.extra_states["resume"].loaded is None
 
     # Batcher built once, in-process, from the recipe's step shape.
     assert len(fakes.batcher_factory_calls) == 1
@@ -1335,12 +1328,158 @@ def test_initialize_constructs_engine_and_loads_checkpoint_in_order(monkeypatch,
     # fresh-interpreter test so this integration test is order-independent.
 
 
-def test_initialize_registers_qk_clip_hook_only_when_configured(monkeypatch, tmp_path):
+def test_standard_engine_checks_execution_before_resume_without_monitoring(monkeypatch, tmp_path):
+    from titaninfra.engine.pretrain import build_model_spec
+
+    config = _config(model=_model(name="qwen2_5/debugmodel", attn_backend="varlen"), train=_train(freeze_params=[]))
+    fakes = _make_service(monkeypatch, tmp_path, config=config)
+    service, engine = fakes.service, fakes.engine
+    service._engine_factory = None
+    monkeypatch.setattr(_service_module(), "_default_engine_factory", lambda *args, **kwargs: engine)
+    engine.model_config = build_model_spec(config.model, config.train)
+    engine.checkpointer = SimpleNamespace()
+
+    class ReachedLoad(Exception):
+        pass
+
+    def checked_load():
+        assert engine.checkpointer._execution_tag
+        raise ReachedLoad
+
+    monkeypatch.setattr(engine, "load_checkpoint", checked_load)
+    # Stop at the real resume boundary before any model-specific training setup.
+    with pytest.raises(ReachedLoad):
+        _run(service.initialize())
+
+
+def _record_worker_startup(service, engine, tmp_path):
+    engine.checkpointer = SimpleNamespace()
+    state = {"rank": 0, "role": "trainer"}
+    path = tmp_path / "run.json"
+    service.monitoring_output = SimpleNamespace(
+        directory=tmp_path,
+        state=state,
+        identity=SimpleNamespace(task="rl", run_id="test", attempt=0, config_digest="digest"),
+        monitor=None,
+        observe_checkpoint=None,
+        persist=lambda: path.write_text(json.dumps(state)),
+    )
+    return path
+
+
+def test_verified_layout_visible_after_initialize_before_first_publication(monkeypatch, tmp_path):
+    from titaninfra.planning import layouts
+    from titaninfra.planning.shapes import ShapeReport
+
+    fakes = _make_service(monkeypatch, tmp_path, dp_size=2)
+    service, engine = fakes.service, fakes.engine
+    path = _record_worker_startup(service, engine, tmp_path)
+    engine.parallelism_context.world_size = 2
+    service._trainer_device_ids = ("0", "1")
+    service._planned_shapes = ShapeReport(local_parameters=(2, 2))
+    receipt = dict(rank=0, dp_shard_rank=0, local_parameters=2, status="pass")
+    monkeypatch.setattr(_service_module(), "_trainer_device_rank", lambda config, ids: 0)
+    monkeypatch.setattr(_service_module(), "_verify_trainer_placement", lambda *args: {"rank": 0})
+
+    def verify(report, mesh, parts, *, rank):
+        assert engine.loaded_checkpoint and parts is engine.model_parts
+        assert report is service._planned_shapes and mesh.world_size == 2 and rank == 0
+        assert "observed_layouts" not in json.loads(path.read_text())
+        return receipt
+
+    monkeypatch.setattr(layouts, "verify_parameter_layouts", verify)
+    _run(service.initialize())
+    archived = json.loads(path.read_text())
+    assert archived["observed_layouts"] == receipt
+    assert archived["trainer_placement"] == {"rank": 0}
+    assert "model_snapshot" in archived
+
+
+@pytest.mark.parametrize("standard", [True, False])
+def test_only_the_standard_engine_archives_sanitized_bound_settings(monkeypatch, tmp_path, standard):
+    config = _config(
+        model=_model(reduce_dtype="bf16", fsdp_defer_gradient_reduction=True),
+        train=_train(accelerator_graph="off", preprocess_microbatch_groups_lazily=True),
+    )
+    fakes = _make_service(monkeypatch, tmp_path, config=config)
+    service, engine = fakes.service, fakes.engine
+    if standard:
+        service._engine_factory = None
+        monkeypatch.setattr(_service_module(), "_default_engine_factory", lambda *args, **kwargs: engine)
+    engine.config = SimpleNamespace(
+        training=SimpleNamespace(
+            disable_accelerator_graphs=True,
+            accelerator_graph_per_microbatch_group=False,
+            preprocess_microbatch_groups_lazily=True,
+        ),
+        parallelism=config.model.to_torchtitan_parallelism_config(),
+        local_compile_regions=["PRIVATE"],
+    )
+    engine.precision = SimpleNamespace(dtype="float32", param_dtype="bfloat16", reduce_dtype="bfloat16")
+    path = _record_worker_startup(service, engine, tmp_path)
+    assert _run(service.initialize()) is None
+    assert "trainer_performance" not in _run(service.resume_state())
+    archived = json.loads(path.read_text())
+    assert "model_snapshot" in archived
+    if not standard:
+        assert "trainer_performance" not in archived
+        return
+    receipt = archived["trainer_performance"]
+    assert receipt["execution_source"] == "trainer_config"
+    assert receipt["requested"]["reduce_dtype"] == "bf16"
+    assert "PRIVATE" not in json.dumps(receipt)
+    resolved = receipt["resolved"]
+    assert resolved["compute_dtype"] == resolved["reduce_dtype"] == "bfloat16"
+    assert resolved["master_dtype"] == "float32"
+    assert resolved["disable_accelerator_graphs"] is True
+    assert resolved["accelerator_graph_per_microbatch_group"] is False
+    assert resolved["preprocess_microbatch_groups_lazily"] is True
+    assert resolved["fsdp_defer_gradient_reduction"] is True
+
+
+def test_deepep_verifies_initialized_engine_before_load_without_monitoring(monkeypatch, tmp_path):
+    from titaninfra.engine import _deepep
+
+    config = _config(
+        model=_model(name="qwen3/debugmodel_moe", dp_shard=2, ep=2, ep_backend="deepep"),
+        train=_train(freeze_params=[]),
+    )
+    fakes = _make_service(monkeypatch, tmp_path, config=config, dp_size=2)
+    worker = {"visible_device_index": 0}
+
+    def inspect(model, train, engine, observation):
+        assert (model, train) == (config.model, config.train)
+        assert engine is fakes.engine and observation is worker
+        assert engine.calls[0][0] == "initialize" and not engine.loaded_checkpoint
+        raise RuntimeError("simulated DeepEP binding mismatch")
+
+    monkeypatch.setattr(_deepep, "check_deepep_worker", lambda: worker)
+    monkeypatch.setattr(_deepep, "verify_deepep_engine", inspect)
+    with pytest.raises(RuntimeError, match="simulated DeepEP binding mismatch"):
+        _run(fakes.service.initialize())
+    assert not fakes.engine.loaded_checkpoint
+
+
+def test_initialize_skips_unconfigured_qk_clip(monkeypatch, tmp_path):
     plain = _initialize(_make_service(monkeypatch, tmp_path))
     assert plain.qk_clip_calls == []
 
-    clipped = _initialize(_make_service(monkeypatch, tmp_path, qk_clip=True))
+
+@pytest.mark.parametrize(("logging", "collect"), [({}, True), ({"enabled": False}, False),
+                                                ({"metrics": {"enabled": False}}, False)])
+def test_initialize_registers_qk_clip_hook_only_when_configured(monkeypatch, tmp_path, logging, collect):
+    config = _config(
+        model=_model(name="qwen3/8B"),
+        train=_train(
+            optimizer={"name": "MuonAdamW", "muon_qk_clip_tau": 0.5},
+            ckpt_subdir=str(tmp_path / "rl-ckpt"),
+            logging=logging,
+        ),
+    )
+    clipped = _initialize(_make_service(monkeypatch, tmp_path, config=config))
     assert len(clipped.qk_clip_calls) == 1
+    assert clipped.qk_clip_calls[0]["collect_metrics"] is collect
+    assert clipped.qk_clip_calls[0]["report_to_plugin"] is False
     assert clipped.qk_clip_calls[0]["tau"] == 0.5
     assert clipped.qk_clip_calls[0]["head_dim"] == 128
     # The hook lands after engine construction + checkpoint load (it needs the
@@ -1598,7 +1737,7 @@ def test_train_with_metrics_scopes_muon_runtime_probe_to_optimizer(monkeypatch, 
     if enabled:
         # Exercise the probe lifetime on the recording engine. The fake policy
         # is not a valid Mini recipe, so leave production recipe validation intact.
-        monkeypatch.setitem(fakes.service._config.diagnostics.__dict__, "inkling2_muon_runtime_probe", True)
+        monkeypatch.setitem(fakes.service._plan.rl.__dict__, "inkling2_muon_runtime_probe", True)
     engine = fakes.engine
     events = []
     active = None
@@ -2099,13 +2238,13 @@ def test_publish_builds_source_once_and_sends_on_every_rank(monkeypatch, tmp_pat
     receipt = _run(service.publish_weights(version))
 
     # One transfer engine built once; one send_weights per publish.
-    assert fakes.client_factory_calls == [fakes.config.generator]
+    assert fakes.client_factory_calls == [fakes.config.generator_for_replica()]
     assert len(fakes.transfer_factory_calls) == 1
     call = fakes.transfer_factory_calls[0]
     assert call["backend"] == "nccl"
     assert call["rank"] == rank  # every rank enters; no rank-0 gating in the service
     assert call["client"] is fakes.weight_client
-    assert call["generator_config"] is fakes.config.generator
+    assert call["generator_config"] is fakes.client_factory_calls[0]
     source = call["source"]
     assert isinstance(source, _FakeWeightSource)
     # KimiHFWeightSource real call points.
@@ -2139,10 +2278,14 @@ def test_publish_builds_source_once_and_sends_on_every_rank(monkeypatch, tmp_pat
     assert receipt2.policy_version == version2
 
 
+def _two_generator_config(**overrides):
+    return _config(resources=DisjointGPUConfig(trainer_gpus=2, generator_gpus=2), **overrides)
+
+
 def test_publish_to_two_generators_uses_reused_channels_and_distinct_nccl_ports(monkeypatch, tmp_path):
-    base_config = _config(train=_train(ckpt_subdir=str(tmp_path / "rl-ckpt")))
+    base_config = _two_generator_config(train=_train(ckpt_subdir=str(tmp_path / "rl-ckpt")))
     generator_configs = [
-        base_config.generator.model_copy(
+        base_config.generator_for_replica(index).model_copy(
             update={"base_url": f"http://127.0.0.1:{18090 + index}"}
         )
         for index in range(2)
@@ -2287,9 +2430,11 @@ def test_sparse_two_replicas(monkeypatch, tmp_path):
         sys.modules, 'vllm.distributed.weight_transfer.sparse_nccl_engine',
         SimpleNamespace(SparseWeightPatch=NativePatch),
     )
-    config = _config(weights=VLLMWeightConfig(backend="sparse_nccl"))
-    generators = [config.generator.model_copy(update={"base_url": f"http://localhost:{8000+i}"})
-                  for i in range(2)]
+    config = _two_generator_config(weights=VLLMWeightConfig(backend="sparse_nccl"))
+    generators = [
+        config.generator_for_replica(i).model_copy(update={"base_url": f"http://localhost:{8000 + i}"})
+        for i in range(2)
+    ]
     fakes = _initialize(_real_source_service(monkeypatch, tmp_path, config=config,
                                              generator_configs=generators))
     service = fakes.service
@@ -2381,9 +2526,9 @@ def test_publish_nccl_fanout_transaction(monkeypatch, tmp_path, fail_update):
         "vllm.distributed.weight_transfer.nccl_engine",
         SimpleNamespace(NCCLWeightTransferUpdateInfo=info),
     )
-    config = _config(train=_train(ckpt_subdir=str(tmp_path / "rl-ckpt")))
+    config = _two_generator_config(train=_train(ckpt_subdir=str(tmp_path / "rl-ckpt")))
     generators = [
-        config.generator.model_copy(update={"base_url": f"http://127.0.0.1:{18090 + i}"})
+        config.generator_for_replica(i).model_copy(update={"base_url": f"http://127.0.0.1:{18090 + i}"})
         for i in range(2)
     ]
     fakes = _real_source_service(monkeypatch, tmp_path, config=config, generator_configs=generators)
@@ -2444,9 +2589,9 @@ def test_publish_nccl_fanout_transaction(monkeypatch, tmp_path, fail_update):
 def test_publish_consumes_first_replay_ulp_metrics_after_all_replica_sends(monkeypatch, tmp_path):
     """Two replicas replay the source; receipts retain the first pass of each
     publish so a later same-weight replay cannot erase the real update delta."""
-    base_config = _config(train=_train(ckpt_subdir=str(tmp_path / "rl-ckpt")))
+    base_config = _two_generator_config(train=_train(ckpt_subdir=str(tmp_path / "rl-ckpt")))
     generator_configs = [
-        base_config.generator.model_copy(
+        base_config.generator_for_replica(index).model_copy(
             update={"base_url": f"http://127.0.0.1:{18090 + index}"}
         )
         for index in range(2)
@@ -2883,6 +3028,21 @@ def test_initialize_fails_loud_when_sidecar_conflicts_with_restored_version(
         _run(fakes.service.initialize())
 
 
+def test_rl_cannot_load_a_cursor_without_the_completed_step():
+    with pytest.raises(ValueError, match=r"train_state.*train\.exclude_from_loading"):
+        _config(train=_train().model_dump(exclude_unset=True) | {"exclude_from_loading": ["train_state"]})
+
+
+@pytest.mark.parametrize("filtered", [False, True])
+def test_step_zero_cannot_discard_a_restored_cursor(monkeypatch, tmp_path, filtered):
+    mirrored = _barrier_state(1, 2, 1)
+    if filtered:
+        mirrored["prompt_filter"] = {"selected_ids": ["first", "fourth"]}
+    fakes = _make_service(monkeypatch, tmp_path, num_completed_steps=0, restored_resume=mirrored)
+    with pytest.raises(TrainerStateError, match="prompt_filter" if filtered else "step 0"):
+        _initialize(fakes)
+
+
 def test_initialize_fresh_run_returns_zero_joint_state(monkeypatch, tmp_path):
     """A fresh run (engine at step 0, no sidecar) exposes the zero joint
     state instead of restored garbage."""
@@ -3082,7 +3242,7 @@ def _ulp_config(tmp_path, **diagnostic_updates):
     config = _config(train=_train(ckpt_subdir=str(tmp_path / "rl-ckpt")))
     if diagnostic_updates:
         config = config.model_copy(
-            update={"diagnostics": config.diagnostics.model_copy(update=diagnostic_updates)}
+            update={"train": {"logging": {"rl": diagnostic_updates}}}
         )
     return config
 
@@ -3310,7 +3470,7 @@ def test_logprob_ulp_requires_a_loss_fn_on_the_engine(monkeypatch, tmp_path):
 
 
 def test_build_weight_source_passes_through_the_configured_ulp_sample_size(monkeypatch, tmp_path):
-    """diagnostics.weight_ulp_sample_size (default 1024) reaches
+    """train.logging.rl.weight_ulp_sample_size (default 1024) reaches
     KimiHFWeightSource verbatim."""
     default_fakes = _initialize(
         _make_service(monkeypatch, tmp_path, config=_ulp_config(tmp_path))
@@ -3400,7 +3560,8 @@ def test_optimizer_builder_calls_match_the_public_signature():
     assert calls == 2
 
 
-def test_checkpoint_manager_config_accepts_every_rl_factory_keyword():
+@pytest.mark.parametrize("load_only", [False, True])
+def test_checkpoint_manager_config_accepts_every_rl_factory_keyword(load_only):
     """Execute the pinned Config constructor with every keyword used by RL."""
     from titaninfra.checkpointing import TitanInfraCheckpointManager
 
@@ -3408,6 +3569,7 @@ def test_checkpoint_manager_config_accepts_every_rl_factory_keyword():
     factory = _function_node(tree, "_default_engine_factory")
     values = {
         "folder": "/outputs/rl-checkpoints",
+        "load_only": load_only,
         "interval": 1,
         "keep_latest_k": 2,
         "initial_load_path": None,
@@ -3435,6 +3597,7 @@ def test_checkpoint_manager_config_accepts_every_rl_factory_keyword():
         kwargs = {keyword.arg: values.get(keyword.arg) for keyword in node.keywords}
         config = TitanInfraCheckpointManager.Config(**kwargs)
         assert config._owner is TitanInfraCheckpointManager
+        assert config.load_only is load_only
         return
     raise AssertionError("TitanInfraCheckpointManager.Config call not found in the RL engine factory")
 
@@ -3443,16 +3606,17 @@ def test_engine_factory_disables_accelerator_graphs_for_diagnostics_chunked_loss
     """ULP, per-chunk backward and replay consumption all require eager execution."""
     tree = ast.parse(_service_source_path().read_text(encoding="utf-8"), filename="trainer.py")
     factory = _function_node(tree, "_default_engine_factory")
-    for node in ast.walk(factory):
-        if isinstance(node, ast.keyword) and node.arg == "disable_accelerator_graphs":
-            assert isinstance(node.value, ast.BoolOp) and isinstance(
-                node.value.op, ast.Or
-            ), "disable_accelerator_graphs must combine all eager-only conditions"
-            expression = ast.dump(node.value)
-            for feature in ("logprob_ulp", "num_loss_chunks", "expert_replay"):
-                assert feature in expression
-            return
-    raise AssertionError("disable_accelerator_graphs not wired in the real engine factory")
+    call, = [
+        node for node in ast.walk(factory)
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "_resolve_training_execution"
+    ]
+    assert [ast.unparse(arg) for arg in call.args] == ["model_config", "train_config", "model_spec"]
+    assert {kw.arg: ast.unparse(kw.value) for kw in call.keywords} == {"rl": "config"}
+    controls = {
+        "disable_accelerator_graphs", "accelerator_graph_per_microbatch_group", "preprocess_microbatch_groups_lazily"
+    }
+    actual = {kw.arg: ast.unparse(kw.value) for kw in ast.walk(factory) if isinstance(kw, ast.keyword)}
+    assert all(actual[key] == f"execution.{key}" for key in controls)
 
 
 # ---------------------------------------------------------------------------
@@ -3567,10 +3731,8 @@ def test_serving_preserve_globs_cover_the_frozen_export_scope():
     the vLLM module. A new visual family that adds one but not the other
     would leave the server expecting a resend it never gets.
     """
-    from titaninfra.rl.services.trainer import (
-        _export_prefixes,
-        serving_preserve_parameter_globs,
-    )
+    from titaninfra.config import ColocatedGPUConfig, DisjointGPUConfig
+    from titaninfra.rl.services.trainer import _export_prefixes
 
     expected = {
         "kimi_vl": (
@@ -3582,13 +3744,14 @@ def test_serving_preserve_globs_cover_the_frozen_export_scope():
     }
     for family, (hf_prefixes, server_globs) in expected.items():
         assert _export_prefixes(family)[1] == hf_prefixes
-        assert serving_preserve_parameter_globs(family) == server_globs
+        for placement in (ColocatedGPUConfig, DisjointGPUConfig):
+            assert placement.serving_preserve_parameter_globs(family) == server_globs
 
 
 def test_serving_preserve_globs_are_glob_patterns():
-    from titaninfra.rl.services.trainer import serving_preserve_parameter_globs
+    from titaninfra.config import DisjointGPUConfig
 
-    globs = serving_preserve_parameter_globs("kimi_vl")
+    globs = DisjointGPUConfig.serving_preserve_parameter_globs("kimi_vl")
     assert globs == ["vision_tower.*", "multi_modal_projector.*"]
     # The Kimi model has no such module, so a glob naming it would make the
     # server refuse the weight update.
@@ -3597,7 +3760,7 @@ def test_serving_preserve_globs_are_glob_patterns():
 
 @pytest.mark.parametrize("arm", ["grpo", "batch_mean", "gae"])
 def test_length_trajectory_never_reaches_training_documents_or_token_count(arm):
-    from titaninfra.rl.config import CriticConfig
+    from titaninfra.config import CriticConfig
     from titaninfra.rl.scheduling.controller import SyncController
 
     options = dict(group_size=4, num_prompts_per_step=1)
@@ -3648,9 +3811,9 @@ def test_length_trajectory_cannot_use_unclassified_grpo_fallback():
 
 
 def test_channel_plan_duplicate_replica_rejected_before_rendezvous(monkeypatch, tmp_path):
-    config = _config()
+    config = _two_generator_config()
     fakes = _real_source_service(
-        monkeypatch, tmp_path, config=config, generator_configs=[config.generator] * 2
+        monkeypatch, tmp_path, config=config, generator_configs=[config.generator_for_replica()] * 2
     )
     service = _initialize(fakes).service
     service._transfer_factory = _service_module()._default_transfer_factory
@@ -3664,9 +3827,9 @@ def test_channel_plan_duplicate_replica_rejected_before_rendezvous(monkeypatch, 
 def test_channel_plan_native_worker_evidence(monkeypatch, tmp_path, fault):
     from unittest.mock import AsyncMock, Mock
 
-    config = _config(train=_train(ckpt_subdir=str(tmp_path / "rl-ckpt")))
+    config = _two_generator_config(train=_train(ckpt_subdir=str(tmp_path / "rl-ckpt")))
     generators = [
-        config.generator.model_copy(update={"base_url": f"http://127.0.0.1:{18090 + i}"})
+        config.generator_for_replica(i).model_copy(update={"base_url": f"http://127.0.0.1:{18090 + i}"})
         for i in range(2)
     ]
     fakes = _real_source_service(monkeypatch, tmp_path, config=config, generator_configs=generators)
@@ -3949,6 +4112,30 @@ def test_balanced_grid_moves_the_whole_leaf_and_preserves_the_denominator(monkey
     assert fakes.batcher.released == 1
 
 
+@pytest.mark.parametrize("binding", ["task", "draft"])
+@pytest.mark.parametrize("fault", ["missing", "stale"])
+@pytest.mark.parametrize("field", ["weight_receipt", "weight_verification"])
+def test_bound_update_rejects_incomplete_publication_before_save(monkeypatch, tmp_path, binding, fault, field):
+    from types import SimpleNamespace
+
+    fakes = _initialize(_make_service(monkeypatch, tmp_path))
+    _run(fakes.service.train(_admitted_groups(fakes), expected_version=0))
+    if binding == "task":
+        fakes.service._task_pair_digest = "a" * 64
+    else:
+        fakes.service._mtp = SimpleNamespace(receipt=lambda step: {"policy_version": step, "draft_version": step})
+    issued = dict(_barrier_state(1, 2, 1), **_bound_publication())
+    if fault == "missing":
+        del issued[field]
+    else:
+        issued[field]["weight_version"] = "0"
+    before = _run(fakes.service.resume_state())
+    with pytest.raises(TrainerStateError, match=f"publication {field}"):
+        _run(fakes.service.save_checkpoint(issued, optimizer_updated=True))
+    assert not fakes.engine.saved_resume_values
+    assert _run(fakes.service.resume_state()) == before
+
+
 def test_unbound_mini_draft_commit_and_empty_cursor_keep_the_same_dcp(monkeypatch, tmp_path):
     from types import SimpleNamespace
 
@@ -4218,3 +4405,17 @@ def test_rejects_extra_objectives_before_forward(monkeypatch, tmp_path, counts):
     with pytest.raises(ValueError, match="unsupported shape"):
         _run(fakes.service.train_with_metrics(_admitted_groups(fakes), expected_version=0))
     assert fakes.engine.num_completed_steps == 0
+
+
+@pytest.mark.parametrize("artifact", ["sidecar", "dcp"])
+def test_legacy_filtered_cursor_cannot_resume_on_raw_stream(monkeypatch, tmp_path, artifact):
+    records = {key: _barrier_state(1, 2, 1) for key in ("sidecar", "dcp")}
+    records[artifact]["prompt_filter"] = {"selected_ids": ["first", "fourth"]}
+    root = str(tmp_path / "rl-ckpt")
+    _write_sidecar(root, 1, records["sidecar"])
+    fakes = _make_service(
+        monkeypatch, tmp_path, config=_config(train=_train(ckpt_subdir=root)),
+        num_completed_steps=1, restored_resume=records["dcp"],
+    )
+    with pytest.raises(TrainerStateError, match="prompt_filter"):
+        _initialize(fakes)

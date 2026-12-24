@@ -1,6 +1,6 @@
 """Real P2 Kimi math recipe: upstream Kimi-VL-A3B + pinned GSM8K train split.
 
-The first production-grade :class:`~titaninfra.rl.config.RLConfig` recipe
+The first production-grade :class:`~titaninfra.config.RLConfig` recipe
 (design §4.1): the case57 ``kimi_k2_7/Kimi-VL-A3B`` model configuration (bf16
 compute with fp32 master weights and fp32 optimizer state, EP=2 over FSDP with
 TP=PP=CP=1, flex attention with block-causal masks, selective activation
@@ -36,32 +36,31 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 
-from titaninfra.config.model import ModelConfig
-from titaninfra.config.train import TrainConfig
-from titaninfra.data.sft.encoders.kimi_vl import KIMI_VL_IM_END_TOKEN_ID
-from titaninfra.rl import (
+from examples.rl import math_env
+from titaninfra.config import (
+    AdamWConfig,
+    CosineSchedulerConfig,
+    DisjointGPUConfig,
+    ExpertReplayConfig,
     FunctionEnvConfig,
     FunctionRubricConfig,
     GRPOConfig,
-    MonarchConfig,
+    GSM8KDatasetConfig,
+    ModelConfig,
     RLConfig,
+    RLGeneratorConfig,
     RolloutConfig,
     StabilityConfig,
     SyncConfig,
-    VLLMConfig,
+    TrainConfig,
     VLLMWeightConfig,
 )
-from titaninfra.rl.backends.vllm.config import DEFAULT_ROLLOUT_TEMPERATURE
-from titaninfra.rl.datasets.gsm8k import GSM8KDataset
-from titaninfra.rl.expert_replay import ExpertReplayConfig
-from titaninfra.rl.services.trainer import serving_preserve_parameter_globs
+from titaninfra.config.vllm import DEFAULT_ROLLOUT_TEMPERATURE
+from titaninfra.data.sft.encoders.kimi_vl import KIMI_VL_IM_END_TOKEN_ID
 from titaninfra.rl.types import Sample
 
-# Trusted import paths: the pinned-revision GSM8K dataset config and the
-# examples math rollout/reward functions.
-GSM8K_DATASET_PATH = "titaninfra.rl.datasets.gsm8k:GSM8KDataset.Config"
-ROLLOUT_FN_PATH = "examples.rl.math_env:rollout"
-REWARD_FN_PATH = "examples.rl.math_env:reward"
+# Workers resolve the dataset factory from the saved import path.
+GSM8K_DATASET_PATH = "titaninfra.config:GSM8KDatasetConfig"
 
 # Trusted import path of the real smoke dataset below, selected by the recipe
 # factory when ``smoke_sample_id`` is given.
@@ -113,7 +112,7 @@ def smoke_dataset(
     then yielded ``repeat`` times as fresh copies in order. An unknown id fails
     loud — the smoke run must come from a real pinned train sample, never from
     a synthetic stand-in or a relaxed source. Only the trusted conversion
-    (``gsm8k_sample`` via ``GSM8KDataset.Config.build``) touches the rows, so
+    (``gsm8k_sample`` via ``GSM8KDatasetConfig.build``) touches the rows, so
     the repeated samples carry the real ``source`` / ``revision`` / ``split``
     provenance in their metadata.
     """
@@ -132,7 +131,7 @@ def smoke_dataset(
 
 def _find_smoke_sample(sample_id: str) -> Sample:
     """Scan the full fixed GSM8K train split in source order for ``sample_id``."""
-    for sample in GSM8KDataset.Config(split="train").build():
+    for sample in GSM8KDatasetConfig(split="train").build():
         if sample.sample_id == sample_id:
             return sample
     raise ValueError(
@@ -198,21 +197,23 @@ def make_kimi_math_config(
         dp_replicate=1,
     )
     train = TrainConfig(
-        optimizer_name="AdamW",
-        lr=1e-6,
-        beta1=0.9,
-        beta2=0.95,
-        eps=1e-8,
-        weight_decay=0.1,
-        optimizer_state_dtype="fp32",
-        min_lr_ratio=0.1,
-        lr_decay_type="cosine",
+        optimizer=AdamWConfig(
+            lr=1e-6,
+            beta1=0.9,
+            beta2=0.95,
+            eps=1e-8,
+            weight_decay=0.1,
+            state_dtype="fp32",
+        ),
+        scheduler=CosineSchedulerConfig(
+            min_lr_ratio=0.1,
+            warmup_steps=0,
+        ),
         max_grad_norm=1.0,
         local_batch_size=1,
         global_batch_size=_GROUP_SIZE * _NUM_PROMPTS_PER_STEP,
         seq_len=8192,
         steps=2,
-        warmup_steps=0,
         dump_folder=dump_folder,
         ckpt_subdir=ckpt_subdir,
         ckpt_interval=1,
@@ -235,7 +236,7 @@ def make_kimi_math_config(
         dataset=(
             GSM8K_DATASET_PATH if smoke_sample_id is None else SMOKE_DATASET_PATH
         ),
-        rollout_fn=ROLLOUT_FN_PATH,
+        rollout_fn=math_env.rollout,
         max_turns=1,
         timeout_seconds=_ROLLOUT_TIMEOUT_SECONDS,
         dataset_kwargs=(
@@ -253,15 +254,18 @@ def make_kimi_math_config(
         logprobs_mode="processed_logprobs",
         seed=0,
     )
-    resources = MonarchConfig(
+    resources = DisjointGPUConfig(
         trainer_gpus=2,
         generator_gpus=1,
         rollout_workers=1,
         max_concurrent_rollouts=_GROUP_SIZE * _NUM_PROMPTS_PER_STEP,
         startup_timeout_seconds=KIMI_STARTUP_TIMEOUT_SECONDS,
         device_ids=("1", "2", "3"),
+        # The trainer publishes only language weights. Keep the frozen vision
+        # tower and projector on every generator, even on dedicated GPUs.
+        sleep_preserve_parameter_names=DisjointGPUConfig.serving_preserve_parameter_globs("kimi_vl"),
     )
-    generator = VLLMConfig(
+    generator = RLGeneratorConfig(
         base_url=base_url,
         max_tokens=_MAX_RESPONSE_TOKENS,
         max_model_len=8192,
@@ -279,11 +283,6 @@ def make_kimi_math_config(
         enable_prefix_caching=expert_replay,
         # A progressing response is bounded by tokens, even under contention.
         request_timeout_seconds=_ROLLOUT_TIMEOUT_SECONDS,
-        # The trainer trains the language model only, so the vision tower
-        # and the multimodal projector stay as they were on the server. vLLM
-        # expects every update to resend the parameters the cold start
-        # loaded, so it has to be told to keep these.
-        sleep_preserve_parameter_names=serving_preserve_parameter_globs("kimi_vl"),
         # A full-model checksum walks every parameter tensor of the 3B MoE
         # model, which takes minutes; the default 30-second request timeout
         # aborts a healthy server mid-checksum.
@@ -294,7 +293,7 @@ def make_kimi_math_config(
         train=train,
         algorithm=algorithm,
         environment=environment,
-        rubric=FunctionRubricConfig(fn=REWARD_FN_PATH),
+        rubric=FunctionRubricConfig(fn=math_env.reward),
         rollout=rollout,
         resources=resources,
         generator=generator,

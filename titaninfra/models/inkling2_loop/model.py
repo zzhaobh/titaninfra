@@ -36,6 +36,7 @@ from torchtitan.models.common.multimodal import (
 from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.common.vision_encoder_sharding import multimodal_input_sharding
 
+from titaninfra.config._inkling2 import Inkling2Loop as Inkling2Loop
 from titaninfra.models.vision_training import VisionParameterLayout
 
 from .attention import Inkling2Attention, short_convolution
@@ -269,15 +270,6 @@ class Inkling2Block(TransformerBlock):
         )
         mlp_TD = short_convolution(mlp_TD, self.ffn_conv, positions_T)
         return (partial_TD + mlp_TD.float()).to(x_TD.dtype), *blocks
-
-
-@dataclass(kw_only=True, frozen=True)
-class Inkling2Loop:
-    """Visit the same layers in [start, end) on each pass."""
-
-    start: int
-    end: int
-    passes: int
 
 
 class Inkling2Mini(MultimodalModel):

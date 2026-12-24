@@ -34,7 +34,7 @@ import numpy as np
 import pytest
 import torch
 
-from titaninfra.rl.expert_replay import ExpertReplayConfig
+from titaninfra.config import ExpertReplayConfig
 from titaninfra.rl.expert_replay.container import RoutedExpertsReplayInput
 
 _LAYERS = 27

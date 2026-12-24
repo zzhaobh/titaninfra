@@ -1,10 +1,7 @@
 """GRPO algorithm: group advantages and the PPO-clipped surrogate loss.
 
-The typed config lives in :mod:`titaninfra.rl.config` and is re-exported here
-as the canonical import path for algorithm code. The math in this module is
-pure Python (no torch/backend imports) so domain semantics can be hand-checked
-exactly; a torch tensor adapter reproducing the same math lands in a later
-task.
+Import algorithm settings from :mod:`titaninfra.config`. These reference
+calculations can run without importing a training backend.
 
 The objective has no KL term: a nonzero ``kl_coef`` raises
 ``NotImplementedError`` rather than being silently ignored.
@@ -15,18 +12,20 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
-from titaninfra.rl.config import (
-    CISPOConfig,
-    DAPOConfig,
-    DPPOConfig,
-    DrGRPOConfig,
-    GRPOConfig,
-    GSPOConfig,
-    IcePopConfig,
-)
+if TYPE_CHECKING:
+    from titaninfra.config import (
+        CISPOConfig,
+        DAPOConfig,
+        DPPOConfig,
+        DrGRPOConfig,
+        GRPOConfig,
+        GSPOConfig,
+        IcePopConfig,
+    )
 
-__all__ = ["GRPOConfig", "GRPOGroupScore", "group_advantages", "grpo_objective", "score_grpo_group"]
+__all__ = ["GRPOGroupScore", "group_advantages", "grpo_objective", "score_grpo_group"]
 
 
 @dataclass(frozen=True, slots=True)

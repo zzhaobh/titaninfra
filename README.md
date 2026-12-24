@@ -12,6 +12,125 @@ TitanInfra uses TorchTitan to train language models on text, conversations and
 rollouts. The examples below show where to set the data mix, which tokens
 contribute to loss, how many GPUs train or generate, and what gets saved.
 
+**Start with the [configuration reference](docs/en/config.md).** Import every configuration type from `titaninfra.config`. Type `from titaninfra.config import` in your IDE to browse the names and jump to a field definition. You can inspect the [recipes](recipes/README.md) on CPU before launching workers.
+
+| Task | Types, fields and functions |
+|---|---|
+| [Check GPU allocations on CPU](docs/en/config.md#plan-a-gpu-allocation-on-cpu) | `ClusterConfig`, `preflight` (function) |
+| Architecture, precision and [pipeline layout](docs/en/config.md#parallelism-and-memory) | `ModelConfig` |
+| [MoE routing, bias updates and auxiliary loss](docs/en/config.md#moe-model-options) | `ModelConfig.moe_top_k`, `ModelConfig.moe_load_balance_coeff`, `ModelConfig.moe_aux_loss_coeff` |
+| [Activation storage and local compilation](docs/en/config.md#activation-and-compilation-regions) | `ModelConfig.ac_mode`, `ModelConfig.compile`, `ModelConfig.local_compile_regions` |
+| [Graph capture and input memory](docs/en/config.md#graph-capture-and-preprocessing) | `TrainConfig.accelerator_graph="auto"`, `TrainConfig.preprocess_microbatch_groups_lazily=False` |
+| [How training batches arrive](docs/en/data.md#choose-how-to-load-training-data) | `TrainConfig.data_loading="streaming"` (default) reads Grain windows. Use `data_loading="full_preload"` to pack all data per rank. For RL, omit the field to receive rollout batches. |
+| [Grain planning and prefetch](docs/en/config.md#validation-data-loading-and-checkpoint) | `TrainConfig.grain_planner_window=16` rows per global probe, `TrainConfig.prefetch_depth=2` windows per rank |
+| Sources, packing and supervised tokens | `StreamConfig`, `PackStrategy`, `MessageMaskConfig` |
+| [Optimizer and learning rate](docs/en/config.md#optimizer-and-lr-scheduling) | Every `TrainConfig` needs both `optimizer` and `scheduler`. Set the AdamW rate in `train.optimizer.lr`. Choose one warmup input in `train.scheduler`. |
+| [Logging and recovery](docs/en/training-settings.md) | `LoggingConfig` controls monitoring. `CheckpointSchedule` controls saving independently. |
+| Sampling, rewards and policy updates | `RLConfig`, `RolloutConfig`, `GRPOConfig`, `PPOConfig` |
+| [RL device ownership and memory](docs/en/rl-settings.md#5-placement) | `ColocatedGPUConfig`, `DisjointGPUConfig`, `RLGeneratorConfig` |
+
+<details open>
+<summary>Browse all 103 public names in <code>titaninfra.config</code> by task</summary>
+
+Select a task for setup instructions and limits. You can [inspect required fields, defaults and constraints](docs/en/config.md#config-inspection) on CPU before launch.
+
+| Training, data and monitoring | Import from `titaninfra.config` |
+|---|---|
+| [Describe the cluster and test candidate node counts](docs/en/config.md#plan-a-gpu-allocation-on-cpu) | `ClusterConfig`, `preflight` (function) |
+| [Choose precision and GPU layout](docs/en/config.md#modelconfig) | `ModelConfig` |
+| [Read the Mini expert count and set shared-layer learning rates](docs/en/training.md#inkling-2-mini) | `inkling2_loop_settings` (function) |
+| [Set batch size and MoE bias updates](docs/en/config.md#trainconfig) | `TrainConfig`, `MoEBiasSchedule` |
+| [Choose the optimizer](docs/en/config.md#optimizer-and-lr-scheduling) for `train.optimizer` | `AdamWConfig`, `MuonAdamWConfig`, `DistMuonConfig` |
+| [Set warmup and decay](docs/en/config.md#optimizer-and-lr-scheduling) in `train.scheduler` | `CosineSchedulerConfig`, `LinearSchedulerConfig`, `SqrtSchedulerConfig`, `ConstantSchedulerConfig` |
+| [Mix streams, pack rows and select supervised tokens](docs/en/config.md#streamconfig) | `StreamConfig`, `PackStrategy`, `MessageMaskConfig` |
+| [Set role and content block boundaries](docs/en/public-api.md#templateconfig) | `TemplateConfig`, `RoleTag`, `BlockTag` |
+| [Limit image size and token use](docs/en/config.md#nested-stream-controls) | `ResolutionPolicy`, `ImageBudgetConfig`, `Inkling2ImageBudgetConfig` |
+| [Set learning rates for vision components](docs/en/config.md#parameter-groups) | `VisionTrainingConfig`, `VisionGroupTrainingConfig` |
+| [Schedule metrics and checkpoints](docs/en/config.md#logging) | `LoggingConfig`, `MetricsConfig`, `CheckpointSchedule`, `Schedule` |
+| [Track experiments](docs/en/training-settings.md#locate-an-experiment) | `TensorBoardConfig`, `TrackioConfig`, `WandbConfig` |
+| [Monitor weights and expert routing](docs/en/training-settings.md#schedule-measurements) | `PeriodicDiagnosticsConfig`, `ProbeConfig`, `MoEHealthConfig`, `SVEntropyConfig` |
+| [Profile training and monitor blocks and resources](docs/en/training-settings.md#bound-host-diagnostics) | `ProfilingConfig`, `BlockMetricsConfig`, `ResourceMonitorConfig` |
+| [Evaluate a local checkpoint offline](docs/en/public-api.md#evalconfig) | `EvalConfig` |
+
+Choose a schedule explicitly in each RL recipe. Start synchronously to check tasks and rewards before overlapping sampling and training.
+
+| Reinforcement learning | Import from `titaninfra.config` |
+|---|---|
+| [Assemble the controller recipe](docs/en/rl-settings.md#1-recipe) | `RLConfig` |
+| [Build math and reading datasets](docs/en/rl-settings.md#dataset-builders) | `ArithmeticDatasetConfig`, `GSM8KDatasetConfig`, `GSM8KToolDatasetConfig`, `OpenMathDatasetConfig`, `SQuADDatasetConfig`, `SQuADSearchDatasetConfig` |
+| [Connect environments, actors and tools](docs/en/rl-settings.md#2-tasks) | `FunctionEnvConfig`, `MessageEnvironmentConfig`, `ActorEnvironmentConfig`, `ToolTaskPair` |
+| [Manage multi-turn context and policy changes](docs/en/rl-settings.md#messageenvironmentconfig) | `MessageRolloutConfig`, `BaseCompactionConfig`, `CompactionConfig`, `PolicyCompactionConfig`, `PartialRolloutConfig` |
+| [Choose a task mix and curriculum](docs/en/rl-settings.md#rlgymconfig) | `RLGymEnvironmentConfig`, `RLGymConfig`, `CurriculumConfig` |
+| [Define practice problems and search cases](docs/en/rl-settings.md#rlgymconfig) | `ArithmeticConfig`, `DecimalArithmeticConfig`, `LegCountingConfig`, `WordSortingConfig`, `SearchConfig`, `SearchTaskConfig` |
+| [Check instruction following](docs/en/rl-settings.md#ifenvironmentconfig) | `IFEnvironmentConfig`, `IFGymConfig` |
+| [Score individual replies and groups](docs/en/rl-settings.md#functionrubricconfig) | `FunctionRubricConfig`, `CompositeRubricConfig`, `RewardTermConfig`, `GroupTermConfig` |
+| [Grade answers with an external model](docs/en/rl-settings.md#llmjudgeconfig) | `LLMJudgeConfig` |
+| [Choose a group-based objective](docs/en/rl-settings.md#3-objectives) | `GRPOConfig`, `DAPOConfig`, `DrGRPOConfig`, `GSPOConfig`, `CISPOConfig`, `IcePopConfig`, `DPPOConfig` |
+| [Choose a PPO baseline or train a critic](docs/en/rl-settings.md#ppoconfig) | `PPOConfig`, `CriticConfig` |
+| [Set length penalties, importance sampling and expert replay](docs/en/rl-settings.md#3-objectives) | `LengthPenaltyConfig`, `TISConfig`, `ExpertReplayConfig` |
+| [Render prompts and control sampling](docs/en/rl-settings.md#4-sampling) | `RendererConfig`, `RolloutConfig`, `RLGeneratorConfig`, `VLLMConfig`, `RepetitionDetectionConfig` |
+| [Constrain output for standalone evaluation only](docs/en/rl-settings.md#structuredoutputconfig) | `StructuredOutputConfig` |
+| [Allocate GPUs and publish weights](docs/en/rl-settings.md#5-placement) | `ColocatedGPUConfig`, `DisjointGPUConfig`, `VLLMWeightConfig` |
+| [Schedule sampling and updates](docs/en/rl-settings.md#6-scheduling) | `ScheduleMode`, `SyncConfig`, `PipelinedConfig`, `AsyncConfig` |
+| [Test sampling before training](docs/en/rl-settings.md#7-checks) | `RolloutTestConfig` |
+| [Check stability and evaluate on held-out data](docs/en/rl-settings.md#7-checks) | `StabilityConfig`, `EvaluationConfig` |
+| [Limit metric queues and compare rollout and training scores](docs/en/training-settings.md#rl-recording-and-comparison) | `RLDiagnosticsConfig`, `MetricQueueConfig`, `RolloutParityConfig` |
+| [Configure Mini multi-token prediction](docs/en/rl-settings.md#inkling2mtpconfig) | `Inkling2MTPConfig` |
+
+</details>
+
+**[Edit the SFT recipe](docs/en/training-settings.md#edit-a-recipe).** Pass an `AdamWConfig` object as `train.optimizer`. When calling `TrainConfig.model_validate(...)` with dictionaries, include `name` in both `optimizer` and `scheduler`. For Muon matrix groups, set `train.optimizer.muon_lr` separately. Choose either `warmup_steps` or `warmup_ratio`. Set `warmup_steps=0` to skip warmup. Global gradient clipping stays on `train.max_grad_norm`.
+
+**Check before launch.** Use `preflight` on CPU, then `plan.explain(...)` to review batch size, parallel degrees and learning rates. Missing observations stay pending. Follow the [SFT preflight example](docs/en/training-settings.md#check-planned-and-observed-values) or [debug one RL update](docs/en/rl.md#debug-rl).
+
+**Choose how batches reach the trainer.** Use `TrainConfig.data_loading` for pretraining, CPT and SFT. Check the [input requirements](docs/en/data.md) before choosing a model and step budget.
+
+| Input | Loading and memory | How to set `steps` |
+|---|---|---|
+| `data_loading="streaming"` (default) | Grain reads indexed sources in windows. Each rank defaults to `num_workers=1` and `prefetch_depth=2`. | Omit for a finite `choose` record quota or `repeat` count. Set explicitly for `proportion` or no quota. |
+| `data_loading="full_preload"` | Each process packs all sources in host RAM before taking its DP rows. Budget for all local ranks. Use `num_workers=0`. | Set explicitly for `choose`, `proportion` or no quota. Both fields act as sampling weights. Omit for `repeat`. |
+| [RL](#grpo) | Omit `train.data_loading`. Rollouts supply batches directly, with no ordinary loader or loader workers. | Set the update count. Select prompts through `environment.dataset` and `dataset_kwargs`. |
+
+**Control monitoring and checkpoints separately.** Pass `logging` to `TrainConfig` for pretraining, SFT and RL. This example disables optional monitoring and saves every 500 updates and on the last update.
+
+```python
+from titaninfra.config import CheckpointSchedule, LoggingConfig
+
+logging = LoggingConfig(
+    enabled=False,
+    checkpoint=CheckpointSchedule(interval=500, save_last=True),
+)
+```
+
+With monitoring enabled, use `metrics` for scalars, `diagnostics` for expert load and resources, `profiling` for traces and `rl` for rollout records. To disable only checkpoint writes, use `LoggingConfig(checkpoint=CheckpointSchedule(enabled=False))`. Required run records and safety checks remain active. See [monitoring settings](docs/en/training-settings.md#schedule-measurements).
+
+**Check the GPU request before submitting a job.** With eight GPUs per node, the [Mini CPU example](docs/en/config.md#plan-a-gpu-allocation-on-cpu) can place two data replicas and EP8 groups on 2, 4, 6 or 8 nodes. Choose **2 nodes** for the smallest allocation. With this plan, the [launcher](docs/en/training.md#launch-with-a-saved-plan) rejects the elastic range `2:8` because it includes unsupported sizes. Measure peak memory on the target GPUs.
+
+**Performance settings.** Start with the defaults below. Use the
+[model](docs/en/config.md#parallelism-and-memory) and
+[training](docs/en/config.md#trainconfig) guides to check model support,
+then change one setting at a time on the same batch.
+
+| Set on | Field defaults | What to check |
+|---|---|---|
+| `ModelConfig` | `fsdp_defer_gradient_reduction=False`, `reduce_dtype="fp32"` | Defer reduction to save collectives at the cost of holding full gradients longer. BF16 changes rounding. |
+| `ModelConfig` | `fsdp_symm_mem_scope=None`, `fsdp_unshard_in_current_stream=False` | Check GPU support before enabling symmetric memory. Current-stream all-gathers require ordered prefetch. |
+| `ModelConfig` | `enable_sequence_parallel=True` | Grain and RL require `tp=1`. With sequence parallelism enabled, each microbatch's token count, including padding, must be divisible by `cp × tp`. |
+| `ModelConfig` | `ep_backend="standard"` | On a compatible Mini mesh with `ep>1`, change only this field to `"deepep"` to try [experimental DeepEP v2](docs/en/training.md#deepep-v2). Keep `"standard"` for `ep=1`. |
+| `ModelConfig` | `cpu_offload=False` | Move FSDP parameters, gradients and optimizer state to the host. Requires `tp=cp=1`. Disable block-input and AdamW moment offload when using this option. |
+| `ModelConfig` | `ac_offload_block_input=False` | Store block inputs in pinned host memory. Requires Inkling-2-Mini on CUDA with Grain, `ac_mode="full"` and `compile=False`. |
+| `ModelConfig` | `num_pp_microbatches=1`, `pipeline_parallel_schedule="1F1B"` | Only supported `full_preload` training can split the model into stages. Grain and RL require `pp=1`. |
+| `ModelConfig` | `pipeline_parallel_layers_per_stage=None`, `pipeline_parallel_first_stage_less_layers=1`, `pipeline_parallel_last_stage_less_layers=1` | Start with the inferred split. Reserve capacity for the embedding and output layers at the ends. |
+| `ModelConfig` | `pipeline_parallel_max_outstanding_sends=None`, `pp_max_unsharded_active_stages=None`, `pp_num_unshard_lookahead_factor="auto"` | Tune queued sends, resident stages and prefetch only with multiple stages per rank. |
+| `ModelConfig` | `ac_save_regions=None`, `ac_recompute_regions=None`, `ac_offload_regions=None` | With selective recomputation, choose a save list or a recompute list. Offload uses pinned host memory. |
+| `ModelConfig` | `local_compile_regions=None`, `kernel_impls=[]` | Region selection requires `compile=True`. Explicit kernel requests must pass the device and model checks. |
+| `TrainConfig` | `accelerator_graph="auto"`, `preprocess_microbatch_groups_lazily=False` | Lazy preprocessing builds masks one group at a time. Both `"auto"` and `"off"` run eagerly in this mode. Forcing graph capture raises an error. |
+| `AdamWConfig` | `adamw_moment_cpu_offload_fraction=0.0` | For fused Grain AdamW on CUDA, choose a fraction from 0 to 1 of moment bytes to hold on the host. Budget for whole parameters and transfer time. |
+| `DistMuonConfig` | `dist_muon_compile_ns=None`, `dist_muon_ns_backend=None` | For Mini [text SFT](docs/en/config.md#mini-distmuon) or [experimental GRPO](docs/en/rl-settings.md#mini-distmuon), set `dist_muon_compile_ns=False` for eager execution. Keep the layout and backend fixed on resume. |
+| `DistMuonConfig` | `max_nccl_ctas_for_comms=None` | Limit NCCL blocks for DistMuon transfers. Kimi K3 requires `data_loading="full_preload"` and `tp=1`. Its default is 8. Mini defaults to 0 (uncapped). A positive cap requires GPU-resident parameters. |
+
+Launch training with `from titaninfra import Trainer` or `from titaninfra.rl import RLTrainer`.
+
 [5D](#5d) · [Pretrain](#pretrain) · [SFT](#sft) · [CPT](#cpt) · [GRPO](#grpo) · [PPO](#ppo) · [Recipes](#complete-recipes) · [Models](#model-families) · [Repository](#repository-map) · [Installation](#installation) · [Data conversion](#recordv1-and-message-conversion) · [API](#public-api)
 
 ## Project goal
@@ -40,7 +159,7 @@ Keep the model family and tokenizer compatible when passing weights between stag
       └──── unified run logging · metrics export · monitoring · resume ────┘
 ```
 
-For a new stage, use matching model weights and a fresh output directory. To continue an interrupted run, restore its own committed checkpoint.
+For a new stage, use matching model weights and a fresh output directory. To continue an interrupted run, restore its own committed checkpoint. Before resuming Qwen2.5, Gemma4 or DeepSeek V3/V4, check [which settings must match the saved DCP](docs/en/training-settings.md#full-dcp-compatibility).
 
 [Public API by task](docs/en/public-api.md) · [Training settings](docs/en/training-settings.md) · [RL settings and constraints](docs/en/rl-settings.md)
 
@@ -52,21 +171,32 @@ For a new stage, use matching model weights and a fresh output directory. To con
 |---|---|---|
 | Data parallelism (DP) | `dp_replicate=1`, `dp_shard=4` | Read different rows and shard parameters, gradients and optimizer state within a single FSDP group. |
 | Tensor parallelism (TP) | `tp=1` | Compute each projection locally. TP=2 has a known shape limitation with Kimi MLA and QK clipping. |
-| Pipeline parallelism (PP) | `pp=1` | Execute every layer. This release does not support PP. |
+| Pipeline parallelism (PP) | `pp=1` | Execute every layer. Keep `num_pp_microbatches=1` for this recipe. |
 | Context parallelism (CP) | `cp=1` | Keep a row's context on one GPU. This recipe has no multi-rank CP validation. |
 | Expert parallelism (EP) | `ep=4` | Own 16 routed experts per MoE layer on each of the same four ranks. The router selects six experts per token. Two shared experts also run. |
 
 Count training ranks once. `dp_replicate × dp_shard × tp × pp × cp = 4`. EP partitions experts on those ranks. [Trace a row through the five dimensions](docs/en/kimi-vl-5d.md) to see which ranks exchange tokens.
 
-**Why three precision fields?** Suppose an update adds `0.0001` to a weight of 1. The next larger BF16 value is `0.0078125` away, so writing the result directly to BF16 would round it back to 1. Keeping persistent weights in FP32 lets small updates accumulate.
+For RL, choose `RLConfig.resources` first. On eight GPUs, `ColocatedGPUConfig(gpus=8)`
+gives training and generation all eight. With `trainer_gpus=4`, training uses
+the first four and generation still uses all eight. `DisjointGPUConfig(trainer_gpus=4, generator_gpus=4)`
+assigns separate sets of four. Only the training ranks enter the [5D calculation](docs/en/rl-settings.md#5-placement).
+Use `SyncConfig()` with either layout. Put sampling settings in `RLGeneratorConfig`.
+
+**Why four precision fields?** Suppose an update adds `0.0001` to a weight of 1. The next larger BF16 value is `0.0078125` away, so writing the result directly to BF16 would round it back to 1. Keeping persistent weights in FP32 lets small updates accumulate.
 
 | Setting | Where it applies | What to watch |
 |---|---|---|
 | `ModelConfig.dtype="bf16"` | FSDP casts weights for mixed-precision forward and backward computation. Some operations still use FP32. | Throughput and activation memory |
 | `ModelConfig.param_dtype="fp32"` | Persistent parameters updated by the optimizer | Small updates and weight memory |
-| `TrainConfig.optimizer_state_dtype="fp32"` | AdamW's first and second moments for these FP32 parameters | Optimizer memory and numerical behavior after resume |
+| `ModelConfig.reduce_dtype="fp32"` | FSDP gradient reductions | Communication volume and gradient rounding with `"bf16"` |
+| `train.optimizer.state_dtype="fp32"` | AdamW's first and second moments for these FP32 parameters | Optimizer memory and numerical behavior after resume |
 
 Start with a short sequence and measure peak memory. `ac_mode="selective"` saves memory by recomputing some activations in backward. `CheckpointSchedule` independently controls the recovery snapshots written to disk.
+
+For accumulation, `fsdp_defer_gradient_reduction=True` can save collectives but holds full gradients longer. With TP, `enable_sequence_parallel=True` shards eligible activations. Check [token divisibility and pipeline stages](docs/en/config.md#parallelism-and-memory) before changing either. Compare peak memory and useful tokens/s on the same workload before adopting a change.
+
+Keep BF16 on Hopper GPUs. MXFP8 training requires SM100 or later and compatible `torchao` kernels. When upgrading an old run, [migrate its saved sections](docs/en/training-settings.md#read-an-old-manifest) before editing the recipe.
 
 ## One API for Pretrain, SFT, and CPT, extended to RL
 
@@ -80,7 +210,7 @@ From the repository root, **prepare data, define streams, run the same API**. Th
 | [GRPO](#grpo) | `RLTrainer` obtains math prompts from the environment and replies from vLLM | 1 prompt × 2 replies, 2 scheduled steps |
 | [PPO](#ppo) | `RLTrainer` interacts with a calculator environment | 2 prompts × 8 replies, 2 scheduled steps |
 
-**Separate the model, encoder and loader.** `name="kimi_k2_7/Kimi-VL-A3B"` selects the architecture. `family="kimi_vl"` selects the encoding rules. `tokenizer_path` locates the vocabulary. `data_backend="in_memory"` selects TitanInfra's `TokenTextDataLoader`. Each process reads and packs all sources in host memory before selecting its own rows. Check RAM on a small split first. Increasing `num_workers` does not turn this into a streaming loader. The default [Grain](#elastic-data-pipeline) path has its own budgeting and recovery rules and does not support this full model. Both loaders use TorchTitan.
+**Separate the model, encoder and loader.** `name="kimi_k2_7/Kimi-VL-A3B"` selects the architecture. `family="kimi_vl"` selects the encoding rules. `tokenizer_path` locates the vocabulary. `data_loading="full_preload"` selects TitanInfra's `TokenTextDataLoader`. Each process reads and packs all sources in host memory before selecting its own rows. Check RAM on a small split first. Omit `num_workers` or set it to zero. The default [Grain](#elastic-data-pipeline) path has its own budgeting and recovery rules and does not support this full model. Both loaders use TorchTitan.
 
 The first three scripts start from **Thinking** weights. The independent RL examples use **Instruct**. Provide a full checkpoint with matching `tiktoken.model`, `tokenizer_config.json` and `tokenization_moonshot.py`. Only use reviewed snapshots because the tokenizer loads local Python code. Launch RL with [one controller](docs/en/rl.md). `environment.dataset` supplies prompts and `rollout` controls generation. A step without eligible samples can skip the update.
 
@@ -89,8 +219,18 @@ The first three scripts start from **Thinking** weights. The independent RL exam
 The [pretraining script](docs/assets/kimi_vl/train_pretrain.py) reads the `text` column of JSONL and Parquet inputs. `HARD_TRUNCATE` lets long documents cross rows. `block_causal` isolates documents sharing a row. The 70/30 weights apply to packed row draws. Four ranks with a row each give up to `4 × 16,384 = 65,536` input positions per update. Padding and masking reduce the number of supervised tokens.
 
 ```python
-from titaninfra import ModelConfig, PackStrategy, StreamConfig, TrainConfig, Trainer
-from titaninfra.monitoring.config import CheckpointSchedule, LoggingConfig, MetricsConfig
+from titaninfra import Trainer
+from titaninfra.config import (
+    AdamWConfig,
+    CheckpointSchedule,
+    CosineSchedulerConfig,
+    LoggingConfig,
+    MetricsConfig,
+    ModelConfig,
+    PackStrategy,
+    StreamConfig,
+    TrainConfig,
+)
 
 hf = "/models/Kimi-VL-A3B-Thinking"
 model = ModelConfig(
@@ -107,7 +247,7 @@ model = ModelConfig(
     attn_backend="flex",
     attn_mask_type="block_causal",  # Isolate packed documents and conversations.
     ac_mode="selective",  # Recompute selected activations to save memory.
-    compile=False,  # Avoid the initial graph compilation cost.
+    compile=False,  # Keep Kimi-VL defaults. FlexAttention compiles separately.
 )
 # Proportions select packed rows. Token counts depend on the lengths of those rows.
 streams = [
@@ -143,7 +283,7 @@ logging = LoggingConfig(
 )
 train = TrainConfig(
     tokenizer_path=hf,
-    data_backend="in_memory",  # Materialize packed rows in host RAM on each rank.
+    data_loading="full_preload",  # Materialize packed rows in host RAM on each rank.
     num_workers=0,  # Packing runs in this process.
     shuffle_seed=42,  # Fix the draw order for reproducible replay.
     # One local row per rank gives four rows per optimizer update.
@@ -151,16 +291,18 @@ train = TrainConfig(
     global_batch_size=4,
     seq_len=16_384,  # Maximum input positions per row, including padding.
     steps=100_000,
-    optimizer_name="AdamW",
-    optimizer_state_dtype="fp32",  # Keep AdamW first and second moments in FP32.
-    lr=3e-4,  # Peak rate before per-group scaling.
-    beta1=0.9,
-    beta2=0.95,
-    eps=1e-8,
-    weight_decay=0.1,  # Decoupled AdamW weight decay.
-    warmup_steps=2_000,  # Ramp up the learning rate for this many updates.
-    lr_decay_type="cosine",
-    min_lr_ratio=0.1,  # Set the decay floor relative to each group's peak.
+    optimizer=AdamWConfig(
+        state_dtype="fp32",  # Keep AdamW first and second moments in FP32.
+        lr=3e-4,  # Peak rate before per-group scaling.
+        beta1=0.9,
+        beta2=0.95,
+        eps=1e-8,
+        weight_decay=0.1,  # Decoupled AdamW weight decay.
+    ),
+    scheduler=CosineSchedulerConfig(
+        warmup_steps=2_000,  # Ramp up the learning rate for this many updates.
+        min_lr_ratio=0.1,  # Set the decay floor relative to each group's peak.
+    ),
     max_grad_norm=1.0,  # Clip the global gradient norm before the update.
     seed=42,
     dump_folder="/outputs/kimi-pretrain",
@@ -182,8 +324,18 @@ torchrun --standalone --nproc-per-node=4 docs/assets/kimi_vl/train_pretrain.py
 The [fine-tuning script](docs/assets/kimi_vl/train_sft.py) reads `messages`. Try a line such as `{"messages":[{"role":"user","content":"2+2?"},{"role":"assistant","content":"4"}]}` in `/data/sft.jsonl` to check encoding. Use a representative set of conversations for training. `FULL_SAMPLE` packs conversations as units. Long ones may be truncated. The native encoder adds role and stop markers. Use binary supervision masks with this loader.
 
 ```python
-from titaninfra import ModelConfig, PackStrategy, StreamConfig, TrainConfig, Trainer
-from titaninfra.monitoring.config import CheckpointSchedule, LoggingConfig, MetricsConfig
+from titaninfra import Trainer
+from titaninfra.config import (
+    AdamWConfig,
+    CheckpointSchedule,
+    CosineSchedulerConfig,
+    LoggingConfig,
+    MetricsConfig,
+    ModelConfig,
+    PackStrategy,
+    StreamConfig,
+    TrainConfig,
+)
 
 hf = "/models/Kimi-VL-A3B-Thinking"
 model = ModelConfig(
@@ -200,7 +352,7 @@ model = ModelConfig(
     attn_backend="flex",
     attn_mask_type="block_causal",  # Isolate packed documents and conversations.
     ac_mode="selective",  # Recompute selected activations to save memory.
-    compile=False,  # Avoid the initial graph compilation cost.
+    compile=False,  # Keep Kimi-VL defaults. FlexAttention compiles separately.
 )
 # The Kimi message encoder inserts role boundaries and the assistant stop marker.
 streams = [
@@ -227,7 +379,7 @@ logging = LoggingConfig(
 )
 train = TrainConfig(
     tokenizer_path=hf,
-    data_backend="in_memory",  # Materialize packed rows in host RAM on each rank.
+    data_loading="full_preload",  # Materialize packed rows in host RAM on each rank.
     num_workers=0,  # Packing runs in this process.
     shuffle_seed=42,  # Fix the draw order for reproducible replay.
     # One local row per rank gives four rows per optimizer update.
@@ -235,21 +387,23 @@ train = TrainConfig(
     global_batch_size=4,
     seq_len=8_192,  # Maximum input positions per row, including padding.
     steps=1_000,
-    optimizer_name="AdamW",
-    optimizer_state_dtype="fp32",  # Keep AdamW first and second moments in FP32.
-    lr=1e-5,  # Peak rate before per-group scaling.
-    beta1=0.9,
-    beta2=0.95,
-    eps=1e-8,
-    weight_decay=0.1,  # Decoupled AdamW weight decay.
-    # AdamW matches parameter names in order. Unmatched weights keep the base LR.
-    layer_lr_overrides={
-        r"^layers\.[0-3]\.": 0.5,  # Blocks 0 to 3 peak at 5e-6.
-        r"^tok_embeddings\.": 0.1,  # Token embeddings peak at 1e-6.
-    },
-    warmup_steps=100,  # Ramp up the learning rate for this many updates.
-    lr_decay_type="cosine",
-    min_lr_ratio=0.1,  # Set the decay floor relative to each group's peak.
+    optimizer=AdamWConfig(
+        state_dtype="fp32",  # Keep AdamW first and second moments in FP32.
+        lr=1e-5,  # Peak rate before per-group scaling.
+        beta1=0.9,
+        beta2=0.95,
+        eps=1e-8,
+        weight_decay=0.1,  # Decoupled AdamW weight decay.
+        # AdamW matches parameter names in order. Unmatched weights keep the base LR.
+        layer_lr_overrides={
+            r"^layers\.[0-3]\.": 0.5,  # Blocks 0 to 3 peak at 5e-6.
+            r"^tok_embeddings\.": 0.1,  # Token embeddings peak at 1e-6.
+        },
+    ),
+    scheduler=CosineSchedulerConfig(
+        warmup_steps=100,  # Ramp up the learning rate for this many updates.
+        min_lr_ratio=0.1,  # Set the decay floor relative to each group's peak.
+    ),
     max_grad_norm=1.0,  # Clip the global gradient norm before the update.
     seed=42,
     dump_folder="/outputs/kimi-sft",
@@ -281,8 +435,18 @@ torchrun --standalone --nproc-per-node=4 docs/assets/kimi_vl/train_sft.py
 The [continued pretraining script](docs/assets/kimi_vl/train_cpt.py) encodes and packs raw text and conversations separately. Divide eight global rows by four DP ranks and one local row. Each rank accumulates **two microbatches** per update. There are up to 32,768 input positions. Masking user turns changes the proportion of tokens contributing to loss relative to the 70/30 sampling weights.
 
 ```python
-from titaninfra import ModelConfig, PackStrategy, StreamConfig, TrainConfig, Trainer
-from titaninfra.monitoring.config import CheckpointSchedule, LoggingConfig, MetricsConfig
+from titaninfra import Trainer
+from titaninfra.config import (
+    AdamWConfig,
+    CheckpointSchedule,
+    CosineSchedulerConfig,
+    LoggingConfig,
+    MetricsConfig,
+    ModelConfig,
+    PackStrategy,
+    StreamConfig,
+    TrainConfig,
+)
 
 hf = "/models/Kimi-VL-A3B-Thinking"
 model = ModelConfig(
@@ -296,10 +460,12 @@ model = ModelConfig(
     ep_backend="standard",  # 64 routed experts / 4 ranks = 16 per rank.
     dtype="bf16",  # FSDP casts parameters for mixed-precision computation.
     param_dtype="fp32",  # Keep persistent weights in FP32 for small updates.
+    reduce_dtype="fp32",  # Keep gradient reduction precision fixed across runs.
+    fsdp_defer_gradient_reduction=False,  # Reduce FSDP gradients after each group.
     attn_backend="flex",
     attn_mask_type="block_causal",  # Isolate packed documents and conversations.
     ac_mode="selective",  # Recompute selected activations to save memory.
-    compile=False,  # Avoid the initial graph compilation cost.
+    compile=False,  # Keep Kimi-VL defaults. FlexAttention compiles separately.
 )
 # Proportions select packed rows. Token counts depend on the lengths of those rows.
 streams = [
@@ -336,24 +502,29 @@ logging = LoggingConfig(
 )
 train = TrainConfig(
     tokenizer_path=hf,
-    data_backend="in_memory",  # Materialize packed rows in host RAM on each rank.
+    data_loading="full_preload",  # Materialize packed rows in host RAM on each rank.
     num_workers=0,  # Packing runs in this process.
     shuffle_seed=42,  # Fix the draw order for reproducible replay.
-    # Eight rows per update / (four ranks x one row) = two accumulation steps.
+    # Eight rows per update / (four ranks x one row) = two microbatch groups.
+    accelerator_graph="off",  # EP=4 already requires eager execution.
+    # Compare preparing both groups up front with preparing each just before use.
+    preprocess_microbatch_groups_lazily=False,  # Set True for the second run.
     local_batch_size=1,  # Rows per data rank per microbatch.
     global_batch_size=8,
     seq_len=4_096,  # Maximum input positions per row, including padding.
     steps=1_000,
-    optimizer_name="AdamW",
-    optimizer_state_dtype="fp32",  # Keep AdamW first and second moments in FP32.
-    lr=3e-4,  # Peak rate before per-group scaling.
-    beta1=0.9,
-    beta2=0.95,
-    eps=1e-8,
-    weight_decay=0.1,  # Decoupled AdamW weight decay.
-    warmup_steps=100,  # Ramp up the learning rate for this many updates.
-    lr_decay_type="cosine",
-    min_lr_ratio=0.1,  # Set the decay floor relative to each group's peak.
+    optimizer=AdamWConfig(
+        state_dtype="fp32",  # Keep AdamW first and second moments in FP32.
+        lr=3e-4,  # Peak rate before per-group scaling.
+        beta1=0.9,
+        beta2=0.95,
+        eps=1e-8,
+        weight_decay=0.1,  # Decoupled AdamW weight decay.
+    ),
+    scheduler=CosineSchedulerConfig(
+        warmup_steps=100,  # Ramp up the learning rate for this many updates.
+        min_lr_ratio=0.1,  # Set the decay floor relative to each group's peak.
+    ),
     max_grad_norm=1.0,  # Clip the global gradient norm before the update.
     dump_folder="/outputs/kimi-cpt",
     last_save_model_only=False,  # Keep optimizer and loader state for recovery.
@@ -373,6 +544,8 @@ The [training guide](docs/en/training.md) covers short trials, label checks and 
 
 ### GRPO
 
+For both GRPO and PPO, omit `data_loading` from `TrainConfig`. Even the explicit ordinary default is invalid here. `environment.dataset_mode` controls which prompts to draw. The trainer receives the admitted rollout trajectories.
+
 The [Kimi math example](examples/rl/kimi_math.py) samples two answers to one
 GSM8K training question. The [rollout and reward functions](examples/rl/math_env.py)
 generate a reply and score its answer. GRPO compares rewards within the group.
@@ -383,14 +556,32 @@ The [GSM8K loader](titaninfra/rl/datasets/gsm8k.py) reads `openai/gsm8k` at
 `main/train-*.parquet` files in a Hugging Face Hub cache visible to the workers.
 
 Run **one controller** from the repository root. The workers must be able to
-import `examples.rl.math_env`. Here Monarch assigns devices 1 and 2 to training
-and device 3 to vLLM. Change the IDs for your allocation. Expert replay records
+import `examples.rl.math_env`. Monarch assigns logical devices 0 and 1 to training
+and device 2 to vLLM. Adjust the IDs for your allocation. Expert replay records
 the selected MoE routes during generation and reuses them in training.
 
 ```python
-import titaninfra.rl as rl
-from titaninfra import ModelConfig, TrainConfig
-from titaninfra.monitoring.config import CheckpointSchedule, LoggingConfig, MetricsConfig
+from examples.rl import math_env
+from titaninfra.config import (
+    AdamWConfig,
+    CheckpointSchedule,
+    CosineSchedulerConfig,
+    DisjointGPUConfig,
+    ExpertReplayConfig,
+    FunctionEnvConfig,
+    FunctionRubricConfig,
+    GRPOConfig,
+    LoggingConfig,
+    MetricsConfig,
+    ModelConfig,
+    RLConfig,
+    RLGeneratorConfig,
+    RolloutConfig,
+    StabilityConfig,
+    SyncConfig,
+    TrainConfig,
+    VLLMWeightConfig,
+)
 
 hf = "/models/Kimi-VL-A3B-Instruct"
 model = ModelConfig(
@@ -408,9 +599,9 @@ model = ModelConfig(
     attn_backend="flex",
     attn_mask_type="block_causal",  # Isolate packed documents and conversations.
     ac_mode="selective",  # Recompute selected activations to save memory.
-    compile=False,  # Avoid the initial graph compilation cost.
+    compile=False,  # Keep Kimi-VL defaults. FlexAttention compiles separately.
 )
-algorithm = rl.GRPOConfig(
+algorithm = GRPOConfig(
     # GRPO compares completions of the same prompt.
     num_prompts_per_step=1,
     group_size=2,  # Completions per prompt.
@@ -420,18 +611,18 @@ algorithm = rl.GRPOConfig(
     normalize_advantage=True,  # Scale advantages before computing the policy loss.
     advantage_epsilon=1e-6,
     # Reuse the expert choices made during sampling when scoring the same tokens.
-    expert_replay=rl.ExpertReplayConfig(enabled=True),
+    expert_replay=ExpertReplayConfig(enabled=True),
 )
-environment = rl.FunctionEnvConfig(
-    dataset="titaninfra.rl.datasets.gsm8k:GSM8KDataset.Config",
+environment = FunctionEnvConfig(
+    dataset="titaninfra.config:GSM8KDatasetConfig",
     dataset_mode="stream",
     dataset_kwargs={"split": "train", "seed": 0, "max_samples": 4, "max_prompt_chars": 4096},
-    rollout_fn="examples.rl.math_env:rollout",
+    rollout_fn=math_env.rollout,
     max_turns=1,  # Limit environment turns per completion.
     timeout_seconds=None,
 )
-rubric = rl.FunctionRubricConfig(fn="examples.rl.math_env:reward")
-rollout = rl.RolloutConfig(
+rubric = FunctionRubricConfig(fn=math_env.reward)
+rollout = RolloutConfig(
     # Keep the total prompt and reply budget within both context windows.
     max_prompt_tokens=1_024,
     max_response_tokens=7_168,  # Reserve space for the generated continuation.
@@ -459,31 +650,34 @@ train = TrainConfig(
         "vision_encoder",
         "projector",
     ],  # Keep vision components fixed during text RL.
-    optimizer_name="AdamW",
-    optimizer_state_dtype="fp32",  # Keep AdamW first and second moments in FP32.
-    lr=1e-6,  # Peak rate before per-group scaling.
-    beta1=0.9,
-    beta2=0.95,
-    eps=1e-8,
-    weight_decay=0.1,  # Decoupled AdamW weight decay.
-    warmup_steps=0,  # Start this short run at the base rate.
-    lr_decay_type="cosine",
-    min_lr_ratio=0.1,  # Set the decay floor relative to each group's peak.
+    optimizer=AdamWConfig(
+        state_dtype="fp32",  # Keep AdamW first and second moments in FP32.
+        lr=1e-6,  # Peak rate before per-group scaling.
+        beta1=0.9,
+        beta2=0.95,
+        eps=1e-8,
+        weight_decay=0.1,  # Decoupled AdamW weight decay.
+    ),
+    scheduler=CosineSchedulerConfig(
+        warmup_steps=0,  # Start this short run at the base rate.
+        min_lr_ratio=0.1,  # Set the decay floor relative to each group's peak.
+    ),
     max_grad_norm=1.0,  # Clip the global gradient norm before the update.
     dump_folder="/outputs/kimi-grpo",
     ckpt_subdir="ckpt",
     logging=logging,
 )
-resources = rl.MonarchConfig(
+resources = DisjointGPUConfig(
     # List trainer devices first, then one device per vLLM replica.
     trainer_gpus=2,
     generator_gpus=1,  # Allocate separate devices for vLLM.
-    device_ids=("1", "2", "3"),
+    device_ids=("0", "1", "2"),
     rollout_workers=1,
     max_concurrent_rollouts=train.global_batch_size,  # Bound in-flight completions.
+    sleep_preserve_parameter_names=["vision_tower.*", "multi_modal_projector.*"],
     startup_timeout_seconds=1800.0,
 )
-generator = rl.VLLMConfig(
+generator = RLGeneratorConfig(
     base_url="http://127.0.0.1:18091",
     max_model_len=train.seq_len,  # Keep the server context aligned with training.
     max_tokens=rollout.max_response_tokens,
@@ -498,9 +692,8 @@ generator = rl.VLLMConfig(
     expected_weight_version="default",
     request_timeout_seconds=None,
     weight_request_timeout_seconds=resources.startup_timeout_seconds,
-    sleep_preserve_parameter_names=["vision_tower.*", "multi_modal_projector.*"],
 )
-config = rl.RLConfig(
+config = RLConfig(
     model=model,
     train=train,
     algorithm=algorithm,
@@ -509,13 +702,13 @@ config = rl.RLConfig(
     rollout=rollout,
     resources=resources,
     generator=generator,
-    weights=rl.VLLMWeightConfig(
+    weights=VLLMWeightConfig(
         backend="nccl",
         transfer_dtype="bfloat16",
         nccl_base_port=29500,
     ),
-    schedule=rl.SyncConfig(),
-    stability=rl.StabilityConfig(
+    schedule=SyncConfig(),
+    stability=StabilityConfig(
         mode="strict_native",
         max_abs_logprob_diff=0.1,  # Limit the largest token log-probability gap.
         max_k3_kl=0.01,
@@ -523,7 +716,9 @@ config = rl.RLConfig(
 )
 
 if __name__ == "__main__":
-    result = rl.RLTrainer(config, hf_ckpt_path=hf).run()
+    from titaninfra.rl import RLTrainer
+
+    result = RLTrainer(config, hf_ckpt_path=hf).run()
     print(result.steps)
 ```
 
@@ -541,9 +736,28 @@ Two GPUs train and two serve. The 256-token reply limit applies **per turn**.
 `batch_mean` uses the batch reward baseline and needs no value head.
 
 ```python
-import titaninfra.rl as rl
-from titaninfra import ModelConfig, TrainConfig
-from titaninfra.monitoring.config import CheckpointSchedule, LoggingConfig, MetricsConfig
+from examples.rl import math_env
+from titaninfra.config import (
+    AdamWConfig,
+    CheckpointSchedule,
+    CosineSchedulerConfig,
+    DisjointGPUConfig,
+    ExpertReplayConfig,
+    FunctionRubricConfig,
+    LoggingConfig,
+    MessageEnvironmentConfig,
+    MetricsConfig,
+    ModelConfig,
+    PPOConfig,
+    RLConfig,
+    RLDiagnosticsConfig,
+    RLGeneratorConfig,
+    RolloutConfig,
+    StabilityConfig,
+    SyncConfig,
+    TrainConfig,
+    VLLMWeightConfig,
+)
 
 hf = "/models/Kimi-VL-A3B-Instruct"
 model = ModelConfig(
@@ -561,9 +775,9 @@ model = ModelConfig(
     attn_backend="flex",
     attn_mask_type="block_causal",  # Isolate packed documents and conversations.
     ac_mode="selective",  # Recompute selected activations to save memory.
-    compile=False,  # Avoid the initial graph compilation cost.
+    compile=False,  # Keep Kimi-VL defaults. FlexAttention compiles separately.
 )
-algorithm = rl.PPOConfig(
+algorithm = PPOConfig(
     advantage_estimator="batch_mean",
     # Each completion can include both calculator turns.
     num_prompts_per_step=2,
@@ -574,17 +788,17 @@ algorithm = rl.PPOConfig(
     normalize_advantage=True,  # Scale advantages before computing the policy loss.
     advantage_epsilon=1e-6,
     # Reuse the expert choices made during sampling when scoring the same tokens.
-    expert_replay=rl.ExpertReplayConfig(enabled=True),
+    expert_replay=ExpertReplayConfig(enabled=True),
 )
-environment = rl.MessageEnvironmentConfig(
+environment = MessageEnvironmentConfig(
     dataset="examples.rl.kimi_tool_math:tool_math_dataset",
     dataset_mode="fixed_batch",
     factory="examples.rl.kimi_tool_math:make_environment",
     timeout_seconds=60.0,
     max_context_tokens=1_024,
 )
-rubric = rl.FunctionRubricConfig(fn="examples.rl.math_env:reward")
-rollout = rl.RolloutConfig(
+rubric = FunctionRubricConfig(fn=math_env.reward)
+rollout = RolloutConfig(
     # The response limit applies per turn. The environment also caps total history.
     max_prompt_tokens=512,
     max_response_tokens=256,  # Reserve space for the generated continuation.
@@ -597,6 +811,7 @@ rollout = rl.RolloutConfig(
 
 logging = LoggingConfig(
     metrics=MetricsConfig(interval=1),
+    rl=RLDiagnosticsConfig(record_rollouts=True, weight_ulp_sample_size=1024),
     checkpoint=CheckpointSchedule(
         interval=1,
         keep_latest_k=3,
@@ -612,31 +827,34 @@ train = TrainConfig(
         "vision_encoder",
         "projector",
     ],  # Keep vision components fixed during text RL.
-    optimizer_name="AdamW",
-    optimizer_state_dtype="fp32",  # Keep AdamW first and second moments in FP32.
-    lr=1e-6,  # Peak rate before per-group scaling.
-    beta1=0.9,
-    beta2=0.95,
-    eps=1e-8,
-    weight_decay=0.1,  # Decoupled AdamW weight decay.
-    warmup_steps=0,  # Start this short run at the base rate.
-    lr_decay_type="cosine",
-    min_lr_ratio=0.1,  # Set the decay floor relative to each group's peak.
+    optimizer=AdamWConfig(
+        state_dtype="fp32",  # Keep AdamW first and second moments in FP32.
+        lr=1e-6,  # Peak rate before per-group scaling.
+        beta1=0.9,
+        beta2=0.95,
+        eps=1e-8,
+        weight_decay=0.1,  # Decoupled AdamW weight decay.
+    ),
+    scheduler=CosineSchedulerConfig(
+        warmup_steps=0,  # Start this short run at the base rate.
+        min_lr_ratio=0.1,  # Set the decay floor relative to each group's peak.
+    ),
     max_grad_norm=1.0,  # Clip the global gradient norm before the update.
     dump_folder="/outputs/kimi-ppo",
     ckpt_subdir="ckpt",
     logging=logging,
 )
-resources = rl.MonarchConfig(
+resources = DisjointGPUConfig(
     # List trainer devices first, then one device per vLLM replica.
     trainer_gpus=2,
     generator_gpus=2,  # Allocate separate devices for vLLM.
     device_ids=("0", "1", "2", "3"),
     rollout_workers=1,
     max_concurrent_rollouts=train.global_batch_size,  # Bound in-flight completions.
+    sleep_preserve_parameter_names=["vision_tower.*", "multi_modal_projector.*"],
     startup_timeout_seconds=1800.0,
 )
-generator = rl.VLLMConfig(
+generator = RLGeneratorConfig(
     base_url="http://127.0.0.1:18091",
     max_model_len=2_048,  # Keep the server context aligned with training.
     max_tokens=rollout.max_response_tokens,
@@ -651,9 +869,8 @@ generator = rl.VLLMConfig(
     expected_weight_version="default",
     request_timeout_seconds=120.0,
     weight_request_timeout_seconds=resources.startup_timeout_seconds,
-    sleep_preserve_parameter_names=["vision_tower.*", "multi_modal_projector.*"],
 )
-config = rl.RLConfig(
+config = RLConfig(
     model=model,
     train=train,
     algorithm=algorithm,
@@ -662,14 +879,13 @@ config = rl.RLConfig(
     rollout=rollout,
     resources=resources,
     generator=generator,
-    weights=rl.VLLMWeightConfig(
+    weights=VLLMWeightConfig(
         backend="nccl",
         transfer_dtype="bfloat16",
         nccl_base_port=29500,
     ),
-    schedule=rl.SyncConfig(max_consecutive_empty_steps=32),
-    diagnostics=rl.DiagnosticsConfig(record_rollouts=True, weight_ulp_sample_size=1024),
-    stability=rl.StabilityConfig(
+    schedule=SyncConfig(max_consecutive_empty_steps=32),
+    stability=StabilityConfig(
         mode="strict_native",
         max_abs_logprob_diff=0.1,  # Limit the largest token log-probability gap.
         max_k3_kl=0.01,
@@ -677,7 +893,9 @@ config = rl.RLConfig(
 )
 
 if __name__ == "__main__":
-    result = rl.RLTrainer(config, hf_ckpt_path=hf).run()
+    from titaninfra.rl import RLTrainer
+
+    result = RLTrainer(config, hf_ckpt_path=hf).run()
     print(result.steps)
 ```
 
@@ -688,11 +906,11 @@ computes a separate advantage for each token. This setup requires synchronous
 updates and keeps the value head on the trainer.
 
 ```python
-import titaninfra.rl as rl
+from titaninfra.config import CriticConfig, ExpertReplayConfig, PPOConfig
 
-algorithm = rl.PPOConfig(
+algorithm = PPOConfig(
     advantage_estimator="gae",
-    critic=rl.CriticConfig(gae_gamma=0.99, gae_lambda=0.95, value_coef=0.5),
+    critic=CriticConfig(gae_gamma=0.99, gae_lambda=0.95, value_coef=0.5),
     num_prompts_per_step=2,
     group_size=8,  # Completions per prompt.
     clip_epsilon=0.2,  # Bound the clipped probability ratio around 1.
@@ -700,7 +918,7 @@ algorithm = rl.PPOConfig(
     loss_reduction="token_mean",
     normalize_advantage=True,  # Scale advantages before computing the policy loss.
     advantage_epsilon=1e-6,
-    expert_replay=rl.ExpertReplayConfig(enabled=True),
+    expert_replay=ExpertReplayConfig(enabled=True),
 )
 ```
 
@@ -712,7 +930,7 @@ The environment sends messages to vLLM. The trainer scores the sampled actions, 
 |---|---|
 | **Algorithms** | GRPO and critic-free PPO use sampled rewards. Version 1.4.0 adds actor-critic PPO with token-level GAE and synchronous multi-turn expert replay. |
 | **Rollout & weight sync** | vLLM rollout backend with NCCL weight broadcast, born-fresh checksum verification on every replica, and ULP-level train/inference consistency metrics. |
-| **Scheduling** | Synchronous static-disjoint placement, pipelined age-0/age-1 overlap, and **co-located sleep mode**: vLLM level-1 sleep plus trainer memory release time-multiplexes training and rollout on the *same* GPUs — a 16B MoE recipe that OOMs a 4-GPU static split completes two committed updates on the same 4 cards. |
+| **Scheduling** | Synchronous and checkpoint-overlap schedules allow shared or separate GPUs. On shared GPUs the controller sleeps vLLM during training. Overlapping sampling with training requires separate GPUs. |
 | **Environments & rubrics** | Slime-style function environments, bounded multi-turn tool loops, `rl_gym` (math and IFEval/MultiIF-compatible instruction following), composable rubrics with full reward breakdowns. |
 | **Reliability** | DCP checkpoints with committed-barrier resume — a fresh process restores model/optimizer/scheduler/RNG/policy version/data cursor, replays weights to every replica, passes a born-fresh probe, and continues training with closed accepted/excluded/pending counts. Fixed held-out evaluation tracks reward without touching training data. |
 | **Observability** | Unified run logging across pretrain/SFT/CPT/RL, metrics export to JSONL, TensorBoard, offline W&B and optional local Trackio, opt-in resource health (GPU/allocator/vLLM serving), and checkpoint progress heartbeats. |
@@ -721,7 +939,7 @@ A **separate four-GPU Kimi-VL-A3B (16B MoE) run** recorded a mean reward of 0.22
 
 ## Elastic data pipeline
 
-**These budgets apply to models supported by Grain.** Both paths can read local JSONL, Parquet, Lance or a full RecordV1 bundle via `StreamConfig.local`. The Kimi-VL examples use `in_memory`. Older configs using `"torchtitan"` normalize to this name. The in-memory loader treats `choose` as a sampling weight and requires `steps`. For exact record quotas, check [Grain support](docs/en/training.md#grain-cp-sft).
+**These budgets apply to [models supported by Grain](docs/en/training.md#grain-cp-sft).** Both ordinary loaders can read local JSONL, Parquet, Lance or a full RecordV1 bundle via `StreamConfig.local`. With `data_loading="streaming"`, `choose=100` selects 100 admitted records. With `data_loading="full_preload"`, it gives the stream a weight of 100 when drawing packed rows and requires explicit `steps`.
 
 Use `proportion` with explicit steps, or select finite data with `repeat` or `choose`. Grain’s `grain_budget_policy` requires exact real inputs per update by default (`exact`). For message SFT with fixed steps or finite quotas, see the [cumulative budget examples](docs/en/data.md#choose-a-budget-for-your-data). For fixed-step text pretraining, [`grain_end_policy="cycle"`](docs/en/data.md#cycle-text-streams) fills short rows from the same stream’s next pass. Check actual tokenization and packing on the full split. These data budgets apply to Grain streams. The RL examples draw prompts from their environments.
 
@@ -736,7 +954,7 @@ entry point instead of reading the whole tree first.
 
 | Area | What it does | Main entry points |
 |---|---|---|
-| **Configuration** | Pydantic model, training, and stream configs with explicit algorithm fields. | `titaninfra/config/`, [Configuration reference](docs/en/config.md) |
+| **Configuration** | One import for model, data, training, logging, RL and evaluation settings. | `titaninfra/config/`, [Configuration reference](docs/en/config.md) |
 | **Data conversion** | Lossless RecordV1 export, format conversion and source verification across JSONL, Parquet and Lance. | `titaninfra/data/grain_records.py`, `titaninfra/data/grain_cli.py`, [Data guide](docs/en/data.md#recordv1) |
 | **Runtime data pipeline** | Grain local reads, elastic token budgets, packing and DP/CP scheduling with FULL checkpoint recovery. | `grain_loader.py`, `elastic_plan.py`, `titaninfra/engine/grain.py` |
 | **Message system** | Training-native rich blocks, loss masks, history policy, thinking/effort, tools, and HF/IR conversion. | `data/schema.py`, `sft/dispatch.py`, `sft/message_converter.py`, [Message specification](docs/en/message-system.md) |
@@ -745,7 +963,7 @@ entry point instead of reading the whole tree first.
 | **RL training** | Native message-centric GRPO and critic-free PPO: typed recipe, function/message environments with bounded multi-turn rollouts, instruction-following and task gyms, Monarch + vLLM rollout, NCCL weight publishing, committed-barrier DCP resume, and on-policy DCP-save / age-one pipeline schedules. | `titaninfra/rl/`, [RL guide](docs/en/rl.md) |
 | **Model registry** | Family configs, attention/model implementations, sharding, and HF/DCP adapters. | `titaninfra/models/`, `engine/pretrain.py::_load_model_spec` |
 | **Distributed runtime** | FSDP2/HSDP, TP/CP/EP declarations, compilation, and upstream compatibility. | `titaninfra/distributed/` |
-| **Custom kernels** | Opt-in GPU kernels with registration, wiring, parity checks, and fallback paths. | `titaninfra/kernels/` |
+| **Custom kernels** | GPU kernel registration, device checks and numerical comparisons. | `titaninfra/kernels/` |
 | **Optimizers** | Muon, mixed Muon+AdamW, parameter groups, and QK-Clip. | `titaninfra/optimizers/` |
 | **Monitoring** | MoE health, auxiliary load balancing, and singular-value entropy. | `titaninfra/monitoring/` |
 | **Profiling** | torch.profiler integration, trace analysis, and operator efficiency attribution. | `titaninfra/profiling/` |
@@ -766,7 +984,7 @@ The tutorial uses `kimi_k2_7/Kimi-VL-A3B`. The registry also covers the families
 | **Qwen2.5** | Dense GQA with QKV biases, FSDP2, and native messages. |
 | **Llama3** | Dense GQA, position-aware document masks, and native messages. |
 | **DeepSeek V3** | MLA + MoE, group-limited routing, shared experts, and Kimi/Moonlight variants. |
-| **DeepSeek V4** | CSA/HCA compressed attention, MoE, MTP/hyper-connections, and custom gather kernels. |
+| **DeepSeek V4** | Sliding-window or CSA/HCA attention, MoE, MTP/hyper-connections and custom gather kernels. [Compressed flavors require `cp=1`](docs/en/config.md#parallelism-and-memory). |
 | **GPT-OSS** | Attention-sink and MoE variants, Harmony/native messages, and reasoning effort. |
 | **Gemma4** | Sliding/full hybrid attention, parallel MLP+MoE, GELU experts, and weight tying. |
 | **Qwen3.5** | GatedDeltaNet/full-attention hybrid decoder, vision encoder, MRoPE, and multimodal training. |
@@ -775,11 +993,13 @@ The tutorial uses `kimi_k2_7/Kimi-VL-A3B`. The registry also covers the families
 
 ## Custom GPU kernels
 
-We also maintain custom GPU kernels for selected compressed-attention, vision,
-and MoE operations. These paths are designed to improve performance on supported
-GPUs while preserving the standard implementations for other backends. See
-`titaninfra/kernels/` and the model-specific configuration before enabling an
-optimized path.
+Keep `ModelConfig.kernel_impls=[]` for native operators, including all RL
+runs and the `kimi_k2_7` examples here. For ordinary CUDA training,
+DeepSeek V4 supports `hc_pre`, `hc_post` and `hc_head`. The `kimi_vl`
+family supports `moonvit_patch_merge` and `moonvit_rope`. An explicit
+request fails if the dependency, device capability or target layer is
+missing. Check the [requirements](docs/en/config.md#parallelism-and-memory)
+before enabling a replacement.
 
 ## Complete recipes
 
@@ -803,22 +1023,24 @@ The linked Kimi files describe each task. The worker loads its dataset and rewar
 uses the same 16 questions at every update. Set `num_prompts_per_step=16`,
 `group_size=16` and `global_batch_size=256`. For a separate evaluation set, use the same
 seed and scan window and start evaluation after the 16 training records.
-The [RL guide](docs/en/rl.md) covers static and co-located GPU placement.
+The [RL guide](docs/en/rl.md) explains full sharing, partial sharing and separate GPU pools.
 The following blocks show the task-specific fields of `RLConfig`.
 
 ```python
-import titaninfra.rl as rl
+from examples.rl import math_env
+from titaninfra.config import EvaluationConfig, FunctionEnvConfig, FunctionRubricConfig
+from titaninfra.rl.rubrics.math import boxed_math_reward
 
-environment = rl.FunctionEnvConfig(
-    dataset="titaninfra.rl.datasets.openmath:OpenMathDataset.Config",
+environment = FunctionEnvConfig(
+    dataset="titaninfra.config:OpenMathDatasetConfig",
     dataset_mode="fixed_batch",
     dataset_kwargs={"seed": 0, "max_samples": 16, "scan_rows": 1024, "max_prompt_chars": 4096},
-    rollout_fn="examples.rl.math_env:rollout",
+    rollout_fn=math_env.rollout,
     max_turns=1,  # Limit environment turns per completion.
     timeout_seconds=None,
 )
-rubric = rl.FunctionRubricConfig(fn="titaninfra.rl.rubrics.math:boxed_math_reward")
-evaluation = rl.EvaluationConfig(
+rubric = FunctionRubricConfig(fn=boxed_math_reward)
+evaluation = EvaluationConfig(
     dataset=environment.dataset,
     dataset_kwargs={
         "seed": 0,
@@ -836,17 +1058,17 @@ evaluation = rl.EvaluationConfig(
 **GSM8K with a calculator.** The worker opens a fresh calculator session for each response. The task ends when the model returns the value of the annotated expression. Pass `task_pair` to `RLConfig` to bind those choices together.
 
 ```python
-import titaninfra.rl as rl
-from titaninfra.rl.task_pair import ToolTaskPair
+from examples.rl import math_env
+from titaninfra.config import FunctionRubricConfig, MessageEnvironmentConfig, ToolTaskPair
 
-environment = rl.MessageEnvironmentConfig(
+environment = MessageEnvironmentConfig(
     dataset="examples.rl.kimi_gsm8k_tool:gsm8k_tool_dataset",
     dataset_mode="fixed_batch",
     factory="examples.rl.kimi_tool_math:make_environment",
     timeout_seconds=60.0,
     max_context_tokens=1_024,
 )
-rubric = rl.FunctionRubricConfig(fn="examples.rl.math_env:reward")
+rubric = FunctionRubricConfig(fn=math_env.reward)
 task_pair = ToolTaskPair(
     dataset=environment.dataset,
     factory=environment.factory,
@@ -859,16 +1081,19 @@ task_pair = ToolTaskPair(
 **Instruction following.** Set `num_prompts_per_step=4` to match `gym.size`. With eight completions per prompt, `global_batch_size=32`. The source sets the turn limit.
 
 ```python
-import titaninfra.rl as rl
+from titaninfra.config import (
+    CompositeRubricConfig, GroupTermConfig, IFEnvironmentConfig,
+    IFGymConfig,
+)
 
-environment = rl.IFEnvironmentConfig(
-    gym=rl.IFGymConfig(source="builtin_single", split="train", size=4, seed=0),
+environment = IFEnvironmentConfig(
+    gym=IFGymConfig(source="builtin_single", split="train", size=4, seed=0),
     timeout_seconds=90.0,
     max_context_tokens=1_536,
 )
-rubric = rl.CompositeRubricConfig(
+rubric = CompositeRubricConfig(
     terms=(),
-    group=rl.GroupTermConfig(fn="titaninfra.rl.gym:if_turn_rewards", weight=1.0),
+    group=GroupTermConfig(fn="titaninfra.rl.gym:if_turn_rewards", weight=1.0),
     normalize="weight_sum",
 )
 ```
@@ -876,14 +1101,14 @@ rubric = rl.CompositeRubricConfig(
 **Deterministic tasks.** The default pair of arithmetic and search tasks uses a seed of zero. The verifier can reproduce the expected answer from the task.
 
 ```python
-import titaninfra.rl as rl
+from titaninfra.config import FunctionRubricConfig, RLGymConfig, RLGymEnvironmentConfig
 
-environment = rl.RLGymEnvironmentConfig(
-    gym=rl.RLGymConfig(size=2, seed=0),
+environment = RLGymEnvironmentConfig(
+    gym=RLGymConfig(size=2, seed=0),
     timeout_seconds=60.0,
     max_context_tokens=1_024,
 )
-rubric = rl.FunctionRubricConfig(fn="titaninfra.rl.gym:rl_gym_reward")
+rubric = FunctionRubricConfig(fn="titaninfra.rl.gym:rl_gym_reward")
 ```
 
 ## Installation
@@ -920,7 +1145,7 @@ PYTHON
 
 | Workload | Extra | What it installs |
 |---|---|---|
-| Data conversion | `.[data]` | PyArrow, PyLance, Transformers and tiktoken. For conversion alone, skip the engine build. |
+| Data conversion | `.[data]` | For conversion alone, run `python -m pip install -e '.[data]'` in the repository root. Skip the engine build, wheel installation and Grain checks. |
 | Pretrain, SFT, CPT | `.[train]` | The adapted TorchTitan 0.5.0 wheel, Grain 0.2.19, TorchData 0.11.0, torchvision 0.29.2 for image inputs and Kimi tokenization dependencies |
 | GRPO, PPO | `.[rl]` | Training dependencies, TorchTitan RL requirements, Monarch 0.8.1 and evaluation tools. Build vLLM 0.35.0 against the installed PyTorch as in the [Dockerfile](Dockerfile). |
 | Additional logs and development | `.[train,trackio,dev]` | Optional local Trackio logs, pytest and Ruff |
@@ -929,7 +1154,7 @@ With the adapted engine installed, `--quick` checks core and `train` requirement
 
 Prepare the full model with the [four-GPU Kimi-VL guide](docs/en/training.md). The following Thinking-2506 check covers a separate tokenizer revision and Grain data processing only.
 
-For `data_backend="grain"`, see [RecordV1](docs/en/data.md#recordv1), [local image references](docs/en/data.md#recordv1-image-references) and [static RL tasks](docs/en/rl.md#recordv1-rl).
+For `data_loading="streaming"`, see [RecordV1](docs/en/data.md#recordv1) and [local image references](docs/en/data.md#recordv1-image-references). A [static RL task reader](docs/en/rl.md#recordv1-rl) can read the same format for prompts.
 
 **Kimi-VL-A3B-Thinking-2506 CPU data check.** From the repository root in a Grain test environment, point this command at a trusted local directory containing `tiktoken.model`, `tokenizer_config.json` and `tokenization_moonshot.py` (loaded as Python code). It checks JSONL, Parquet and Lance conversion, text-only messages and lower-level GrainLoader resume for text and interleaved PNG pretraining (`image_refs` bundles). Grain accepts one user turn with inline Base64 PNG images and a text assistant reply. The standalone Kimi encoder remains text-only. Official pixel preprocessing parity and Kimi model training require separate validation.
 
@@ -946,7 +1171,15 @@ It covers the required compatibility patches and a two-step training check on tw
 
 Earlier GPU training and resume tests used PyTorch 2.15.0+cu132 and Transformers 5.20.2. Current installs pin PyTorch 2.16.0 and Transformers 5.25.1. Training and resume on these versions require separate validation. For reproducible runs, record the exact TitanInfra and TorchTitan commits. Use the README, recipes and API reference from the same checkout.
 
-Root Dockerfile target: CUDA 13.2.2 / PyTorch 2.16.0+cu132 / Transformers 5.25.1 / vLLM 0.35.0 (vLLM built from source against the installed PyTorch).
+The root [Dockerfile](Dockerfile) uses CUDA 13.2.2, PyTorch 2.16.0+cu132,
+Transformers 5.25.1 and FlashInfer 0.7.8. It builds vLLM 0.35.0 from
+source against that PyTorch installation and pins its FlashInfer dependency
+to 0.7.8. Use the same `0.35.0+titaninfra.cu132.fi078` build for the
+server and its workers. The final layer installs matching Cubin files
+and checks the installed versions. Some kernels still compile on first
+use. Measure this startup cost separately. The
+[managed generator setting](docs/en/rl-settings.md)
+`enable_flashinfer_autotune` controls tuning independently.
 
 ```bash
 git clone https://github.com/zzhaobh/titaninfra.git
@@ -967,7 +1200,7 @@ the complete data dependencies. Build and verify the environment with:
 ```bash
 docker build -t titaninfra:rolling .
 docker run --rm -it titaninfra:rolling \
-  python -c "from titaninfra import Trainer, ModelConfig; print('OK')"
+  python -c "from titaninfra import Trainer; from titaninfra.config import ModelConfig; print('OK')"
 ```
 
 For GPU training, install NVIDIA Container Toolkit on the host and run:
@@ -1021,7 +1254,7 @@ For a bundle, point `local` at the whole directory and match its stream ID. This
 ```bash
 python - "$out/chat.lance" <<'PYTHON'
 import sys
-from titaninfra import PackStrategy, StreamConfig
+from titaninfra.config import PackStrategy, StreamConfig
 
 stream = StreamConfig(
     local=sys.argv[1],
@@ -1168,7 +1401,8 @@ curves = compare_losses(["/outputs/run-a", "/outputs/run-b"], metric="loss", sho
 Reuse the `tokenizer` above to check the assistant stop marker. Kimi uses its native encoder. An empty `model_parts` list checks monitor construction only. Collecting routing data requires the actual expert layers.
 
 ```python
-from titaninfra import MoEBiasSchedule, MoEHealthPlugin
+from titaninfra import MoEHealthPlugin
+from titaninfra.config import MoEBiasSchedule
 from titaninfra.data.sft.encoders.kimi_vl import KIMI_VL_IM_END_TOKEN_ID
 
 # Check the tokenizer against the stop ID used by both RL examples.
@@ -1182,23 +1416,26 @@ print(health.has_moe, bias_schedule.calibration_steps)
 
 ```python
 from titaninfra import (
-    ModelConfig, TrainConfig, StreamConfig, PackStrategy,
     Trainer, TrainResult,
     to_hf, from_hf,
     download_hf_assets, compare_losses, diagnose_hf_checkpoint,
     get_template, list_templates, register_template,
-    MoEHealthPlugin, MoEBiasSchedule,
+    MoEHealthPlugin,
 )
-from titaninfra.rl import GRPOConfig, PPOConfig, RLConfig, RLResult, RLTrainer
+from titaninfra.config import (
+    GRPOConfig, ModelConfig, MoEBiasSchedule, PackStrategy,
+    PPOConfig, RLConfig, StreamConfig, TrainConfig,
+)
+from titaninfra.rl import RLResult, RLTrainer
 ```
 
 `ModelConfig`, `TrainConfig`, and `StreamConfig` deliberately make algorithm-defining fields explicit. This prevents a recipe from silently depending on hidden optimizer, precision, attention, or warmup defaults. See the [API reference](docs/en/api.md).
 
 ## Current scope and future direction
 
-- **Training** supports text, conversations and mixed streams with the in-memory and Grain loaders, checkpoint recovery, monitoring, and supported combinations of FSDP2, TP, CP and EP. See the [model families](#model-families) for the available architectures.
+- **Training** supports text, conversations and mixed streams with `full_preload` and `streaming` (Grain), checkpoint recovery, monitoring, and supported combinations of FSDP2, TP, CP and EP. See the [model families](#model-families) for the available architectures.
 - **RL** includes GRPO, critic-free PPO and synchronous actor-critic PPO. Synchronous multi-turn expert replay can be combined with the value head. The [RL guide](docs/en/rl.md) lists supported models, optimizers and schedules.
-- **Limits.** This release excludes pipeline parallelism, disaggregated prefill and decode, and policy lag beyond one update in the pipelined schedule.
+- **Limits.** Only eligible `full_preload` training recipes can split model layers across ranks. Grain and RL weight publication require `pp=1`. RL keeps prefill and decode together. Its pipelined schedule allows at most one update of policy lag.
 
 ## Documentation
 

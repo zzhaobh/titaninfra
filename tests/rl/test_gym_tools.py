@@ -40,8 +40,8 @@ def test_gym_without_examples():
             assert not [name for name in sys.modules if name.partition(".")[0] == "examples"]
 
         assert_isolated()
+        from titaninfra.config import ArithmeticConfig, SearchConfig
         from titaninfra.rl.gym import RLGym
-        from titaninfra.rl.gym.config import ArithmeticConfig, SearchConfig
         from titaninfra.rl.gym.tasks import build_task
 
         async def run(sample, name, arguments, expected, answer):

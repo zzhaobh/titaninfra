@@ -32,12 +32,15 @@ class _Loop(nn.Module):
         self.change_mask = False
         self.omit_visit = False
 
-    def forward(self, *, padding_mask):
+    def forward(self, *, padding_mask, routes=None):
         for layer, visit in ((0, 0), (1, 0), (1, 1), (1, 2), (2, 0)):
             if self.omit_visit and (layer, visit) == (1, 1):
                 continue
             router = self.layers[str(layer)].feed_forward.router
-            ids = torch.tensor([[0, 1], [2, 3], [0, 1]] if visit == 0 else [[1, 2], [0, 3], [1, 2]])
+            if routes is None:
+                ids = torch.tensor([[0, 1], [2, 3], [0, 1]] if visit == 0 else [[1, 2], [0, 3], [1, 2]])
+            else:
+                ids = routes[visit]
             mask = padding_mask.roll(1) if self.change_mask and layer == 1 else padding_mask
             router(ids, padding_mask_T=mask)
         return torch.ones(())
@@ -63,8 +66,98 @@ def test_per_pass_counts_padding_and_forward_only():
         assert result[f"{prefix}/dead_expert_ratio"] == 0.5
         assert result[f"{prefix}/routing_entropy_nats"] == pytest.approx(0.6931471805599453)
     assert "moe_local/layer_0/pass_1/valid_tokens" not in result
+    assert result["moe_local/loop_sampled_tokens"] == 2
+    assert result["moe_local/loop_set_drift_0_1"] == 0.5
+    assert result["moe_local/loop_set_drift_1_2"] == 0
     assert monitor.collect() == {}
     monitor.remove_hooks()
+
+
+def test_loop_drift_ignores_order_and_weights_valid_tokens_across_forwards():
+    model = _Loop()
+    monitor = inkling_route_health.InklingRouteHealth(model)
+    routes = torch.tensor(
+        [
+            [[0, 1], [0, 1], [0, 1]],
+            [[1, 0], [1, 0], [2, 3]],
+            [[2, 3], [0, 2], [2, 3]],
+        ]
+    )
+    model(padding_mask=torch.tensor([False, False, True]), routes=routes)
+    assert monitor._samples is None
+    model(padding_mask=torch.tensor([True, True, False]), routes=routes)
+    result = monitor.collect()
+    assert result["moe_local/loop_sampled_tokens"] == 3
+    assert result["moe_local/loop_set_drift_0_1"] == pytest.approx(2 / 6)
+    assert result["moe_local/loop_set_drift_1_2"] == pytest.approx(3 / 6)
+    monitor.remove_hooks()
+
+
+def test_loop_drift_pairs_interleaved_visits_by_physical_layer():
+    class TwoLayerLoop(_Loop):
+        def forward(self, *, padding_mask):
+            def route(layer, pair):
+                self.layers[str(layer)].feed_forward.router(torch.tensor([pair]), padding_mask_T=padding_mask)
+
+            route(0, [0, 1])
+            for visit in range(3):
+                route(1, [0, 1] if visit == 0 else [2, 3])
+                route(2, [0, 1] if visit < 2 else [1, 2])
+            return torch.ones(())
+
+    model = TwoLayerLoop()
+    model.loop.end = 3
+    monitor = inkling_route_health.InklingRouteHealth(model)
+    model(padding_mask=torch.tensor([False]))
+    result = monitor.collect()
+    assert result["moe_local/loop_sampled_tokens"] == 1
+    assert result["moe_local/loop_set_drift_0_1"] == 0.5
+    assert result["moe_local/loop_set_drift_1_2"] == 0.25
+    monitor.remove_hooks()
+
+
+def test_loop_sampling_is_bounded_without_subsampling_load_or_inventing_zero_drift():
+    model = _Loop()
+    monitor = inkling_route_health.InklingRouteHealth(model)
+    mask = torch.zeros(128, dtype=torch.bool)
+    routes = torch.tensor([[0, 1], [2, 3], [3, 2]])[:, None, :].expand(-1, 128, -1)
+    model(padding_mask=mask, routes=routes)
+    result = monitor.collect()
+    assert result["moe_local/layer_1/pass_0/valid_tokens"] == 128
+    assert result["moe_local/loop_sampled_tokens"] == 64
+    assert result["moe_local/loop_set_drift_0_1"] == 1
+    assert result["moe_local/loop_set_drift_1_2"] == 0
+    mask[::2] = True
+    model(padding_mask=mask, routes=routes)
+    result = monitor.collect()
+    assert result["moe_local/layer_1/pass_0/valid_tokens"] == 64
+    assert not any(key.startswith("moe_local/loop_") for key in result)
+    monitor.remove_hooks()
+
+
+def test_disabled_loop_drift_skips_sampling_but_counts_all_positions(monkeypatch):
+    mask = torch.arange(129) % 4 == 0
+    routes = torch.tensor([[0, 1], [2, 3], [3, 2]])[:, None, :].expand(-1, len(mask), -1)
+    model = _Loop()
+    baseline = inkling_route_health.InklingRouteHealth(model)
+    try:
+        model(padding_mask=mask, routes=routes)
+        full = baseline.collect()
+        assert full["moe_local/loop_sampled_tokens"] < int((~mask).sum())
+    finally:
+        baseline.remove_hooks()
+
+    # Fail on even computing a sampling stride, before any allocation or comparison.
+    monkeypatch.setattr(inkling_route_health, "_MAX_LOOP_POSITIONS", 0)
+    monitor = inkling_route_health.InklingRouteHealth(model, loop_drift=False)
+    try:
+        model(padding_mask=mask, routes=routes)
+        counts = monitor.take_counts()
+        assert counts.shape == (5, 4 + 2)
+        assert monitor.valid_assignments(counts) == 5 * 2 * int((~mask).sum())
+        assert monitor.summarize(counts) == {k: v for k, v in full.items() if not k.startswith("moe_local/loop_")}
+    finally:
+        monitor.remove_hooks()
 
 
 def test_window_aggregates_counts_and_ignores_all_padding():
@@ -83,9 +176,10 @@ def test_window_aggregates_counts_and_ignores_all_padding():
         assert result[f"{alias}/{key}"] == value
 
 
-def test_mask_agreement_checks_positions_and_incomplete_visits():
+@pytest.mark.parametrize("loop_drift", [True, False])
+def test_mask_agreement_checks_positions_and_incomplete_visits(loop_drift):
     model = _Loop()
-    monitor = inkling_route_health.InklingRouteHealth(model)
+    monitor = inkling_route_health.InklingRouteHealth(model, loop_drift=loop_drift)
     mask = torch.tensor([False, False, True])
     model.change_mask = True
     model(padding_mask=mask)
@@ -95,6 +189,7 @@ def test_mask_agreement_checks_positions_and_incomplete_visits():
     model.omit_visit = True
     with pytest.raises(ValueError, match="incomplete Inkling native router"):
         model(padding_mask=mask)
+    assert monitor._samples is None
     assert monitor.collect() == {}
 
 
@@ -187,7 +282,8 @@ def test_independent_router_intervals(mode, monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["sample", "window"])
-def test_inkling_candidate_failure_preserves_previous_visits(monkeypatch, mode):
+@pytest.mark.parametrize("loop_drift", [True, False])
+def test_inkling_candidate_failure_preserves_previous_visits(monkeypatch, mode, loop_drift):
     from unittest.mock import Mock
 
     from titaninfra.models.inkling2_loop import model as native
@@ -195,7 +291,7 @@ def test_inkling_candidate_failure_preserves_previous_visits(monkeypatch, mode):
 
     monkeypatch.setattr(native, "Inkling2Mini", _Loop)
     model = _Loop()
-    monitor = MoEHealthPlugin([model], mode=mode, ep_reduce_interval=3)
+    monitor = MoEHealthPlugin([model], mode=mode, ep_reduce_interval=3, loop_drift=loop_drift)
     mask = torch.tensor([False, True, False])
     summarize = Mock(wraps=monitor._inkling.summarize)
     monkeypatch.setattr(monitor._inkling, "summarize", summarize)
@@ -217,6 +313,13 @@ def test_inkling_candidate_failure_preserves_previous_visits(monkeypatch, mode):
         n = 2 if mode == "sample" else 3
         assert metrics["moe_local/sampled_updates"] == n - 1
         assert metrics["moe_local/valid_assignments"] == 5 * n * 4
+        if loop_drift:
+            assert metrics["moe_local/loop_sampled_tokens"] == n * 2
+            assert metrics["moe_local/loop_set_drift_0_1"] == 0.5
+            assert metrics["moe_local/loop_set_drift_1_2"] == 0
+        else:
+            assert not any(key.startswith("moe_local/loop_") for key in metrics)
+            assert metrics["moe_local/layer_2/pass_0/expert_assignments"] == n * 4
         for visit in range(3):
             assert metrics[f"moe_local/layer_1/pass_{visit}/expert_assignments"] == n * 4
     finally:
@@ -305,7 +408,7 @@ def test_moe_loss_subgroups_publish_only_on_each_group_owner(tmp_path):
 def test_scheduled_routes_reach_dispatch_on_non_reporting_steps(monkeypatch):
     from unittest.mock import Mock
 
-    from titaninfra.monitoring.schedule import Schedule
+    from titaninfra.config import Schedule
     from titaninfra.monitoring.update_dispatch import UpdateDispatch
 
     schedule = Schedule(

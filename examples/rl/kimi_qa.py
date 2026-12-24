@@ -16,16 +16,14 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 
+from examples.rl import qa_env
 from examples.rl.kimi_math import _ROLLOUT_TIMEOUT_SECONDS, make_kimi_math_config
-from titaninfra.rl import FunctionEnvConfig, FunctionRubricConfig, RLConfig
-from titaninfra.rl.datasets.squad import SQUAD_REVISION, SQuADDataset
+from titaninfra.config import FunctionEnvConfig, FunctionRubricConfig, RLConfig, SQuADDatasetConfig
+from titaninfra.rl.datasets.squad import SQUAD_REVISION
 from titaninfra.rl.types import Sample
 
-# Trusted import paths: the pinned-revision SQuAD dataset config and the
-# examples QA rollout/reward functions.
-SQUAD_DATASET_PATH = "titaninfra.rl.datasets.squad:SQuADDataset.Config"
-ROLLOUT_FN_PATH = "examples.rl.qa_env:rollout"
-REWARD_FN_PATH = "examples.rl.qa_env:reward"
+# Workers resolve the dataset factory from the saved import path.
+SQUAD_DATASET_PATH = "titaninfra.config:SQuADDatasetConfig"
 
 # Trusted import path of the real smoke dataset below, selected by the recipe
 # factory when ``smoke_sample_id`` is given.
@@ -61,7 +59,7 @@ def smoke_dataset(
     training data), then yielded ``repeat`` times as fresh copies in order. An
     unknown id fails loud — the smoke run must come from a real pinned train
     sample, never from a synthetic stand-in or a relaxed source. Only the
-    trusted conversion (``squad_sample`` via ``SQuADDataset.Config.build()``)
+    trusted conversion (``squad_sample`` via ``SQuADDatasetConfig.build()``)
     touches the rows, so the repeated samples carry the real ``references``
     plus ``source`` / ``revision`` / ``split`` provenance in their metadata.
     """
@@ -80,7 +78,7 @@ def smoke_dataset(
 
 def _find_smoke_sample(sample_id: str) -> Sample:
     """Scan the full fixed SQuAD train split in source order for ``sample_id``."""
-    for sample in SQuADDataset.Config(split="train").build():
+    for sample in SQuADDatasetConfig(split="train").build():
         if sample.sample_id == sample_id:
             return sample
     raise ValueError(
@@ -133,7 +131,7 @@ def make_kimi_qa_config(
         dataset=(
             SQUAD_DATASET_PATH if smoke_sample_id is None else SMOKE_DATASET_PATH
         ),
-        rollout_fn=ROLLOUT_FN_PATH,
+        rollout_fn=qa_env.rollout,
         max_turns=1,
         # The QA recipe shares the math recipe's response budget, so it
         # needs the same rollout timeout.
@@ -147,6 +145,6 @@ def make_kimi_qa_config(
     return base.model_copy(
         update={
             "environment": environment,
-            "rubric": FunctionRubricConfig(fn=REWARD_FN_PATH),
+            "rubric": FunctionRubricConfig(fn=qa_env.reward),
         }
     )

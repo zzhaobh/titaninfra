@@ -18,7 +18,7 @@ import numpy as np
 import pytest
 from pydantic import ValidationError
 
-from titaninfra.rl import ExpertReplayConfig
+from titaninfra.config import ExpertReplayConfig
 from titaninfra.rl.backends.vllm.errors import VLLMResponseError
 from titaninfra.rl.expert_replay import RoutedExpertsArtifact, decode_routed_experts
 

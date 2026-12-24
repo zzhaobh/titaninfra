@@ -5,7 +5,8 @@ import json
 import pytest
 from pydantic import ValidationError
 
-from titaninfra.rl.backends.vllm.config import DEFAULT_SERVER_MAX_MODEL_LEN, VLLMConfig
+from titaninfra.config import VLLMConfig
+from titaninfra.config.vllm import DEFAULT_SERVER_MAX_MODEL_LEN
 
 _URL = "http://localhost:18091"
 

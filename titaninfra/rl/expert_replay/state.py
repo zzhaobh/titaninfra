@@ -49,6 +49,17 @@ class _NativeRouteStats:
     rows: int = 0
     mismatches: int = 0
     noted_layers: set[int] = field(default_factory=set)
+    pending: torch.Tensor | None = None
+    padding_only: bool = False
+
+    def counts(self) -> tuple[int, int]:
+        """Read both counters together, only after another visit was noted."""
+        if self.pending is not None:
+            rows, mismatches = self.pending.cpu().tolist()
+            self.rows += rows
+            self.mismatches += mismatches
+            self.pending = None
+        return self.rows, self.mismatches
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,9 +80,8 @@ class ReplayState:
     routes: torch.Tensor
     expected_layer_indices: tuple[int, ...]
     _consumed: set[int] = field(default_factory=set, repr=False, compare=False)
-    _native_route_stats: _NativeRouteStats = field(
-        default_factory=_NativeRouteStats, repr=False, compare=False
-    )
+    compare_native_routes: bool = field(default=True, kw_only=True, repr=False, compare=False)
+    _native_route_stats: _NativeRouteStats | None = field(default=None, init=False, repr=False, compare=False)
     _occurrence_by_layer: dict[int, int] = field(
         default_factory=dict, repr=False, compare=False
     )
@@ -102,6 +112,14 @@ class ReplayState:
                 f"expected layer indices {self.expected_layer_indices} exceed "
                 f"the routes layer dimension {self.routes.shape[1]}."
             )
+
+        if self.compare_native_routes:
+            object.__setattr__(self, "_native_route_stats", _NativeRouteStats())
+
+    def _native_stats(self) -> _NativeRouteStats:
+        if self._native_route_stats is None:
+            raise RuntimeError("native route comparison was not requested for this microbatch")
+        return self._native_route_stats
 
     def peek_visit_slot(self, layer_index: int, visit_slots: tuple[int, ...]) -> int:
         """Return the slot for this physical layer's next loop pass without mutating.
@@ -177,12 +195,12 @@ class ReplayState:
     @property
     def native_route_rows(self) -> int:
         """Real-token top-k rows compared so far, across all noted slots."""
-        return self._native_route_stats.rows
+        return self._native_stats().counts()[0]
 
     @property
     def native_mismatch_rows(self) -> int:
         """Rows whose sorted expert set differed between native and replay."""
-        return self._native_route_stats.mismatches
+        return self._native_stats().counts()[1]
 
     @property
     def native_mismatch_rate(self) -> float | None:
@@ -191,10 +209,10 @@ class ReplayState:
         ``None`` when no real row was compared (e.g. every noted slot was
         all-padding), so consumers never divide by zero.
         """
-        rows = self._native_route_stats.rows
+        rows, mismatches = self._native_stats().counts()
         if rows == 0:
             return None
-        return self._native_route_stats.mismatches / rows
+        return mismatches / rows
 
     def note_native_route_rows(
         self,
@@ -220,7 +238,8 @@ class ReplayState:
             raise ValueError(
                 f"layer {layer_index} is not in this replay state's expected MoE layers {self.expected_layer_indices}."
             )
-        if layer_index in self._native_route_stats.noted_layers:
+        stats = self._native_stats()
+        if layer_index in stats.noted_layers:
             raise RuntimeError(
                 f"layer {layer_index} already noted its native route rows; "
                 "each MoE layer must be counted exactly once per microbatch."
@@ -246,17 +265,20 @@ class ReplayState:
                 f"but the recorded routes live on {self.routes.device}; all three must agree."
             )
 
-        self._native_route_stats.noted_layers.add(layer_index)
-        padding_row_T = (replay_ids_TK == -1).all(dim=-1)
-        real_replay_RK = replay_ids_TK[~padding_row_T]
-        if real_replay_RK.numel() == 0:
+        if stats.padding_only:
+            # The engine already counted every CPU row as padding. Preserve
+            # slot validation and duplicate detection without sorting or D2H.
+            stats.noted_layers.add(layer_index)
             return
-        real_native_RK = native_ids_TK[~padding_row_T]
-        sorted_replay_RK, _ = torch.sort(real_replay_RK.to(torch.int64), dim=-1)
-        sorted_native_RK, _ = torch.sort(real_native_RK.to(torch.int64), dim=-1)
-        mismatch_row_R = (sorted_replay_RK != sorted_native_RK).any(dim=-1)
-        self._native_route_stats.rows += int(real_replay_RK.shape[0])
-        self._native_route_stats.mismatches += int(mismatch_row_R.sum().item())
+        # Boolean gathers need a data-dependent output size. Compare fixed-size
+        # rows and exclude padding in the reduction instead of syncing per visit.
+        real_T = ~(replay_ids_TK == -1).all(dim=-1)
+        sorted_replay_TK = torch.sort(replay_ids_TK.to(torch.int64), dim=-1).values
+        sorted_native_TK = torch.sort(native_ids_TK.to(torch.int64), dim=-1).values
+        mismatch_T = (sorted_replay_TK != sorted_native_TK).any(dim=-1)
+        counts = torch.stack((real_T, real_T & mismatch_T)).sum(dim=1, dtype=torch.int64)
+        stats.pending = counts if stats.pending is None else stats.pending + counts
+        stats.noted_layers.add(layer_index)
 
 
 _replay_state: contextvars.ContextVar[ReplayState | None] = contextvars.ContextVar(

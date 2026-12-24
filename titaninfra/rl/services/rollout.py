@@ -87,13 +87,17 @@ import re
 import time
 from typing import Any
 
-from titaninfra.config.message_mask import MessageMaskConfig
+from titaninfra.config import (
+    FunctionEnvConfig,
+    MessageEnvironmentConfig,
+    MessageMaskConfig,
+    MessageRolloutConfig,
+    RepetitionDetectionConfig,
+)
 from titaninfra.monitoring.resources import observed
-from titaninfra.rl.config import MessageEnvironmentConfig
-from titaninfra.rl.environments.function import FunctionEnvConfig, run_function_rollout
-from titaninfra.rl.environments.message import MessageRolloutConfig, run_message_rollout
+from titaninfra.rl.environments.function import run_function_rollout
+from titaninfra.rl.environments.message import run_message_rollout
 from titaninfra.rl.errors import RolloutPolicyError
-from titaninfra.rl.repetition import RepetitionDetectionConfig
 from titaninfra.rl.rubrics.composed import GroupRewardCallable, is_scoreable
 from titaninfra.rl.types import Completion, Rollout, RolloutGroup, RolloutStatus
 
@@ -103,18 +107,19 @@ logger = logging.getLogger(__name__)
 
 
 def training_request_id(
-    group_id: str, index: int, siblings: int, *, prompts: int, workers: int
+    group_id: str, index: int, siblings: int, *, prompts: int | None, workers: int
 ) -> str:
-    """Reconstruct the ordinal on the group's round-robin worker from the committed serial."""
+    """Reconstruct worker ordinals from fixed widths or absolute stream positions."""
     match = re.fullmatch(r"g([1-9][0-9]*)-([0-9]+)", group_id)
     if match is None:
         raise ValueError("expected a controller training group")
     serial, position = map(int, match.groups())
-    if workers < 1 or not 0 <= position < prompts or not 0 <= index < siblings:
+    if workers < 1 or (prompts is not None and position >= prompts) or not 0 <= index < siblings:
         raise ValueError("invalid training slot or worker count")
-    worker = position % workers
-    per_step = len(range(worker, prompts, workers))
-    earlier_groups = (serial - 1) * per_step + position // workers
+    earlier_groups = position // workers
+    if prompts is not None:
+        worker = position % workers
+        earlier_groups += (serial - 1) * len(range(worker, prompts, workers))
     return f"{group_id}-{index}-{earlier_groups * siblings + index + 1}"
 
 
@@ -147,7 +152,7 @@ class RolloutService:
     ``environment_factory=None`` (the default) keeps the legacy
     single-turn function environment path, which requires a
     ``FunctionEnvConfig``; the message branch requires a
-    :class:`~titaninfra.rl.config.MessageEnvironmentConfig` and never reads
+    :class:`~titaninfra.config.MessageEnvironmentConfig` and never reads
     ``rollout_fn``. When the factory-produced environment exposes an
     optional ``bind_session`` hook (the actor-backed
     :class:`~titaninfra.rl.environments.actor.ActorMessageEnv`), it is
@@ -177,13 +182,15 @@ class RolloutService:
         *,
         max_prompt_tokens: int | None = None,
         block_metrics: bool = False,
+        log_sessions: bool = True,
         message_mask: MessageMaskConfig | None = None,
         repetition_detection: RepetitionDetectionConfig | None = None,
-        request_topology: tuple[int, int] | None = None,
+        request_topology: tuple[int | None, int] | None = None,
         environment_factory: Any | None = None,
         group_reward_fn: GroupRewardCallable | None = None,
     ) -> None:
         self._block_metrics = block_metrics
+        self._log_sessions = log_sessions
         self._message_mask = message_mask
         self._repetition_detection = repetition_detection
         self._renderer = renderer
@@ -257,25 +264,39 @@ class RolloutService:
                 f"unreleased generator session leases: {tuple(sorted(stale_leases))!r}"
             )
         # Render once per group: all siblings share the same audited prompt.
-        rendered = self._renderer.render(sample.messages)
+        try:
+            rendered = self._renderer.render(sample.messages)
+        except (TypeError, ValueError) as exc:
+            # Only replace plain input errors. Policy and renderer-specific
+            # exceptions have their own semantics and constructor contracts.
+            if type(exc) not in (TypeError, ValueError):
+                raise
+            # Renderer diagnostics can include the complete prompt or media.
+            raise type(exc)(
+                f"rollout group {group_id!r}, sample {sample.sample_id!r}: "
+                f"prompt rendering failed ({type(exc).__name__})"
+            ) from None
         prompt_ids = rendered.token_ids
         images = getattr(rendered, 'multimodal', None) or ()
         if images and self._environment_factory is None:
-            raise ValueError('image inputs require a message environment')
+            raise ValueError(
+                f"rollout group {group_id!r}, sample {sample.sample_id!r}: image inputs require a message environment"
+            )
         if self._max_prompt_tokens is not None and len(prompt_ids) > self._max_prompt_tokens:
             # Preflight rejection: the prompt can never fit the budget, so no
             # sibling is generated, scored or assigned a request id. Every
             # sibling is reported as FIRST_PROMPT_TOO_LONG (never trainable,
             # never rewarded) instead of being silently dropped after
             # generation, and the group keeps the full sibling count.
-            logger.info(
-                "rollout group %s rejected before generation: prompt has %d "
-                "tokens, exceeds max_prompt_tokens=%d (policy_version=%d)",
-                group_id,
-                len(prompt_ids),
-                self._max_prompt_tokens,
-                policy_version,
-            )
+            if self._log_sessions:
+                logger.info(
+                    "rollout group %s rejected before generation: prompt has %d "
+                    "tokens, exceeds max_prompt_tokens=%d (policy_version=%d)",
+                    group_id,
+                    len(prompt_ids),
+                    self._max_prompt_tokens,
+                    policy_version,
+                )
             rollouts = tuple(
                 Rollout(
                     sample_id=sample.sample_id,
@@ -287,34 +308,32 @@ class RolloutService:
                 for _ in range(siblings)
             )
             return RolloutGroup(group_id=group_id, sample_id=sample.sample_id, rollouts=rollouts)
-        seeded_ids = None
-        if request_seed is not None:
-            seeded_ids = [evaluation_request_id(request_seed, sample.sample_id, i) for i in range(siblings)]
-            if self._inflight_request_ids.intersection(seeded_ids):
-                raise RuntimeError("evaluation request id already in-flight")
-
+        # Allocate the complete input order before any sibling can await.
+        # The vLLM client derives each sampling seed from this logical ID.
         def allocate(index: int) -> str:
             if getattr(self._config, 'turn_ledger', None) and group_id.startswith('g'):
                 return f'{group_id}-s{index}'
-            if seeded_ids is not None:
-                return seeded_ids[index]
+            if request_seed is not None:
+                return evaluation_request_id(request_seed, sample.sample_id, index)
             if self._request_topology is not None and group_id.startswith("g"):
                 prompts, workers = self._request_topology
                 return training_request_id(group_id, index, siblings, prompts=prompts, workers=workers)
             return self._next_request_id(group_id, index)
 
+        request_ids = tuple(allocate(index) for index in range(siblings))
+        if self._inflight_request_ids.intersection(request_ids):
+            scope = "evaluation" if request_seed is not None else "training"
+            raise RuntimeError(f"{scope} request id already in-flight")
         intervals: list[tuple[float, float]] = []
         rollouts: list[Rollout] = []
         if self._max_concurrent_rollouts == 1:
-            for index in range(siblings):
+            for request_id in request_ids:
                 rollouts.append(
                     await self._rollout_sibling(
-                        sample, allocate(index), prompt_ids, policy_version, intervals, images
+                        sample, request_id, prompt_ids, policy_version, intervals, images
                     )
                 )
         else:
-            # Allocate in sibling order before tasks can race to generate.
-            request_ids = [allocate(index) for index in range(siblings)]
             semaphore = asyncio.Semaphore(self._max_concurrent_rollouts)
 
             async def bounded_sibling(request_id: str) -> Rollout:
@@ -373,12 +392,13 @@ class RolloutService:
                 rollouts[i] = dataclasses.replace(
                     rollout, reward=dataclasses.replace(rollout.reward, breakdown=breakdown)
                 )
-        logger.info(
-            "rollout group %s finished (%d siblings, policy_version=%d)",
-            group_id,
-            siblings,
-            policy_version,
-        )
+        if self._log_sessions:
+            logger.info(
+                "rollout group %s finished (%d siblings, policy_version=%d)",
+                group_id,
+                siblings,
+                policy_version,
+            )
         return RolloutGroup(group_id=group_id, sample_id=sample.sample_id, rollouts=tuple(rollouts),
                             environment_intervals=tuple(intervals))
 

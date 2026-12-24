@@ -33,6 +33,11 @@ issues the fixed-token born-fresh canary through
 the same generate path; ``close`` is
 idempotent and terminal.
 
+For online drafts, ``activate_pair`` releases a verified target and draft
+after the driver checks all required acknowledgements. A warm bootstrap
+or online recovery starts paused. An ordinary ``resume`` cannot open this
+gate. Activation never sends a second weight update.
+
 Sleep/wake phases (native vLLM ``--enable-sleep-mode``): the service tracks one
 explicit phase — ``awake`` / ``sleeping`` / ``weights_awake`` /
 ``ready_to_commit`` — instead of boolean combinations. ``hibernate()`` requires
@@ -79,19 +84,21 @@ from copy import deepcopy
 from dataclasses import replace
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from titaninfra.config import ExpertReplayConfig, VLLMConfig
 from titaninfra.rl.backends.vllm.client import (
     DetokenizeFn,
     ParseCompletionFn,
     VLLMGenerateClient,
 )
-from titaninfra.rl.backends.vllm.config import VLLMConfig
 from titaninfra.rl.backends.vllm.errors import VLLMVersionMismatchError
 from titaninfra.rl.backends.vllm.weights import VLLMWeightClient
 from titaninfra.rl.errors import RolloutPolicyError
-from titaninfra.rl.expert_replay import ExpertReplayConfig
 from titaninfra.rl.types import Completion, WeightVerification
+
+if TYPE_CHECKING:
+    from titaninfra.rl.inkling2_draft_publication import DraftVerification
 
 __all__ = [
     "GeneratorQuarantinedError",
@@ -245,6 +252,9 @@ class GeneratorService:
         self._weight_client = weight_client if weight_client is not None else VLLMWeightClient(config)
         self._started = False
         self._paused = False
+        self._awaiting_pool = False
+        self._startup_version: int | None = None
+        self._pending_pair: tuple[DraftVerification, dict[str, str], bool] | None = None
         self._quarantined = False
         self._closed = False
         self._version = 0
@@ -263,13 +273,20 @@ class GeneratorService:
     # Lifecycle
     # ------------------------------------------------------------------
 
-    async def start(self, *, bootstrap_draft: dict | None = None) -> dict | None:
-        """Commit version 0 on a fresh server: label must read ``default``."""
+    async def start(
+        self, *, bootstrap_draft: dict | None = None, admission_version: int | None = None
+    ) -> dict | None:
+        """Verify born weights. Warm starts and online restores stay paused for pool admission."""
         self._ensure_not_closed()
         if self._started:
             raise GeneratorStateError("generator service is already started")
         if self._quarantined:
             raise GeneratorQuarantinedError("generator service failed born verification")
+        if admission_version is not None and (
+            type(admission_version) is not int or admission_version < 1
+            or bootstrap_draft is not None or self._draft_binding is None
+        ):
+            raise ValueError("admission_version requires a positive online restore version without bootstrap")
         label = await self._weight_client.current_version()
         if label != _weight_label(0):
             raise GeneratorVerificationError(
@@ -297,6 +314,7 @@ class GeneratorService:
         bootstrap_receipt = None
         if bootstrap_draft is not None:
             from titaninfra.rl.backends.vllm.inkling2_draft_update import _inventory_sha256
+            from titaninfra.rl.inkling2_draft import is_full_mini_draft_count
 
             try:
                 if self._draft_binding is None:
@@ -319,23 +337,31 @@ class GeneratorService:
                     request = self._draft_binding.request(
                         bootstrap_draft, 0, _inventory_sha256(checksums), bootstrap=True
                     )
-                    if row.get("verified_tensors") != 54 or any(
-                        row.get(key) != value for key, value in request.items()
-                    ):
+                    if any(row.get(key) != value for key, value in request.items()):
                         raise ValueError("Joint bootstrap receipt conflicts with target or draft")
+                if not is_full_mini_draft_count(row.get("verified_tensors")):
+                    raise ValueError("Incomplete SFT draft bootstrap tensor verification")
                 if row["installed_weights"] is not True:
                     raise ValueError("SFT draft bootstrap did not install weights")
-                await self._weight_client.resume()
                 if await self._weight_client.current_version() != label:
                     raise ValueError("SFT draft bootstrap changed the born target version")
                 self._draft_request = request
                 self._draft_resident_sha256 = row["resident_draft_sha256"]
-                self._paused = False
+                admission_version = 0
                 bootstrap_receipt = {key: value for key, value in row.items() if key != "target_checksums"}
                 bootstrap_receipt["weight_version"] = label
             except Exception:
                 self._quarantined = True
                 raise
+        elif admission_version is not None:
+            # Pause before exposing the actor as started. A fast replica must
+            # not serve the factory pair while a slower peer is still booting.
+            await self._weight_client.pause("wait", clear_cache=True)
+            self._paused = True
+            if self._config.inkling2_single_decode_split:
+                await self._check_decode_split()
+        self._startup_version = admission_version
+        self._awaiting_pool = admission_version is not None
         self._committed_checksums = dict(checksums)
         self._version = 0
         self._started = True
@@ -591,7 +617,9 @@ class GeneratorService:
         self._ensure_started()
         return await self._weight_client.checksum()
 
-    async def verify_and_resume(self, version: int, receipt: Any) -> WeightVerification:
+    async def verify_and_resume(
+        self, version: int, receipt: Any, *, defer_admission: bool = False
+    ) -> WeightVerification:
         """Verify the trainer's published version and only then resume.
 
         The returned evidence compares the server's checksum map locally with
@@ -640,11 +668,12 @@ class GeneratorService:
         evidence = await self._verified_resume(
             version, expected_label, resume_server=self._sleep_phase is _GeneratorSleepPhase.AWAKE,
             draft_export=getattr(receipt, "draft_export", None),
+            defer_admission=defer_admission,
             sampled=(self._weights is not None and self._weights.verification_mode == "sampled"
                      and version != self._final_version and version % self._weights.full_verify_interval != 0),
         )
         logger.info(
-            "generator service verified and resumed policy version %s "
+            "generator service verified policy version %s "
             "(%d checksum entries, %d changed, %d unchanged)",
             version,
             evidence.checksum_count,
@@ -653,7 +682,7 @@ class GeneratorService:
         )
         return evidence
 
-    async def restore(self, version: int, receipt: Any) -> WeightVerification:
+    async def restore(self, version: int, receipt: Any, *, defer_admission: bool = False) -> WeightVerification:
         """Restore a resumed checkpoint version ``N`` and only then resume.
 
         Runtime recovery path: after a fresh :meth:`start` (service at v0,
@@ -673,7 +702,8 @@ class GeneratorService:
         against the born baseline. Any verification failure latches quarantine
         and never resumes; external cancellation propagates without latching.
         """
-        self._ensure_committable()
+        self._ensure_committable(restoring=version if defer_admission else None)
+        self._startup_version = None
         if not self._paused:
             raise GeneratorStateError(
                 "restore is the second half of the pause -> publish -> restore "
@@ -702,9 +732,10 @@ class GeneratorService:
         evidence = await self._verified_resume(
             version, expected_label, resume_server=self._sleep_phase is _GeneratorSleepPhase.AWAKE,
             draft_export=getattr(receipt, "draft_export", None),
+            defer_admission=defer_admission,
         )
         logger.info(
-            "generator service restored policy version %s from a resumed "
+            "generator service verified policy version %s from a resumed "
             "checkpoint (%d checksum entries, %d changed, %d unchanged)",
             version,
             evidence.checksum_count,
@@ -719,7 +750,7 @@ class GeneratorService:
 
     async def _verified_resume(
         self, version: int, expected_label: str, *, resume_server: bool, sampled: bool = False,
-        draft_export: dict | None = None,
+        draft_export: dict | None = None, defer_admission: bool = False,
     ) -> WeightVerification:
         """Shared server-side half of ``verify_and_resume`` and ``restore``.
 
@@ -730,7 +761,9 @@ class GeneratorService:
         full inventory; (4) only then resume. When ``resume_server`` is ``False`` (the
         sleep-aware path: the kv-cache wakeup already restored the scheduler)
         the final ``POST /resume`` is skipped; the strict label/checksum
-        verification is identical on both paths. On success the service
+        verification is identical on both paths. For a pooled online pair,
+        keep generation paused until activate_pair matches the pool decision.
+        For an immediate transition the service
         commits ``version`` (the evidence records ``previous_policy_version``
         from before the commit), clears the paused state, returns to the
         ``awake`` phase and re-aliases a self-built generate client to the
@@ -739,6 +772,12 @@ class GeneratorService:
         the generator paused; external cancellation propagates without
         latching.
         """
+        if defer_admission:
+            if self._draft_binding is None or draft_export is None:
+                self._quarantine("deferred admission requires a bound online draft and its export")
+            # Set this before the first RPC. A concurrent resume or a cancelled
+            # pool operation must never bypass the cross-replica checks.
+            self._awaiting_pool = True
         try:
             start = time.monotonic()
             actual = await self._weight_client.current_version()
@@ -828,6 +867,11 @@ class GeneratorService:
                 await self._verify_factory_dspark(expected_label)
             if self._config.inkling2_single_decode_split:
                 await self._check_decode_split()
+            if defer_admission:
+                if not isinstance(evidence, DraftVerification):
+                    raise GeneratorVerificationError("deferred admission requires verified online draft evidence")
+                self._pending_pair = (evidence, checksums, resume_server)
+                return evidence
             if resume_server:
                 start = time.monotonic()
                 await self._weight_client.resume()
@@ -840,13 +884,60 @@ class GeneratorService:
         except Exception:
             self._quarantined = True
             raise
+        self._commit_verified(evidence, checksums)
+        return evidence
+
+    async def activate_pair(self, version: int, inventory_sha256: str, draft_resident_sha256: str) -> float:
+        """Open admission exactly once, after the pool verified every target and draft."""
+        self._ensure_not_closed()
+        self._ensure_started()
+        if self._quarantined or not self._paused:
+            raise GeneratorStateError("no pending online pair to activate")
+        if self._startup_version == 0:
+            if (
+                type(version) is not int or version != 0 or self._draft_request is None
+                or inventory_sha256 != self._draft_request["target_inventory_sha256"]
+                or draft_resident_sha256 != self._draft_resident_sha256
+            ):
+                self._quarantine("pool activation differs from the locally verified bootstrap pair")
+            self._startup_version = None
+            start = time.monotonic()
+            await self._weight_client.resume()
+            seconds = time.monotonic() - start
+            if await self._weight_client.current_version() != _weight_label(0):
+                self._quarantine("SFT draft bootstrap changed the born target version on resume")
+            self._ensure_not_closed()
+            self._awaiting_pool = self._paused = False
+            return seconds
+        if self._pending_pair is None:
+            raise GeneratorStateError("no pending online pair to activate")
+        evidence, checksums, resume_server = self._pending_pair
+        if (
+            type(version) is not int or version != evidence.policy_version
+            or inventory_sha256 != evidence.inventory_sha256
+            or draft_resident_sha256 != evidence.draft_resident_sha256
+        ):
+            self._quarantine("pool activation differs from the locally verified online pair")
+        # Consume the decision before yielding to the server. A failed or
+        # cancelled call stays closed to generation and cannot be replayed.
+        self._pending_pair = None
+        seconds = 0.0
+        if resume_server:
+            start = time.monotonic()
+            await self._weight_client.resume()
+            seconds = time.monotonic() - start
+            self._ensure_not_closed()
+        self._commit_verified(evidence, checksums)
+        self._awaiting_pool = False
+        return seconds
+
+    def _commit_verified(self, evidence: WeightVerification, checksums: dict[str, str]) -> None:
+        self._realias_generate_client(evidence.policy_version, evidence.weight_version)
         self._committed_checksums.update(checksums)
         self._last_full = evidence.last_full_verified_version
-        self._paused = False
-        self._version = version
+        self._version = evidence.policy_version
         self._sleep_phase = _GeneratorSleepPhase.AWAKE
-        self._realias_generate_client(version, expected_label)
-        return evidence
+        self._paused = False
 
     async def _check_online_draft(self, request: dict, *, install: bool, joint: bool = False) -> dict:
         from titaninfra.rl.backends.vllm.inkling2_draft_update import (
@@ -975,7 +1066,7 @@ class GeneratorService:
         if not self._started:
             raise GeneratorStateError("generator service is not started")
 
-    def _ensure_committable(self) -> None:
+    def _ensure_committable(self, *, restoring: int | None = None) -> None:
         """Gate the weight-path and sleep-path operations (pause/resume/verify/sleep)."""
         self._ensure_not_closed()
         if self._quarantined:
@@ -984,6 +1075,10 @@ class GeneratorService:
                 "it can never resume into service"
             )
         self._ensure_started()
+        if self._awaiting_pool and not (
+            type(restoring) is int and restoring > 0 and restoring == self._startup_version
+        ):
+            raise GeneratorStateError("online pair is paused pending pool verification")
 
     def _ensure_running(self) -> None:
         """Gate the generation path."""

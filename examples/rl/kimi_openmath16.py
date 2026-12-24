@@ -23,12 +23,10 @@ training window in the same deterministic candidate pool.
 The AdamW learning rate defaults to 1e-5 and stays constant
 through ``min_lr_ratio=1.0``.
 
-The trainer card count is selectable (``trainer_gpus``): the default two
-ranks keep the landed EP=2 topology, while ``trainer_gpus=4`` runs the real
-4-trainer + 4-generator recipe, time-multiplexing all four cards between
-training (``model.ep=4``) and the four sleeping vLLM replicas. Phase 1 does
-not reshard between two and four ranks inside a run, and two-rank DCP
-optimizer state is not claimed to restore into the four-rank mesh.
+By default, two GPUs train with EP2 and two serve vLLM. Pass
+``resources=ColocatedGPUConfig(gpus=4, trainer_gpus=2)`` to serve on all
+four GPUs while keeping EP2. Use ``ColocatedGPUConfig(gpus=4)`` to share
+all four GPUs with the EP4 trainer. Keep the trainer mesh fixed on resume.
 
 For longer production runs, override train.ckpt_interval=10 and train.keep_latest_k=2.
 Preserve the recipe cadence for acceptance and matched comparisons.
@@ -38,21 +36,21 @@ from __future__ import annotations
 
 import math
 
+from examples.rl import math_env
 from examples.rl.kimi_math16 import make_kimi_math16_convergence_config
-from titaninfra.rl import (
-    DiagnosticsConfig,
+from titaninfra.config import (
+    ColocatedGPUConfig,
+    DisjointGPUConfig,
     EvaluationConfig,
     FunctionEnvConfig,
     FunctionRubricConfig,
     RLConfig,
+    RLDiagnosticsConfig,
     RolloutTestConfig,
-    ScheduleMode,
 )
-from titaninfra.rl.config import DEFAULT_COLOCATED_GPU_MEMORY_UTILIZATION
+from titaninfra.rl.rubrics.math import boxed_math_reward
 
-OPENMATH_DATASET_PATH = "titaninfra.rl.datasets.openmath:OpenMathDataset.Config"
-ROLLOUT_FN_PATH = "examples.rl.math_env:rollout"
-BOXED_REWARD_PATH = "titaninfra.rl.rubrics.math:boxed_math_reward"
+OPENMATH_DATASET_PATH = "titaninfra.config:OpenMathDatasetConfig"
 
 # Widened rollout budgets (see module docstring): the response budget grows
 # from the measured 30.5%-truncation 640, and the server context length is
@@ -119,30 +117,6 @@ def _validate_rollout_timeout(value: float | None) -> float | None:
     return timeout
 
 
-def _validate_trainer_gpus(value: int, *, colocate_generators: bool) -> int:
-    """Phase-1 trainer card count: exactly two or four, loud otherwise.
-
-    Four trainer ranks occupy all four pinned cards, so the only supported
-    four-rank topology is the co-located 4+4 recipe; a disjoint 4+2 split
-    would need six cards and is rejected here instead of at mesh plan time.
-    """
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"trainer_gpus must be an integer, got {value!r}")
-    if value not in (2, 4):
-        raise ValueError(
-            "trainer_gpus phase-1 supports exactly 2 or 4 training ranks, "
-            f"got {value}"
-        )
-    if value == 4 and not colocate_generators:
-        raise ValueError(
-            "trainer_gpus=4 occupies all four pinned cards, so the only "
-            "phase-1 topology is trainer4+generator4 co-located on the same "
-            "cards: pass colocate_generators=True (a disjoint 4+2 run would "
-            "need six cards, exceeding the pinned four-GPU device plan)"
-        )
-    return value
-
-
 def build_config() -> RLConfig:
     """Build the fixed-batch OpenMath recipe with neutral artifact roots and no I/O."""
     return make_kimi_openmath16_config(
@@ -172,9 +146,7 @@ def make_kimi_openmath16_config(
     dataset_seed: int = 0,
     evaluation_samples: int | None = None,
     evaluation_interval: int = 8,
-    colocate_generators: bool = False,
-    colocated_gpu_memory_utilization: float = DEFAULT_COLOCATED_GPU_MEMORY_UTILIZATION,
-    trainer_gpus: int = 2,
+    resources: ColocatedGPUConfig | DisjointGPUConfig | None = None,
 ) -> RLConfig:
     """Build the bounded 32-update hard-math recipe with rollout preflight.
 
@@ -201,23 +173,10 @@ def make_kimi_openmath16_config(
             cosine tail under-captures updates in bf16).
         num_loss_chunks: sequence chunks for upstream chunked lm_head + loss.
             The default 8 avoids materializing full 8192-token logits.
-        colocate_generators: opt into four vLLM replicas across all four cards,
-            retaining the resident trainer (``trainer_gpus`` ranks) and
-            sleeping vLLM during updates. False preserves the
-            two-trainer/two-generator static topology.
-        colocated_gpu_memory_utilization: vLLM memory target on trainer cards;
-            exclusive generator cards retain generator.gpu_memory_utilization.
-        trainer_gpus: number of training ranks on the shared four cards. The
-            default 2 keeps the landed two-rank trainer (``model.ep=2``); 4
-            selects the real 4+4 same-card recipe — four trainer ranks
-            (``model.ep=4``, ``dp_shard=-1`` for automatic four-way FSDP
-            sharding, TP=PP=CP=1) time-multiplex the same four cards with the
-            four vLLM replicas through the co-located
-            pause -> hibernate(level 1) -> train -> wake-weights schedule.
-            Phase 1 accepts only 2 or 4 and requires
-            ``colocate_generators=True`` for 4: there is no in-run 2<->4
-            resharding, and a two-rank DCP optimizer checkpoint is not
-            claimed to restore into a four-rank training mesh.
+        resources: Four-GPU placement. The default uses two trainers and
+            two dedicated generators. A shared placement runs four generators
+            and sleeps them during training. Explicit resource settings
+            override the recipe's device order, timeouts and concurrency.
         num_prompts_per_step: independent prompts per optimizer update. The
             default derives 2 for stream mode and 16 for fixed-batch mode.
         fixed_batch: opt into one unique 16-prompt set reused with fresh
@@ -274,14 +233,38 @@ def make_kimi_openmath16_config(
             f"max_response_tokens={max_response_tokens} = "
             f"{max_prompt_tokens + max_response_tokens}), got {max_model_len}"
         )
-    trainer_gpus = _validate_trainer_gpus(
-        trainer_gpus, colocate_generators=colocate_generators
-    )
     base = make_kimi_math16_convergence_config(
         dump_folder=dump_folder,
         ckpt_subdir=ckpt_subdir,
         base_url=base_url,
         expert_replay=expert_replay,
+    )
+    defaults = {
+        "device_ids": base.resources.device_ids,
+        "startup_timeout_seconds": base.resources.startup_timeout_seconds,
+        "rollout_workers": base.resources.rollout_workers,
+        "max_concurrent_rollouts": base.algorithm.group_size * num_prompts_per_step,
+        "max_concurrent_rollout_groups": max_concurrent_rollout_groups,
+    }
+    if resources is None:
+        resources = base.resources
+    else:
+        if not isinstance(resources, (ColocatedGPUConfig, DisjointGPUConfig)):
+            raise ValueError("resources must be a ColocatedGPUConfig or DisjointGPUConfig")
+        if resources.allocated_gpu_count != 4 or resources.trainer_gpus not in (2, 4):
+            raise ValueError(
+                "OpenMath16 requires four GPUs with trainer_gpus=2 and two dedicated generators "
+                "or four colocated generators with trainer_gpus=2 or 4"
+            )
+        defaults = {name: value for name, value in defaults.items() if name not in resources.model_fields_set}
+    # Keep the caller's placement type and its memory budgets. Both layouts
+    # retain the frozen Kimi weights that the trainer omits from publication.
+    retained = [*base.resources.sleep_preserve_parameter_names, *resources.sleep_preserve_parameter_names]
+    resources = resources.model_copy(
+        update={
+            **defaults,
+            "sleep_preserve_parameter_names": list(dict.fromkeys(retained)),
+        }
     )
     train_samples = num_prompts_per_step if fixed_batch else 128
     train_dataset_kwargs = {
@@ -303,7 +286,7 @@ def make_kimi_openmath16_config(
         )
     environment = FunctionEnvConfig(
         dataset=OPENMATH_DATASET_PATH,
-        rollout_fn=ROLLOUT_FN_PATH,
+        rollout_fn=math_env.rollout,
         max_turns=1,
         timeout_seconds=rollout_timeout_seconds,
         dataset_mode="fixed_batch" if fixed_batch else "stream",
@@ -326,17 +309,22 @@ def make_kimi_openmath16_config(
             update={
                 "max_model_len": max_model_len,
                 "request_timeout_seconds": rollout_timeout_seconds,
-                "enable_sleep_mode": colocate_generators,
             }
         )
     )
+    rl_diagnostics = RLDiagnosticsConfig(
+        record_rollouts=True,
+        weight_ulp_sample_size=1024,
+        logprob_ulp=True,
+    )
     return RLConfig(
-        model=base.model.model_copy(update={"ep": trainer_gpus}),
+        model=base.model.model_copy(update={"ep": resources.trainer_gpus}),
         train=base.train.model_copy(
             update={
+                "logging": base.train.logging.model_copy(update={"rl": rl_diagnostics}),
                 "seq_len": max_model_len,
-                "min_lr_ratio": min_lr_ratio,
-                "lr": lr,
+                "scheduler": base.train.scheduler.model_copy(update={"min_lr_ratio": min_lr_ratio}),
+                "optimizer": base.train.optimizer.model_copy(update={"lr": lr}),
                 "global_batch_size": base.algorithm.group_size * num_prompts_per_step,
             }
         ),
@@ -348,31 +336,12 @@ def make_kimi_openmath16_config(
             }
         ),
         environment=environment,
-        rubric=FunctionRubricConfig(fn=BOXED_REWARD_PATH),
+        rubric=FunctionRubricConfig(fn=boxed_math_reward),
         rollout=rollout,
-        resources=base.resources.model_copy(
-            update={
-                "trainer_gpus": trainer_gpus,
-                "generator_gpus": 4 if colocate_generators else base.resources.generator_gpus,
-                "colocate_generators": colocate_generators,
-                "colocated_gpu_memory_utilization": colocated_gpu_memory_utilization,
-                "max_concurrent_rollouts": (
-                    base.algorithm.group_size * num_prompts_per_step
-                ),
-                "max_concurrent_rollout_groups": max_concurrent_rollout_groups,
-            }
-        ),
+        resources=resources,
         generator=generator,
         weights=base.weights,
-        schedule=base.schedule.model_copy(
-            update={
-                "mode": (
-                    ScheduleMode.COLOCATED_SLEEP
-                    if colocate_generators
-                    else ScheduleMode.STATIC_DISJOINT
-                )
-            }
-        ),
+        schedule=base.schedule,
         stability=base.stability,
         rollout_test=RolloutTestConfig(
             sample_count=num_prompts_per_step if fixed_batch else 16,
@@ -385,10 +354,5 @@ def make_kimi_openmath16_config(
             sample_count=evaluation_samples,
             interval=evaluation_interval,
             before_training=True,
-        ),
-        diagnostics=DiagnosticsConfig(
-            record_rollouts=True,
-            weight_ulp_sample_size=1024,
-            logprob_ulp=True,
         ),
     )

@@ -9,7 +9,9 @@ import importlib
 import logging
 from typing import TYPE_CHECKING
 
-from titaninfra.models.moe_balance import MoEBalanceSpec, register_moe_balance
+# Preserve imports used by private model families without registering the built-ins twice.
+from titaninfra.models.moe_balance import MoEBalanceSpec as MoEBalanceSpec
+from titaninfra.models.moe_balance import register_moe_balance as register_moe_balance
 
 if TYPE_CHECKING:
     from torchtitan.models.base.model import BaseModel
@@ -37,13 +39,12 @@ def load_model_spec(
     *,
     parallelism=None,
     attn_backend: str | None = None,
+    seq_len: int | None = None,
 ) -> "BaseModel.Config":
     """Load a model config from a TitanInfra family.
 
-    parallelism and attn_backend (when the family accepts it) are forwarded to
-    the family model_registry so sharding and attention declarations follow the
-    requested topology. Unsupported families and flavors raise ValueError and
-    KeyError respectively.
+    Forward topology, attention and context length to the family constructor
+    when supported. It owns the flavor-specific context limit and rotary caches.
     """
     if family not in _SUPPORTED_FAMILIES:
         raise ValueError(
@@ -67,6 +68,8 @@ def load_model_spec(
     requested = {"parallelism": parallelism}
     if attn_backend is not None:
         requested["attn_backend"] = attn_backend
+    if seq_len is not None:
+        requested["seq_len"] = seq_len
     parameters = inspect.signature(module.model_registry).parameters
     accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values())
     registry_kwargs = {
@@ -113,21 +116,6 @@ for _family in _FAMILY_MODULES:
     importlib.import_module(f"titaninfra.models.{_family}")
     _SUPPORTED_FAMILIES.add(_family)
 del _family
-
-
-# MoE balancing is an architectural declaration independent of optional model
-# imports. DeepSeek V3/V4 combine expert-bias feedback with sequence-scoped
-# auxiliary loss; post-train families declare no balancing by default.
-register_moe_balance(
-    "deepseek_v3",
-    MoEBalanceSpec(bias_gamma=1e-3, aux_coeff=1e-4, aux_scope="sequence"),
-)
-
-# DeepSeek V4 shares V3's balance recipe (bias feedback + sequence-level aux-loss).
-register_moe_balance(
-    "deepseek_v4",
-    MoEBalanceSpec(bias_gamma=1e-3, aux_coeff=1e-4, aux_scope="sequence"),
-)
 
 
 # Public API.

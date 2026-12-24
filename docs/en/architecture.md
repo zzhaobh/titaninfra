@@ -4,18 +4,18 @@
 
 Pretraining, supervised fine-tuning (SFT) and mixed continued pretraining
 (CPT) share the `Trainer` entry point. Native RL uses `RLTrainer` to generate
-and score rollouts before the optimizer sees them. Both paths reuse model,
-optimizer and distributed settings.
+and score rollouts before the optimizer sees them. Both paths share the model, optimizer and distributed settings in
+`titaninfra.config`.
 
 ## Data streams as the composition boundary
 
 For the 16B Kimi-VL MoE, start with the model and training settings in the
-[four-GPU tutorial](kimi-vl-5d.md). Keep `data_backend="in_memory"` and
+[four-GPU tutorial](kimi-vl-5d.md). Keep `data_loading="full_preload"` and
 replace its single stream with these two inputs. Pass `streams=streams`
 to `Trainer`. Supply text-only conversations for the Kimi-VL message encoder.
 
 ```python
-from titaninfra import PackStrategy, StreamConfig
+from titaninfra.config import PackStrategy, StreamConfig
 
 streams = [
     StreamConfig(
@@ -35,36 +35,43 @@ streams = [
 ]
 ```
 
-The stage follows the stream types:
-
-- text only → Pretrain;
-- messages only → SFT;
-- text + messages → CPT.
-
-Native RL (GRPO and critic-free PPO, 1.3.0; actor-critic PPO, 1.4.0) is a separate
-public module, `titaninfra.rl`, with its own facade and rollout/update
-runtime: it reuses `ModelConfig`/`TrainConfig` but does not share the
-stream-driven trainer. Its synchronous and pipelined schedules, bounded
-multi-turn message environments, shared value head with token-level GAE,
-synchronous multi-turn expert replay, Monarch + vLLM runtime, NCCL weight
-publishing, and committed-barrier checkpoints are described in the
-[RL guide](rl.md).
+Text streams select pretraining, message streams select SFT and a mixture selects CPT.
+Native GRPO and PPO use `RLTrainer` from `titaninfra.rl`. The [RL guide](rl.md)
+covers sampling, task scheduling, expert replay, value learning, weight publication
+and the committed recovery barrier.
 
 ## End-to-end path
+
+Import training settings from `titaninfra.config`. The public surface has 103 names,
+including [three optimizer choices and four schedulers](config.md#optimizer-and-lr-scheduling).
+`TrainConfig` binds these to input loading, update budgets, gradient clipping and logging.
+
+1. [Preflight](config.md#plan-a-gpu-allocation-on-cpu) validates the original recipe on CPU.
+   One candidate per node count describes trainer ranks, the mesh and the input budget.
+   `plan.explain` compares those decisions with optional receipts without starting workers.
+2. [Trainer](../../titaninfra/trainer.py) checks the requested optimizer and binds any
+   launcher plan before opening stream bundles. It validates the actual mix and precision
+   before calling [run_train](../../titaninfra/engine/pretrain.py).
+3. The [engine adapter](../../titaninfra/engine/_pretrain_helpers.py) builds the chosen
+   loader and optimizer groups. The scheduler scales each group over the training horizon.
+   [Trace a rate to a worker](training-settings.md#check-planned-and-observed-values) by
+   matching the rank, update, optimizer index and group index.
+4. [Checkpoint recovery](training-settings.md#full-dcp-compatibility) verifies continuity of
+   model, optimizer, scheduler and input state. The [manifest reader](training-settings.md#read-an-old-manifest)
+   can recover earlier training settings after the caller verifies the archived digest.
 
 Choose the input route by the work the job needs to do.
 
 | Entry point | Source and scheduling | Input to the training engine |
 |---|---|---|
-| `Trainer` with `data_backend="grain"` (default) | Indexed rows, per-stream packing and an elastic planner | Assigned rows reconstructed on each data-parallel rank |
-| `Trainer` with `data_backend="in_memory"` | Each rank reads the input and builds deterministic packed pools for the epoch | Each data-parallel rank takes its slice of the global microbatch |
+| `Trainer` with `data_loading="streaming"` (default) | Indexed rows, per-stream packing and an elastic planner | Assigned rows reconstructed on each data-parallel rank |
+| `Trainer` with `data_loading="full_preload"` | Each rank reads the input and builds deterministic packed pools for the epoch | Each data-parallel rank takes its slice of the global microbatch |
 | `RLTrainer` | `environment.dataset` supplies tasks. Rollout workers sample responses from vLLM and apply the rubric. | Admitted trajectories with sampled token IDs, behavior log probabilities and advantages |
 
-The in-memory loader accepts the legacy spelling `"torchtitan"`. Size host
-memory for the input and packed pools on each process. Grain and the
-in-memory loader both use the native document encoders. Their scheduling
-and checkpoint cursors differ. For RL, omit `data_backend`. The [RL
-controller](../../titaninfra/rl/trainer.py) owns prompt traversal and policy
+With `full_preload`, budget host memory for all input and packed pools per
+process. Grain and `full_preload` share native document encoders. Their
+scheduling and checkpoint cursors differ. For RL, omit `train.data_loading`.
+The [RL controller](../../titaninfra/rl/trainer.py) owns prompt traversal and policy
 versions, even when a task reader opens a RecordV1 bundle.
 
 ## Elastic data pipeline
@@ -165,11 +172,13 @@ and must be validated for the exact configuration.
 |---|---|---|
 | FSDP/HSDP | `dp_shard`, `dp_replicate` | Shard or replicate parameters and optimizer state. |
 | Tensor Parallel | `tp` | Shard large per-layer matrices. |
+| Pipeline Parallel | `pp`, `num_pp_microbatches` | Split layers and schedule microbatches on eligible `full_preload` training paths. |
 | Context Parallel | `cp` | Split long sequences across ranks. |
 | Expert Parallel | `ep` | Distribute MoE experts. |
 
-Pipeline Parallel fields exist for compatibility, but PP is outside the current
-supported scope.
+Check the [batch and stage constraints](config.md#parallelism-and-memory)
+before using PP. Grain emits one microbatch per group. RL publication needs
+all policy layers on a trainer rank. Both require `pp=1`.
 
 The [Kimi-VL mesh tutorial](kimi-vl-5d.md) shows why EP reuses ranks.
 Only the two DP axes increase the number of independently loaded rows.
@@ -194,16 +203,24 @@ paths cover DeepSeek V4 hyper-connection/CSA gather and Kimi MoonViT RoPE/
 patch-merge operations; this is not a blanket claim of equal speedup across all
 models.
 
-MuonAdamW splits parameters between Muon and AdamW. Eligible 2D matrices and
-named 3D expert tensors use Newton–Schulz orthogonalized momentum, while
-embeddings, norms, lm_head, and routers normally remain in AdamW. Routers can
-be moved to Muon explicitly with `muon_include_router=True`. `muon_scale_factor`, NS precision, gather mode,
-and QK-Clip control the numerical recipe. The [research guide](research.md)
-explains the two LR conventions and their rationale.
+`train.optimizer` owns the base rates and ordered group rules. `AdamWConfig`
+uses `lr` for all trainable groups. `MuonAdamWConfig` and `DistMuonConfig` use
+`muon_lr` for matrix groups and `lr` for the remaining AdamW groups. A matched
+`layer_lr_overrides` entry scales the group's own base rate. A shared layer has
+one set of parameters regardless of how often the model visits it.
 
-Precision is deliberately split into compute (`ModelConfig.dtype`), master
-weights (`param_dtype`), and optimizer state (`TrainConfig.optimizer_state_dtype`).
-The standard starting point is bf16 compute + fp32 master + fp32 moments.
+MuonAdamW selects eligible matrices, expert tensors and packed W13 weights.
+`muon_gather_mode` determines whether sharded 2D weights are gathered before
+Newton–Schulz. A shard-local update requires the same DP and shard degrees on
+Grain resume. DistMuon reconstructs complete logical matrices for its supported
+K3 and Mini layouts. See [matrix settings](config.md#muonadamw) and
+[the LR conventions](research.md).
+
+`train.scheduler` selects cosine, linear, square-root or constant evolution after
+warmup. `train.max_grad_norm` clips gradients before the update. Keep compute
+precision (`model.dtype`), master weights (`model.param_dtype`), AdamW moments
+(`train.optimizer.state_dtype`) and Newton–Schulz precision (`muon_ns_dtype`)
+separate when evaluating a change.
 
 ## MoE stability and monitoring
 

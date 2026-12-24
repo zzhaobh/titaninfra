@@ -4,7 +4,7 @@ import pytest
 from pydantic import ValidationError
 from torchtitan.distributed.activation_remat import FullActivationRematConfig
 
-from titaninfra.config.model import ModelConfig
+from titaninfra.config import ModelConfig
 
 
 def _config(**options):
@@ -49,9 +49,9 @@ def test_offload_projection_keeps_existing_full_policy(dp_shard):
     assert policy.offload_block_input and not policy.offload_regions and not hasattr(policy, "quantizes_activations")
 
 
-def test_rl_rejects_grain_only_offload_before_starting_screening(tmp_path):
+def test_rl_rejects_grain_only_offload_before_launch(tmp_path):
     from examples.rl.inkling2_mini_grpo import build_config
-    from titaninfra.rl.config import RLConfig
+    from titaninfra.config import RLConfig
 
     recipe = build_config(tmp_path, saturated=True).model_dump()
     recipe["model"].update(compile=False, ac_offload_block_input=True)

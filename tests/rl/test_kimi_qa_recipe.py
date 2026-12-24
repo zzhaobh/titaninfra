@@ -48,7 +48,7 @@ def test_qa_recipe_changes_only_environment_and_rubric():
 def test_qa_recipe_default_uses_pinned_short_squad_train_config():
     environment = _config().environment
 
-    assert environment.dataset == "titaninfra.rl.datasets.squad:SQuADDataset.Config"
+    assert environment.dataset == "titaninfra.config:SQuADDatasetConfig"
     assert environment.dataset_kwargs == {
         "split": "train",
         "revision": SQUAD_REVISION,

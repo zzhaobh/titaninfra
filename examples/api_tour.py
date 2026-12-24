@@ -9,12 +9,7 @@ import json
 from pathlib import Path
 
 from titaninfra import (
-    ModelConfig,
-    MoEBiasSchedule,
     MoEHealthPlugin,
-    PackStrategy,
-    StreamConfig,
-    TrainConfig,
     Trainer,
     TrainResult,
     compare_losses,
@@ -25,6 +20,15 @@ from titaninfra import (
     list_templates,
     register_template,
     to_hf,
+)
+from titaninfra.config import (
+    AdamWConfig,
+    CosineSchedulerConfig,
+    ModelConfig,
+    MoEBiasSchedule,
+    PackStrategy,
+    StreamConfig,
+    TrainConfig,
 )
 from titaninfra.data.schema import decode_sample
 from titaninfra.data.sft.dispatch import tokenize_sample
@@ -69,7 +73,7 @@ def build_config(
     """CPT requires a Qwen3 fast tokenizer with EOS and a chat template. BOS is optional."""
     model = ModelConfig(name="qwen3/8B", **MODEL_DEFAULTS)
     train = TrainConfig(
-        data_backend="grain",
+        data_loading="streaming",
         grain_end_policy="strict",
         tokenizer_path=str(model_dir),
         dump_folder=str(output),
@@ -77,16 +81,18 @@ def build_config(
         global_batch_size=8,
         seq_len=4096,
         steps=1000,
-        optimizer_name="AdamW",
-        lr=3e-4,
-        beta1=0.9,
-        beta2=0.95,
-        eps=1e-8,
-        weight_decay=0.1,
-        optimizer_state_dtype="fp32",
-        min_lr_ratio=0.1,
-        lr_decay_type="cosine",
-        warmup_steps=100,
+        optimizer=AdamWConfig(
+            lr=3e-4,
+            beta1=0.9,
+            beta2=0.95,
+            eps=1e-8,
+            weight_decay=0.1,
+            state_dtype="fp32",
+        ),
+        scheduler=CosineSchedulerConfig(
+            min_lr_ratio=0.1,
+            warmup_steps=100,
+        ),
         max_grad_norm=1.0,
     )
     streams = [

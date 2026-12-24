@@ -3,7 +3,7 @@
 from pathlib import Path
 
 from examples.rl.inkling2_mini_grpo import build_config
-from titaninfra.monitoring.config import LoggingConfig, TrackioConfig, WandbConfig
+from titaninfra.config import LoggingConfig, TrackioConfig, WandbConfig
 
 
 def local_experiment(root: Path, *, wandb=True, trackio=True, save_weights=False):

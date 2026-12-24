@@ -6,9 +6,10 @@ from types import SimpleNamespace
 import pytest
 
 from examples.rl.inkling2_mini_grpo import build_config
+from tests.conftest import _MUON_DEFAULTS, _OPTIMIZER_DEFAULTS
+from titaninfra.config import RLConfig
 from titaninfra.models.inkling2_loop.expert_weight_placement import Inkling2PreW2Experts, configure_mini_pre_w2
 from titaninfra.models.inkling2_loop.flavors import model_registry
-from titaninfra.rl.config import RLConfig
 from titaninfra.rl.services.trainer import (
     _PRE_W2_KEY,
     TrainerStateError,
@@ -21,11 +22,12 @@ from titaninfra.rl.services.trainer import (
 def _recipe():
     # The standalone pre-W2 control predates the native image R3 admission.
     base = build_config(gpus=8, ep=8, deterministic_training=True, expert_replay=False)
-    payload = base.model_dump()
+    payload = base.model_dump(exclude={"train": {"optimizer": {*_MUON_DEFAULTS, "muon_qk_clip_tau"}}})
     payload["model"]["freeze_expert_bias"] = True
     # The shared math base also carries Kimi-specific freeze patterns.
     # The controlled Mini visual update uses the actual Mini tower FQN.
-    payload["train"].update(optimizer_name="AdamW", freeze_params=["vision_encoder"])
+    payload["train"]["optimizer"]["name"] = "AdamW"
+    payload["train"]["freeze_params"] = ["vision_encoder"]
     return RLConfig.model_validate(payload)
 
 
@@ -58,7 +60,7 @@ def test_strict_opt_in(invalid):
         ("model", "compile", True),
         ("model", "moe_aux_loss_coeff", 0.01),
         ("model", "moe_top_k", 4),
-        ("train", "optimizer_name", "MuonAdamW"),
+        ("train", "optimizer", {**_OPTIMIZER_DEFAULTS, "name": "MuonAdamW", **_MUON_DEFAULTS}),
         ("train", "freeze_params", ["vision_tower", "vision_encoder", "projector"]),
         ("train", "freeze_params", ["layers.0"]),
         ("train", "initial_load_path", "/unbound/dcp"),
@@ -77,6 +79,15 @@ def test_enabled_recipe_rejects_unsupported_combinations(section, key, value):
         RLConfig.model_validate(payload)
     with pytest.raises(ValueError):
         config.model_copy(update={section: payload[section]})
+
+
+def test_pre_w2_requires_standard_score_exchange_on_the_resolved_ep8_mesh():
+    config = _recipe().model_copy(update={_PRE_W2_KEY: True, "model": {"dp_shard": -1}})
+    assert config.model.ep_backend == "standard" and config.resources.trainer_gpus == config.model.ep == 8
+    with pytest.raises(ValueError, match="inkling2_pre_w2.*AllToAllDispatchMetadata.*ep_backend='standard'"):
+        config.model_copy(update={"model": {"ep_backend": "deepep"}})
+    with pytest.raises(ValueError, match="inkling2_pre_w2.*EP8"):
+        config.model_copy(update={"model": {"ep": 4}})
 
 
 def test_configured_model_preserves_all_physical_expert_specs():

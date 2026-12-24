@@ -72,7 +72,7 @@ def test_tool_scale(tok, mode, expected):
 def test_grain_tool_weight(tok, tmp_path):
     from contextlib import closing
 
-    from titaninfra.config.data import StreamConfig
+    from titaninfra.config import StreamConfig
     from titaninfra.data.grain_loader import GrainLoader
     from titaninfra.engine.grain import Processor
 
@@ -185,7 +185,7 @@ def test_reject_merge(tok):
 def test_grain_three(tok, tmp_path, scope, expected):
     from contextlib import closing
 
-    from titaninfra.config.data import StreamConfig
+    from titaninfra.config import StreamConfig
     from titaninfra.data.grain_loader import GrainLoader
     from titaninfra.engine.grain import Processor
 
@@ -236,7 +236,7 @@ def test_grain_three(tok, tmp_path, scope, expected):
 
 @pytest.mark.parametrize("mask", [None, {}, {"history_scope": "last_assistant"}])
 def test_effort_validation(tok, mask):
-    from titaninfra.config.data import StreamConfig
+    from titaninfra.config import StreamConfig
     from titaninfra.data.native_documents import _make_messages_doc_iter
 
     row = sample()
@@ -247,7 +247,7 @@ def test_effort_validation(tok, mask):
 
 
 def test_mask_dispatch_parity(tok):
-    from titaninfra.config.data import StreamConfig
+    from titaninfra.config import StreamConfig
     from titaninfra.data.native_documents import _make_messages_doc_iter
 
     row = sample()

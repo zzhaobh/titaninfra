@@ -2,8 +2,8 @@
 
 from random import Random
 
+from titaninfra.config import CurriculumConfig
 from titaninfra.rl.environments.message import EnvInit, EnvStep, Message, ToolCallError
-from titaninfra.rl.gym.config import CurriculumConfig
 from titaninfra.rl.gym.tools import calculator, make_search_tool
 from titaninfra.rl.types import Rollout, RubricOutput, Sample
 

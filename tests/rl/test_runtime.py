@@ -106,19 +106,20 @@ from types import SimpleNamespace
 import pytest
 
 from tests.conftest import make_test_model_config, make_test_train_config
-from titaninfra.rl import (
-    DiagnosticsConfig,
+from titaninfra.config import (
+    ColocatedGPUConfig,
+    DisjointGPUConfig,
     ExpertReplayConfig,
     FunctionEnvConfig,
     FunctionRubricConfig,
     GRPOConfig,
-    MonarchConfig,
     RLConfig,
+    RLDiagnosticsConfig,
+    RLGeneratorConfig,
     RolloutConfig,
     ScheduleMode,
     StabilityConfig,
     SyncConfig,
-    VLLMConfig,
     VLLMWeightConfig,
 )
 from titaninfra.rl.runtime.actors import (  # noqa: F401  (landed; spawn targets)
@@ -176,9 +177,15 @@ _RESUME_STATE_N3 = {
     "totals": {"accepted": 24, "excluded": 2, "pending": 0},
 }
 
-_DATASET_PATH = "titaninfra.rl.datasets.arithmetic:ArithmeticDataset.Config"
+_DATASET_PATH = "titaninfra.config:ArithmeticDatasetConfig"
 _ROLLOUT_FN_PATH = "examples.rl.math_env:rollout"
 _REWARD_FN_PATH = "examples.rl.math_env:reward"
+
+
+@pytest.fixture(autouse=True)
+def _fake_gpu_allocation(monkeypatch):
+    """Isolate fake mesh ordinals from the host's launch mask."""
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
 
 
 def _run(coro):
@@ -204,9 +211,8 @@ def _make_config(
     generator_gpus: int = 1,
     rollout_workers: int = 1,
     max_concurrent_rollouts: int = 8,
-    colocate_generators: bool = False,
-    colocated_gpu_memory_utilization: float = 0.45,
-    generator: VLLMConfig | None = None,
+    resources: ColocatedGPUConfig | DisjointGPUConfig | None = None,
+    generator: RLGeneratorConfig | None = None,
     environment: FunctionEnvConfig | None = None,
 ) -> RLConfig:
     """Minimal valid P2 recipe with parametrized Monarch resources.
@@ -251,31 +257,22 @@ def _make_config(
             logprobs_mode="processed_logprobs",
             seed=42,
         ),
-        resources=MonarchConfig(
+        resources=resources or DisjointGPUConfig(
             trainer_gpus=trainer_gpus,
             generator_gpus=generator_gpus,
             rollout_workers=rollout_workers,
             max_concurrent_rollouts=max_concurrent_rollouts,
-            colocate_generators=colocate_generators,
-            colocated_gpu_memory_utilization=colocated_gpu_memory_utilization,
         ),
         generator=generator
-        or VLLMConfig(
+        or RLGeneratorConfig(
             base_url="http://127.0.0.1:18090",
             stop_token_ids=(163586,),
             policy_version=0,
             expected_weight_version="default",
             seed=42,
-            enable_sleep_mode=colocate_generators,
         ),
         weights=VLLMWeightConfig(backend="nccl", transfer_dtype="bfloat16"),
-        schedule=SyncConfig(
-            mode=(
-                ScheduleMode.COLOCATED_SLEEP
-                if colocate_generators
-                else ScheduleMode.STATIC_DISJOINT
-            )
-        ),
+        schedule=SyncConfig(),
         stability=StabilityConfig(
             mode="strict_native",
             max_abs_logprob_diff=0.1,
@@ -388,19 +385,27 @@ class _Endpoint:
         return value
 
 
-def _publish_receipt(version, rank=0):
+def _publish_receipt(version, rank=0, *, num_generators=1):
     from titaninfra.rl.services.trainer import WeightPublishReceipt
 
     return WeightPublishReceipt(
         policy_version=version, weight_version=str(version), backend="nccl",
         num_parameters=1, sender_rank=rank, timings={"send_weights_s": float(rank)},
+        num_generators=num_generators,
     )
 
 
 class _PublishEndpoint(_Endpoint):
+    def __init__(self, events, label, *, num_actors, num_generators):
+        super().__init__(events, label, num_actors=num_actors)
+        self._num_generators = num_generators
+
     async def call(self, version):
         await super().call(version)
-        return _FakeValueMesh([_publish_receipt(version, rank) for rank in range(self._num_actors)])
+        receipts = [
+            _publish_receipt(version, rank, num_generators=self._num_generators) for rank in range(self._num_actors)
+        ]
+        return _FakeValueMesh(receipts)
 
 
 class _FakeActor:
@@ -418,11 +423,14 @@ class _FakeActor:
         train_result=0,
         close_error=None,
         num_actors=1,
+        num_generators=1,
         resume_state=None,
         restore_result=None,
     ):
         self.train = _Endpoint(events, f"{name}.train", returns=train_result, num_actors=num_actors)
-        self.publish_weights = _PublishEndpoint(events, f"{name}.publish_weights", num_actors=num_actors)
+        self.publish_weights = _PublishEndpoint(
+            events, f"{name}.publish_weights", num_actors=num_actors, num_generators=num_generators,
+        )
         self.save_checkpoint = _Endpoint(events, f"{name}.save_checkpoint", num_actors=num_actors)
         self.resume_state = _Endpoint(events, f"{name}.resume_state", returns=resume_state, num_actors=num_actors)
         self.run_group = _Endpoint(events, f"{name}.run_group", returns=None)
@@ -669,6 +677,7 @@ def _make_seams(
         "trainer",
         train_result=train_result,
         num_actors=config.resources.trainer_gpus,
+        num_generators=config.resources.generator_gpus,
         resume_state=_FRESH_RESUME_STATE if resume_state is None else resume_state,
     )
     generator_actors: list[_FakeActor] = []
@@ -793,7 +802,7 @@ def test_renderer_family_mapping_rejects_mismatch_and_unknown_models():
 
 def test_renderer_stop_policy_is_derived_or_checked():
     renderer = SimpleNamespace(stop_token_ids=(163586,))
-    configured = _make_config().generator
+    configured = _make_config().generator_for_replica()
     assert _with_renderer_stop_policy(configured, renderer) is configured
 
     empty = configured.model_copy(update={"stop_token_ids": ()})
@@ -807,7 +816,7 @@ def test_renderer_stop_policy_is_derived_or_checked():
 def test_generator_factory_rejects_renderer_mismatch_before_spawn():
     with pytest.raises(ValueError, match="does not match"):
         GeneratorServiceFactory(
-            vllm_config=_make_config().generator,
+            vllm_config=_make_config().generator_for_replica(),
             hf_ckpt_path=_HF_CKPT_PATH,
             model_family="kimi_k2_7",
             renderer_family="other",
@@ -855,7 +864,7 @@ def test_generator_factory_build_wires_native_parser_and_stop_policy(monkeypatch
 
     monkeypatch.setattr(generator_module, "GeneratorService", _Service)
     monkeypatch.setattr(monarch_module, "VLLMServerProcess", _Server)
-    config = _make_config().generator.model_copy(update={"stop_token_ids": ()})
+    config = _make_config().generator_for_replica().model_copy(update={"stop_token_ids": ()})
     factory = GeneratorServiceFactory(
         vllm_config=config,
         hf_ckpt_path=_HF_CKPT_PATH,
@@ -864,9 +873,14 @@ def test_generator_factory_build_wires_native_parser_and_stop_policy(monkeypatch
         server_command=("vllm", "serve"),
         server_port=18090,
         readiness_timeout_seconds=1800.0,
+        replica_index=2,
+        device_id="6",
     )
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "6")
+    monkeypatch.setattr(runtime_module, "_cuda_device_count", lambda: 1)
 
     service, server = factory.build()
+    assert server.env["CUDA_VISIBLE_DEVICES"] == "6"
 
     assert service.config.stop_token_ids == (163586,)
     assert service.detokenize is detokenize
@@ -918,7 +932,7 @@ def test_generator_factory_forwards_readiness_timeout_to_the_server(monkeypatch)
     monkeypatch.setattr(generator_module, "GeneratorService", _Service)
     monkeypatch.setattr(monarch_module, "VLLMServerProcess", _Server)
     factory = GeneratorServiceFactory(
-        vllm_config=_make_config().generator.model_copy(update={"stop_token_ids": ()}),
+        vllm_config=_make_config().generator_for_replica().model_copy(update={"stop_token_ids": ()}),
         hf_ckpt_path=_HF_CKPT_PATH,
         model_family="kimi_k2_7",
         renderer_family="kimi_vl",
@@ -956,7 +970,7 @@ def test_generator_factory_forwards_expert_replay_spec_to_service(monkeypatch):
     monkeypatch.setattr(monarch_module, "VLLMServerProcess", _Server)
     spec = ExpertReplayConfig(enabled=True, record_artifacts=True)
     factory = GeneratorServiceFactory(
-        vllm_config=_make_config().generator,
+        vllm_config=_make_config().generator_for_replica(),
         hf_ckpt_path=_HF_CKPT_PATH,
         model_family="kimi_k2_7",
         renderer_family="kimi_vl",
@@ -973,7 +987,7 @@ def test_generator_factory_forwards_expert_replay_spec_to_service(monkeypatch):
 def test_generator_factory_rejects_a_non_config_expert_replay_spec():
     with pytest.raises(ValueError, match="expert_replay"):
         GeneratorServiceFactory(
-            vllm_config=_make_config().generator,
+            vllm_config=_make_config().generator_for_replica(),
             hf_ckpt_path=_HF_CKPT_PATH,
             model_family="kimi_k2_7",
             renderer_family="kimi_vl",
@@ -1045,6 +1059,10 @@ def test_plan_device_ids_does_not_read_environment(monkeypatch):
         (2, ["1", ""]),
         (2, [1, 2]),
         (2, ["1", None]),
+        (2, ["1", "1"]),
+        (2, ["1", "01"]),
+        (2, ["1", "GPU-abc"]),
+        (2, "12"),
     ],
     ids=[
         "zero",
@@ -1055,6 +1073,10 @@ def test_plan_device_ids_does_not_read_environment(monkeypatch):
         "blank-entry",
         "non-string-entry",
         "none-entry",
+        "duplicates",
+        "noncanonical-ordinal",
+        "nonnumeric",
+        "bare-string",
     ],
 )
 def test_plan_device_ids_rejects_bad_input(args):
@@ -1393,7 +1415,7 @@ _MESSAGE_FACTORY_PATH = "titaninfra.rl.environments.message:LocalToolEnv"
 
 
 def _message_environment(**overrides):
-    from titaninfra.rl import MessageEnvironmentConfig
+    from titaninfra.config import MessageEnvironmentConfig
 
     kwargs = dict(
         dataset=_DATASET_PATH,
@@ -1498,7 +1520,7 @@ def test_rollout_factory_legacy_path_keeps_rollout_fn_without_environment_factor
 
 
 def _actor_environment(**overrides):
-    from titaninfra.rl import ActorEnvironmentConfig
+    from titaninfra.config import ActorEnvironmentConfig
 
     kwargs = dict(
         dataset=_DATASET_PATH,
@@ -1548,6 +1570,33 @@ def test_actor_mode_construction_spawns_env_mesh_and_actor_before_rollout():
     assert rollout_kwargs["environment"] is seams.environment_actor
     assert rollout_kwargs["environment_workers"] == 1
     runtime.close()
+
+
+@pytest.mark.parametrize(
+    ("global_pool", "logging", "expected"),
+    [
+        (True, {}, False),
+        (True, {"metrics": {"enabled": True}}, False),
+        (True, {"diagnostics": {"resources": {"enabled": True}}}, False),
+        (True, {"diagnostics": {"resources": {"enabled": True, "vllm_scrape": True}}}, True),
+        (True, {"rl": {"record_rollouts": True}}, True),
+        (True, {"rl": {"rollout_parquet": True}, "metrics": {"enabled": False}}, True),
+        (True, {"enabled": False, "rl": {"record_rollouts": True, "rollout_parquet": True}}, False),
+        (False, {"rl": {"record_rollouts": True}}, False),
+    ],
+)
+def test_pool_credit_evidence_uses_effective_diagnostics(global_pool, logging, expected):
+    config = _make_config().model_copy(
+        update={"resources": {"global_rollout_pool": global_pool}, "train": {"logging": logging}}
+    )
+    seams = _make_seams(config, controller_result=_committed_result(1))
+    runtime = _make_runtime(config, seams)
+    try:
+        kwargs = seams.rollout_mesh.spawns[0][3]
+        assert kwargs.get("trace_credits", False) is expected
+        assert kwargs.get("log_sessions", True) is logging.get("enabled", True)
+    finally:
+        runtime.close()
 
 
 def test_inline_mode_spawns_no_environment_mesh_and_passes_no_handle():
@@ -1742,7 +1791,7 @@ _COMPOSITE_GROUP_PATH = "titaninfra.rl.gym.scoring:word_sorting_rank_reward"
 
 
 def _composite_rubric(*, terms=True, group=True):
-    from titaninfra.rl import CompositeRubricConfig, GroupTermConfig, RewardTermConfig
+    from titaninfra.config import CompositeRubricConfig, GroupTermConfig, RewardTermConfig
 
     return CompositeRubricConfig(
         terms=(RewardTermConfig(fn=_COMPOSITE_TERM_PATH, weight=1.0),) if terms else (),
@@ -1933,6 +1982,7 @@ def test_trainer_adapter_rejects_wrong_rank_count_before_using_any_reply(ranks):
     actor.save_checkpoint = _Endpoint([], "save_checkpoint", returns=True, num_actors=ranks)
     service = _TrainerServiceAdapter(actor, trainer_ranks=2)
     for method, args, kwargs in (
+        ("initialize", (_make_config(),), {}),
         ("train", ((), 3), {}),
         ("train_with_metrics", ((), 3), {}),
         ("publish_weights", (4,), {}),
@@ -1963,6 +2013,8 @@ def test_trainer_adapter_rejects_rank_drift_before_forwarding_rank_zero():
         [first, first], [second, first], [first, _publish_receipt(1, 2)], [first, _publish_receipt(2, 1)],
         [first, replace(second, weight_version="2")], [first, replace(second, policy_version=True)],
         [first, replace(second, sender_rank=True)], [_publish_receipt(2), _publish_receipt(2, 1)],
+        [first, replace(second, num_generators=2)], [first, replace(second, num_generators=True)],
+        [replace(first, num_generators=0), replace(second, num_generators=0)],
     ):
         actor.publish_weights.call = AsyncMock(return_value=_FakeValueMesh(receipts))
         with pytest.raises(RuntimeError, match="publish_weights"):
@@ -2014,7 +2066,130 @@ def test_initial_state_exposes_the_rank0_resume_record():
     # ValueMesh: a plain dict, never the mesh container.
     assert runtime.initial_state == _FRESH_RESUME_STATE
     assert isinstance(runtime.initial_state, dict)
+    assert runtime.trainer_performance is None
     assert seams.trainer_actor.resume_state.calls == [((), {})]
+
+
+def _performance_receipt(config, mode="off"):
+    from titaninfra.monitoring.experiment import performance_hparams
+
+    bound = SimpleNamespace(
+        training=SimpleNamespace(
+            disable_accelerator_graphs=mode == "off",
+            accelerator_graph_per_microbatch_group=mode == "per_group",
+            preprocess_microbatch_groups_lazily=False,
+        ),
+        parallelism=config.model.to_torchtitan_parallelism_config(),
+        precision=SimpleNamespace(dtype="float32", param_dtype="bfloat16", reduce_dtype="float32"),
+    )
+    return performance_hparams(config.model, config.train, rl=config, trainer_config=bound)
+
+
+def test_rl_archive_requires_agreed_model_execution_without_exporting_the_digest():
+    import hashlib
+    import json
+    from unittest.mock import AsyncMock, Mock
+
+    from titaninfra.rl.metrics_export import RLMetricsExporter
+
+    model = make_test_model_config(name="qwen2_5/debugmodel", attn_backend="varlen")
+    config = _make_config().model_copy(update={"model": model})
+    fields = config.model_dump(mode="json")
+    original = json.dumps(fields, sort_keys=True)
+    with pytest.raises(ValueError, match="attn_backend"):
+        RLConfig.from_manifest(fields)
+    digest = hashlib.sha256(json.dumps(fields["model"], sort_keys=True).encode()).hexdigest()
+    expected = {"attn_backend": "varlen", "model_sha256": digest}
+    missing = _performance_receipt(config)
+    receipt = {**missing, "model_execution": expected}
+    stale = {**expected, "attn_backend": "flex"}
+    actor = _FakeActor([], "trainer", num_actors=2)
+    adapter = _TrainerServiceAdapter(actor, trainer_ranks=2)
+    for other in (missing, {**missing, "model_execution": stale}):
+        actor.initialize.call = AsyncMock(return_value=_FakeValueMesh([receipt, other]))
+        with pytest.raises(RuntimeError, match="invalid or missing performance"):
+            _run(adapter.initialize(config))
+    actor.initialize.call = AsyncMock(return_value=_FakeValueMesh([receipt, receipt]))
+    agreed = _run(adapter.initialize(config))
+    logger = Mock()
+    exporter = RLMetricsExporter(sink=None, loggers=[logger], task="rl", run_id="run", attempt=1)
+    output = SimpleNamespace(state={"model_execution": stale})
+    with pytest.raises(ValueError, match="Conflicting model_execution"):
+        exporter.bind_trainer_performance(config, output, agreed)
+    assert output.state == {"model_execution": stale}
+    logger.bind_trainer_performance.assert_not_called()
+    output.state = {}
+    exporter.bind_trainer_performance(config, output, agreed)
+    assert agreed == receipt
+    logger.bind_trainer_performance.assert_called_once_with(missing)
+    assert output.state["trainer_performance"] == missing
+    restored = RLConfig.from_manifest(fields, model_execution=output.state["model_execution"])
+    assert restored.model_dump(mode="json") == fields
+    assert json.dumps(fields, sort_keys=True) == original
+
+
+def test_startup_exposes_only_agreed_performance_outside_resume_state():
+    config = _make_config()
+    seams = _make_seams(config)
+    receipt = _performance_receipt(config)
+    seams.trainer_actor.initialize._returns = receipt
+    runtime = _make_runtime(config, seams)
+    try:
+        assert runtime.trainer_performance == receipt
+        assert runtime.trainer_performance["resolved"] is not receipt["resolved"]
+        assert seams.trainer_actor.initialize.calls == [((), {})]
+        assert seams.trainer_actor.resume_state.calls == [((), {})]
+        assert runtime.initial_state == seams.captured["initial_state"] == _FRESH_RESUME_STATE
+    finally:
+        runtime.close()
+
+
+@pytest.mark.parametrize("other", ["missing", "different"])
+def test_startup_rejects_partial_or_divergent_auto_receipts_before_generator_start(other):
+    from unittest.mock import AsyncMock
+
+    from titaninfra.monitoring.experiment import validate_trainer_performance
+
+    # The text-only flavor can capture all four candidates in one group.
+    # Kimi-VL has a vision encoder, so its first receipt would already be invalid.
+    config = _make_config(trainer_gpus=4).model_copy(update={"model": {"name": "kimi_k2_7/moonlight-16B-A3B"}})
+    seams = _make_seams(config, device_ids=("0", "1", "2", "3", "4"))
+    first = _performance_receipt(config, "all_groups")
+    last = None if other == "missing" else _performance_receipt(config, "off")
+    assert validate_trainer_performance(config, first) == first
+    if last is not None:
+        assert validate_trainer_performance(config, last) == last
+    seams.trainer_actor.initialize.call = AsyncMock(return_value=_FakeValueMesh([first, first, first, last]))
+    message = "missing performance" if last is None else "inconsistent performance"
+    with pytest.raises(RuntimeError, match=message):
+        _make_runtime(config, seams)
+    seams.trainer_actor.initialize.call.assert_awaited_once_with()
+    assert seams.trainer_actor.resume_state.calls == []
+    assert seams.generator_actor.start.calls == []
+    assert seams.trainer_actor.close.calls == [((), {})]
+
+
+@pytest.mark.parametrize(
+    "section,key,value",
+    [
+        ("requested", "local_compile_regions", ["PRIVATE"]),
+        ("requested", "accelerator_graph", "off"),
+        ("resolved", "num_pp_microbatches", True),
+        ("resolved", "disable_accelerator_graphs", 1),
+        ("resolved", "compute_dtype", "float32"),
+        ("resolved", "fsdp_symm_mem_scope", "PRIVATE"),
+        ("resolved", "preprocess_microbatch_groups_lazily", True),
+    ],
+)
+def test_unanimous_invalid_trainer_performance_is_rejected_without_echoing_worker_values(section, key, value):
+    config = _make_config()
+    receipt = _performance_receipt(config)
+    receipt[section][key] = value
+    actor = _FakeActor([], "trainer", num_actors=2)
+    actor.initialize._returns = receipt
+    with pytest.raises(RuntimeError, match="invalid or missing performance") as exc:
+        _run(_TrainerServiceAdapter(actor, trainer_ranks=2).initialize(config))
+    assert "PRIVATE" not in str(exc.value) + str(exc.value.__cause__)
 
 
 def test_fresh_run_skips_the_resume_weight_transaction():
@@ -2032,7 +2207,7 @@ def test_fresh_run_skips_the_resume_weight_transaction():
 
 
 def _startup_cache_release_case(enabled, resume_state=None, *, error=None):
-    data = _make_config(generator_gpus=2, colocate_generators=True).model_dump()
+    data = _make_config(resources=ColocatedGPUConfig(gpus=2)).model_dump()
     if enabled is not None:
         data["resources"]["release_trainer_cache_before_generator_start"] = enabled
     config = RLConfig.model_validate(data)
@@ -2063,7 +2238,8 @@ def test_colocated_startup_releases_cache_after_version_read_and_before_all_gene
         publish = seams.events.index("trainer.publish_weights")
         assert all(seams.events.index(f"generator_{i}.start") < publish for i in range(2))
         assert seams.trainer_actor.publish_weights.calls == [((3,), {})]
-        assert all(actor.restore.calls == [((3, _publish_receipt(3)), {})] for actor in seams.generator_actors)
+        expected = _publish_receipt(3, num_generators=2)
+        assert all(actor.restore.calls == [((3, expected), {})] for actor in seams.generator_actors)
     else:
         assert seams.trainer_actor.publish_weights.calls == []
     runtime.close()
@@ -2167,7 +2343,7 @@ def test_two_generator_resume_publishes_and_restores_every_replica():
     for actor in seams.generator_actors:
         assert actor.start.calls == [((), {})]
         assert actor.pause.calls == [(("wait",), {"clear_cache": True})]
-        assert actor.restore.calls == [((3, _publish_receipt(3)), {})]
+        assert actor.restore.calls == [((3, _publish_receipt(3, num_generators=2)), {})]
         assert actor.verify_and_resume.calls == []
 
 
@@ -2253,10 +2429,7 @@ def test_two_generators_use_all_four_devices_with_distinct_clients_and_global_te
 
 def test_colocated_four_generators_share_four_devices_with_two_resident_trainer_ranks():
     config = _make_config(
-        generator_gpus=4,
-        max_concurrent_rollouts=32,
-        colocate_generators=True,
-        colocated_gpu_memory_utilization=0.4,
+        resources=ColocatedGPUConfig(gpus=4, trainer_gpus=2, max_concurrent_rollouts=32),
     )
     seams = _make_seams(config, device_ids=("0", "1", "2", "3"))
     runtime = _make_runtime(config, seams)
@@ -2271,6 +2444,10 @@ def test_colocated_four_generators_share_four_devices_with_two_resident_trainer_
         command = factory.server_command
         assert "--enable-sleep-mode" in command
         expected_utilization = "0.4" if index < 2 else "0.85"
+        assert factory.vllm_config.gpu_memory_utilization == float(expected_utilization)
+        assert factory.vllm_config.enable_sleep_mode is True
+        assert factory.vllm_config.sleep_level == 1
+        assert factory.vllm_config.max_num_seqs == 8
         assert command[command.index("--gpu-memory-utilization") + 1] == expected_utilization
         assert command[command.index("--max-num-seqs") + 1] == "8"
         # Co-located runs set the NCCL multi-rank switch on every replica.
@@ -2287,11 +2464,7 @@ def test_colocated_four_generators_share_four_devices_with_four_resident_trainer
     four use the co-located memory target (never the exclusive 0.85).
     """
     config = _make_config(
-        trainer_gpus=4,
-        generator_gpus=4,
-        max_concurrent_rollouts=32,
-        colocate_generators=True,
-        colocated_gpu_memory_utilization=0.4,
+        resources=ColocatedGPUConfig(gpus=4, max_concurrent_rollouts=32),
     )
     seams = _make_seams(config, device_ids=("0", "1", "2", "3"))
     runtime = _make_runtime(config, seams)
@@ -2350,10 +2523,7 @@ def test_colocated_generator_server_spec_carries_nccl_multi_rank_switch():
     makes the launch contract explicit rather than inherited-by-accident.
     """
     config = _make_config(
-        trainer_gpus=4,
-        generator_gpus=4,
-        colocate_generators=True,
-        colocated_gpu_memory_utilization=0.4,
+        resources=ColocatedGPUConfig(gpus=4),
     )
     for index in range(config.resources.generator_gpus):
         _, _, env = _default_generator_server_spec(config, _HF_CKPT_PATH, index)
@@ -2362,8 +2532,32 @@ def test_colocated_generator_server_spec_carries_nccl_multi_rank_switch():
         assert env_map["NCCL_MULTI_RANK_GPU_ENABLE"] == "1"
 
 
+@pytest.mark.parametrize("enabled", [None, True, False])
+def test_flashinfer_autotune_preserves_engine_default_and_replica_settings(enabled):
+    original = _make_config()
+    raw = original.generator.model_dump()
+    assert "enable_flashinfer_autotune" not in raw
+    generator = RLGeneratorConfig(**raw, enable_flashinfer_autotune=enabled)
+    config = _make_config(generator=generator)
+    assert config.generator_for_replica().enable_flashinfer_autotune is enabled
+    if enabled is None:
+        assert config.model_dump(mode="json") == original.model_dump(mode="json")
+    else:
+        assert config.model_dump(mode="json")["generator"]["enable_flashinfer_autotune"] is enabled
+    command, _, _ = _default_generator_server_spec(config, _HF_CKPT_PATH)
+    flags = [arg for arg in command if arg.endswith("-flashinfer-autotune")]
+    expected = {None: [], True: ["--enable-flashinfer-autotune"], False: ["--disable-flashinfer-autotune"]}
+    assert flags == expected[enabled]
+
+
+@pytest.mark.parametrize("invalid", [0, 1, "false", "true"])
+def test_flashinfer_autotune_requires_a_strict_boolean(invalid):
+    with pytest.raises(ValueError, match="enable_flashinfer_autotune"):
+        RLGeneratorConfig(**_make_config().generator.model_dump(), enable_flashinfer_autotune=invalid)
+
+
 def test_vllm_tuning_config_reaches_the_real_server_launcher():
-    generator = VLLMConfig(
+    generator = RLGeneratorConfig(
         base_url="http://127.0.0.1:18090",
         stop_token_ids=(163586,),
         policy_version=0,
@@ -2388,15 +2582,15 @@ def test_vllm_tuning_config_reaches_the_real_server_launcher():
 
 
 def test_generator_launch_can_offload_cuda_graph_memory_for_sleep():
-    generator = VLLMConfig(
+    generator = RLGeneratorConfig(
         base_url="http://127.0.0.1:18090",
-        enable_sleep_mode=True,
         enforce_eager=False,
-        sleep_mode_offload_cudagraph=True,
         seed=42,
         expected_weight_version="default",
     )
-    config = _make_config(generator=generator)
+    config = _make_config(
+        generator=generator, resources=ColocatedGPUConfig(gpus=2, sleep_mode_offload_cudagraph=True)
+    )
 
     command, _, _ = _default_generator_server_spec(config, _HF_CKPT_PATH)
 
@@ -2407,13 +2601,14 @@ def test_generator_launch_can_offload_cuda_graph_memory_for_sleep():
 def test_role_device_plan_reuses_cards_only_for_colocated_generators():
     from titaninfra.rl.runtime.monarch import plan_role_device_ids
 
-    assert plan_role_device_ids(["0", "1", "2", "3"], 2, 2) == (
-        ["0", "1"],
-        ["2", "3"],
-    )
-    assert plan_role_device_ids(
-        ["0", "1", "2", "3"], 2, 4, colocate_generators=True
-    ) == (["0", "1"], ["0", "1", "2", "3"])
+    ids = ["0", "1", "2", "3"]
+    disjoint = DisjointGPUConfig(trainer_gpus=2, generator_gpus=2)
+    shared = ColocatedGPUConfig(gpus=4, trainer_gpus=2)
+    assert plan_role_device_ids(ids, disjoint) == (ids[:2], ids[2:])
+    assert plan_role_device_ids(ids, shared) == (ids[:2], ids)
+    for invalid in (ids[:-1], [*ids, "4"], ["1", "1", "2", "3"]):
+        with pytest.raises(ValueError, match="unique device IDs"):
+            plan_role_device_ids(invalid, shared)
 
 
 def test_merge_role_bootstrap_env_sets_nccl_switch_only_when_colocated():
@@ -2427,7 +2622,7 @@ def test_merge_role_bootstrap_env_sets_nccl_switch_only_when_colocated():
     from titaninfra.rl.runtime.monarch import _merge_role_bootstrap_env
 
     mask = {"CUDA_VISIBLE_DEVICES": "0,1"}
-    merged = _merge_role_bootstrap_env(mask, colocate_generators=True)
+    merged = _merge_role_bootstrap_env(mask, is_colocated=True)
     assert merged == {
         "CUDA_VISIBLE_DEVICES": "0,1",
         "NCCL_MULTI_RANK_GPU_ENABLE": "1",
@@ -2435,7 +2630,7 @@ def test_merge_role_bootstrap_env_sets_nccl_switch_only_when_colocated():
     # The input mask is copied, never mutated.
     assert mask == {"CUDA_VISIBLE_DEVICES": "0,1"}
 
-    static = _merge_role_bootstrap_env(mask, colocate_generators=False)
+    static = _merge_role_bootstrap_env(mask, is_colocated=False)
     assert static == {"CUDA_VISIBLE_DEVICES": "0,1"}
     assert "NCCL_MULTI_RANK_GPU_ENABLE" not in static
 
@@ -2444,7 +2639,7 @@ def test_merge_role_bootstrap_env_keeps_existing_mask_entries():
     from titaninfra.rl.runtime.monarch import _merge_role_bootstrap_env
 
     merged = _merge_role_bootstrap_env(
-        {"CUDA_VISIBLE_DEVICES": "2", "OTHER": "x"}, colocate_generators=True
+        {"CUDA_VISIBLE_DEVICES": "2", "OTHER": "x"}, is_colocated=True
     )
     assert merged == {
         "CUDA_VISIBLE_DEVICES": "2",
@@ -2470,14 +2665,15 @@ def test_config_resources_device_ids_feed_the_plan_when_seam_unset():
     assert seams.gpu_calls == [["1", "2", "3"]]
 
 
-def test_device_ids_seam_overrides_config_resources():
+def test_device_ids_seam_cannot_override_config_resources():
     config = _make_config(trainer_gpus=2, generator_gpus=1, rollout_workers=1)
     config = config.model_copy(
         update={"resources": config.resources.model_copy(update={"device_ids": ("4", "5", "6")})}
     )
     seams = _make_seams(config, device_ids=["1", "2", "3"])
-    _make_runtime(config, seams)
-    assert seams.gpu_calls == [["1", "2", "3"]]
+    with pytest.raises(ValueError, match="agree with resources.device_ids"):
+        _make_runtime(config, seams)
+    assert seams.events == []
 
 
 def test_actors_spawn_on_their_meshes_with_picklable_args():
@@ -2587,7 +2783,7 @@ def _seams_with_recording_controller(config, *, controller_result):
 
 def test_run_step_record_rollouts_true_bridges_include_groups_to_controller():
     config = _make_config().model_copy(
-        update={"diagnostics": DiagnosticsConfig(record_rollouts=True)}
+        update={"train": {"logging": {"rl": RLDiagnosticsConfig(record_rollouts=True)}}}
     )
     result = _committed_result(2)
     seams, captured = _seams_with_recording_controller(config, controller_result=result)
@@ -2603,7 +2799,7 @@ def test_run_step_record_rollouts_false_keeps_legacy_controller_call_shape():
     # The default recipe keeps the legacy call shape: the fake controller has
     # no ``include_groups`` parameter at all, so any kwarg would raise.
     config = _make_config()
-    assert config.diagnostics.record_rollouts is False
+    assert config.train.logging.rl.record_rollouts is False
     seams = _make_seams(config, controller_result=_committed_result(1))
     runtime = _make_runtime(config, seams)
     samples = ("sample-a", "sample-b")

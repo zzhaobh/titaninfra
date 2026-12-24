@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from titaninfra.rl.backends.vllm.config import VLLMConfig
+from titaninfra.config import VLLMConfig
 from titaninfra.rl.backends.vllm.http import Transport
 from titaninfra.rl.backends.vllm.weights import VLLMWeightClient
 

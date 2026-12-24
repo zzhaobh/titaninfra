@@ -3,10 +3,16 @@
 from collections.abc import Iterator
 
 from examples.rl.kimi_tool_math import make_kimi_tool_math_config
-from titaninfra.rl import EvaluationConfig, MessageEnvironmentConfig, RLConfig
-from titaninfra.rl.agent import CompactionConfig
+from titaninfra.config import (
+    CompactionConfig,
+    CurriculumConfig,
+    EvaluationConfig,
+    MessageEnvironmentConfig,
+    RLConfig,
+    RLGymConfig,
+)
 from titaninfra.rl.environments.message import EnvInit, EnvStep, ToolCallError
-from titaninfra.rl.gym import CurriculumConfig, RLGymConfig, rl_gym_dataset
+from titaninfra.rl.gym import rl_gym_dataset
 from titaninfra.rl.gym.curriculum import invoice_reward
 from titaninfra.rl.gym.tools import calculator
 from titaninfra.rl.rubrics.composed import is_scoreable
@@ -131,7 +137,16 @@ def make_kimi_long_horizon_agent_config(
         dump_folder=dump_folder, ckpt_subdir=ckpt_subdir, base_url=base_url, expert_replay=False
     )
     data = base.model_dump()
-    data["train"].update(steps=steps, seq_len=4096, lr=2e-6, ckpt_interval=1, keep_latest_k=3)
+    data["train"].update(
+        steps=steps,
+        seq_len=4096,
+        optimizer=base.train.optimizer.model_copy(update={"lr": 2e-6}),
+        ckpt_interval=1,
+        keep_latest_k=3,
+    )
+    data["train"]["logging"] = base.train.logging.model_copy(
+        update={"rl": base.train.logging.rl.model_copy(update={"record_rollouts": True, "logprob_ulp": True})}
+    )
     data["algorithm"].update(group_size=4, num_prompts_per_step=4, num_loss_chunks=8)
     data["resources"].update(max_concurrent_rollouts=16, max_concurrent_rollout_groups=4)
     train, held = {}, {"offset": 10}
@@ -157,5 +172,4 @@ def make_kimi_long_horizon_agent_config(
     data["evaluation"] = EvaluationConfig(
         dataset=f"{MODULE}:dataset", dataset_kwargs=held, seed=0, interval=1, sample_count=4
     )
-    data["diagnostics"].update(record_rollouts=True, logprob_ulp=True)
     return RLConfig.model_validate(data)

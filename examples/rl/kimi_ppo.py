@@ -5,8 +5,8 @@ The recipe reuses :func:`examples.rl.kimi_tool_math.make_kimi_tool_math_config`
 two-turn calculator message environment, the math rubric, the controlled
 sampling point, the Monarch 2-trainer + 2-generator topology, the nccl weight
 transfer and every budget/diagnostic field — and swaps exactly the algorithm
-arm: :class:`~titaninfra.rl.config.GRPOConfig` becomes a
-:class:`~titaninfra.rl.config.PPOConfig` whose numeric fields (group shape,
+arm: :class:`~titaninfra.config.GRPOConfig` becomes a
+:class:`~titaninfra.config.PPOConfig` whose numeric fields (group shape,
 clip, KL, normalization, epsilon, loss reduction, loss chunks, expert replay)
 are copied one to one, so the batch shape and every root recipe invariant are
 identical.
@@ -22,7 +22,7 @@ flat batch takes the existing empty-step path.
 from __future__ import annotations
 
 from examples.rl.kimi_tool_math import make_kimi_tool_math_config
-from titaninfra.rl import PPOConfig, RLConfig
+from titaninfra.config import PPOConfig, RLConfig
 
 
 def make_kimi_ppo_config(
@@ -82,5 +82,4 @@ def make_kimi_ppo_config(
         stability=base.stability,
         rollout_test=base.rollout_test,
         evaluation=base.evaluation,
-        diagnostics=base.diagnostics,
     )

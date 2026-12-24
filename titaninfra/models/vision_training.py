@@ -2,15 +2,14 @@
 
 from collections.abc import Collection, Iterable
 from dataclasses import asdict, dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
-from titaninfra.config.vision_training import VisionGroupTrainingConfig, VisionTrainingConfig
+if TYPE_CHECKING:
+    from titaninfra.config import VisionTrainingConfig
 
 __all__ = [
-    "VisionGroupTrainingConfig",
     "VisionGroupTrainingPlan",
     "VisionParameterLayout",
-    "VisionTrainingConfig",
     "VisionTrainingPlan",
     "resolve_vision_training",
 ]
@@ -75,7 +74,7 @@ class VisionTrainingPlan:
 
 
 def resolve_vision_training(
-    config: VisionTrainingConfig | None,
+    config: "VisionTrainingConfig | None",
     *,
     layout: VisionParameterLayout | None,
     named_parameters: Iterable[tuple[str, object]],

@@ -69,8 +69,7 @@ def test_mini_grain_freeze_excludes_full_vision_and_composes_t16_t17_groups():
     overrides = layer_lr_overrides("Mini", loop_lr_multiplier=0.5, router_lr_multiplier=0.3)
     train = recipe(
         freeze_params=["vision_encoder"],
-        layer_lr_overrides=overrides,
-        optimizer_implementation="for-loop",
+        optimizer={"layer_lr_overrides": overrides, "implementation": "for-loop"},
     )
     groups = _layer_lr_adamw_groups(train, _adamw_shared_kwargs(train))
     config = NS(name="inkling2_loop/Mini", pp=1, tp=1, cp=1, ep=4, dp_replicate=1, dp_shard=4)
@@ -99,17 +98,19 @@ def test_mini_grain_freeze_excludes_full_vision_and_composes_t16_t17_groups():
     assert all("vision_encoder" not in pattern for pattern in (group.pattern for group in optimizer_config.optimizers))
     assert model.vision_encoder.merger.weight not in owned
     rates = {parameter: group["lr"] for group in groups for parameter in group["params"]}
-    assert rates[model.layers[6].attention.weight] == pytest.approx(train.lr * 0.5)
-    assert rates[model.layers[0].attention.weight] == pytest.approx(train.lr)
-    assert rates[model.layers[6].feed_forward.router.gate.weight] == pytest.approx(train.lr * 0.15)
-    assert rates[model.layers[0].feed_forward.router.gate.weight] == pytest.approx(train.lr * 0.3)
+    assert rates[model.layers[6].attention.weight] == pytest.approx(train.optimizer.lr * 0.5)
+    assert rates[model.layers[0].attention.weight] == pytest.approx(train.optimizer.lr)
+    assert rates[model.layers[6].feed_forward.router.gate.weight] == pytest.approx(train.optimizer.lr * 0.15)
+    assert rates[model.layers[0].feed_forward.router.gate.weight] == pytest.approx(train.optimizer.lr * 0.3)
 
     # The Mini router freeze remains an independent model-level opt-in and can
     # coexist with the vision freeze and T16 physical-loop LR groups.
     frozen_train = recipe(
         freeze_params=["vision_encoder"],
-        layer_lr_overrides=layer_lr_overrides("Mini", loop_lr_multiplier=0.5, freeze_router=True),
-        optimizer_implementation="for-loop",
+        optimizer={
+            "layer_lr_overrides": layer_lr_overrides("Mini", loop_lr_multiplier=0.5, freeze_router=True),
+            "implementation": "for-loop",
+        },
     )
     frozen_groups = _layer_lr_adamw_groups(frozen_train, _adamw_shared_kwargs(frozen_train))
     frozen_config = _build_optimizer_config(
@@ -130,7 +131,7 @@ def test_mini_grain_freeze_excludes_full_vision_and_composes_t16_t17_groups():
     assert all(not parameter.requires_grad for parameter in frozen_routers)
     assert not frozen_routers & frozen_owned
     frozen_rates = {parameter: group["lr"] for group in frozen_groups for parameter in group["params"]}
-    assert frozen_rates[frozen_model.layers[6].attention.weight] == pytest.approx(frozen_train.lr * 0.5)
+    assert frozen_rates[frozen_model.layers[6].attention.weight] == pytest.approx(frozen_train.optimizer.lr * 0.5)
 
 
 def test_mini_freeze_walks_numeric_module_dict_routers():
@@ -144,8 +145,10 @@ def test_mini_freeze_walks_numeric_module_dict_routers():
 
     train = recipe(
         freeze_params=["vision_encoder"],
-        layer_lr_overrides=layer_lr_overrides("Mini", loop_lr_multiplier=0.5, freeze_router=True),
-        optimizer_implementation="for-loop",
+        optimizer={
+            "layer_lr_overrides": layer_lr_overrides("Mini", loop_lr_multiplier=0.5, freeze_router=True),
+            "implementation": "for-loop",
+        },
     )
     groups = _layer_lr_adamw_groups(train, _adamw_shared_kwargs(train))
     config = NS(name="inkling2_loop/Mini", pp=1, tp=1, cp=1, ep=4, dp_replicate=1, dp_shard=4, freeze_router=True)
@@ -188,14 +191,14 @@ def test_mini_freeze_walks_numeric_module_dict_routers():
         for group in optimizer.param_groups
         for parameter in group["params"]
     }
-    assert rates[model.layers["6"].attention.weight] == pytest.approx(train.lr * 0.5)
+    assert rates[model.layers["6"].attention.weight] == pytest.approx(train.optimizer.lr * 0.5)
 
 
 def test_mini_grain_freeze_rejects_unsupported_stream_or_lr_scope():
     from tests.grain_train_support import recipe
     from titaninfra.engine._pretrain_helpers import _build_optimizer_config
 
-    train = recipe(freeze_params=["vision_encoder"], optimizer_implementation="for-loop")
+    train = recipe(freeze_params=["vision_encoder"], optimizer={"implementation": "for-loop"})
     config = NS(name="inkling2_loop/Mini", pp=1, tp=1, cp=1, ep=4, dp_replicate=1, dp_shard=4)
     spec = NS(
         _owner=NS(
@@ -221,7 +224,7 @@ def test_legacy_ep1_text_freeze_accepts_name_less_config_fixture():
 
     model_config = NS(pp=1, tp=1, cp=1, ep=1)
     spec = NS(_owner=NS(multimodal_encoder_fqns=("vision_encoder",)))
-    train = recipe(freeze_params=["vision_encoder"], optimizer_implementation="for-loop")
+    train = recipe(freeze_params=["vision_encoder"], optimizer={"implementation": "for-loop"})
     config = _build_optimizer_config(
         train,
         [],
@@ -263,8 +266,7 @@ def test_mini_grain_sft_freeze_on_four_ranks(mode, tmp_path, monkeypatch):
 
 def test_mini_grain_eight_rank_sft_freeze_allows_exact_vision_policy_only(tmp_path, monkeypatch):
     from examples.inkling2_loop import build_config
-    from titaninfra.config.data import ResolutionPolicy
-    from titaninfra.data.multimodal.image_budget import ImageBudgetConfig
+    from titaninfra.config import ImageBudgetConfig, ResolutionPolicy
     from titaninfra.engine import grain
     from titaninfra.engine.pretrain import build_model_spec
 

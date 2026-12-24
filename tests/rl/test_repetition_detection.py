@@ -8,11 +8,10 @@ from types import SimpleNamespace
 import pytest
 from pydantic import ValidationError
 
+from titaninfra.config import GRPOConfig, MessageEnvironmentConfig, RolloutConfig, VLLMConfig
 from titaninfra.rl.backends.vllm.client import VLLMGenerateClient
-from titaninfra.rl.backends.vllm.config import VLLMConfig
 from titaninfra.rl.backends.vllm.errors import VLLMResponseError
 from titaninfra.rl.backends.vllm.http import HttpResponse
-from titaninfra.rl.config import GRPOConfig, MessageEnvironmentConfig, RolloutConfig
 from titaninfra.rl.environments.message import EnvInit, EnvStep
 from titaninfra.rl.environments.renderer import KimiVLRenderer
 from titaninfra.rl.scheduling.controller import SyncController

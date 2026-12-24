@@ -1,34 +1,8 @@
-"""Family-level declarations for MoE training-time load balancing.
+"""Runtime adapter for family-level MoE balance settings and private extensions."""
 
-Balancing is an architectural property, not an arbitrary ModelConfig switch.
-Families with both bias_gamma and aux_coeff set to None declare no balancing
-and register no expert_bias buffer.
+from titaninfra.config._moe_balance import _REGISTRY, MoEBalanceSpec, get_moe_balance, resolve_coefficients
 
-Two orthogonal mechanisms are supported: aux-loss-free expert-bias feedback
-and auxiliary-loss gradients, with sequence or global scope. DeepSeek V3/V4
-can enable bias feedback and sequence-scoped auxiliary loss together.
-"""
-
-from __future__ import annotations
-
-import dataclasses
-import logging
-from dataclasses import dataclass
-from typing import Literal
-
-logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True)
-class MoEBalanceSpec:
-    """Immutable load-balancing declaration for one MoE family."""
-
-    bias_gamma: float | None = None
-    aux_coeff: float | None = None
-    aux_scope: Literal["sequence", "global"] = "sequence"
-
-
-_REGISTRY: dict[str, MoEBalanceSpec] = {}
+__all__ = ["MoEBalanceSpec", "get_moe_balance", "register_moe_balance", "resolve_balance", "resolve_gamma_at"]
 
 
 def register_moe_balance(family: str, spec: MoEBalanceSpec) -> None:
@@ -38,41 +12,13 @@ def register_moe_balance(family: str, spec: MoEBalanceSpec) -> None:
     _REGISTRY[family] = spec
 
 
-def get_moe_balance(family: str) -> MoEBalanceSpec:
-    """Return the family spec, or an empty no-balancing spec if unregistered."""
-    return _REGISTRY.get(family, MoEBalanceSpec())
-
-
 def resolve_balance(family: str, model_config) -> MoEBalanceSpec:
-    """Merge ModelConfig coefficients over the family baseline.
-
-    Overrides can change declared coefficients but cannot activate a mechanism
-    the family does not support; unsupported overrides emit a warning.
-    """
-    base = get_moe_balance(family)
-    overrides: dict[str, float] = {}
-
-    bias_override = getattr(model_config, "moe_load_balance_coeff", None)
-    if bias_override is not None:
-        if base.bias_gamma is None:
-            logger.warning(
-                f"⚠️  {family} 在 titaninfra 不支持 expert_bias 均衡，"
-                f"moe_load_balance_coeff={bias_override} 被忽略。"
-            )
-        else:
-            overrides["bias_gamma"] = bias_override
-
-    aux_override = getattr(model_config, "moe_aux_loss_coeff", None)
-    if aux_override is not None:
-        if base.aux_coeff is None:
-            logger.warning(
-                f"⚠️  {family} 未声明 aux-loss 均衡，"
-                f"moe_aux_loss_coeff={aux_override} 被忽略。"
-            )
-        else:
-            overrides["aux_coeff"] = aux_override
-
-    return dataclasses.replace(base, **overrides) if overrides else base
+    """Apply the same checks to runtime adapters that supply a partial configuration."""
+    return resolve_coefficients(
+        family,
+        bias_gamma=getattr(model_config, "moe_load_balance_coeff", None),
+        aux_coeff=getattr(model_config, "moe_aux_loss_coeff", None),
+    )
 
 
 def resolve_gamma_at(

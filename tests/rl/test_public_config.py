@@ -1,166 +1,148 @@
-"""Tests for the P2 public RLConfig API (design §4, plan Task 1).
+"""Public recipe models and validation for RL training.
 
-These tests pin the public recipe surface defined in
-``docs/superpowers/specs/2026-11-28-rl-monarch-mvp-design.md`` §4:
-
-- ``RLConfig`` nests the *existing* ``ModelConfig`` / ``TrainConfig`` objects
-  by identity — the exact same instances are shared, with no ``RLModelConfig``
-  or ``RLTrainConfig`` copies.
-- Every sub-config is a strongly typed, dump-able model; unknown fields,
-  batch/group-size mismatches and uncontrolled P2 sampling fail loudly at
-  construction time.
-- PD/EPD-separation fields do not exist and are rejected.
+RLConfig binds rollout batches without changing the caller's training options.
+Nested models must serialize, reject unknown fields and enforce sampling,
+grouping and scheduling constraints before starting a runtime.
 """
 
+import hashlib
 import json
+from typing import get_args
 
 import pytest
 from pydantic import ValidationError
 
-from tests.conftest import make_test_model_config, make_test_train_config
-from titaninfra.config.model import ModelConfig
-from titaninfra.config.train import TrainConfig
-from titaninfra.rl import (
-    DiagnosticsConfig,
+from tests.rl.public_config_fixtures import (
+    _DATASET_PATH,
+    _MESSAGE_FACTORY_PATH,
+    _ROLLOUT_FN_PATH,
+    _algorithm,
+    _critic,
+    _environment,
+    _gae_ppo_algorithm,
+    _generator,
+    _make_config,
+    _message_environment,
+    _model,
+    _ppo_algorithm,
+    _resources,
+    _rollout,
+    _train,
+)
+from titaninfra.config import (
+    ActorEnvironmentConfig,
+    AsyncConfig,
+    ColocatedGPUConfig,
+    CriticConfig,
+    DisjointGPUConfig,
+    EvaluationConfig,
     ExpertReplayConfig,
     FunctionEnvConfig,
-    FunctionRubricConfig,
     GRPOConfig,
-    MonarchConfig,
+    IFEnvironmentConfig,
+    IFGymConfig,
+    LoggingConfig,
+    MessageEnvironmentConfig,
+    ModelConfig,
+    PipelinedConfig,
+    PPOConfig,
+    RendererConfig,
     RLConfig,
-    RolloutConfig,
+    RLDiagnosticsConfig,
+    RLGeneratorConfig,
+    RLGymConfig,
+    RLGymEnvironmentConfig,
     RolloutTestConfig,
     ScheduleMode,
     StabilityConfig,
     SyncConfig,
+    TrainConfig,
     VLLMConfig,
     VLLMWeightConfig,
 )
 
-# Trusted import paths from the design's minimal recipe (§4.1).
-_DATASET_PATH = "titaninfra.rl.datasets.arithmetic:ArithmeticDataset.Config"
-_ROLLOUT_FN_PATH = "examples.rl.math_env:rollout"
-_REWARD_FN_PATH = "examples.rl.math_env:reward"
+
+@pytest.mark.parametrize("width", [16, 128])
+def test_rl_rejects_explicit_grain_window_on_direct_rollout_input(width):
+    data = _make_config().model_dump()
+    assert "grain_planner_window" not in data["train"]
+    assert "data_loading" not in data["train"]
+    assert RLConfig.model_validate(data).train.receives_rollouts
+    data["train"]["grain_planner_window"] = width
+    with pytest.raises(ValidationError, match="grain_planner_window"):
+        RLConfig.model_validate(data)
 
 
-def _model():
-    return make_test_model_config(name="kimi_k2_7/Kimi-VL-A3B")
+@pytest.mark.parametrize("field,value", [("use_torchtitan_npu", True), ("torchtitan_overrides", ["pkg.apply"])])
+def test_rl_rejects_trainer_only_runtime_options(field, value):
+    train = _train().model_dump(exclude_unset=True) | {field: value}
+    message = rf"train\.{field}"
+    with pytest.raises(ValidationError, match=message):
+        _make_config(train=train)
+    recipe = _make_config(train=_train(use_torchtitan_npu=False, torchtitan_overrides=[]))
+    defaults = recipe.model_dump(mode="json")
+    assert RLConfig.model_validate(defaults).model_dump(mode="json") == defaults
+    with pytest.raises(ValidationError, match=message):
+        recipe.model_copy(update={"train": {field: value}})
+    assert recipe.model_dump(mode="json") == defaults
+    defaults["train"][field] = value
+    with pytest.raises(ValidationError, match=message):
+        RLConfig.from_manifest(defaults)
 
 
-def _train(**overrides):
-    kwargs = dict(steps=2, global_batch_size=4, seq_len=2048, ckpt_interval=1, data_backend="torchtitan")
-    kwargs.update(overrides)
-    return make_test_train_config(**kwargs)
+def test_rl_rejects_ordinary_embedding_noise_before_worker_start():
+    train = _train(neftune_noise_alpha=5)
+    assert train.neftune_noise_alpha == 5
+    with pytest.raises(ValidationError, match="train.neftune_noise_alpha=None"):
+        _make_config(train=train)
+    recipe = _make_config()
+    with pytest.raises(ValidationError, match="NEFTune"):
+        recipe.model_copy(update={"train": {"neftune_noise_alpha": 5}})
+    assert recipe.train.neftune_noise_alpha is None
 
 
-def _algorithm(**overrides):
-    kwargs = dict(
-        group_size=2,
-        num_prompts_per_step=2,
-        clip_epsilon=0.2,
-        kl_coef=0.0,
-        normalize_advantage=True,
-        advantage_epsilon=1e-6,
-        loss_reduction="token_mean",
-    )
-    kwargs.update(overrides)
-    return GRPOConfig(**kwargs)
-
-
-def _environment(**overrides):
-    kwargs = dict(
-        dataset=_DATASET_PATH,
-        rollout_fn=_ROLLOUT_FN_PATH,
-        max_turns=1,
-        timeout_seconds=30,
-    )
-    kwargs.update(overrides)
-    return FunctionEnvConfig(**kwargs)
-
-
-def _rollout(**overrides):
-    kwargs = dict(
-        temperature=1,
-        top_p=1,
-        top_k=0,
-        max_prompt_tokens=1024,
-        max_response_tokens=256,
-        logprobs_mode="processed_logprobs",
-        seed=42,
-    )
-    kwargs.update(overrides)
-    return RolloutConfig(**kwargs)
-
-
-def _resources(**overrides):
-    kwargs = dict(
-        trainer_gpus=2,
-        generator_gpus=1,
-        rollout_workers=1,
-        max_concurrent_rollouts=8,
-    )
-    kwargs.update(overrides)
-    return MonarchConfig(**kwargs)
-
-
-def _generator(**overrides):
-    kwargs = dict(
-        base_url="http://127.0.0.1:18090",
-        stop_token_ids=(163586,),
-        policy_version=0,
-        expected_weight_version="default",
-        seed=42,
-    )
-    kwargs.update(overrides)
-    return VLLMConfig(**kwargs)
-
-
-def _make_config(**overrides):
-    kwargs = dict(
-        model=_model(),
-        train=_train(),
-        algorithm=_algorithm(),
-        environment=_environment(),
-        rubric=FunctionRubricConfig(fn=_REWARD_FN_PATH),
-        rollout=_rollout(),
-        resources=_resources(),
-        generator=_generator(),
-        weights=VLLMWeightConfig(backend="nccl", transfer_dtype="bfloat16"),
-        schedule=SyncConfig(),
-        stability=StabilityConfig(
-            mode="strict_native",
-            max_abs_logprob_diff=0.1,
-            max_k3_kl=0.01,
-        ),
-    )
-    kwargs.update(overrides)
-    return RLConfig(**kwargs)
-
-
+@pytest.mark.parametrize("backend", [None, "in_memory"])
+def test_rl_uses_no_loader_workers_in_recipes_and_historical_exports(backend):
+    config = _make_config()
+    assert config.train.num_workers == 0
+    with pytest.raises(ValidationError, match="num_workers=0"):
+        config.model_copy(update={"train": {"num_workers": 2}})
+    assert config.train.num_workers == 0
+    old = config.model_dump(mode="json")
+    assert not {"data_loading", "data_backend"}.intersection(old["train"])
+    old["train"].update(num_workers=1, persistent_workers=False, pin_memory=True)
+    if backend is not None:
+        old["train"]["data_backend"] = backend
+    with pytest.raises(ValidationError, match="persistent_workers"):
+        RLConfig.model_validate(old)
+    restored = RLConfig.from_manifest(old)
+    assert restored.train.num_workers == 0
+    assert restored.train.receives_rollouts and not restored.train.uses_grain
+    assert old["train"]["num_workers"] == 1
 
 
 def test_diagnostics_ulp_controls_are_typed_and_default_compatible():
-    defaults = DiagnosticsConfig()
+    defaults = RLDiagnosticsConfig()
     assert defaults.weight_ulp_sample_size == 1024
     assert defaults.logprob_ulp is False
     assert defaults.record_gae_evidence is False
 
-    enabled = DiagnosticsConfig(weight_ulp_sample_size=128, logprob_ulp=True)
+    enabled = RLDiagnosticsConfig(weight_ulp_sample_size=128, logprob_ulp=True)
     assert enabled.weight_ulp_sample_size == 128
     assert enabled.logprob_ulp is True
-    assert _make_config().diagnostics == defaults
+    assert _make_config().train.logging.rl == defaults
 
-    gae = DiagnosticsConfig(record_gae_evidence=True)
+    gae = RLDiagnosticsConfig(record_gae_evidence=True)
     assert gae.record_gae_evidence is True
     assert gae.record_rollouts is False
 
     for value in (0, -1, True, 1.5, "1024"):
         with pytest.raises(ValidationError):
-            DiagnosticsConfig(weight_ulp_sample_size=value)
+            RLDiagnosticsConfig(weight_ulp_sample_size=value)
     with pytest.raises(ValidationError):
-        DiagnosticsConfig(logprob_ulp=1)
+        RLDiagnosticsConfig(logprob_ulp=1)
     with pytest.raises(ValidationError):
-        DiagnosticsConfig(record_gae_evidence=1)
+        RLDiagnosticsConfig(record_gae_evidence=1)
 
 
 def test_rollout_test_truncation_gate_is_optional_and_bounded():
@@ -217,16 +199,43 @@ def test_grpo_loss_chunking_is_strict_and_divides_training_sequence():
         )
 
 
-def test_rl_config_reuses_shared_model_and_train_objects():
+@pytest.mark.parametrize("switch,count", [(False, 4), (True, 1), (True, 8)])
+def test_rl_uses_only_algorithm_loss_chunks(switch, count):
+    config = _make_config(algorithm=_algorithm(num_loss_chunks=8))
+    assert RLConfig.model_validate_json(config.model_dump_json()).algorithm.num_loss_chunks == 8
+    changes = {"chunked_loss": switch, "loss_num_chunks": count}
+    message = r"train\.chunked_loss.*algorithm\.num_loss_chunks"
+    with pytest.raises(ValidationError, match=message):
+        _make_config(train=_train().model_dump(exclude_unset=True) | changes, algorithm=config.algorithm)
+    with pytest.raises(ValidationError, match=message):
+        config.model_copy(update={"train": changes})
+
+    archived = config.model_dump(mode="json")
+    archived["train"].update(changes)
+    original = json.dumps(archived)
+    with pytest.raises(ValidationError, match=message):
+        RLConfig.model_validate_json(original)
+    restored = RLConfig.from_manifest(archived)
+    assert restored.train.chunked_loss is False and restored.train.loss_num_chunks == 1
+    assert restored.algorithm.num_loss_chunks == 8
+    assert json.dumps(archived) == original
+
+
+def test_rl_config_reuses_the_model_and_binds_a_separate_rollout_train_config():
     model = _model()
     train = _train()
 
     config = _make_config(model=model, train=train)
 
     assert config.model is model
-    assert config.train is train
+    assert config.train is not train
     assert type(config.model) is ModelConfig
-    assert type(config.train) is TrainConfig
+    assert isinstance(config.train, TrainConfig)
+    assert config.train.receives_rollouts and not config.train.uses_grain
+    assert train.uses_grain and not train.receives_rollouts
+    assert (train.num_workers, config.train.num_workers) == (1, 0)
+    assert train.model_fields_set == config.train.model_fields_set
+    assert "data_loading" not in config.model_dump()["train"]
 
 
 def test_algorithm_type_and_identity_preserved():
@@ -254,7 +263,7 @@ def test_all_sub_configs_can_dump():
         config.weights,
         config.schedule,
         config.stability,
-        config.diagnostics,
+        config.train.logging.rl,
     ):
         assert isinstance(sub.model_dump(), dict)
 
@@ -274,9 +283,10 @@ def test_all_sub_configs_can_dump():
         "schedule",
         "stability",
         "evaluation",
-        "diagnostics",
     ):
         assert key in resolved
+    assert "diagnostics" not in resolved and "diagnostics" not in resolved["train"]
+    assert "logging" in resolved["train"]
 
 
 def test_unknown_fields_rejected():
@@ -431,8 +441,6 @@ def test_zero_variance_warning_threshold_is_explicit_and_validated():
 
 
 def test_renderer_config_is_typed_and_persisted():
-    from titaninfra.rl import RendererConfig
-
     config = _make_config()
     assert config.renderer == RendererConfig(family="kimi_vl")
     assert config.model_dump()["renderer"] == {"family": "kimi_vl"}
@@ -443,8 +451,6 @@ def test_renderer_config_is_typed_and_persisted():
 
 
 def test_rollout_test_config_is_optional_and_validated():
-    from titaninfra.rl import RolloutTestConfig
-
     assert _make_config().rollout_test is None
     config = _make_config(
         rollout_test=RolloutTestConfig(sample_count=8, max_accuracy=0.95)
@@ -560,8 +566,6 @@ def test_rl_gym_environment_inherits_the_bounded_max_turns_contract():
     # RLGymEnvironmentConfig inherits MessageEnvironmentConfig.max_turns
     # unchanged: default 2, strict integers in [1, 8] (bool/float/str are
     # validation errors, never lax-coerced).
-    from titaninfra.rl.config import RLGymEnvironmentConfig
-
     assert RLGymEnvironmentConfig(max_context_tokens=1024).max_turns == 2
     for value in (1, 8):
         assert RLGymEnvironmentConfig(max_context_tokens=1024, max_turns=value).max_turns == value
@@ -623,7 +627,7 @@ def test_environment_dataset_kwargs_reject_bool_keys():
 
 
 # ---------------------------------------------------------------------------
-# MonarchConfig.device_ids (explicit GPU selection for the runtime)
+# GPU placement device_ids (explicit GPU selection for the runtime)
 # ---------------------------------------------------------------------------
 
 
@@ -639,21 +643,23 @@ def test_resources_device_ids_accept_numeric_strings_in_order():
     assert resources.device_ids == ("3", "1", "2")
 
 
-def test_resources_device_ids_reject_invalid_entries():
-    with pytest.raises(ValidationError):
-        _resources(device_ids=())  # empty
-    with pytest.raises(ValidationError):
-        _resources(device_ids=("1", "1"))  # duplicate
-    with pytest.raises(ValidationError):
-        _resources(device_ids=("a",))  # non-numeric
-    with pytest.raises(ValidationError):
-        _resources(device_ids=("1", 2))  # non-string
-    with pytest.raises(ValidationError):
-        _resources(device_ids="12")  # bare string, not a sequence
-    with pytest.raises(ValidationError):
-        _resources(device_ids=("1", True))  # boolean
-    with pytest.raises(ValidationError):
-        _resources(device_ids=("[1]",))  # punctuation
+@pytest.mark.parametrize(
+    "ids",
+    [
+        (),
+        ("1", "1", "2"),
+        ("1", "2", "a"),
+        ("1", "2", 3),
+        "123",
+        ("1", "2", True),
+        ("1", "2", "[3]"),
+        ("1", "2"),
+        ("1", "2", "3", "4"),
+    ],
+)
+def test_resources_device_ids_reject_invalid_entries_and_counts(ids):
+    with pytest.raises(ValidationError, match="device_ids"):
+        _resources(device_ids=ids)
 
 
 def test_full_recipe_round_trips_device_ids_and_dataset_kwargs():
@@ -670,12 +676,11 @@ def test_full_recipe_round_trips_device_ids_and_dataset_kwargs():
 
 
 # ---------------------------------------------------------------------------
-# MonarchConfig startup/shutdown budgets (bounded runtime provisioning)
+# GPU placement startup/shutdown budgets (bounded runtime provisioning)
 # ---------------------------------------------------------------------------
 
 
 def test_resources_startup_and_shutdown_timeouts_default_and_round_trip():
-    # Legacy recipes construct unchanged: both budgets are infra defaults.
     resources = _resources()
 
     assert resources.startup_timeout_seconds == 600.0
@@ -731,7 +736,7 @@ def test_sync_config_empty_step_budget_defaults_and_validation():
 def test_recipe_allows_positive_checkpoint_intervals():
     assert _make_config(train=_train(ckpt_interval=500)).train.ckpt_interval == 500
     with pytest.raises(ValueError, match="async_checkpoint='disabled'"):
-        _make_config(train=_train(async_checkpoint="async"))
+        _make_config(train=_train().model_dump(exclude_unset=True) | {"async_checkpoint": "async"})
 
 
 def test_public_run_rejects_unwired_diagnostic_modes_and_kl():
@@ -753,30 +758,37 @@ def test_generator_and_rollout_seeds_must_agree():
 
 
 # ---------------------------------------------------------------------------
-# DiagnosticsConfig (optional heavy artifacts; metrics stay always-on)
+# RLDiagnosticsConfig (optional probes and artifacts)
 # ---------------------------------------------------------------------------
 
 
 def test_diagnostics_config_defaults_and_contract():
-    from titaninfra.rl import DiagnosticsConfig
-
-    diagnostics = DiagnosticsConfig()
+    diagnostics = RLDiagnosticsConfig()
 
     assert diagnostics.record_rollouts is False
-    assert DiagnosticsConfig(record_rollouts=True).record_rollouts is True
+    assert RLDiagnosticsConfig(record_rollouts=True).record_rollouts is True
     assert diagnostics.model_dump() == {
+        "block_metrics": False,
         "record_rollouts": False,
+        "rollout_parquet": False,
+        "rollout_parquet_prompt_mode": "full",
+        "rollout_parquet_queue_size": 8,
         "weight_ulp_sample_size": 1024,
         "logprob_ulp": False,
         "record_gae_evidence": False,
-        "parity": {"mode": "off", "max_ulp": 2**30, "max_mean_abs_diff": 0.05,
-                   "abs_tolerance": 0.1, "max_exceed_fraction": 0.1},
+        "parity": {
+            "mode": "off",
+            "max_ulp": 2**30,
+            "max_mean_abs_diff": 0.05,
+            "abs_tolerance": 0.1,
+            "max_exceed_fraction": 0.1,
+        },
     }
     # lax coercion would silently turn 1 into True; the switch is strict.
     with pytest.raises(ValidationError):
-        DiagnosticsConfig(record_rollouts=1)
+        RLDiagnosticsConfig(record_rollouts=1)
     with pytest.raises(ValidationError):
-        DiagnosticsConfig(unknown=True)
+        RLDiagnosticsConfig(unknown=True)
     with pytest.raises(ValidationError):
         diagnostics.record_rollouts = True  # frozen
 
@@ -785,12 +797,10 @@ def test_diagnostics_config_defaults_and_contract():
 # EvaluationConfig (periodic fixed-sample evaluation under the frozen policy)
 # ---------------------------------------------------------------------------
 
-_EVAL_DATASET_PATH = "titaninfra.rl.datasets.arithmetic:ArithmeticDataset.Config"
+_EVAL_DATASET_PATH = _DATASET_PATH
 
 
 def test_evaluation_config_defaults_and_serializable_dump():
-    from titaninfra.rl import EvaluationConfig
-
     evaluation = EvaluationConfig(dataset=_EVAL_DATASET_PATH)
 
     assert evaluation.dataset == _EVAL_DATASET_PATH
@@ -814,8 +824,6 @@ def test_evaluation_config_defaults_and_serializable_dump():
 
 
 def test_evaluation_config_dataset_is_required_trusted_module_attr_path():
-    from titaninfra.rl import EvaluationConfig
-
     with pytest.raises(ValidationError):
         EvaluationConfig()  # dataset is required
     with pytest.raises(ValidationError):
@@ -825,19 +833,14 @@ def test_evaluation_config_dataset_is_required_trusted_module_attr_path():
     with pytest.raises(ValidationError):
         EvaluationConfig(dataset=":Config")
     with pytest.raises(ValidationError):
-        EvaluationConfig(dataset="titaninfra.rl.datasets.arithmetic:")
+        EvaluationConfig(dataset="titaninfra.config:")
     with pytest.raises(ValidationError):
-        EvaluationConfig(dataset="titaninfra.rl.datasets.arithmetic:Bad Attr")
-    # dotted module and dotted attr stay admissible (e.g. Dataset.Config).
-    evaluation = EvaluationConfig(
-        dataset="titaninfra.rl.datasets.arithmetic:ArithmeticDataset.Config"
-    )
+        EvaluationConfig(dataset="titaninfra.config:Bad Attr")
+    evaluation = EvaluationConfig(dataset="titaninfra.config:ArithmeticDatasetConfig")
     assert evaluation.dataset == _EVAL_DATASET_PATH
 
 
 def test_evaluation_config_numeric_fields_are_strict_and_bounded():
-    from titaninfra.rl import EvaluationConfig
-
     with pytest.raises(ValidationError):
         EvaluationConfig(dataset=_EVAL_DATASET_PATH, sample_count=0)
     with pytest.raises(ValidationError):
@@ -863,8 +866,6 @@ def test_evaluation_config_numeric_fields_are_strict_and_bounded():
 
 
 def test_evaluation_config_dataset_kwargs_must_be_a_json_object():
-    from titaninfra.rl import EvaluationConfig
-
     with pytest.raises(ValidationError):
         EvaluationConfig(dataset=_EVAL_DATASET_PATH, dataset_kwargs=[("split", "test")])
     with pytest.raises(ValidationError):
@@ -885,31 +886,85 @@ def test_evaluation_config_dataset_kwargs_must_be_a_json_object():
 
 
 def test_rl_config_diagnostics_default_preserves_legacy_behavior():
-    from titaninfra.rl import DiagnosticsConfig
-
     # Legacy recipes construct without either new field and resolve to the
     # always-on contract: metrics and sample identity recorded, raw rollout
     # JSONL off.
     config = _make_config()
 
     assert config.evaluation is None
-    assert config.diagnostics == DiagnosticsConfig()
-    assert config.diagnostics.record_rollouts is False
+    assert config.train.logging.rl == RLDiagnosticsConfig()
+    assert config.train.logging.rl.record_rollouts is False
     resolved = config.model_dump()
     assert resolved["evaluation"] is None
-    assert resolved["diagnostics"] == {
-        "record_rollouts": False,
-        "weight_ulp_sample_size": 1024,
-        "logprob_ulp": False,
-        "record_gae_evidence": False,
-        "parity": {"mode": "off", "max_ulp": 2**30, "max_mean_abs_diff": 0.05,
-                   "abs_tolerance": 0.1, "max_exceed_fraction": 0.1},
+    assert "diagnostics" not in resolved and "diagnostics" not in resolved["train"]
+    assert "rl" not in resolved["train"]["logging"]
+    assert RLConfig.model_validate(resolved).train.logging.rl == RLDiagnosticsConfig()
+
+    explicit = _make_config(train=_train(logging=LoggingConfig(rl=RLDiagnosticsConfig())))
+    assert explicit.model_dump()["train"]["logging"]["rl"] == config.train.logging.rl.model_dump()
+    assert RLConfig.model_validate_json(explicit.model_dump_json()).model_dump() == explicit.model_dump()
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"diagnostics": {"record_rollouts": True}},
+        {"train": {"diagnostics": {"resources": {"enabled": True}}}},
+        {"train": {"logging": {"diagnostics": {"record_rollouts": True}}}},
+        {"train": {"logging": {"rl": {"resources": {"enabled": True}}}}},
+    ],
+)
+def test_rl_rejects_legacy_and_misplaced_diagnostics_inputs(patch):
+    config = _make_config()
+    original = config.model_dump_json()
+    with pytest.raises(ValidationError, match="diagnostics|record_rollouts|resources"):
+        config.model_copy(update=patch)
+    assert config.model_dump_json() == original
+
+
+@pytest.mark.parametrize("name, value", [("enable_profiling", True), ("profile_freq", 100.0),
+                                       ("profile_with_stack", 0), ("sv_entropy_interval", 99)])
+def test_legacy_rl_rejects_active_or_mistyped_ordinary_controls(name, value):
+    fields = _make_config().model_dump(mode="json")
+    fields["diagnostics"] = {name: value}
+    with pytest.raises(ValueError, match=name):
+        RLConfig.from_manifest(fields)
+
+
+def test_signed_rl_diagnostics_can_only_be_read_from_a_historical_manifest():
+    fields = _make_config().model_dump(mode="json")
+    fields["diagnostics"] = {
+        "enable_profiling": False,
+        "profile_freq": 100,
+        "sv_entropy_interval": 100,
+        "record_rollouts": True,
+        "logprob_ulp": True,
+        "weight_ulp_sample_size": 64,
+        "block_metrics": True,
+        "resources": {"enabled": True, "vllm_scrape": True},
     }
+    # RunOutput hashes the original payload before adding its sha256 field.
+    original = json.dumps(fields, sort_keys=True).encode()
+    checksum = hashlib.sha256(original).hexdigest()
+    with pytest.raises(ValidationError, match="diagnostics"):
+        RLConfig.model_validate(fields)
+    restored = RLConfig.from_manifest(fields)
+    assert hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest() == checksum
+    logging = restored.train.logging
+    assert logging.rl == RLDiagnosticsConfig(
+        record_rollouts=True, logprob_ulp=True, weight_ulp_sample_size=64, block_metrics=True,
+    )
+    assert logging.diagnostics.resources.enabled and logging.diagnostics.resources.vllm_scrape
+    migrated = restored.model_dump(mode="json")
+    assert "diagnostics" not in migrated and "resources" not in migrated["train"]["logging"]["rl"]
+    assert RLConfig.model_validate(migrated).model_dump(mode="json") == migrated
+    assert RLConfig.from_manifest(migrated).model_dump(mode="json") == migrated
+    fields["train"]["logging"]["rl"] = {"record_rollouts": False}
+    with pytest.raises(ValueError, match="duplicate archived RL diagnostics"):
+        RLConfig.from_manifest(fields)
 
 
 def test_rl_config_resolved_dump_contains_evaluation_concrete_values():
-    from titaninfra.rl import EvaluationConfig
-
     config = _make_config(
         evaluation=EvaluationConfig(
             dataset=_EVAL_DATASET_PATH,
@@ -936,8 +991,6 @@ def test_rl_config_resolved_dump_contains_evaluation_concrete_values():
 
 
 def test_evaluation_sample_count_must_match_freeze_step_batch_contract():
-    from titaninfra.rl import EvaluationConfig
-
     # Default recipe has num_prompts_per_step=2: the default sample_count=16
     # already satisfies the freeze_step batch contract.
     config = _make_config(evaluation=EvaluationConfig(dataset=_EVAL_DATASET_PATH))
@@ -946,8 +999,6 @@ def test_evaluation_sample_count_must_match_freeze_step_batch_contract():
         _make_config(evaluation=EvaluationConfig(dataset=_EVAL_DATASET_PATH, sample_count=3))
     # The preflight rollout test keeps its own independent divisibility
     # contract; both can be configured at once.
-    from titaninfra.rl import RolloutTestConfig
-
     config = _make_config(
         rollout_test=RolloutTestConfig(sample_count=8),
         evaluation=EvaluationConfig(dataset=_EVAL_DATASET_PATH, sample_count=16),
@@ -957,7 +1008,7 @@ def test_evaluation_sample_count_must_match_freeze_step_batch_contract():
 
 
 # ---------------------------------------------------------------------------
-# MonarchConfig.max_concurrent_rollout_groups (bounded group fan-out)
+# GPU placement max_concurrent_rollout_groups (bounded group fan-out)
 # ---------------------------------------------------------------------------
 
 
@@ -1028,84 +1079,117 @@ def test_default_groups_keep_legacy_recipes_unconstrained():
     assert config.resources.max_concurrent_rollout_groups == 1
 
 
-def test_colocated_generators_default_off_and_validate_the_complete_opt_in():
-    config = _make_config()
-    assert config.resources.colocate_generators is False
-    assert config.resources.colocated_gpu_memory_utilization == 0.40
-    assert config.generator.gpu_memory_utilization == 0.85
-    assert config.generator.enable_sleep_mode is False
-    assert config.generator.sleep_level == 1
-
-    static_colocated = _make_config(
-        resources=_resources(generator_gpus=4, colocate_generators=True)
-    )
-    assert static_colocated.schedule.mode is ScheduleMode.STATIC_DISJOINT
-    assert static_colocated.generator.enable_sleep_mode is False
-
-    config = _make_config(
-        resources=_resources(generator_gpus=4, colocate_generators=True),
-        generator=_generator(enable_sleep_mode=True),
-        schedule=SyncConfig(mode=ScheduleMode.COLOCATED_SLEEP),
-    )
-    assert config.resources.colocate_generators is True
-    assert config.resources.generator_gpus == 4
-    assert config.generator.enable_sleep_mode is True
-    assert config.schedule.mode is ScheduleMode.COLOCATED_SLEEP
+@pytest.mark.parametrize("schedule", [SyncConfig(), PipelinedConfig(max_policy_age=0, overlap="dcp_save")])
+@pytest.mark.parametrize(
+    ("resources", "phase", "budgets"),
+    [
+        (_resources(), ScheduleMode.STATIC_DISJOINT, [0.85]),
+        (ColocatedGPUConfig(gpus=2), ScheduleMode.COLOCATED_SLEEP, [0.4, 0.4]),
+        (
+            ColocatedGPUConfig(
+                gpus=4, trainer_gpus=2, shared_gpu_memory_utilization=0.35, dedicated_gpu_memory_utilization=0.8
+            ),
+            ScheduleMode.COLOCATED_SLEEP,
+            [0.35, 0.35, 0.8, 0.8],
+        ),
+    ],
+)
+def test_placement_drives_physical_schedule_and_all_generator_replicas(schedule, resources, phase, budgets):
+    config = _make_config(resources=resources, schedule=schedule)
     resolved = config.model_dump(mode="json")
     assert json.loads(json.dumps(resolved)) == resolved
+    assert resolved["resources"]["placement"] == resources.placement
+    resource_type = ColocatedGPUConfig if phase is ScheduleMode.COLOCATED_SLEEP else DisjointGPUConfig
+    for recipe in (config, RLConfig.model_validate_json(config.model_dump_json())):
+        assert type(recipe.generator) is RLGeneratorConfig
+        assert type(recipe.resources) is resource_type
+        assert recipe.schedule == schedule
+        assert recipe.physical_schedule is phase
+        assert recipe.resources.generator_gpus == len(budgets)
+        for i, budget in enumerate(budgets):
+            engine = recipe.generator_for_replica(i)
+            assert type(engine) is VLLMConfig
+            assert engine.base_url == recipe.generator.base_url
+            assert engine.enable_sleep_mode is (phase is ScheduleMode.COLOCATED_SLEEP)
+            assert engine.sleep_level == 1
+            assert engine.gpu_memory_utilization == budget
 
 
-def test_schedule_config_accepts_exact_strings_but_not_unknown_modes():
-    assert SyncConfig(mode="colocated_sleep").mode is ScheduleMode.COLOCATED_SLEEP
-    assert SyncConfig().model_dump(mode="json")["mode"] == "static_disjoint"
-    with pytest.raises(ValidationError):
-        SyncConfig(mode="async")
+@pytest.mark.parametrize("mode", ["static_disjoint", "colocated_sleep", "pipelined", "async"])
+def test_sync_config_has_no_public_phase_selector(mode):
+    assert "mode" not in SyncConfig().model_dump(mode="json")
+    with pytest.raises(ValidationError, match="mode"):
+        SyncConfig(mode=mode)
 
 
-def test_colocated_sleep_schedule_validates_resources_and_native_sleep():
-    with pytest.raises(ValidationError, match="colocate_generators"):
-        _make_config(
-            generator=_generator(enable_sleep_mode=True),
-            schedule=SyncConfig(mode=ScheduleMode.COLOCATED_SLEEP),
-        )
-    with pytest.raises(ValidationError, match="enable_sleep_mode"):
-        _make_config(
-            resources=_resources(generator_gpus=4, colocate_generators=True),
-            schedule=SyncConfig(mode=ScheduleMode.COLOCATED_SLEEP),
-        )
-    with pytest.raises(ValidationError, match="generator_gpus.*trainer_gpus"):
-        _make_config(
-            resources=_resources(generator_gpus=1, colocate_generators=True),
-            generator=_generator(enable_sleep_mode=True),
-            schedule=SyncConfig(mode=ScheduleMode.COLOCATED_SLEEP),
-        )
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"gpu_memory_utilization": 0.4},
+        {"enable_sleep_mode": True},
+        {"sleep_level": 1},
+        {"sleep_preserve_parameter_names": ["visual.*"]},
+        {"sleep_mode_offload_cudagraph": False},
+    ],
+)
+def test_rl_generator_rejects_placement_controls_on_construction_edit_and_reload(override):
+    config = _make_config()
+    field = next(iter(override))
+    with pytest.raises(ValidationError, match=field):
+        _generator(**override)
+    with pytest.raises(ValidationError, match=field):
+        config.model_copy(update={"generator": override})
+    data = config.model_dump()
+    assert field not in data["generator"]
+    data["generator"].update(override)
+    with pytest.raises(ValidationError, match=field):
+        RLConfig.model_validate(data)
 
 
-@pytest.mark.parametrize("field", ["gpu_memory_utilization", "colocated_gpu_memory_utilization"])
+@pytest.mark.parametrize("schedule", [PipelinedConfig(max_policy_age=1, overlap="train"), AsyncConfig()])
+@pytest.mark.parametrize("shared", [ColocatedGPUConfig(gpus=2), ColocatedGPUConfig(gpus=4, trainer_gpus=2)])
+def test_training_overlap_requires_disjoint_cards_on_construction_edit_and_reload(schedule, shared):
+    algorithm = _algorithm(off_policy_correction="ppo_clip") if isinstance(schedule, PipelinedConfig) else _algorithm()
+    disjoint = _make_config(schedule=schedule, algorithm=algorithm)
+    assert disjoint.physical_schedule is ScheduleMode.STATIC_DISJOINT
+    restored = RLConfig.model_validate_json(disjoint.model_dump_json())
+    assert restored.schedule == schedule
+    assert restored.physical_schedule is ScheduleMode.STATIC_DISJOINT
+
+    message = "disjoint|DisjointGPUConfig"
+    with pytest.raises(ValidationError, match=message):
+        _make_config(schedule=schedule, algorithm=algorithm, resources=shared)
+    with pytest.raises(ValidationError, match=message):
+        disjoint.model_copy(update={"resources": shared})
+    with pytest.raises(ValidationError, match=message):
+        _make_config(resources=shared).model_copy(update={"schedule": schedule})
+    data = disjoint.model_dump(mode="json")
+    data["resources"] = shared.model_dump(mode="json")
+    with pytest.raises(ValidationError, match=message):
+        RLConfig.model_validate_json(json.dumps(data))
+
+
+@pytest.mark.parametrize("field", ["dedicated_gpu_memory_utilization", "shared_gpu_memory_utilization"])
 @pytest.mark.parametrize("value", [True, False, 0, -0.1, 1, 1.1, float("nan"), float("inf")])
 def test_gpu_memory_utilization_is_a_finite_fraction_below_one(field, value):
-    with pytest.raises(ValidationError):
-        if field == "gpu_memory_utilization":
-            _generator(**{field: value})
-        else:
+    with pytest.raises(ValidationError, match=field):
+        ColocatedGPUConfig(gpus=4, trainer_gpus=2, **{field: value})
+    if field == "dedicated_gpu_memory_utilization":
+        with pytest.raises(ValidationError, match=field):
             _resources(**{field: value})
 
 
 def test_native_sleep_level_excludes_scheduler_only_level_zero():
-    assert _generator(sleep_level=1).sleep_level == 1
-    assert _generator(sleep_level=2).sleep_level == 2
+    assert ColocatedGPUConfig(sleep_level=1).sleep_level == 1
+    assert ColocatedGPUConfig(sleep_level=2).sleep_level == 2
     for value in (0, 3, True, "2"):
-        with pytest.raises(ValidationError):
-            _generator(sleep_level=value)
+        with pytest.raises(ValidationError, match="sleep_level"):
+            ColocatedGPUConfig(sleep_level=value)
 
 
 def test_colocated_partial_weight_publish_requires_level_one_restore():
-    with pytest.raises(ValidationError, match="sleep_level=1"):
-        _make_config(
-            resources=_resources(generator_gpus=4, colocate_generators=True),
-            generator=_generator(enable_sleep_mode=True, sleep_level=2),
-            schedule=SyncConfig(mode=ScheduleMode.COLOCATED_SLEEP),
-        )
+    with pytest.raises(ValidationError, match="sleep_level"):
+        _make_config(resources=ColocatedGPUConfig(gpus=4, trainer_gpus=2, sleep_level=2))
 
 
 def test_vllm_scheduler_and_kernel_controls_are_explicit_and_serializable():
@@ -1115,7 +1199,7 @@ def test_vllm_scheduler_and_kernel_controls_are_explicit_and_serializable():
     assert defaults.enforce_eager is True
     assert defaults.async_scheduling is False
     assert defaults.enable_prefix_caching is False
-    assert defaults.sleep_mode_offload_cudagraph is False
+    assert ColocatedGPUConfig().sleep_mode_offload_cudagraph is False
 
     generator = _generator(
         max_num_seqs=32,
@@ -1135,17 +1219,14 @@ def test_vllm_scheduler_and_kernel_controls_are_explicit_and_serializable():
 
 def test_cudagraph_sleep_offload_requires_sleep_and_cuda_graphs():
     with pytest.raises(ValidationError, match="sleep_mode_offload_cudagraph"):
-        _generator(sleep_mode_offload_cudagraph=True)
+        _resources(sleep_mode_offload_cudagraph=True)
+    resources = ColocatedGPUConfig(gpus=2, sleep_mode_offload_cudagraph=True)
     with pytest.raises(ValidationError, match="sleep_mode_offload_cudagraph"):
-        _generator(enable_sleep_mode=True, sleep_mode_offload_cudagraph=True)
+        _make_config(resources=resources)
 
-    generator = _generator(
-        enable_sleep_mode=True,
-        enforce_eager=False,
-        sleep_mode_offload_cudagraph=True,
-    )
-    assert generator.sleep_mode_offload_cudagraph is True
-    assert "sleep_mode_offload_cudagraph" in generator.model_dump(mode="json")
+    config = _make_config(resources=resources, generator=_generator(enforce_eager=False))
+    assert config.generator_for_replica().sleep_mode_offload_cudagraph is True
+    assert config.model_dump(mode="json")["resources"]["sleep_mode_offload_cudagraph"] is True
 
 
 @pytest.mark.parametrize("field", ["max_num_seqs", "max_num_batched_tokens"])
@@ -1180,21 +1261,6 @@ def test_vllm_token_budget_must_cover_effective_sequence_slots():
 # ---------------------------------------------------------------------------
 # MessageEnvironmentConfig (typed bounded N-turn message environment recipe)
 # ---------------------------------------------------------------------------
-
-_MESSAGE_FACTORY_PATH = "examples.rl.message_math_env:make_environment"
-
-
-def _message_environment(**overrides):
-    from titaninfra.rl import MessageEnvironmentConfig
-
-    kwargs = dict(
-        dataset=_DATASET_PATH,
-        factory=_MESSAGE_FACTORY_PATH,
-        max_context_tokens=1536,
-        timeout_seconds=30,
-    )
-    kwargs.update(overrides)
-    return MessageEnvironmentConfig(**kwargs)
 
 
 def test_message_environment_config_fields_defaults_and_strict_context_budget():
@@ -1268,8 +1334,6 @@ def test_message_environment_rejects_an_explicit_rollout_fn():
 
 
 def test_message_environment_union_discriminates_dict_payloads():
-    from titaninfra.rl import MessageEnvironmentConfig
-
     message_config = _make_config(
         environment={
             "dataset": _DATASET_PATH,
@@ -1380,12 +1444,6 @@ def test_message_environment_accepts_r3_expert_replay_on_the_sync_schedule():
 
 
 def test_rlgym_if_and_actor_environments_accept_r3_expert_replay():
-    from titaninfra.rl.config import (
-        ActorEnvironmentConfig,
-        RLGymEnvironmentConfig,
-    )
-    from titaninfra.rl.gym import RLGymConfig
-
     algorithm = _algorithm(expert_replay=ExpertReplayConfig(enabled=True))
     generator = _generator(enable_prefix_caching=True)
 
@@ -1422,8 +1480,6 @@ def test_rlgym_if_and_actor_environments_accept_r3_expert_replay():
 
 
 def test_message_environment_r3_accepts_pipelined_schedule():
-    from titaninfra.rl import PipelinedConfig
-
     config = _make_config(
         environment=_message_environment(),
         algorithm=_algorithm(expert_replay=ExpertReplayConfig(enabled=True)),
@@ -1433,16 +1489,17 @@ def test_message_environment_r3_accepts_pipelined_schedule():
     assert config.algorithm.expert_replay.enabled
 
 
-def test_pipelined_config_is_a_public_lazy_export():
-    # The on-policy pipeline schedule marker is part of the public recipe
-    # surface: importable from the package root with lazy loading, listed in
-    # __all__ and dir(), and identical to the config-module class.
-    import titaninfra.rl as rl_package
-    from titaninfra.rl.config import PipelinedConfig
-
-    assert "PipelinedConfig" in rl_package.__all__
-    assert "PipelinedConfig" in dir(rl_package)
-    assert rl_package.PipelinedConfig is PipelinedConfig
+@pytest.mark.parametrize(
+    ("owner", "field", "config_type"),
+    [
+        (RLConfig, "schedule", PipelinedConfig),
+        (RLConfig, "algorithm", PPOConfig),
+        (RLConfig, "environment", IFEnvironmentConfig),
+        (PPOConfig, "critic", CriticConfig),
+    ],
+)
+def test_public_config_is_a_member_of_the_declared_union(owner, field, config_type):
+    assert config_type in get_args(owner.model_fields[field].annotation)
 
 
 # ---------------------------------------------------------------------------
@@ -1450,34 +1507,7 @@ def test_pipelined_config_is_a_public_lazy_export():
 # ---------------------------------------------------------------------------
 
 
-def _ppo_algorithm(**overrides):
-    from titaninfra.rl import PPOConfig
-
-    kwargs = dict(
-        group_size=2,
-        num_prompts_per_step=2,
-        clip_epsilon=0.2,
-        kl_coef=0.0,
-        normalize_advantage=True,
-        advantage_epsilon=1e-6,
-        loss_reduction="token_mean",
-    )
-    kwargs.update(overrides)
-    return PPOConfig(**kwargs)
-
-
-def test_ppo_config_is_a_public_lazy_export():
-    import titaninfra.rl as rl_package
-    from titaninfra.rl.config import PPOConfig
-
-    assert "PPOConfig" in rl_package.__all__
-    assert "PPOConfig" in dir(rl_package)
-    assert rl_package.PPOConfig is PPOConfig
-
-
 def test_rl_config_accepts_ppo_and_preserves_identity():
-    from titaninfra.rl import PPOConfig
-
     algorithm = _ppo_algorithm(expert_replay=ExpertReplayConfig(enabled=False))
 
     config = _make_config(algorithm=algorithm)
@@ -1505,8 +1535,6 @@ def test_rl_config_admits_ppo_group_size_one():
 
 
 def test_algorithm_union_round_trips_both_arms():
-    from titaninfra.rl import PPOConfig
-
     ppo_config = _make_config(algorithm=_ppo_algorithm())
     restored = RLConfig.model_validate(ppo_config.model_dump())
     assert type(restored.algorithm) is PPOConfig
@@ -1519,8 +1547,6 @@ def test_algorithm_union_round_trips_both_arms():
 
 
 def test_algorithm_union_discriminates_dict_payloads_by_name():
-    from titaninfra.rl import PPOConfig
-
     ppo_payload = _make_config(algorithm=_ppo_algorithm().model_dump())
     assert type(ppo_payload.algorithm) is PPOConfig
 
@@ -1537,17 +1563,12 @@ def test_algorithm_union_discriminates_dict_payloads_by_name():
 
 
 def _if_environment(**overrides):
-    from titaninfra.rl.config import IFEnvironmentConfig
-    from titaninfra.rl.gym import IFGymConfig
-
     kwargs = dict(gym=IFGymConfig(size=2), max_context_tokens=1536, timeout_seconds=30)
     kwargs.update(overrides)
     return IFEnvironmentConfig(**kwargs)
 
 
 def test_if_environment_config_derives_turns_and_serializes_one_dataset_kwargs_source():
-    from titaninfra.rl.gym import IFGymConfig
-
     single = _if_environment()
     assert single.max_turns == 1
     assert single.dataset == "titaninfra.rl.gym:if_gym_dataset"
@@ -1578,8 +1599,6 @@ def test_if_environment_config_rejects_conflicting_explicit_fields():
 
 
 def test_if_environment_config_round_trips_through_rlconfig_union():
-    from titaninfra.rl.config import IFEnvironmentConfig
-
     config = _make_config(environment=_if_environment())
     assert type(config.environment) is IFEnvironmentConfig
     assert config.environment.gym.size == config.algorithm.num_prompts_per_step
@@ -1592,27 +1611,13 @@ def test_if_environment_config_round_trips_through_rlconfig_union():
 
 
 def test_if_environment_gym_size_must_equal_prompts_per_step():
-    from titaninfra.rl.gym import IFGymConfig
-
     with pytest.raises(ValueError, match="gym.size"):
         _make_config(environment=_if_environment(gym=IFGymConfig(size=3)))
     config = _make_config(environment=_if_environment(gym=IFGymConfig(size=2)))
     assert config.environment.gym.size == 2
 
 
-def test_if_environment_config_is_a_public_lazy_export():
-    import titaninfra.rl as rl_package
-    from titaninfra.rl.config import IFEnvironmentConfig
-
-    assert "IFEnvironmentConfig" in rl_package.__all__
-    assert "IFEnvironmentConfig" in dir(rl_package)
-    assert rl_package.IFEnvironmentConfig is IFEnvironmentConfig
-
-
 def test_actor_environment_accepts_if_paths():
-    from titaninfra.rl import ActorEnvironmentConfig
-    from titaninfra.rl.gym import IFGymConfig
-
     config = ActorEnvironmentConfig(
         dataset="titaninfra.rl.gym:if_gym_dataset",
         factory="titaninfra.rl.gym:make_if_environment",
@@ -1634,8 +1639,6 @@ _IF_FACTORY = "titaninfra.rl.gym:make_if_environment"
 
 
 def _if_multi_payload(**overrides):
-    from titaninfra.rl.gym import IFGymConfig
-
     payload = {
         "dataset": _IF_DATASET,
         "factory": _IF_FACTORY,
@@ -1648,8 +1651,6 @@ def _if_multi_payload(**overrides):
 
 
 def test_plain_message_payload_with_if_paths_must_satisfy_the_derived_invariants():
-    from titaninfra.rl import MessageEnvironmentConfig
-
     # A hand-written dict without ``gym`` falls through to the plain message
     # arm; with canonical kwargs, matching max_turns and size == num_prompts
     # the invariants hold and the payload is accepted (not a bypass).
@@ -1670,8 +1671,6 @@ def test_plain_message_payload_with_if_paths_must_satisfy_the_derived_invariants
     with pytest.raises(ValueError, match="max_turns"):
         _make_config(environment=_if_multi_payload(max_turns=2))
     # gym.size != algorithm.num_prompts_per_step (default recipe has 2).
-    from titaninfra.rl.gym import IFGymConfig
-
     with pytest.raises(ValueError, match="gym.size"):
         _make_config(
             environment=_if_multi_payload(
@@ -1695,8 +1694,6 @@ def test_if_environment_payload_without_gym_derives_default_gym_and_fails_at_roo
 
 
 def test_actor_payload_with_if_paths_keeps_the_same_invariants():
-    from titaninfra.rl import ActorEnvironmentConfig
-
     config = _make_config(environment=_if_multi_payload(workers=2))
     assert type(config.environment) is ActorEnvironmentConfig
     assert config.environment.max_turns == 3
@@ -1708,11 +1705,9 @@ def test_actor_payload_with_if_paths_keeps_the_same_invariants():
 
 
 def test_if_factory_path_alone_also_triggers_the_invariants():
-    from titaninfra.rl.gym import IFGymConfig
-
     # dataset is a different trusted path but the factory is the IF factory:
     # the IF invariants still apply (the factory produces IF environments).
-    payload = _if_multi_payload(dataset="titaninfra.rl.datasets.arithmetic:ArithmeticDataset.Config")
+    payload = _if_multi_payload(dataset=_DATASET_PATH)
     config = _make_config(environment=payload)
     assert config.environment.factory == _IF_FACTORY
     with pytest.raises(ValueError, match="max_turns"):
@@ -1729,8 +1724,6 @@ _RL_GYM_FACTORY = "titaninfra.rl.gym:make_rl_gym_environment"
 
 
 def _rl_gym_payload(**overrides):
-    from titaninfra.rl.gym import RLGymConfig
-
     # The explicit non-default kwargs conflict with the default gym the typed
     # arm would derive, so this hand-written dict resolves to the plain
     # message arm — the union-fallback shape the root invariants must cover.
@@ -1747,8 +1740,6 @@ def _rl_gym_payload(**overrides):
 
 
 def test_plain_message_payload_with_rlgym_paths_must_satisfy_the_derived_invariants():
-    from titaninfra.rl import MessageEnvironmentConfig
-
     # Canonical kwargs with size == num_prompts_per_step satisfy the
     # invariants on the plain message arm (not a bypass): the RLGym default
     # two-turn budget is untouched.
@@ -1767,8 +1758,6 @@ def test_plain_message_payload_with_rlgym_paths_must_satisfy_the_derived_invaria
     with pytest.raises(ValueError, match="dataset_kwargs"):
         _make_config(environment=_rl_gym_payload(dataset_kwargs={"size": 2, "gsm8k": {}}))
     # gym.size != algorithm.num_prompts_per_step (default recipe has 2).
-    from titaninfra.rl.gym import RLGymConfig
-
     with pytest.raises(ValueError, match="gym.size"):
         _make_config(
             environment=_rl_gym_payload(
@@ -1778,8 +1767,6 @@ def test_plain_message_payload_with_rlgym_paths_must_satisfy_the_derived_invaria
 
 
 def test_rlgym_environment_payload_without_gym_derives_the_default_gym():
-    from titaninfra.rl.config import RLGymEnvironmentConfig
-
     # An RLGym-arm dict without ``gym`` derives the default gym (size 2),
     # which matches the default recipe's num_prompts_per_step.
     config = _make_config(
@@ -1808,8 +1795,6 @@ def test_rlgym_environment_payload_without_gym_derives_the_default_gym():
 
 
 def test_actor_payload_with_rlgym_paths_keeps_the_same_invariants():
-    from titaninfra.rl import ActorEnvironmentConfig
-
     config = _make_config(environment=_rl_gym_payload(workers=2))
     assert type(config.environment) is ActorEnvironmentConfig
     assert config.environment.workers == 2
@@ -1817,8 +1802,6 @@ def test_actor_payload_with_rlgym_paths_keeps_the_same_invariants():
 
     with pytest.raises(ValueError, match="dataset_kwargs"):
         _make_config(environment=_rl_gym_payload(workers=2, dataset_kwargs={}))
-    from titaninfra.rl.gym import RLGymConfig
-
     with pytest.raises(ValueError, match="gym.size"):
         _make_config(
             environment=_rl_gym_payload(
@@ -1829,12 +1812,10 @@ def test_actor_payload_with_rlgym_paths_keeps_the_same_invariants():
 
 
 def test_rlgym_factory_path_alone_also_triggers_the_invariants():
-    from titaninfra.rl.gym import RLGymConfig
-
     # dataset is a different trusted path but the factory is the RLGym
     # factory: the RLGym invariants still apply (the factory produces the
     # gym message environments).
-    payload = _rl_gym_payload(dataset="titaninfra.rl.datasets.arithmetic:ArithmeticDataset.Config")
+    payload = _rl_gym_payload(dataset=_DATASET_PATH)
     config = _make_config(environment=payload)
     assert config.environment.factory == _RL_GYM_FACTORY
     with pytest.raises(ValueError, match="gym.size"):
@@ -1848,8 +1829,6 @@ def test_rlgym_factory_path_alone_also_triggers_the_invariants():
 
 
 def test_legacy_rlgym_paths_normalize_before_the_root_invariants_fire():
-    from titaninfra.rl.gym import RLGymConfig
-
     # Legacy trusted paths normalize to the canonical gym home first; the
     # root invariants then fire exactly as for the canonical paths.
     config = _make_config(
@@ -1875,8 +1854,6 @@ def test_rlgym_payload_with_conflicting_gym_and_dataset_kwargs_never_validates()
     # ``dataset_kwargs`` is rejected by the typed arm's derivation, and the
     # ``gym`` key is extra-forbidden on every other arm: no union fallback
     # can silently select a second task configuration.
-    from titaninfra.rl.gym import RLGymConfig
-
     with pytest.raises(ValidationError, match="dataset_kwargs"):
         _make_config(
             environment=_rl_gym_payload(
@@ -1889,29 +1866,6 @@ def test_rlgym_payload_with_conflicting_gym_and_dataset_kwargs_never_validates()
 # ---------------------------------------------------------------------------
 # CriticConfig (typed actor-critic arm: GAE + shared value head, Task 1)
 # ---------------------------------------------------------------------------
-
-
-def _critic(**overrides):
-    from titaninfra.rl import CriticConfig
-
-    kwargs = dict(gae_gamma=0.99, gae_lambda=0.95, value_coef=0.5)
-    kwargs.update(overrides)
-    return CriticConfig(**kwargs)
-
-
-def _gae_ppo_algorithm(**overrides):
-    kwargs = dict(advantage_estimator="gae", critic=_critic())
-    kwargs.update(overrides)
-    return _ppo_algorithm(**kwargs)
-
-
-def test_critic_config_is_a_public_lazy_export():
-    import titaninfra.rl as rl_package
-    from titaninfra.rl.config import CriticConfig
-
-    assert "CriticConfig" in rl_package.__all__
-    assert "CriticConfig" in dir(rl_package)
-    assert rl_package.CriticConfig is CriticConfig
 
 
 def test_critic_config_defaults_and_dump_round_trip():
@@ -1935,8 +1889,6 @@ def test_critic_config_defaults_and_dump_round_trip():
         "lr_multiplier": None,
     }
     assert json.loads(json.dumps(dumped)) == dumped
-
-    from titaninfra.rl import CriticConfig
 
     assert CriticConfig.model_validate(dumped) == critic
     configured = _critic(value_clip_eps=0.2, lr_multiplier=0.1)
@@ -1980,8 +1932,6 @@ def test_critic_config_pins_value_loss_reduction_and_head_init():
 
 
 def test_critic_config_is_frozen_and_forbids_extras():
-    from titaninfra.rl import CriticConfig
-
     with pytest.raises(ValidationError):
         _critic(unknown=True)
     # No pipeline/R3-style switches hide on the critic arm.
@@ -2021,8 +1971,6 @@ def test_ppo_default_arm_stays_critic_free_batch_mean():
     dumped = algorithm.model_dump()
     assert dumped["critic"] is None
     assert dumped["advantage_estimator"] == "batch_mean"
-    from titaninfra.rl import PPOConfig
-
     assert PPOConfig.model_validate(dumped) == algorithm
 
 
@@ -2034,8 +1982,6 @@ def test_grpo_arm_carries_no_critic_fields():
 
 
 def test_rl_config_admits_a_sync_critic_recipe_and_preserves_identity():
-    from titaninfra.rl import PPOConfig
-
     algorithm = _gae_ppo_algorithm(expert_replay=ExpertReplayConfig(enabled=False))
     config = _make_config(algorithm=algorithm)
 
@@ -2061,8 +2007,6 @@ def test_rl_config_admits_a_sync_critic_recipe_and_preserves_identity():
 
 
 def test_critic_rejects_the_pipelined_schedule():
-    from titaninfra.rl import PipelinedConfig
-
     with pytest.raises(ValueError, match="critic.*pipelined|pipelined.*critic"):
         _make_config(
             algorithm=_gae_ppo_algorithm(),
@@ -2078,8 +2022,6 @@ def test_critic_rejects_the_pipelined_schedule():
 
 
 def test_critic_accepts_r3_expert_replay_on_the_sync_schedule():
-    from titaninfra.rl import ExpertReplayConfig
-
     # Task 5: the combined engine proves the value pre-pass consumes the
     # identical replay input/state as training, so the root gate opens.
     config = _make_config(
@@ -2098,8 +2040,6 @@ def test_critic_accepts_r3_expert_replay_on_the_sync_schedule():
 
 
 def test_critic_r3_keeps_the_pipelined_and_parallelism_rejections():
-    from titaninfra.rl import ExpertReplayConfig, PipelinedConfig
-
     replay = ExpertReplayConfig(enabled=True)
     with pytest.raises(ValueError, match="actor-critic PPO.*pipelined"):
         _make_config(

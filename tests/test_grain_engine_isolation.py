@@ -39,19 +39,19 @@ def audit(event, args):
         raise AssertionError(args[0])
 
 sys.addaudithook(audit)
-from titaninfra import StreamConfig
+from titaninfra.config import StreamConfig
 from titaninfra.engine import grain, pretrain
-from tests.conftest import make_test_train_config
+from tests.conftest import make_test_model_config, make_test_train_config
 
 root = Path(sys.argv[1])
 train = root / "train.jsonl"
 train.write_text('{"text":"one two three four five six seven eight nine ten"}\n' * 2)
 val = root / "val.jsonl"
 val.write_text('{"messages":[{"role":"assistant","content":"hello"}]}\n')
-config = make_test_train_config(data_backend="grain", steps=2, local_batch_size=1, global_batch_size=1,
-    seq_len=64, num_workers=0, warmup_steps=1, eval_steps=1,
+config = make_test_train_config(data_loading="streaming", steps=2, local_batch_size=1, global_batch_size=1,
+    seq_len=64, num_workers=0, scheduler={"warmup_steps": 1}, eval_steps=1,
     val_streams=[StreamConfig(local=str(val), data_type="messages")])
-model = NS(family="qwen3", attn_backend="flex", tp=1, pp=1, cp=1, ep=1, needs_packing=True)
+model = make_test_model_config(name="qwen3/0.6B", attn_mask_type="block_causal")
 dl, validator = grain.loaders([StreamConfig(local=str(train), add_bos_eos=False)], config, model,
     NS(layers=[], vocab_size=152064), "tests/fixtures/tokenizers/qwen3")
 assert dl.steps == 2 and validator.dataloader.weighted
@@ -69,7 +69,7 @@ def test_qwen_full_sample_budget(tmp_path):
     from contextlib import closing
     from pathlib import Path
 
-    from titaninfra.config.data import StreamConfig
+    from titaninfra.config import StreamConfig
     from titaninfra.data.grain_documents import process_window
     from titaninfra.data.grain_loader import GrainLoader
     from titaninfra.data.grain_sources import RawRow

@@ -18,6 +18,36 @@ _W13 = "layers.6.feed_forward.routed_experts.w13.weight"
 _W2 = "layers.6.feed_forward.routed_experts.w2.weight"
 
 
+def test_ep8_mixed_buckets_keep_exact_inventory_and_physical_layer_order():
+    inventory = backend._language_inventory()
+    names = sorted(k for k, (_, role) in inventory.items() if role in (backend._NATIVE_DENSE, backend._NATIVE_EXPERT))
+    buckets = backend._mixed_layer_buckets(names, ep=8)
+    assert len(buckets) == 24
+    assert [bucket.name for bucket in buckets] == sorted(f"layers.{i}" for i in range(24))
+    assert [name for bucket in buckets for name in bucket.patterns] == names
+    for bucket in buckets:
+        assert all(name.startswith(bucket.name + ".") for name in bucket.patterns)
+        assert sum(inventory[name][1] == backend._NATIVE_EXPERT for name in bucket.patterns) == 2
+    assert backend._mixed_layer_buckets([_W2, _DENSE, _W13], ep=8)[0].patterns == (_W2, _DENSE, _W13)
+
+
+@pytest.mark.parametrize("names", [[], [_DENSE, _DENSE], ["layers.6.*"], ["layers.6.feed_forward.router.gate.weight"]])
+def test_mixed_buckets_reject_aliases_wildcards_and_adamw(names):
+    with pytest.raises(ValueError, match="Mini DistMuon"):
+        backend._mixed_layer_buckets(names, ep=8)
+
+
+def test_mixed_buckets_require_separate_ep4_validation():
+    with pytest.raises(ValueError, match="EP8"):
+        backend._mixed_layer_buckets([_DENSE, _W13], ep=4)
+
+
+def test_foreach_is_separate_from_mixed_buckets_and_ep4():
+    for options in ({"ep": 4}, {"ep": 8, "bucket_configs": backend._mixed_layer_buckets([_DENSE, _W13], ep=8)}):
+        with pytest.raises(ValueError, match="original Mini EP8 buckets"):
+            backend._ForeachInkling2DistMuon([], lr=0.001, **options)
+
+
 @pytest.mark.parametrize(
     ("fqn", "local_shape", "expected_compute"),
     [

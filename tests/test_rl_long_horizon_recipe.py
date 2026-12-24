@@ -7,7 +7,7 @@ def test_recipe(tmp_path):
         dataset,
         make_kimi_long_horizon_agent_config,
     )
-    from titaninfra.rl.config import GRPOConfig, MessageEnvironmentConfig, SyncConfig
+    from titaninfra.config import GRPOConfig, MessageEnvironmentConfig, SyncConfig
 
     cfg = make_kimi_long_horizon_agent_config(dump_folder=str(tmp_path), ckpt_subdir="checkpoints")
     assert isinstance(cfg.environment, MessageEnvironmentConfig)

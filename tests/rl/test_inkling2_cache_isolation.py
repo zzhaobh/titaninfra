@@ -9,12 +9,10 @@ from pydantic import ValidationError
 
 from examples.rl.inkling2_mini_grpo import build_config
 from examples.rl.kimi_math import make_kimi_math_config
-from titaninfra.rl import RLConfig
+from titaninfra.config import ExpertReplayConfig, RLConfig, VLLMConfig
 from titaninfra.rl.backends.vllm.client import VLLMGenerateClient
-from titaninfra.rl.backends.vllm.config import VLLMConfig
 from titaninfra.rl.backends.vllm.errors import VLLMResponseError
 from titaninfra.rl.backends.vllm.http import HttpResponse
-from titaninfra.rl.expert_replay import ExpertReplayConfig
 from titaninfra.rl.runtime import monarch
 
 _FIELD = "inkling2_r3_cache_isolation"

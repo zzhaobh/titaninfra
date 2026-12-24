@@ -92,9 +92,23 @@ class QKClipMetricsPlugin:
     def __init__(self, optimizer: Any) -> None:
         self._optimizer = optimizer
 
+    def bind(self, processor: Any) -> None:
+        """Forward the trainer's actual scalar decision to the next optimizer hook."""
+        state = getattr(self._optimizer, "_qk_clip_state", None)
+        should_log = getattr(processor, "should_log", None)
+        if state is None or not callable(should_log):
+            return
+
+        def request_count(step):
+            due = should_log(step)
+            state["requested"] = due
+            return due
+
+        processor.should_log = request_count
+
     def collect(self, step: int, trainer: Any) -> dict[str, Any]:  # noqa: ARG002
         state = getattr(self._optimizer, "_qk_clip_state", None)
-        if state is None:
+        if state is None or state["n_clipped"] is None:
             return {}
         return {"optimizer/qk_clip_heads_clipped": state["n_clipped"]}
 

@@ -62,31 +62,35 @@ def test_build_param_lr_map_skips_frozen():
 
 
 class TestLayerLrOverrides:
-    def _cfg(self, **kw):
-        return make_test_train_config(lr=2e-6, seq_len=4096, global_batch_size=8, **kw)
+    def _cfg(self, *, optimizer=None, **kw):
+        return make_test_train_config(
+            optimizer={"lr": 2e-6, **(optimizer or {})}, seq_len=4096, global_batch_size=8, **kw
+        )
 
     def test_multiplier_stored_as_given(self):
         """Verify multiplier stored as given."""
-        cfg = self._cfg(layer_lr_overrides={"router": 0.1, "embed": 0.01})
-        assert cfg.layer_lr_overrides["router"] == 0.1
-        assert cfg.layer_lr_overrides["embed"] == 0.01
+        cfg = self._cfg(optimizer={"layer_lr_overrides": {"router": 0.1, "embed": 0.01}})
+        assert cfg.optimizer.layer_lr_overrides["router"] == 0.1
+        assert cfg.optimizer.layer_lr_overrides["embed"] == 0.01
 
     def test_none_by_default(self):
         """Verify none by default."""
         cfg = self._cfg()
-        assert cfg.layer_lr_overrides is None
+        assert cfg.optimizer.layer_lr_overrides is None
 
     def test_zero_multiplier_allowed(self):
         """Verify zero multiplier allowed."""
-        cfg = self._cfg(layer_lr_overrides={"router": 0.0})
-        assert cfg.layer_lr_overrides["router"] == 0.0
+        cfg = self._cfg(optimizer={"layer_lr_overrides": {"router": 0.0}})
+        assert cfg.optimizer.layer_lr_overrides["router"] == 0.0
 
 
 # ── TrainConfig: freeze_params ───────────────────────────────────────────────
 
 class TestFreezeParams:
-    def _cfg(self, **kw):
-        return make_test_train_config(lr=2e-6, seq_len=4096, global_batch_size=8, **kw)
+    def _cfg(self, *, optimizer=None, **kw):
+        return make_test_train_config(
+            optimizer={"lr": 2e-6, **(optimizer or {})}, seq_len=4096, global_batch_size=8, **kw
+        )
 
     def test_single_pattern(self):
         """Verify single pattern."""
@@ -108,7 +112,7 @@ class TestFreezeParams:
         """Verify independent of layer lr overrides."""
         cfg = self._cfg(
             freeze_params=["router"],
-            layer_lr_overrides={"embed": 0.01},
+            optimizer={"layer_lr_overrides": {"embed": 0.01}},
         )
         assert cfg.freeze_params == ["router"]
-        assert cfg.layer_lr_overrides["embed"] == 0.01
+        assert cfg.optimizer.layer_lr_overrides["embed"] == 0.01

@@ -2,9 +2,39 @@
 
 [简体中文](../zh-CN/data.md) · [README](../../README.md) · [Message system specification](message-system.md)
 
-Both input paths use TorchTitan for training. For the [Kimi-VL tutorial](training.md), set `TrainConfig.data_backend="in_memory"`. Each rank tokenizes and packs the input in host memory before sampling rows. Size the dataset for the combined memory of all local ranks. Older configurations using `"torchtitan"` select this same path. In this mode `proportion` and `choose` are relative sampling weights and require explicit `steps`. Use `repeat` to derive the horizon from packed rows.
+## Choose how to load training data
 
-The default `"grain"` schedules indexed records by token budget on [supported training layouts](training.md#grain-dcp). The record tools below can also inspect Kimi-VL inputs independently. Converting a dataset to RecordV1 does not enable Grain training for a new model.
+For pretraining, CPT and SFT, set `TrainConfig.data_loading` in `titaninfra.config`.
+Both loaders use TorchTitan. Select one mixing mode across all training streams.
+
+| Setting | What each process loads | Budget |
+|---|---|---|
+| `data_loading="streaming"` (default) | Grain reads indexed records in windows. The defaults are `num_workers=1` per rank and `prefetch_depth=2`. Set `num_workers=0` for inline loading. | `choose` counts admitted records. Omit `steps` for finite `choose` or `repeat`. Grain derives updates after packing. |
+| `data_loading="full_preload"` | Every process reads, tokenizes and packs all sources in host RAM before selecting its DP rows. Budget for all local ranks. Omit `num_workers` or set it to zero. Omit prefetch settings. | `choose` weights packed-row draws and requires explicit `steps`. Omit `steps` for `repeat`. |
+| [RL](rl.md) | Omit `train.data_loading`. Rollouts supply batches directly. Neither ordinary loader nor its workers start. | `environment.dataset` and `dataset_kwargs` select tasks. `dataset_mode` controls prompt traversal. |
+
+For example, with `choose=7` and `choose=3` on two streams, streaming selects
+seven and three admitted records before packing. Full preload draws packed
+rows with probabilities 0.7 and 0.3 over the requested updates. With either
+loader, supply `steps` for `proportion` or when all streams omit a quota.
+Check the [streaming budget](#choose-a-budget-for-your-data) or follow the
+[Kimi-VL full preload example](training.md).
+
+For `full_preload` training, `repeat` sets a sampling budget. The loader rounds
+up to a full optimizer step, including all accumulation groups and pipeline
+microbatches. For example, a budget of three packed rows with two rows per
+update yields two updates. The sampler draws a fourth row and can reuse a
+row from the next pass. Validation does not add a training step.
+
+For streaming, use an indexable source on a [supported layout](training.md#grain-dcp).
+Grain can index local files or read a complete RecordV1 bundle. The tools below can
+also check Kimi-VL inputs independently of full-model training.
+
+**Resume with the same input path.** Streaming restores the committed Grain
+plan and cursor. Full preload reconstructs packed pools and replays draws.
+Keep sources, tokenizer and seeds fixed. With full preload, also keep the batch
+and mesh fixed. RL resumes from the committed task cursor. For older exports,
+[verify the archive before migration](training-settings.md#read-an-old-manifest).
 
 ## End-to-end flow
 
@@ -26,7 +56,7 @@ python -m titaninfra.data.grain_cli inspect "$out/chat.parquet" --baseline "$src
 For [Kimi-VL-A3B (16B MoE)](kimi-vl-5d.md), start with two small training files. Use a `text` column for pretraining and a `messages` column for SFT. The AIME fixture above checks record structure only. Its reasoning blocks require a different encoder. For this example use plain user and assistant text as shown below.
 
 ```python
-from titaninfra import StreamConfig
+from titaninfra.config import StreamConfig
 
 # For CPT, change both proportions together and set an explicit step count.
 text = StreamConfig(
@@ -118,7 +148,7 @@ A complete tool-loop record therefore looks like:
 
 ### Loss weights and history
 
-For `in_memory` training, keep the assistant weight at 1 for a supervised reply or 0 to mask it. The ordinary cross-entropy path reads shifted labels. Masked positions use `-100`. The loader rejects any remaining label whose effective weight differs from 1. Stream sampling probabilities such as 0.7 and 0.3 are independent of these token weights.
+For `full_preload` training, keep the assistant weight at 1 for a supervised reply or 0 to mask it. The ordinary cross-entropy path reads shifted labels. Masked positions use `-100`. The loader rejects any remaining label whose effective weight differs from 1. Stream sampling probabilities such as 0.7 and 0.3 are independent of these token weights.
 
 The encoder applies the selected policy before packing.
 
@@ -151,14 +181,18 @@ other families warn and ignore it. Direct `tokenize_sample` calls also accept
 `train_on_inputs=True`, which gives every message weight 1; `StreamConfig` does
 not expose that switch.
 
-History policy belongs to **`StreamConfig`**, not the on-disk sample. Configure
-`per_type` actions (`keep`, `drop`, or family-supported `summarize`) and
-`keep_last_n` in the recipe. With no explicit policy, Qwen3, GPT-OSS, and Gemma4
-drop historical thinking; other native families keep it by default. Current-turn
-blocks are never modified. `insert_summary=True` replaces the whole historical
-region with author-supplied `HistorySummaryBlock` content and must not be
-combined with `keep_last_n`; `per_type` is not used on that path. If no summary
-block exists, the historical region is dropped.
+For message streams, set **`StreamConfig.history_policy`** in the recipe or omit it
+to use the encoder's defaults. To filter older blocks, set both `keep_last_n`
+(the number of recent assistant turns to preserve, at least 1) and a nonempty `per_type`. For example,
+`history_policy={"keep_last_n": 1, "per_type": {"thinking": {"action": "drop"}}}`
+keeps the latest assistant turn intact and removes earlier thinking blocks.
+Unlisted types default to `keep`. Built-in encoders support only `keep` and
+`drop` for individual blocks, so omit `summary_template` and avoid `summarize`.
+To replace history with a supplied summary, set `history_policy={"insert_summary": True}`
+and omit both `keep_last_n` and `per_type`. Supply exactly one `history_summary`
+block (`HistorySummaryBlock`) with nonblank `text` before the last user query. Only `kimi_vl`
+(`style="system_prefix"`, the default) and `deepseek_v4` (set `style="latest_reminder"`)
+support this option. A missing summary or unsupported style fails validation.
 
 ### Validation and direct use
 
@@ -254,14 +288,14 @@ Follow the [separate installation](../../README.md#elastic-grain). Point `local`
 
 [Thinking-2506](https://huggingface.co/moonshotai/Kimi-VL-A3B-Thinking-2506/tree/aa1730989e7558695b44ee493623e03bd325a994) Single-turn Grain messages use explicit `family="kimi_vl_thinking_2506"`, `full_sample` and `manual`. Supply optional assistant `thinking` then `text`. `thinking_scale` applies to reasoning including `◁think▷…◁/think▷`; answer and stop have weight 1. At zero scale the reasoning and markers stay in the input but are excluded from labels and the loss denominator. Omit `resolution_policy` for text.
 
-For the separate Thinking-2506 Grain data check, keep fractional weights out of `in_memory` training. In single-turn `manual` mode, multiply assistant message weight (default 1) by each explicit block weight. Reasoning including markers defaults to `thinking_scale`, text to 1. `<|im_end|>` inherits the message weight. Use weights in [0,1] and stable token boundaries between different weights. Zero weights, prompts and images are excluded from the denominator.
+For the separate Thinking-2506 Grain data check, keep fractional weights out of `full_preload` training. In single-turn `manual` mode, multiply assistant message weight (default 1) by each explicit block weight. Reasoning including markers defaults to `thinking_scale`, text to 1. `<|im_end|>` inherits the message weight. Use weights in [0,1] and stable token boundaries between different weights. Zero weights, prompts and images are excluded from the denominator.
 
 For Kimi-VL text-only conversations in the lower-level Grain pipeline, `pack_strategy="full_sample"` with `truncate_at_last_segment=False` accepts up to `seq_len + 1` tokens per complete conversation. The last token serves only as a prediction target. With `seq_len=4096`, shifting 4097 tokens yields 4096 inputs.
 
 Use `blocks` in both `user` and `assistant` messages. Interleave user `text` blocks with binary `image` blocks (`{"type":"image","source":{"type":"bytes","data":...}}`) in Parquet/Lance; JSONL is text-only and cannot carry multimodal rows. Use one assistant `text` block, optionally preceded by one `thinking` block. Example low-level stream:
 
 ```python
-from titaninfra.config.data import ResolutionPolicy, StreamConfig
+from titaninfra.config import ResolutionPolicy, StreamConfig
 stream = StreamConfig(local="chat.parquet", stream_id="kimi",
                       family="kimi_vl_thinking_2506", thinking_scale=0.25,
                       data_type="messages", pack_strategy="full_sample", sft_mask_mode="manual",
@@ -277,7 +311,7 @@ KIMI_VL_TOKENIZER_DIR=/path/to/Kimi-VL-A3B-Thinking-2506 HF_HUB_OFFLINE=1 CUDA_V
 For a finite data check, replace the proportions with `repeat=1.0` on both streams. These definitions select the same two files as before. Use explicit Kimi identifiers for reproducible token counts.
 
 ```python
-from titaninfra import StreamConfig
+from titaninfra.config import StreamConfig
 
 pretrain = StreamConfig(
     local="/data/text.jsonl", stream_id="text", family="kimi_vl", tokenizer_name="kimi_vl",
@@ -543,7 +577,7 @@ At update `g` (starting at 1), Grain takes the ordered whole-row prefix closest 
 **Compare fixed and finite input schedules.** For Kimi-VL plain text, construct two alternative streams from the same file. Pass one at a time to the data planner. The settings below describe Grain input budgeting only.
 
 ```python
-from titaninfra import StreamConfig
+from titaninfra.config import StreamConfig
 
 # Fixed steps need a proportion. Use an explicit step count in the plan.
 fixed = StreamConfig(

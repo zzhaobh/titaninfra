@@ -24,7 +24,7 @@ repeated prompt says nothing about learning.
 
 :func:`make_kimi_math16_convergence_config` is the real fitting target: 32
 optimizer updates over the trusted
-``titaninfra.rl.datasets.arithmetic:ArithmeticDataset.Config`` path with
+``titaninfra.config:ArithmeticDatasetConfig`` path with
 ``{"seed": 0, "num_samples": 128, "max_value": 20, "num_steps": 2}`` — 128
 deterministic training samples, unique by sample id, rendered without any
 held-out split. Reward improvement on them is train-fit evidence on the
@@ -35,7 +35,7 @@ synchronous schedule tolerates up to 32 consecutive empty steps while
 checkpointing stays bounded and synchronous: ``ckpt_interval=1``,
 ``keep_latest_k=2``, ``async_checkpoint='disabled'``.
 
-Both factories assemble a fresh :class:`~titaninfra.rl.config.RLConfig` from
+Both factories assemble a fresh :class:`~titaninfra.config.RLConfig` from
 the reused base so the root recipe validation (batch = group x prompts,
 committed-barrier checkpointing, controlled sampling, generator/rollout
 mirroring) runs on the final object instead of trusting partial edits.
@@ -43,28 +43,25 @@ mirroring) runs on the final object instead of trusting partial edits.
 
 from __future__ import annotations
 
+from examples.rl import math_env
 from examples.rl.kimi_math import (
     KIMI_STARTUP_TIMEOUT_SECONDS,
     SMOKE_SAMPLE_ID,
     make_kimi_math_config,
 )
-from titaninfra.rl import (
+from titaninfra.config import (
+    DisjointGPUConfig,
     ExpertReplayConfig,
     FunctionEnvConfig,
-    MonarchConfig,
     RLConfig,
+    RLGeneratorConfig,
     RolloutConfig,
     SyncConfig,
-    VLLMConfig,
     VLLMWeightConfig,
 )
 
-# Trusted import paths: the deterministic arithmetic dataset config and the
-# examples math rollout/reward functions (arithmetic rows carry the same
-# expected/answer metadata the math rubric scores).
-ARITHMETIC_DATASET_PATH = "titaninfra.rl.datasets.arithmetic:ArithmeticDataset.Config"
-ROLLOUT_FN_PATH = "examples.rl.math_env:rollout"
-REWARD_FN_PATH = "examples.rl.math_env:reward"
+# Workers resolve the dataset factory from the saved import path.
+ARITHMETIC_DATASET_PATH = "titaninfra.config:ArithmeticDatasetConfig"
 
 # Group-16 invariants shared by both factories: 16 siblings from 1 prompt,
 # 2 trainer GPUs + 2 single-GPU generator replicas + 1 rollout worker on
@@ -99,7 +96,7 @@ def _assemble_group16_config(
     keep_latest_k: int,
     environment: FunctionEnvConfig,
     rollout: RolloutConfig,
-    generator: VLLMConfig,
+    generator: RLGeneratorConfig,
     schedule: SyncConfig,
 ) -> RLConfig:
     """Assemble the shared group-16 recipe from a validated group-2 base.
@@ -126,13 +123,14 @@ def _assemble_group16_config(
         environment=environment,
         rubric=base.rubric,
         rollout=rollout,
-        resources=MonarchConfig(
+        resources=DisjointGPUConfig(
             trainer_gpus=2,
             generator_gpus=2,
             rollout_workers=1,
             max_concurrent_rollouts=_GROUP_SIZE * _NUM_PROMPTS_PER_STEP,
             startup_timeout_seconds=KIMI_STARTUP_TIMEOUT_SECONDS,
             device_ids=_DEVICE_IDS,
+            sleep_preserve_parameter_names=base.resources.sleep_preserve_parameter_names,
         ),
         generator=generator.model_copy(
             update={
@@ -222,7 +220,7 @@ def make_kimi_math16_convergence_config(
     Same model and Monarch topology as :func:`make_kimi_math16_config` (16
     siblings, two single-GPU generator replicas, all four devices, nccl
     rendezvous at 29500). The environment switches to the trusted
-    :class:`ArithmeticDataset.Config` path with the pinned seeded kwargs
+    :class:`ArithmeticDatasetConfig` path with the pinned seeded kwargs
     (128 deterministic training samples, unique by sample id), the response
     budget grows to 256 tokens on both the rollout and the generator, the
     per-rollout timeout to 60s, and the synchronous schedule tolerates up to
@@ -253,7 +251,7 @@ def make_kimi_math16_convergence_config(
     )
     environment = FunctionEnvConfig(
         dataset=ARITHMETIC_DATASET_PATH,
-        rollout_fn=ROLLOUT_FN_PATH,
+        rollout_fn=math_env.rollout,
         max_turns=1,
         timeout_seconds=_CONVERGENCE_TIMEOUT_SECONDS,
         dataset_kwargs=dict(CONVERGENCE_DATASET_KWARGS),

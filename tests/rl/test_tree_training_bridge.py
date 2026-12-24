@@ -3,8 +3,8 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
+from titaninfra.config import PartialRolloutConfig
 from titaninfra.rl.agent.compaction import CompactionEvent
-from titaninfra.rl.agent.config import PartialRolloutConfig
 from titaninfra.rl.agent.tree import Branch, TrajectoryTree
 from titaninfra.rl.training import rollout_to_training_documents
 from titaninfra.rl.types import BridgeAction, Completion, RolloutStatus, Turn

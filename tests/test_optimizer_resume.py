@@ -4,7 +4,8 @@ from copy import deepcopy
 
 import pytest
 import torch
-from torchtitan.components.optim import AdamW
+from torchtitan.components.optim import AdamW, DistMuon
+from torchtitan.components.optim import OptimizersContainer as NativeContainer
 
 from titaninfra.optimizers.resume import LRSchedulersContainer, OptimizersContainer
 
@@ -72,3 +73,40 @@ def test_scheduler_only_restore_preserves_tensor_lr_identity():
     for active, original, tensor in zip(restored, optim, tensors, strict=True):
         assert active.param_groups[0]["lr"] is tensor
         assert tensor.item() == original.param_groups[0]["lr"]
+
+
+def test_k3_rejects_partial_native_momentum_before_loading(monkeypatch):
+    # Exercise the FQN boundary without CUDA, collectives or optimizer steps.
+    params = [torch.nn.Parameter(torch.zeros(2, 3)) for _ in range(2)]
+    names = ("layers.0.attention.wq_a.weight", "layers.0.attention.wo.weight")
+    leaf = object.__new__(DistMuon)
+    leaf.param_groups = [dict(params=params, param_names=names, lr=0.001, ns_coefficients=(3.4445, -4.775, 2.0315))]
+    target = object.__new__(OptimizersContainer)
+    target.optimizers = [leaf]
+    calls = []
+    monkeypatch.setattr(NativeContainer, "load_state_dict", lambda self, flat: calls.append(flat))
+
+    keys = [f"state.{name}.momentum_buffer" for name in names]
+    markers = [f"param_groups.{name}.ns_coefficients" for name in names]
+    group = dict.fromkeys(markers, leaf.param_groups[0]["ns_coefficients"])
+    partial = {**group, keys[0]: torch.ones_like(params[0])}
+    with pytest.raises(ValueError, match="missing parameter momentum.*wo.weight"):
+        target.load_state_dict(partial)
+    for bad in (None, torch.zeros(3, 2), torch.zeros(2, 3, dtype=torch.bfloat16)):
+        with pytest.raises(ValueError, match="invalid parameter momentum.*wo.weight"):
+            target.load_state_dict({**partial, keys[1]: bad})
+    assert not calls
+
+    # The flat K3 format cannot distinguish a cold start from all state
+    # missing. Newly trainable or older unmarked members have no binding.
+    for valid in ({}, group, {markers[0]: group[markers[0]], keys[0]: partial[keys[0]]}):
+        target.load_state_dict(valid)
+    params[1].requires_grad_(False)
+    target.load_state_dict(partial)
+    params[1].requires_grad_(True)
+    complete = {**partial, keys[1]: torch.ones_like(params[1])}
+    target.load_state_dict(complete)
+    assert len(calls) == 5
+    assert calls[-1][keys[1]] is complete[keys[1]]
+    assert calls[-1][f"param_groups.{names[0]}.lr"] == 0.001
+    assert f"param_groups.{names[0]}.lr" not in complete

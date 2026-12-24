@@ -3,7 +3,8 @@
 from collections.abc import Mapping
 from dataclasses import replace
 
-from titaninfra.config.message_mask import MessageMaskConfig, block_multiplier
+from titaninfra.config import MessageMaskConfig
+from titaninfra.config.message_mask import block_multiplier
 from titaninfra.data.sft.loss_policy import SUPERVISION_KINDS as _KINDS
 from titaninfra.data.sft.types import SegKind, TokenClass
 from titaninfra.rl.types import Rollout

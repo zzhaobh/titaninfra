@@ -9,7 +9,7 @@ from time import perf_counter
 from titaninfra.data.grain_loader import GrainLoader, Update, _batch_id
 from titaninfra.data.grain_packing import digest
 from titaninfra.data.grain_trim import trim_microbatch_groups
-from titaninfra.data.grain_workers import Group
+from titaninfra.data.grain_workers import Group, run_local
 
 
 def _report_secondary(primary, error):
@@ -83,6 +83,22 @@ class GrainStepPipeline:
         self._batches = iter(loader)
         self.peak_entries = self.peak_bytes = 0
         self.ready_wait_seconds = 0.0
+        self.producer_gate_count = self.producer_gate_wait_count = 0
+        self.producer_gate_wait_seconds = 0.0
+
+    def _produce_after_gate(self, gate: Future):
+        # The only producer admission wait is between starting this task
+        # and opening its gate. A full slot prevents another submission.
+        # Exclude executor scheduling, wake-up latency and ready residence.
+        started = perf_counter()
+        opened = gate.result()
+        if opened is None:
+            return None
+        self.producer_gate_count += 1
+        if opened > started:
+            self.producer_gate_wait_count += 1
+            self.producer_gate_wait_seconds += opened - started
+        return self._produce(True)
 
     def _reserve(self, gas):
         # Full-width storage survives trimming via views. Per token there
@@ -110,7 +126,7 @@ class GrainStepPipeline:
             trimmed.extend(b for (b,) in groups)
             trimmed_seals.extend(map(_batch_id, trimmed))
 
-        loader.group.collect(trim)
+        run_local(loader.group, trim)
         seals = tuple(loader.seals), tuple(trimmed_seals), digest(asdict(update))
         loader.commit(update.step)
         ready = perf_counter()
@@ -139,7 +155,7 @@ class GrainStepPipeline:
             nonlocal queued
             if self._pool is not None and self._active is None and self._index + 1 < self._loader.main_steps:
                 self._gate = gate = Future()
-                queued = self._pool.submit(lambda: self._produce(True) if gate.result() else None)
+                queued = self._pool.submit(self._produce_after_gate, gate)
 
         queued = None
         self._action("acquire", schedule)
@@ -161,7 +177,7 @@ class GrainStepPipeline:
         if queued is not None:
             self.peak_entries = 1
             self._future = queued
-            self._gate.set_result(True)
+            self._gate.set_result(perf_counter())
             self._gate = None
         return step
 
@@ -206,7 +222,7 @@ class GrainStepPipeline:
     def _shutdown(self):
         self._closed = True
         if self._gate is not None:
-            self._gate.set_result(False)
+            self._gate.set_result(None)
             self._gate = None
         # closing(pipe) calls close even while a consumer exception is
         # unwinding. Report secondary failures without masking that error.

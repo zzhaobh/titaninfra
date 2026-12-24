@@ -36,6 +36,60 @@ def _commit(root, step):
     return path
 
 
+@pytest.mark.parametrize("saved,requested", [(None, "a" * 64), ("b" * 64, None), ("b" * 64, "a" * 64), ("bad", "bad")])
+def test_mini_optimizer_mismatch_stops_before_copy_or_shard_scan(tmp_path, monkeypatch, saved, requested):
+    original = _commit(tmp_path / "source", 2)
+    sidecar = original / SIDECAR_NAME
+    if saved is not None:
+        state = json.loads(sidecar.read_text())
+        state["mini_dist_muon_sha256"] = saved
+        sidecar.write_text(json.dumps(state))
+    monkeypatch.setattr(integrity, "_receipt_files", lambda *a, **kw: pytest.fail("read optimizer shards"))
+    options = {"task_pair_digest": _PAIR, "mini_dist_muon_sha256": requested}
+    with pytest.raises(CheckpointIntegrityError, match="Mini DistMuon"):
+        preflight_checkpoint(original.parent, **options)
+    with pytest.raises(CheckpointIntegrityError, match="Mini DistMuon"):
+        integrity.copy_bound_checkpoint(original.parent, tmp_path / "copy", 2, **options)
+    assert not (tmp_path / "copy").exists()
+
+
+def test_matching_mini_optimizer_survives_bound_copy(tmp_path):
+    original = _commit(tmp_path / "source", 2)
+    sidecar = original / SIDECAR_NAME
+    state = json.loads(sidecar.read_text())
+    state["mini_dist_muon_sha256"] = "b" * 64
+    sidecar.write_text(json.dumps(state))
+    options = {"task_pair_digest": _PAIR, "mini_dist_muon_sha256": "b" * 64}
+    integrity.copy_bound_checkpoint(original.parent, tmp_path / "copy", 2, **options)
+    assert preflight_checkpoint(tmp_path / "copy", **options) == 2
+
+
+def test_mini_grpo_without_task_pair_binds_explicit_step_and_optimizer(tmp_path):
+    from examples.rl.inkling2_mini_grpo import build_config
+    from titaninfra.rl.runtime.monarch import _bound_checkpoint_step
+    from titaninfra.rl.task_pair import mini_dist_muon_digest
+
+    config = build_config(tmp_path / "fresh", saturated=True, dist_muon_compile_ns=False, muon_lr=5e-6)
+    assert config.task_pair is None and config.mtp is None
+    source = tmp_path / "source"
+    for step in (1, 2):
+        path = _commit(source, step) / SIDECAR_NAME
+        state = json.loads(path.read_text())
+        del state["task_pair_digest"]
+        state["mini_dist_muon_sha256"] = mini_dist_muon_digest(config)
+        path.write_text(json.dumps(state))
+    config = config.model_copy(update={"train": {"resume_from": str(source / "step-1")}})
+    target = tmp_path / "fresh" / "checkpoints"
+    wrong = config.model_copy(update={"train": {"optimizer": {"muon_lr": 8e-6}}})
+    with pytest.raises(CheckpointIntegrityError, match="Mini DistMuon"):
+        _bound_checkpoint_step(wrong, None)
+    assert not target.exists()
+    assert _bound_checkpoint_step(config, None) == 1
+    assert (target / "step-1" / SIDECAR_NAME).read_bytes() == (source / "step-1" / SIDECAR_NAME).read_bytes()
+    assert not (target / "step-2").exists()
+    assert (source / "step-2" / SIDECAR_NAME).is_file()
+
+
 def test_receipt_is_portable_and_ignores_unrelated_logs(tmp_path):
     original = _commit(tmp_path / "original", 7)
     restored = shutil.copytree(original, tmp_path / "restored" / "step-7")
@@ -110,6 +164,63 @@ def test_checkpoint_from_another_bound_pair_is_rejected(tmp_path):
         preflight_checkpoint(tmp_path, task_pair_digest="b" * 64)
 
 
+@pytest.mark.parametrize("operation", ["build", "verify", "preflight"])
+@pytest.mark.parametrize("changed", [".metadata", "__0_0.distcp", "trainer.log"])
+def test_scan_pins_already_read_files(tmp_path, monkeypatch, operation, changed):
+    path = _commit(tmp_path, 4)
+    manifest = json.loads((path / SIDECAR_NAME).read_bytes())[CHECKPOINT_INTEGRITY_KEY]
+    original = integrity._file_receipt
+    reads = []
+
+    def read(file, expected, **kwargs):
+        reads.append(file.name)
+        if file.name == "__1_0.distcp":
+            # Independent of filesystem timestamp precision. Replace the inode
+            # after a completed read while preserving the path and byte count.
+            victim = path / changed
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(b"x" * (victim.stat().st_size if victim.exists() else 1))
+            replacement.replace(victim)
+        return original(file, expected, **kwargs)
+
+    monkeypatch.setattr(integrity, "_file_receipt", read)
+    stats = {}
+
+    def scan():
+        if operation == "preflight":
+            return preflight_checkpoint(tmp_path, task_pair_digest=_PAIR, hash_workers=1)
+        if operation == "build":
+            return build_checkpoint_integrity(path, hash_workers=1, scan_stats=stats)
+        return verify_checkpoint_integrity(path, manifest, hash_workers=1, scan_stats=stats)
+
+    if changed == "trainer.log":
+        scan()
+    else:
+        with pytest.raises(CheckpointIntegrityError, match="changed"):
+            scan()
+        assert not stats
+    assert reads == [".metadata", "__0_0.distcp", "__1_0.distcp"]
+
+
+def test_preflight_pins_committed_cursor_during_shard_scan(tmp_path, monkeypatch):
+    path = _commit(tmp_path, 4)
+    sidecar = path / SIDECAR_NAME
+    state = json.loads(sidecar.read_bytes())
+    original = integrity._file_receipt
+
+    def read(file, expected, **kwargs):
+        if file.name == "__0_0.distcp":
+            replacement = tmp_path / "updated"
+            replacement.write_text(json.dumps(dict(state, data_cursor=5)))
+            replacement.replace(sidecar)
+        return original(file, expected, **kwargs)
+
+    monkeypatch.setattr(integrity, "_file_receipt", read)
+    with pytest.raises(CheckpointIntegrityError, match="sidecar changed"):
+        preflight_checkpoint(tmp_path, task_pair_digest=_PAIR)
+    assert json.loads(sidecar.read_bytes())["data_cursor"] == 5
+
+
 @pytest.mark.parametrize("invalid", ["step", "manifest", "outside file"])
 def test_sidecar_must_bind_the_step_and_safe_file_receipts(tmp_path, invalid):
     path = _commit(tmp_path, 1)
@@ -135,7 +246,7 @@ def test_builder_refuses_to_commit_without_each_writer_rank(tmp_path):
 
 
 def test_independent_draft_preflight_binds_versions_recipe_and_all_shard_bytes(tmp_path):
-    from titaninfra.rl import Inkling2MTPConfig
+    from titaninfra.config import Inkling2MTPConfig
     from titaninfra.rl.checkpoint_integrity import copy_bound_checkpoint
     from titaninfra.rl.inkling2_draft import MINI_DRAFT_SHA256, draft_recipe_sha256
 

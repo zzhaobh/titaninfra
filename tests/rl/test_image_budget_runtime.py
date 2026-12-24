@@ -10,7 +10,7 @@ from pydantic import BaseModel, ValidationError
 
 from examples.rl.inkling2_mini_grpo import build_config
 from tests.sft.test_inkling2_loop import hf as hf_fixture
-from titaninfra.rl.config import RendererConfig, RLConfig
+from titaninfra.config import RendererConfig, RLConfig
 from titaninfra.rl.environments.renderer import build_configured_renderer
 from titaninfra.rl.runtime import monarch
 from titaninfra.rl.sft_replay import verified_sft_record

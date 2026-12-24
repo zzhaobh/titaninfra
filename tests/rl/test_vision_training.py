@@ -7,7 +7,8 @@ import torch
 from pydantic import ValidationError
 
 from tests.rl.test_trainer_service import _config, _train
-from titaninfra.models.vision_training import VisionParameterLayout, VisionTrainingConfig
+from titaninfra.config import VisionTrainingConfig
+from titaninfra.models.vision_training import VisionParameterLayout
 from titaninfra.rl.services.trainer import (
     TrainerService,
     TrainerStateError,
@@ -78,11 +79,20 @@ def test_freezes_declared_groups_before_optim_and_excludes_clipping(family):
         _assert_rl_vision_freeze(engine, _OPTIONS, ())
 
 
-@pytest.mark.parametrize("pattern", ["vision_encoder", "merger", r"vision_encoder\.patch_embed\.weight"])
+@pytest.mark.parametrize(
+    "pattern", ["vision_encoder", "merger", r"vision_encoder\.patch_embed\.weight", "patch_embed|merger", "(?i)MERGER"]
+)
 def test_existing_freeze_regex_cannot_overlap_exact_vision_group(pattern):
     model = _model_part("inkling")
     with pytest.raises(TrainerStateError, match="freeze_params overlaps"):
         _apply_rl_vision_freeze([model], _OPTIONS, (pattern,))
+    assert all(parameter.requires_grad for parameter in model.parameters())
+
+
+def test_unmatched_language_rule_leaves_vision_flags_untouched():
+    model = _model_part("inkling")
+    with pytest.raises(TrainerStateError, match="langauge"):
+        _apply_rl_vision_freeze([model], _OPTIONS, ("language", "langauge"))
     assert all(parameter.requires_grad for parameter in model.parameters())
 
 
@@ -93,9 +103,9 @@ async def test_custom_factory_cannot_bypass_unfreeze_or_defer_model_build():
     # the actual service constructor and its checkpoint defaults.
     calls = []
     service = TrainerService(base, "/tmp/model", engine_factory=lambda *_: calls.append("called") or SimpleNamespace())
-    service._config = SimpleNamespace(
-        model=base.model,
-        train=base.train.model_copy(update={"vision_training": VisionTrainingConfig(backbone={"freeze": False})}),
+    service._config = SimpleNamespace(**dict(base))
+    service._config.train = base.train.model_copy(
+        update={"vision_training": VisionTrainingConfig(backbone={"freeze": False})}
     )
     with pytest.raises(ValueError, match="only explicit freezes"):
         await service.initialize()

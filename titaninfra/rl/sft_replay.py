@@ -5,7 +5,7 @@ import math
 
 import msgspec
 
-from titaninfra.config.message_mask import MessageMaskConfig
+from titaninfra.config import MessageMaskConfig
 from titaninfra.data.grain_documents import THINKING_2506, process_window
 from titaninfra.data.grain_sources import RawRow
 from titaninfra.rl.environments.renderer import FamilyMessageRenderer, KimiVLRenderer

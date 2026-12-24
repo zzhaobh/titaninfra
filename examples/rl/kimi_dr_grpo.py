@@ -1,8 +1,7 @@
 """Synchronous OpenMath Dr. GRPO with a fixed response-token budget."""
 
 from examples.rl.kimi_openmath16 import make_kimi_openmath16_config
-from titaninfra.rl import DrGRPOConfig, RLConfig
-from titaninfra.rl.expert_replay import ExpertReplayConfig
+from titaninfra.config import DrGRPOConfig, ExpertReplayConfig, RLConfig
 
 
 def make_kimi_dr_grpo_config(*, dump_folder: str, ckpt_subdir: str) -> RLConfig:

@@ -1,21 +1,19 @@
 """TrainConfig must not carry an encoder_mode field."""
+
+import pytest
+from pydantic import ValidationError
+
 from tests.conftest import make_test_train_config
-from titaninfra.config.train import TrainConfig
+from titaninfra.config import TrainConfig
 
 
 def test_field_absent():
     assert "encoder_mode" not in TrainConfig.model_fields
 
 
-def test_extra_encoder_mode_ignored_or_rejected():
-    """Pickled / JSON configs from past runs may carry encoder_mode.
-    Whichever Pydantic policy is in force, instantiation must not raise
-    unhandled errors that block resume. Use the factory so the A-class
-    required fields are present and the only variable under test is
-    encoder_mode handling."""
-    import pydantic
-    try:
-        cfg = make_test_train_config(encoder_mode="jinja", lr=1e-5, steps=10)
-        assert not hasattr(cfg, "encoder_mode")
-    except pydantic.ValidationError:
-        pass
+def test_encoder_mode_only_accepted_by_manifest_reader():
+    with pytest.raises(ValidationError, match="encoder_mode"):
+        make_test_train_config(encoder_mode="jinja", optimizer={"lr": 1e-5}, steps=10)
+    cfg = make_test_train_config(optimizer={"lr": 1e-5}, steps=10)
+    restored = TrainConfig.from_manifest({**cfg.model_dump(), "encoder_mode": "jinja"})
+    assert restored == cfg and not hasattr(restored, "encoder_mode")

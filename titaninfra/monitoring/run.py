@@ -2,7 +2,8 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from titaninfra.monitoring.config import LoggingConfig, validate_run_id
+from titaninfra.config import LoggingConfig
+from titaninfra.config.monitoring import validate_run_id
 
 
 @dataclass(frozen=True)

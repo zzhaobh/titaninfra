@@ -2,7 +2,7 @@ import math
 
 import pytest
 
-from titaninfra.rl.algorithms.grpo import GRPOConfig
+from titaninfra.config import GRPOConfig
 from titaninfra.rl.types import Completion, Rollout, RolloutStatus, Turn
 
 

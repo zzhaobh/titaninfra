@@ -68,6 +68,7 @@ __all__ = [
     "eval_scalars",
     "logprob_ulp_scalars",
     "reward_scalars",
+    "rollout_block_scalars",
     "rollout_scalars",
     "status_counts",
     "train_scalars",
@@ -358,7 +359,13 @@ def logprob_ulp_scalars(ulp_manifests: list[Mapping[str, Any]]) -> dict[str, Any
     return out
 
 
-def train_scalars(training_metrics: Mapping[str, Any]) -> dict[str, Any]:
+def train_scalars(
+    training_metrics: Mapping[str, Any],
+    *,
+    metrics: bool = True,
+    block_metrics: bool = True,
+    logprob_ulp: bool = True,
+) -> dict[str, Any]:
     """Project rank-combined training, critic and supervised draft metrics.
 
     Nested ULP diagnostics use :func:`logprob_ulp_scalars`; flat keys use
@@ -374,8 +381,8 @@ def train_scalars(training_metrics: Mapping[str, Any]) -> dict[str, Any]:
     aggregated as if every rank had reported it). A hard finite gate then
     drops any remaining value that is non-finite (``None``, inf/nan, a
     poisoned or overflowing rank list), counted in the bounded
-    :data:`NONFINITE_COUNT_KEY` counter. Both counters are always present
-    (never fabricated measurements); unmapped keys stay JSONL-only.
+    :data:`NONFINITE_COUNT_KEY` counter. Both counters accompany ordinary
+    reports. Independent block and ULP probes can run between reports.
     """
     scalars: dict[str, Any] = {}
     rank_local = set(training_metrics.get("rank_local_keys") or ())
@@ -383,6 +390,8 @@ def train_scalars(training_metrics: Mapping[str, Any]) -> dict[str, Any]:
     nonfinite = 0
     for key, value in training_metrics.items():
         if key == "diagnostics/logprob_ulp":
+            if not logprob_ulp:
+                continue
             if key in rank_local:
                 missing += 1
                 continue
@@ -392,6 +401,8 @@ def train_scalars(training_metrics: Mapping[str, Any]) -> dict[str, Any]:
             scalars.update(diagnostics)
             continue
         if key.startswith("rl_block_tokens/"):
+            if not block_metrics:
+                continue
             if key in rank_local:
                 missing += 1
             else:
@@ -411,6 +422,8 @@ def train_scalars(training_metrics: Mapping[str, Any]) -> dict[str, Any]:
                 else:
                     nonfinite += 1
             continue
+        if not metrics:
+            continue
         exported = TRAIN_SCALAR_MAP.get(key)
         if exported is None and key.startswith(_LR_PREFIX):
             exported = _LR_EXPORT_PREFIX + key[len(_LR_PREFIX) :]
@@ -424,14 +437,15 @@ def train_scalars(training_metrics: Mapping[str, Any]) -> dict[str, Any]:
             nonfinite += 1
             continue
         scalars[exported] = aggregated
-    if "mtp/loss" in training_metrics:
+    if metrics and "mtp/loss" in training_metrics:
         from titaninfra.monitoring.mtp_loss import draft_loss_scalar
 
         draft_loss = draft_loss_scalar(training_metrics)
         if draft_loss is not None:
             scalars["mtp/loss"] = draft_loss
-    scalars[MISSING_COUNT_KEY] = missing
-    scalars[NONFINITE_COUNT_KEY] = nonfinite
+    if metrics:
+        scalars[MISSING_COUNT_KEY] = missing
+        scalars[NONFINITE_COUNT_KEY] = nonfinite
     return scalars
 
 
@@ -540,10 +554,20 @@ def admission_scalars(*, accepted: int, excluded: int, pending: int) -> dict[str
     return scalars
 
 
+def rollout_block_scalars(rollout_metrics: Mapping[str, Any]) -> dict[str, int | float]:
+    """Project the independently enabled rollout probe without traversing token summaries."""
+    return {
+        key: value
+        for key, value in (rollout_metrics.get("block_metrics") or {}).items()
+        if _finite_or_none(value) is not None
+    }
+
+
 def rollout_scalars(
     rollout_metrics: Mapping[str, Any],
     *,
     status_counts: Mapping[str, int] | None,
+    block_metrics: bool = True,
     optimizer_updated: bool | None = None,
     phase_seconds: Mapping[str, float] | None = None,
     policy_age: int | None = None,
@@ -555,14 +579,7 @@ def rollout_scalars(
     omitted. Turn lengths and trajectory lengths use their respective
     observation counts.
     """
-    scalars: dict[str, int | float] = {}
-    scalars.update(
-        {
-            key: value
-            for key, value in (rollout_metrics.get("block_metrics") or {}).items()
-            if _finite_or_none(value) is not None
-        }
-    )
+    scalars = rollout_block_scalars(rollout_metrics) if block_metrics else {}
     num_rollouts = rollout_metrics.get("num_rollouts")
     for reason, count in rollout_metrics.get("excluded_by_reason", {}).items():
         scalars[f"admission/excluded_{reason}"] = count

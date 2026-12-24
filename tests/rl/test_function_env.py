@@ -3,12 +3,8 @@ import dataclasses
 
 import pytest
 
-from titaninfra.rl.environments.function import (
-    FunctionEnvConfig,
-    FunctionEnvResult,
-    GenerateContext,
-    run_function_rollout,
-)
+from titaninfra.config import FunctionEnvConfig
+from titaninfra.rl.environments.function import FunctionEnvResult, GenerateContext, run_function_rollout
 from titaninfra.rl.types import Completion, RolloutStatus, Sample
 
 

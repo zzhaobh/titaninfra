@@ -1,12 +1,12 @@
 import pytest
 
 import titaninfra
-from titaninfra import StreamConfig
+from titaninfra.config import MessageMaskConfig, StreamConfig
 
 
 def test_mask_config():
-    assert hasattr(titaninfra, "MessageMaskConfig")
-    from titaninfra.config.message_mask import MessageMaskConfig
+    assert "MessageMaskConfig" in titaninfra.config.__all__
+    assert "MessageMaskConfig" not in titaninfra.__all__
 
     mask = MessageMaskConfig(type_overrides={"tool_use": 2, "image": 0})
     assert mask.history_scope == "all_assistant"

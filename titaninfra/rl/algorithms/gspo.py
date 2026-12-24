@@ -1,8 +1,7 @@
 """Sequence-level importance ratios for GSPO (pure Python domain semantics).
 
 The tensor loss and engine mixin live in :mod:`titaninfra.rl.backends.gspo`;
-this module keeps the group-level config and the hand-checkable geometric-mean
-ratio math free of torch/backend imports.
+the geometric-mean ratio calculation here runs without the training backend.
 """
 
 from __future__ import annotations
@@ -10,9 +9,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 
-from titaninfra.rl.config import GSPOConfig
-
-__all__ = ["GSPOConfig", "gspo_sequence_ratios"]
+__all__ = ["gspo_sequence_ratios"]
 
 
 def gspo_sequence_ratios(

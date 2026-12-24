@@ -313,16 +313,25 @@ def test_packing_efficiency_calculation():
 # ---------------------------------------------------------------------------
 
 
-def test_stream_config_enable_thinking_removed():
-    """Verify stream config enable thinking removed."""
-    from titaninfra.config.data import StreamConfig
+@pytest.mark.parametrize("legacy", [False, True])
+def test_stream_config_enable_thinking_removed(legacy):
+    """Retired options must fail at the recipe boundary even when explicitly disabled."""
+    from pydantic import ValidationError
+
+    from titaninfra.config import StreamConfig
 
     assert "enable_thinking" not in StreamConfig.model_fields
-    cfg = StreamConfig(
+    fields = dict(
         tokenizer_name="qwen3",
         local="/data/train",
         data_type="messages",
         add_bos_eos=False,
-        enable_thinking=False,
     )
+    cfg = StreamConfig.model_validate(fields)
+    with pytest.raises(ValidationError) as error:
+        StreamConfig.model_validate({**fields, "enable_thinking": legacy})
+    assert [(item["loc"], item["type"]) for item in error.value.errors()] == [
+        (("enable_thinking",), "extra_forbidden")
+    ]
     assert not hasattr(cfg, "enable_thinking")
+    assert "enable_thinking" not in cfg.model_dump()

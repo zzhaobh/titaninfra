@@ -3,7 +3,7 @@
 import pytest
 
 from examples.rl.kimi_geometry3k import build_config, make_kimi_geometry3k_config
-from titaninfra.rl import MessageEnvironmentConfig, RLConfig, SyncConfig
+from titaninfra.config import MessageEnvironmentConfig, RLConfig, SyncConfig
 
 
 def _recipe(**kwargs):
@@ -62,7 +62,7 @@ def test_message_recipe_round_trip_keeps_image_inputs_budget_and_topology(smoke)
     assert config.rollout_test is None
     assert isinstance(config.schedule, SyncConfig)
     assert (config.resources.trainer_gpus, config.resources.generator_gpus) == (2, 1)
-    assert not config.resources.colocate_generators
+    assert not config.resources.is_colocated
     assert config.resources.max_concurrent_rollouts >= config.algorithm.group_size
     assert config.generator.request_timeout_seconds is config.environment.timeout_seconds is None
     prompt = config.rollout.max_prompt_tokens

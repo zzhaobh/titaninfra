@@ -86,7 +86,7 @@ def test_32b_hf_meta():
 def test_stratos_rope():
     import torch
 
-    from titaninfra import ModelConfig, TrainConfig
+    from titaninfra.config import AdamWConfig, CosineSchedulerConfig, ModelConfig, TrainConfig
     from titaninfra.engine.pretrain import build_model_spec
     from titaninfra.models.qwen2_5 import model_registry
 
@@ -106,17 +106,19 @@ def test_stratos_rope():
         seq_len=36864,
         local_batch_size=4,
         global_batch_size=64,
-        optimizer_name="AdamW",
-        optimizer_state_dtype="fp32",
-        lr=5e-6,
-        beta1=0.9,
-        beta2=0.95,
-        eps=1e-8,
-        weight_decay=0.1,
+        optimizer=AdamWConfig(
+            state_dtype="fp32",
+            lr=5e-6,
+            beta1=0.9,
+            beta2=0.95,
+            eps=1e-8,
+            weight_decay=0.1,
+        ),
         max_grad_norm=0.1,
-        lr_decay_type="cosine",
-        warmup_ratio=0.1,
-        min_lr_ratio=0.1,
+        scheduler=CosineSchedulerConfig(
+            warmup_ratio=0.1,
+            min_lr_ratio=0.1,
+        ),
     )
     spec = build_model_spec(model, train)
     assert spec.max_context_length == 36864 and len(spec.layers) == 64

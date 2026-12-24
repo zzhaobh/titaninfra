@@ -165,6 +165,7 @@ class MoEHealthPlugin:
         ep_reduce_interval: int = 0,
         parallel_dims: Any = None,
         mode: str | None = None,
+        loop_drift: bool = True,
     ) -> None:
         if mode not in (None, "sample", "window"):
             raise ValueError("invalid MoE health mode")
@@ -182,7 +183,7 @@ class MoEHealthPlugin:
                     raise ValueError("Inkling route health requires TP1, CP1 and PP1")
                 if ep_reduce_interval > 0:
                     logger.warning("Inkling per-pass route health is rank-local; ep_reduce_interval is not applied")
-                self._inkling = InklingRouteHealth(model_parts[0])
+                self._inkling = InklingRouteHealth(model_parts[0], loop_drift=loop_drift)
                 self._inkling.enabled = mode is None
         self._moe_layers = [] if self._inkling is not None else _find_moe_layers(model_parts)
         self._has_ac = has_ac
@@ -329,7 +330,7 @@ class MoEHealthPlugin:
             snapshot = window.counts.cpu()
             if self._inkling is not None:
                 metrics.update(self._inkling.summarize(snapshot))
-                assignments = int(snapshot[:, :-2].sum())
+                assignments = self._inkling.valid_assignments(snapshot)
             else:
                 assignments = int(snapshot.sum())
                 values = snapshot.double()

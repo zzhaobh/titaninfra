@@ -75,7 +75,7 @@ from pathlib import Path
 
 import pytest
 
-from titaninfra.rl.environments.function import FunctionEnvConfig
+from titaninfra.config import FunctionEnvConfig, MessageEnvironmentConfig
 from titaninfra.rl.environments.message import EnvInit, EnvStep, LocalToolEnv
 from titaninfra.rl.environments.renderer import KimiVLRenderer
 from titaninfra.rl.services.rollout import RolloutService
@@ -1202,11 +1202,9 @@ def _env_factory(registry, env_cls=_RecordingToolEnv):
 
 
 def _message_service(*, registry, generator, rubric=None, max_concurrent_rollouts=None, config=None, group_reward_fn=None, env_cls=_RecordingToolEnv):
-    from titaninfra.rl import MessageEnvironmentConfig
-
     if config is None:
         config = MessageEnvironmentConfig(
-            dataset="titaninfra.rl.datasets.arithmetic:ArithmeticDataset.Config",
+            dataset="titaninfra.config:ArithmeticDatasetConfig",
             factory="tests.rl.test_rollout_service:_RecordingToolEnv",
             max_context_tokens=4096,
         )
@@ -1478,7 +1476,6 @@ class _ThreeTurnEnv:
 
 
 def test_message_path_forwards_recipe_max_turns_to_the_rollout_config(monkeypatch):
-    from titaninfra.rl import MessageEnvironmentConfig
     from titaninfra.rl.services import rollout as rollout_module
 
     captured_configs = []
@@ -1494,7 +1491,7 @@ def test_message_path_forwards_recipe_max_turns_to_the_rollout_config(monkeypatc
         registry = []
         generator = _ScriptedMessageGenerator(_SpecialAwareTokenizer())
         config = MessageEnvironmentConfig(
-            dataset="titaninfra.rl.datasets.arithmetic:ArithmeticDataset.Config",
+            dataset="titaninfra.config:ArithmeticDatasetConfig",
             factory="tests.rl.test_rollout_service:_ThreeTurnEnv",
             max_context_tokens=4096,
             max_turns=3,
@@ -1883,12 +1880,10 @@ def test_function_timeout_releases_once_per_sibling():
 
 def test_message_timeout_releases_once_per_sibling():
     async def exercise():
-        from titaninfra.rl import MessageEnvironmentConfig
-
         registry = []
         generator = _LeaseTrackingProxy(_ParkedMessageGenerator(expected_calls=2))
         config = MessageEnvironmentConfig(
-            dataset="titaninfra.rl.datasets.arithmetic:ArithmeticDataset.Config",
+            dataset="titaninfra.config:ArithmeticDatasetConfig",
             factory="tests.rl.test_rollout_service:_RecordingToolEnv",
             max_context_tokens=4096,
             timeout_seconds=0.05,

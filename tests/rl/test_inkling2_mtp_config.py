@@ -4,7 +4,8 @@ import pytest
 import torch
 
 from examples.rl.inkling2_mini_grpo import build_config
-from titaninfra.rl import Inkling2MTPConfig, RLConfig
+from tests.conftest import _MUON_DEFAULTS
+from titaninfra.config import Inkling2MTPConfig, RLConfig
 from titaninfra.rl.services.inkling2_mtp import _draft_rows
 from titaninfra.rl.services.trainer import TrainerService
 
@@ -39,13 +40,20 @@ def test_mini_rejects_invalid_ep(gpus, ep):
         build_config(gpus=gpus, ep=ep)
 
 
+@pytest.mark.parametrize("backend", ["standard", "deepep"])
 @pytest.mark.parametrize("ep, expected", [(None, (1, 8, 8)), (4, (2, 4, 4))])
-def test_saturated_mtp_r3_training_mesh(tmp_path, ep, expected):
+def test_saturated_mtp_r3_training_mesh(tmp_path, ep, expected, backend):
     from examples.rl.inkling2_mini_grpo import build_mtp_config
 
     draft = Inkling2MTPConfig(raw_model_path=str(tmp_path))
     recipe = build_mtp_config(mtp=draft, ep=ep, rollout_draft="factory", deterministic_training=True)
+    recipe = recipe.model_copy(update={"model": {"ep_backend": backend}})
     restored = RLConfig.model_validate_json(recipe.model_dump_json())
+    assert restored.model.ep_backend == backend and restored.deterministic_training
+    with pytest.raises(ValueError, match="deterministic_training"):
+        restored.model_copy(update={"train": {"seed": None}})
+    with pytest.raises(ValueError, match="packed trimming"):
+        restored.model_copy(update={"packed_trim_alignment": 128})
     assert (
         restored.model.dp_replicate,
         restored.model.dp_shard,
@@ -264,17 +272,17 @@ def test_muon_compiler_policy_binds_both_recovery_records_and_identity(tmp_path,
 
     legacy = build_config(tmp_path, saturated=True)
     key = "muon_ns_inductor_deterministic"
-    assert key not in legacy.train.model_dump()
+    assert key not in legacy.train.optimizer.model_dump()
     assert key not in _muon_recipe(legacy.train)
     assert _optimizer_bindings(legacy) == {}
     assert key not in _runtime_identity(legacy, ())["optimization"]
-    cfg = legacy.model_copy(update={"train": legacy.train.model_copy(update={key: mode})})
+    cfg = legacy.model_copy(update={"train": {"optimizer": {key: mode}}})
     wire = {key: mode}
     assert _optimizer_bindings(cfg) == wire
     assert _muon_recipe(cfg.train) == {**_muon_recipe(legacy.train), **wire}
     assert _runtime_identity(cfg, ())["optimization"][key] is mode
     assert getattr(_build_optimizer_config(cfg.train, [], cfg.model, stage="rl"), key) is mode
-    assert getattr(RLConfig.model_validate_json(cfg.model_dump_json()).train, key) is mode
+    assert getattr(RLConfig.model_validate_json(cfg.model_dump_json()).train.optimizer, key) is mode
     _check_training_determinism(cfg, wire, dict(wire))
     for bad in ({}, {key: not mode}, {key: int(mode)}, {key: None}):
         with pytest.raises(TrainerStateError, match=key):
@@ -285,15 +293,19 @@ def test_muon_compiler_policy_binds_both_recovery_records_and_identity(tmp_path,
         _check_training_determinism(legacy, wire, wire)
     for invalid in ("true", 0, 1):
         with pytest.raises(ValueError, match=key):
-            legacy.train.model_copy(update={key: invalid})
-    with pytest.raises(ValueError, match=key):
-        legacy.train.model_copy(update={"optimizer_name": "AdamW", key: mode})
-    with pytest.raises(ValueError, match=key):
-        cfg.train.model_copy(update={"optimizer_name": "AdamW"})
-    switched = cfg.train.model_copy(update={"optimizer_name": "AdamW", key: None})
-    assert switched.optimizer_name == "AdamW"
-    assert key not in switched.model_dump()
-    assert getattr(cfg.train, key) is mode
+            legacy.train.model_copy(update={"optimizer": {key: invalid}})
+    plain = cfg.train.optimizer.model_dump(exclude={*_MUON_DEFAULTS, "muon_qk_clip_tau", key})
+    adam = {**plain, "name": "AdamW"}
+    for value in (mode, None):
+        with pytest.raises(ValueError, match=key):
+            cfg.train.model_copy(update={"optimizer": {**adam, key: value}})
+    with pytest.raises(ValueError, match="Field required"):
+        cfg.train.model_copy(update={"optimizer": {"name": "AdamW"}})
+    switched = cfg.model_copy(update={"train": {"optimizer": adam}}).train
+    assert switched.receives_rollouts and not switched.uses_grain
+    assert switched.optimizer.name == "AdamW"
+    assert key not in switched.optimizer.model_dump()
+    assert getattr(cfg.train.optimizer, key) is mode
 
 
 def test_projected_flex_binds_only_strict_torchtitan_options(monkeypatch):
@@ -425,35 +437,35 @@ def test_verification_cap_never_reconfigures_draft_training(tmp_path, mode):
 
 def test_independent_mtp_loss_probe_is_separate_from_auto_logging(tmp_path):
     from examples.rl.inkling2_mini_grpo import build_mtp_config
-    from titaninfra.rl import RLConfig
 
     draft = Inkling2MTPConfig(raw_model_path=str(tmp_path))
     data = build_mtp_config(tmp_path, mtp=draft).model_dump()
     name = "inkling2_mtp_loss_probe"
-    assert name not in data["diagnostics"]
-    data["diagnostics"][name] = True
-    assert RLConfig.model_validate(data).diagnostics.inkling2_mtp_loss_probe
+    probes = data["train"]["logging"].setdefault("rl", {})
+    assert name not in probes
+    probes[name] = True
+    assert RLConfig.model_validate(data).train.logging.rl.inkling2_mtp_loss_probe
     with pytest.raises(ValueError, match=name):
         RLConfig.model_validate(data | {"mtp": None})
-    data["diagnostics"][name] = 1
+    probes[name] = 1
     with pytest.raises(ValueError, match=name):
         RLConfig.model_validate(data)
 
 
 def test_first_forward_probe_is_opt_in_and_requires_mini_mtp_determinism(tmp_path):
     from examples.rl.inkling2_mini_grpo import build_mtp_config
-    from titaninfra.rl import RLConfig
 
     draft = Inkling2MTPConfig(raw_model_path=str(tmp_path))
     base = build_mtp_config(tmp_path, mtp=draft, deterministic_training=True)
     data = base.model_dump()
-    assert "inkling2_forward_probe" not in data["diagnostics"]
-    data["diagnostics"]["inkling2_forward_probe"] = True
-    assert RLConfig.model_validate(data).diagnostics.inkling2_forward_probe
+    probes = data["train"]["logging"].setdefault("rl", {})
+    assert "inkling2_forward_probe" not in probes
+    probes["inkling2_forward_probe"] = True
+    assert RLConfig.model_validate(data).train.logging.rl.inkling2_forward_probe
     for change in ({"mtp": None}, {"deterministic_training": False}):
         with pytest.raises(ValueError, match="inkling2_forward_probe"):
             RLConfig.model_validate(data | change)
-    data["diagnostics"]["inkling2_forward_probe"] = 1
+    probes["inkling2_forward_probe"] = 1
     with pytest.raises(ValueError, match="inkling2_forward_probe"):
         RLConfig.model_validate(data)
 
@@ -471,6 +483,26 @@ def test_decode_split_never_changes_the_mtp_training_recipe(tmp_path, mode):
         build_mtp_config(tmp_path, mtp=draft, rollout_draft=mode, single_decode_split=1)
 
 
+def test_mini_ep8_runtime_probe_uses_the_allocated_rank_count(tmp_path):
+    from examples.rl.inkling2_mini_grpo import build_mtp_config
+
+    draft = Inkling2MTPConfig(raw_model_path=str(tmp_path))
+    base = build_mtp_config(tmp_path, mtp=draft, ep=8, deterministic_training=True)
+    config = base.model_copy(
+        update={
+            "model": {"ep_backend": "deepep", "dp_shard": -1},
+            "train": {
+                "optimizer": {"muon_ns_inductor_deterministic": False},
+                "logging": {"rl": {"inkling2_muon_runtime_probe": True}},
+            },
+        }
+    )
+    assert config.train.logging.rl.inkling2_muon_runtime_probe
+    assert config.resources.trainer_gpus == config.model.ep == 8
+    with pytest.raises(ValueError, match="inkling2_muon_runtime_probe requires DP8/EP8"):
+        config.model_copy(update={"model": {"ep": 4}})
+
+
 def test_muon_expert_probe_requires_the_supported_training_recipe(tmp_path):
     from examples.rl.inkling2_mini_grpo import build_mtp_config
 
@@ -479,22 +511,31 @@ def test_muon_expert_probe_requires_the_supported_training_recipe(tmp_path):
         mtp=Inkling2MTPConfig(raw_model_path=str(tmp_path)),
         deterministic_training=True,
     )
-    data = base.model_dump()
     key = "inkling2_muon_expert_probe"
-    assert key not in data["diagnostics"]
-    assert RLConfig.model_validate(data | {"diagnostics": data["diagnostics"] | {key: False}}).model_dump() == data
-    active = data | {"diagnostics": data["diagnostics"] | {"inkling2_forward_probe": True, key: True}}
+    assert key not in base.model_dump()["train"]["logging"].get("rl", {})
+    explicit = base.model_copy(update={"train": {"logging": {"rl": base.train.logging.rl}}})
+    disabled = explicit.model_copy(update={"train": {"logging": {"rl": {key: False}}}})
+    assert disabled.model_dump() == explicit.model_dump()
+    active = explicit.model_dump()
+    active["train"]["logging"]["rl"].update(inkling2_forward_probe=True, inkling2_muon_expert_probe=True)
     enabled = RLConfig.model_validate(active)
-    assert RLConfig.model_validate_json(enabled.model_dump_json()).diagnostics.inkling2_muon_expert_probe is True
+    restored = RLConfig.model_validate_json(enabled.model_dump_json())
+    assert restored.train.logging.rl.inkling2_muon_expert_probe is True
+    missing_forward = enabled.train.model_dump()
+    missing_forward["logging"]["rl"]["inkling2_forward_probe"] = False
+    # Reach the probe eligibility check with a valid AdamW recipe.
+    adam = enabled.train.optimizer.model_dump(
+        exclude={*_MUON_DEFAULTS, "muon_qk_clip_tau", "muon_ns_inductor_deterministic"}
+    )
     for change in (
-        {"diagnostics": active["diagnostics"] | {"inkling2_forward_probe": False}},
+        {"train": active["train"] | {"optimizer": adam | {"name": "AdamW"}}},
+        {"train": missing_forward},
         {"deterministic_training": False},
         {"mtp": None},
         {"algorithm": active["algorithm"] | {"expert_replay": {"enabled": False}}},
         *(
-            {"train": active["train"] | {field: value}}
+            {"train": active["train"] | {"optimizer": active["train"]["optimizer"] | {field: value}}}
             for field, value in (
-                ("optimizer_name", "AdamW"),
                 ("muon_ns_dtype", "fp32"),
                 ("muon_gather_mode", True),
             )
@@ -510,7 +551,7 @@ def test_public_router_probe_requires_forward_probe(tmp_path):
 
     draft = Inkling2MTPConfig(raw_model_path=str(tmp_path))
     base = build_mtp_config(tmp_path, mtp=draft, deterministic_training=True)
-    assert "inkling2_router_probe" not in base.model_dump()["diagnostics"]
+    assert "inkling2_router_probe" not in base.model_dump()["train"]["logging"].get("rl", {})
     with pytest.raises(ValueError, match="requires.*forward_probe"):
         OnlineDraft(draft, probe_router=True)
 
@@ -521,6 +562,6 @@ def test_public_mix_probe_requires_router_probe(tmp_path):
 
     draft = Inkling2MTPConfig(raw_model_path=str(tmp_path))
     base = build_mtp_config(tmp_path, mtp=draft, deterministic_training=True)
-    assert "inkling2_mix_probe" not in base.model_dump()["diagnostics"]
+    assert "inkling2_mix_probe" not in base.model_dump()["train"]["logging"].get("rl", {})
     with pytest.raises(ValueError, match="requires.*router_probe"):
         OnlineDraft(draft, probe_forward=True, probe_mix=True)

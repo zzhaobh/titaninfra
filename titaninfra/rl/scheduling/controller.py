@@ -17,8 +17,8 @@ A failed controller latches and refuses every later step with
 :class:`ControllerStateError` before touching any service. A
 ``asyncio.CancelledError`` that interrupts the commit path (from ``train``
 onward) also latches FAILED, because the trainer/generator may be left with
-a half-applied update — only cancellation during rollouts propagates without
-latching, since no state has changed yet.
+a half-applied update. An interrupted training rollout can retry its serial
+only after all local work has drained and no remote call is unaccounted for.
 
 Contract violations are loud instead of becoming results: a rollout service
 returning a non-``RolloutGroup`` or a group whose sibling count differs from
@@ -57,16 +57,16 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, is_dataclass, replace
 from enum import Enum
 from typing import Any
 
+from titaninfra.config import GRPOConfig, PPOConfig, ScheduleMode
 from titaninfra.rl.algorithms import advantages_for_groups
-from titaninfra.rl.algorithms.grpo import GRPOConfig
-from titaninfra.rl.config import PPOConfig, ScheduleMode
 from titaninfra.rl.diagnostics.rollouts import summarize_rollout_groups
 from titaninfra.rl.errors import RolloutPolicyError
+from titaninfra.rl.lineage import validate_stream_cursor
 from titaninfra.rl.types import (
     Completion,
     RolloutGroup,
@@ -360,7 +360,7 @@ def weight_swap_phases(schedule: ScheduleMode) -> tuple[str, ...]:
     """The immutable weight-swap phase tuple for one schedule mode.
 
     Pure and side-effect free: the same mode always yields the same tuple,
-    and anything that is not a :class:`~titaninfra.rl.config.ScheduleMode`
+    and anything that is not a :class:`~titaninfra.config.ScheduleMode`
     member (booleans, strings — even ones equal to a member's value — and
     ``None``) is a loud ``TypeError``, never a silently guessed table. A
     member without a registered table is a loud ``ValueError``, so a future
@@ -456,6 +456,7 @@ class SyncController:
             if initial_state is None
             else initial_state
         )
+        validate_stream_cursor(state)
         for key in ("policy_version", "data_cursor", "step_serial"):
             if key not in state:
                 raise ValueError(f"initial_state is missing {key!r}")
@@ -468,9 +469,10 @@ class SyncController:
         self._step_serial = _initial_int(state, "step_serial")
         self._diagnostic_serial = 0
         self._evaluation_active = False
+        self._sync_step_active = False
+        self._retry_sample_ids: tuple[str, ...] | None = None
         self._totals = _initial_totals(state)
         self._turn_ledger = state.get('turn_ledger')
-        self._prompt_filter = state.get("prompt_filter")
         self._max_concurrent_rollout_groups = max_concurrent_rollout_groups
         self._schedule = schedule
         self._failed = False
@@ -482,7 +484,8 @@ class SyncController:
         self._committing_batch_serial: int | None = None
 
     async def run_step(
-        self, samples: Sequence[Sample], *, include_groups: bool = False, force_checkpoint: bool = False
+        self, samples: Sequence[Sample], *, include_groups: bool = False, force_checkpoint: bool = False,
+        refill: Callable[[int], Sequence[Sample]] | None = None,
     ) -> StepResult:
         """Run one synchronous step and return its terminal record.
 
@@ -491,23 +494,83 @@ class SyncController:
         always filled once the rollout phase resolved groups.
         """
         self._ensure_usable()
-        sample_list = self._validate_samples(samples)
-        total = self._algorithm.group_size * self._algorithm.num_prompts_per_step
+        limit = getattr(self._algorithm, "max_candidate_groups", None)
+        if (limit is None) != (refill is None) or (refill is not None and not callable(refill)):
+            raise ValueError("max_candidate_groups and a callable refill must be supplied together")
+        sample_list = self._validate_draw_samples(samples)
+        self._sync_step_active = True
+        try:
+            return await self._run_sync_draw(sample_list, include_groups, force_checkpoint, refill)
+        finally:
+            self._sync_step_active = False
+
+    async def _run_sync_draw(
+        self, sample_list: list[Sample], include_groups: bool, force_checkpoint: bool,
+        refill: Callable[[int], Sequence[Sample]] | None,
+    ) -> StepResult:
+        target = len(sample_list)
+        refill_started = False
+        reading_refill = False
         started = time.monotonic()
         try:
-            groups = await self._rollout_groups(sample_list)
+            if refill is None:
+                groups = await self._rollout_groups(sample_list)
+            else:
+                # Both waves share one serial and policy. Absolute stream
+                # positions keep round-robin workers stable across resumes.
+                groups = await self._rollout_groups(sample_list, start_index=self._data_cursor)
+                failure = self._infra_failure(groups, include_groups=include_groups, abort_on_partial=True)
+                if failure is not None:
+                    return failure
+                # Unshaped GRPO estimates each group independently. Keep
+                # rejected groups in the final evidence and cursor count.
+                missing = target - len(self._classify(groups).admitted)
+                limit = getattr(self._algorithm, "max_candidate_groups", None)
+                if limit is None:
+                    raise ValueError("refill requires max_candidate_groups")
+                count = min(missing, limit - target)
+                if count:
+                    refill_started = True
+                    reading_refill = True
+                    extra = list(refill(count))
+                    reading_refill = False
+                    if len(extra) > count:
+                        raise ValueError(f"refill returned {len(extra)} samples for a limit of {count}")
+                    if not all(isinstance(sample, Sample) for sample in extra):
+                        raise TypeError("refill must return Sample records")
+                    if extra:
+                        sample_list.extend(extra)
+                        replacements = await self._rollout_groups(
+                            extra, serial=self._step_serial, start_index=self._data_cursor + target
+                        )
+                        groups.extend(replacements)
+                        failure = self._infra_failure(groups, include_groups=include_groups, abort_on_partial=True)
+                        if failure is not None:
+                            return failure
         except asyncio.CancelledError:
+            if refill_started:
+                # The first wave already resolved. Only a barrier restore
+                # can replay both the stream and the consumed request IDs.
+                self._failed = True
             raise
         except (TypeError, ValueError):
             # Contract violations from the rollout seam are loud: latch and
             # re-raise instead of becoming a FAILED result.
             self._failed = True
             raise
-        except Exception as exc:
+        except BaseException as exc:
+            if reading_refill:
+                # The source may have yielded some samples before failing.
+                # Only the caller knows those IDs. Keep the committed cursor
+                # intact and let it record the original error and attempted IDs.
+                self._failed = True
+                raise
+            if not isinstance(exc, Exception):
+                raise
             logger.exception("sync step aborted during rollout; failing step")
             self._failed = True
-            # Nothing resolved: every rollout slot stays pending, and there
-            # are no groups to summarize — evidence fields stay None.
+            # No draw was committed, including any initial wave.
+            total = self._algorithm.group_size * len(sample_list)
             return StepResult(RunState.FAILED, self._version, 0, 0, total, False, _describe(exc))
         # The live rollout seam validated every sibling against the requested
         # version. Capture age before the optimizer advances the policy.
@@ -522,13 +585,6 @@ class SyncController:
         if result.state is RunState.COMMITTED and result.optimizer_updated:
             result = replace(result, policy_age=age)
         return result
-
-    def bind_prompt_filter(self, binding: Mapping[str, Any]) -> None:
-        """Bind the selected stream before the first transaction, including an empty draw."""
-        self._ensure_usable()
-        if self._prompt_filter is not None or self._version or self._data_cursor or self._step_serial:
-            raise RuntimeError("cannot replace a committed or already initialized prompt filter")
-        self._prompt_filter = {**binding, "selected_ids": list(binding["selected_ids"])}
 
     async def freeze_step(
         self,
@@ -561,68 +617,6 @@ class SyncController:
         finally:
             self._evaluation_active = False
 
-    async def freeze_screening(
-        self,
-        samples: Sequence[Sample],
-        *,
-        request_seeds: tuple[int, ...],
-        batch_width: int | None = None,
-    ) -> tuple[StepResult, ...]:
-        """Dispatch a logically partitioned screening window through one frozen v0 group pool."""
-        self._ensure_usable()
-        if self._version != 0:
-            raise ControllerStateError("prompt screening requires frozen policy v0")
-        if (
-            not request_seeds
-            or any(type(seed) is not int or seed < 0 for seed in request_seeds)
-            or len(set(request_seeds)) != len(request_seeds)
-        ):
-            raise ValueError("prompt screening requires unique nonnegative request seeds")
-        sample_list = _validate_evaluation_samples(samples, len(samples))
-        width = len(sample_list) if batch_width is None else batch_width
-        if type(width) is not int or width < 1:
-            raise ValueError("prompt screening batch width must be a positive integer")
-        logical_rounds = [
-            (sample_list[offset : offset + width], seed)
-            for offset in range(0, len(sample_list), width)
-            for seed in request_seeds
-        ]
-        first_serial = self._diagnostic_serial + 1
-        requests = [
-            (f"diagnostic{serial}-{index}", seed)
-            for serial, (batch, seed) in enumerate(logical_rounds, start=first_serial)
-            for index in range(len(batch))
-        ]
-        self._diagnostic_serial += len(logical_rounds)
-        self._evaluation_active = True
-        try:
-            groups = await self._rollout_groups(
-                [sample for batch, _ in logical_rounds for sample in batch],
-                serial=first_serial,
-                screening_requests=requests,
-            )
-            results = []
-            offset = 0
-            for batch, _ in logical_rounds:
-                end = offset + len(batch)
-                result = await self._finish_frozen_groups(
-                    groups[offset:end],
-                    include_groups=True,
-                    probe=offset == 0,
-                )
-                offset = end
-                if result.state is not RunState.COMMITTED:
-                    raise ControllerStateError(result.error or "frozen prompt screening failed")
-                results.append(result)
-            return tuple(results)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            self._failed = True
-            raise
-        finally:
-            self._evaluation_active = False
-
     async def _freeze_samples(
         self, sample_list: list[Sample], include_groups: bool, request_seed: int | None
     ) -> StepResult:
@@ -650,7 +644,7 @@ class SyncController:
     async def _finish_frozen_groups(
         self, groups: list[RolloutGroup], *, include_groups: bool, probe: bool = True
     ) -> StepResult:
-        failure = self._all_infra_failure(groups, include_groups=include_groups)
+        failure = self._infra_failure(groups, include_groups=include_groups)
         if failure is not None:
             return failure
         selection = self._classify(groups)
@@ -708,6 +702,8 @@ class SyncController:
         stability diagnostic.
         """
         self._ensure_usable()
+        if self._retry_sample_ids is not None:
+            raise ControllerStateError("cannot commit saved groups while a cancelled draw awaits retry")
         saved = list(groups)
         for group in saved:
             if not isinstance(group, RolloutGroup):
@@ -716,7 +712,11 @@ class SyncController:
                     "saved groups must be RolloutGroup records, "
                     f"got {type(group).__name__}"
                 )
-        return await self._commit_groups(saved)
+        self._sync_step_active = True
+        try:
+            return await self._commit_groups(saved)
+        finally:
+            self._sync_step_active = False
 
     def _ensure_usable(self) -> None:
         if self._failed:
@@ -726,6 +726,14 @@ class SyncController:
             )
         if self._evaluation_active:
             raise ControllerStateError("refusing other controller work during a frozen global evaluation")
+        if self._sync_step_active:
+            raise ControllerStateError("a synchronous training step is already in flight")
+
+    def _validate_draw_samples(self, samples: Sequence[Sample]) -> list[Sample]:
+        batch = self._validate_samples(samples)
+        if self._retry_sample_ids is not None and tuple(s.sample_id for s in batch) != self._retry_sample_ids:
+            raise ControllerStateError("cancelled draw must retry the same ordered sample ids")
+        return batch
 
     def _validate_samples(self, samples: Sequence[Sample]) -> list[Sample]:
         sample_list = list(samples)
@@ -751,6 +759,7 @@ class SyncController:
             raise RolloutPolicyError(f"rollout group {group_id!r}, sample {sample.sample_id!r}: {exc}") from exc
         if not isinstance(group, RolloutGroup):
             raise TypeError(
+                f"rollout group {group_id!r}, sample {sample.sample_id!r}: "
                 f"rollout service must return RolloutGroup, got {type(group).__name__}"
             )
         if (group.group_id, group.sample_id) != (group_id, sample.sample_id):
@@ -771,11 +780,13 @@ class SyncController:
                 )
         request_ids = [turn.completion.request_id for rollout in group.rollouts for turn in rollout.turns]
         if len(request_ids) != len(set(request_ids)):
-            raise ControllerStateError(f"rollout group {group_id!r} contains duplicate request ids")
+            raise ControllerStateError(
+                f"rollout group {group_id!r}, sample {sample.sample_id!r} contains duplicate request ids"
+            )
         if len(group.rollouts) != group_size:
             raise ValueError(
-                f"rollout group {group.group_id!r} carries "
-                f"{len(group.rollouts)} rollouts, expected group_size={group_size}"
+                f"rollout group {group.group_id!r}, sample {sample.sample_id!r}: "
+                f"received {len(group.rollouts)}, expected group_size={group_size}"
             )
         return group
 
@@ -785,39 +796,40 @@ class SyncController:
         *,
         serial: int | None = None,
         group_prefix: str = "g",
+        start_index: int = 0,
         request_seed: int | None = None,
-        screening_requests: list[tuple[str, int]] | None = None,
     ) -> list[RolloutGroup]:
+        # Explicit serials belong to diagnostics or the async FIFO. Their
+        # owners, not this synchronous draw, control those lifetimes.
+        owns_serial = serial is None
         if serial is None:
             self._step_serial += 1
             serial = self._step_serial
+            self._retry_sample_ids = None
         group_size = self._algorithm.group_size
         version = self._version
-        requests = (
-            [(f"{group_prefix}{serial}-{index}", request_seed) for index in range(len(sample_list))]
-            if screening_requests is None else screening_requests
-        )
 
         async def rollout(index: int) -> RolloutGroup:
-            group_id, seed = requests[index]
+            group_id = f"{group_prefix}{serial}-{start_index + index}"
             return await self._rollout_one_group(
-                sample_list[index], group_id, group_size, version, request_seed=seed,
+                sample_list[index], group_id, group_size, version, request_seed=request_seed,
             )
 
-        if self._max_concurrent_rollout_groups == 1:
-            return [await rollout(index) for index in range(len(sample_list))]
-        # One limiter across the entire frozen backlog. Gather preserves the
-        # assigned group order even when later groups finish first.
-        semaphore = asyncio.Semaphore(self._max_concurrent_rollout_groups)
-
-        async def bounded_group(index: int) -> RolloutGroup:
-            async with semaphore:
-                return await rollout(index)
-
-        tasks = [asyncio.create_task(bounded_group(index)) for index in range(len(sample_list))]
+        tasks = []
         try:
+            if self._max_concurrent_rollout_groups == 1:
+                return [await rollout(index) for index in range(len(sample_list))]
+            # One limiter across the frozen backlog. Gather restores input order.
+            semaphore = asyncio.Semaphore(self._max_concurrent_rollout_groups)
+
+            async def bounded_group(index: int) -> RolloutGroup:
+                async with semaphore:
+                    return await rollout(index)
+
+            for index in range(len(sample_list)):
+                tasks.append(asyncio.create_task(bounded_group(index)))
             return list(await asyncio.gather(*tasks))
-        except BaseException:
+        except BaseException as exc:
             # Cancel and await every inflight group before letting the
             # original exception (rollout failure, contract violation or
             # external cancellation) propagate; cleanup never relies on
@@ -825,17 +837,43 @@ class SyncController:
             # partial training transaction.
             for task in tasks:
                 task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            try:
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
+            except BaseException:
+                if owns_serial:
+                    self._failed = True
+                raise
+            if owns_serial and isinstance(exc, asyncio.CancelledError):
+                # A chained cancellation can hide a sibling failure. Never
+                # reuse its IDs, or those of an unacknowledged actor RPC.
+                if (
+                    self._failed
+                    or self._committing_batch_serial is not None
+                    or self._step_serial != serial
+                    or any(not task.done() or (not task.cancelled() and task.exception() is not None) for task in tasks)
+                    or getattr(self._rollout_service, "active_groups", ())
+                    or getattr(self._rollout_service, "cancellation_confirms_drain", True) is not True
+                ):
+                    self._failed = True
+                else:
+                    self._retry_sample_ids = tuple(sample.sample_id for sample in sample_list)
+                    self._step_serial -= 1
             raise
 
-    def _all_infra_failure(
-        self, groups: Sequence[RolloutGroup], *, include_groups: bool,
+    def _infra_failure(
+        self, groups: Sequence[RolloutGroup], *, include_groups: bool, abort_on_partial: bool = False,
     ) -> StepResult | None:
-        if not groups or any(
+        if not abort_on_partial and any(
             rollout.status is not RolloutStatus.ERROR_INFRA for group in groups for rollout in group.rollouts
         ):
             return None
 
+        failed = sum(
+            rollout.status is RolloutStatus.ERROR_INFRA for group in groups for rollout in group.rollouts
+        )
+        if not failed:
+            return None
         total = sum(len(group.rollouts) for group in groups)
         affected = ", ".join(f"{group.group_id!r} (sample {group.sample_id!r})" for group in groups)
         # Keep the first available concrete cause in stable sample and sibling order.
@@ -848,17 +886,19 @@ class SyncController:
             ),
             "the rollout service reported ERROR_INFRA without further detail",
         )
-        error = f"Rollout infrastructure failure affected {total}/{total} slots across {affected}. First cause: {cause}"
+        error = (
+            f"Rollout infrastructure failure affected {failed}/{total} slots across {affected}. First cause: {cause}"
+        )
         self._failed = True
         logger.error("%s", error)
         return _attach_rollout_evidence(
             StepResult(
                 RunState.FAILED, self._version, 0, total, 0, False, error,
-                {group.group_id: () for group in groups},
+                _record_rewards(groups),
             ),
             groups,
             include_groups=include_groups,
-            excluded_by_reason={"all_infra_failure": total},
+            excluded_by_reason={"all_infra_failure" if failed == total else "infra_abort": total},
         )
 
     def _classify(self, groups: Sequence[RolloutGroup]) -> _BatchSelection:
@@ -967,11 +1007,6 @@ class SyncController:
         }
         if self._turn_ledger is not None:
             state['turn_ledger'] = self._turn_ledger
-        if self._prompt_filter is not None:
-            state["prompt_filter"] = {
-                **self._prompt_filter,
-                "selected_ids": list(self._prompt_filter["selected_ids"]),
-            }
         if force_checkpoint:
             return await self._persist_barrier(
                 state, optimizer_updated=optimizer_updated, force=True
@@ -1034,7 +1069,7 @@ class SyncController:
         include_groups: bool = False,
         rollout_window: tuple[float, float] | None = None,
     ) -> StepResult:
-        failure = self._all_infra_failure(groups, include_groups=include_groups)
+        failure = self._infra_failure(groups, include_groups=include_groups)
         if failure is not None:
             return failure
         now = time.monotonic()

@@ -7,7 +7,7 @@ import pyarrow.parquet as pq
 import pytest
 from torchtitan.components.data.types import TokenizedTrainingMicrobatch
 
-from titaninfra.config.data import StreamConfig
+from titaninfra.config import StreamConfig
 from titaninfra.data.elastic_plan import ShortWindow
 from titaninfra.data.grain_packing import Stream
 from titaninfra.data.grain_plan import Planner, ProbeLimit
@@ -157,6 +157,56 @@ def test_validation(stream):
     assert [int(b.loss_token_counts) for b in dl] == [3, 2, 2, 3] * 2 + [3, 2]
     assert dl.closed
     assert len(list(build(replace(cfg, repeat=False, steps=None)))) == 8
+
+
+@pytest.mark.parametrize("fail_log", [False, True])
+def test_validation_keeps_control_group_until_cleanup(stream, monkeypatch, fail_log):
+    from contextlib import nullcontext
+    from types import SimpleNamespace as NS
+
+    import torch
+
+    from titaninfra.engine import grain
+
+    cfg = config(stream).for_validation(2)
+    model = torch.nn.Linear(1, 1)
+    events = []
+
+    def make_loader(**kwargs):
+        dl = cfg.build(**kwargs)
+        collect = dl.group.collect
+
+        def checked_collect(fn):
+            assert not dl.closed, "validation used a closed control group"
+            return collect(fn)
+
+        monkeypatch.setattr(dl.group, "collect", checked_collect)
+        monkeypatch.setattr(dl.group, "close", lambda: events.append(("closed", model.training)))
+        return dl
+
+    def log_validation(*, loss, step, **kwargs):
+        events.append(("logged", step, loss))
+        if fail_log:
+            raise RuntimeError("injected metric failure")
+
+    monkeypatch.setattr(grain, "eval_loss", lambda *args: (2.5, 1))
+    validator = NS(
+        dl_config=NS(build=make_loader),
+        dp_world_size=1,
+        dp_rank=0,
+        tokenizer=None,
+        seq_len=5,
+        num_tokens_per_microbatch=5,
+        vision_processor=None,
+        metrics_processor=NS(reset=lambda: None, log_validation=log_validation),
+        parallelism_context=NS(activate_spmd=nullcontext),
+        parallelism=None,
+        loss_fn=None,
+        config=NS(steps=2),
+    )
+    with pytest.raises(RuntimeError, match="injected metric failure") if fail_log else nullcontext():
+        grain.DenseValidator.validate(validator, [model], 7)
+    assert events == [("logged", 7, 1.0), ("closed", True)]
 
 
 def test_invalid(stream, monkeypatch):

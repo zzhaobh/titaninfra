@@ -915,6 +915,119 @@ def test_capacity_pool_overlapping_groups_keep_filling_the_fast_replica(via_acto
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize("limit", [None, 1])
+def test_disabled_session_logging_keeps_routing_and_release(monkeypatch, limit):
+    from types import SimpleNamespace
+
+    from titaninfra.rl.runtime.actors import _GeneratorClient
+    from titaninfra.rl.services import generator_pool
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("logging disabled")
+
+    monkeypatch.setattr(generator_pool, "_configure_session_logging", unexpected)
+    monkeypatch.setattr(generator_pool.logger, "info", unexpected)
+    monkeypatch.setattr(generator_pool, "time", SimpleNamespace(monotonic_ns=unexpected))
+    client = _GeneratorClient(
+        _ActorHandle(_FakeGenerator("g0")), max_inflight=limit, trace_credits=True, log_sessions=False
+    )
+    pool = client._pool
+    for turn in range(2):
+        request = f"s-0-1-turn-{turn}"
+        assert asyncio.run(pool.generate(request, (1,))).request_id == request
+        assert pool.active_session_leases == ("s-0-1",)
+    pool.release_session("s-0-1")
+    assert not pool.active_session_leases
+    if limit is not None:
+        assert pool._inflight == [0]
+
+
+def test_credit_tracing_is_opt_in(monkeypatch):
+    from types import SimpleNamespace
+
+    from titaninfra.rl.services import generator_pool
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("disabled credit tracing ran")
+
+    reservations = []
+
+    def count(values):
+        reservations.append(tuple(values))
+        return sum(values)
+
+    monkeypatch.setattr(generator_pool, "time", SimpleNamespace(monotonic_ns=unexpected))
+    monkeypatch.setattr(generator_pool, "sum", count, raising=False)
+    pool = generator_pool.GeneratorPool([_FakeGenerator("a")], max_inflight=1)
+    monkeypatch.setattr(pool, "_log_credit", unexpected)
+    assert asyncio.run(pool.generate("g1-0-0-1", (1,))).request_id == "g1-0-0-1"
+    assert reservations == [(0,)]
+    assert pool._inflight == [0]
+
+
+def test_request_ready_precedes_sticky_credit_wait_and_records_cancellation(monkeypatch):
+    from types import SimpleNamespace
+
+    from titaninfra.rl.services import generator_pool
+
+    events = []
+    ticks = iter(range(100, 111))
+
+    def observe(message, *args):
+        if message.startswith("rl_request "):
+            events.append(message % args)
+
+    monkeypatch.setattr(generator_pool, "time", SimpleNamespace(monotonic_ns=ticks.__next__))
+    monkeypatch.setattr(generator_pool.logger, "info", observe)
+
+    async def exercise():
+        starts = asyncio.Queue()
+        pool = generator_pool.GeneratorPool.from_actors(
+            [_ActorHandle(_GatedGenerate(i, starts)) for i in range(2)], max_inflight=2, trace_credits=True
+        )
+        first = asyncio.create_task(pool.generate("g1-0-0-1-turn-0", (1,)))
+        _, gate = await _started(starts, 0, "g1-0-0-1-turn-0")
+        waiting = asyncio.create_task(pool.generate("g1-0-0-1-turn-1", (2,)))
+        cancelled = asyncio.create_task(pool.generate("g1-0-0-1-summary-0", (3,)))
+        await asyncio.sleep(0)
+        assert starts.empty() and pool._inflight == [1, 0]
+        cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+        gate.set_result(None)
+        await first
+        completion, next_gate = await _started(starts, 0, "g1-0-0-1-turn-1")
+        next_gate.set_result(None)
+        assert await waiting is completion
+        pool.release_session("g1-0-0-1")
+        active = asyncio.create_task(pool.generate("g1-1-0-2", (4,)))
+        _, cancelled_gate = await _started(starts, 1, "g1-1-0-2")
+        active.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await active
+        assert cancelled_gate.cancelled()
+        pool.release_session("g1-1-0-2")
+        assert not pool.active_session_leases and pool._inflight == [0, 0]
+
+    asyncio.run(exercise())
+    assert len(events) == 7
+    assert events[0] == (
+        "rl_request admitted monotonic_ns=101 request=g1-0-0-1-turn-0 replica=0 inflight=1 replica_inflight=1 "
+        "limit=2 replica_limit=1 new_session=1 ready_ns=100 pinned_replica=-1"
+    )
+    assert events[1] == (
+        "rl_request cancelled_before_admission monotonic_ns=104 request=g1-0-0-1-summary-0 "
+        "ready_ns=103 pinned_replica=0"
+    )
+    assert events[2].startswith("rl_request returned monotonic_ns=105 request=g1-0-0-1-turn-0 ")
+    assert events[3].startswith("rl_request admitted monotonic_ns=106 request=g1-0-0-1-turn-1 replica=0 ")
+    assert events[3].endswith("new_session=0 ready_ns=102 pinned_replica=0")
+    assert events[4].startswith("rl_request returned monotonic_ns=107 request=g1-0-0-1-turn-1 ")
+    assert events[4].endswith(" outcome=ok")
+    assert events[6].startswith("rl_request returned monotonic_ns=110 request=g1-1-0-2 ")
+    assert events[6].endswith(" outcome=cancelled")
+
+
 def test_capacity_pool_honors_sticky_waiters_without_blocking_an_idle_replica():
     async def exercise():
         pool, starts = _capacity_pool(2)

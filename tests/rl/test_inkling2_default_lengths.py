@@ -1,8 +1,6 @@
 import pytest
 
 from examples.rl.inkling2_mini_grpo import build_config
-from titaninfra.rl.config import PromptFilterConfig
-from titaninfra.rl.prompt_filter_state import screening_config
 
 
 @pytest.mark.parametrize(
@@ -39,17 +37,3 @@ def test_mini_length_budget(settings, window, prompt, response):
 def test_mini_rejects_conflicting_length_budgets(settings, error):
     with pytest.raises(ValueError, match=error):
         build_config(**settings)
-
-
-@pytest.mark.parametrize(
-    ("settings", "context", "response"),
-    [({}, 32768, 16384), ({"context_tokens": 8192, "max_response_tokens": 4096}, 8192, 4096)],
-)
-def test_native_screening_inherits_recipe_length_budget(settings, context, response):
-    config = build_config(**settings).model_copy(
-        update={"prompt_filter": PromptFilterConfig(enabled=True, sample_count=8)}
-    )
-    screening = screening_config(config)
-    assert screening.generator.max_model_len == context
-    assert screening.generator.max_tokens == screening.rollout.max_response_tokens == response
-    assert screening.rollout.max_prompt_tokens == 1024

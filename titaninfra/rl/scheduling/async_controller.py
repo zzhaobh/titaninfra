@@ -8,7 +8,7 @@ from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass, fields, replace
 
-from titaninfra.rl.config import AsyncConfig, ScheduleMode
+from titaninfra.config import AsyncConfig, ScheduleMode
 from titaninfra.rl.errors import RolloutPolicyError
 from titaninfra.rl.scheduling.controller import (
     ControllerStateError,

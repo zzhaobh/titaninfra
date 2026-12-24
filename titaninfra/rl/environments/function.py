@@ -8,17 +8,15 @@ inference-backend imports; the backend is always injected as a callable.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
-
+import titaninfra.config.environment as env_config
+import titaninfra.config.repetition as repetition
 from titaninfra.rl.errors import RolloutPolicyError
-from titaninfra.rl.gym.config import normalize_trusted_path
-from titaninfra.rl.repetition import RepetitionDetectionConfig, valid_finish
+from titaninfra.rl.repetition import valid_finish
 from titaninfra.rl.types import Completion, Rollout, RolloutStatus, RubricOutput, Turn
 
 logger = logging.getLogger(__name__)
@@ -29,67 +27,6 @@ GenerateFn = Callable[[tuple[Message, ...]], Awaitable[Completion]]
 _FINISHED = "stop"
 _LENGTH_TRUNCATED = "length"
 _PARSE_FAILURE_FINISH_REASONS = frozenset({"parse_error", "error_parse"})
-
-
-class FunctionEnvConfig(BaseModel):
-    """Tunables and trusted import paths for the single-turn function environment.
-
-    ``dataset`` and ``rollout_fn`` stay optional so runtime-only callers keep
-    working with the default ``FunctionEnvConfig()``; the root
-    ``titaninfra.rl.config.RLConfig`` requires both for a production recipe.
-    The type parses ``max_turns >= 1``, but any value other than 1 is
-    rejected — by ``RLConfig`` at recipe level and by
-    ``run_function_rollout`` at runtime — because the function environment
-    is strictly single-turn in this phase.
-    """
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    timeout_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
-    dataset: str | None = Field(default=None, min_length=1)
-    rollout_fn: str | None = Field(default=None, min_length=1)
-    max_turns: int = Field(default=1, ge=1)
-    dataset_mode: Literal["stream", "fixed_batch"] = "stream"
-    """Dataset traversal policy. ``stream`` consumes each sample once in order.
-    ``fixed_batch`` reuses the first ``num_prompts_per_step`` unique samples for
-    every update, including after resume; the persisted cursor counts presented
-    prompt slots rather than unique samples skipped from the dataset.
-    """
-    dataset_kwargs: dict[str, Any] = Field(default_factory=dict)
-    """Keyword arguments handed exactly once to the trusted dataset config or
-    factory when the facade instantiates it (e.g. ``split`` / ``seed`` /
-    ``max_samples`` for ``GSM8KDataset.Config``).
-
-    Keys must be strings and the mapping must be JSON-serializable because the
-    recipe dump — kwargs included — is hashed into the resolved config. The
-    default empty mapping keeps the legacy default-construction semantics.
-    """
-
-    @field_validator("dataset", "rollout_fn", mode="before")
-    @classmethod
-    def _normalize_gym_trusted_paths(cls, value: Any) -> Any:
-        # Legacy titaninfra.rl.{rl_gym,if_gym} gym paths in historical recipes
-        # normalize to the canonical titaninfra.rl.gym home before any Literal
-        # or trusted-path validation runs.
-        return normalize_trusted_path(value)
-
-    @field_validator("dataset_kwargs", mode="before")
-    @classmethod
-    def _validate_dataset_kwargs(cls, value: Any) -> Any:
-        if not isinstance(value, dict):
-            raise ValueError(f"dataset_kwargs must be a mapping, got {value!r}")
-        for key in value:
-            # bool first: True is an int subclass and json.dumps would
-            # silently stringify it.
-            if isinstance(key, bool) or not isinstance(key, str):
-                raise ValueError(f"dataset_kwargs keys must be strings, got {key!r}")
-        try:
-            json.dumps(value)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(
-                f"dataset_kwargs must be JSON-serializable: {exc}"
-            ) from exc
-        return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,7 +65,7 @@ class GenerateContext:
 
 
 def _status_for_completion(
-    completion: Completion, detector: RepetitionDetectionConfig | None = None
+    completion: Completion, detector: repetition.RepetitionDetectionConfig | None = None
 ) -> RolloutStatus:
     finish_reason = completion.finish_reason
     if finish_reason in _PARSE_FAILURE_FINISH_REASONS and completion.stop_reason is None:
@@ -142,7 +79,7 @@ def _status_for_completion(
     return RolloutStatus.REPETITION
 
 
-def _repetition_reward(detector: RepetitionDetectionConfig) -> RubricOutput:
+def _repetition_reward(detector: repetition.RepetitionDetectionConfig) -> RubricOutput:
     return RubricOutput(
         detector.reward,
         breakdown={"stop_reason": "repetition_detected", "repetition_detection": detector.sampling_params()},
@@ -184,9 +121,9 @@ async def run_function_rollout(
     rollout_fn: RolloutFn | None = None,
     reward_fn: RewardFn | None = None,
     policy_version: int = 0,
-    config: FunctionEnvConfig | None = None,
+    config: env_config.FunctionEnvConfig | None = None,
     prompt_token_ids: tuple[int, ...] | None = None,
-    repetition_detection: RepetitionDetectionConfig | None = None,
+    repetition_detection: repetition.RepetitionDetectionConfig | None = None,
 ) -> Rollout:
     """Run one single-turn rollout for ``sample`` and return a completed ``Rollout``.
 
@@ -216,7 +153,7 @@ async def run_function_rollout(
     stored verbatim on the single produced ``Turn``. ``None`` keeps the
     default path with an empty prompt on the turn.
     """
-    config = config or FunctionEnvConfig()
+    config = config or env_config.FunctionEnvConfig()
     if config.max_turns != 1:
         raise ValueError(
             "run_function_rollout is strictly single-turn and requires "

@@ -3,7 +3,8 @@
 import argparse
 from pathlib import Path
 
-from titaninfra import ModelConfig, PackStrategy, StreamConfig, TrainConfig, Trainer
+from titaninfra import Trainer
+from titaninfra.config import AdamWConfig, CosineSchedulerConfig, ModelConfig, PackStrategy, StreamConfig, TrainConfig
 
 
 def build_config(
@@ -26,22 +27,24 @@ def build_config(
         compile=False,
     )
     train = TrainConfig(
-        data_backend="grain",
+        data_loading="streaming",
         grain_end_policy="strict",
         tokenizer_path=model_dir,
         local_batch_size=1,
         global_batch_size=-1,
         seq_len=8_192,
-        optimizer_name="AdamW",
-        lr=1e-5,
-        beta1=0.9,
-        beta2=0.95,
-        eps=1e-8,
-        weight_decay=0.1,
-        optimizer_state_dtype="fp32",
-        warmup_steps=200,
-        min_lr_ratio=0.1,
-        lr_decay_type="cosine",
+        optimizer=AdamWConfig(
+            lr=1e-5,
+            beta1=0.9,
+            beta2=0.95,
+            eps=1e-8,
+            weight_decay=0.1,
+            state_dtype="fp32",
+        ),
+        scheduler=CosineSchedulerConfig(
+            warmup_steps=200,
+            min_lr_ratio=0.1,
+        ),
         max_grad_norm=1.0,
         ckpt_interval=500,
         keep_latest_k=3,

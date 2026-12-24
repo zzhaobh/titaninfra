@@ -2,132 +2,172 @@ import pytest
 
 
 def train(**opts):
-    from titaninfra import TrainConfig
+    from titaninfra.config import AdamWConfig, CosineSchedulerConfig, TrainConfig
 
     return TrainConfig(
         local_batch_size=1,
         global_batch_size=1,
         seq_len=256,
         steps=10,
-        lr=0.001,
-        optimizer_name="AdamW",
-        beta1=0.9,
-        beta2=0.95,
-        eps=1e-8,
-        weight_decay=0.1,
-        optimizer_state_dtype="fp32",
-        min_lr_ratio=0.1,
-        lr_decay_type="cosine",
-        warmup_steps=1,
+        optimizer=AdamWConfig(
+            lr=0.001,
+            beta1=0.9,
+            beta2=0.95,
+            eps=1e-8,
+            weight_decay=0.1,
+            state_dtype="fp32",
+        ),
+        scheduler=CosineSchedulerConfig(
+            min_lr_ratio=0.1,
+            warmup_steps=1,
+        ),
         max_grad_norm=1,
         **opts,
     )
 
 
-def test_shared():
-    from titaninfra import DiagnosticsConfig, TrainConfig
-    from titaninfra.rl import DiagnosticsConfig as RLDiagnostics
+def test_one_owner_and_atomic_edit():
+    from titaninfra.config import BlockMetricsConfig, LoggingConfig, TrainConfig
+    from titaninfra.config.schedule import resolve_schedule
 
-    assert DiagnosticsConfig is RLDiagnostics
-    cfg = train(
-        data_backend="grain",
-        diagnostics=DiagnosticsConfig(
-            block_metrics=True, enable_moe_health_monitor=True, enable_profiling=True, resources={"enabled": True}
-        ),
-    )
-    assert cfg.block_metrics.enabled and cfg.enable_moe_health_monitor and cfg.enable_profiling
-    assert cfg.logging.resources is cfg.diagnostics.resources
-    assert "resources" not in cfg.model_dump()["logging"]
-    assert TrainConfig.model_validate_json(cfg.model_dump_json()) == cfg
-    copy = cfg.model_copy(update={"enable_profiling": False})
-    assert not copy.diagnostics.enable_profiling and cfg.enable_profiling
+    assert not hasattr(LoggingConfig, "preset")
+    assert "diagnostics" not in TrainConfig.model_fields
+    cfg = train(logging={
+        "diagnostics": {
+            "block_metrics": BlockMetricsConfig(enabled=True),
+            "moe_health": {"enabled": True},
+            "resources": {"enabled": True},
+        },
+        "profiling": {"kineto": True},
+    })
+    assert cfg.block_metrics.enabled and cfg.logging.diagnostics.moe_health.enabled
+    assert cfg.logging.diagnostics.resources.enabled and cfg.logging.profiling.kineto
+    before = cfg.model_dump()
+    with pytest.raises(ValueError, match="profile_freq"):
+        cfg.model_copy(update={"logging": {"profiling": {"profile_freq": 1}}})
+    assert cfg.model_dump() == before
+    edited = cfg.model_copy(update={"logging": {"profiling": {"kineto": False}}})
+    assert not edited.logging.profiling.kineto and cfg.logging.profiling.kineto
+    assert resolve_schedule(edited).diagnostics == resolve_schedule(cfg).diagnostics
 
 
-def test_aliases():
-    cfg = train(enable_sv_entropy_monitor=True, sv_entropy_interval=50, logging={"resources": {"enabled": True}})
-    assert cfg.diagnostics.sv_entropy_interval == 50 and cfg.diagnostics.resources.enabled
+@pytest.mark.parametrize("old", [
+    {"diagnostics": {}},
+    {"enable_profiling": False},
+    {"enable_sv_entropy_monitor": True},
+    {"block_metrics": False},
+    {"logging": {"resources": {"enabled": True}}},
+    {"logging": {"preset": "debug"}},
+])
+def test_recipe_rejects_retired_owners(old):
+    with pytest.raises(ValueError):
+        train(**old)
+    with pytest.raises(ValueError):
+        train().model_copy(update=old)
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+def test_first_logging_edit_after_reload_preserves_implicit_and_explicit_ownership(sparse):
+    patch = {"logging": {
+        "metrics": {"interval": 3},
+        "checkpoint": {"interval": 7, "keep_latest_k": 2, "save_first": True},
+        "wandb": {"enabled": True},
+    }}
+    cfg = train()
+    restored = type(cfg).model_validate_json(cfg.model_dump_json(exclude_unset=sparse))
+    edited = restored.model_copy(update=patch)
+    assert edited.model_dump() == cfg.model_copy(update=patch).model_dump()
+    assert edited.enable_wandb and edited.log_interval == 3
+    assert edited.ckpt_interval == 7 and edited.enable_first_step_checkpoint
+    for field, value in (("enable_wandb", False), ("log_interval", 10), ("ckpt_interval", 500)):
+        explicit = train(**{field: value})
+        restored = type(cfg).model_validate_json(explicit.model_dump_json(exclude_unset=sparse))
+        with pytest.raises(ValueError, match=field):
+            restored.model_copy(update=patch)
+
+
+def test_master_masks_work_without_destroying_user_choices_or_save_schedule():
+    from titaninfra.config.schedule import resolve_schedule
+
+    cfg = train(logging={
+        "enabled": False,
+        "metrics": {"interval": 4},
+        "diagnostics": {
+            "interval": 4,
+            "resources": {"enabled": True, "training_memory": True},
+            "block_metrics": {"enabled": True},
+            "moe_health": {"enabled": True, "ep_reduce_interval": 4},
+            "sv_entropy": {"enabled": True},
+            "weight_norm": {"enabled": True},
+        },
+        "checkpoint": {"interval": 4, "save_last": True},
+        "profiling": {"kineto": True},
+        "wandb": {"enabled": True},
+        "trackio": {"enabled": True},
+    })
+    plan = resolve_schedule(cfg)
     assert not cfg.block_metrics.enabled
-    with pytest.raises(ValueError):
-        train(diagnostics={"enable_profiling": True}, enable_profiling=False)
-    with pytest.raises(ValueError):
-        train(diagnostics={"resources": {"enabled": True}}, logging={"resources": {"enabled": False}})
-    with pytest.raises(ValueError):
-        train(diagnostics={"enable_sv_entropy_monitor": True, "sv_entropy_interval": 7}, log_interval=10)
+    assert not any((plan.metrics.enabled, plan.has_metrics, plan.tensorboard, plan.trackio, plan.wandb))
+    assert not plan.profiling.kineto and not plan.diagnostics.resources.enabled
+    assert vars_for_due(plan.due(4)) == {"checkpoint"}
+    assert plan.due(5, final=True).checkpoint
+    assert not plan.due(5).checkpoint
+    restored = type(cfg).model_validate_json(cfg.model_dump_json())
+    assert resolve_schedule(restored) == plan
+    assert restored.logging.diagnostics.moe_health.interval is None
+    assert restored.logging.diagnostics.resources.training_memory
+    on = restored.model_copy(update={"logging": {"enabled": True}})
+    assert on.block_metrics.enabled
+    active = resolve_schedule(on)
+    assert active.profiling.kineto and active.trackio and active.wandb
+    assert vars_for_due(active.due(4)) == {
+        "metrics", "moe_health", "ep_reduce", "sv_entropy", "weight_norm", "checkpoint"
+    }
 
 
-def test_rl_diagnostics():
-    from tests.rl.test_public_config import _make_config
-    from titaninfra import BlockMetricsConfig, DiagnosticsConfig
+def vars_for_due(due):
+    from dataclasses import asdict
 
-    cfg = _make_config()
-
-    def make(**kwargs):
-        return type(cfg).model_validate({**vars(cfg), **kwargs})
-
-    on = make(diagnostics=DiagnosticsConfig(resources={"enabled": True}, block_metrics=True, logprob_ulp=True))
-    assert on.train.logging.resources.enabled and on.diagnostics.block_metrics is True
-    assert make(diagnostics=DiagnosticsConfig(block_metrics=BlockMetricsConfig())).diagnostics.block_metrics is False
-    with pytest.raises(ValueError, match="unsupported RL"):
-        make(diagnostics=DiagnosticsConfig(enable_profiling=True))
-    with pytest.raises(ValueError, match="conflicting"):
-        make(train=on.train, diagnostics=DiagnosticsConfig(resources={"enabled": False}))
+    return {key for key, value in asdict(due).items() if value}
 
 
-def test_copy_resources():
-    cfg = train(logging={"resources": {"enabled": True}})
-    assert cfg.model_copy(update={"logging": {"task": "sft"}}).logging.resources.enabled
-    assert not cfg.model_copy(update={"logging": {"resources": {"enabled": False}}}).diagnostics.resources.enabled
-    assert cfg.model_copy(update={"diagnostics": {"enable_profiling": True}}).enable_profiling
+def test_probe_validation_and_nested_copy():
+    with pytest.raises(ValueError, match="block_metrics"):
+        train(data_loading="full_preload", logging={"diagnostics": {"block_metrics": {"enabled": True}}})
+    with pytest.raises(ValueError, match="nsys_range"):
+        train(data_loading="full_preload", logging={"profiling": {"nsys_range": "1:3"}})
+    with pytest.raises(ValueError, match="kineto"):
+        train(logging={"profiling": {"kineto": True, "nsys_range": "1:3"}})
+    with pytest.raises(ValueError, match="ep_reduce_interval"):
+        train(logging={"diagnostics": {"moe_health": {"ep_reduce_interval": -1}}})
 
 
-def test_rl_copy():
-    from tests.rl.test_public_config import _make_config
-    from titaninfra import BlockMetricsConfig, DiagnosticsConfig
+def test_rl_diagnostics_only_under_training_logging():
+    from tests.rl.public_config_fixtures import _make_config
+    from titaninfra.config import RLConfig, RLDiagnosticsConfig
+    from titaninfra.config.schedule import resolve_schedule
 
     base = _make_config()
-    cfg = base.model_copy(
-        update={"diagnostics": DiagnosticsConfig(block_metrics=BlockMetricsConfig(), resources={"enabled": True})}
-    )
-    assert cfg.diagnostics.block_metrics is False
-    assert cfg.train.logging.resources.enabled
-    assert not base.train.logging.resources.enabled
+    assert "diagnostics" not in RLConfig.model_fields
+    with pytest.raises(ValueError, match="diagnostics"):
+        base.model_copy(update={"diagnostics": {}})
     with pytest.raises(ValueError, match="unsupported RL"):
-        base.model_copy(update={"diagnostics": DiagnosticsConfig(enable_moe_health_monitor=True)})
-
-
-def test_rl_resource_copy():
-    from tests.rl.test_public_config import _make_config, _train
-    from titaninfra import DiagnosticsConfig
-
-    cfg = _make_config(train=_train(logging={"resources": {"enabled": True}}))
-    copy = cfg.model_copy(update={"diagnostics": DiagnosticsConfig(logprob_ulp=True)})
-    assert copy.train.logging.resources.enabled and copy.diagnostics.resources.enabled
-    assert type(copy).model_validate_json(copy.model_dump_json()).diagnostics == copy.diagnostics
-
-
-def test_resources_single_source():
-    cfg = train(diagnostics={"resources": {"enabled": True}})
-    with pytest.raises((ValueError, AttributeError)):
-        cfg.logging.resources = {"enabled": False}
-    assert cfg.logging.resources is cfg.diagnostics.resources
-    with pytest.raises((ValueError, AttributeError)):
-        cfg.diagnostics = {}
-
-
-def test_diagnostics_defaults_and_conflicts():
-    from titaninfra import DiagnosticsConfig
-
-    cfg = train()
-    assert cfg.logging.resources is cfg.diagnostics.resources
-    assert not cfg.enable_moe_health_monitor and not cfg.enable_profiling
-    with pytest.raises(ValueError):
-        train(diagnostics=DiagnosticsConfig(logprob_ulp=True))
-    with pytest.raises(ValueError, match="block_metrics"):
-        train(data_backend="torchtitan", diagnostics=DiagnosticsConfig(block_metrics=True))
-    with pytest.raises(ValueError):
-        train(diagnostics={"moe_health_ep_reduce_interval": -1})
-    with pytest.raises(ValueError):
-        cfg.model_copy(update={"profile_freq": 0})
+        base.model_copy(update={"train": {"logging": {"profiling": {"kineto": True}}}})
+    with pytest.raises(ValueError, match="unsupported RL"):
+        base.model_copy(update={"train": {"logging": {"diagnostics": {"moe_health": {"enabled": True}}}}})
+    on = base.model_copy(update={"train": {"logging": {
+        "rl": RLDiagnosticsConfig(block_metrics=True, record_rollouts=True, logprob_ulp=True),
+        "diagnostics": {"resources": {"enabled": True, "vllm_scrape": True}},
+    }}})
+    assert on.train.logging.rl.needs_rollout_groups
+    assert on.train.logging.rl.block_metrics and on.train.logging.diagnostics.resources.vllm_scrape
+    off = on.model_copy(update={"train": {"logging": {"enabled": False}}})
+    assert off.train.logging.rl == on.train.logging.rl
+    effective = resolve_schedule(off.train, rl=True)
+    assert not effective.rl.needs_rollout_groups
+    assert not effective.rl.block_metrics and not effective.rl.logprob_ulp
+    assert not effective.diagnostics.resources.vllm_scrape
+    assert RLConfig.model_validate_json(off.model_dump_json()).train.logging.rl == on.train.logging.rl
 
 
 @pytest.mark.parametrize("sparse", [False, True])
@@ -135,43 +175,73 @@ def test_rl_export_single_owner(sparse):
     import json
     from copy import deepcopy
 
-    from examples.rl.kimi_math import build_config
+    from tests.rl.public_config_fixtures import _make_config
 
-    cfg = build_config()
-    raw = cfg.model_dump(mode="json")
-    assert "diagnostics" not in raw["train"]
-    raw["train"]["logging"]["resources"] = {"enabled": True}
-    raw.pop("diagnostics")
-    cfg = type(cfg).model_validate(raw)
+    cfg = _make_config().model_copy(update={"train": {"logging": {
+        "diagnostics": {"resources": {"enabled": True}},
+        "rl": {"record_rollouts": True},
+    }}})
     for obj in (cfg, cfg.model_copy(deep=True), deepcopy(cfg)):
         data = obj.model_dump(mode="json", exclude_unset=sparse)
         assert data == json.loads(obj.model_dump_json(exclude_unset=sparse))
-        assert "diagnostics" not in obj.model_dump(exclude_unset=sparse)["train"]
-        assert "resources" not in data["train"]["logging"]
-        assert data["diagnostics"]["resources"]["enabled"]
-        assert obj.train.logging.resources is obj.diagnostics.resources
-        data["diagnostics"]["resources"] = {"enabled": False}
+        assert "diagnostics" not in data and "diagnostics" not in data["train"]
+        logging = data["train"]["logging"]
+        assert "resources" not in logging and "resources" not in logging["rl"]
+        assert logging["rl"]["record_rollouts"] and logging["diagnostics"]["resources"]["enabled"]
+        logging["diagnostics"]["resources"]["enabled"] = False
         restored = type(cfg).model_validate(data)
-        assert not restored.train.logging.resources.enabled
+        assert not restored.train.logging.diagnostics.resources.enabled
 
 
-def test_train_export_and_legacy():
-    from titaninfra import TrainConfig
+def test_archived_ordinary_controls_are_read_only():
+    from copy import deepcopy
 
-    cfg = train(logging={"resources": {"enabled": True}}, enable_profiling=True)
-    data = cfg.model_dump()
-    assert set(data["diagnostics"]) == {"enable_profiling", "resources"}
-    data["logging"]["resources"] = {"enabled": True}
-    assert TrainConfig.model_validate(data) == cfg
-    data["logging"]["resources"] = {"enabled": False}
+    from titaninfra.config import TrainConfig
+
+    old = train(log_interval=5).model_dump(mode="json")
+    old["diagnostics"] = {
+        "resources": {"enabled": True}, "enable_moe_health_monitor": True, "block_metrics": True,
+        "enable_profiling": True, "profile_memory": True, "profile_freq": 8,
+    }
+    untouched = deepcopy(old)
+    cfg = TrainConfig.from_manifest(old)
+    assert old == untouched
+    assert cfg.logging.diagnostics.resources.enabled and cfg.block_metrics.enabled
+    assert cfg.logging.diagnostics.moe_health.mode == "window"
+    assert cfg.logging.diagnostics.moe_health.interval == 5
+    assert cfg.logging.profiling.kineto and cfg.logging.profiling.memory_snapshot
+    assert cfg.logging.profiling.profile_freq == 8
+    assert TrainConfig.model_validate(cfg.model_dump()).model_dump() == cfg.model_dump()
+    old["logging"]["resources"] = {"enabled": False}
     with pytest.raises(ValueError, match="resources"):
-        TrainConfig.model_validate(data)
+        TrainConfig.from_manifest(old)
+    with pytest.raises(ValueError, match="unknown"):
+        TrainConfig.from_manifest({**untouched, "diagnostics": {"unknown": True}})
+
+
+def test_legacy_rl_monitoring_migration_preserves_original_payload():
+    from copy import deepcopy
+
+    from tests.rl.public_config_fixtures import _make_config
+    from titaninfra.config import RLConfig
+
+    raw = _make_config().model_dump(mode="json")
+    raw["train"]["logging"].pop("rl", None)
+    raw["diagnostics"] = {"block_metrics": {"enabled": True}, "resources": {"enabled": True}, "logprob_ulp": True}
+    before = deepcopy(raw)
+    loaded = RLConfig.from_manifest(raw)
+    assert raw == before
+    assert loaded.train.logging.rl.logprob_ulp and loaded.train.logging.rl.block_metrics
+    assert loaded.train.logging.diagnostics.resources.enabled
+    raw["train"]["logging"]["rl"] = {"logprob_ulp": False}
+    with pytest.raises(ValueError, match="duplicate"):
+        RLConfig.from_manifest(raw)
 
 
 @pytest.mark.parametrize("wandb", [True, False])
 @pytest.mark.parametrize("trackio", [True, False])
 def test_archive_backend_switches(wandb, trackio):
-    from titaninfra.monitoring.config import LoggingConfig, TrackioConfig, WandbConfig
+    from titaninfra.config import LoggingConfig, TrackioConfig, WandbConfig
 
     logging = LoggingConfig(wandb=WandbConfig(enabled=wandb), trackio=TrackioConfig(enabled=trackio))
     cfg = train(logging=logging, wandb_run_id="sdk-id")
@@ -200,7 +270,7 @@ def test_archive_legacy_recipe_and_conflicts():
 
 @pytest.mark.parametrize("name", ["", ".", "..", "/abc", "../abc", "a\\b", "a\n", "a" * 161])
 def test_archive_unsafe_names(name):
-    from titaninfra.monitoring.config import LoggingConfig
+    from titaninfra.config import LoggingConfig
 
     for field in ("project", "experiment_name"):
         with pytest.raises(ValueError):
@@ -217,7 +287,7 @@ def test_archive_invalid_options(opts):
 def test_schedule_independent_due_resume_and_empty_draws():
     from dataclasses import FrozenInstanceError
 
-    from titaninfra.monitoring.schedule import resolve_schedule
+    from titaninfra.config.schedule import resolve_schedule
 
     config = train(logging={
         "metrics": {"interval": 3},
@@ -230,8 +300,8 @@ def test_schedule_independent_due_resume_and_empty_draws():
     })
     schedule = resolve_schedule(config)
     assert config.log_interval == 3 and config.ckpt_interval == 13
-    assert config.enable_sv_entropy_monitor and config.sv_entropy_interval == 11
-    assert config.enable_moe_health_monitor
+    assert schedule.diagnostics.sv_entropy.enabled and schedule.diagnostics.sv_entropy.interval == 11
+    assert schedule.diagnostics.moe_health.enabled
     due = {u: schedule.due(u, final=u == 26) for u in range(1, 27)}
     for key, steps in {
         "metrics": [3, 6, 9, 12, 15, 18, 21, 24],
@@ -259,19 +329,18 @@ def test_schedule_independent_due_resume_and_empty_draws():
 
 
 def test_schedule_aliases_offsets_and_save_reasons():
-    from titaninfra.monitoring.schedule import resolve_schedule
+    from titaninfra.config.schedule import resolve_schedule
 
     cfg = train(
         log_interval=10,
         ckpt_interval=15,
         enable_first_step_checkpoint=True,
         keep_latest_k=4,
-        enable_sv_entropy_monitor=True,
-        sv_entropy_interval=7,
         logging={
             "metrics": {"flush_interval_seconds": 2},
             "diagnostics": {
                 "interval": 250,
+                "sv_entropy": {"enabled": True, "interval": 7},
                 "moe_health": {"enabled": True, "offset": 25, "ep_reduce_interval": 13},
                 "weight_norm": {"enabled": True, "interval": 5, "offset": 1},
             },
@@ -293,50 +362,22 @@ def test_schedule_aliases_offsets_and_save_reasons():
     assert not any(resolve_schedule(disabled).due(u, final=True).checkpoint for u in (1, 2, 15))
 
 
-@pytest.mark.parametrize("name,expected", [
-    ("smoke", (1, 0, 0, 0, 0, 0, 0)),
-    ("debug", (1, 5, 10, 20, 5, 1, 0)),
-    ("research", (1, 50, 100, 100, 50, 5, 500)),
-    ("production", (5, 100, 500, 500, 200, 10, 2000)),
-])
-def test_schedule_presets_and_roundtrip(name, expected):
-    from titaninfra.monitoring.config import LoggingConfig
-    from titaninfra.monitoring.schedule import resolve_schedule
-
-    cfg = train(logging=LoggingConfig.preset(name))
-    plan = resolve_schedule(cfg)
-    probes = plan.diagnostics
-    assert cfg.diagnostics.resources is cfg.logging.resources
-    assert cfg.logging.resources == probes.resources
-    assert (cfg.logging.trackio is not None) == (name != "smoke")
-    assert (
-        plan.metrics.interval,
-        probes.moe_health.interval if probes.moe_health.enabled else 0,
-        probes.moe_health.ep_reduce_interval,
-        probes.sv_entropy.interval if probes.sv_entropy.enabled else 0,
-        probes.weight_norm.interval if probes.weight_norm.enabled else 0,
-        probes.resources.interval_seconds if probes.resources.enabled else 0,
-        plan.checkpoint.interval if plan.checkpoint.enabled else 0,
-    ) == expected
-    assert resolve_schedule(type(cfg).model_validate_json(cfg.model_dump_json())) == plan
-    assert resolve_schedule(cfg.model_copy(update={"enable_profiling": True})) == plan
-    reloaded = type(cfg).model_validate(cfg.model_dump())
-    patched = reloaded.model_copy(update={"logging": {
-        "metrics": {"interval": 9}, "checkpoint": {"enabled": True, "interval": 101, "save_first": True}
-    }})
-    assert patched.log_interval == 9 and patched.ckpt_interval == 101
-    assert patched.logging.save_weights and patched.enable_first_step_checkpoint
-    assert resolve_schedule(patched).diagnostics == probes
-
-
 def test_schedule_nested_override_and_alias_conflicts():
-    from titaninfra.monitoring.config import LoggingConfig
-    from titaninfra.monitoring.schedule import resolve_schedule
+    from titaninfra.config import LoggingConfig
+    from titaninfra.config.schedule import resolve_schedule
 
+    original = train(logging=LoggingConfig(
+        metrics={"interval": 1},
+        checkpoint={"interval": 500},
+        diagnostics={
+            "interval": 50,
+            "moe_health": {"enabled": True, "ep_reduce_interval": 100},
+            "sv_entropy": {"enabled": True, "interval": 100, "asynchronous": True},
+        },
+    ))
     patch = {"diagnostics": {"moe_health": {"interval": 10}}}
-    original = train(logging=LoggingConfig.preset("research"))
     copied = original.model_copy(update={"logging": patch})
-    cfg = train(logging=LoggingConfig.preset("research", **patch))
+    cfg = type(original).model_validate_json(original.model_dump_json()).model_copy(update={"logging": patch})
     plan = resolve_schedule(cfg)
     assert resolve_schedule(copied) == plan
     assert resolve_schedule(original).diagnostics.moe_health.interval == 50
@@ -347,10 +388,10 @@ def test_schedule_nested_override_and_alias_conflicts():
     for update in ({"log_interval": 8}, {"ckpt_interval": 25}, {"moe_health_ep_reduce_interval": 0},
                    {"log_interval": True}, {"enable_moe_health_monitor": False}):
         with pytest.raises(ValueError):
-            cfg.model_copy(update=update)
+            original.model_copy(update=update)
     with pytest.raises(ValueError, match="save_weights"):
         train(logging={"save_weights": True, "checkpoint": {"enabled": False}})
-    with pytest.raises(ValueError, match="resources"):
+    with pytest.raises(ValueError, match="diagnostics"):
         train(logging={"diagnostics": {"resources": {"enabled": True}}}, diagnostics={"resources": {"enabled": False}})
     assert {"metrics", "diagnostics", "checkpoint"}.isdisjoint(train().model_dump()["logging"])
 
@@ -378,7 +419,7 @@ def test_schedule_invalid_inputs(invalid):
 @pytest.mark.parametrize("probe", ["moe_health", "sv_entropy", "weight_norm"])
 def test_model_schedule_rejects_pipeline_probes_before_model_build(probe):
     from tests.conftest import make_test_model_config
-    from titaninfra.monitoring.schedule import validate_model_schedule
+    from titaninfra.config.schedule import validate_model_schedule
 
     model = make_test_model_config(name="deepseek_v3/16B", pp=2)
     with pytest.raises(ValueError, match=rf"{probe}.*PP1"):
@@ -388,20 +429,20 @@ def test_model_schedule_rejects_pipeline_probes_before_model_build(probe):
 
 def test_model_schedule_keeps_legacy_and_metrics_only_pipeline_paths():
     from tests.conftest import make_test_model_config
-    from titaninfra.monitoring.schedule import validate_model_schedule
+    from titaninfra.config.schedule import validate_model_schedule
 
     model = make_test_model_config(name="deepseek_v3/16B", pp=2)
-    validate_model_schedule(model, train(enable_moe_health_monitor=True))
-    validate_model_schedule(model, train(logging={"checkpoint": {"interval": 5}}, enable_sv_entropy_monitor=True))
+    validate_model_schedule(model, train(logging={"checkpoint": {"interval": 5}}))
     validate_model_schedule(model, train(logging={"metrics": {"interval": 2}}))
+    validate_model_schedule(model, train(logging={"enabled": False, "diagnostics": {"moe_health": {"enabled": True}}}))
     with pytest.raises(ValueError, match="moe_health.*PP1"):
-        validate_model_schedule(model, train(logging={"metrics": {"interval": 2}}, enable_moe_health_monitor=True))
+        validate_model_schedule(model, train(logging={"metrics": {"interval": 2}, "diagnostics": {"moe_health": {"enabled": True}}}))
 
 
 @pytest.mark.parametrize("tp,ep", [(1, 8), (2, 1), (2, 4)])
 def test_model_schedule_allows_non_pipeline_sharding(tp, ep):
     from tests.conftest import make_test_model_config
-    from titaninfra.monitoring.schedule import validate_model_schedule
+    from titaninfra.config.schedule import validate_model_schedule
 
     model = make_test_model_config(name="deepseek_v3/16B", tp=tp, ep=ep)
     probes = {key: {"enabled": True} for key in ("moe_health", "sv_entropy", "weight_norm")}
@@ -410,7 +451,7 @@ def test_model_schedule_allows_non_pipeline_sharding(tp, ep):
 
 def test_model_schedule_inkling_global_request_is_rank_local(caplog):
     from tests.conftest import make_test_model_config
-    from titaninfra.monitoring.schedule import validate_model_schedule
+    from titaninfra.config.schedule import validate_model_schedule
 
     model = make_test_model_config(name="inkling2_loop/Mini", ep=8)
     cfg = train(logging={"diagnostics": {"moe_health": {"enabled": True, "ep_reduce_interval": 10}}})
@@ -423,5 +464,9 @@ def test_model_schedule_inkling_global_request_is_rank_local(caplog):
     validate_model_schedule(model, local)
     assert "rank-local" not in caplog.text
     for axis in ("tp", "cp"):
+        with pytest.raises(ValueError, match="inkling2_loop requires tp=cp=pp=1"):
+            model.model_copy(update={axis: 2})
+        # Bypass the recipe validator only to exercise the independent dispatcher guard.
+        unchecked = type(model).model_construct(**{**vars(model), axis: 2})
         with pytest.raises(ValueError, match="TP1, CP1 and PP1"):
-            validate_model_schedule(model.model_copy(update={axis: 2}), cfg)
+            validate_model_schedule(unchecked, cfg)

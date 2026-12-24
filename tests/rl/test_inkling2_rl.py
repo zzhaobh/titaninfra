@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 from PIL import Image
+from pydantic import ValidationError
 
 from titaninfra.rl.environments.renderer import renderer_for_family
 from titaninfra.rl.vision import prepare_images
@@ -49,10 +50,10 @@ def test_grid(tokenizer):
     assert prepare_images(image_messages((224, 224)))[0].length == 64
 
 
-@pytest.mark.parametrize('key,value', [('tp', 2), ('pp', 2), ('cp', 2), ('ep_backend', 'deepep')])
+@pytest.mark.parametrize("key,value", [("tp", 2), ("pp", 2), ("cp", 2)])
 def test_parallelism(key, value):
     from examples.rl.inkling2_mini_grpo import build_config
-    from titaninfra.rl import RLConfig
+    from titaninfra.config import RLConfig
 
     data = build_config().model_dump()
     data['model'][key] = value
@@ -60,10 +61,165 @@ def test_parallelism(key, value):
         RLConfig(**data)
 
 
+@pytest.mark.parametrize("gpus,ep", [(4, 4), (8, 4), (8, 8)])
+def test_mini_deepep_switch_keeps_ordered_r3_and_sampler(gpus, ep):
+    from examples.rl.inkling2_mini_grpo import build_config
+    from titaninfra.config import RLConfig
+    from titaninfra.rl.expert_replay.visits import layer_visit_schedule
+
+    original = build_config(gpus=gpus, ep=ep)
+    assert original.model.ep_backend == "standard"
+    payload = original.model_dump()
+    payload["model"]["ep_backend"] = "deepep"
+    direct = RLConfig(**payload)
+    edited = original.model_copy(update={"model": {"ep_backend": "deepep"}})
+    assert RLConfig.model_validate_json(edited.model_dump_json()) == direct == edited
+    assert edited.model.ep_backend == "deepep" and original.model.ep_backend == "standard"
+    assert edited.generator == original.generator and edited.rollout == original.rollout
+    assert (edited.model.dp_replicate, edited.model.dp_shard, edited.model.ep) == (gpus // ep, ep, ep)
+    replay = edited.algorithm.expert_replay
+    assert replay.enabled and edited.generator.enable_prefix_caching and edited.generator.inkling2_r3_cache_isolation
+    assert (replay.num_hidden_layers, replay.num_route_layers, replay.top_k, replay.num_experts) == (24, 48, 8, 128)
+    assert (replay.loop_start, replay.loop_end, replay.loop_passes) == (6, 18, 3)
+    visits = layer_visit_schedule(
+        replay.num_hidden_layers, loop_start=replay.loop_start, loop_end=replay.loop_end, loop_passes=replay.loop_passes
+    )
+    expected = list(range(6)) + list(range(6, 18)) * 3 + list(range(18, 24))
+    assert [(v.slot, v.layer_index) for v in visits] == list(enumerate(expected))
+
+
+def test_mini_deepep_auto_shard_tracks_the_trainer_allocation():
+    from examples.rl.inkling2_mini_grpo import build_config
+
+    config = build_config(gpus=4).model_copy(update={"model": {"ep_backend": "deepep", "ep": 2, "dp_shard": -1}})
+    assert config.model.ep == 2 and config.model.dp_shard == -1
+    with pytest.raises(ValidationError, match=r"trainer_gpus=4 resolves model\.dp_shard=4.*model\.ep=8 must divide"):
+        config.model_copy(update={"model": {"ep": 8}})
+    with pytest.raises(ValidationError, match=r"trainer_gpus=4 cannot realize .*model\.dp_shard=8"):
+        config.model_copy(update={"model": {"dp_shard": 8}})
+    with pytest.raises(ValidationError, match=r"ep_backend='deepep' requires model\.ep>1"):
+        config.model_copy(update={"model": {"ep": 1}})
+
+
+@pytest.mark.parametrize(
+    ("trainers", "generators", "replicas", "ep", "shard", "shared"),
+    [
+        (8, 8, 1, 8, 8, True),
+        (8, 8, 2, 4, 4, True),
+        (4, 8, 1, 4, 4, True),
+        (4, 4, 1, 4, 4, False),
+        (2, 6, 1, 2, 2, False),
+    ],
+)
+def test_mini_automatic_shard_uses_only_training_ranks(trainers, generators, replicas, ep, shard, shared):
+    from examples.rl.inkling2_mini_grpo import build_config
+    from titaninfra.config import DisjointGPUConfig, RLConfig, ScheduleMode
+    from titaninfra.config._pipeline import resolve_dp_degree
+
+    base = build_config(gpus=8)
+    if shared:
+        placement = base.resources.model_copy(update={"trainer_gpus": trainers})
+    else:
+        placement = DisjointGPUConfig(
+            trainer_gpus=trainers,
+            generator_gpus=generators,
+            device_ids=base.resources.device_ids,
+            sleep_preserve_parameter_names=base.resources.sleep_preserve_parameter_names,
+        )
+    updated = base.model_copy(
+        update={"model": {"dp_replicate": replicas, "dp_shard": -1, "ep": ep}, "resources": placement}
+    )
+    recipe = RLConfig.model_validate_json(updated.model_dump_json())
+    assert recipe.resources.allocated_gpu_count == 8
+    assert recipe.resources.trainer_gpus == trainers and recipe.resources.generator_gpus == generators
+    assert recipe.model.dp_shard == -1 and recipe.model.ep == ep
+    dp = resolve_dp_degree(recipe.model, recipe.resources.trainer_gpus)
+    assert dp == trainers and dp // recipe.model.dp_replicate == shard
+    assert recipe.physical_schedule is (ScheduleMode.COLOCATED_SLEEP if shared else ScheduleMode.STATIC_DISJOINT)
+    for i in range(generators):
+        generator = recipe.generator_for_replica(i)
+        assert generator.enable_sleep_mode is shared
+        assert generator.gpu_memory_utilization == (0.45 if shared and i < trainers else 0.85)
+    if replicas == 2:
+        with pytest.raises(ValidationError, match=r"model\.ep=8 must divide"):
+            recipe.model_copy(update={"model": {"ep": 8}})
+    if trainers == 4:
+        with pytest.raises(ValidationError, match=r"trainer_gpus=4 cannot realize .*model\.dp_shard=8"):
+            recipe.model_copy(update={"model": {"dp_shard": 8}})
+
+
+def test_mini_placement_checks_precede_schedule_eligibility():
+    from examples.rl.inkling2_mini_grpo import build_config
+    from titaninfra.config import AsyncConfig, DisjointGPUConfig, PipelinedConfig
+
+    shared = build_config(gpus=4)
+    disjoint = shared.model_copy(update={"resources": DisjointGPUConfig(trainer_gpus=4, generator_gpus=4)})
+    for recipe in (shared, disjoint):
+        with pytest.raises(ValidationError, match="inkling2_loop requires synchronous GRPO with NCCL"):
+            recipe.model_copy(update={"schedule": PipelinedConfig(max_policy_age=0, overlap="dcp_save")})
+    for schedule in (PipelinedConfig(max_policy_age=1, overlap="train"), AsyncConfig()):
+        with pytest.raises(ValidationError, match="disjoint|DisjointGPUConfig"):
+            shared.model_copy(update={"schedule": schedule})
+        with pytest.raises(ValidationError, match="inkling2_loop requires synchronous GRPO with NCCL"):
+            disjoint.model_copy(update={"schedule": schedule})
+
+
+@pytest.mark.parametrize("replay,backend", [(False, "standard"), (True, "standard"), (True, "deepep")])
+def test_mini_expert_count_independent_of_replay(replay, backend):
+    from examples.rl.inkling2_mini_grpo import build_config
+    from titaninfra.config import RLConfig
+
+    # Six ranks cover three EP pairs, but six-way EP cannot divide the Mini experts.
+    six = build_config(gpus=8, expert_replay=replay).model_copy(
+        update={"model": {"ep_backend": backend, "dp_shard": -1, "ep": 2}, "resources": {"trainer_gpus": 6}}
+    )
+    assert six.resources.trainer_gpus == 6 and six.model.ep == 2
+    assert six.algorithm.expert_replay.enabled is replay
+    with pytest.raises(ValidationError, match=r"model\.ep=6.*128 experts"):
+        six.model_copy(update={"model": {"ep": 6}})
+    payload = six.model_dump()
+    payload["model"]["ep"] = 6
+    with pytest.raises(ValidationError, match=r"model\.ep=6.*128 experts"):
+        RLConfig.model_validate(payload)
+
+
+def test_mini_deepep_rejects_disabling_r3_from_either_side():
+    from examples.rl.inkling2_mini_grpo import build_config
+    from titaninfra.config import RLConfig
+
+    control = build_config(expert_replay=False)
+    assert control.model.ep_backend == "standard" and not control.algorithm.expert_replay.enabled
+    data = control.model_dump()
+    data["model"]["ep_backend"] = "deepep"
+    message = "deepep.*algorithm.expert_replay.enabled=True.*ordered.*standard"
+    with pytest.raises(ValidationError, match=message):
+        RLConfig.model_validate(data)
+    with pytest.raises(ValidationError, match=message):
+        control.model_copy(update={"model": {"ep_backend": "deepep"}})
+    active = build_config().model_copy(update={"model": {"ep_backend": "deepep"}})
+    saved = active.model_dump_json()
+    with pytest.raises(ValidationError, match=message):
+        active.model_copy(update={"algorithm": {"expert_replay": {"enabled": False}}})
+    with pytest.raises(ValidationError, match="hybridep"):
+        active.model_copy(update={"model": {"ep_backend": "hybridep"}})
+    assert active.model_dump_json() == saved
+
+
+@pytest.mark.parametrize("backend", ["standard", "deepep"])
+def test_mini_replay_checks_each_loop_and_router_width(backend):
+    from examples.rl.inkling2_mini_grpo import build_config
+
+    config = build_config().model_copy(update={"model": {"ep_backend": backend, "moe_top_k": 8}})
+    with pytest.raises(ValidationError, match="expert_replay loop bounds"):
+        config.model_copy(update={"algorithm": {"expert_replay": {"loop_passes": 2}}})
+    with pytest.raises(ValidationError, match="model.moe_top_k=4.*expert_replay.top_k"):
+        config.model_copy(update={"model": {"moe_top_k": 4}})
+    assert config.algorithm.expert_replay.num_route_layers == 48 and config.model.moe_top_k == 8
+
+
 def test_partial_replay_json_does_not_pin_kimi_topology(tmp_path):
     from examples.rl.inkling2_mini_grpo import build_config
-    from titaninfra.rl import RLConfig
-    from titaninfra.rl.expert_replay import ExpertReplayConfig
+    from titaninfra.config import ExpertReplayConfig, RLConfig
 
     data = build_config(tmp_path).model_dump()
     data["algorithm"]["expert_replay"] = ExpertReplayConfig(record_artifacts=True).model_dump(mode="json")
@@ -74,7 +230,7 @@ def test_partial_replay_json_does_not_pin_kimi_topology(tmp_path):
 
 def test_backend_gate(monkeypatch, tmp_path):
     from examples.rl.inkling2_mini_grpo import build_config
-    from titaninfra.rl import RLConfig
+    from titaninfra.config import RLConfig
     from titaninfra.rl.runtime.monarch import _default_generator_server_spec
 
     config = build_config()
@@ -86,9 +242,10 @@ def test_backend_gate(monkeypatch, tmp_path):
     monkeypatch.setenv('TITANINFRA_INKLING2_VLLM', 'isolated-vllm')
     command, _, env = _default_generator_server_spec(config, 'converted')
     assert command[:3] == ('isolated-vllm', 'serve', str(tmp_path))
-    assert config.resources.colocated_gpu_memory_utilization == 0.45
+    assert config.resources.shared_gpu_memory_utilization == 0.45
     assert command[command.index("--gpu-memory-utilization") + 1] == "0.45"
-    assert config.generator.sleep_preserve_parameter_names == ["visual.*"]
+    assert config.resources.sleep_preserve_parameter_names == ["visual.*"]
+    assert config.generator_for_replica().sleep_preserve_parameter_names == ["visual.*"]
     assert command[command.index("--sleep-preserve-parameter-names") + 1] == "visual.*"
     assert dict(env)['VLLM_PLUGINS'] == 'inkling2_rl'
     assert dict(env)['TITANINFRA_INKLING2_RL'] == '1'
@@ -299,7 +456,7 @@ def test_w13_serving_layout():
 @pytest.mark.parametrize("saturated", [False, True])
 def test_mini_explicit_non_replay_comparison(saturated):
     from examples.rl.inkling2_mini_grpo import build_config
-    from titaninfra.rl import RLConfig
+    from titaninfra.config import RLConfig
 
     config = build_config(saturated=saturated, expert_replay=False)
     restored = RLConfig.model_validate_json(config.model_dump_json())

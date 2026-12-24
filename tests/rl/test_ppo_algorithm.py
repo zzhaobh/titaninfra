@@ -18,9 +18,10 @@ from dataclasses import replace
 import pytest
 from pydantic import ValidationError
 
+from titaninfra.config import GRPOConfig, PPOConfig
 from titaninfra.rl.algorithms import advantages_for_groups
-from titaninfra.rl.algorithms.grpo import GRPOConfig, group_advantages
-from titaninfra.rl.algorithms.ppo import PPOConfig, batch_advantages
+from titaninfra.rl.algorithms.grpo import group_advantages
+from titaninfra.rl.algorithms.ppo import batch_advantages
 from titaninfra.rl.types import (
     Completion,
     Rollout,
@@ -46,7 +47,7 @@ def _ppo_config(**overrides):
 
 
 def _gae_ppo_config(**overrides):
-    from titaninfra.rl.config import CriticConfig
+    from titaninfra.config import CriticConfig
 
     kwargs = dict(
         advantage_estimator="gae",

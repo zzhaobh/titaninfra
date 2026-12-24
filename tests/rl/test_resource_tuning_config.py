@@ -1,7 +1,7 @@
 import pytest
 from pydantic import ValidationError
 
-from titaninfra.monitoring.config import ResourceMonitorConfig
+from titaninfra.config import ResourceMonitorConfig
 
 
 def test_resource_defaults_and_schema_descriptions():

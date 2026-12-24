@@ -51,7 +51,7 @@ def _reference(matrix, ns_dtype, steps, *, batched=False):
     return (direction.mT if transpose else direction).to(matrix.dtype)
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.cuda)])
 @pytest.mark.parametrize("ns_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("shape", [(3, 5), (5, 3), (5, 5), (3, 3, 5), (3, 2, 3, 5)])
 def test_eager_fixed_matrices_match_same_shape_reference(shape, ns_dtype, device, monkeypatch):
@@ -278,7 +278,7 @@ def test_ep8_w13_passes_32_independent_complete_matrices(monkeypatch):
         kernel.inkling2_dist_muon_direction_(compute[:, :1], **kwargs)
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.cuda)])
 @pytest.mark.parametrize("shape", [(3, 5), (5, 3), (3, 3, 5), (3, 2, 3, 5)])
 def test_native_direction_matches_pinned_torchtitan_and_preserves_matrix_boundaries(shape, device, monkeypatch):
     from torchtitan.distributed.flex_shard.dist_muon import _zeropower_via_newtonschulz

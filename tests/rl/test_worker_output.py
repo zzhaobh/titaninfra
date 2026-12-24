@@ -174,11 +174,12 @@ print('MONARCH_CPU_ROLES_PASS')
     assert len(list(identity.paths.attempt_root.parent.glob("attempt-*"))) == 1
 
 
-def test_runtime_factories_receive_only_picklable_identity(tmp_path):
+def test_runtime_factories_receive_only_picklable_identity(tmp_path, monkeypatch):
     from tests.rl.test_runtime import _actor_environment, _make_config, _make_runtime, _make_seams
 
     config = _make_config(environment=_actor_environment())
     identity = _identity(tmp_path)
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     seams = _make_seams(config)
     runtime = _make_runtime(config, seams, run_identity=identity)
     try:
@@ -435,7 +436,7 @@ def test_generator_worker_records_only_verified_server_build(tmp_path, reported)
     from types import SimpleNamespace
 
     from tests.rl.test_monarch_actors import _call
-    from titaninfra.monitoring.config import ResourceMonitorConfig
+    from titaninfra.config import ResourceMonitorConfig
     from titaninfra.rl.runtime.actors import GeneratorActor
 
     identity = _identity(tmp_path)
@@ -477,7 +478,7 @@ def test_generator_worker_records_only_verified_server_build(tmp_path, reported)
 
 @pytest.mark.parametrize("execution_error", [None, "serving failed"])
 def test_monitor_only_close_failure_keeps_worker_outcome(tmp_path, monkeypatch, execution_error):
-    from titaninfra.monitoring.config import ResourceMonitorConfig
+    from titaninfra.config import ResourceMonitorConfig
     from titaninfra.monitoring.workers import WorkerLoggingOutput
 
     output = WorkerLoggingOutput(

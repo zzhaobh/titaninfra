@@ -30,8 +30,8 @@ import inspect
 import pytest
 
 from examples.rl import math_env, qa_env
-from titaninfra.rl.datasets.arithmetic import ArithmeticDataset
-from titaninfra.rl.datasets.squad import SQUAD_REVISION, SQuADDataset
+from titaninfra.config import ArithmeticDatasetConfig, SQuADDatasetConfig
+from titaninfra.rl.datasets.squad import SQUAD_REVISION
 from titaninfra.rl.environments.function import GenerateContext, run_function_rollout
 from titaninfra.rl.types import Completion, Rollout, RolloutStatus, RubricOutput, Sample
 
@@ -202,7 +202,7 @@ def test_untrusted_sample_metadata_is_never_executed(tmp_path, monkeypatch):
 def test_math_env_build_dataset_is_fixed_seed():
     cfg_a = math_env.build_dataset()
     cfg_b = math_env.build_dataset()
-    assert isinstance(cfg_a, ArithmeticDataset.Config)
+    assert isinstance(cfg_a, ArithmeticDatasetConfig)
     assert cfg_a == cfg_b
     assert cfg_a.seed == 0
     samples_a = list(cfg_a.build())
@@ -213,7 +213,7 @@ def test_math_env_build_dataset_is_fixed_seed():
 def test_qa_env_build_dataset_pins_revision_split_and_seed():
     cfg_a = qa_env.build_dataset()
     cfg_b = qa_env.build_dataset()
-    assert isinstance(cfg_a, SQuADDataset.Config)
+    assert isinstance(cfg_a, SQuADDatasetConfig)
     assert cfg_a == cfg_b
     assert cfg_a.seed == 0
     assert cfg_a.split == "train"

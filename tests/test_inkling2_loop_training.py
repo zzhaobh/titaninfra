@@ -8,6 +8,7 @@ from pydantic import ValidationError
 
 from examples.inkling2_loop import build_config as train_recipe
 from examples.rl.inkling2_mini_grpo import build_config as rl_recipe
+from titaninfra.config import inkling2_loop_settings
 from titaninfra.engine.pretrain import _apply_moe_config
 from titaninfra.models.inkling2_loop.flavors import MODEL_FLAVORS, model_registry
 from titaninfra.models.inkling2_loop.training import layer_lr_overrides
@@ -25,7 +26,10 @@ def test_shared_layers_and_router_have_disjoint_rules_on_real_params(flavor):
         model = model_registry(flavor).build()
     shape = MODEL_FLAVORS[flavor]
     loop = shape.loop
+    settings = inkling2_loop_settings(flavor, router_lr_multiplier=0.3)
+    assert settings.num_experts == shape.num_experts
     rules = layer_lr_overrides(flavor, router_lr_multiplier=0.3)
+    assert rules == settings.layer_lr_overrides
     routers = set()
     weights = set()
     for name, _ in model.named_parameters():
@@ -74,12 +78,14 @@ def test_mini_train_and_rl_default_to_the_same_physical_loop(mode):
     cfg = rl_recipe(saturated=True)
     assert model.freeze_router is False
     assert "freeze_router" not in model.model_dump()
-    assert train.layer_lr_overrides == cfg.train.layer_lr_overrides == layer_lr_overrides("Mini")
+    assert train.optimizer.layer_lr_overrides == cfg.train.optimizer.layer_lr_overrides == layer_lr_overrides("Mini")
     for layer, scale in ((5, 1.0), (6, 0.5), (17, 0.5), (18, 1.0)):
-        assert _scale(train.layer_lr_overrides, f"layers.{layer}.feed_forward.router.gate.weight") == scale
-    assert rl_recipe(loop_lr_multiplier=None).train.layer_lr_overrides is None
+        assert _scale(train.optimizer.layer_lr_overrides, f"layers.{layer}.feed_forward.router.gate.weight") == scale
+    assert rl_recipe(loop_lr_multiplier=None).train.optimizer.layer_lr_overrides is None
     assert (
-        train_recipe(mode, hf_path="mini", data="local", output="out", loop_lr_multiplier=None)[1].layer_lr_overrides
+        train_recipe(mode, hf_path="mini", data="local", output="out", loop_lr_multiplier=None)[
+            1
+        ].optimizer.layer_lr_overrides
         is None
     )
 

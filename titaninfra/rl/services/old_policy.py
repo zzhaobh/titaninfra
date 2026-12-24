@@ -9,9 +9,11 @@ from typing import Any
 
 import torch
 from torch import Tensor
+from torch.distributed.fsdp import FSDPModule
 from torchtitan.components.loss import compute_logprobs
+from torchtitan.distributed.fsdp import post_validate_fsdp_for_accelerator_graph
 
-from titaninfra.rl.config import TISConfig
+from titaninfra.config import TISConfig
 from titaninfra.rl.expert_replay.engine import replay_microbatch
 from titaninfra.rl.services.correction import (
     apply_correction_to_advantages,
@@ -58,14 +60,27 @@ class OldPolicyMixin:
             wrapper.loss_fn = capture
             counts = torch.ones(1, dtype=torch.int64, device=self.device)
             result = []
+            model = self.model_parts[0]
             layers = getattr(self, "_expert_replay_expected_layers", ())
+            # TIS scores the same routes without adding a second set of training counters.
+            compare_native_routes = getattr(self, "compare_native_routes", True)
             for group, (inputs, labels, model_kwargs, loss_kwargs) in zip(microbatch_groups, prepared, strict=True):
                 chunks.clear()
                 with self.parallelism_context.activate_spmd():
-                    with replay_microbatch(inputs, model_kwargs, layers) if layers else nullcontext():
-                        hidden = self.model_parts[0](inputs, **model_kwargs)
-                    wrapper(hidden.detach(), labels, global_loss_token_counts=counts, **loss_kwargs)
-                    del hidden
+                    try:
+                        with (
+                            replay_microbatch(inputs, model_kwargs, layers, compare_native_routes=compare_native_routes)
+                            if layers
+                            else nullcontext()
+                        ):
+                            hidden = model(inputs, **model_kwargs)
+                        wrapper(hidden.detach(), labels, global_loss_token_counts=counts, **loss_kwargs)
+                        del hidden
+                    finally:
+                        # The standalone chunked head can leave its shared norm group
+                        # open. Scoring has no backward callback to finish the group.
+                        if isinstance(model, FSDPModule):
+                            post_validate_fsdp_for_accelerator_graph(self.model_parts)
                 old = torch.cat(chunks).to(group[0].loss_mask.device)
                 _validate(old, group[0])
                 result.append([old])
@@ -95,16 +110,20 @@ def _recount(engine: Any, groups: list[list[Any]], batch: Any) -> Any:
 
 @torch.no_grad()
 def run_tis_correction_writeback(
-    engine: Any, microbatch_groups: list[list[Any]], batch: Any, config: TISConfig
+    engine: Any, microbatch_groups: list[list[Any]], batch: Any, config: TISConfig, *, collect_metrics: bool = True
 ) -> tuple[Any, dict[str, float | None]]:
-    """Rank-local diagnostics use original actions; ESS counts rejected actions as zeros."""
+    """Always correct the packed actions. Optional ESS counts rejected actions as zeros."""
     forward = getattr(engine, "forward_old_logprobs", None)
     if not callable(forward):
         raise TrainerStateError("TIS requires engine.forward_old_logprobs")
     scores = forward(microbatch_groups=microbatch_groups, global_routing_token_counts=batch.global_routing_token_counts)
     if not scores or list(map(len, scores)) != list(map(len, microbatch_groups)):
         raise TrainerStateError("forward_old_logprobs group shape mismatch")
-    recount = config.sequence_mask != "none" or config.mask_low is not None
+    token_bounds = None
+    if config.mask_low is not None and config.mask_high is not None:
+        token_bounds = (config.mask_low, config.mask_high)
+    recount = config.sequence_mask != "none" or token_bounds is not None
+    finite_weights = None
     token_keeps = []
     rejected = sequences = 0
     deltas, weights, effective = [], [], []
@@ -127,28 +146,43 @@ def run_tis_correction_writeback(
                     low=config.seq_low,
                     high=config.seq_high,
                     mode=config.sequence_mask,
+                    collect_metrics=collect_metrics,
                 )
-                rejected += stats["rejected_sequences"]
-                sequences += stats["kept_sequences"] + stats["rejected_sequences"]
+                if collect_metrics:
+                    rejected += stats["rejected_sequences"]
+                    sequences += stats["kept_sequences"] + stats["rejected_sequences"]
                 mb.loss_mask = effective_mask & keep
-            delta = old[effective_mask].double() - behavior[effective_mask].double()
-            if config.mask_low is not None and config.mask_high is not None:
-                token_keep = token_tis_keep(delta, config.mask_low, config.mask_high)
-                token_keeps.append(token_keep)
-                keep = torch.zeros_like(effective_mask)
-                keep[effective_mask] = token_keep
-                mb.loss_mask = mb.loss_mask & keep
-                w.masked_fill_(~keep, 0.0)
+            if token_bounds is not None or collect_metrics:
+                delta = old[effective_mask].double() - behavior[effective_mask].double()
+                if collect_metrics:
+                    deltas.append(delta)
+                if token_bounds is not None:
+                    token_keep = token_tis_keep(delta, *token_bounds)
+                    if collect_metrics:
+                        token_keeps.append(token_keep)
+                    keep = torch.zeros_like(effective_mask)
+                    keep[effective_mask] = token_keep
+                    mb.loss_mask = mb.loss_mask & keep
+                    w.masked_fill_(~keep, 0.0)
             if recount:
                 mb.loss_token_counts = mb.loss_mask.sum().reshape_as(mb.loss_token_counts).to(mb.loss_token_counts)
             mb.advantages = apply_correction_to_advantages(mb.advantages, w, mb.loss_mask)
             if config.replace_denominator:
                 mb.generator_logprobs = old
-            deltas.append(delta)
-            weights.append(w[effective_mask])
-            effective.append(w[mb.loss_mask])
+            if collect_metrics:
+                weights.append(w[effective_mask])
+                effective.append(w[mb.loss_mask])
+            else:
+                # ESS normally checks the retained weights. Preserve that gate
+                # without gathering action vectors or synchronizing per microbatch.
+                valid = (torch.isfinite(w) | ~mb.loss_mask).all()
+                finite_weights = valid if finite_weights is None else finite_weights & valid
     if recount:
         batch = _recount(engine, microbatch_groups, batch)
+    if not collect_metrics:
+        if finite_weights is None or not finite_weights:
+            raise ValueError("weights must be finite floating point values")
+        return batch, {}
     delta = torch.cat(deltas)
     n = delta.numel()
     metrics = {
@@ -158,6 +192,6 @@ def run_tis_correction_writeback(
         "correction/seq_rejected_fraction": rejected / sequences if sequences else 0.0,
         "correction/old_policy_logprob_abs_diff_mean": delta.abs().mean().item() if n else None,
     }
-    if config.mask_low is not None:
+    if token_bounds is not None:
         metrics["correction/tis_masked_fraction"] = (~torch.cat(token_keeps)).double().mean().item() if n else None
     return batch, metrics

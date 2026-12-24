@@ -69,7 +69,7 @@ def test_qwen2_5_messages(tmp_path, monkeypatch, capsys):
 def test_qwen2_5_text(tmp_path, monkeypatch, capsys):
     from contextlib import closing
 
-    from titaninfra.config.data import StreamConfig
+    from titaninfra.config import StreamConfig
     from titaninfra.data.grain_loader import GrainLoader
     from titaninfra.data.grain_token_stats import main
     from titaninfra.engine.grain import Processor
@@ -424,7 +424,7 @@ def test_mini_messages(tmp_path, mini, vision):
     import pyarrow.parquet as pq
     from PIL import Image
 
-    from titaninfra.config.data import ResolutionPolicy, StreamConfig
+    from titaninfra.config import ResolutionPolicy, StreamConfig
     from titaninfra.data.grain_documents import process_window
     from titaninfra.data.grain_sources import RawRow
     from titaninfra.data.grain_token_stats import token_stats
@@ -500,7 +500,7 @@ def test_mini_vision_rejects_jsonl(tmp_path, mini):
 
     from PIL import Image
 
-    from titaninfra.config.data import ResolutionPolicy
+    from titaninfra.config import ResolutionPolicy
     from titaninfra.data.grain_token_stats import token_stats
     from titaninfra.engine.grain import Processor
 

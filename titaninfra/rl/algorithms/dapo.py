@@ -1,12 +1,17 @@
 """Pure Python Clip-Higher reference for flat, aligned token inputs."""
 
+from __future__ import annotations
+
 import math
 from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
 from titaninfra.rl.algorithms.grpo import group_advantages as dapo_advantages
-from titaninfra.rl.config import DAPOConfig
 
-__all__ = ["DAPOConfig", "dapo_advantages", "dapo_objective"]
+if TYPE_CHECKING:
+    from titaninfra.config import DAPOConfig
+
+__all__ = ["dapo_advantages", "dapo_objective"]
 
 
 def dapo_objective(

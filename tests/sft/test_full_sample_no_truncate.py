@@ -56,7 +56,7 @@ def test_oversized_full_sample_passes_through_with_none_max_length(qwen3_tokeniz
 
 def test_full_sample_passes_none_max_length_unless_opt_in():
     """Verify full sample passes none max length unless opt in."""
-    from titaninfra.config.data import PackStrategy
+    from titaninfra.config import PackStrategy
     from titaninfra.data.packer import PackMode, strategy_to_pack_mode
 
     seq_len = 4096

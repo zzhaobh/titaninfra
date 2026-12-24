@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from titaninfra.rl.backends.vllm.config import VLLMConfig
+from titaninfra.config import VLLMConfig
 from titaninfra.rl.backends.vllm.errors import (
     VLLMBackendError,
     VLLMHTTPError,

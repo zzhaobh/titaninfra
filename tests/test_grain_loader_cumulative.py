@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from titaninfra.config.data import StreamConfig
+from titaninfra.config import StreamConfig
 from titaninfra.data.grain_loader import GrainLoader
 from titaninfra.engine.grain import Processor
 

@@ -1,6 +1,6 @@
 """Shared token response fixtures for native vLLM client tests."""
 
-from titaninfra.rl.backends.vllm.config import VLLMConfig
+from titaninfra.config import VLLMConfig
 
 
 def _config(**overrides):

@@ -31,8 +31,8 @@ def test_existing_mini_grain_adamw_routes_physical_loop_layers(mode, tmp_path, m
     groups = _layer_lr_adamw_groups(train, _adamw_shared_kwargs(train))
     optimizer = _build_optimizer_config(train, groups, model)
     override, base = optimizer.optimizers
-    assert override.lr == train.lr * 0.5
-    assert base.lr == train.lr
+    assert override.lr == train.optimizer.lr * 0.5
+    assert base.lr == train.optimizer.lr
     assert re.search(override.pattern, "layers.6.attention.q_proj.weight")
     assert re.search(override.pattern, "layers.17.ffn_norm.weight")
     assert not re.search(override.pattern, "layers.18.attention.q_proj.weight")
@@ -41,7 +41,7 @@ def test_existing_mini_grain_adamw_routes_physical_loop_layers(mode, tmp_path, m
 
 def test_inkling_muon_engine_uses_raw_multipliers_without_overwriting_global_rates():
     train = make_test_train_config(
-        optimizer_name="MuonAdamW", lr=1e-4, muon_lr=2e-4, layer_lr_overrides={_PATTERN: 0.5}
+        optimizer={"name": "MuonAdamW", "lr": 1e-4, "muon_lr": 2e-4, "layer_lr_overrides": {_PATTERN: 0.5}},
     )
     assert _rl_param_groups(train, None, _adamw_shared_kwargs(train)) == []
     config = _build_optimizer_config(train, [], _MINI)
@@ -61,7 +61,7 @@ def test_inkling_muon_engine_uses_raw_multipliers_without_overwriting_global_rat
 )
 def test_layer_lr_override_rejects_invalid_patterns_or_multipliers(overrides):
     with pytest.raises(ValueError, match="layer_lr_overrides"):
-        make_test_train_config(layer_lr_overrides=overrides)
+        make_test_train_config(optimizer={"layer_lr_overrides": overrides})
 
 
 def test_k3_dist_muon_refuses_partially_shadowed_patterns_but_keeps_adamw_only_patterns():
@@ -69,14 +69,15 @@ def test_k3_dist_muon_refuses_partially_shadowed_patterns_but_keeps_adamw_only_p
 
     model, spec = _k3_config_and_spec()
     train = make_test_train_config(
-        data_backend="torchtitan", optimizer_name="DistMuon", layer_lr_overrides={r"^layers\.0\.": 0.5}
+        data_loading="full_preload", optimizer={"name": "DistMuon", "layer_lr_overrides": {r"^layers\.0\.": 0.5}},
     )
     groups = _layer_lr_adamw_groups(train, _adamw_shared_kwargs(train))
     with pytest.raises(ValueError, match="overlaps DistMuon parameter.*layers.0"):
         _build_optimizer_config(train, groups, model, model_spec=spec)
 
-    adamw_train = train.model_copy(update={"layer_lr_overrides": {"tok_embeddings": 0.5}})
+    adamw_train = train.model_copy(update={"optimizer": {"layer_lr_overrides": {"tok_embeddings": 0.5}}})
     groups = _layer_lr_adamw_groups(adamw_train, _adamw_shared_kwargs(adamw_train))
     result = _build_optimizer_config(adamw_train, groups, model, model_spec=spec)
-    assert result.optimizers[1].pattern == ".*tok_embeddings.*"
-    assert result.optimizers[1].lr == adamw_train.lr * 0.5
+    assert result.optimizers[1].pattern == "tok_embeddings"
+    assert re.search(result.optimizers[1].pattern, "model.tok_embeddings.weight")
+    assert result.optimizers[1].lr == adamw_train.optimizer.lr * 0.5

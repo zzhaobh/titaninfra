@@ -130,22 +130,31 @@ class _GeneratorClient:
     ``active_session_leases`` and ``release_session`` are synchronous local
     delegations to that pool's in-process lease registry, not Monarch
     endpoints, so releasing a session never crosses the actor boundary and
-    never touches vLLM KV. Construction also runs the pool's idempotent
+    never touches vLLM KV. With logging enabled, construction runs the pool's idempotent
     ``_configure_session_logging`` so this worker's ``rl_session`` INFO lines
     can reach stderr (which Monarch forwards); it adds no endpoint and leaves
     any existing logging setup untouched.
     """
 
     def __init__(
-        self, actor: Any, *, first_replica: int = 0, max_inflight: int | None = None
+        self,
+        actor: Any,
+        *,
+        first_replica: int = 0,
+        max_inflight: int | None = None,
+        trace_credits: bool = False,
+        log_sessions: bool = True,
     ) -> None:
         from titaninfra.rl.services.generator_pool import (
             GeneratorPool,
             _configure_session_logging,
         )
 
-        _configure_session_logging()
-        options = {} if max_inflight is None else {"max_inflight": max_inflight}
+        options = {} if max_inflight is None else {"max_inflight": max_inflight, "trace_credits": trace_credits}
+        if log_sessions:
+            _configure_session_logging()
+        else:
+            options["log_sessions"] = False
         self._pool = GeneratorPool.from_actors(actor, first_replica=first_replica, **options)
 
     async def generate(
@@ -415,7 +424,7 @@ class VLLMServerProcess:
             _signal_server_group(self._pgid, signal.SIGTERM)
             try:
                 await asyncio.wait_for(process.wait(), timeout=self._terminate_grace_seconds)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 pass
             # The direct child can exit while a grandchild still owns the GPU.
             # A final signal on the recorded private group closes that gap; an
@@ -472,7 +481,7 @@ class VLLMServerProcess:
         try:
             await asyncio.wait_for(process.wait(), timeout=self._terminate_grace_seconds)
             return
-        except asyncio.TimeoutError:
+        except TimeoutError:
             pass
         try:
             process.kill()
@@ -524,7 +533,7 @@ class VLLMServerProcess:
                 self.server_version = await asyncio.wait_for(
                     verify_server_build(self._base_url, timeout_seconds=timeout), timeout=timeout
                 )
-            except (VLLMBackendError, asyncio.TimeoutError) as exc:
+            except (TimeoutError, VLLMBackendError) as exc:
                 raise VLLMServerProcessError(f"vLLM server version check failed at {self._base_url}: {exc}") from exc
             self._ensure_process_alive(process)
 
@@ -569,13 +578,21 @@ def _worker_call(method=None, *, rollout_policy_reply: bool = False):
 
     async def call(self, *args, **kwargs):
         output = self._worker_output
-        report_close = self._worker_role == "trainer" and method.__name__ == "close" and not self._closed
+        report_close = (
+            self._worker_logging_enabled and self._worker_role == "trainer" and method.__name__ == "close"
+            and not self._closed
+        )
         try:
             from titaninfra.monitoring.resources import observation_context, phase
 
             monitor = output.monitor if output is not None else None
-            with observation_context(monitor), phase(f"{self._worker_role}.{method.__name__}"):
-                result = await method(self, *args, **kwargs)
+            # Mask inherited journals even on an unmonitored worker.
+            with observation_context(monitor):
+                if monitor is None:
+                    result = await method(self, *args, **kwargs)
+                else:
+                    with phase(f"{self._worker_role}.{method.__name__}"):
+                        result = await method(self, *args, **kwargs)
             if output is not None and self._worker_role == "generator" and method.__name__ == "start":
                 server = self._server
                 process = getattr(server, "_process", None)
@@ -621,6 +638,17 @@ def _worker_lifecycle(role):
             identity = getattr(service, "run_identity", None)
             self._worker_output = None
             self._worker_role = role
+            train = getattr(getattr(service, "config", None), "train", None)
+            if train is not None:
+                from titaninfra.config.schedule import resolve_schedule
+
+                plan = resolve_schedule(train, rl=True)
+                self._worker_logging_enabled = plan.enabled
+                monitor_config = plan.diagnostics.resources
+            else:
+                # Generator factories carry only the resolved controls.
+                self._worker_logging_enabled = getattr(service, "logging_enabled", True)
+                monitor_config = getattr(service, "monitor_config", None)
             if identity is not None:
                 from monarch.actor import current_rank
 
@@ -629,8 +657,7 @@ def _worker_lifecycle(role):
                 rank = current_rank().rank
                 self._worker_output = WorkerLoggingOutput(
                     identity, role=role, rank=rank, replica_index=getattr(service, "replica_index", None),
-                    monitor_config=(service.config.train.logging.resources if hasattr(service, "config")
-                                    else getattr(service, "monitor_config", None)),
+                    monitor_config=monitor_config, enabled=self._worker_logging_enabled,
                 )
             try:
                 original(self, service, *args, **kwargs)
@@ -666,7 +693,7 @@ class TrainerActor(Actor):
 
     @concurrent_endpoint
     @_worker_call
-    async def initialize(self) -> None:
+    async def initialize(self) -> dict[str, Any] | None:
         import torch.distributed as dist
 
         if self._worker_output is not None:
@@ -674,6 +701,9 @@ class TrainerActor(Actor):
         existing = dist.is_initialized()
         try:
             await self._service.initialize()
+            if self._worker_output is not None:
+                return self._worker_output.state.get("trainer_performance")
+            return None
         finally:
             if not existing and dist.is_initialized():
                 self._owns_process_group = True
@@ -725,34 +755,35 @@ class TrainerActor(Actor):
     async def close(self) -> None:
         if self._closed:
             return
-        start = time.monotonic()
+        start = time.monotonic() if self._worker_logging_enabled else None
         service_finished = None
         pg_started = None
         outcome = "error"
         try:
             await self._service.close()
-            service_finished = time.monotonic()
+            service_finished = time.monotonic() if start is not None else None
             if self._owns_process_group:
                 import torch.distributed as dist
 
                 # Release NCCL communicators on all ranks before independent proc shutdown.
                 if dist.is_initialized():
-                    pg_started = time.monotonic()
+                    pg_started = time.monotonic() if start is not None else None
                     dist.destroy_process_group()
             self._closed = True
             outcome = "returned"
         finally:
-            finished = time.monotonic()
-            logging.getLogger(__name__).info(
-                "RL trainer close timings: pid=%d outcome=%s pg_owned=%s "
-                "service_s=%.3f pg_destroy_s=%s observed_at_ns=%d",
-                os.getpid(),
-                outcome,
-                self._owns_process_group,
-                (service_finished if service_finished is not None else finished) - start,
-                f"{finished - pg_started:.3f}" if pg_started is not None else "not_attempted",
-                time.time_ns(),
-            )
+            if start is not None:
+                finished = time.monotonic()
+                logging.getLogger(__name__).info(
+                    "RL trainer close timings: pid=%d outcome=%s pg_owned=%s "
+                    "service_s=%.3f pg_destroy_s=%s observed_at_ns=%d",
+                    os.getpid(),
+                    outcome,
+                    self._owns_process_group,
+                    (service_finished if service_finished is not None else finished) - start,
+                    f"{finished - pg_started:.3f}" if pg_started is not None else "not_attempted",
+                    time.time_ns(),
+                )
 
 
 @_worker_lifecycle("rollout")
@@ -782,6 +813,8 @@ class RolloutWorkerActor(Actor):
         generator: Any | None = None,
         environment: Any | None = None,
         environment_workers: int | None = None,
+        trace_credits: bool = False,
+        log_sessions: bool = True,
     ) -> None:
         if environment_workers is not None and (
             isinstance(environment_workers, bool)
@@ -813,8 +846,11 @@ class RolloutWorkerActor(Actor):
             # In global mode this worker owns the only pool. Every concurrent
             # group, including the frozen evaluator, acquires from it.
             pool_options = {"first_replica": first_replica}
+            if not log_sessions:
+                pool_options["log_sessions"] = False
             if config is not None and getattr(config.resources, "global_rollout_pool", False):
                 pool_options["max_inflight"] = config.resources.max_concurrent_rollouts
+                pool_options["trace_credits"] = trace_credits
             build_kwargs: dict[str, Any] = {"generator": _GeneratorClient(generator, **pool_options)}
             if environment is not None:
                 if environment_workers is None:
@@ -904,9 +940,13 @@ class GeneratorActor(Actor):
 
     @concurrent_endpoint
     @_worker_call
-    async def start(self, *, bootstrap_draft: dict | None = None) -> Any:
+    async def start(
+        self, *, bootstrap_draft: dict | None = None, admission_version: int | None = None
+    ) -> Any:
         await self._server.start()
         try:
+            if admission_version is not None:
+                return await self._service.start(bootstrap_draft=bootstrap_draft, admission_version=admission_version)
             if bootstrap_draft is None:
                 return await self._service.start()
             return await self._service.start(bootstrap_draft=bootstrap_draft)
@@ -919,6 +959,20 @@ class GeneratorActor(Actor):
                 pass
             raise
 
+    def _check_generation_server(self, request_id: str, cause: Exception | None = None) -> None:
+        # Only a reaped child of this actor proves the serving replica is gone.
+        # Send a fatal reply before Monarch can turn it into a per-request ActorError.
+        server = self._server
+        if not isinstance(server, VLLMServerProcess):
+            return
+        process = server._process
+        if process is None or server._pgid != process.pid or process.returncode is None:
+            return
+        raise RolloutPolicyError(
+            f"owned vLLM server pid={process.pid} exited with code {process.returncode} "
+            f"during generation for request {request_id!r}"
+        ) from cause
+
     @concurrent_endpoint
     @_worker_call(rollout_policy_reply=True)
     async def generate(
@@ -930,13 +984,22 @@ class GeneratorActor(Actor):
         cache_salt: str | None = None,
         images: tuple = (),
     ) -> Completion | RolloutPolicyFailure:
-        return await self._service.generate(
-            request_id,
-            token_ids,
-            max_tokens=max_tokens,
-            **({"cache_salt": cache_salt} if cache_salt is not None else {}),
-            **({"images": images} if images else {}),
-        )
+        self._check_generation_server(request_id)
+        try:
+            completion = await self._service.generate(
+                request_id,
+                token_ids,
+                max_tokens=max_tokens,
+                **({"cache_salt": cache_salt} if cache_salt is not None else {}),
+                **({"images": images} if images else {}),
+            )
+        except RolloutPolicyError:
+            raise
+        except Exception as exc:
+            self._check_generation_server(request_id, exc)
+            raise
+        self._check_generation_server(request_id)
+        return completion
 
     @concurrent_endpoint
     @_worker_call
@@ -955,13 +1018,26 @@ class GeneratorActor(Actor):
 
     @concurrent_endpoint
     @_worker_call
-    async def verify_and_resume(self, version: int, receipt: Any) -> Any:
+    async def verify_and_resume(
+        self, version: int, receipt: Any, *, defer_admission: bool = False
+    ) -> Any:
+        if defer_admission:
+            return await self._service.verify_and_resume(version, receipt, defer_admission=True)
         return await self._service.verify_and_resume(version, receipt)
 
     @concurrent_endpoint
     @_worker_call
-    async def restore(self, version: int, receipt: Any) -> Any:
+    async def restore(
+        self, version: int, receipt: Any, *, defer_admission: bool = False
+    ) -> Any:
+        if defer_admission:
+            return await self._service.restore(version, receipt, defer_admission=True)
         return await self._service.restore(version, receipt)
+
+    @concurrent_endpoint
+    @_worker_call
+    async def activate_pair(self, version: int, inventory_sha256: str, draft_resident_sha256: str) -> float:
+        return await self._service.activate_pair(version, inventory_sha256, draft_resident_sha256)
 
     @concurrent_endpoint
     @_worker_call

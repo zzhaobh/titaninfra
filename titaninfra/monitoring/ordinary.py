@@ -2,6 +2,7 @@ import dataclasses
 import logging
 from pathlib import Path
 
+from titaninfra.config.schedule import resolve_schedule
 from titaninfra.monitoring.output import RunOutput
 
 
@@ -36,15 +37,16 @@ class GrainThroughput:
 def _metrics_rank(model, train):
     if getattr(model, "pp", 1) == 1 or (train.logging.archive_project is None and not train.logging.scheduled):
         return 0
-    import os
     from types import SimpleNamespace
 
     from torchtitan.observability.metrics import _get_metrics_rank
 
+    from titaninfra.utils.distributed import worker_world_size
+
     # The launcher has already resolved world size, but the trainer has
     # not constructed its process groups when the journal is claimed.
-    world = int(os.environ["WORLD_SIZE"])
-    if world < model.pp or world % model.pp:
+    world = worker_world_size()
+    if world is None or world < model.pp or world % model.pp:
         raise ValueError("world size must be divisible by pipeline stages")
     return _get_metrics_rank(
         parallelism_context=SimpleNamespace(pp_enabled=True, world_size=world, pp=model.pp),
@@ -53,16 +55,28 @@ def _metrics_rank(model, train):
 
 
 class OrdinaryRunOutput(RunOutput):
-    def __init__(self, model, train, streams, *, stage, hf_ckpt_path, task_name):
+    def __init__(self, model, train, streams, *, stage, hf_ckpt_path, task_name, plan_sha256=None):
+        self._deepep_worker = None
+        if getattr(model, "ep_backend", None) in ("deepep", "hybridep"):
+            from titaninfra.engine._deepep import check_ep_worker
+
+            self._deepep_worker = check_ep_worker(model.ep_backend)
         self._train = train
         self._model = model
         self._logs_only = not train.logging.save_weights
+        self._pending_save = None
+        self._loading = False
+        self._hparams = None
         self.system_exporter = None
+        self._metrics_connected = False
         super().__init__(train, lambda: {
             "model": model.model_dump(mode="json"), "train": train.model_dump(mode="json"),
             "streams": [stream.model_dump(mode="json") for stream in streams],
             "hf_ckpt_path": hf_ckpt_path, "task_name": task_name,
-        }, inferred_task=stage, role="trainer", hf_ckpt_path=hf_ckpt_path, metrics_rank=_metrics_rank(model, train))
+        }, inferred_task=stage, role="trainer", hf_ckpt_path=hf_ckpt_path,
+           metrics_rank=_metrics_rank(model, train), plan_sha256=plan_sha256)
+        self.state.update(save_weights=train.logging.save_weights, latest_effective_update=None,
+                          last_durable_checkpoint=None)
 
     @property
     def trainer(self):
@@ -102,12 +116,62 @@ class OrdinaryRunOutput(RunOutput):
                                    state_scope="worker" if all_ranks else "attempt")
         self.persist()
 
+    def _record_progress(self):
+        engine = getattr(self.trainer, "engine", None)
+        step = getattr(engine, "num_completed_steps", None)
+        if not self._loading and type(step) is int and step >= 0:
+            self.state["latest_effective_update"] = step
+
+    def _poll_upload(self):
+        if self._pending_save is not None:
+            saved_step, upload = self._pending_save
+            if upload.done():
+                self._pending_save = None
+                if not upload.cancelled() and upload.exception() is None:
+                    self.state["last_durable_checkpoint"] = saved_step
+
+    def persist(self):
+        # Teardown can fail before the checkpointer emits its close event.
+        self._poll_upload()
+        super().persist()
+
+    def checkpoint_loaded(self):
+        self._loading = False
+        self._record_progress()
+        self.state["last_durable_checkpoint"] = self.state["latest_effective_update"] or None
+        if self._train.uses_grain:
+            # The manager already logged its return before Grain read and validated the shards.
+            try:
+                self.persist()
+            except Exception:
+                self.checkpoint_evidence.record_failure("recorder")
+
+    def _save_returned(self, event):
+        # A new DCP write waits for the previous upload before replacing its future.
+        self._poll_upload()
+        manager = self.trainer.engine.checkpointer
+        if event.last_step and manager.last_save_model_only:
+            return
+        if manager.save_future is not None:
+            # DCP clears save_future before waiting, including on errors.
+            self._pending_save = event.step, manager.save_future
+        elif event.last_step or manager.async_mode == "disabled":
+            # Full terminal saves are synchronous even in async mode.
+            self.state["last_durable_checkpoint"] = event.step
+
     def observe_checkpoint(self, event):
         from titaninfra.monitoring.evidence import CheckpointEvidence
 
-        if self._logs_only and event.operation == "load" and event.stage == "returned":
-            step = self.trainer.engine.num_completed_steps
-            self.state["last_durable_checkpoint"] = step if event.result and step > 0 else None
+        confirmed = event.stage == "returned" and getattr(event, "result", None) is True
+        if event.operation == "load":
+            # Grain defers the tensor read until after the manager returns.
+            self._loading = event.stage != "returned" or confirmed
+            if confirmed and not self._train.uses_grain:
+                self.checkpoint_loaded()
+        else:
+            self._record_progress()
+            if confirmed and event.operation == "save" and not self._logs_only:
+                self._save_returned(event)
         if not hasattr(self, 'checkpoint_evidence'):
             self.checkpoint_evidence = CheckpointEvidence(self)
             self.stack.callback(self.checkpoint_evidence.deactivate)
@@ -125,13 +189,71 @@ class OrdinaryRunOutput(RunOutput):
             self.checkpoint_evidence.record_failure('structured_observer')
             raise
 
+    def initialize_experiment(self, train, *, resolved_global_batch_size=None):
+        """Record the bound plan on each rank and start only its own SDKs."""
+        from titaninfra.monitoring.adapters import PendingWandB
+        from titaninfra.monitoring.experiment import performance_hparams, record_model_execution
+
+        if getattr(self._model, "ep_backend", None) == "deepep":
+            from titaninfra.engine._deepep import verify_deepep_engine
+
+            # Rank-specific process-group identities stay out of shared SDK hyperparameters.
+            self.state["deepep_execution"] = verify_deepep_engine(
+                self._model, train, self.trainer.engine, self._deepep_worker
+            )
+        config = getattr(self.trainer, "config", None)
+        # A positive auxiliary weight needs the installed loss, which is
+        # bound later in the ordinary trainer's startup sequence.
+        if not getattr(self._model, "moe_aux_loss_coeff", None):
+            record_model_execution(self.state, self._model, getattr(config, "model", None))
+        policy = getattr(self, "schedule", None) or resolve_schedule(train)
+        loggers = self.trainer.metrics_processor.loggers if policy.wandb else ()
+        pending = [index for index, item in enumerate(loggers) if isinstance(item, PendingWandB)]
+        if pending or (self.rank == self.metrics_rank and policy.trackio):
+            self._hparams = self._experiment_hparams(train, config, resolved_global_batch_size)
+            if "preflight" in self.state:
+                self._hparams["preflight"] = self.state["preflight"]
+            performance = self._hparams.get("performance")
+        else:
+            performance = performance_hparams(self._model, train, trainer_config=config)
+        if performance is not None:
+            self.state["performance"] = performance
+            self.persist()
+        for index in pending:
+            loggers[index] = loggers[index].start(self._hparams)
+
+    def record_loss_execution(self):
+        from titaninfra.monitoring.experiment import record_model_execution
+
+        record_model_execution(self.state, self._model, None, engine=self.trainer.engine)
+        self.persist()
+
+    def _experiment_hparams(self, train, config, resolved_global_batch_size):
+        from titaninfra.monitoring.experiment import selected_hparams
+
+        main_steps = train.steps
+        if train.uses_grain:
+            main_steps = self.trainer.dataloader.main_steps
+            # An elastic restart can retain a target from a different DP world.
+            if train.global_batch_size == -1:
+                resolved_global_batch_size, remainder = divmod(self.trainer.grain_target, train.seq_len)
+                if remainder:
+                    raise ValueError("Grain target must contain a whole number of sequence rows")
+        return selected_hparams(
+            self._model, train, main_steps=main_steps, resolved_global_batch_size=resolved_global_batch_size,
+            scheduler=config.optim.lr_scheduler if config is not None else None,
+            requested_steps=self._train.steps if "steps" in self._train.model_fields_set else None,
+            trainer_config=config,
+        )
+
     def connect_metrics(self, effective_train=None):
-        if self.rank != getattr(self, "metrics_rank", 0) or self.system_exporter is not None:
+        if (
+            self.rank != getattr(self, "metrics_rank", 0)
+            or getattr(self, "_metrics_connected", False)
+            or not self.schedule.has_metrics
+        ):
             return
         from titaninfra.monitoring.mtp_builtin import BuiltinMTPMetrics
-        from titaninfra.monitoring.mtp_loss import MTPJournal
-        from titaninfra.monitoring.resources import ResourceEventReader
-        from titaninfra.rl.metrics_export import RLMetricsExporter
 
         processor = self.trainer.metrics_processor
         owners = [item for item in processor.loggers if hasattr(item, 'log_system')]
@@ -141,16 +263,15 @@ class OrdinaryRunOutput(RunOutput):
         train = effective_train if effective_train is not None else getattr(self, "_train", None)
         archived = getattr(self.paths, "project", None) is not None
         config = getattr(train, "logging", None)
-        metrics = getattr(config, "metrics", None)
+        metrics = self.schedule.metrics
         if archived or getattr(config, "scheduled", False):
             from torchtitan.observability.metrics import TensorBoardLogger
 
-            from titaninfra.config.diagnostics import MetricQueueConfig
+            from titaninfra.config import MetricQueueConfig
             from titaninfra.monitoring.experiment import (
                 OrdinaryProjection,
                 finite_scalars,
                 selected_hparams,
-                trackio_enabled,
             )
             from titaninfra.rl.diagnostics.metric_queue import QueuedLogger
 
@@ -163,16 +284,19 @@ class OrdinaryRunOutput(RunOutput):
                 if isinstance(item, TensorBoardLogger):
                     processor.loggers[i] = ScalarTensorBoard(
                         item, MetricQueueConfig(),
-                        flush_interval_seconds=metrics.flush_interval_seconds if metrics else 5.0,
+                        flush_interval_seconds=metrics.flush_interval_seconds,
                     )
 
-            if train.enable_wandb and not owners:
+            if self.schedule.wandb and not owners:
                 raise RuntimeError("archive metrics owner is missing its W&B logger")
-            hparams = selected_hparams(self._model, train) if trackio_enabled(train) else {}
+            use_trackio = self.schedule.trackio
+            hparams = self._hparams
+            if use_trackio and hparams is None:
+                hparams = selected_hparams(self._model, train, trainer_config=getattr(self.trainer, "config", None))
             self._archive_wandb = owners[0] if owners else None
             if owners:
                 processor.loggers.remove(owners[0])
-            projection = OrdinaryProjection(self, hparams, self._archive_wandb, trackio_enabled(train))
+            projection = OrdinaryProjection(self, hparams, self._archive_wandb, use_trackio)
             self.stack.callback(projection.finish)
             # The built-in MTP adapter must finish its projection before any archive copy.
             position = next((i for i, item in enumerate(processor.loggers)
@@ -181,38 +305,50 @@ class OrdinaryRunOutput(RunOutput):
             owners = [projection]
             self.persist()
 
+        self._metrics_connected = True
+        identity = self.identity
+        if metrics.enabled:
+            from titaninfra.monitoring.mtp_loss import MTPJournal
+
+            # Enrich the same completed window before the external destinations.
+            if train.uses_grain:
+                processor.loggers.insert(0, GrainThroughput(identity, self.metrics_sink))
+            for item in processor.loggers:
+                if isinstance(item, BuiltinMTPMetrics):
+                    item.journal = MTPJournal(identity, self.metrics_sink)
+
+        if not self.schedule.diagnostics.resources.enabled:
+            return
+        from titaninfra.monitoring.resources import ResourceEventReader
+        from titaninfra.rl.metrics_export import RLMetricsExporter
+
         class BorrowedSystemLogger:
             def log(self, metrics, step):
                 owners[0].log_system(metrics, step)
 
-        identity = self.identity
-        # The processor hands the same completed window to each logger in order.
-        # Enrich it before TensorBoard/W&B without waiting on another GPU event.
-        processor.loggers.insert(0, GrainThroughput(identity, self.metrics_sink))
-        for item in processor.loggers:
-            if isinstance(item, BuiltinMTPMetrics):
-                item.journal = MTPJournal(identity, self.metrics_sink)
         self.system_exporter = RLMetricsExporter(sink=self.metrics_sink,
                                                 loggers=[BorrowedSystemLogger()] if owners else [],
                                                 task=identity.task, run_id=identity.run_id, attempt=identity.attempt)
         self.system_exporter.resource_reader = ResourceEventReader(self.paths.resources)
         self.stack.callback(self.system_exporter.resource_reader.close)
-        original = processor.log_async
+        if metrics.enabled:
+            original = processor.log_async
 
-        def log_async_with_resources(*args, **kwargs):
-            self.system_exporter.drain_resources(force=False)
-            return original(*args, **kwargs)
+            def log_async_with_resources(*args, **kwargs):
+                self.system_exporter.drain_resources(force=False)
+                return original(*args, **kwargs)
 
-        processor.log_async = log_async_with_resources
+            processor.log_async = log_async_with_resources
+        else:
+            # Without scalar windows, the committed update is our only regular
+            # drain point. The reader throttles polls by wall clock.
+            processor.drain_resources = self.system_exporter.drain_resources
         self.system_exporter.drain_resources()
 
     def __exit__(self, exc_type, exc, tb):
         primary = exc
-        if self._logs_only and self.trainer is not None:
-            self.state["save_weights"] = False
-            self.state["latest_effective_update"] = self.trainer.engine.num_completed_steps
-            self.state.setdefault("last_durable_checkpoint", None)
         try:
+            self._record_progress()
             if self.system_exporter is not None:
                 if self.monitor is not None:
                     self.monitor.close()

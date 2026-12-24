@@ -3,9 +3,8 @@ and the TrainConfig.chat_template removal (plan 2026-06-02 §3).
 
 The contract verified here:
 
-* ``StreamConfig.chat_template`` was renamed to ``family`` — no deprecation
-  alias. Old configs that still pass ``chat_template=`` are silently
-  ignored (Pydantic v2 default extra='ignore').
+* ``StreamConfig.chat_template`` was renamed to ``family``. Passing the
+  retired option fails during recipe validation.
 * ``TrainConfig.chat_template`` is fully removed.
 * ``StreamConfig.sft_mask_mode`` defaults to ``"auto"``; ``LossPolicy``
   honours the three-layer priority (train_on_inputs > sft_mask_mode >
@@ -18,6 +17,7 @@ The contract verified here:
 from __future__ import annotations
 
 import pytest
+from pydantic import ValidationError
 
 from tests.conftest import make_test_train_config
 from titaninfra.config import StreamConfig, TrainConfig
@@ -40,17 +40,9 @@ class TestStreamConfigFamily:
         s = StreamConfig(tokenizer_name="qwen3", local="/tmp/x", data_type="messages", add_bos_eos=False)
         assert s.family is None
 
-    def test_chat_template_kw_silently_ignored(self) -> None:
-        """Verify chat template kw silently ignored."""
-        s = StreamConfig(
-            tokenizer_name="qwen3",
-            local="/tmp/x",
-            data_type="messages",
-            add_bos_eos=False,
-            chat_template="qwen3",  # extra ignored, must not become family
-        )
-        assert s.family is None
-        assert not hasattr(s, "chat_template")
+    def test_chat_template_kw_rejected(self) -> None:
+        with pytest.raises(ValidationError, match="chat_template"):
+            StreamConfig(local="/tmp/x", data_type="messages", chat_template="qwen3")
         assert "chat_template" not in StreamConfig.model_fields
 
 
@@ -112,12 +104,12 @@ class TestTrainConfigChatTemplateRemoved:
     def test_field_absent_from_model(self) -> None:
         assert "chat_template" not in TrainConfig.model_fields
 
-    def test_legacy_kw_silently_ignored(self) -> None:
-        """Old recipes that still pass ``chat_template=`` must not crash
-        (resume from disk-pickled configs) but also must not produce a
-        live attribute."""
-        cfg = make_test_train_config(chat_template="qwen3", lr=1e-5, steps=10)
-        assert not hasattr(cfg, "chat_template")
+    def test_chat_template_accepted_only_for_historical_manifests(self) -> None:
+        with pytest.raises(ValidationError, match="chat_template"):
+            make_test_train_config(chat_template="qwen3", optimizer={"lr": 1e-5}, steps=10)
+        cfg = make_test_train_config(optimizer={"lr": 1e-5}, steps=10)
+        restored = TrainConfig.from_manifest({**cfg.model_dump(), "chat_template": "qwen3"})
+        assert restored == cfg and not hasattr(restored, "chat_template")
 
 
 # ---------------------------------------------------------------------------
@@ -131,12 +123,10 @@ class TestSftMaskMode:
         assert s.sft_mask_mode == "auto"
 
     def test_manual_mode_set(self) -> None:
-        s = StreamConfig(tokenizer_name="qwen3", local="/tmp/x", sft_mask_mode="manual")
+        s = StreamConfig(tokenizer_name="qwen3", local="/tmp/x", data_type="messages", sft_mask_mode="manual")
         assert s.sft_mask_mode == "manual"
 
     def test_invalid_mode_rejected(self) -> None:
-        from pydantic import ValidationError
-
         with pytest.raises(ValidationError):
             StreamConfig(tokenizer_name="qwen3", local="/tmp/x", sft_mask_mode="off")
 

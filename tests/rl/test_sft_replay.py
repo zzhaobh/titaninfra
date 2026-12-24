@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from titaninfra.config.data import StreamConfig
+from titaninfra.config import MessageMaskConfig, StreamConfig
 from titaninfra.data.grain_records import read
 from titaninfra.rl.environments.renderer import KimiVLRenderer
 from titaninfra.rl.types import Completion, Rollout, RolloutStatus, Turn
@@ -120,7 +120,6 @@ def test_reject(tok, tmp_path, kind, reason):
 
 
 def test_resolved_scales(tok, tmp_path):
-    from titaninfra.config.message_mask import MessageMaskConfig
     from titaninfra.rl.message_mask import apply_message_mask
 
     rollout, row, cfg = case(tok, tmp_path)
@@ -133,7 +132,6 @@ def test_resolved_scales(tok, tmp_path):
 
 
 def chain(tok, tmp_path, scope=None, weight=1.0):
-    from titaninfra.config.message_mask import MessageMaskConfig
     from titaninfra.rl.message_mask import apply_message_mask
 
     rollout, row, cfg = case(tok, tmp_path)
@@ -206,7 +204,6 @@ def test_bad_extend(tok, tmp_path, bad):
 
 
 def history_chain(tok, tmp_path, scope):
-    from titaninfra.config.message_mask import MessageMaskConfig
     from titaninfra.rl.message_mask import apply_message_mask
 
     rollout, row, cfg = case(tok, tmp_path)
@@ -260,13 +257,17 @@ def test_history_chain(tok, tmp_path, scope, native):
     ],
 )
 def test_native_reject(tok, tmp_path, bad, reason):
-    from titaninfra.config.message_mask import MessageMaskConfig
-
     rollout, row, cfg = history_chain(tok, tmp_path, "last_user_turn")
     if bad == "scope":
         cfg = cfg.model_copy(update={"message_mask": MessageMaskConfig(history_scope="last_assistant")})
     elif bad == "auto":
-        cfg = cfg.model_copy(update={"sft_mask_mode": "auto"})
+        from pydantic import ValidationError
+
+        with pytest.raises(ValidationError, match="sft_mask_mode"):
+            cfg.model_copy(update={"sft_mask_mode": "auto"})
+        assert cfg.sft_mask_mode == "manual"
+        # Exercise the replay check even for an unvalidated object.
+        object.__setattr__(cfg, "sft_mask_mode", "auto")
     elif bad == "boundary":
         first, last = rollout.turns
         rollout = replace(rollout, turns=(first, replace(last, prompt_prefix_len=32)))
@@ -285,7 +286,6 @@ def test_native_reject(tok, tmp_path, bad, reason):
 
 
 def test_observation_boundary(tok, tmp_path):
-    from titaninfra.config.message_mask import MessageMaskConfig
     from titaninfra.rl.message_mask import apply_message_mask
 
     rollout, row, cfg = chain(tok, tmp_path)
@@ -305,7 +305,6 @@ def test_three_queries(tok, tmp_path, last):
     import pyarrow as pa
     import pyarrow.parquet as pq
 
-    from titaninfra.config.message_mask import MessageMaskConfig
     from titaninfra.data.grain_documents import process_window
     from titaninfra.data.grain_sources import RawRow
     from titaninfra.rl.message_mask import apply_message_mask

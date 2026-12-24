@@ -14,7 +14,7 @@ from tests.rl._dspark_test_support import (
     assert_verify_cap_launch,
 )
 from tests.rl._dspark_test_support import snapshots as snapshots
-from titaninfra.rl import RLConfig
+from titaninfra.config import DisjointGPUConfig, RLConfig
 from titaninfra.rl.backends.vllm import inkling2_dspark
 from titaninfra.rl.runtime import monarch
 
@@ -90,7 +90,7 @@ def test_factory_build_passes_attested_source_to_the_service(tmp_path, monkeypat
     )
     monkeypatch.setattr(generator, "GeneratorService", lambda _config, **kwargs: kwargs)
     factory_kwargs = {
-        "vllm_config": config.generator,
+        "vllm_config": config.generator_for_replica(),
         "hf_ckpt_path": str(converted),
         "model_family": "inkling2_loop",
         "renderer_family": "inkling2_loop",
@@ -109,6 +109,17 @@ def test_factory_build_passes_attested_source_to_the_service(tmp_path, monkeypat
     assert service["dspark_source"] == proof
 
 
+def test_inkling2_dspark_requires_shared_gpus(tmp_path):
+    config = _factory_config(tmp_path)
+    resources = DisjointGPUConfig(
+        trainer_gpus=8, generator_gpus=8, global_rollout_pool=True,
+        max_concurrent_rollouts=64, max_concurrent_rollout_groups=32,
+        sleep_preserve_parameter_names=config.resources.sleep_preserve_parameter_names,
+    )
+    with pytest.raises(ValidationError, match="inkling2_dspark"):
+        config.model_copy(update={"resources": resources})
+
+
 @pytest.mark.parametrize(
     ("section", "key", "value"),
     [
@@ -117,10 +128,9 @@ def test_factory_build_passes_attested_source_to_the_service(tmp_path, monkeypat
         ("generator", "async_scheduling", True),
         ("generator", "enable_prefix_caching", False),
         ("generator", "enable_sleep_mode", False),
-        ("generator", "sleep_level", 2),
+        ("resources", "sleep_level", 2),
         ("weights", "backend", "sparse_nccl"),
         ("algorithm", "expert_replay", {"enabled": False}),
-        ("resources", "colocate_generators", False),
         ("model", "tp", 2),
     ],
 )
@@ -131,6 +141,8 @@ def test_factory_rejects_unsupported_modes(tmp_path, section, key, value):
         payload["generator"]["inkling2_r3_cache_isolation"] = False
     # The model-level gates run before the more specific speculative checks.
     expected = {
+        ("generator", "enable_sleep_mode"): "enable_sleep_mode",
+        ("resources", "sleep_level"): "inkling2_dspark|sleep_level",
         ("model", "tp"): "inkling2_loop requires tp=cp=pp=1",
         ("weights", "backend"): "inkling2_loop requires synchronous GRPO with NCCL",
     }.get((section, key), "inkling2_dspark")

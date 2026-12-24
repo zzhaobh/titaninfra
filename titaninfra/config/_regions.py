@@ -1,0 +1,201 @@
+"""Exact TorchTitan 0.5 block-relative names and family-specific compilation boundaries."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any, Literal
+
+from ._decoder import region_layout
+
+if TYPE_CHECKING:
+    from torchtitan.distributed.activation_remat import ActivationRematConfig
+
+    from titaninfra.config.model import ModelConfig
+    from titaninfra.config.train import TrainConfig
+
+# Only names that the corresponding forward actually queries. In particular,
+# ffn_residual is saved unconditionally, and weighted CE can bypass "loss".
+_ATTENTION = {"attention.inner_attention", "attention.wo.linear"}
+_DENSE = _ATTENTION | {"attention.qkv_linear.wqkv.linear", "feed_forward.w13.linear", "feed_forward.w2.linear"}
+_REMAT = ("ac_save_regions", "ac_recompute_regions", "ac_offload_regions")
+
+
+def _requested(model: ModelConfig) -> bool:
+    return any(getattr(model, field, None) is not None for field in (*_REMAT, "local_compile_regions"))
+
+
+def _require_region_layout(model: ModelConfig) -> Literal["loop", "dense"]:
+    layout = region_layout(model)
+    if layout is None:
+        raise ValueError(
+            f"model.name={model.name!r} does not support explicit regions. "
+            "Use dense qwen2_5, qwen3, llama3 or inkling2_loop/Mini, or omit the region lists."
+        )
+    return layout
+
+
+def validate_region_model(model: ModelConfig) -> None:
+    """Validate exact names and policy semantics without loading the model or torch."""
+    if not _requested(model):
+        return
+    mini = _require_region_layout(model) == "loop"
+    for field in (*_REMAT, "local_compile_regions"):
+        names = getattr(model, field)
+        if names is None:
+            continue
+        if not names or len(set(names)) != len(names):
+            raise ValueError(f"model.{field} requires a nonempty list of unique names or None")
+        if field == "local_compile_regions":
+            if not model.compile:
+                raise ValueError("model.local_compile_regions requires model.compile=True or omit the list")
+            supported = {"fused_binary_activation", "inkling2_block_mix" if mini else "rope"}
+        else:
+            if model.ac_mode != "selective":
+                raise ValueError(f"model.{field} requires model.ac_mode='selective' or omit the list")
+            supported = _ATTENTION if mini else _DENSE
+        if unknown := set(names) - supported:
+            raise ValueError(
+                f"model.{field} contains unsupported regions {sorted(unknown)} for model.name={model.name!r}. "
+                f"Choose exact names from {sorted(supported)}."
+            )
+
+    if model.ac_save_regions and model.ac_recompute_regions:
+        raise ValueError("Choose only one of model.ac_save_regions and model.ac_recompute_regions")
+    if model.ac_offload_regions:
+        if model.family not in {"qwen2_5", "qwen3"}:
+            raise ValueError("model.ac_offload_regions requires a dense qwen2_5 or qwen3 CUDA Grain profile")
+        saved = set(model.ac_save_regions or _DENSE) - set(model.ac_recompute_regions or ())
+        if missing := set(model.ac_offload_regions) - saved:
+            raise ValueError(
+                f"model.ac_offload_regions can only include saved regions. Check model.ac_save_regions "
+                f"and model.ac_recompute_regions for {sorted(missing)}."
+            )
+
+
+def _offload_field(model: ModelConfig) -> str | None:
+    # Full block inputs and named selective regions are mutually exclusive.
+    if getattr(model, "ac_offload_block_input", False):
+        return "model.ac_offload_block_input"
+    if getattr(model, "ac_offload_regions", None):
+        return "model.ac_offload_regions"
+    return None
+
+
+def validate_region_training(model: ModelConfig, train: TrainConfig, *, stage: str = "pretrain") -> None:
+    """Check the recipe without importing the accelerator runtime."""
+    field = _offload_field(model)
+    if field and (stage == "rl" or not train.uses_grain or train.use_torchtitan_npu):
+        raise ValueError(
+            f"{field} requires ordinary Grain training on CUDA with train.data_loading='streaming' "
+            f"and train.use_torchtitan_npu=False. Omit {field} for RL or other backends."
+        )
+    if _requested(model) and train.uses_grain and model.family in {"inkling2_loop", "llama3"}:
+        raise ValueError(
+            f"Explicit regions for model.name={model.name!r} require train.data_loading='full_preload'. "
+            "Mini Grain requires model.ac_mode='full' and model.compile=False. Grain does not support llama3."
+        )
+
+
+def validate_activation_offload_device(model: ModelConfig, *, stage: str = "pretrain") -> None:
+    """Check the worker's actual accelerator before opening output or applying a region policy."""
+    field = _offload_field(model)
+    if not field:
+        return
+    import torch
+
+    accelerator = torch.accelerator.current_accelerator()
+    if (
+        stage == "rl"
+        or accelerator is None
+        or accelerator.type != "cuda"
+        or torch.version.hip is not None
+        or not torch.cuda.is_available()
+    ):
+        raise ValueError(f"{field} requires ordinary CUDA Grain training on a CUDA device. Omit {field} otherwise.")
+    if "LOCAL_RANK" in os.environ:
+        from torchtitan.tools.utils import get_local_device
+
+        # Respect single-device masks even for nonzero local ranks.
+        device = get_local_device()
+        if device.type != "cuda":
+            raise ValueError(f"{field} requires a CUDA worker, got {device}. Omit {field} on this worker.")
+
+
+def region_remat_config(model: ModelConfig, *, allow_offload: bool) -> ActivationRematConfig | None:
+    """Return None to leave all existing policies, including full block-input offload, untouched."""
+    if not any(getattr(model, field) for field in _REMAT):
+        return None
+    if model.ac_offload_regions:
+        if not allow_offload:
+            raise ValueError("model.ac_offload_regions requires ordinary CUDA Grain training")
+        from torch_remat import current_saved_tensor_info  # noqa: F401 - required by ActivationOffloader._pack
+
+    from torchtitan.distributed.activation_remat import ActivationRematConfig, DefaultActivationRematConfig
+
+    # DefaultActivationRematConfig enforces fixed lists, including its MoE exclusion.
+    # A save list replaces that policy. A recompute list extends its exclusions.
+    default = DefaultActivationRematConfig()
+    exclusions = [] if model.ac_save_regions else [*default.recompute_regions, *(model.ac_recompute_regions or ())]
+    return ActivationRematConfig(
+        save_regions=list(model.ac_save_regions or default.save_regions),
+        recompute_regions=exclusions,
+        offload_regions=list(model.ac_offload_regions or ()),
+    )
+
+
+def apply_model_regions(model: ModelConfig, model_spec: Any, *, stage: str = "pretrain") -> None:
+    """Check the final transformed spec before binding the engine's local compiler."""
+    if not _requested(model):
+        return
+    mini = _require_region_layout(model) == "loop"
+    validate_activation_offload_device(model, stage=stage)
+
+    from torchtitan.models.common.activation import BinaryActivationFn
+    from torchtitan.models.common.attention import GQAttention
+    from torchtitan.models.common.feed_forward import DenseFeedForward
+    from torchtitan.models.common.linear import Linear
+    from torchtitan.models.common.rope import ComplexRoPE, CosSinRoPE
+
+    if mini:
+        from titaninfra.models.inkling2_loop.attention import Inkling2Attention
+        from titaninfra.models.inkling2_loop.model import Inkling2Mini
+
+        if not isinstance(model_spec, Inkling2Mini.Config):
+            raise ValueError("model.name='inkling2_loop/Mini' requires the Mini model spec for explicit regions")
+
+        attention_cls = Inkling2Attention
+    else:
+        attention_cls = GQAttention
+    if not model_spec.layers:
+        raise ValueError("Explicit regions require at least one decoder block")
+    for i, layer in enumerate(model_spec.layers):
+        attn, ff = layer.attention, layer.feed_forward
+        if not isinstance(attn, attention_cls.Config):
+            raise ValueError(f"model.name={model.name!r} has unsupported attention regions at layers.{i}")
+        if not mini and not isinstance(ff, DenseFeedForward.Config):
+            raise ValueError(f"Explicit dense regions require a dense feed-forward block at layers.{i}")
+        for field in _REMAT:
+            for name in getattr(model, field) or ():
+                module = layer
+                for attr in name.removesuffix(".linear").split("."):
+                    module = getattr(module, attr, None)
+                if module is None or (name.endswith(".linear") and not isinstance(module, Linear.Config)):
+                    raise ValueError(f"model.{field}={name!r} has no matching region at layers.{i}")
+        if model.local_compile_regions:
+            if "rope" in model.local_compile_regions and not isinstance(
+                attn.rope, (ComplexRoPE.Config, CosSinRoPE.Config)
+            ):
+                raise ValueError(f"model.local_compile_regions includes rope but layers.{i} has no supported RoPE")
+            if "fused_binary_activation" in model.local_compile_regions:
+                activation = (ff.routed_experts if mini else ff).activation_fn
+                if not isinstance(activation, BinaryActivationFn.Config):
+                    raise ValueError(f"model.local_compile_regions requires a binary activation at layers.{i}")
+
+    if model.local_compile_regions:
+        # LocalCompileConfig.apply only verifies global registrations. A callback
+        # registered by an unrelated family may never run on this model.
+        compiler = model_spec.local_compile
+        if missing := set(model.local_compile_regions) - set(compiler.regions):
+            raise ValueError(f"model.local_compile_regions {sorted(missing)} absent from {model.name!r} compiler")
+        model_spec.local_compile = replace(compiler, regions=list(model.local_compile_regions))

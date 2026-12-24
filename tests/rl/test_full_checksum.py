@@ -75,6 +75,7 @@ def test_stock_vllm_inventory_and_byte_digests_when_available(monkeypatch):
     assert actual == {prefix + key: digest for key, digest in expected.items()}
 
 
+@pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="staged D2H requires CUDA")
 def test_staged_cuda_matches_stock_for_cross_slab_and_strided_leaves():
     original = torch.arange(45, dtype=torch.float32, device="cuda")

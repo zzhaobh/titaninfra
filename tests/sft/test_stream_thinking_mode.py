@@ -15,7 +15,7 @@ import json
 
 import pytest
 
-from titaninfra.config.data import StreamConfig
+from titaninfra.config import StreamConfig
 from titaninfra.data.native_documents import _make_messages_doc_iter
 
 # A sample with a thinking block so mode on/off changes the wire.

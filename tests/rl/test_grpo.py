@@ -15,7 +15,8 @@ import math
 
 import pytest
 
-from titaninfra.rl.algorithms.grpo import GRPOConfig, group_advantages, grpo_objective
+from titaninfra.config import GRPOConfig
+from titaninfra.rl.algorithms.grpo import group_advantages, grpo_objective
 
 
 def _config(**overrides):

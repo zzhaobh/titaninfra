@@ -1,28 +1,62 @@
 """Single-controller Mini math GRPO. Keep the matched raw serving weights available."""
 
+import math
 import os
+import sys
 
-import titaninfra.rl as rl
-from titaninfra import ModelConfig, TrainConfig
-from titaninfra.models.inkling2_loop.training import layer_lr_overrides
-from titaninfra.monitoring.config import CheckpointSchedule, LoggingConfig, MetricsConfig, ResourceMonitorConfig
-from titaninfra.rl.services.trainer import serving_preserve_parameter_globs
+from examples.rl import math_env
+from titaninfra.config import (
+    CheckpointSchedule,
+    ClusterConfig,
+    ColocatedGPUConfig,
+    CosineSchedulerConfig,
+    ExpertReplayConfig,
+    FunctionEnvConfig,
+    FunctionRubricConfig,
+    GRPOConfig,
+    LoggingConfig,
+    MetricsConfig,
+    ModelConfig,
+    MuonAdamWConfig,
+    PeriodicDiagnosticsConfig,
+    RendererConfig,
+    ResourceMonitorConfig,
+    RLConfig,
+    RLDiagnosticsConfig,
+    RLGeneratorConfig,
+    RolloutConfig,
+    RolloutParityConfig,
+    StabilityConfig,
+    SyncConfig,
+    TrainConfig,
+    VLLMWeightConfig,
+    inkling2_loop_settings,
+    preflight,
+)
+from titaninfra.planning.allocation import controller_gpu_count
+from titaninfra.rl.rubrics.math import boxed_math_reward
 
 hf = "/models/mini-hf"
 raw = "/models/mini-raw"
 output = "/runs/mini-grpo"
 
-# Use the smallest supported layout for CPU inspection. Monarch owns the live allocation.
-gpus = 4
+preview = ClusterConfig(nodes=1, gpus_per_node=4)
 if __name__ == "__main__":
-    import torch
+    if len(sys.argv) > 1:
+        raise SystemExit(f"{sys.argv[0]} accepts no script arguments. Edit the Python recipe.")
+    gpus = controller_gpu_count()
+else:
+    if preview.nodes != 1:
+        raise ValueError("Mini GRPO needs a single host. Set preview.nodes=1.")
+    gpus = preview.gpus_per_node
+if gpus < 2 or gpus % 2:
+    raise ValueError(
+        "This Mini GRPO recipe needs an even number of visible GPUs (at least 2) "
+        "to draw one four-response prompt group per two trainer ranks."
+    )
 
-    if "LOCAL_RANK" in os.environ or int(os.environ.get("WORLD_SIZE", "1")) != 1:
-        raise ValueError("Launch GRPO once per job with launch_multinode.sh --controller")
-    gpus = torch.cuda.device_count()
-    if gpus not in (4, 8):
-        raise ValueError("Mini GRPO requires four or eight visible GPUs on one host")
-
+cluster = ClusterConfig(gpus_per_node=gpus) if __name__ == "__main__" else preview
+loop = inkling2_loop_settings("Mini", loop_lr_multiplier=0.5)
 model = ModelConfig(
     name="inkling2_loop/Mini",
     dtype="bf16",
@@ -32,11 +66,11 @@ model = ModelConfig(
     ac_mode="full",
     compile=False,
     dp_shard=gpus,
-    ep=gpus,
+    ep=math.gcd(gpus, loop.num_experts),
     ep_backend="standard",
 )
 
-algorithm = rl.GRPOConfig(
+algorithm = GRPOConfig(
     num_prompts_per_step=gpus // 2,
     group_size=4,
     clip_epsilon=0.2,
@@ -46,12 +80,22 @@ algorithm = rl.GRPOConfig(
     loss_reduction="token_mean",
     num_loss_chunks=8,
     # RLConfig derives the Mini routing geometry and prefix cache isolation.
-    expert_replay=rl.ExpertReplayConfig(record_artifacts=False),
+    expert_replay=ExpertReplayConfig(record_artifacts=False),
 )
 
 prompts = algorithm.num_prompts_per_step
 logging = LoggingConfig(
+    # Add enabled=False to skip optional monitoring and keep the checkpoint schedule.
     metrics=MetricsConfig(interval=1),
+    diagnostics=PeriodicDiagnosticsConfig(
+        resources=ResourceMonitorConfig(enabled=True, training_memory=True, vllm_scrape=True),
+    ),
+    rl=RLDiagnosticsConfig(
+        record_rollouts=True,
+        block_metrics=True,
+        logprob_ulp=True,
+        parity=RolloutParityConfig(mode="native"),
+    ),
     checkpoint=CheckpointSchedule(interval=1, keep_latest_k=2),
 )
 
@@ -61,34 +105,36 @@ train = TrainConfig(
     local_batch_size=1,
     global_batch_size=prompts * algorithm.group_size,
     freeze_params=["vision_tower", "vision_encoder", "projector"],
-    optimizer_name="MuonAdamW",
-    optimizer_state_dtype="fp32",
-    lr=1e-6,
-    beta1=0.9,
-    beta2=0.95,
-    eps=1e-8,
-    weight_decay=0.1,
-    muon_lr=1e-4,
-    muon_momentum=0.95,
-    muon_nesterov=True,
-    muon_ns_steps=5,
-    muon_weight_decay=0.0,
-    muon_min_ndim_size=4096,
-    muon_scale_factor=1.0,
-    muon_ns_dtype="bf16",
-    muon_gather_mode=False,
-    muon_include_router=False,
-    layer_lr_overrides=layer_lr_overrides(model.flavor, loop_lr_multiplier=0.5),
+    optimizer=MuonAdamWConfig(
+        state_dtype="fp32",
+        lr=1e-6,
+        beta1=0.9,
+        beta2=0.95,
+        eps=1e-8,
+        weight_decay=0.1,
+        muon_lr=1e-4,
+        muon_momentum=0.95,
+        muon_nesterov=True,
+        muon_ns_steps=5,
+        muon_weight_decay=0.0,
+        muon_min_ndim_size=4096,
+        muon_scale_factor=1.0,
+        muon_ns_dtype="bf16",
+        muon_gather_mode=False,
+        muon_include_router=False,
+        layer_lr_overrides=loop.layer_lr_overrides,
+    ),
     max_grad_norm=1.0,
-    warmup_steps=0,
-    min_lr_ratio=0.1,
-    lr_decay_type="cosine",
+    scheduler=CosineSchedulerConfig(
+        warmup_steps=0,
+        min_lr_ratio=0.1,
+    ),
     logging=logging,
     dump_folder=output,
     ckpt_subdir=f"{output}/checkpoints",
 )
 
-rollout = rl.RolloutConfig(
+rollout = RolloutConfig(
     temperature=0.5,
     top_p=1,
     top_k=0,
@@ -99,27 +145,27 @@ rollout = rl.RolloutConfig(
     max_response_tokens=4096,
 )
 
-environment = rl.FunctionEnvConfig(
+environment = FunctionEnvConfig(
     dataset="examples.rl.inkling2_mini_grpo:hard_math",
     dataset_mode="stream",
-    rollout_fn="examples.rl.math_env:rollout",
+    rollout_fn=math_env.rollout,
     max_turns=1,
     timeout_seconds=None,
 )
 
-resources = rl.MonarchConfig(
-    trainer_gpus=gpus,
-    generator_gpus=gpus,
+resources = ColocatedGPUConfig(
+    gpus=gpus,
     device_ids=tuple(map(str, range(gpus))),
-    colocate_generators=True,
-    colocated_gpu_memory_utilization=0.45,
+    shared_gpu_memory_utilization=0.45,
+    sleep_level=1,
+    sleep_preserve_parameter_names=["visual.*"],
     startup_timeout_seconds=1800.0,
     rollout_workers=prompts,
     max_concurrent_rollout_groups=prompts,
     max_concurrent_rollouts=train.global_batch_size,
 )
 
-generator = rl.VLLMConfig(
+generator = RLGeneratorConfig(
     base_url="http://127.0.0.1:18091",
     max_model_len=train.seq_len,
     request_timeout_seconds=None,
@@ -128,36 +174,36 @@ generator = rl.VLLMConfig(
     expected_weight_version="default",
     stop_token_ids=(200006,),
     enforce_eager=True,
-    enable_sleep_mode=True,
-    sleep_level=1,
-    sleep_preserve_parameter_names=serving_preserve_parameter_globs(model.family),
 )
 
-config = rl.RLConfig(
+config = RLConfig(
     model=model,
     train=train,
     algorithm=algorithm,
     rollout=rollout,
-    renderer=rl.RendererConfig(family=model.family),
+    renderer=RendererConfig(family=model.family),
     environment=environment,
-    rubric=rl.FunctionRubricConfig(fn="titaninfra.rl.rubrics.math:boxed_math_reward"),
+    rubric=FunctionRubricConfig(fn=boxed_math_reward),
     max_num_documents=1,
     resources=resources,
     generator=generator,
-    weights=rl.VLLMWeightConfig(backend="nccl", transfer_dtype="bfloat16"),
-    schedule=rl.SyncConfig(mode=rl.ScheduleMode.COLOCATED_SLEEP),
-    stability=rl.StabilityConfig(mode="strict_native", max_abs_logprob_diff=0.1, max_k3_kl=0.01),
-    diagnostics=rl.DiagnosticsConfig(
-        record_rollouts=True,
-        block_metrics=True,
-        logprob_ulp=True,
-        parity=rl.RolloutParityConfig(mode="native"),
-        resources=ResourceMonitorConfig(enabled=True, training_memory=True, vllm_scrape=True),
-    ),
+    weights=VLLMWeightConfig(backend="nccl", transfer_dtype="bfloat16"),
+    schedule=SyncConfig(),
+    stability=StabilityConfig(mode="strict_native", max_abs_logprob_diff=0.1, max_k3_kl=0.01),
 )
 
+required_prompts = config.train.steps * config.algorithm.num_prompts_per_step
+if config.environment.dataset == "examples.rl.inkling2_mini_grpo:hard_math" and required_prompts > 8:
+    raise ValueError(
+        f"hard_math contains 8 distinct prompts, but this run requires {required_prompts}. "
+        "Choose a larger environment.dataset or reduce train.steps."
+    )
+
 if __name__ == "__main__":
+    preflight(rl=config, cluster=cluster).require_valid()
+    from titaninfra.rl import RLTrainer
+
     os.environ["TITANINFRA_INKLING2_RAW"] = raw
-    result = rl.RLTrainer(config, hf_ckpt_path=hf).run()
+    result = RLTrainer(config, hf_ckpt_path=hf).run()
     if result.steps == 0:
         raise RuntimeError("No optimizer update. Inspect length stops, reward spread and eligible actions.")

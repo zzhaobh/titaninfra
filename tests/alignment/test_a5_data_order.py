@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from tests.test_grain_loader import config
-from titaninfra.config.data import StreamConfig
+from titaninfra.config import StreamConfig
 
 
 @pytest.fixture

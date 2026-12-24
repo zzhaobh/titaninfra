@@ -12,11 +12,9 @@ from __future__ import annotations
 from collections.abc import Iterator
 
 from examples.rl.kimi_tool_math import make_kimi_tool_math_config
-from titaninfra.rl import RLConfig
-from titaninfra.rl.datasets.squad_search import SQuADSearchDataset
+from titaninfra.config import RLConfig, SQuADSearchDatasetConfig, ToolTaskPair
 from titaninfra.rl.environments import LocalToolEnv, MessageEnv
 from titaninfra.rl.gym.tools import SEARCH_SYSTEM_PROMPT, make_search_tool, search_qa_messages
-from titaninfra.rl.task_pair import ToolTaskPair
 from titaninfra.rl.types import Sample
 
 DATASET_PATH = "examples.rl.kimi_search_qa:search_qa_dataset"
@@ -33,7 +31,7 @@ TASK_PAIR = ToolTaskPair(
 
 def search_qa_dataset() -> Iterator[Sample]:
     """Download two bounded, answerable SQuAD train samples and render prompts."""
-    samples = SQuADSearchDataset.Config(split="train", max_samples=2, seed=TASK_PAIR.dataset_seed).build()
+    samples = SQuADSearchDatasetConfig(split="train", max_samples=2, seed=TASK_PAIR.dataset_seed).build()
     for sample in samples:
         yield Sample(
             sample_id=sample.sample_id,

@@ -236,7 +236,7 @@ include = ["titaninfra*"]
 exclude = ["tests*", "venv*"]
 
 [tool.setuptools.package-data]
-titaninfra = []
+titaninfra = ["py.typed"]
 
 # -------------------------------
 # tool.black - Code formatting

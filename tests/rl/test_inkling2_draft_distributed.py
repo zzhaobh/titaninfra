@@ -9,8 +9,8 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
+from titaninfra.config import Inkling2MTPConfig
 from titaninfra.monitoring.mtp_loss import draft_loss_scalar
-from titaninfra.rl import Inkling2MTPConfig
 from titaninfra.rl.diagnostics.draft_loss import DraftLossReference
 from titaninfra.rl.inkling2_draft_step import DraftRows, train_draft_step
 

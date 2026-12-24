@@ -3,12 +3,8 @@
 import pytest
 from pydantic import ValidationError
 
-from titaninfra.models.vision_training import (
-    VisionGroupTrainingConfig,
-    VisionParameterLayout,
-    VisionTrainingConfig,
-    resolve_vision_training,
-)
+from titaninfra.config import VisionGroupTrainingConfig, VisionTrainingConfig
+from titaninfra.models.vision_training import VisionParameterLayout, resolve_vision_training
 
 
 @pytest.mark.parametrize(

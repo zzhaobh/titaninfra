@@ -23,7 +23,7 @@ import torch
 import torch.distributed as dist
 from torchtitan.config.parallelism import ParallelismConfig
 
-from titaninfra.rl.expert_replay import ExpertReplayConfig
+from titaninfra.config import ExpertReplayConfig
 from titaninfra.rl.expert_replay.container import RoutedExpertsReplayInput
 from titaninfra.rl.expert_replay.engine import replay_microbatch
 from titaninfra.rl.expert_replay.transform import apply_expert_replay_transform

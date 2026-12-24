@@ -7,10 +7,9 @@ import torch
 from torchtitan.components.loss import Loss, compute_logprobs
 from torchtitan.distributed.spmd_types import spmd_mesh_group
 
-from titaninfra.rl.config import GSPOConfig
 from titaninfra.rl.token_counts import single_objective_count
 
-__all__ = ["GSPOConfig", "GSPOLoss", "GSPOPositionMixin"]
+__all__ = ["GSPOLoss", "GSPOPositionMixin"]
 
 
 class GSPOPositionMixin:
@@ -47,6 +46,7 @@ class GSPOLoss(Loss[torch.Tensor]):
         clip_eps: float
         global_vocab_size: int
         reduction: Literal["sequence_mean", "token_mean"]
+        collect_metrics: bool = True
 
     def __init__(self, config: Config):
         self.config = config
@@ -56,10 +56,16 @@ class GSPOLoss(Loss[torch.Tensor]):
         self, logits, labels, global_loss_token_counts=None, *, generator_logprobs,
         temperature, advantages, loss_mask, positions, global_sequences,
     ):
-        logprobs, entropy = compute_logprobs(
-            logits, labels, vocab_parallel_group=spmd_mesh_group("tp"), return_entropy=True,
-            global_vocab_size=self.global_vocab_size, temperature=temperature,
+        collect = self.config.collect_metrics
+        result = compute_logprobs(
+            logits,
+            labels,
+            vocab_parallel_group=spmd_mesh_group("tp"),
+            return_entropy=collect,
+            global_vocab_size=self.global_vocab_size,
+            temperature=temperature,
         )
+        logprobs, entropy = result if collect else (result, None)
         mask = loss_mask & torch.isfinite(generator_logprobs)
         delta = torch.where(mask, logprobs - generator_logprobs, 0.0)
         # Use a fixed-size buffer: empty slots include pad-only documents and ranks.
@@ -71,16 +77,19 @@ class GSPOLoss(Loss[torch.Tensor]):
         eps = self.config.clip_eps
         clipped = ratio.clamp(1 - eps, 1 + eps)
         scores = torch.zeros_like(delta).scatter_add_(0, ids, torch.where(mask, advantages, 0.0))
-        token_count = (
-            mask.sum() if global_loss_token_counts is None else single_objective_count(global_loss_token_counts)
-        )
-        token_count = token_count.clamp_min(1)
-        if self.config.reduction == "sequence_mean":
+        if global_loss_token_counts is not None:
+            global_loss_token_counts = single_objective_count(global_loss_token_counts)
+        sequence_mean = self.config.reduction == "sequence_mean"
+        if collect or not sequence_mean:
+            token_count = (mask.sum() if global_loss_token_counts is None else global_loss_token_counts).clamp_min(1)
+        if sequence_mean:
             weights = (lengths > 0).float() / global_sequences.clamp_min(1)
         else:
             weights = lengths / token_count
         advantage = scores / counts
         loss = -(torch.minimum(ratio * advantage, clipped * advantage) * weights).sum()
+        if not collect:
+            return loss, {"loss/mean": loss.detach()}
         with torch.no_grad():
             metrics = {
                 "loss/mean": loss.detach(),

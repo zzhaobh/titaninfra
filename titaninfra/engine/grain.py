@@ -7,16 +7,28 @@ import os
 from contextlib import ExitStack, nullcontext
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import torch
 from torchtitan.components.validator import Validator
 
+from titaninfra.config._decoder import grain_expert_layout
+from titaninfra.config._grain import validate_grain_decoder
+from titaninfra.config.schedule import resolve_schedule
 from titaninfra.config.train import resolve_prefetch_depth, resolve_warmup_steps
 from titaninfra.data.grain_loader import GrainLoader
 from titaninfra.data.grain_packing import digest
+from titaninfra.data.grain_workers import run_local as local
 from titaninfra.engine._pretrain_helpers import _loss_vocab_size, apply_calibration_schedule
 from titaninfra.engine.train_step import TitanInfraTrainer, TitanInfraTrainingEngine
 from titaninfra.profiling import grain_nsys
+from titaninfra.utils.distributed import worker_world_size
+
+if TYPE_CHECKING:
+    from torchtitan.models.common.moe import MoE
+
+    from titaninfra.config import TrainConfig
+    from titaninfra.config._decoder import ExpertLayout
 
 
 class Text:
@@ -71,28 +83,17 @@ class Processor:
         return Text(hf)
 
 
-def _moe_sft_layout(model, train, stream):
-    layout = (model.cp, train.local_batch_size, train.global_batch_size, stream.repeat, train.optimizer_name)
+def _moe_sft_stream(model, train, stream):
+    if model.cp == 2:
+        return stream.repeat == 2
     fixed = train.grain_end_policy == "infinite"
-    if fixed and not (
-        train.steps == 50 and stream.proportion == 1.0 and stream.choose is None and stream.repeat is None
-    ):
-        return False
-    if layout == (2, 4, 32, 2, "AdamW"):
-        return True
     return (
-        layout == (4, 6, 96, None if fixed else 3, "MuonAdamW")
-        and train.muon_gather_mode
-        and train.muon_include_router
-        and train.muon_min_ndim_size == 4096
-        and train.shuffle
-        and train.shuffle_seed == 9176
+        stream.repeat == (None if fixed else 3)
+        and (not fixed or (stream.proportion == 1.0 and stream.choose is None))
         and not stream.add_bos_eos
         and stream.sft_mask_mode == "auto"
         and stream.message_mask is None
         and stream.thinking_scale is None
-        and model.dtype == "bf16"
-        and model.param_dtype == "fp32"
     )
 
 
@@ -110,9 +111,36 @@ def resume_options(data, train):
     )
 
 
+def _verify_grain_experts(layout: "ExpertLayout", layer_count: int, experts: list["MoE.Config"]) -> None:
+    from torchtitan.models.common.moe import BatchWiseLoadBalanceLoss
+
+    layout.verify(layer_count=layer_count, routers=tuple((ff.num_experts, ff.router.top_k) for ff in experts))
+    # TorchTitan checks these counts at construction. Transforms can edit
+    # the component configs independently before the loader is bound.
+    for index, ff in enumerate(experts):
+        routed = ff.routed_experts
+        dispatcher = routed.token_dispatcher
+        auxiliary = ff.router.aux_loss
+        if isinstance(auxiliary, BatchWiseLoadBalanceLoss.Config) and auxiliary.num_experts != layout.experts:
+            raise ValueError(
+                f"Grain layers.{index} expected router.aux_loss.num_experts={layout.experts}, "
+                f"got {auxiliary.num_experts}."
+            )
+        for field, count, expected in (
+            ("router.num_experts", ff.router.num_experts, layout.experts),
+            ("router.gate.out_features", ff.router.gate.out_features, layout.experts),
+            ("w13.group_size", routed.w13.group_size, layout.experts),
+            ("w2.group_size", routed.w2.group_size, layout.experts),
+            ("token_dispatcher.num_experts", dispatcher.num_experts, layout.experts),
+            ("token_dispatcher.top_k", dispatcher.top_k, layout.top_k),
+        ):
+            if count != expected:
+                raise ValueError(f"Grain layers.{index} expected {field}={expected}, got {count}.")
+
+
 def loaders(
     streams,
-    train,
+    train: "TrainConfig",
     model,
     spec,
     path,
@@ -125,27 +153,27 @@ def loaders(
 ):
     from torchtitan.models.common.moe import BatchWiseLoadBalanceLoss, MoE
 
-    trim = getattr(train, "grain_trim_alignment", None)
+    profile = validate_grain_decoder(model, train, world_size=worker_world_size())
+    trim = train.grain_trim_alignment
     if trim is not None and (
-        model.family != "inkling2_loop"
-        or model.name != "inkling2_loop/Mini"
-        or len(streams) != 1
+        len(streams) != 1
         or streams[0].data_type != "messages"
         or getattr(spec, "num_mtp_layers", 0)
         or getattr(spec, "mtp_layers", None)
         or train.local_batch_size != 1
-        or train.optimizer_name != "AdamW"
+        or train.optimizer.name != "AdamW"
         or (Path(path) / "vocab_override.json").exists()
     ):
         raise ValueError("grain_trim_alignment requires ordinary Mini Grain SFT without MTP or vocabulary overrides")
 
-    if model.family == "inkling2_loop":
-        from titaninfra.config.data import ResolutionPolicy
+    if profile == "mini":
+        from titaninfra.config import ResolutionPolicy
+        from titaninfra.config._pipeline import routed_tokens_per_rank
         from titaninfra.data.grain_bundle import read_manifest
+        from titaninfra.models._tt_compat import validate_expert_dispatchers
         from titaninfra.models.inkling2_loop.model import Inkling2Mini
         from titaninfra.models.inkling2_loop.moe import Inkling2RouterGate
         from titaninfra.models.inkling2_loop.sharding import resolve_data_parallel, validate_dist_muon_mesh
-        from titaninfra.models.inkling2_loop.training import layer_lr_overrides
 
         if not isinstance(spec, Inkling2Mini.Config):
             raise ValueError("Grain requires a validated Inkling-2-Mini model spec")
@@ -153,8 +181,8 @@ def loaders(
         vision_roots = tuple(vision_layout.roots) if vision_layout is not None else ()
         freeze_scope_ok = train.freeze_params is None or tuple(train.freeze_params) == vision_roots
         full_matrix = (
-            train.optimizer_name == "DistMuon"
-            and getattr(train, "dist_muon_compile_ns", None) is not None
+            train.optimizer.name == "DistMuon"
+            and train.optimizer.dist_muon_compile_ns is not None
             and bool(train.freeze_params)
             and freeze_scope_ok
         )
@@ -162,38 +190,16 @@ def loaders(
             validate_dist_muon_mesh(model, train)
         else:
             resolve_data_parallel(model)
-        scales = train.layer_lr_overrides or {}
-        allowed_rules = {
-            tuple(
-                layer_lr_overrides(
-                    "Mini", loop_lr_multiplier=loop, router_lr_multiplier=router, freeze_router=model.freeze_router
-                )
-                or {}
-            )
-            for loop in (None, 1.0)
-            for router in ((None,) if model.freeze_router else (None, 1.0))
-        }
+        validate_expert_dispatchers(
+            spec,
+            model.ep_backend,
+            ep=model.ep,
+            tp=model.tp,
+            capacity=routed_tokens_per_rank(train.local_batch_size * train.seq_len, cp=model.cp, tp=model.tp),
+        )
         if not (
-            model.name == "inkling2_loop/Mini"
-            and (model.tp, model.cp, model.pp, model.ep_backend) == (1, 1, 1, "standard")
-            and (model.dtype, model.param_dtype, model.attn_backend, model.attn_mask_type, model.ac_mode)
-            == ("bf16", "fp32", "flex", "block_causal", "full")
-            and not (
-                model.compile
-                or model.lora_rank
-                or model.use_mxfp8
-                or not freeze_scope_ok
-                or train.torchtitan_overrides
-                or train.use_torchtitan_npu
-            )
-            and model.moe_top_k is None
-            and train.data_backend == "grain"
-            and train.chunked_loss
-            and train.loss_num_chunks > 0
-            and train.seq_len > 0
-            and train.local_batch_size > 0
-            and (train.seq_len * train.local_batch_size) % train.loss_num_chunks == 0
-            and (train.global_batch_size == -1 or train.global_batch_size > 0)
+            train.uses_grain
+            and freeze_scope_ok
             and (spec.loop.start, spec.loop.end, spec.loop.passes) == (6, 18, 3)
             and spec.max_context_length == train.seq_len
             and len(spec.layers) == 24
@@ -205,11 +211,6 @@ def loaders(
                 and ff.router.gate.freeze_router == model.freeze_router
                 for ff in (layer.feed_forward for layer in spec.layers)
             )
-            and (train.optimizer_name == "AdamW" or full_matrix)
-            and train.optimizer_state_dtype == "bf16"
-            and not (train.grain_phased or train.val_streams or train.moe_bias_schedule)
-            and tuple(scales) in allowed_rules
-            and all(math.isfinite(scale) and scale > 0 for scale in scales.values())
             and len(streams) == 1
         ):
             raise ValueError("unsupported Inkling-2-Mini Grain profile")
@@ -243,14 +244,7 @@ def loaders(
                 messages
                 and parquet
                 and stream.resolution_policy is None
-                and model.freeze_expert_bias
                 and not (Path(path) / "vocab_override.json").exists()
-                and policy == ("cumulative", "infinite")
-                and train.seq_len in (512, 1024)
-                and (train.local_batch_size, train.global_batch_size, train.loss_num_chunks) == (1, 8, 8)
-                and train.deterministic_training
-                and not train.shuffle
-                and train.num_workers == 0
             ):
                 raise ValueError("unsupported DistMuon Inkling-2-Mini Grain SFT profile")
         else:
@@ -263,7 +257,6 @@ def loaders(
                 messages
                 and model.freeze_expert_bias
                 and resolution_ok
-                and policy in (("exact", "strict"), ("cumulative", "infinite"))
             )
             native_text = text and stream.resolution_policy is None and policy == ("exact", "strict")
             if not (native_sft or native_text) or (replicated and (Path(path) / "vocab_override.json").exists()):
@@ -283,22 +276,12 @@ def loaders(
             dump_folder=dump_folder,
         )
 
-    if getattr(train, "dist_muon_compile_ns", None) is not None:
+    if train.optimizer.name == "DistMuon" and train.optimizer.dist_muon_compile_ns is not None:
         raise ValueError("Grain DistMuon requires the validated Mini text SFT profile")
-    if getattr(train, "layer_lr_overrides", None):
-        raise ValueError("Grain does not support layer_lr_overrides")
     experts = [layer.feed_forward for layer in spec.layers if isinstance(layer.feed_forward, MoE.Config)]
-    if model.family == "kimi_k2_7" or getattr(train, "torchtitan_overrides", None):
+    if profile == "ascend":
         if not (
-            model.name == "kimi_k2_7/debugmodel"
-            and train.ascend_smoke
-            and (model.dp_shard, model.dp_replicate, model.pp, model.tp, model.cp, model.ep) == (2, 1, 1, 1, 1, 1)
-            and (model.dtype, model.param_dtype, model.attn_backend, model.attn_mask_type, model.ac_mode)
-            == ("bf16", "fp32", "flex", "block_causal", "none")
-            and not (model.compile or model.lora_rank or model.freeze_expert_bias or saved_weighted is True)
-            and model.moe_top_k is None
-            and model.moe_aux_loss_coeff is None
-            and model.moe_load_balance_coeff is None
+            saved_weighted is not True
             and spec.vocab_size == 2048
             and spec.max_context_length == 64
             and not getattr(spec, "num_mtp_layers", 0)
@@ -328,55 +311,33 @@ def loaders(
         )
         dl.moe = bool(experts)
         return dl, val
+    expects_experts = profile != "dense"
+    if bool(experts) != expects_experts:
+        raise ValueError(f"Grain {profile} layout expects MoE={expects_experts}, found {len(experts)} MoE layers")
+    if expects_experts:
+        layout = grain_expert_layout(model)
+        if layout is None:
+            raise ValueError(f"Grain {profile} requires a verified expert layout for {model.name!r}")
+        _verify_grain_experts(layout, len(spec.layers), experts)
     gpt = model.family == "gpt_oss"
     if gpt and not (
-        model.name == "gpt_oss/20b_titaninfra"
-        and (model.ep, model.cp) == (1, 1)
-        and (model.dtype, model.param_dtype, model.ac_mode) == ("bf16", "bf16", "full")
-        and len(experts) == len(spec.layers) == 24
-        and all(
-            ff.num_experts == 32
-            and ff.router.top_k == 4
-            and ff.load_balance_coeff is None
+        all(
+            ff.load_balance_coeff is None
             and isinstance(ff.router.aux_loss, BatchWiseLoadBalanceLoss.Config)
             and ff.router.aux_loss.coeff == 1e-3
             for ff in experts
         )
-        and spec.max_context_length == train.seq_len == 4096
-        and train.local_batch_size == 1
-        and not train.muon_include_router
+        and spec.max_context_length == train.seq_len
         and len(streams) == 1
         and streams[0].add_bos_eos
         and streams[0].remote is None
-        and not train.grain_phased
     ):
         raise ValueError("unsupported GPT-OSS Grain layout")
-    if (
-        model.family not in ("qwen3", "qwen2_5", "gpt_oss")
-        or model.attn_backend != "flex"
-        or max(model.tp, model.pp) != 1
-        or (model.ep != 1 and not experts)
-        or getattr(spec, "num_mtp_layers", 0)
-    ):
+    if max(model.tp, model.pp) != 1 or getattr(spec, "num_mtp_layers", 0):
         raise ValueError("Grain requires dense Qwen3 or Qwen2.5 or P1 MoE, Flex world DP, PP=1, no MTP")
-    phased = train.grain_phased
+    phased = profile == "phased"
     if phased and not (
-        experts
-        and train.moe_bias_schedule.calibration_steps == 100
-        and (train.seq_len, train.global_batch_size, train.local_batch_size) == (36096, 32, 1)
-        and train.optimizer_name == "AdamW"
-        and not train.chunked_loss
-        and not train.val_streams
-        and model.name == "qwen3/30B-A3B_titaninfra"
-        and model.ep_backend == "deepep"
-        and (model.dp_shard, model.dp_replicate, model.cp, model.ep) == (8, 1, 1, 8)
-        and model.attn_mask_type == "block_causal"
-        and not model.compile
-        and model.lora_rank is None
-        and not model.freeze_expert_bias
-        and model.moe_top_k is None
-        and model.moe_aux_loss_coeff is None
-        and all(ff.router.top_k == 8 and not ff.load_balance_coeff and ff.num_experts % model.ep == 0 for ff in experts)
+        all(ff.router.top_k == 8 and not ff.load_balance_coeff and ff.num_experts % model.ep == 0 for ff in experts)
         and len(streams) == 1
         and streams[0].repeat == 3
         and streams[0].data_type == "messages"
@@ -386,49 +347,18 @@ def loaders(
         and (Path(streams[0].local) / "manifest.json").is_file()
     ):
         raise ValueError("unsupported two-phase Grain layout")
-    cp_moe = bool(experts) and model.cp in (2, 4) and model.ep == 8
     if model.cp != 1 and not (
-        (model.dp_shard, model.dp_replicate) == (8, 1)
-        and model.attn_mask_type == "block_causal"
-        and model.lora_rank is None
-        and train.data_backend == "grain"
-        and not train.val_streams
-        and train.grain_budget_policy == "cumulative"
-        and (
-            (train.grain_end_policy == "strict" and "steps" not in train.model_fields_set)
-            or (cp_moe and train.grain_end_policy == "infinite" and "steps" in train.model_fields_set)
-        )
-        and not train.moe_bias_schedule
-        and not train.chunked_loss
-        and len(streams) == 1
+        len(streams) == 1
         and streams[0].data_type == "messages"
         and streams[0].pack_strategy.value == "full_sample"
         and streams[0].resolution_policy is None
         and streams[0].remote is None
         and (Path(streams[0].local) / "manifest.json").is_file()
         and (
-            (
-                not experts
-                and model.name == "qwen2_5/32B-Instruct_titaninfra"
-                and model.cp == 4
-                and not model.compile
-                and (train.optimizer_name, train.local_batch_size, train.global_batch_size) == ("AdamW", 4, 64)
-                and 0 < train.seq_len <= 36864
-                and train.seq_len % 4 == 0
-                and streams[0].repeat == 10
-            )
+            (profile == "dense" and streams[0].repeat == 10)
             or (
-                cp_moe
-                and model.name == "qwen3/30B-A3B_titaninfra"
-                and model.ep_backend == "deepep"
-                and model.compile
-                and model.ac_mode == "selective"
-                and train.seq_len == 32768
-                and _moe_sft_layout(model, train, streams[0])
-                and model.moe_top_k is None
-                and model.moe_aux_loss_coeff is None
-                and model.moe_load_balance_coeff is None
-                and not model.freeze_expert_bias
+                profile == "cp_moe"
+                and _moe_sft_stream(model, train, streams[0])
                 and all(
                     ff.router.top_k == 8 and not ff.load_balance_coeff and ff.num_experts % model.ep == 0
                     for ff in experts
@@ -437,75 +367,21 @@ def loaders(
         )
     ):
         raise ValueError("Grain requires dense Qwen3 or Qwen2.5 world DP; unsupported CP SFT configuration")
-    dp8_text = (
-        bool(experts) and not phased and model.cp == 1 and (model.ep == 8 or (model.ep == 1 and model.dp_shard == 8))
-    )
+    dp8_text = profile == "dp8"
     causal_text = dp8_text and model.attn_mask_type == "causal"
     if dp8_text and not (
-        (
-            (model.ep == 8 and model.ep_backend == "deepep")
-            or (model.ep == 1 and model.ep_backend == "standard" and causal_text and train.seq_len == 2048)
-        )
-        and model.dp_shard == 8
-        and model.dp_replicate == 1
-        and model.name == "qwen3/30B-A3B_titaninfra"
-        and (model.dtype, model.param_dtype, model.ac_mode) == ("bf16", "fp32", "selective")
-        and train.optimizer_name == "AdamW"
-        and train.local_batch_size == 1
-        and train.global_batch_size == 8
-        and (
-            (model.attn_mask_type == "block_causal" and model.moe_load_balance_coeff == 1e-3)
-            or (
-                (causal_text or (model.attn_mask_type == "block_causal" and train.seq_len == 2048))
-                and model.moe_load_balance_coeff is None
-                and not train.shuffle
-                and len(streams) == 1
-                and streams[0].proportion == 1.0
-            )
-        )
+        (not causal_text or (len(streams) == 1 and streams[0].proportion == 1.0))
         and all(ff.num_experts % 8 == 0 and ff.router.top_k == 8 and not ff.load_balance_coeff for ff in experts)
         and all(s.remote is None and s.proportion is not None and s.add_bos_eos for s in streams)
     ):
         raise ValueError(f"unsupported Grain EP{model.ep} text layout")
-    if (
-        experts
-        and not cp_moe
-        and not phased
-        and (
-            (not dp8_text and model.ep not in (1, 2))
-            or (not gpt and model.name != "qwen3/30B-A3B_titaninfra")
-            or (not causal_text and model.attn_mask_type != "block_causal")
-            or (
-                model.ep == 2
-                and (
-                    model.ep_backend != "standard"
-                    or train.local_batch_size != 1
-                    or any(ff.num_experts % 2 for ff in experts)
-                )
-            )
-            or (not dp8_text and model.dp_shard != 2)
-            or model.dp_replicate != 1
-            or train.data_backend != "grain"
-            or train.grain_end_policy != "cycle"
-            or train.grain_budget_policy != "exact"
-            or train.val_streams
-            or (not dp8_text and train.optimizer_name != "MuonAdamW")
-            or (not dp8_text and train.muon_gather_mode)
-            or model.compile
-            or model.lora_rank is not None
-            or train.chunked_loss
-            or train.moe_bias_schedule
-            or model.moe_aux_loss_coeff is not None
-            or (not dp8_text and model.moe_load_balance_coeff is not None)
-            or model.freeze_expert_bias
-            or model.moe_top_k is not None
-            or (not dp8_text and train.global_batch_size != 2 * train.local_batch_size)
-            or (not dp8_text and not gpt and any(ff.load_balance_coeff for ff in experts))
-            or saved_weighted is True
-            or any(
-                s.data_type != "text" or s.pack_strategy.value != "hard_truncate" or s.resolution_policy is not None
-                for s in streams
-            )
+    if profile in ("dp2", "dp8") and (
+        (model.ep == 2 and any(ff.num_experts % 2 for ff in experts))
+        or (not dp8_text and not gpt and any(ff.load_balance_coeff for ff in experts))
+        or saved_weighted is True
+        or any(
+            s.data_type != "text" or s.pack_strategy.value != "hard_truncate" or s.resolution_policy is not None
+            for s in streams
         )
     ):
         raise ValueError("Grain MoE requires a supported DP2 or DeepEP DP8 exact cycle text layout")
@@ -688,6 +564,7 @@ def data_loaders(
             pad_id=pad,
             seed=train.shuffle_seed,
             shuffle=False,
+            window=train.grain_planner_window,
             num_workers=train.num_workers,
             prefetch=resolve_prefetch_depth(train),
             # Zero lets the worker derive the pipe budget from the data.
@@ -772,17 +649,18 @@ def bind_schedule(config, train, loader):
 class _GrainCapture:
     """Bridge TorchTitan's consecutive train_step and save_checkpoint calls."""
 
+    _capture_plan = None
     _capture_stack = None
     _moe_markers = None
 
     def grain_train_step(self, fn, *args):
         step = self.num_completed_steps + 1
-        if not grain_nsys.capturing(step):
+        if not grain_nsys.capturing(step, self._capture_plan):
             return fn(*args)
         self._input_wave = self._compute_wave = 0
         with ExitStack() as stack:
-            stack.enter_context(grain_nsys.capture_step(step))
-            if os.environ.get(grain_nsys.MOE_ENV) == "1":
+            stack.enter_context(grain_nsys.capture_step(step, self._capture_plan))
+            if grain_nsys.moe_enabled(self._capture_plan):
                 from titaninfra.profiling.grain_moe import attach_moe_markers
 
                 self._moe_markers = stack.enter_context(attach_moe_markers(self.model_parts, enabled=True))
@@ -825,13 +703,33 @@ def build(config, train, output, selection=None):
     from titaninfra.checkpointing.grain import GrainPhases, Transaction
     from titaninfra.data.grain_loader import _trainer_cp
 
-    grain_nsys.check_kineto(train.enable_profiling)
+    # dense_step consumes one sealed loader batch per accumulation group.
+    if (
+        getattr(config.parallelism, "pipeline_parallel_degree", 1) != 1
+        or getattr(config.parallelism, "num_pp_microbatches", 1) != 1
+    ):
+        raise ValueError("Grain requires model.pp=1 and model.num_pp_microbatches=1 for single-item groups")
+    policy = getattr(output, "schedule", None) or resolve_schedule(train)
+    capture = grain_nsys.resolve_capture(policy)
     token = None
 
     class Engine(_GrainCapture, TitanInfraTrainingEngine):
+        _capture_plan = capture
+
         def __init__(self, *args, **kwargs):
             nonlocal token
             super().__init__(*args, **kwargs)
+            if train.deterministic_training:
+                import random
+
+                import numpy as np
+
+                # TorchTitan has applied its mesh offsets. Align the host
+                # streams before loader/model construction. A full restart
+                # replaces all streams in Transaction.validate after loading.
+                seed = torch.initial_seed()
+                random.seed(seed)
+                np.random.seed(seed % 2**32)
             ctx = self.parallelism_context
             if ctx.cp_enabled:
                 token = _trainer_cp.set(ctx.get_mesh("cp").get_group())
@@ -946,13 +844,6 @@ def check(trainer, *, finish=False):
     return step
 
 
-def local(group, fn, *args, **kwargs):
-    """Agree on local exceptions without serializing device tensors."""
-    values = []
-    group.agree(lambda: values.append(fn(*args, **kwargs)))
-    return values[0]
-
-
 def loss_stats(parts, denominator):
     # Each rank's loss already uses the global denominator.
     if not denominator or sum(n for _, n in parts) != denominator or any(not math.isfinite(x) for x, _ in parts):
@@ -986,7 +877,8 @@ def dense_step(trainer, it, u, lr):
             trainer._local_num_flops_since_last_log = 0
         return log
 
-    log = group.agree(begin)
+    scalars = getattr(metrics, "scalars_enabled", True)
+    log = group.agree(begin) if scalars else False
     with grain_nsys.phase("draw"):
         batches = [[next(it)] for _ in range(u.gas)]
     alignment = getattr(trainer, "grain_trim_alignment", None)
@@ -994,6 +886,8 @@ def dense_step(trainer, it, u, lr):
 
     def prepare():
         nonlocal executed_slots
+        if u.global_loss_tokens <= 0 or sum(u.rank_losses) != u.global_loss_tokens:
+            raise ValueError("invalid Grain loss or denominator")
         if sum(int(b.routing_token_counts.sum()) for (b,) in batches) != u.rank_inputs[dp_rank]:
             raise ValueError("local input count drift")
         if sum(int(b.loss_token_counts) for (b,) in batches) != u.rank_losses[dp_rank]:
@@ -1043,8 +937,9 @@ def dense_step(trainer, it, u, lr):
         # TorchTitan queues device copies at log_async. Flush the previous
         # window after this forward/backward, including on non-logging steps.
         # Reuse the existing rank agreement before entering gradient clipping.
-        with grain_nsys.phase("metrics_flush"):
-            metrics.flush()
+        if scalars and getattr(metrics, "_pending", True) is not None:
+            with grain_nsys.phase("metrics_flush"):
+                metrics.flush()
         if not getattr(engine.checkpointer, "load_only", False):
             with grain_nsys.phase("staging_wait"):
                 engine.checkpointer.maybe_wait_for_staging()
@@ -1075,57 +970,65 @@ def dense_step(trainer, it, u, lr):
         if optim.ema is not None:
             optim.ema.step(completed + 1)
 
-    with grain_nsys.phase("optimizer"):
-        local(group, optimize)
-    engine.num_completed_steps = completed + 1
+    observe = getattr(engine, "_observe_grain_optimizer", None)
+    with observe() if observe is not None else nullcontext():
+        with grain_nsys.phase("optimizer"):
+            local(group, optimize)
+        engine.num_completed_steps = completed + 1
 
-    def accumulate():
-        # Counts are global before CP sharding. Accumulate once per update,
-        # never sum replicas or average per-step fill percentages.
-        if metrics.step_last_log == completed or not hasattr(trainer, "_grain_window"):
-            trainer._grain_window = {"steps": 0, "slots": 0, "inputs": 0, "labels": 0}
-        window = trainer._grain_window
-        window["steps"] += 1
-        window["slots"] += u.physical_slots
-        if alignment is not None:
-            window["executed_slots"] = window.get("executed_slots", 0) + executed_slots
-        window["inputs"] += u.global_input_tokens
-        window["labels"] += u.global_loss_tokens
-        trainer._local_num_flops_since_last_log += result.num_flops
+    if not scalars:
+        if blocks and (completed + 1) % trainer.update_dispatch.schedule.metrics.interval == 0:
+            trainer.update_dispatch.stage_blocks(completed + 1, blocks.flush())
+        return
+
+    # Counts are global before CP sharding. Accumulate once per update,
+    # never sum replicas or average per-step fill percentages.
+    if metrics.step_last_log == completed or not hasattr(trainer, "_grain_window"):
+        trainer._grain_window = {"steps": 0, "slots": 0, "inputs": 0, "labels": 0}
+    window = trainer._grain_window
+    window["steps"] += 1
+    window["slots"] += u.physical_slots
+    if alignment is not None:
+        window["executed_slots"] = window.get("executed_slots", 0) + executed_slots
+    window["inputs"] += u.global_input_tokens
+    window["labels"] += u.global_loss_tokens
+    trainer._local_num_flops_since_last_log += result.num_flops
+    if not log:
+        return
+
+    def read_loss():
         with grain_nsys.phase("loss_read"):
             return float(result.loss), dp_rank, trainer._local_num_flops_since_last_log
 
     with grain_nsys.phase("metrics_collect"):
-        parts = group.collect(accumulate)
+        parts = group.collect(read_loss)
     # CP shards contribute partial loss but share one pre-shard DP label count.
     by_dp = [0.0] * len(u.rank_losses)
     for loss, owner, _ in parts:
         by_dp[owner] += loss
     avg, maximum = loss_stats(list(zip(by_dp, u.rank_losses, strict=True)), u.global_loss_tokens)
-    if log:
-        extra = blocks.flush() if blocks else {}
-        window = trainer._grain_window
-        extra.update({f"grain/window_{key}": value for key, value in window.items()})
-        extra["grain/fill_ratio"] = window["inputs"] / window["slots"]
-        if alignment is not None:
-            extra["grain/executed_fill_ratio"] = window["inputs"] / window["executed_slots"]
-            extra["grain/trimmed_slots"] = window["slots"] - window["executed_slots"]
+    extra = blocks.flush() if blocks else {}
+    extra.update({f"grain/window_{key}": value for key, value in window.items()})
+    extra["grain/fill_ratio"] = window["inputs"] / window["slots"]
+    if alignment is not None:
+        extra["grain/executed_fill_ratio"] = window["inputs"] / window["executed_slots"]
+        extra["grain/trimmed_slots"] = window["slots"] - window["executed_slots"]
 
-        def report():
-            # loss_stats has already reduced the scalars on the host. Keep
-            # those values on CPU and let the processor stage the device norm.
-            metrics.log_async(
-                completed + 1,
-                torch.tensor(avg, dtype=torch.float64, device="cpu"),
-                torch.tensor(maximum, dtype=torch.float64, device="cpu"),
-                norm,
-                extra_metrics={"n_tokens_seen": _tokens_seen(trainer.dataloader, u), **lr, **extra},
-                num_flops=sum(f for _, _, f in parts) / group.size,
-                trace_scalars={"global_valid_tokens": torch.tensor(u.global_loss_tokens, device="cpu")},
-            )
+    def report():
+        # loss_stats has already reduced the scalars on the host. Keep
+        # those values on CPU and let the processor stage the device norm.
+        metrics.log_async(
+            completed + 1,
+            torch.tensor(avg, dtype=torch.float64, device="cpu"),
+            torch.tensor(maximum, dtype=torch.float64, device="cpu"),
+            norm,
+            extra_metrics={"n_tokens_seen": _tokens_seen(trainer.dataloader, u), **lr, **extra},
+            num_flops=sum(f for _, _, f in parts) / group.size,
+            trace_scalars={"global_valid_tokens": torch.tensor(u.global_loss_tokens, device="cpu")},
+        )
 
-        with grain_nsys.phase("metrics_report"):
-            local(group, report)
+    with grain_nsys.phase("metrics_report"):
+        local(group, report)
 
 
 def update(trainer, step, it):
@@ -1245,7 +1148,8 @@ def record(trainer, u, weight, lr, rows, refs):
         os.fsync(trainer.events.fileno())
 
 
-def eval_loss(model, batch, loss_fn, context, parallelism, group=None):
+def eval_loss(model, batch, loss_fn, context, parallelism, group=None, finite: torch.Tensor | None = None):
+    """Return scalar sums or update a device-local finite flag when reporting is off."""
     from titaninfra.data.grain_workers import Group
 
     group = group or Group()
@@ -1261,8 +1165,20 @@ def eval_loss(model, batch, loss_fn, context, parallelism, group=None):
 
     def evaluate():
         loss, _ = loss_fn(predictions, labels, **loss_kwargs)
+        if finite is not None:
+            finite.logical_and_(torch.isfinite(loss).reshape(()))
+            return None
         weights = loss_kwargs.get("loss_weights")
-        return float(loss), float((labels.ne(-100) if weights is None else weights).sum())
+        if weights is None:
+            return float(loss), float(labels.ne(-100).sum())
+
+        from titaninfra.monitoring.scalars import read_cuda_scalars
+
+        weight = weights.sum()
+        values = read_cuda_scalars((loss, weight))
+        if values is None:
+            return float(loss), float(weight)
+        return values[0], values[1]
 
     return local(group, evaluate)
 
@@ -1283,35 +1199,61 @@ class DenseValidator(Validator):
             max_context_length=self.seq_len,
             num_tokens_per_microbatch=self.num_tokens_per_microbatch,
             vision_processor=self.vision_processor,
+            # The final reduction, metric vote and FSDP reshard still use
+            # the loader's control group after the iterator is exhausted.
+            auto_close_validation=False,
         )
         try:
             local(dl.group, model.eval)
-            local(dl.group, self.metrics_processor.reset)
-            device = local(dl.group, lambda: next(model.parameters()).device)
-            from contextlib import nullcontext
+            scalars = getattr(self.metrics_processor, "scalars_enabled", True)
+            if scalars:
+                local(dl.group, self.metrics_processor.reset)
 
-            from titaninfra.data.block_metrics import BlockWindow
+            def setup():
+                device = next(model.parameters()).device
+                # Check every loss, but synchronize the flag only once at the end of evaluation.
+                return device, None if scalars else torch.ones((), dtype=torch.bool, device=device)
 
+            device, finite = local(dl.group, setup)
             options = getattr(self.dl_config, "block_metrics", None)
-            blocks = BlockWindow(options) if options and options.enabled else None
+            blocks = None
+            if options and options.enabled:
+                from titaninfra.data.block_metrics import BlockWindow
+
+                blocks = BlockWindow(options)
             total = weight = inputs = labels = 0
             for batch in dl:
-                inputs += dl.info.global_input_tokens
                 labels += dl.info.global_loss_tokens
                 with self.parallelism_context.activate_spmd(), blocks.capture() if blocks else nullcontext():
-                    loss, w = eval_loss(
+                    result = eval_loss(
                         model,
                         local(dl.group, batch.to_input_dict, device),
                         self.loss_fn,
                         self.parallelism_context,
                         self.parallelism,
                         dl.group,
+                        finite,
                     )
-                total += float(loss)
-                weight += w
-            if dl.index != self.config.steps or not labels:
-                raise ValueError("invalid Grain validation horizon")
-            numerator, weights = map(sum, zip(*dl.group.collect(lambda: (total, weight)), strict=True))
+                if scalars:
+                    loss, w = result
+                    total += loss
+                    weight += w
+                    inputs += dl.info.global_input_tokens
+
+            def finish():
+                if dl.index != self.config.steps or not labels:
+                    raise ValueError("invalid Grain validation horizon")
+                if not (math.isfinite(total) if scalars else bool(finite)):
+                    raise RuntimeError("Nonfinite Grain validation loss")
+                if scalars:
+                    return total, weight
+
+            if not scalars:
+                local(dl.group, finish)
+                if blocks:
+                    local(dl.group, self.metrics_processor.log_blocks, blocks.flush("eval_"), step)
+                return
+            numerator, weights = map(sum, zip(*dl.group.collect(finish), strict=True))
             logging.getLogger(__name__).info(
                 "Grain validation step=%s inputs=%s labels=%s weights=%s loss=%s",
                 step,

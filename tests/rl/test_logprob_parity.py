@@ -1,18 +1,17 @@
 import pytest
 import torch
 
-from titaninfra.rl.config import DiagnosticsConfig
+from titaninfra.config import RLDiagnosticsConfig, RolloutParityConfig
 
 
 def check(mode, trainer, behavior, mask, **kwargs):
-    from titaninfra.rl.config import RolloutParityConfig
     from titaninfra.rl.diagnostics.parity import check_parity
 
     return check_parity(RolloutParityConfig(mode=mode, **kwargs), trainer, behavior, mask)
 
 
 def test_default_off_skips_all_work():
-    assert DiagnosticsConfig().parity.mode == "off"
+    assert RLDiagnosticsConfig().parity.mode == "off"
     assert check("off", None, None, None) == {}
 
 
@@ -68,14 +67,13 @@ def test_nonfinite(value):
                                          ("max_exceed_fraction", 1.1), ("mode", "auto")])
 def test_invalid_thresholds(field, value):
     with pytest.raises(ValueError, match=field):
-        DiagnosticsConfig(parity={field: value})
+        RLDiagnosticsConfig(parity={field: value})
 
 
 def test_observer_rejects_nonfinite_original_behavior_after_writeback():
     from types import SimpleNamespace
 
     from tests.rl.test_loss_observer import _FakeInnerLoss, _logits_labels, _loss_inputs
-    from titaninfra.rl.config import RolloutParityConfig
     from titaninfra.rl.diagnostics.loss_observer import LogprobULPObserver
     from titaninfra.rl.diagnostics.parity import drain_checked
 
@@ -91,7 +89,6 @@ def test_observer_rejects_nonfinite_original_behavior_after_writeback():
 
 def test_parity_alone_blocks_optimizer_on_divergence(monkeypatch, tmp_path):
     from tests.rl import test_trainer_service as service
-    from titaninfra.rl.config import RolloutParityConfig
 
     payloads = service._ulp_payloads()
     payloads[1]["loss_kwargs"]["generator_logprobs"][0] = -100.0
@@ -156,7 +153,6 @@ def test_parity_rejects_a_shifted_loss_input_at_collective_drain(field):
     from types import SimpleNamespace
 
     from tests.rl.test_loss_observer import _FakeInnerLoss, _logits_labels, _loss_inputs
-    from titaninfra.rl.config import RolloutParityConfig
     from titaninfra.rl.diagnostics.loss_observer import LogprobULPObserver
     from titaninfra.rl.diagnostics.parity import drain_checked
 
@@ -177,7 +173,6 @@ def test_parity_rejects_a_shifted_loss_input_at_collective_drain(field):
 
 
 def test_first_above_tolerance_and_max_report_actual_packed_indices():
-    from titaninfra.rl.config import RolloutParityConfig
     from titaninfra.rl.diagnostics.parity import check_parity
 
     behavior = torch.full((6,), -2.0)

@@ -3,7 +3,7 @@
 import hashlib
 import json
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, replace
 
 import pytest
 import torch
@@ -47,6 +47,7 @@ class _CPUStubMuon(torch.optim.SGD):
         super().__init__([{"params": params, "param_names": names}], lr=lr, momentum=0.95)
         self.ep = ep
         self.ns_backend = kwargs["ns_backend"]
+        self.buckets = kwargs.get("bucket_configs")
 
     def fqn_state_dict(self):
         container.init_optim_state(self)
@@ -87,6 +88,37 @@ def _rates(optimizer):
     return [(type(item), item.param_groups[0]["lr"], tuple(item.param_groups[0]["param_names"])) for item in optimizer]
 
 
+def test_mixed_experiment_never_combines_lr_groups_or_reassigns_adamw(mini):
+    config = _config(ep=8)
+    baseline = config.build(model_parts=[mini()])
+    mixed = container.Inkling2DistMuonContainer(config, model_parts=[mini()], _step_experiment="mixed")
+    assert _rates(mixed) == _rates(baseline)
+    assert all(item.buckets is None for item in baseline if isinstance(item, _CPUStubMuon))
+    buckets = [item.buckets for item in mixed if isinstance(item, _CPUStubMuon)]
+    assert [[bucket.patterns for bucket in group] for group in buckets] == [[(_OUTSIDE,)], [(_LOOP, _EXPERT)]]
+    assert mixed.state_dict()[container._CHECKPOINT_KEY] == baseline.state_dict()[container._CHECKPOINT_KEY]
+
+
+def test_foreach_experiment_keeps_original_buckets_and_adamw(mini, monkeypatch):
+    class Trial(_CPUStubMuon):
+        pass
+
+    monkeypatch.setattr(container, "_ForeachInkling2DistMuon", Trial)
+    config = _config(ep=8)
+    baseline = config.build(model_parts=[mini()])
+    candidate = container.Inkling2DistMuonContainer(config, model_parts=[mini()], _step_experiment="foreach")
+    assert [kind for kind, _, _ in _rates(candidate)] == [Trial, Trial, _rates(baseline)[2][0]]
+    assert [row[1:] for row in _rates(candidate)] == [row[1:] for row in _rates(baseline)]
+    assert all(item.buckets is None for item in candidate if isinstance(item, Trial))
+    assert candidate.state_dict()[container._CHECKPOINT_KEY] == baseline.state_dict()[container._CHECKPOINT_KEY]
+
+
+@pytest.mark.parametrize(("ep", "mode"), [(4, "mixed"), (4, "foreach"), (8, "mixed+foreach"), (8, "")])
+def test_private_step_experiment_rejects_unvalidated_combinations(mini, ep, mode):
+    with pytest.raises(ValueError, match="single supported mode"):
+        container.Inkling2DistMuonContainer(_config(ep), model_parts=[mini()], _step_experiment=mode)
+
+
 def test_scheduler_sees_exact_dist_muon_and_adamw_groups(mini):
     model = mini()
     optimizer = _config().build(model_parts=[model])
@@ -105,6 +137,30 @@ def test_scheduler_sees_exact_dist_muon_and_adamw_groups(mini):
     assert all(0 < lr < before[1] for (_, lr, _), before in zip(_rates(optimizer), groups, strict=True))
     assert all(model.by_name[fqn].eq(1).all() for fqn in (_FROZEN, _VISION))
     assert all(model.by_name[fqn].ne(1).any() for fqn in (_OUTSIDE, _LOOP, _EXPERT, _GATE))
+
+
+@pytest.mark.parametrize("ep", [4, 8])
+def test_dist_muon_preserves_torchtitan_adamw_moment_initialization(mini, ep):
+    model = mini()
+    config = _config(ep)
+    config.adamw = replace(config.adamw, fused=True, moment_dtype="bfloat16")
+    optimizer = config.build(model_parts=[model])
+    (adam,) = (item for item in optimizer if isinstance(item, AdamW))
+    gate = model.by_name[_GATE]
+    gate.grad = torch.ones_like(gate)
+
+    # The native hook precedes this probe. Stop before the fused device kernel.
+    class MomentsReady(Exception):
+        pass
+
+    def stop_before_kernel(optimizer, args, kwargs):
+        raise MomentsReady
+
+    with adam.register_step_pre_hook(stop_before_kernel), pytest.raises(MomentsReady):
+        adam.step()
+    assert gate.dtype == torch.float32
+    assert adam.state[gate]["exp_avg"].dtype == torch.bfloat16
+    assert adam.state[gate]["exp_avg_sq"].dtype == torch.bfloat16
 
 
 def test_checkpoint_validates_all_members_and_restores_scheduled_rates(mini):
@@ -169,7 +225,7 @@ def test_inventory_rejects_invalid_live_parameters(mini, problem, message):
 def test_ep4_digest_keeps_the_original_recipe_payload(mini):
     cfg = _config()
     optimizer = cfg.build(model_parts=[mini()])
-    old_config = {name: value for name, value in asdict(cfg).items() if name not in ("ep", "muon_ns_backend")}
+    old_config = {k: v for k, v in asdict(cfg).items() if k not in ("ep", "muon_ns_backend", "max_nccl_ctas_for_comms")}
     historical_recipe = (
         "mini-hsdp2x4-ep4-fqn-flat-v1",
         old_config,

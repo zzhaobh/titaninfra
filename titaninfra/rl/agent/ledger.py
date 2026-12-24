@@ -10,10 +10,10 @@ from uuid import uuid4
 import msgspec
 from msgspec.msgpack import decode, encode
 
+from titaninfra.config import PartialRolloutConfig
 from titaninfra.data.schema import Block
 from titaninfra.data.sft.history import HistoryWindow
 from titaninfra.rl.agent.compaction import CompactionEvent
-from titaninfra.rl.agent.config import PartialRolloutConfig
 from titaninfra.rl.agent.policy_compactor import PolicyCompactionReceipt
 from titaninfra.rl.agent.tree import Branch, TrajectoryTree
 from titaninfra.rl.types import Completion, Rollout, RolloutStatus, RubricOutput, TreeRollout, Turn

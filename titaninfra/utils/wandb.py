@@ -12,8 +12,10 @@ import re
 import tempfile
 from typing import TYPE_CHECKING
 
+from titaninfra.config.schedule import resolve_schedule
+
 if TYPE_CHECKING:
-    from titaninfra.config.train import TrainConfig
+    from titaninfra.config import TrainConfig
     from titaninfra.monitoring.run import RunPaths
 
 logger = logging.getLogger(__name__)
@@ -47,22 +49,18 @@ def setup_wandb_env(
     is_resume: bool = False,
     *,
     resume_folders: tuple[str, ...] = (),
+    rl: bool = False,
 ) -> None:
     """Configure WandB environment variables for a training run.
 
     During DCP resume, restore run_id from wandb_state.json and set
     WANDB_RESUME=allow so logging continues the existing run.
     """
-    if not config.enable_wandb:
+    if not resolve_schedule(config, rl=rl).wandb:
         return
 
-    # Fail clearly during configuration when WandB is enabled but unavailable,
-    # rather than failing later inside the metrics processor.
     if importlib.util.find_spec("wandb") is None:
-        logger.warning(
-            "enable_wandb=True 但未安装 wandb，WandB 日志将不可用。"
-            "请 `pip install wandb`，或设置 enable_wandb=False。"
-        )
+        logger.warning("W&B logging requires wandb. Install it or set logging.wandb.enabled=False.")
 
     run_id = config.wandb_run_id
     archived = isinstance(getattr(getattr(config, "logging", None), "archive_project", None), str)
@@ -181,40 +179,49 @@ def _load_wandb_run_id(dump_folder: str) -> str | None:
         return None
 
 
-def build_metrics_config(train_config: "TrainConfig", *, run_paths: "RunPaths | None" = None, model_config=None):
+def build_metrics_config(
+    train_config: "TrainConfig", *, run_paths: "RunPaths | None" = None, model_config=None, defer_wandb=False
+):
     """Build the existing metrics processor, optionally routing exporters to an attempt."""
-    from torchtitan.observability.metrics import (
-        MetricsProcessor,
-        TensorBoardLogger,
-        WandBLogger,
-    )
+    from torchtitan.observability.metrics import MetricsProcessor
 
-    # Upstream now accepts explicit logger configs. TensorBoard stays enabled
-    # by default, while WandB remains controlled by enable_wandb.
-    if run_paths is None:
-        loggers: list = [TensorBoardLogger.Config()]
-        if train_config.enable_wandb:
-            loggers.append(WandBLogger.Config())
-    else:
-        from titaninfra.monitoring.adapters import RunTensorBoardConfig, RunWandBConfig
+    plan = resolve_schedule(train_config)
+    processor = MetricsProcessor
+    if not plan.metrics.enabled:
+        from titaninfra.engine._monitoring import DiagnosticMetrics
 
-        loggers = [RunTensorBoardConfig(output_dir=str(run_paths.tensorboard))]
-        if train_config.enable_wandb:
-            selected = None
-            if getattr(run_paths, "project", None) is not None or (
-                model_config is not None and getattr(getattr(train_config, "logging", None), "scheduled", False)
-            ):
-                from titaninfra.monitoring.experiment import selected_hparams
+        processor = DiagnosticMetrics
 
-                selected = selected_hparams(model_config, train_config)
-            loggers.append(RunWandBConfig(
-                output_dir=str(run_paths.attempt_root), selected_config=selected,
-                display_name=(train_config.wandb_run_name or run_paths.attempt_root.parent.name)
-                if selected is not None else None,
-            ))
+    # A diagnostic or resource sample can still need its own destination
+    # when periodic training scalars are disabled.
+    loggers = []
+    if plan.tensorboard:
+        if run_paths is None:
+            from torchtitan.observability.metrics import TensorBoardLogger
 
-    return MetricsProcessor.Config(
-        log_freq=train_config.log_interval,
+            loggers.append(TensorBoardLogger.Config())
+        else:
+            from titaninfra.monitoring.adapters import RunTensorBoardConfig
+
+            loggers.append(RunTensorBoardConfig(output_dir=str(run_paths.tensorboard)))
+    if plan.wandb:
+        from titaninfra.monitoring.adapters import RunWandBConfig
+        from titaninfra.monitoring.experiment import selected_hparams
+
+        display_name = None
+        if run_paths is not None and (run_paths.project is not None or train_config.logging.scheduled):
+            display_name = train_config.wandb_run_name or run_paths.attempt_root.parent.name
+        loggers.append(
+            RunWandBConfig(
+                output_dir=str(run_paths.attempt_root) if run_paths is not None else None,
+                selected_config={} if defer_wandb else selected_hparams(model_config, train_config),
+                display_name=display_name,
+                defer_init=defer_wandb,
+            )
+        )
+
+    return processor.Config(
+        log_freq=plan.metrics.interval,
         loggers=loggers,
         disable_color_printing=False,
     )

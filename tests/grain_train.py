@@ -6,7 +6,8 @@ from pathlib import Path
 
 from grain_train_support import recipe
 
-from titaninfra import ModelConfig, StreamConfig, Trainer
+from titaninfra import Trainer
+from titaninfra.config import ModelConfig, StreamConfig
 
 
 def main():

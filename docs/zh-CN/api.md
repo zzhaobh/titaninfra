@@ -4,15 +4,13 @@
 
 本例用四张 GPU 对 [Kimi-VL-A3B（16B MoE）](kimi-vl-5d.md) 做继续预训练（CPT）。把从导入到 `Trainer` 的前五段 Python 依次放入 `train_api.py`。按[训练教程](training.md)准备两个输入文件和可信的完整本地模型快照。启动前单独执行下文的资产与消息检查。RL、转换和检查示例都在训练脚本之外运行。
 
-## 根导出
+## 训练脚本的导入
 
-本例只导入训练用到的六个名称。全部根导出和相关子包见[按任务查找公共 API](public-api.md)。
+六个配置类型统一从 `titaninfra.config` 导入。训练器和结果类型从 `titaninfra` 导入。其他入口见[按任务查找公共 API](public-api.md)。
 
 ```python
-from titaninfra import (
-    ModelConfig, TrainConfig, StreamConfig, PackStrategy,
-    Trainer, TrainResult,
-)
+from titaninfra import Trainer, TrainResult
+from titaninfra.config import AdamWConfig, CosineSchedulerConfig, ModelConfig, PackStrategy, StreamConfig, TrainConfig
 ```
 
 ## ModelConfig
@@ -45,7 +43,7 @@ model = ModelConfig(
 )
 ```
 
-`dtype` 控制计算精度，`param_dtype` 用 FP32 保留细小的优化器更新。`flex` 配合 `block_causal` 隔离同一打包行内的不同文档。选择性重算用额外计算换取显存，检查形状时先关闭编译。
+`dtype` 控制计算精度，`param_dtype` 用 FP32 保留细小的优化器更新。`flex` 配合 `block_causal` 隔离同一打包行内的不同文档。选择性重算用额外计算换取显存。`compile=False` 时，Kimi-VL 沿用[默认局部编译设置](config.md#激活与编译区域)。FlexAttention 仍会单独编译。
 
 五个维度要一起看。DP = `dp_shard × dp_replicate`，进程总数为 DP × TP × CP × PP = 4。EP 在这四个 rank 上切分专家。调整 DP 时，对照[支持的布局](kimi-vl-5d.md)核对 EP 整除关系、启动进程数和梯度累积次数。
 
@@ -53,11 +51,11 @@ model = ModelConfig(
 
 ### 必填字段
 
-一起配置批量、序列长度、优化器参数、学习率衰减和梯度裁剪。显式选择 `warmup_steps` 或 `warmup_ratio`，这里固定预热 100 步。下文按 `proportion` 混合数据，必须指定 `steps`。
+用 `train.optimizer.lr` 设置 AdamW 基础学习率，用 `train.max_grad_norm` 设置全局梯度裁剪。在 `train.scheduler` 中显式选择 `warmup_steps` 或 `warmup_ratio`，这里固定预热 100 步。下文按 `proportion` 混合数据，必须指定 `steps`。
 
 ```python
 train = TrainConfig(
-    data_backend="in_memory",
+    data_loading="full_preload",
     tokenizer_path=hf,
     # For this mesh, global batch = 4 * local batch * accumulation steps.
     local_batch_size=1,
@@ -65,18 +63,20 @@ train = TrainConfig(
     # Check memory and packed sample lengths when changing this width.
     seq_len=4_096,
     steps=1_000,
-    optimizer_name="AdamW",
-    # Store AdamW first and second moments in FP32.
-    optimizer_state_dtype="fp32",
-    lr=3e-4,
-    beta1=0.9,
-    beta2=0.95,
-    eps=1e-8,
-    weight_decay=0.1,
-    # Shorten warmup as well when reducing steps for a trial.
-    warmup_steps=100,
-    lr_decay_type="cosine",
-    min_lr_ratio=0.1,
+    optimizer=AdamWConfig(
+        # Store AdamW first and second moments in FP32.
+        state_dtype="fp32",
+        lr=3e-4,
+        beta1=0.9,
+        beta2=0.95,
+        eps=1e-8,
+        weight_decay=0.1,
+    ),
+    scheduler=CosineSchedulerConfig(
+        # Shorten warmup as well when reducing steps for a trial.
+        warmup_steps=100,
+        min_lr_ratio=0.1,
+    ),
     max_grad_norm=1.0,
     seed=42,
     shuffle=False,
@@ -95,7 +95,13 @@ train = TrainConfig(
 
 每次更新每个 rank 累积 `8 / (4 × 1) = 2` 个微批。全局批量最多容纳 32,768 个输入位置，填充和忽略的提示词标签会减少实际监督量。缩短试跑时，同时缩短预热并核对保存间隔与保留份数。新实验请换 `dump_folder`，以免从旧检查点自动恢复。
 
-`in_memory` 在每个 rank 上打包数据并抽取打包行，旧写法 `"torchtitan"` 映射到同一加载器。这条通路和默认的 `"grain"` 都使用 TorchTitan。Grain 另有[模型与预算要求](training.md#grain-dcp)。
+`TrainConfig.data_loading` 默认值为 `"streaming"`。Grain 按窗口读取有索引的数据源，
+每个 rank 默认使用一个加载进程。`choose` 指定有限记录配额时省略 `steps`，
+并检查[模型与预算要求](training.md#grain-dcp)。
+本例的 Kimi-VL 显式设置 `data_loading="full_preload"`。每个进程在主机内存中打包所有数据源，
+再选取自己的 DP 行。按本机所有 rank 合计预留内存。`num_workers` 省略或设为 0，省略预取设置。
+[RL](rl.md) 须省略 `train.data_loading`，直接接收 rollout 批次。
+用 `environment.dataset` 和 `dataset_kwargs` 选择提示词来源。
 
 ## StreamConfig
 
@@ -141,7 +147,7 @@ streams = [
 ]
 ```
 
-同一任务的各条流使用同一种混合方式。这里 `proportion` 控制打包行的抽样概率，70/30 表示预期行比例，token 比例可能不同。在 `in_memory` 下，`choose` 也只指定相对权重，须显式设置 `steps`。只有 `repeat` 会按打包行数推导训练步数。只保留一条流时设其比例为 1.0。需要过滤历史时在流上设置 `history_policy`，之后重新核对助手标签。
+同一任务的各条流使用同一种混合方式。这里 `proportion` 控制打包行的抽样概率，70/30 表示预期行比例，token 比例可能不同。在 `full_preload` 下，`choose` 也只指定相对权重，须显式设置 `steps`。只有 `repeat` 会按打包行数推导训练步数。只保留一条流时设其比例为 1.0。需要过滤历史时在流上设置 `history_policy`，之后重新核对助手标签。
 
 ## PackStrategy
 
@@ -173,11 +179,11 @@ torchrun --standalone --nproc-per-node=4 train_api.py
 
 ## RL API
 
-原生 RL 位于独立包中，需要显式导入；根命名空间
-`titaninfra` 不会 re-export RL 名称：
+RL 沿用相同的配置入口。训练器和结果类型从 `titaninfra.rl` 导入。
 
 ```python
-from titaninfra.rl import RLConfig, RLTrainer, RLResult, GRPOConfig, DAPOConfig, PPOConfig, CriticConfig
+from titaninfra.config import CriticConfig, DAPOConfig, GRPOConfig, PPOConfig, RLConfig
+from titaninfra.rl import RLResult, RLTrainer
 ```
 
 `RLConfig` 内嵌上文所述的同一份 `ModelConfig` 与 `TrainConfig`，外加冻结的
@@ -191,7 +197,9 @@ GRPO/DAPO 与 critic-free PPO 可选解耦 `tis=TISConfig(...)`（支持成对 I
 `mask_low` / `mask_high` 双侧掩码）、
 调度（`SyncConfig`、带 age-0 DCP-save / age-1 lookahead 重叠的
 `PipelinedConfig`，或带 `wait`/`drop`/`correct` 的 `AsyncConfig` 有界 FIFO 异步）、
-rollout 预算、Monarch 资源、vLLM generator、权重传输
+rollout 预算、[GPU 分配](rl-settings.md#5-资源)
+（`ColocatedGPUConfig` 或 `DisjointGPUConfig`）、
+vLLM 服务（`RLGeneratorConfig`）、权重传输
 （`nccl` 全量 BF16 或 `sparse_nccl` 分片本地 BF16 delta）与稳定性门等 section。`RLTrainer(config, hf_ckpt_path=...)` 构造时无副作用；
 `run()` 执行配置的调度并返回 `RLResult`（`stage`、`ckpt_dir`、`steps`、
 `model_name`、`run_dir`、`manifest_path`、`final_policy_version`）。
@@ -395,7 +403,7 @@ for message, weight in zip(messages, weights, strict=True):
 sample = {"messages": messages}
 ```
 
-`to_ir_messages` 重新构造 `blocks`。`in_memory` 训练流只使用二值监督。`auto` 把助手的正权重归为 1，并保留显式零权重。普通交叉熵读取移位后的标签，忽略 `-100`。只要有受监督位置的有效权重不为 1，加载器就会拒绝该打包行。
+`to_ir_messages` 重新构造 `blocks`。`full_preload` 训练流只使用二值监督。`auto` 把助手的正权重归为 1，并保留显式零权重。普通交叉熵读取移位后的标签，忽略 `-100`。只要有受监督位置的有效权重不为 1，加载器就会拒绝该打包行。
 
 ```python
 import json
@@ -428,7 +436,7 @@ print(n, len(valid), encoded.positions[:5])
 
 `-100` 表示忽略的标签。长度检查失败时，缩短对话或调高 `seq_len`，再核对显存和 token 预算。若所有标签都被忽略，先检查助手文本和权重再打包。
 
-**可选的独立编码检查。** 复用上文的分词器和样本，在副本上观察 `manual` 如何编码分数权重，原训练样本保持二值。普通 `in_memory` 交叉熵不支持按分数权重训练。编码或 token 统计成功仅能验证数据处理。
+**可选的独立编码检查。** 复用上文的分词器和样本，在副本上观察 `manual` 如何编码分数权重，原训练样本保持二值。普通 `full_preload` 交叉熵不支持按分数权重训练。编码或 token 统计成功仅能验证数据处理。
 
 ```python
 from copy import deepcopy

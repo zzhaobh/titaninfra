@@ -8,10 +8,9 @@ from tests.rl.test_generator_service import _detokenize
 from tests.rl.test_message_env import _KimiTokenizerDouble, _RecordingRubric, _run, _sample
 from tests.rl.test_pipelined_controller import _SAMPLES, _ZERO_VARIANCE_REWARDS, _services
 from tests.test_rl_agent_trajectory import turn
-from titaninfra.rl.agent.config import PartialRolloutConfig
+from titaninfra.config import PartialRolloutConfig, VLLMConfig
 from titaninfra.rl.agent.trajectory import version_counts
 from titaninfra.rl.backends.vllm.client import VLLMGenerateClient
-from titaninfra.rl.backends.vllm.config import VLLMConfig
 from titaninfra.rl.environments import LocalToolEnv
 from titaninfra.rl.environments.renderer import KimiVLRenderer
 from titaninfra.rl.scheduling.controller import ControllerStateError
@@ -181,7 +180,7 @@ def test_latest_only_verifies_final_turn_across_compacted_documents():
 
 def test_latest_only_message_admission_reaches_training():
     from tests.rl import test_message_env as env
-    from titaninfra.rl.environments.message import MessageRolloutConfig
+    from titaninfra.config import MessageRolloutConfig
     from titaninfra.rl.training import rollout_to_training_sample
 
     renderer, tokenizer = env._make_renderer()
@@ -204,7 +203,7 @@ def test_latest_only_message_admission_reaches_training():
 
 def test_latest_only_requires_explicit_correction(tmp_path):
     from examples.rl.kimi_tool_math import make_kimi_tool_math_config
-    from titaninfra.rl.config import RLConfig
+    from titaninfra.config import RLConfig
 
     data = make_kimi_tool_math_config(dump_folder=str(tmp_path), ckpt_subdir="ckpt", expert_replay=False).model_dump()
     data["environment"]["partial_rollout"] = {"mixed_version_policy": "latest_only"}

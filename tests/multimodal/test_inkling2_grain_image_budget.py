@@ -8,7 +8,7 @@ from PIL import Image
 from pydantic import ValidationError
 
 from tests.sft.test_inkling2_loop import hf as hf_fixture
-from titaninfra.config.data import StreamConfig
+from titaninfra.config import StreamConfig
 from titaninfra.data.grain_documents import process_window
 from titaninfra.data.grain_sources import RawRow
 from titaninfra.data.grain_workers import Admission, _stream_task_kinds

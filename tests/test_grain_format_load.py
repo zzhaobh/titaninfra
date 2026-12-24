@@ -4,7 +4,7 @@ from dataclasses import replace
 import pytest
 
 from tests.test_grain_loader import build, config
-from titaninfra.config.data import StreamConfig
+from titaninfra.config import StreamConfig
 from titaninfra.data.grain_records import convert
 
 

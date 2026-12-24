@@ -5,8 +5,15 @@ import json
 import os
 from pathlib import Path
 
-from titaninfra import ModelConfig, StreamConfig, TrainConfig, Trainer
-from titaninfra.config.data import ResolutionPolicy
+from titaninfra import Trainer
+from titaninfra.config import (
+    AdamWConfig,
+    CosineSchedulerConfig,
+    ModelConfig,
+    ResolutionPolicy,
+    StreamConfig,
+    TrainConfig,
+)
 from titaninfra.models.inkling2_loop.sharding import resolve_data_parallel
 from titaninfra.models.inkling2_loop.training import MINI_CONTEXT_TOKENS, layer_lr_overrides
 
@@ -99,8 +106,6 @@ def build_config(
     if ep is None:
         candidates = (8, 4, 2, 1) if new_eight_rank_mesh else (2, 1) if mode == "pretrain" else (4, 2, 1)
         ep = next(degree for degree in candidates if shard_degree % degree == 0)
-    if ep < 1 or shard_degree % ep or 128 % ep:
-        raise ValueError("ep must divide both the data parallel shard degree and the 128 Mini experts")
     model = ModelConfig(
         name="inkling2_loop/Mini",
         dtype="bf16",
@@ -119,8 +124,9 @@ def build_config(
         ac_mode="full",
         compile=False,
     )
+    resolve_data_parallel(model, world_size=world_size)
     train = TrainConfig(
-        data_backend="grain",
+        data_loading="streaming",
         grain_budget_policy=grain_budget_policy,
         grain_trim_alignment=grain_trim_alignment,
         grain_end_policy="infinite" if cumulative else "strict",
@@ -128,26 +134,28 @@ def build_config(
         global_batch_size=global_batch_size,
         seq_len=seq_len,
         steps=15 if sft else 20,
-        optimizer_name="AdamW",
-        lr=5e-6 if sft else (1e-4 if scratch else 1e-5),
-        layer_lr_overrides=layer_lr_overrides(
-            model.flavor,
-            loop_lr_multiplier=loop_lr_multiplier,
-            router_lr_multiplier=router_lr_multiplier,
-            freeze_router=model.freeze_router,
+        optimizer=AdamWConfig(
+            lr=5e-6 if sft else (1e-4 if scratch else 1e-5),
+            layer_lr_overrides=layer_lr_overrides(
+                model.flavor,
+                loop_lr_multiplier=loop_lr_multiplier,
+                router_lr_multiplier=router_lr_multiplier,
+                freeze_router=model.freeze_router,
+            ),
+            beta1=0.9,
+            beta2=0.95,
+            eps=1e-8,
+            weight_decay=0.1,
+            state_dtype="bf16",
+            adamw_moment_cpu_offload_fraction=adamw_moment_cpu_offload_fraction,
         ),
         freeze_params=["vision_encoder"] if freeze_vision_encoder else None,
         vision_training=vision_training,
-        beta1=0.9,
-        beta2=0.95,
-        eps=1e-8,
-        weight_decay=0.1,
-        optimizer_state_dtype="bf16",
-        adamw_moment_cpu_offload_fraction=adamw_moment_cpu_offload_fraction,
         max_grad_norm=1.0,
-        warmup_steps=3 if sft else 5,
-        min_lr_ratio=0.1,
-        lr_decay_type="cosine",
+        scheduler=CosineSchedulerConfig(
+            warmup_steps=3 if sft else 5,
+            min_lr_ratio=0.1,
+        ),
         chunked_loss=True,
         loss_num_chunks=8,
         seed=42,

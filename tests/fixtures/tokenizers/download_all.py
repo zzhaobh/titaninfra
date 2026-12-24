@@ -3,6 +3,10 @@
 
 Usage:
     python tests/fixtures/tokenizers/download_all.py
+    python tests/fixtures/tokenizers/download_all.py --verify [names ...]
+
+Verification is read-only. Save its output and compare the exact local
+digests between runs. Paths are relative to tests/fixtures/tokenizers.
 
 Environment:
     HF_ENDPOINT  — override hub URL (default: https://hf-mirror.com for China)
@@ -142,6 +146,34 @@ def local_name(filename: str) -> str:
     return "chat_template.jinja" if filename == "chat_template.json" else filename
 
 
+# The registry pins the downloaded JSON. The tokenizer reads either the
+# checked-in Jinja file or the string extracted by download_tokenizer.
+_QWEN_TEMPLATE_DIGESTS = {
+    "d2cb9a5730cdd5f44bce3ada2dc1b0e00c6c59788b6d1c4d8d49c40a274dffb0",
+    "3636d0f0bd6bef02654cdffdc447b79cb2cef8ab02cc75267345946291a489e4",
+}
+
+
+def verify_local(registry: dict) -> list[str]:
+    """Check all requested files before returning a complete SHA-256 manifest."""
+    lines, errors = [], []
+    for name, spec in registry.items():
+        for filename, expected in spec["files"].items():
+            relative = Path(name) / local_name(filename)
+            try:
+                actual = hashlib.sha256((FIXTURES_DIR / relative).read_bytes()).hexdigest()
+            except OSError as exc:
+                errors.append(f"{relative}: {exc.strerror}")
+                continue
+            accepted = _QWEN_TEMPLATE_DIGESTS if relative.as_posix() == "qwen3_5/chat_template.jinja" else {expected}
+            if actual not in accepted:
+                errors.append(f"{relative}: SHA256 mismatch, got {actual}")
+            lines.append(f"{actual}  {relative.as_posix()}")
+    if errors:
+        raise ValueError("\n".join(errors))
+    return lines
+
+
 def require_tokenizer(path):
     """Only the gated Scout fixture may be absent on offline runners."""
     if Path(path).name == "llama4" and not all(
@@ -205,13 +237,11 @@ def download_all(*, force: bool = False) -> tuple[int, int]:
 
 def main():
     parser = argparse.ArgumentParser(description="Download tokenizer fixtures from HuggingFace")
-    parser.add_argument("--force", action="store_true", help="Re-download even if files exist")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--force", action="store_true", help="Re-download even if files exist")
+    mode.add_argument("--verify", action="store_true", help="Verify local files and print digests without downloading")
     parser.add_argument("names", nargs="*", help="Specific tokenizers to download (default: all)")
     args = parser.parse_args()
-
-    print(f"HF endpoint: {HF_ENDPOINT}")
-    print(f"Fixtures dir: {FIXTURES_DIR}")
-    print()
 
     if args.names:
         registry = {k: v for k, v in TOKENIZER_REGISTRY.items() if k in args.names}
@@ -222,6 +252,19 @@ def main():
             sys.exit(1)
     else:
         registry = TOKENIZER_REGISTRY
+
+    if args.verify:
+        try:
+            lines = verify_local(registry)
+        except ValueError as exc:
+            print(exc, file=sys.stderr)
+            sys.exit(1)
+        print(*lines, sep="\n")
+        return
+
+    print(f"HF endpoint: {HF_ENDPOINT}")
+    print(f"Fixtures dir: {FIXTURES_DIR}")
+    print()
 
     ok, fail = 0, 0
     for name, spec in registry.items():

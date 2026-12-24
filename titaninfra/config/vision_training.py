@@ -1,12 +1,14 @@
 """Stage-local vision controls kept independent of the training model registry."""
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import ConfigDict, Field, model_validator
+
+from titaninfra.config._base import ConfigModel
 
 
-class VisionGroupTrainingConfig(BaseModel):
+class VisionGroupTrainingConfig(ConfigModel):
     """Optional freeze and scheduled-base LR multiplier for one vision group."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    model_config = ConfigDict(frozen=True, strict=True)
     freeze: bool | None = Field(
         default=None,
         description="Freeze the entire group when true, train it when false, or inherit the stage default when null.",
@@ -14,8 +16,10 @@ class VisionGroupTrainingConfig(BaseModel):
     lr_multiplier: float | None = Field(
         default=None,
         gt=0,
-        allow_inf_nan=False,
-        description="Positive finite factor on this group's scheduled optimizer base LR. A frozen group has no LR.",
+        description=(
+            "Positive finite factor on the group's scheduled base LR. Explicit freeze=True takes precedence "
+            "and keeps the multiplier inactive until the group is unfrozen."
+        ),
     )
 
     @model_validator(mode="after")
@@ -25,10 +29,10 @@ class VisionGroupTrainingConfig(BaseModel):
         return self
 
 
-class VisionTrainingConfig(BaseModel):
+class VisionTrainingConfig(ConfigModel):
     """Stage-local vision training controls. An omitted group inherits the stage."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    model_config = ConfigDict(frozen=True, strict=True)
     backbone: VisionGroupTrainingConfig | None = Field(
         default=None, description="Controls the model-declared vision backbone excluding any nested connector."
     )

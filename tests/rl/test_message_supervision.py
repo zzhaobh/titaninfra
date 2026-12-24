@@ -8,7 +8,7 @@ pytest.importorskip("torchtitan.rl.trainer.batcher")
 import torch
 from torchtitan.rl.trainer.training_sample_builder import TrainingSample, TrainingSampleGroup
 
-from titaninfra.rl.config import GRPOConfig, PPOConfig
+from titaninfra.config import GRPOConfig, MessageMaskConfig, PPOConfig
 from titaninfra.rl.services.trainer import _default_batcher_factory, _default_loss_config
 from titaninfra.rl.training import rollout_to_actor_critic_training_sample, rollout_to_training_sample
 from titaninfra.rl.types import BridgeAction, Completion, Rollout, RolloutStatus, RubricOutput, Turn
@@ -122,8 +122,8 @@ def test_service_mask(scope, role, count):
     import pickle
     from types import SimpleNamespace
 
+    from titaninfra.config import MessageEnvironmentConfig, RolloutConfig
     from titaninfra.data.sft.types import SegKind, completion_span
-    from titaninfra.rl.config import MessageEnvironmentConfig, RolloutConfig
     from titaninfra.rl.environments.message import EnvInit, EnvStep
     from titaninfra.rl.services.rollout import RolloutService
     from titaninfra.rl.types import Sample
@@ -210,7 +210,6 @@ def test_function_renderer_weights(explicit, expected):
     import asyncio
 
     from tests.rl.test_message_env import _make_renderer
-    from titaninfra.config.message_mask import MessageMaskConfig
     from titaninfra.rl.services.rollout import RolloutService
     from titaninfra.rl.types import Sample
 
@@ -234,7 +233,6 @@ def test_function_renderer_weights(explicit, expected):
 def test_kimi_sampled_thinking():
     import os
 
-    from titaninfra.config.message_mask import MessageMaskConfig
     from titaninfra.rl.environments.renderer import KimiVLRenderer
     from titaninfra.rl.message_mask import apply_message_mask
 
@@ -285,7 +283,6 @@ def test_kimi_sampled_thinking():
 
 
 def test_qwen_tool_call_and_observation():
-    from titaninfra.config.message_mask import MessageMaskConfig
     from titaninfra.rl.environments.renderer import FamilyMessageRenderer
     from titaninfra.rl.message_mask import apply_message_mask
 
@@ -323,7 +320,6 @@ def test_qwen_tool_call_and_observation():
 
 
 def test_inconsistent_stop():
-    from titaninfra.config.message_mask import MessageMaskConfig
     from titaninfra.rl.message_mask import apply_message_mask
 
     r = _rollout()
@@ -372,7 +368,6 @@ def test_length_trajectory_packed_gradient_matches_only_the_two_valid_siblings(k
 
 
 def test_length_does_not_parse_unclosed_thinking_for_supervision():
-    from titaninfra.config.message_mask import MessageMaskConfig
     from titaninfra.rl.message_mask import apply_message_mask
 
     r = _rollout()
@@ -389,7 +384,7 @@ def test_sparse_hsdp_row_preserves_documents_and_gradients(replay):
 
     import numpy as np
 
-    from titaninfra.rl.expert_replay import ExpertReplayConfig
+    from titaninfra.config import ExpertReplayConfig
     from titaninfra.rl.expert_replay.sample import ExpertReplayTrainingSample
     from titaninfra.rl.services import trainer
 

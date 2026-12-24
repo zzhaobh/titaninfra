@@ -1,40 +1,20 @@
 """Compatibility helpers for TorchTitan model construction.
 
 get_moe_model_nparams_and_flops preserves the older parameter/FLOP estimator.
-make_token_dispatcher_config is a thin construct-time factory for upstream
-AllToAll, DeepEP, and HybridEP dispatcher configs, needed before a complete
-Trainer.Config exists for config-tree transforms. It contains no custom
-communication or scheduling logic.
+make_token_dispatcher_config selects the upstream AllToAll and HybridEP
+configs and TitanInfra's group-uniform DeepEP config before a complete
+Trainer.Config exists for config-tree transforms.
 """
 
 import logging
 
 import torch.nn as nn
+from torchtitan.models.base.module import Module
 from torchtitan.models.common.decoder import Decoder
 
+from titaninfra.config._pipeline import validate_deepep_hidden_dim, validate_ep_backend
+
 logger = logging.getLogger(__name__)
-
-DEEPEP_HIDDEN_DIM_MULTIPLE = 256
-"""Hidden-size multiple required by DeepEP and HybridEP combine kernels.
-
-Both ``deep_ep/include/deep_ep/impls/combine.cuh`` and ``hybrid_combine.cuh``
-static-assert ``kHidden % (32 * sizeof(int4) / sizeof(nv_bfloat16)) == 0``,
-which is 256. GPT-OSS uses hidden_size=2880 (2880 % 256 == 64), so it must use
-``ep_backend="standard"`` (NCCL AllToAll) instead of DeepEP/HybridEP.
-"""
-
-
-def _validate_deepep_hidden_dim(hidden_dim: int, comm_backend: str) -> None:
-    """Reject expert hidden dimensions the DeepEP combine kernel cannot compile."""
-    if hidden_dim % DEEPEP_HIDDEN_DIM_MULTIPLE != 0:
-        raise ValueError(
-            f"ep_backend={comm_backend!r} requires the MoE hidden dimension to "
-            f"be a multiple of {DEEPEP_HIDDEN_DIM_MULTIPLE}: the DeepEP combine "
-            "kernel static-asserts kHidden % 256 == 0 (combine.cuh). GPT-OSS "
-            f"uses hidden_dim=2880 (2880 % 256 == 64), so it must use "
-            "ep_backend='standard' (NCCL AllToAll). "
-            f"Got hidden_dim={hidden_dim}."
-        )
 
 
 def _group_uniform_deepep_config(
@@ -73,14 +53,12 @@ def make_token_dispatcher_config(
 ):
     """Build a token-dispatcher ``Config`` from titaninfra's ``ep_backend`` string.
 
-    ``comm_backend`` maps 1:1 onto ``ModelConfig.ep_backend``'s three
-    ``Literal`` values; every branch constructs an upstream dispatcher class
-    verbatim (no titaninfra-owned dispatch logic):
+    ``comm_backend`` maps to the three ``ModelConfig.ep_backend`` choices.
 
     - ``"standard"``: ``AllToAllTokenDispatcher`` — plain NCCL all-to-all,
       no RDMA/GIN hardware requirement. Default for EP>1 without DeepEP.
-    - ``"deepep"``: ``DeepEPTokenDispatcher`` — DeepEP v2's unified
-      ``ElasticBuffer``. Requires NCCL GIN hardware and
+    - ``"deepep"``: ``GroupUniformDeepEPTokenDispatcher`` keeps DeepEP v2's
+      ``ElasticBuffer`` stride constant across ranks. Requires NCCL GIN hardware and
       ``num_max_tokens_per_rank`` (hard per-rank buffer-size bound; the
       caller must compute it from the actual training topology — model
       construction time does not know batch size/seq_len, so callers at
@@ -105,7 +83,7 @@ def make_token_dispatcher_config(
     if comm_backend == "standard":
         return AllToAllTokenDispatcher.Config(num_experts=num_experts, top_k=top_k)
     if comm_backend == "deepep":
-        _validate_deepep_hidden_dim(hidden_dim, comm_backend)
+        validate_deepep_hidden_dim(hidden_dim, comm_backend)
         if num_max_tokens_per_rank is None:
             raise ValueError(
                 "ep_backend='deepep' requires num_max_tokens_per_rank (DeepEP "
@@ -122,7 +100,7 @@ def make_token_dispatcher_config(
             num_max_tokens_per_rank=num_max_tokens_per_rank,
         )
     if comm_backend == "hybridep":
-        _validate_deepep_hidden_dim(hidden_dim, comm_backend)
+        validate_deepep_hidden_dim(hidden_dim, comm_backend)
         if num_max_tokens_per_rank is None:
             raise ValueError(
                 "ep_backend='hybridep' requires num_max_tokens_per_rank for "
@@ -140,6 +118,54 @@ def make_token_dispatcher_config(
         "'standard', 'deepep', 'hybridep' (ModelConfig.ep_backend's Literal "
         "values)."
     )
+
+
+def validate_expert_dispatchers(
+    model_spec: Module.Config, backend: str, *, ep: int | None, tp: int, capacity: int
+) -> None:
+    """Check every MoE branch, including ones outside the decoder's main layer list."""
+    from torchtitan.models.common.moe import MoE
+    from torchtitan.models.common.moe.token_dispatcher import AllToAllTokenDispatcher, HybridEPTokenDispatcher
+
+    expected: type
+    if backend == "standard":
+        expected = AllToAllTokenDispatcher.Config
+    elif backend == "deepep":
+        from titaninfra.models._deepep_group_uniform import GroupUniformDeepEPTokenDispatcher
+
+        expected = GroupUniformDeepEPTokenDispatcher.Config
+    elif backend == "hybridep":
+        expected = HybridEPTokenDispatcher.Config
+    else:
+        raise ValueError(f"Unknown model.ep_backend={backend!r}")
+
+    # Match torchtitan.config.validation.validate_model_training_config.
+    if ep is not None:
+        validate_ep_backend(ep, backend)
+    decoder_ep = ep if isinstance(model_spec, Decoder.Config) else None
+    if decoder_ep is not None and decoder_ep < tp:
+        raise ValueError(f"MoE decoders require model.ep={ep} >= model.tp={tp}. Reduce model.tp or increase model.ep.")
+    for path, moe, _, _ in model_spec.traverse(MoE.Config):
+        if decoder_ep is not None and moe.num_experts % decoder_ep:
+            raise ValueError(
+                f"{path}.num_experts={moe.num_experts} must be divisible by model.ep={ep}. "
+                "Choose an expert parallel degree that divides the expert count."
+            )
+        dispatcher = getattr(moe.routed_experts, "token_dispatcher", None)
+        if not isinstance(dispatcher, expected):
+            raise ValueError(
+                f"model.ep_backend={backend!r} requires {expected.__qualname__} at "
+                f"{path}.routed_experts.token_dispatcher, got {type(dispatcher).__qualname__}. "
+                "Rebuild the model spec with the requested backend."
+            )
+        if backend != "standard" and (
+            dispatcher.hidden_dim != moe.routed_experts.w13.in_features
+            or dispatcher.num_max_tokens_per_rank != capacity
+        ):
+            raise ValueError(
+                f"model.ep_backend={backend!r} at {path} requires hidden_dim={moe.routed_experts.w13.in_features} "
+                f"and num_max_tokens_per_rank={capacity}. Rebuild the model spec for the selected batch layout."
+            )
 
 
 def get_moe_model_nparams_and_flops(

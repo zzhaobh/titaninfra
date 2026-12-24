@@ -93,7 +93,15 @@ def fault(group, logging, staging):
         loss_token_counts=torch.tensor(1),
         routing_token_counts=torch.tensor([1]),
     )
-    u = NS(step=0, gas=1, global_input_tokens=2, global_loss_tokens=2, rank_inputs=(1, 1), rank_losses=(1, 1))
+    u = NS(
+        step=0,
+        gas=1,
+        global_input_tokens=2,
+        global_loss_tokens=2,
+        rank_inputs=(1, 1),
+        rank_losses=(1, 1),
+        physical_slots=2,
+    )
     dl = NS(group=group, prepare_step=lambda: u, index=0, batches=[batch], commit=lambda x: pytest.fail("commit"))
     engine = NS(
         num_completed_steps=0,

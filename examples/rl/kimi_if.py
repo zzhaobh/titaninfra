@@ -8,13 +8,13 @@ synchronous schedule and every budget/diagnostic field — and swaps exactly
 what the instruction-following run needs:
 
 * the environment becomes the fixed-batch
-  :class:`~titaninfra.rl.config.IFEnvironmentConfig`: the trusted
+  :class:`~titaninfra.config.IFEnvironmentConfig`: the trusted
   ``titaninfra.rl.gym`` dataset/factory paths, the serialized
   :class:`~titaninfra.rl.gym.IFGymConfig` as the sole dataset-kwargs
   source and ``max_turns`` derived from the gym source (1 for
   ``builtin_single``/``ifeval``, 3 for ``builtin_multi``/``multi_if``);
 * the rubric becomes the group-only
-  :class:`~titaninfra.rl.config.CompositeRubricConfig` —
+  :class:`~titaninfra.config.CompositeRubricConfig` —
   ``CompositeRubricConfig(terms=(), group=GroupTermConfig(
   fn="titaninfra.rl.gym:if_turn_rewards", weight=1.0),
   normalize="weight_sum")`` — so every assistant turn is scored against its
@@ -39,10 +39,16 @@ change. Expert replay (R3) stays disabled; the schedule stays synchronous.
 from __future__ import annotations
 
 from examples.rl.kimi_ppo import make_kimi_ppo_config
-from titaninfra.rl import CompositeRubricConfig, EvaluationConfig, GroupTermConfig, RLConfig
-from titaninfra.rl.config import IFEnvironmentConfig
-from titaninfra.rl.gym import IFGymConfig, if_gym_dataset, make_if_environment
-from titaninfra.rl.gym.config import IF_DATASET_PATH
+from titaninfra.config import (
+    CompositeRubricConfig,
+    EvaluationConfig,
+    GroupTermConfig,
+    IFEnvironmentConfig,
+    IFGymConfig,
+    RLConfig,
+)
+from titaninfra.config.gym import IF_DATASET_PATH
+from titaninfra.rl.gym import if_gym_dataset, make_if_environment
 
 # Three-turn token budgets: a 512-token prompt, a 256-token response per turn
 # and a 1536-token per-sibling context; both the training sequence and the
@@ -171,7 +177,6 @@ def make_kimi_if_config(
         stability=base.stability,
         rollout_test=base.rollout_test,
         evaluation=evaluation,
-        diagnostics=base.diagnostics,
     )
 
 

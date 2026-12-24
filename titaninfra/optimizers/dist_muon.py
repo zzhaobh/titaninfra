@@ -6,8 +6,6 @@
 
 """Upstream DistMuon layout algorithm bound to TitanInfra's K3 config types."""
 
-from typing import cast
-
 import torch
 from torch.distributed.tensor import Shard
 from torchtitan.config.parallelism import ParallelismConfig
@@ -23,6 +21,7 @@ from torchtitan.models.common.feed_forward import DenseFeedForward
 
 from titaninfra.models.kimi_k3.attention import KimiMLAAttention
 from titaninfra.models.kimi_k3.model import KimiK3Model
+from titaninfra.optimizers._dist_muon_matrix import ep_edp_expert_layout
 
 
 def _on_dp_axes(placement) -> ComputeLayout:
@@ -41,28 +40,39 @@ def _per_expert_compute_layout(parallelism: ParallelismConfig) -> ComputeLayout:
         raise ValueError("expert_parallel_degree must be positive")
     if ep_size == 1:
         return _on_dp_axes(Shard(0))
-    return ComputeLayout(
-        shardings_by_mesh_axis={
-            MeshAxisName.EDP_SHARD.value: Shard(0),
-            MeshAxisName.EP.value: Shard(0),
-        },
-        shard_order_by_tensor_dim={
-            0: (MeshAxisName.EP.value, MeshAxisName.EDP_SHARD.value),
-        },
-        compute_dtype=torch.bfloat16,
-    )
+    return ep_edp_expert_layout()
+
+
+def _attention_layouts(model: KimiK3Model.Config) -> tuple[KimiMLAAttention.Config, KDA.Config]:
+    """The shared block tables require the same logical row boundaries in every layer of each kind."""
+    mla = kda = None
+    for index, layer in enumerate(model.layers):
+        attention = layer.attention
+        if isinstance(attention, KimiMLAAttention.Config):
+            if mla is not None and (
+                mla.qk_nope_head_dim != attention.qk_nope_head_dim
+                or mla.qk_rope_head_dim != attention.qk_rope_head_dim
+                or mla.kv_lora_rank != attention.kv_lora_rank
+                or mla.v_head_dim != attention.v_head_dim
+            ):
+                raise ValueError(f"K3 DistMuon requires consistent MLA block sizes at layers.{index}.")
+            mla = attention
+        elif isinstance(attention, KDA.Config):
+            if kda is not None and kda.head_dim != attention.head_dim:
+                raise ValueError(f"K3 DistMuon requires consistent KDA head widths at layers.{index}.")
+            kda = attention
+        else:
+            raise ValueError(f"K3 DistMuon requires MLA or KDA attention at layers.{index}.")
+    if mla is None or kda is None:
+        raise ValueError("K3 DistMuon requires both MLA and KDA layers to build its matrix layouts.")
+    return mla, kda
 
 
 def build_kimi_k3_dist_muon_layout(
     model_config: KimiK3Model.Config,
     parallelism: ParallelismConfig,
 ) -> tuple[str, dict[str, ComputeLayout], tuple[BucketConfig, ...]]:
-    attention = cast(KimiMLAAttention.Config, model_config.first_full_attention)
-    delta_attention = next(
-        layer.attention
-        for layer in model_config.layers
-        if isinstance(layer.attention, KDA.Config)
-    )
+    attention, delta_attention = _attention_layouts(model_config)
     owned = _on_dp_axes(Owned())
 
     def blocks_of(*num_rows: int) -> ComputeLayout:

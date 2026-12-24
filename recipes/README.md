@@ -5,6 +5,8 @@ allocation. Each recipe ends with a direct call to the trainer under a main
 guard. You can also import the objects to inspect them on CPU after
 [installation](../README.md#installation).
 
+Import all configuration types from `titaninfra.config`. Your IDE can show the available fields and jump to their definitions. Use `Trainer` from `titaninfra` for stream training and `RLTrainer` from `titaninfra.rl` for GRPO.
+
 | Stage | Python entry point | Configuration |
 | --- | --- | --- |
 | Continued pretraining | [pretrain.py](inkling2_mini/pretrain.py) | Text streams, exact budgets and AdamW |
@@ -14,7 +16,7 @@ guard. You can also import the objects to inspect them on CPU after
 ```python
 from recipes.inkling2_mini.sft import model, streams, train
 
-print(model.name, streams[0].local, train.lr, train.ckpt_interval)
+print(model.name, streams[0].local, train.optimizer.lr, train.ckpt_interval)
 ```
 
 Read [Inkling-2-Mini](inkling2_mini/README.md) or the

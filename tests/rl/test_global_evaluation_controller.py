@@ -5,7 +5,7 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from titaninfra.rl.config import GRPOConfig
+from titaninfra.config import GRPOConfig
 from titaninfra.rl.scheduling.controller import ControllerStateError, SyncController
 from titaninfra.rl.types import Rollout, RolloutGroup, RolloutStatus, RubricOutput, Sample
 

@@ -9,7 +9,8 @@ import pytest
 from pydantic import ValidationError
 
 from examples.rl.inkling2_mini_grpo import build_config
-from titaninfra.rl import RLConfig
+from tests.rl.inkling2_serving_fixtures import idle_split_receipt as _idle_receipt
+from titaninfra.config import DisjointGPUConfig, RLConfig
 from titaninfra.rl.backends.vllm import inkling2_split_worker as worker
 from titaninfra.rl.backends.vllm.errors import VLLMResponseError
 from titaninfra.rl.backends.vllm.weights import VLLMWeightClient
@@ -53,6 +54,17 @@ def test_launcher_changes_only_one_worker_extension(tmp_path, monkeypatch, dspar
     assert stock_cmd[position].endswith(".DSparkDigestWorker" if dspark else ".DigestWorker")
 
 
+def test_inkling2_single_decode_split_requires_shared_gpus(tmp_path):
+    config = _config(tmp_path, enabled=True)
+    resources = DisjointGPUConfig(
+        trainer_gpus=8, generator_gpus=8, global_rollout_pool=True,
+        max_concurrent_rollouts=64, max_concurrent_rollout_groups=32,
+        sleep_preserve_parameter_names=config.resources.sleep_preserve_parameter_names,
+    )
+    with pytest.raises(ValidationError, match="inkling2_single_decode_split"):
+        config.model_copy(update={"resources": resources})
+
+
 @pytest.mark.parametrize(
     ("section", "field", "value", "match"),
     [
@@ -60,10 +72,9 @@ def test_launcher_changes_only_one_worker_extension(tmp_path, monkeypatch, dspar
         ("generator", "enforce_eager", False, "requires eager execution"),
         ("generator", "async_scheduling", True, "requires eager execution"),
         ("generator", "enable_prefix_caching", False, "requires eager execution"),
-        ("generator", "enable_sleep_mode", False, "requires eager execution"),
-        ("generator", "sleep_level", 2, "requires eager execution"),
+        ("generator", "enable_sleep_mode", False, "enable_sleep_mode"),
+        ("resources", "sleep_level", 2, "requires eager execution|sleep_level"),
         ("algorithm", "expert_replay", {"enabled": False}, "inkling2_single_decode_split"),
-        ("resources", "colocate_generators", False, "inkling2_single_decode_split"),
         ("model", "tp", 2, "inkling2_loop requires tp=cp=pp=1"),
         ("weights", "backend", "sparse_nccl", "inkling2_loop requires synchronous GRPO with NCCL"),
     ],
@@ -75,26 +86,6 @@ def test_single_split_config_fails_closed(tmp_path, section, field, value, match
         data["generator"]["inkling2_r3_cache_isolation"] = False
     with pytest.raises(ValidationError, match=match):
         RLConfig.model_validate(data)
-
-
-def _idle_receipt():
-    kinds = {"local": {}, "global": {}}
-    return {
-        "worker_pid": 1234,
-        "restored": False,
-        "layers": [
-            {
-                "layer": index,
-                "kind": "local" if index % 2 == 0 else "global",
-                "calls": 0,
-                "native_splits": {},
-                "effective_splits": {},
-            }
-            for index in range(24)
-        ],
-        "native_splits_by_kind": kinds.copy(),
-        "effective_splits_by_kind": kinds.copy(),
-    }
 
 
 def test_named_worker_rpcs_install_and_read_no_callable_argument(monkeypatch):
@@ -117,7 +108,7 @@ def test_named_worker_rpcs_install_and_read_no_callable_argument(monkeypatch):
 
 
 def test_client_uses_fixed_no_argument_rpcs_and_accepts_idle(tmp_path):
-    config = _config(tmp_path, enabled=True).generator
+    config = _config(tmp_path, enabled=True).generator_for_replica()
     client = VLLMWeightClient(config)
     idle = _idle_receipt()
     client._post = AsyncMock(return_value={"results": [idle]})
@@ -131,7 +122,7 @@ def test_client_uses_fixed_no_argument_rpcs_and_accepts_idle(tmp_path):
     with pytest.raises(ValueError, match="requires an enabled Mini"):
         asyncio.run(client.inkling2_decode_split(install=1))
     assert client._post.await_count == 2
-    stock = VLLMWeightClient(_config(tmp_path).generator)
+    stock = VLLMWeightClient(_config(tmp_path).generator_for_replica())
     stock._post = AsyncMock()
     with pytest.raises(ValueError, match="requires an enabled Mini"):
         asyncio.run(stock.inkling2_decode_split(install=True))
@@ -142,7 +133,7 @@ def test_client_uses_fixed_no_argument_rpcs_and_accepts_idle(tmp_path):
     "fault", ["missing", "multiple", "restored", "wrong_mapping", "missing_effective", "missing_pid", "invalid_pid"]
 )
 def test_client_rejects_invalid_receipts(tmp_path, fault):
-    client = VLLMWeightClient(_config(tmp_path, enabled=True).generator)
+    client = VLLMWeightClient(_config(tmp_path, enabled=True).generator_for_replica())
     idle = _idle_receipt()
     payload = {"results": [idle]}
     if fault == "missing":
@@ -167,7 +158,7 @@ def test_client_rejects_invalid_receipts(tmp_path, fault):
 
 @pytest.mark.parametrize("fault", ["disabled", "install", "pause", "publish", "replacement_worker", None])
 def test_generator_install_recheck_and_failure_isolation(tmp_path, fault):
-    config = _config(tmp_path, enabled=fault != "disabled").generator
+    config = _config(tmp_path, enabled=fault != "disabled").generator_for_replica()
     client = VLLMWeightClient(config)
     generate = SimpleNamespace(generate=AsyncMock())
     service = GeneratorService(config, detokenize=lambda _tokens: "", generate_client=generate, weight_client=client)

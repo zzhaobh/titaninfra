@@ -1,7 +1,7 @@
 """Tests for titaninfra.profiling module.
 
 Covers:
-- TrainConfig profiler field defaults and validation
+- ProfilingConfig field defaults and validation
 - build_profiler_config translation to per-tool configs
 - Extended Kineto profiler options and lifecycle
 - TraceAnalysis import error handling
@@ -12,68 +12,83 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from tests.conftest import make_test_train_config
+from titaninfra.config import LoggingConfig, ProfilingConfig
+from titaninfra.profiling import grain_nsys
+
+
+@pytest.fixture(autouse=True)
+def no_launcher_settings(monkeypatch):
+    monkeypatch.delenv(grain_nsys.CAPTURE_RANGE_ENV, raising=False)
+    monkeypatch.delenv(grain_nsys.MOE_ENV, raising=False)
+
+
+def _train(*, enabled=True, **tools):
+    return make_test_train_config(logging=LoggingConfig(enabled=enabled, profiling=ProfilingConfig(**tools)))
+
 
 # ═══════════════════════════════════════════════════════════════
-# TrainConfig profiler fields
+# ProfilingConfig fields
 # ═══════════════════════════════════════════════════════════════
 
 
 class TestProfilerConfig:
-    """TrainConfig profiler field defaults and validation."""
+    """ProfilingConfig field defaults and validation."""
 
     def test_defaults(self):
-        t = make_test_train_config()
-        assert t.enable_profiling is False
+        t = make_test_train_config().logging.profiling
+        assert t.kineto is False
+        assert t.nsys_range is None
+        assert t.nsys_moe is False
         assert t.profile_freq == 100
         assert t.profile_active == 2
         assert t.profile_warmup == 3
         assert t.profile_skip_first == 5
         assert t.profile_export_dir == "profile_traces"
-        assert t.profile_memory is False
+        assert t.memory_snapshot is False
         assert t.profile_with_stack is False
         assert t.profile_with_flops is True
 
     def test_custom_values(self):
-        t = make_test_train_config(
-            enable_profiling=True,
+        t = ProfilingConfig(
+            kineto=True,
             profile_freq=50,
             profile_active=4,
             profile_warmup=2,
             profile_skip_first=10,
             profile_export_dir="custom_traces",
-            profile_memory=True,
+            memory_snapshot=True,
             profile_with_stack=True,
             profile_with_flops=False,
         )
-        assert t.enable_profiling is True
+        assert t.kineto is True
         assert t.profile_freq == 50
         assert t.profile_active == 4
         assert t.profile_warmup == 2
         assert t.profile_skip_first == 10
         assert t.profile_export_dir == "custom_traces"
-        assert t.profile_memory is True
+        assert t.memory_snapshot is True
         assert t.profile_with_stack is True
         assert t.profile_with_flops is False
 
     def test_profile_freq_ge_1(self):
         with pytest.raises(ValueError):
-            make_test_train_config(profile_freq=0)
+            ProfilingConfig(profile_freq=0)
 
     def test_profile_active_ge_1(self):
         with pytest.raises(ValueError):
-            make_test_train_config(profile_active=0)
+            ProfilingConfig(profile_active=0)
 
     def test_profile_warmup_ge_0(self):
-        t = make_test_train_config(profile_warmup=0)
+        t = ProfilingConfig(profile_warmup=0)
         assert t.profile_warmup == 0
         with pytest.raises(ValueError):
-            make_test_train_config(profile_warmup=-1)
+            ProfilingConfig(profile_warmup=-1)
 
     def test_profile_skip_first_ge_0(self):
-        t = make_test_train_config(profile_skip_first=0)
+        t = ProfilingConfig(profile_skip_first=0)
         assert t.profile_skip_first == 0
         with pytest.raises(ValueError):
-            make_test_train_config(profile_skip_first=-1)
+            ProfilingConfig(profile_skip_first=-1)
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -87,14 +102,14 @@ class TestBuildProfilerConfig:
     def test_field_mapping(self):
         from titaninfra.profiling import build_profiler_config
 
-        t = make_test_train_config(
-            enable_profiling=True,
+        t = _train(
+            kineto=True,
             profile_freq=50,
             profile_active=3,
             profile_warmup=2,
             profile_skip_first=10,
             profile_export_dir="my_traces",
-            profile_memory=True,
+            memory_snapshot=True,
             profile_with_flops=True,
             profile_with_stack=True,
         )
@@ -113,16 +128,42 @@ class TestBuildProfilerConfig:
     def test_disabled_tools_are_none(self):
         from titaninfra.profiling import build_profiler_config
 
-        config = build_profiler_config(make_test_train_config())
+        config = build_profiler_config(_train())
         assert config.trace is None
         assert config.memory_snapshot is None
+
+    def test_master_switch_disables_tools_and_launcher_before_initialization(self, monkeypatch):
+        from titaninfra.profiling import profiler
+
+        def forbidden():
+            pytest.fail("disabled profiling initialized a trace")
+
+        monkeypatch.setattr(profiler, "_extended_kineto_profiler_cls", forbidden)
+        monkeypatch.setenv(grain_nsys.CAPTURE_RANGE_ENV, "1:3")
+        train = _train(enabled=False, kineto=True, memory_snapshot=True)
+        config = profiler.build_profiler_config(train)
+        assert config.trace is config.memory_snapshot is None
+        assert train.logging.profiling.kineto and train.logging.profiling.memory_snapshot
+
+    def test_launcher_blocks_kineto_before_trace_creation(self, monkeypatch):
+        from titaninfra.profiling import profiler
+
+        monkeypatch.setenv(grain_nsys.CAPTURE_RANGE_ENV, "1:3")
+        with pytest.raises(ValueError, match="kineto"):
+            profiler.build_profiler_config(_train(kineto=True))
+
+    def test_launcher_rejects_non_grain(self, monkeypatch):
+        from titaninfra.profiling import build_profiler_config
+
+        train = make_test_train_config(data_loading="full_preload")
+        monkeypatch.setenv(grain_nsys.CAPTURE_RANGE_ENV, "1:3")
+        with pytest.raises(ValueError, match="Grain"):
+            build_profiler_config(train)
 
     def test_memory_snapshot_remains_independent(self):
         from titaninfra.profiling import build_profiler_config
 
-        config = build_profiler_config(
-            make_test_train_config(enable_profiling=False, profile_memory=True)
-        )
+        config = build_profiler_config(_train(kineto=False, memory_snapshot=True))
         assert config.trace is None
         assert config.memory_snapshot is not None
 
@@ -158,8 +199,8 @@ class TestExtendedKinetoProfiler:
 
         monkeypatch.setattr(torch.profiler, "profile", fake_profile)
         config = build_profiler_config(
-            make_test_train_config(
-                enable_profiling=True,
+            _train(
+                kineto=True,
                 profile_with_flops=True,
                 profile_with_stack=True,
                 profile_freq=10,
@@ -213,6 +254,7 @@ class TestTraceAnalysis:
             import importlib
 
             import titaninfra.profiling.trace_analysis as ta_mod
+
             importlib.reload(ta_mod)
 
             with pytest.raises(ImportError, match="HolisticTraceAnalysis not installed"):

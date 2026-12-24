@@ -8,6 +8,8 @@ convention and HF load_balancing_loss_func divided by top_k.
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
 import torch
 
 
@@ -47,10 +49,23 @@ def compute_load_balancing_loss(
     return n_experts * (f_global.detach() * p_mean).sum()
 
 
+class DocumentGroups(NamedTuple):
+    """Compact document IDs shared by all router layers in a microbatch."""
+
+    index: torch.Tensor
+    counts: torch.Tensor
+    valid: torch.Tensor
+
+    @classmethod
+    def from_ids(cls, seq_ids: torch.Tensor) -> DocumentGroups:
+        ids, index, counts = torch.unique(seq_ids, return_inverse=True, return_counts=True)
+        return cls(index.long(), counts.float(), ids >= 0)
+
+
 def compute_sequence_load_balancing_loss(
     probs: torch.Tensor,
     topk_indices: torch.Tensor,
-    seq_ids: torch.Tensor,
+    seq_ids: torch.Tensor | DocumentGroups,
     n_experts: int,
 ) -> torch.Tensor:
     """Compute the mean per-sequence DeepSeek V3/V4 load-balancing loss.
@@ -61,30 +76,13 @@ def compute_sequence_load_balancing_loss(
     """
     if probs.shape[0] == 0:
         return probs.sum() * 0.0
-    device = probs.device
-    seq_losses = []
-    for s in torch.unique(seq_ids).tolist():
-        if s < 0:
-            continue  # Padding tokens do not contribute to sequence statistics.
-        mask = seq_ids == s
-        t_seq = int(mask.sum().item())
-        if t_seq == 0:
-            continue
-        p_seq = probs[mask]
-        sel_seq = topk_indices[mask]
-        # f_i: detached top-k hit fraction within this sequence.
-        f = torch.zeros(n_experts, dtype=torch.float32, device=device)
-        f.scatter_add_(
-            0,
-            sel_seq.reshape(-1),
-            torch.ones(sel_seq.numel(), dtype=torch.float32, device=device),
-        )
-        total = f.sum()
-        if total > 0:
-            f = (f / total).detach()
-        # P_i: differentiable mean routing probability within this sequence.
-        p_mean = p_seq.mean(dim=0)
-        seq_losses.append(n_experts * (f * p_mean).sum())
-    if not seq_losses:
-        return probs.sum() * 0.0
-    return torch.stack(seq_losses).mean()
+    groups = seq_ids if isinstance(seq_ids, DocumentGroups) else DocumentGroups.from_ids(seq_ids)
+    index, counts, valid = groups
+    # Aggregate per-document selections and probability sums without a CPU
+    # round trip for each document and layer. Negative IDs only fill scratch rows.
+    selected = index[:, None] * n_experts + topk_indices
+    hits = torch.zeros(counts.numel() * n_experts, dtype=torch.float32, device=probs.device)
+    hits.scatter_add_(0, selected.flatten(), torch.ones_like(selected, dtype=hits.dtype).flatten())
+    sums = probs.new_zeros(counts.numel(), n_experts).index_add_(0, index, probs)
+    per_doc = (hits.view_as(sums) * sums).sum(dim=1) * n_experts / (counts.square() * topk_indices.shape[1])
+    return per_doc.masked_fill(~valid, 0).sum() / valid.sum().clamp_min(1)

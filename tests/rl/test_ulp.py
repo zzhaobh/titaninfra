@@ -317,7 +317,7 @@ def _observe(monitor: UlpPublishMonitor, master: torch.Tensor, served: torch.Ten
     monitor.observe("k", tuple(master.shape), master, served)
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.cuda)])
 def test_component_matches_individual_lag_and_delta(device):
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("requires CUDA")

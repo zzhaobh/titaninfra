@@ -12,7 +12,7 @@ import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
 from tokenizers import Tokenizer
 
-from titaninfra.config.data import StreamConfig
+from titaninfra.config import StreamConfig
 from titaninfra.data.grain_loader import GrainLoader
 
 ASSET = "tests/fixtures/tokenizers/qwen3/tokenizer.json"

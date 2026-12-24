@@ -5,11 +5,14 @@ from __future__ import annotations
 import dataclasses
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
 
-from titaninfra.config.data import StreamConfig
+from titaninfra.config import StreamConfig
+from titaninfra.data import token_dataloader
+from titaninfra.data.packer import PackedSample
 from titaninfra.data.token_dataloader import TokenTextDataLoader, compute_repeat_plan, load_stream_rows
 
 TOK_DIR = Path(__file__).resolve().parent / "fixtures" / "tokenizers" / "qwen3"
@@ -35,6 +38,13 @@ def _cfg(streams, **kwargs):
     kwargs.setdefault("label_vocab_size", 151936)
     kwargs.setdefault("num_workers", 0)
     return TokenTextDataLoader.Config(streams=streams, **kwargs)
+
+
+@pytest.mark.parametrize("workers", [1, -1, True, False])
+def test_in_memory_loader_rejects_worker_pools(workers):
+    stream = StreamConfig(local="/unused", tokenizer_name="qwen3", proportion=1.0)
+    with pytest.raises(ValueError, match="num_workers=0"):
+        _cfg([stream], num_workers=workers)
 
 
 def test_text_proportion_and_state_roundtrip(tmp_path, base_tokenizer):
@@ -105,6 +115,77 @@ def test_messages_native_family_and_loss_mask(tmp_path):
     assert bool(((valid >= 0) & (valid < 151936)).all())
 
 
+def test_full_sample_positions_reach_the_model_after_shift_and_collation(monkeypatch):
+    stream = StreamConfig(local="chat", data_type="messages", family="qwen3", pack_strategy="full_sample")
+    docs = [[(11, -100), (12, 12), (13, 13)], [(21, -100), (22, 22), (23, 23)]]
+    monkeypatch.setattr(token_dataloader, "load_stream_rows", lambda stream: docs)
+    monkeypatch.setattr(token_dataloader, "load_hf_tokenizer", lambda path: None)
+    monkeypatch.setattr(
+        token_dataloader, "process_window",
+        lambda rows, *args, **kwargs: [SimpleNamespace(document=row, reason=None) for row in rows],
+    )
+    loader = TokenTextDataLoader(
+        _cfg([stream], shuffle=False), dp_world_size=1, dp_rank=0, tokenizer=None,
+        max_context_length=5, num_tokens_per_microbatch=5,
+    )
+    batch = next(loader)
+    assert batch.input.tolist() == [11, 12, 13, 21, 22]
+    assert batch.positions.tolist() == [0, 1, 2, 0, 1]
+    assert batch.labels.tolist() == [12, 13, -100, 22, 23]
+    assert batch.loss_token_counts.item() == 4
+
+
+def test_binary_replay_and_plain_text_share_graph_input_structure(monkeypatch):
+    from torchtitan.distributed.accelerator_graph import AcceleratorGraphInputSpec
+
+    text = StreamConfig(local="plain", proportion=0.5)
+    replay = StreamConfig(
+        local="replay", data_type="messages", family="qwen3", message_mask={}, pack_strategy="full_sample", proportion=0.5,
+    )
+    # Stand in for process_window's ordinary token pairs and verified Qwen3 tool triples.
+    docs = {
+        "plain": [(1, 1), (2, 2), (3, 3)],
+        "replay": [(1, -100, 0.0), (2, -100, 0.0), (3, 3, 1.0), (4, -100, 0.0), (5, 5, 1.0)],
+    }
+    monkeypatch.setattr(token_dataloader, "load_hf_tokenizer", lambda path: None)
+    monkeypatch.setattr(token_dataloader, "load_stream_rows", lambda stream: [docs[stream.local]])
+    monkeypatch.setattr(
+        token_dataloader, "process_window",
+        lambda rows, *args, **kwargs: [SimpleNamespace(reason=None, document=rows[0])],
+    )
+    loader = TokenTextDataLoader(
+        _cfg([text, replay], shuffle=False, shuffle_seed=1), dp_world_size=1, dp_rank=0, tokenizer=None,
+        max_context_length=8, num_tokens_per_microbatch=8,
+    )
+    first, second = next(loader), next(loader)
+    assert first.labels.tolist() == [2, 3] + [-100] * 6
+    assert second.labels.tolist() == [-100, 3, -100, 5] + [-100] * 4
+    assert first.loss_token_counts.item() == second.loss_token_counts.item() == 2
+    assert first.model_kwargs == second.model_kwargs == {}
+    AcceleratorGraphInputSpec(first.as_input_dict()).flatten(second.as_input_dict())
+
+
+@pytest.mark.parametrize("weights", [[0.0, 0.5], [0.0, 0.0], [1.0, 1.0]])
+def test_text_requires_weights_equivalent_to_shifted_labels(weights):
+    sample = PackedSample(input_ids=[1, 2, 3], labels=[-100, -100, 3], loss_weights=[0.0, *weights])
+    with pytest.raises(ValueError, match="binary loss masks|zero loss weight"):
+        token_dataloader._ordinary_ce_item(sample)
+
+
+def test_general_packed_conversion_preserves_explicit_weights():
+    sample = PackedSample(input_ids=[1, 2, 3], labels=[-100, -100, 3], loss_weights=[0.0, 0.0, 0.5])
+    item, _ = token_dataloader.packed_sample_to_item(sample)
+    assert item["loss_weights"].tolist() == [0.0, 0.5]
+
+
+def test_image_items_keep_binary_weights():
+    sample = PackedSample(
+        input_ids=[1, 2, 3], labels=[-100, -100, 3], loss_weights=[0.0, 0.0, 1.0], pixel_values=torch.ones(1),
+    )
+    item, _ = token_dataloader._ordinary_ce_item(sample)
+    assert item["loss_weights"].tolist() == [0.0, 1.0]
+
+
 def test_repeat_plan_and_finite_loader_budget(tmp_path, base_tokenizer):
     p = _write_text_jsonl(tmp_path / "repeat.jsonl", 40, "repeat")
     s = StreamConfig(local=str(p), tokenizer_name="qwen3", repeat=2)
@@ -128,7 +209,7 @@ def test_repeat_plan_and_finite_loader_budget(tmp_path, base_tokenizer):
         cfg, dp_world_size=1, dp_rank=0, tokenizer=base_tokenizer, max_context_length=64, num_tokens_per_microbatch=64
     )
     batches = list(loader)
-    assert derived_steps <= len(batches) < derived_steps * 4 + 10
+    assert len(batches) == derived_steps
 
     # Validator replaces repeat field on Config via dataclasses.replace.
     val_cfg = dataclasses.replace(cfg, repeat=False)
@@ -137,3 +218,49 @@ def test_repeat_plan_and_finite_loader_budget(tmp_path, base_tokenizer):
     )
     vb = list(vloader)
     assert len(vb) > 0 and isinstance(vb[0].input, torch.Tensor)
+
+
+@pytest.mark.parametrize(
+    "slots,dp,gas,steps",
+    [
+        pytest.param(3, 1, 2, 2, id="pipeline-tail"),
+        pytest.param(1, 1, 4, 1, id="shorter-than-one-step"),
+        pytest.param(9, 2, 4, 2, id="dp-and-accumulation-tail"),
+        pytest.param(16, 2, 4, 2, id="exact"),
+        pytest.param(3, 1, 1, 3, id="single"),
+    ],
+)
+def test_repeat_delivers_complete_steps_and_replays_tail(monkeypatch, slots, dp, gas, steps):
+    stream = StreamConfig(local="packed", stream_id="text", repeat=1)
+    pool = [({"input": torch.tensor([i])}, torch.tensor([i + 1])) for i in range(slots)]
+    monkeypatch.setattr(token_dataloader, "load_stream_rows", lambda stream: pool)
+    monkeypatch.setattr(token_dataloader, "pack_stream_pool", lambda rows, *args, **kwargs: rows)
+    planned, weights = compute_repeat_plan(
+        [pool], [stream], None, None, seq_len=1, local_batch_size=1, gas=gas,
+        dp_world_size=dp, shuffle=False, shuffle_seed=42,
+    )
+    assert (planned, weights) == (steps, [1.0])
+    cfg = _cfg([stream], shuffle=False, shuffle_seed=42, training_steps=planned, gas=gas)
+
+    for rank in range(dp):
+        options = dict(
+            dp_world_size=dp, dp_rank=rank, tokenizer=None, max_context_length=1, num_tokens_per_microbatch=1,
+        )
+        loader = TokenTextDataLoader(cfg, **options)
+        expected = [(i * dp + rank) % slots for i in range(steps * gas)]
+        # Save before the last step, just before its final draw, and exactly at exhaustion.
+        consumed = 0
+        for cursor in (len(expected) - gas, len(expected) - 1, len(expected)):
+            while consumed < cursor:
+                assert next(loader).input.item() == expected[consumed]
+                consumed += 1
+            state = loader.state_dict()
+            assert state == {"token_loader_version": 1, "yielded": cursor, "world_size": dp}
+            restored = TokenTextDataLoader(cfg, **options)
+            restored.load_state_dict(state)
+            assert [batch.input.item() for batch in restored] == expected[cursor:]
+        with pytest.raises(StopIteration):
+            next(loader)
+
+        finite = TokenTextDataLoader(dataclasses.replace(cfg, repeat=False), **options)
+        assert [batch.input.item() for batch in finite] == expected[: max(1, slots // dp)]

@@ -57,6 +57,8 @@ from titaninfra.data.grain_packing import Probe, Stream, digest, document_reques
 from titaninfra.data.grain_sources import IndexedSource, RawRow
 from titaninfra.data.multimodal.image_processor import estimate_image_tokens
 
+_PROBE_PIECE_ROWS = 4
+
 
 def processor_key(processor):
     from tokenizers import Tokenizer
@@ -1229,6 +1231,35 @@ def require_cpu_gloo(group):
         raise ValueError("CP delivery requires a CPU Gloo backend")
 
 
+def run_local(group, fn, *args, **kwargs):
+    """Keep results on their rank and propagate the first rank's exception."""
+    if not getattr(group, "host_only", False):
+        # Callers without a dedicated CPU control channel keep their original
+        # collective. Never pass a model tensor to an object collective.
+        result = []
+        group.agree(lambda: result.append(fn(*args, **kwargs)))
+        return result[0]
+    if group.size == 1:
+        return fn(*args, **kwargs)
+
+    # Grain creates full-world Gloo control groups in global rank order.
+    # The prefetch thread has its own channel. CP delivery groups are subsets
+    # and must never participate in this vote.
+    try:
+        value = fn(*args, **kwargs)
+        error = None
+    except Exception as exc:
+        error = f"rank {group.rank}: {type(exc).__name__}: {exc}"
+    first = torch.tensor(group.rank if error else group.size, dtype=torch.int32, device="cpu")
+    dist.all_reduce(first, op=dist.ReduceOp.MIN, group=group.control)
+    source = first.item()
+    if source != group.size:
+        detail = [error if source == group.rank else None]
+        dist.broadcast_object_list(detail, src=source, group=group.control, device=torch.device("cpu"))
+        raise ValueError(detail[0])
+    return value
+
+
 class Group:
     def __init__(self):
         self.rank = dist.get_rank() if dist.is_initialized() else 0
@@ -1321,9 +1352,11 @@ class Group:
             start = len(req) * owner // self.size
             end = len(req) * (owner + 1) // self.size
             self.probes += end - start
-            jobs = ((sid, req[i : min(i + 4, end)], size, None) for i in range(start, end, 4))
+            width = _PROBE_PIECE_ROWS
+            offsets = range(start, end, width)
+            jobs = ((sid, req[i : min(i + width, end)], size, None) for i in offsets)
             if repeats is not None:
-                jobs = ((*job, repeats[i : min(i + 4, end)]) for i, job in zip(range(start, end, 4), jobs, strict=True))
+                jobs = ((*job, repeats[i : min(i + width, end)]) for i, job in zip(offsets, jobs, strict=True))
             return tuple(d for chunk in self.workers.ordered(jobs) for d in chunk)
 
         return self.collect(local)

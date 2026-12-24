@@ -7,6 +7,7 @@ from fractions import Fraction
 
 import pytest
 
+from titaninfra.config import ColocatedGPUConfig, DisjointGPUConfig, OpenMathDatasetConfig, ScheduleMode
 from titaninfra.rl.types import Completion, Sample
 
 
@@ -107,7 +108,7 @@ def test_openmath_build_deduplicates_filters_and_pins_provenance(monkeypatch):
         module, "load_openmath_rows", lambda revision, *, max_rows: copy.deepcopy(rows)
     )
 
-    samples = list(module.OpenMathDataset.Config(seed=0, max_samples=3).build())
+    samples = list(OpenMathDatasetConfig(seed=0, max_samples=3).build())
 
     assert len(samples) == 3
     assert len({sample.messages[1]["content"] for sample in samples}) == 3
@@ -131,10 +132,10 @@ def test_openmath_offset_selects_disjoint_normalized_problem_content(monkeypatch
     )
 
     train = list(
-        module.OpenMathDataset.Config(seed=7, max_samples=4, offset=0).build()
+        OpenMathDatasetConfig(seed=7, max_samples=4, offset=0).build()
     )
     held_out = list(
-        module.OpenMathDataset.Config(seed=7, max_samples=4, offset=4).build()
+        OpenMathDatasetConfig(seed=7, max_samples=4, offset=4).build()
     )
 
     assert {sample.sample_id for sample in train}.isdisjoint(
@@ -159,7 +160,7 @@ def test_openmath_rejects_equivalent_whitespace_as_duplicate_content(monkeypatch
 
     with pytest.raises(RuntimeError, match="usable unique problems"):
         list(
-            module.OpenMathDataset.Config(
+            OpenMathDatasetConfig(
                 max_samples=5,
                 scan_rows=len(rows),
             ).build()
@@ -174,7 +175,7 @@ def test_openmath_rejects_conflicting_duplicate_answers(monkeypatch):
     )
 
     with pytest.raises(ValueError, match="conflicting"):
-        list(module.OpenMathDataset.Config(max_samples=2, scan_rows=2).build())
+        list(OpenMathDatasetConfig(max_samples=2, scan_rows=2).build())
 
 
 def test_openmath_loader_reads_one_pinned_shard_with_bounded_batches(monkeypatch):
@@ -235,17 +236,16 @@ def test_openmath_never_materializes_the_upstream_split(monkeypatch):
         return iter([_row(f"problem-{index}", str(index)) for index in range(max_rows)])
 
     monkeypatch.setattr(module, "load_openmath_rows", bounded_rows)
-    samples = list(module.OpenMathDataset.Config(max_samples=64).build())
+    samples = list(OpenMathDatasetConfig(max_samples=64).build())
     assert len(samples) == 64
     assert calls == [(module.OPENMATH_REVISION, 1024)]
 
 
 def test_openmath_config_rejects_nonpositive_sample_limits():
-    module = _dataset_module()
     with pytest.raises(ValueError):
-        module.OpenMathDataset.Config(max_samples=0)
+        OpenMathDatasetConfig(max_samples=0)
     with pytest.raises(ValueError):
-        module.OpenMathDataset.Config(max_prompt_chars=0)
+        OpenMathDatasetConfig(max_prompt_chars=0)
 
 
 def test_openmath_recipe_combines_harder_data_strict_reward_and_preflight():
@@ -256,7 +256,7 @@ def test_openmath_recipe_combines_harder_data_strict_reward_and_preflight():
         ckpt_subdir="/nonexistent/ckpt",
     )
 
-    assert config.environment.dataset == "titaninfra.rl.datasets.openmath:OpenMathDataset.Config"
+    assert config.environment.dataset == "titaninfra.config:OpenMathDatasetConfig"
     assert config.environment.dataset_kwargs["max_samples"] == 128
     assert config.environment.timeout_seconds is None
     assert config.generator.request_timeout_seconds is None
@@ -272,8 +272,8 @@ def test_openmath_recipe_combines_harder_data_strict_reward_and_preflight():
     assert config.generator.max_tokens == 4096
     assert config.generator.max_model_len == 8192
     assert config.train.seq_len == 8192
-    assert config.train.min_lr_ratio == 1.0
-    assert config.train.lr == 1e-5
+    assert config.train.scheduler.min_lr_ratio == 1.0
+    assert config.train.optimizer.lr == 1e-5
     assert config.rollout_test.sample_count == 16
     assert config.rollout_test.max_accuracy == 0.95
     assert config.rollout_test.max_truncation_rate == 0.2
@@ -281,9 +281,9 @@ def test_openmath_recipe_combines_harder_data_strict_reward_and_preflight():
     assert config.resources.generator_gpus == 2
     assert config.resources.max_concurrent_rollouts == 32
     assert config.resources.max_concurrent_rollout_groups == 2
-    assert config.diagnostics.record_rollouts is True
-    assert config.diagnostics.weight_ulp_sample_size == 1024
-    assert config.diagnostics.logprob_ulp is True
+    assert config.train.logging.rl.record_rollouts is True
+    assert config.train.logging.rl.weight_ulp_sample_size == 1024
+    assert config.train.logging.rl.logprob_ulp is True
     assert config.evaluation.sample_count == 16
     assert config.evaluation.interval == 8
     assert config.evaluation.before_training is True
@@ -391,8 +391,8 @@ def test_openmath_recipe_custom_budgets_and_lr_are_reproducible():
     assert first.generator.max_tokens == 512
     assert first.generator.max_model_len == 1024
     assert first.train.seq_len == 1024
-    assert first.train.min_lr_ratio == 0.5
-    assert first.train.lr == 5e-6
+    assert first.train.scheduler.min_lr_ratio == 0.5
+    assert first.train.optimizer.lr == 5e-6
     assert first.environment.timeout_seconds == 300.0
     assert first.generator.request_timeout_seconds == 300.0
     # Untouched recipe invariants: model/optimizer, group16 batch, steps,
@@ -401,8 +401,8 @@ def test_openmath_recipe_custom_budgets_and_lr_are_reproducible():
     assert first.algorithm.num_loss_chunks == 4
     assert first.train.global_batch_size == 32
     assert first.train.steps == 32
-    assert first.train.optimizer_name == second.train.optimizer_name
-    assert first.train.lr == second.train.lr
+    assert first.train.optimizer.name == second.train.optimizer.name
+    assert first.train.optimizer.lr == second.train.optimizer.lr
     assert first.environment.dataset_kwargs["max_samples"] == 128
     assert first.rollout_test.sample_count == 16
     assert first.rollout_test.max_accuracy == 0.95
@@ -473,35 +473,35 @@ def test_openmath_recipe_rejects_invalid_rollout_timeout(bad_value):
 
 def test_openmath_recipe_accepts_integer_min_lr_ratio():
     config = _make_openmath16_config(min_lr_ratio=1)
-    assert config.train.min_lr_ratio == 1.0
-    assert config.train.lr_decay_type == "cosine"
+    assert config.train.scheduler.min_lr_ratio == 1.0
+    assert config.train.scheduler.name == "cosine"
 
 
 def test_openmath_recipe_opts_into_four_gpu_colocated_rollout_explicitly():
     default = _make_openmath16_config()
     config = _make_openmath16_config(
-        colocate_generators=True,
-        colocated_gpu_memory_utilization=0.4,
+        resources=ColocatedGPUConfig(gpus=4, trainer_gpus=2, shared_gpu_memory_utilization=0.4),
     )
 
     assert default.resources.generator_gpus == 2
-    assert default.resources.colocate_generators is False
-    assert default.schedule.mode.value == "static_disjoint"
-    assert default.generator.enable_sleep_mode is False
+    assert isinstance(default.resources, DisjointGPUConfig)
+    assert default.physical_schedule is ScheduleMode.STATIC_DISJOINT
+    assert default.generator_for_replica().enable_sleep_mode is False
     assert config.resources.trainer_gpus == 2
     assert config.resources.generator_gpus == 4
-    assert config.resources.colocate_generators is True
-    assert config.resources.colocated_gpu_memory_utilization == 0.4
-    assert config.schedule.mode.value == "colocated_sleep"
-    assert config.generator.enable_sleep_mode is True
-    assert config.generator.sleep_level == 1
+    assert isinstance(config.resources, ColocatedGPUConfig)
+    assert config.resources.shared_gpu_memory_utilization == 0.4
+    assert config.physical_schedule is ScheduleMode.COLOCATED_SLEEP
+    engines = [config.generator_for_replica(i) for i in range(4)]
+    assert [e.gpu_memory_utilization for e in engines] == [0.4, 0.4, 0.85, 0.85]
+    assert all(e.enable_sleep_mode and e.sleep_level == 1 for e in engines)
 
 
 def test_openmath_recipe_trainer_gpus_default_stays_two():
     config = _make_openmath16_config()
 
     assert config.resources.trainer_gpus == 2
-    assert config.resources.colocated_gpu_memory_utilization == 0.40
+    assert config.resources.dedicated_gpu_memory_utilization == 0.85
     assert config.model.ep == 2
     assert config.model.dp_shard == -1
     assert config.model.tp == 1
@@ -511,9 +511,7 @@ def test_openmath_recipe_trainer_gpus_default_stays_two():
 
 def test_openmath_recipe_supports_four_trainer_ranks_on_the_same_four_cards():
     config = _make_openmath16_config(
-        trainer_gpus=4,
-        colocate_generators=True,
-        colocated_gpu_memory_utilization=0.4,
+        resources=ColocatedGPUConfig(gpus=4, shared_gpu_memory_utilization=0.4),
     )
 
     # The real 4+4 recipe: four trainer ranks time-multiplex the same four
@@ -525,12 +523,12 @@ def test_openmath_recipe_supports_four_trainer_ranks_on_the_same_four_cards():
     assert config.model.pp == 1
     assert config.model.cp == 1
     assert config.resources.generator_gpus == 4
-    assert config.resources.colocate_generators is True
-    assert config.resources.colocated_gpu_memory_utilization == 0.4
+    assert isinstance(config.resources, ColocatedGPUConfig)
+    assert config.resources.shared_gpu_memory_utilization == 0.4
     assert config.resources.device_ids == ("0", "1", "2", "3")
-    assert config.schedule.mode.value == "colocated_sleep"
-    assert config.generator.enable_sleep_mode is True
-    assert config.generator.sleep_level == 1
+    assert config.physical_schedule is ScheduleMode.COLOCATED_SLEEP
+    assert config.generator_for_replica().enable_sleep_mode is True
+    assert config.generator_for_replica().sleep_level == 1
     # Everything else about the bounded recipe is untouched: 16-sibling
     # batch, two prompts per update, 32 updates, 8 loss chunks.
     assert config.algorithm.group_size == 16
@@ -546,12 +544,12 @@ def test_openmath_recipe_supports_four_trainer_ranks_on_the_same_four_cards():
 )
 def test_openmath_recipe_rejects_invalid_trainer_gpus(bad_value):
     with pytest.raises(ValueError, match="trainer_gpus"):
-        _make_openmath16_config(trainer_gpus=bad_value)
+        _make_openmath16_config(resources=ColocatedGPUConfig(gpus=4, trainer_gpus=bad_value))
 
 
 def test_openmath_recipe_requires_colocated_generators_for_four_trainer_cards():
     # Four trainer ranks occupy all four pinned cards, so the only phase-1
     # 4-trainer topology is 4+4 co-located; a disjoint 4+2 run would need six
     # cards and is rejected loudly instead of failing at mesh plan time.
-    with pytest.raises(ValueError, match="colocate"):
-        _make_openmath16_config(trainer_gpus=4, colocate_generators=False)
+    with pytest.raises(ValueError, match="OpenMath16 requires four GPUs"):
+        _make_openmath16_config(resources=DisjointGPUConfig(trainer_gpus=4, generator_gpus=2))

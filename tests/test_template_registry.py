@@ -4,15 +4,13 @@ from pathlib import Path
 
 import pytest
 
+from titaninfra.config import BlockTag, RoleTag, TemplateConfig
 from titaninfra.data.template_registry import (
     DEEPSEEK_V3,
     GEMMA4,
     GPT_OSS,
     LLAMA4,
     QWEN3,
-    BlockTag,
-    RoleTag,
-    TemplateConfig,
     get_template,
     list_templates,
     register_template,

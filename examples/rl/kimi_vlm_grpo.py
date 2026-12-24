@@ -1,8 +1,7 @@
 """Synchronous Kimi-VL GRPO on generated grid-counting questions."""
 
 from examples.rl.kimi_math import make_kimi_math_config
-from titaninfra.rl import FunctionRubricConfig, MessageEnvironmentConfig, RLConfig
-from titaninfra.rl.expert_replay import ExpertReplayConfig
+from titaninfra.config import ExpertReplayConfig, FunctionRubricConfig, MessageEnvironmentConfig, RLConfig
 
 
 def build_config() -> RLConfig:

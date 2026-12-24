@@ -5,8 +5,8 @@ from types import SimpleNamespace
 import pytest
 from pydantic import ValidationError
 
-from tests.rl.test_public_config import _make_config
-from titaninfra.rl import RLConfig, VLLMWeightConfig
+from tests.rl.public_config_fixtures import _make_config
+from titaninfra.config import RLConfig, VLLMWeightConfig
 from titaninfra.rl.backends.vllm.digest_extension import (
     FULL_CHECKSUM_BUFFER_ENV,
     FULL_CHECKSUM_MODE_ENV,

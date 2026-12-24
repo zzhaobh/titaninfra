@@ -48,12 +48,20 @@ pipelines and CP+VLM combinations are not presented as verified features.
 
 ## Usage
 
-Select a flavor through the normal model registry:
+Select a registered flavor and specify precision, attention and activation checkpointing.
 
 ```python
-from titaninfra import ModelConfig
+from titaninfra.config import ModelConfig
 
-model = ModelConfig(name="qwen3_5/debugmodel")
+model = ModelConfig(
+    name="qwen3_5/debugmodel",
+    dtype="bf16",
+    param_dtype="fp32",
+    attn_backend="flex",
+    attn_mask_type="block_causal",
+    ac_mode="selective",
+    compile=False,
+)
 ```
 
 Use the repository-level [API reference](../../../docs/en/api.md) and

@@ -5,6 +5,11 @@
 #   bash scripts/tools/launch_multinode.sh <train_script.py> [additional arguments]
 #   bash scripts/tools/launch_multinode.sh --controller <controller.py> [additional arguments]
 #
+# Optional scheduler admission:
+#   TITANINFRA_PLAN=/path/to/plan.json  Require an explicit GPU count per node.
+#   For NNODES=MIN:MAX every integer in the interval must be admissible.
+#   The scheduler supplies a saved plan. Admission never executes the recipe.
+#
 # Fault tolerance:
 #   ELASTIC=1 (default)  Use c10d rendezvous and restart automatically.
 #   ELASTIC=0            Use static rendezvous for faster startup without restarts.
@@ -44,9 +49,38 @@ fi
 
 TRAIN_SCRIPT="$1"
 shift  # Forward the remaining "$@" to the Python script.
+if [[ $TRAIN_SCRIPT == -* ]]; then
+    # A local filename must never be parsed as a torchrun or Python option.
+    TRAIN_SCRIPT="./$TRAIN_SCRIPT"
+fi
 
 if [[ ! -f "$TRAIN_SCRIPT" ]]; then
     echo "[error] Training script not found: ${TRAIN_SCRIPT}"
+    exit 1
+fi
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+if (( $# )); then
+    # Match the shipped files, including symlinks. Custom scripts own their CLI.
+    for recipe in "$repo_root"/recipes/inkling2_mini/{pretrain,sft,grpo}.py; do
+        if [[ "$TRAIN_SCRIPT" -ef "$recipe" ]]; then
+            echo "[error] $TRAIN_SCRIPT accepts no script arguments. Edit the Python recipe." >&2
+            exit 1
+        fi
+    done
+fi
+
+ELASTIC="${ELASTIC-1}"
+DEBUG="${DEBUG-0}"
+CLEANUP_STALE="${CLEANUP_STALE-0}"
+for flag in ELASTIC DEBUG CLEANUP_STALE; do
+    if [[ ${!flag} != 0 && ${!flag} != 1 ]]; then
+        echo "[error] $flag must be 0 or 1. Unset it to use the default." >&2
+        exit 1
+    fi
+done
+if [[ $controller == 0 && $DEBUG == 1 && -z ${TORCHRUN_LOG_DIR:-} ]]; then
+    echo "[error] DEBUG=1 requires TORCHRUN_LOG_DIR on persistent NFS for log files" >&2
     exit 1
 fi
 
@@ -57,12 +91,14 @@ if [[ -n ${LOCAL_RANK+x} ]]; then
     echo "[error] Run the launcher once per pod, outside torchrun"
     exit 1
 fi
-export PYTHONPATH="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)${PYTHONPATH:+:$PYTHONPATH}"
+# A new launcher never inherits a prior worker's membership or admission.
+unset TITANINFRA_ADMITTED_PLAN TITANINFRA_ELASTIC_{OWNER,EPOCH,GENERATION,BINDING}
+export PYTHONPATH="${repo_root}${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONUNBUFFERED=1
 # At pod entry WORLD_SIZE and RANK may describe pods. torchrun sets worker ranks later.
 NNODES="${PET_NNODES:-${NNODES:-${WORLD_SIZE:-1}}}"
 NODE_RANK="${PET_NODE_RANK:-${NODE_RANK:-${RANK:-}}}"
-if [[ $NNODES != 1 && $NNODES != *:* && ${ELASTIC:-1} == 0 && -z $NODE_RANK ]]; then
+if [[ $NNODES != 1 && $NNODES != *:* && $ELASTIC == 0 && -z $NODE_RANK ]]; then
     echo "[error] Static multi-pod jobs require NODE_RANK"
     exit 1
 fi
@@ -85,7 +121,7 @@ if (( controller )); then
     export HF_HUB_CACHE="${HF_HUB_CACHE:-${HF_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/huggingface}/hub}"
     ELASTIC=0
 elif [[ $NNODES == *:* ]]; then
-    if [[ ${ELASTIC:-1} != 1 || -z $JOB_ID ]] || (( ${NNODES%:*} > ${NNODES#*:} )); then
+    if [[ $ELASTIC != 1 || -z $JOB_ID ]] || (( ${NNODES%:*} > ${NNODES#*:} )); then
         echo "[error] A node range requires MIN <= MAX, ELASTIC=1 and a unique JOB_ID"
         exit 1
     fi
@@ -98,6 +134,30 @@ if [[ $NNODES != 1 && ( $MASTER_ADDR == localhost || $MASTER_ADDR == 127.* ) ]];
     exit 1
 fi
 
+# Do this before logging, network probes, cache creation or stale-process cleanup.
+# A configured but missing plan must not silently disable scheduler admission.
+if [[ -n ${TITANINFRA_PLAN+x} ]]; then
+    if [[ ! -f $TITANINFRA_PLAN || ! -r $TITANINFRA_PLAN ]]; then
+        echo "[error] TITANINFRA_PLAN must name a readable JSON file" >&2
+        exit 1
+    fi
+    if [[ ! $NPROC_PER_NODE =~ ^[1-9][0-9]*$ ]]; then
+        echo "[error] TITANINFRA_PLAN requires a positive integer GPU count in NPROC_PER_NODE" >&2
+        exit 1
+    fi
+    # Pass the entire range in one call. torchrun can rendezvous at any
+    # intermediate count even if both endpoints were approved separately.
+    admission=(--plan "$TITANINFRA_PLAN" --nodes "$NNODES" --gpus-per-node "$NPROC_PER_NODE")
+    if (( controller )); then
+        admission+=(--controller)
+    fi
+    admitted=$(PYTHONDONTWRITEBYTECODE=1 PYTHONSAFEPATH=1 python3 -m titaninfra.planning.admission "${admission[@]}")
+    if [[ ! $admitted =~ ^[0-9a-f]{64}$ ]]; then
+        echo "[error] Expected the verified TITANINFRA_PLAN digest from admission" >&2
+        exit 1
+    fi
+fi
+
 echo "[launch] nnodes=${NNODES}  node_rank=${NODE_RANK}  master=${MASTER_ADDR}:${MASTER_PORT}"
 
 # ─────────────────────────────────────────────
@@ -106,8 +166,8 @@ echo "[launch] nnodes=${NNODES}  node_rank=${NODE_RANK}  master=${MASTER_ADDR}:$
 #    ELASTIC=1 (default): c10d rendezvous with automatic restarts
 #      - Detect worker failures via heartbeats and polling at monitor_interval.
 #      - Restart all workers together up to max_restarts times.
-#      - Training scripts can check TORCHELASTIC_RESTART_COUNT and resume
-#        from a checkpoint when the count is positive.
+#      - Healthy joins can leave the local restart count unchanged.
+#        Planned training gets a shared generation at every rendezvous.
 #      - This complements the per-step quorum in torchft: torchrun cold-restarts
 #        processes while torchft replaces replicas on the fly.
 #
@@ -115,11 +175,14 @@ echo "[launch] nnodes=${NNODES}  node_rank=${NODE_RANK}  master=${MASTER_ADDR}:$
 #      - Start faster without heartbeat or dynamic rendezvous overhead.
 #      - Useful for debugging, short runs, or external recovery such as JoyBuilder rescheduling.
 # ─────────────────────────────────────────────
-ELASTIC="${ELASTIC:-1}"
-DEBUG="${DEBUG:-0}"
-CLEANUP_STALE="${CLEANUP_STALE:-0}"
-
 if [[ "$ELASTIC" == "1" ]]; then
+    launcher=(torchrun)
+    backend=c10d
+    if [[ -n ${TITANINFRA_PLAN+x} ]]; then
+        export TITANINFRA_ADMITTED_PLAN="$admitted"
+        launcher=(python3 -P -m titaninfra.planning._elastic_launch)
+        backend=titaninfra_c10d
+    fi
     MAX_RESTARTS="${MAX_RESTARTS:-3}"
 
     # Use a separate port so the c10d store and NCCL initialization do not compete for MASTER_PORT.
@@ -140,7 +203,7 @@ if [[ "$ELASTIC" == "1" ]]; then
 
     MONITOR_INTERVAL="${MONITOR_INTERVAL:-5}"
 
-    echo "[launch] Fault tolerance: ELASTIC=1, max_restarts=${MAX_RESTARTS}, rdzv_backend=c10d, rdzv_port=${RDZV_PORT}, job_id=${JOB_ID}"
+    echo "[launch] Fault tolerance: ELASTIC=1, max_restarts=${MAX_RESTARTS}, rdzv_backend=${backend}, rdzv_port=${RDZV_PORT}, job_id=${JOB_ID}"
 else
     echo "[launch] Fault tolerance: ELASTIC=0 (disabled), rdzv_backend=static"
 fi
@@ -272,6 +335,8 @@ export TORCHINDUCTOR_FX_GRAPH_CACHE="${TORCHINDUCTOR_FX_GRAPH_CACHE:-0}"
 
 if (( controller )); then
     # The controller creates its own worker group and rendezvous.
+    # Forward the same allocation used for admission, including PET overrides.
+    export NPROC_PER_NODE
     unset RANK WORLD_SIZE LOCAL_WORLD_SIZE MASTER_ADDR MASTER_PORT GROUP_RANK GROUP_WORLD_SIZE
     unset ROLE_NAME ROLE_RANK ROLE_WORLD_SIZE "${!TORCHELASTIC_@}"
     exec python3 "$TRAIN_SCRIPT" "$@"
@@ -355,38 +420,34 @@ fi
 #     Use persistent shared NFS for logs. Node-local tmpfs (/dev/shm or $TMPDIR) is cleared
 #     when the job ends, taking crash traces with it.
 if [[ "$DEBUG" == "1" ]]; then
-    if [[ -z "${TORCHRUN_LOG_DIR:-}" ]]; then
-        echo "[error] DEBUG=1 requires TORCHRUN_LOG_DIR on persistent NFS for log files"
-        exit 1
-    fi
     LOG_DIR="${TORCHRUN_LOG_DIR}"
     mkdir -p "${LOG_DIR}"
     echo "[launch] Saving torchrun logs (DEBUG=1, stdout+stderr from all ranks): ${LOG_DIR}"
-    LOG_ARGS="--local-ranks-filter=0 --tee=3 --log-dir=${LOG_DIR}"
+    LOG_ARGS=(--local-ranks-filter=0 --tee=3 "--log-dir=${LOG_DIR}")
 else
-    LOG_ARGS="--local-ranks-filter=0"
+    LOG_ARGS=(--local-ranks-filter=0)
 fi
 
 echo "[launch] Starting training: ${TRAIN_SCRIPT}"
 
 if [[ "$ELASTIC" == "1" ]]; then
     echo "[launch] torchrun --nnodes=${NNODES} --nproc_per_node=${NPROC_PER_NODE}"
-    echo "[launch]   --rdzv-backend=c10d --rdzv-endpoint=${MASTER_ADDR}:${RDZV_PORT}"
+    echo "[launch]   --rdzv-backend=${backend} --rdzv-endpoint=${MASTER_ADDR}:${RDZV_PORT}"
     echo "[launch]   --rdzv-id=${JOB_ID} --max-restarts=${MAX_RESTARTS}"
     echo "[launch]   --rdzv-conf=${RDZV_CONF}"
     echo "[launch]   --monitor-interval=${MONITOR_INTERVAL}"
 
-    exec torchrun \
+    exec "${launcher[@]}" \
         --nnodes="${NNODES}" \
         --nproc_per_node="${NPROC_PER_NODE}" \
-        --rdzv-backend=c10d \
+        --rdzv-backend="${backend}" \
         --rdzv-endpoint="${MASTER_ADDR}:${RDZV_PORT}" \
         --rdzv-id="${JOB_ID}" \
         --rdzv-conf="${RDZV_CONF}" \
         --max-restarts="${MAX_RESTARTS}" \
         --monitor-interval="${MONITOR_INTERVAL}" \
         --role=rank \
-        ${LOG_ARGS} \
+        "${LOG_ARGS[@]}" \
         "${TRAIN_SCRIPT}" \
         "$@"
 else
@@ -401,7 +462,7 @@ else
         --rdzv-endpoint="${MASTER_ADDR}:${MASTER_PORT}" \
         --master-addr="${MASTER_ADDR}" \
         --master-port="${MASTER_PORT}" \
-        ${LOG_ARGS} \
+        "${LOG_ARGS[@]}" \
         "${TRAIN_SCRIPT}" \
         "$@"
 fi

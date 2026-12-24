@@ -14,8 +14,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
+from titaninfra.config import PartialRolloutConfig
 from titaninfra.rl.agent.compaction import CompactionEvent
-from titaninfra.rl.agent.config import PartialRolloutConfig
 from titaninfra.rl.agent.trajectory import Segment, segments
 from titaninfra.rl.agent.tree import TrajectoryTree
 from titaninfra.rl.expert_replay import RoutedExpertsArtifact

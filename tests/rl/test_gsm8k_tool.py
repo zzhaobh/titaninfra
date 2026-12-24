@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import copy
-from types import SimpleNamespace
 
 import pytest
 
+from titaninfra.config import GSM8KToolDatasetConfig
 from titaninfra.rl.types import Sample
 
 
@@ -40,7 +40,7 @@ def test_gsm8k_tool_adapter_extracts_only_single_final_calculator_annotations(mo
 
     monkeypatch.setattr(module, "load_gsm8k_rows", fake_load)
     samples = list(
-        module.GSM8KToolDataset.Config(split="train", max_samples=2).build()
+        GSM8KToolDatasetConfig(split="train", max_samples=2).build()
     )
 
     assert len(samples) == 2
@@ -65,7 +65,7 @@ def test_gsm8k_tool_adapter_can_require_non_integer_results(monkeypatch):
     )
 
     sample = list(
-        module.GSM8KToolDataset.Config(
+        GSM8KToolDatasetConfig(
             split="train",
             max_samples=1,
             require_non_integer=True,
@@ -91,7 +91,7 @@ def test_gsm8k_annotation_target_does_not_confuse_intermediate_and_final_answers
     )
 
     sample = list(
-        module.GSM8KToolDataset.Config(
+        GSM8KToolDatasetConfig(
             split="train",
             max_samples=1,
             target="annotation",
@@ -109,7 +109,7 @@ def test_gsm8k_tool_adapter_fails_loud_when_not_enough_usable_rows(monkeypatch):
     module = _adapter_module()
     monkeypatch.setattr(module, "load_gsm8k_rows", lambda split, revision: [])
     with pytest.raises(RuntimeError, match="usable"):
-        list(module.GSM8KToolDataset.Config(split="train", max_samples=2).build())
+        list(GSM8KToolDatasetConfig(split="train", max_samples=2).build())
 
 
 def test_gsm8k_recipe_reuses_calculator_environment_and_wraps_downloaded_questions(
@@ -126,13 +126,14 @@ def test_gsm8k_recipe_reuses_calculator_environment_and_wraps_downloaded_questio
             "expression": "1/3",
         },
     )
-    monkeypatch.setattr(
-        kimi_gsm8k_tool,
-        "GSM8KToolDataset",
-        SimpleNamespace(
-            Config=lambda **kwargs: SimpleNamespace(build=lambda: iter([raw]))
-        ),
-    )
+
+    def build(config):
+        assert config.split == "train" and config.max_samples == 2
+        assert config.seed == kimi_gsm8k_tool.TASK_PAIR.dataset_seed
+        assert config.target == "annotation" and config.require_non_integer
+        return iter([raw])
+
+    monkeypatch.setattr(GSM8KToolDatasetConfig, "build", build)
 
     samples = list(kimi_gsm8k_tool.gsm8k_tool_dataset())
     assert len(samples) == 1

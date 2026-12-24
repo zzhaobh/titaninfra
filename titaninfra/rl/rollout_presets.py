@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from titaninfra.rl.config import RLConfig
+    from titaninfra.config import RLConfig
 
 __all__ = [
     "ROLLOUT_VARIANTS",

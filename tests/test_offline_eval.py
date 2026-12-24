@@ -10,7 +10,7 @@ import pytest
 
 @pytest.fixture
 def cfg(tmp_path, monkeypatch):
-    from titaninfra.eval import EvalConfig
+    from titaninfra.config import EvalConfig
 
     for key in ("HF_HUB_OFFLINE", "HF_DATASETS_OFFLINE", "TRANSFORMERS_OFFLINE"):
         monkeypatch.delenv(key, raising=False)

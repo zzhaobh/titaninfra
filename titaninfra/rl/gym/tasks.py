@@ -7,16 +7,15 @@ from decimal import Decimal, localcontext
 from random import Random
 from typing import Any
 
-from titaninfra.rl.environments.message import ToolCallError
-from titaninfra.rl.gym.config import (
-    RL_GYM_VERSION,
+from titaninfra.config import (
     ArithmeticConfig,
     DecimalArithmeticConfig,
     LegCountingConfig,
-    RLGymModel,
     SearchConfig,
     WordSortingConfig,
 )
+from titaninfra.config.gym import RL_GYM_VERSION, RLGymModel
+from titaninfra.rl.environments.message import ToolCallError
 from titaninfra.rl.gym.tools import calculator, search_qa_messages, tool_math_messages
 from titaninfra.rl.types import Sample
 

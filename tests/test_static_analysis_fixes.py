@@ -95,42 +95,22 @@ class TestPackerBoundaryRegression:
 # ============================================================================
 
 
-class TestWarningsStacklevel:
-    """Tests for test warnings stacklevel."""
+class TestInvalidModelOptions:
+    @pytest.mark.parametrize(
+        ("updates", "message"),
+        [
+            ({"ac_mode": "memory_budget"}, "ac_mode='memory_budget'.*compile=True"),
+            ({"enable_async_tensor_parallel": True}, "Remove model.enable_async_tensor_parallel"),
+        ],
+    )
+    def test_invalid_override_cannot_turn_on_compile(self, updates, message):
+        from pydantic import ValidationError
 
-    def test_memory_budget_warning_and_auto_fix(self):
-        """Verify memory budget warning and auto fix."""
-        import warnings
-
-
-        with warnings.catch_warnings(record=True) as w:
-            warnings.simplefilter("always")
-            cfg = make_test_model_config(
-                name="qwen3/8B",
-                ac_mode="memory_budget",
-                compile=False,
-            )
-            assert cfg.compile is True
-            budget_warns = [x for x in w if "memory_budget" in str(x.message)]
-            assert len(budget_warns) == 1
-            assert "torch.compile" in str(budget_warns[0].message)
-
-    def test_async_tp_warning_and_auto_fix(self):
-        """Verify async tp warning and auto fix."""
-        import warnings
-
-
-        with warnings.catch_warnings(record=True) as w:
-            warnings.simplefilter("always")
-            cfg = make_test_model_config(
-                name="qwen3/8B",
-                enable_async_tensor_parallel=True,
-                compile=False,
-                ac_mode="none",
-            )
-            assert cfg.compile is True
-            tp_warns = [x for x in w if "async_tensor_parallel" in str(x.message)]
-            assert len(tp_warns) == 1
+        model = make_test_model_config(name="qwen3/8B", tp=2, compile=False)
+        original = model.model_dump()
+        with pytest.raises(ValidationError, match=message):
+            model.model_copy(update=updates)
+        assert model.model_dump() == original
 
     def test_sdpa_backend_rejected(self):
         """Verify sdpa backend rejected."""

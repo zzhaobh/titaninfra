@@ -12,7 +12,7 @@ the full public surface of the returned :class:`RLConfig`:
   (AdamW numerics, lr=1e-6, local batch 1, global batch 2, seq_len 2048,
   2 optimizer updates, no warmup, vision tower + projector frozen by their
   real FQN patterns);
-- the environment points at the trusted ``GSM8KDataset.Config`` import path
+- the environment points at the trusted ``GSM8KDatasetConfig`` import path
   with the fixed ``dataset_kwargs`` (train split, seed 0, 4 samples, 4096
   prompt chars) that must instantiate the real GSM8K config (offline — no
   network, no ``build()``);
@@ -45,14 +45,11 @@ import pytest
 
 from examples.rl import kimi_math as kimi_math_module
 from examples.rl.kimi_math import make_kimi_math_config
-from titaninfra.config.model import ModelConfig
-from titaninfra.config.train import TrainConfig
-from titaninfra.rl import RLConfig
+from titaninfra.config import GSM8KDatasetConfig, ModelConfig, RLConfig, TrainConfig
 from titaninfra.rl.datasets import gsm8k
-from titaninfra.rl.datasets.gsm8k import GSM8KDataset
 from titaninfra.rl.types import Sample
 
-_GSM8K_DATASET_PATH = "titaninfra.rl.datasets.gsm8k:GSM8KDataset.Config"
+_GSM8K_DATASET_PATH = "titaninfra.config:GSM8KDatasetConfig"
 _SMOKE_DATASET_PATH = "examples.rl.kimi_math:smoke_dataset"
 _ROLLOUT_FN_PATH = "examples.rl.math_env:rollout"
 _REWARD_FN_PATH = "examples.rl.math_env:reward"
@@ -95,7 +92,9 @@ def test_recipe_returns_frozen_rl_config_with_shared_config_types():
 
     assert isinstance(config, RLConfig)
     assert type(config.model) is ModelConfig
-    assert type(config.train) is TrainConfig
+    assert isinstance(config.train, TrainConfig)
+    assert config.train.receives_rollouts and not config.train.uses_grain
+    assert "data_loading" not in config.model_dump()["train"]
 
 
 def test_recipe_uses_case57_kimi_vl_a3b_model_settings():
@@ -121,21 +120,21 @@ def test_recipe_uses_case57_kimi_vl_a3b_model_settings():
 def test_recipe_train_fields_are_all_explicit():
     train = _config().train
 
-    assert train.optimizer_name == "AdamW"
-    assert train.lr == 1e-6
+    assert train.optimizer.name == "AdamW"
+    assert train.optimizer.lr == 1e-6
     assert train.local_batch_size == 1
     assert train.global_batch_size == 2
     assert train.seq_len == 8192
     assert train.steps == 2
-    assert train.warmup_steps == 0
+    assert train.scheduler.warmup_steps == 0
     # AdamW numerics are pinned, not inherited.
-    assert train.beta1 == 0.9
-    assert train.beta2 == 0.95
-    assert train.eps == 1e-8
-    assert train.weight_decay == 0.1
-    assert train.optimizer_state_dtype == "fp32"
-    assert train.min_lr_ratio == 0.1
-    assert train.lr_decay_type == "cosine"
+    assert train.optimizer.beta1 == 0.9
+    assert train.optimizer.beta2 == 0.95
+    assert train.optimizer.eps == 1e-8
+    assert train.optimizer.weight_decay == 0.1
+    assert train.optimizer.state_dtype == "fp32"
+    assert train.scheduler.min_lr_ratio == 0.1
+    assert train.scheduler.name == "cosine"
     assert train.max_grad_norm == 1.0
     assert train.dump_folder == _DUMP_FOLDER
     assert train.ckpt_subdir == _CKPT_SUBDIR
@@ -187,7 +186,7 @@ def test_recipe_dataset_kwargs_instantiate_the_real_gsm8k_config():
     """The kwargs must fit the trusted GSM8K config exactly (offline check)."""
 
     dataset_kwargs = _config().environment.dataset_kwargs
-    cfg = GSM8KDataset.Config(**dataset_kwargs)
+    cfg = GSM8KDatasetConfig(**dataset_kwargs)
 
     assert cfg.split == "train"
     assert cfg.seed == 0

@@ -6,7 +6,6 @@
 
 """Native Inkling 2 shared-depth Mini decoder configurations."""
 
-from dataclasses import dataclass
 from functools import partial
 
 from torch import nn
@@ -33,11 +32,14 @@ from torchtitan.models.common.moe.sharding import (
 )
 from torchtitan.models.common.moe.token_dispatcher import AllToAllTokenDispatcher
 
+from titaninfra.config._inkling2 import MODEL_FLAVORS as MODEL_FLAVORS
+from titaninfra.config._inkling2 import _Shape
+from titaninfra.config._moe_balance import get_moe_balance
+
 from .attention import Inkling2Attention
 from .model import (
     Inkling2Block,
     Inkling2LMHead,
-    Inkling2Loop,
     Inkling2MessageGate,
     Inkling2Mini,
     Inkling2RMSNorm,
@@ -45,63 +47,6 @@ from .model import (
 from .moe import Inkling2RouterGate
 from .sharding import validate_parallelism
 from .vision_encoder import vision_config
-
-
-@dataclass(kw_only=True, frozen=True)
-class _Shape:
-    dim: int
-    num_layers: int
-    num_heads: int
-    num_experts: int
-    expert_hidden_dim: int
-    num_kv_heads: int = 8
-    head_dim: int = 128
-    d_rel: int = 16
-    rel_extent: int = 1024
-    sliding_window: int = 1024
-    full_attention_every: int = 6
-    log_scaling_n_floor: int = 8192
-    block_size: int = 6
-    top_k: int = 8
-    vocab_size: int = 201024
-    output_vocab_size: int = 200058
-    loop: Inkling2Loop
-    message_gate_rank: int
-    reference_revision: str | None = None
-
-
-_DEBUG = _Shape(
-    dim=64,
-    num_layers=8,
-    loop=Inkling2Loop(start=2, end=6, passes=3),
-    message_gate_rank=4,
-    num_heads=4,
-    num_kv_heads=2,
-    head_dim=16,
-    d_rel=4,
-    rel_extent=8,
-    sliding_window=4,
-    full_attention_every=2,
-    block_size=2,
-    num_experts=4,
-    expert_hidden_dim=32,
-    top_k=2,
-    vocab_size=2020,
-    output_vocab_size=2020,
-)
-MODEL_FLAVORS = {
-    "Mini": _Shape(
-        dim=2304,
-        num_layers=24,
-        num_heads=24,
-        num_experts=128,
-        expert_hidden_dim=1152,
-        loop=Inkling2Loop(start=6, end=18, passes=3),
-        message_gate_rank=64,
-        reference_revision="5703cc202c340ac1bfcaa761345d5fd4cfc1d21c",
-    ),
-    "debugmodel": _DEBUG,
-}
 
 _NORMAL = partial(nn.init.normal_, std=0.02)
 _CONV_KERNEL = 4
@@ -171,7 +116,7 @@ def _moe(shape: _Shape, *, enable_ep: bool) -> MoE.Config:
     expert_layout = routed_expert_linear_sharding_config(enable_ep=enable_ep)
     return MoE.Config(
         num_experts=shape.num_experts,
-        load_balance_coeff=1e-3,
+        load_balance_coeff=get_moe_balance("inkling2_loop").bias_gamma,
         router=TokenChoiceTopKRouter.Config(
             num_experts=shape.num_experts,
             gate=Inkling2RouterGate.Config(

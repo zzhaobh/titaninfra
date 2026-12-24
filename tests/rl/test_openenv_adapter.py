@@ -4,8 +4,8 @@ from contextlib import asynccontextmanager
 import pytest
 from aiohttp import web
 
-from titaninfra.rl.config import MessageEnvironmentConfig
-from titaninfra.rl.environments import MessageRolloutConfig, run_message_rollout
+from titaninfra.config import MessageEnvironmentConfig, MessageRolloutConfig
+from titaninfra.rl.environments import run_message_rollout
 from titaninfra.rl.environments.openenv_adapter import OpenEnvMessageEnv, make_openenv
 from titaninfra.rl.types import Completion, RolloutStatus, Sample
 

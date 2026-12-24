@@ -5,8 +5,7 @@ from examples.rl.kimi_math import make_kimi_math_config
 from examples.rl.kimi_math16 import make_kimi_math16_config, make_kimi_math16_convergence_config
 from examples.rl.kimi_openmath16 import make_kimi_openmath16_config
 from examples.rl.kimi_tool_math import make_kimi_tool_math_config
-from titaninfra.rl.algorithms.grpo import GRPOConfig
-from titaninfra.rl.config import EvaluationConfig, RLConfig
+from titaninfra.config import EvaluationConfig, GRPOConfig, RLConfig
 
 
 @pytest.mark.parametrize(
@@ -19,6 +18,29 @@ def test_kimi_moe_replay_default_and_opt_out(factory, tmp_path):
     assert config.algorithm.expert_replay.enabled is True
     assert config.generator.enable_prefix_caching is True
     assert factory(**kwargs, expert_replay=False).algorithm.expert_replay.enabled is False
+
+
+def test_rl_rejects_a_schedule_owned_by_the_ordinary_trainer(tmp_path):
+    config = make_kimi_math_config(dump_folder=str(tmp_path), ckpt_subdir="checkpoints")
+    with pytest.raises(pydantic.ValidationError, match="train.moe_bias_schedule=None"):
+        config.model_copy(update={"train": {"moe_bias_schedule": {"calibration_steps": 3}}})
+    assert config.train.moe_bias_schedule is None
+
+
+def test_rl_rechecks_master_precision_when_either_side_changes(tmp_path):
+    base = make_kimi_math_config(dump_folder=str(tmp_path), ckpt_subdir="checkpoints")
+    mixed = base.model_copy(update={"train": {"optimizer": {"state_dtype": "bf16"}}})
+    assert mixed.train.optimizer.state_dtype == "bf16" and mixed.model.param_dtype == "fp32"
+    with pytest.warns(UserWarning, match="param_dtype"):
+        low = base.model_copy(update={"model": {"param_dtype": "bf16"}})
+    match = r"optimizer\.state_dtype='bf16'.*ModelConfig.param_dtype='fp32'"
+    with pytest.raises(pydantic.ValidationError, match=match):
+        low.model_copy(update={"train": mixed.train})
+    with pytest.raises(pydantic.ValidationError, match=match):
+        mixed.model_copy(update={"model": low.model})
+    with pytest.raises(pydantic.ValidationError, match=match):
+        RLConfig.model_validate({**mixed.model_dump(), "model": low.model.model_dump()})
+    assert base.train.optimizer.state_dtype == "fp32" and base.model.param_dtype == "fp32"
 
 
 def test_rl_config_rejects_structured_outputs():
@@ -51,7 +73,7 @@ def _config(**overrides):
 
 
 def test_sparse_weight_backend():
-    from titaninfra.rl.config import VLLMWeightConfig
+    from titaninfra.config import VLLMWeightConfig
 
     assert VLLMWeightConfig().backend == "nccl"
     assert VLLMWeightConfig(backend="sparse_nccl").sparse_cpu_offload is True

@@ -17,8 +17,8 @@ from titaninfra.utils.resume import CheckpointSetup
 @pytest.mark.parametrize(
     "options",
     [
-        dict(optimizer_name="DistMuon"),
-        dict(optimizer_name="Adam"),
+        dict(optimizer={"name": "DistMuon"}),
+        dict(optimizer={"name": "Adam"}),
         dict(async_checkpoint="async"),
         dict(exclude_from_loading=["optimizer"]),
     ],
@@ -628,6 +628,7 @@ def test_cp_header_save(tmp_path, monkeypatch, world):
     path = full(tmp_path)
     _, info = ck.header(path)
     tx = object.__new__(ck.Transaction)
+    tx.selection = ck.Selection()
     tx.group = NS(size=world, agree=lambda f: f(), leader=lambda f: f(), collect=lambda f: [f() for _ in range(world)])
     tx.trainer = NS(dataloader=NS(dp_size=2, auto=False), events=NS(name=path / "steps.jsonl"))
     tx.schedule = tx.prefix = None
@@ -645,6 +646,7 @@ def test_cp_header_save(tmp_path, monkeypatch, world):
         tx.save(1)
     saved = pickle.loads(tx.snapshot)
     assert saved["dp"] == 2
+    assert "writer" not in saved
     assert ("world_size" in saved) == (world != 2)
     assert saved.get("world_size", 2) == world
     ck.validate_rng(saved["streams"], world, saved["cuda"])
@@ -984,7 +986,7 @@ def test_plateau_resume(tmp_path, monkeypatch):
             output=NS(identity=NS(run_id="run")),
             config=NS(training=NS(steps=100), optim=NS(lr_scheduler=cfg)),
         )
-        return ck.Transaction(trainer, selection, recipe(steps=100, decay_ratio=ratio)), cfg
+        return ck.Transaction(trainer, selection, recipe(steps=100, scheduler={"decay_ratio": ratio})), cfg
 
     def rates(cfg):
         opt = torch.optim.AdamW([torch.nn.Parameter(torch.ones(1))], lr=torch.tensor(1e-4, dtype=torch.float64))
@@ -1153,6 +1155,10 @@ def test_chunk_schedule_disk(tmp_path, saved, requested):
     _schedule_disk(tmp_path, saved, requested)
 
 
+def test_logs_only_resume_replays_unsaved_grain_step(tmp_path):
+    _schedule_disk(tmp_path, None, None, logs_only_resume=True)
+
+
 @pytest.mark.parametrize("case", ["restore", "recipe", "exp_avg", "exp_avg_sq"])
 def test_bf16_moments_disk(tmp_path, case):
     _schedule_disk(tmp_path, 8, 8, bias=True, moments=case)
@@ -1181,7 +1187,7 @@ def test_cycle_disk(tmp_path, causal):
     from dataclasses import replace
 
     from tests.test_grain_loader import Text, config
-    from titaninfra.config.data import StreamConfig
+    from titaninfra.config import StreamConfig
     from titaninfra.data.grain_records import convert
 
     streams, converted = [], []
@@ -1213,6 +1219,154 @@ def test_cycle_disk(tmp_path, causal):
     _schedule_disk(tmp_path, None, None, finite=cfg, resume_cfg=replace(cfg, streams=converted))
 
 
+@pytest.mark.parametrize("handoff", ["generation", "manual", "external", "external_elastic"])
+def test_grain_writer_handoff_disk(tmp_path, handoff):
+    from dataclasses import asdict, replace
+
+    from titaninfra.checkpointing._generation import WriterGeneration
+    from titaninfra.engine.grain import update
+
+    first = WriterGeneration("a" * 64, "b" * 64, 0, "c" * 64, 2)
+    manual = WriterGeneration("d" * 64, "e" * 64, 0, "f" * 64, 2)
+    folder = tmp_path / "checkpoints"
+    parent = folder / "step-1"
+    target = folder / "step-2"
+
+    def advance(trainer):
+        batches = []
+
+        def step(t, it, u, metrics):
+            states = t.engine.checkpointer.states
+            model, opt = states["model"], states["optimizer"]
+            opt.zero_grad()
+            count = 0
+            for _ in range(u.gas):
+                batch = next(it)
+                valid = batch.labels >= 0
+                x = batch.input[valid].float().reshape(-1, 1) / 256
+                y = batch.labels[valid].float().reshape(-1, 1) / 256
+                prediction = sum(layer(x) for layer in model.values())
+                loss = (prediction - y).square().sum() / u.global_loss_tokens
+                assert torch.isfinite(loss)
+                loss.backward()
+                count += y.numel()
+                batches.append((u, batch.input.tolist(), batch.labels.tolist(), loss.item()))
+            assert count == u.global_loss_tokens > 0
+            opt.step()
+            states["lr_scheduler"].step()
+            t.engine.num_completed_steps += 1
+
+        update(trainer, step, iter(trainer.dataloader))
+        return batches
+
+    def exercise(stack, start, restore, files):
+        original, choice, train = start(stack, None, 1)
+        reference = original.engine.checkpointer.states
+        with torch.no_grad():
+            for param in reference["model"].parameters():
+                param.zero_()
+        original.transaction = ck.Transaction(original, replace(choice, writer=first), train)
+        advance(original)
+        assert original.transaction.save(1)
+        receipt = ck.verify(parent, full=True)
+        info = ck.header(parent)[1]
+        assert info["writer"] == asdict(first)
+        weights = [p.detach().clone() for p in reference["model"].parameters()]
+        expected = advance(original)
+        assert all(not torch.equal(a, b) for a, b in zip(weights, reference["model"].parameters(), strict=True))
+
+        external = handoff.startswith("external")
+        destination = tmp_path / "new" if external else None
+        output = destination / "checkpoints" if external else folder
+
+        def resume(attempt, writer, approval=None, *, read_only=False):
+            owner, selected, config = start(stack, None, attempt, read_only=read_only, destination=destination)
+            assert selected.path == parent and selected.receipt == receipt
+            if external:
+                assert not selected.folder and selected.source is None and not selected.model_only
+                assert selected.setup(setup(destination)) == setup(destination, parent)
+            restore(owner, replace(selected, writer=writer, approved_receipt=approval), config)
+            assert owner.dataloader.index == owner.engine.num_completed_steps == 1
+            assert ck.peek(owner) == info["next"]
+            return owner
+
+        before = files()
+        if external:
+            writer = manual if handoff == "external_elastic" else None
+            interrupted = resume(2, writer)
+            assert ck.latest(output) is None and files() == before
+            if writer is not None:
+                with pytest.raises(ValueError, match="unadmitted Grain writer"):
+                    resume(3, None)
+                writer = replace(writer, generation=1, epoch="1" * 64)
+            successor = resume(4, writer)
+            if writer is not None:
+                assert advance(interrupted) == expected
+                with pytest.raises(ValueError, match="Grain writer"):
+                    interrupted.transaction.save(2, last_step=True)
+            assert ck.latest(output) is None and files() == before
+        elif handoff == "manual":
+            for attempt, approval in enumerate((None, "0" * 64), 2):
+                with pytest.raises(ValueError, match="exact parent receipt"):
+                    resume(attempt, manual, approval)
+                assert files() == before
+            # A previously selected parent with a still-matching READY can fail its shard check.
+            failed, selected, config = start(stack, None, 4)
+            assert selected.path == parent and selected.receipt == receipt
+            shard = next(parent.glob("*.distcp"))
+            raw = shard.read_bytes()
+            try:
+                shard.write_bytes(bytes([raw[0] ^ 1]) + raw[1:])
+                assert ck.verify(parent) == receipt
+                with pytest.raises(ValueError, match="inconsistent Grain FULL"):
+                    ck.Transaction(failed, replace(selected, writer=manual, approved_receipt=receipt), config)
+            finally:
+                shard.write_bytes(raw)
+            assert files() == before
+            writer = manual
+            successor = resume(5, writer, receipt)
+        else:
+            # Even explicit approval must not displace the live writer on a read-only restore.
+            reader = resume(2, manual, receipt, read_only=True)
+            assert advance(reader) == expected
+            assert reader.transaction.save(2, last_step=True) is False
+            assert files() == before
+            writer = replace(first, generation=1, epoch="1" * 64)
+            successor = resume(3, writer)
+            # The approved parent names the first writer, never its uncommitted successor.
+            claimed = files()
+            with pytest.raises(ValueError, match="exact approved parent"):
+                resume(4, manual, receipt)
+            assert files() == claimed
+
+        # A destination writer can only fence another writer in the same directory.
+        assert ck.latest(folder) == parent and ck.verify(parent, full=True) == receipt
+        if not external:
+            with pytest.raises(ValueError, match="Grain writer"):
+                original.transaction.save(2, last_step=True)
+        assert not target.exists() and ck.latest(folder) == parent
+        assert ck.verify(parent, full=True) == receipt
+        assert advance(successor) == expected
+        actual = successor.engine.checkpointer.states
+        assert successor.dataloader.state_dict() == original.dataloader.state_dict()
+        assert actual["lr_scheduler"].state_dict() == reference["lr_scheduler"].state_dict()
+        for key in ("model", "optimizer"):
+            torch.testing.assert_close(actual[key].state_dict(), reference[key].state_dict(), atol=0, rtol=0)
+        assert successor.transaction.save(2, last_step=True)
+        committed = output / "step-2"
+        assert ck.latest(committed.parent) == committed and ck.verify(committed, full=True) != receipt
+        if external:
+            assert files() == before
+            selected = ck.select(train.model_copy(update={"resume_from": str(folder)}), setup(destination))
+            assert selected.folder and selected.path == committed
+        final = ck.header(committed)[1]
+        assert final.get("writer") == (asdict(writer) if writer else None)
+        assert final["parent"] == receipt and final["ancestors"] == (receipt,)
+        assert final["boundaries"] == {receipt: 1}
+
+    _schedule_disk(tmp_path, None, None, exercise=exercise)
+
+
 def _schedule_disk(
     tmp_path,
     saved,
@@ -1227,6 +1381,8 @@ def _schedule_disk(
     corruption=None,
     finite=None,
     resume_cfg=None,
+    logs_only_resume=False,
+    exercise=None,
 ):
     from contextlib import ExitStack
 
@@ -1251,7 +1407,7 @@ def _schedule_disk(
     size = 64 if finite is not None else 896
     options = StateDictOptions(flatten_optimizer_state_dict=True)
 
-    def start(stack, chunks, attempt, cfg=cfg):
+    def start(stack, chunks, attempt, cfg=cfg, *, read_only=False, destination=None):
         train = recipe(
             steps=2,
             seq_len=size,
@@ -1260,8 +1416,18 @@ def _schedule_disk(
             loss_num_chunks=chunks or 1,
         )
         if moments and not (attempt == 2 and moments == "recipe"):
-            train = train.model_copy(update={"optimizer_state_dtype": "bf16"})
-        selection = ck.select(train, setup(tmp_path))
+            train = train.model_copy(update={"optimizer": {"state_dtype": "bf16"}})
+        checkpoint_setup = setup(tmp_path)
+        if destination is not None:
+            train = train.model_copy(update={"resume_from": str(folder), "dump_folder": str(destination)})
+            checkpoint_setup = setup(destination)
+        if read_only or (logs_only_resume and attempt > 1):
+            from titaninfra.utils.resume import read_only_checkpoint_root
+
+            train = train.model_copy(update={"logging": {"save_weights": False}, "resume_from": str(folder)})
+            source_root = read_only_checkpoint_root(train.resume_from)
+            checkpoint_setup = CheckpointSetup(source_root, str(tmp_path / f"restart-{attempt}"), None, False)
+        selection = ck.select(train, checkpoint_setup)
         dl = cfg.build(
             dp_world_size=1,
             dp_rank=0,
@@ -1291,7 +1457,7 @@ def _schedule_disk(
             layer.load_balance_coeff = 0.002 if attempt == 2 and fault == "gamma" else 0.001
             layer.freeze_expert_bias = attempt == 2 and fault == "hard"
             if attempt == 2 and fault == "freeze":
-                from titaninfra.config.train import MoEBiasSchedule
+                from titaninfra.config import MoEBiasSchedule
 
                 train = train.model_copy(update={"moe_bias_schedule": MoEBiasSchedule(freeze_after=1)})
             layer.register_buffer(
@@ -1310,7 +1476,7 @@ def _schedule_disk(
             (opt,) = container.optimizers
         else:
             container = None
-            opt = torch.optim.AdamW(model.parameters(), lr=train.lr)
+            opt = torch.optim.AdamW(model.parameters(), lr=train.optimizer.lr)
         schedule = LR.Config(decay_type="cosine", warmup_steps=1, min_lr_factor=0.1)
         lr = LR(schedule, optimizers=[opt], training_steps=2)
 
@@ -1360,7 +1526,8 @@ def _schedule_disk(
             target["grain"].load_state_dict(data["grain"])
 
         manager = NS(
-            folder=folder,
+            folder=Path(checkpoint_setup.dump_folder) / checkpoint_setup.ckpt_subdir,
+            load_only=not train.logging.save_weights,
             states=dict(
                 model=model,
                 optimizer=container if container is not None else opt,
@@ -1372,6 +1539,24 @@ def _schedule_disk(
             _should_save=lambda *_: True,
             _flattened_model_states_sd=states,
         )
+        if destination is not None:
+            # Exercise TorchTitan's real folder-vs-initial selection and state
+            # filtering. The small CPU fixture supplies the DCP reader above.
+            from torchtitan.components.checkpointer import CheckpointManager
+            from torchtitan.components.checkpointer.base import FilesystemCheckpointStorage
+
+            initial = selection.setup(checkpoint_setup)
+            checkpoint = object.__new__(CheckpointManager)
+            vars(checkpoint).update(vars(manager))
+            checkpoint.folder = str(manager.folder)
+            checkpoint._storage = FilesystemCheckpointStorage()
+            checkpoint.initial_load_path = initial.initial_load_path
+            checkpoint.initial_load_in_hf = initial.initial_load_in_hf
+            checkpoint.initial_load_model_only = selection.model_only
+            checkpoint.initial_load_in_hf_quantized = False
+            checkpoint._fresh_start_model_view = None
+            checkpoint.exclude_from_loading = []
+            manager = checkpoint
         engine = NS(model_parts=[model], optim=NS(lr_schedulers=lr), num_completed_steps=0, checkpointer=manager)
         trainer = NS(
             engine=engine,
@@ -1389,7 +1574,7 @@ def _schedule_disk(
         def step(t, it, u, metrics):
             for _ in range(u.gas):
                 batch = next(it)
-                if resume_cfg is not None:
+                if resume_cfg is not None or logs_only_resume:
                     batches.append((u, batch.input.tolist(), batch.labels.tolist()))
             manager = t.engine.checkpointer
             opt = manager.states["optimizer"]
@@ -1412,7 +1597,19 @@ def _schedule_disk(
     def files():
         return {f.relative_to(folder): ck.checksum(f) for f in folder.rglob("*") if f.is_file()}
 
+    def restore(owner, selection, config):
+        owner.transaction = transaction = ck.Transaction(owner, selection, config)
+        manager = owner.engine.checkpointer
+        if hasattr(manager, "load"):
+            transaction.validate(transaction.load(manager.load))
+        else:
+            transaction.read(manager.states, selection.path, from_hf=False)
+            transaction.validate(True)
+        return transaction
+
     with ExitStack() as stack:
+        if exercise is not None:
+            return exercise(stack, start, restore, files)
         trainer, choice, train = start(stack, saved, 1)
         trainer.transaction = ck.Transaction(trainer, choice, train)
         if text_only:
@@ -1473,6 +1670,7 @@ def _schedule_disk(
             check_native(trainer, 1)
         path = folder / "step-1"
         before = files()
+        published = {path, folder / ".grain-commit.lock"}
         assert (path / "READY").is_file()
         if finite is not None and resume_cfg is None:
             middle, _ = ck.header(path)
@@ -1507,9 +1705,7 @@ def _schedule_disk(
                 ck.Transaction(restored, choice, train)
             assert dl.index == restored.engine.num_completed_steps == 0 and dl.state_dict() == initial
         else:
-            restored.transaction = tx = ck.Transaction(restored, choice, train)
-            tx.read(restored.engine.checkpointer.states, path, from_hf=False)
-            tx.validate(True)
+            tx = restore(restored, choice, train)
             if text_only == "stateful":
                 check_native(restored, 1)
             if inkling:
@@ -1547,7 +1743,27 @@ def _schedule_disk(
                         rtol=0,
                     )
                 assert dl.index == 2 and dl.state_dict() == trainer.dataloader.state_dict()
-        assert files() == before and list(folder.iterdir()) == [path]
+        assert files() == before and set(folder.iterdir()) == published
+        if logs_only_resume:
+            assert restored.engine.num_completed_steps == dl.index == 2
+            assert tx.save(2, last_step=True) is False
+            assert files() == before and set(folder.iterdir()) == published
+            # A fresh process can only recover step 1. Repeat the same unsaved
+            # update and compare both attempts with uninterrupted training.
+            restarted, choice, train = start(stack, requested, 3)
+            assert choice.path == path and choice.source is None
+            restore(restarted, choice, train)
+            assert restarted.engine.num_completed_steps == restarted.dataloader.index == 1
+            assert advance(restarted) == expected_batch
+            reference = trainer.engine.checkpointer.states
+            for owner in (restored, restarted):
+                states = owner.engine.checkpointer.states
+                assert owner.dataloader.state_dict() == trainer.dataloader.state_dict()
+                assert states["lr_scheduler"].state_dict() == reference["lr_scheduler"].state_dict()
+                assert states["lr_scheduler"].get_metrics() == reference["lr_scheduler"].get_metrics()
+                for key in ("model", "optimizer"):
+                    torch.testing.assert_close(states[key].state_dict(), reference[key].state_dict(), atol=0, rtol=0)
+            assert files() == before and set(folder.iterdir()) == published
         if finite is not None:
             assert tx.save(2)
             end = folder / "step-2"
@@ -1564,9 +1780,7 @@ def _schedule_disk(
                 assert final["terminal"]["totals"]["selected"] == final["terminal"]["totals"]["trained"]
             last, choice, train = start(stack, requested, 3)
             assert choice.path == end
-            last.transaction = terminal = ck.Transaction(last, choice, train)
-            terminal.read(last.engine.checkpointer.states, end, from_hf=False)
-            terminal.validate(True)
+            restore(last, choice, train)
             assert last.dataloader.state_dict() == dl.state_dict() and last.dataloader.prepare_step() is None
         if text_only == "stateful":
             check_native(restored, 2)
@@ -1576,7 +1790,7 @@ def _schedule_disk(
 
 
 def test_effective_bias_schedule():
-    from titaninfra.config.train import MoEBiasSchedule
+    from titaninfra.config import MoEBiasSchedule
     from titaninfra.models import inkling2_loop
     from titaninfra.models.moe_balance import resolve_balance
 
@@ -1588,7 +1802,10 @@ def test_effective_bias_schedule():
     def resolve(coeff=None, frozen=False, calibration=2, multiplier=3, freeze=None):
         layer.freeze_expert_bias = frozen
         layer.load_balance_coeff = resolve_balance("inkling2_loop", NS(moe_load_balance_coeff=coeff)).bias_gamma
-        opts = MoEBiasSchedule(calibration_steps=calibration, calibration_multiplier=multiplier, freeze_after=freeze)
+        # Historical checkpoint metadata can carry a multiplier even when
+        # calibration was disabled. New recipes reject that ineffective value.
+        schedule = MoEBiasSchedule if calibration else NS
+        opts = schedule(calibration_steps=calibration, calibration_multiplier=multiplier, freeze_after=freeze)
         return ck._bias_schedule(model, NS(moe_bias_schedule=opts), 10)
 
     assert resolve() == resolve(0.001)

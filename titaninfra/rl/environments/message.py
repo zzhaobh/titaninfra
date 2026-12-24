@@ -24,16 +24,13 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
-
-from titaninfra.config.message_mask import MessageMaskConfig
+import titaninfra.config.agent as agent_config
+import titaninfra.config.environment as env_config
 from titaninfra.data.schema import ActionBlock, HistoryPolicy, ToolResultBlock, ToolUseBlock
 from titaninfra.data.sft.history import Summarizer, require_history, summary_style
 from titaninfra.monitoring.resources import observe_event, observed, phase
 from titaninfra.rl.agent.compaction import compact
-from titaninfra.rl.agent.config import CompactionConfig as BaseCompactionConfig
-from titaninfra.rl.agent.config import PartialRolloutConfig
-from titaninfra.rl.agent.policy_compactor import CompactionConfig, compact_with_policy
+from titaninfra.rl.agent.policy_compactor import compact_with_policy
 from titaninfra.rl.agent.trajectory import require_current_turn, validate_completion_versions, version_counts
 from titaninfra.rl.environments.function import (
     _coerce_reward,
@@ -43,7 +40,6 @@ from titaninfra.rl.environments.function import (
     _status_for_completion,
 )
 from titaninfra.rl.errors import RolloutPolicyError
-from titaninfra.rl.repetition import RepetitionDetectionConfig
 from titaninfra.rl.types import (
     BridgeAction,
     Completion,
@@ -60,7 +56,6 @@ __all__ = [
     "EnvStep",
     "LocalToolEnv",
     "MessageEnv",
-    "MessageRolloutConfig",
     "ToolCallError",
     "run_message_rollout",
 ]
@@ -122,35 +117,6 @@ class MessageEnv(Protocol):
     async def step(self, assistant_message: Message) -> EnvStep: ...
 
     async def close(self) -> None: ...
-
-
-class MessageRolloutConfig(BaseModel):
-    """Infrastructure budgets for the bounded multi-turn message environment.
-
-    ``max_turns`` is a strict integer in ``[1, 8]`` (default 2): pydantic's
-    lax int coercion would silently accept ``True``/``1.0``/``"3"``, so only
-    actual integers inside the bound are admitted.
-    """
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    repetition_detection: RepetitionDetectionConfig | None = Field(default=None, exclude_if=lambda value: value is None)
-    message_mask: MessageMaskConfig | None = None
-    require_session_score: bool = False
-    max_turns: int = Field(default=2, strict=True, ge=1, le=8)
-    timeout_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
-    max_context_tokens: int | None = Field(default=None, ge=1, strict=True)
-    compaction: CompactionConfig | BaseCompactionConfig | None = None
-    partial_rollout: PartialRolloutConfig = PartialRolloutConfig()
-    turn_ledger: str | None = Field(default=None, min_length=1)
-
-    @model_validator(mode="after")
-    def _validate_budget(self) -> MessageRolloutConfig:
-        if self.message_mask and (self.turn_ledger or self.compaction):
-            raise ValueError("message_mask requires a complete episode without ledger replay or compaction")
-        if self.compaction is not None:
-            self.compaction.check_budget(self.max_turns, self.max_context_tokens)
-        return self
 
 
 class LocalToolEnv:
@@ -310,7 +276,7 @@ class LocalToolEnv:
 class MessageRollout(Rollout):
     """Carry explicit version admission across the rollout-to-trainer boundary."""
 
-    partial_rollout: PartialRolloutConfig = PartialRolloutConfig()
+    partial_rollout: agent_config.PartialRolloutConfig = agent_config.PartialRolloutConfig()
 
 
 def _has_image_blocks(messages: Sequence[Mapping[str, Any]]) -> bool:
@@ -350,7 +316,7 @@ async def run_message_rollout(
     reward_fn: RewardFn | None = None,
     request_id_prefix: str,
     policy_version: int,
-    config: MessageRolloutConfig,
+    config: env_config.MessageRolloutConfig,
     prompt_token_ids: tuple[int, ...] | None = None,
     images: tuple = (),
     summarize: Summarizer | None = None,
@@ -445,7 +411,7 @@ async def run_message_rollout(
         epoch = 0
         salt = None
         budget = config.compaction
-        policy = budget.policy if isinstance(budget, CompactionConfig) and budget.policy.enabled else None
+        policy = budget.policy if isinstance(budget, agent_config.CompactionConfig) and budget.policy.enabled else None
         if policy and summarize is not None:
             raise ValueError("policy compaction conflicts with a supplied summarizer")
         if summarize is not None and budget is None:

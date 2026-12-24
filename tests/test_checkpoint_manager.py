@@ -138,7 +138,16 @@ def test_enabled_waits_delegate_and_backend_methods_are_inherited(manager_type):
         with patch.object(CheckpointManager, name) as wait:
             getattr(manager, name)()
             wait.assert_called_once_with()
-    for name in ("_save", "_load_checkpoint", "dcp_save", "_close",
+    # Ordinary snapshots and weight-only loads keep the upstream reader.
+    for tag, model_only in ((None, False), ("changed", True)):
+        manager._execution_tag = tag
+        manager.states = {"model": object(), "train_state": object()}
+        manager.exclude_from_loading = []
+        states = manager._states_to_load(model_only)
+        with patch.object(CheckpointManager, "_load_checkpoint") as load:
+            manager._load_checkpoint(states, "selected", from_hf=False, from_quantized=False)
+            load.assert_called_once_with(states, "selected", from_hf=False, from_quantized=False)
+    for name in ("_save", "dcp_save", "_close",
                  "_wait_for_saving",
                  "_maybe_wait_for_staging", "_purge_stale_checkpoints"):
         assert getattr(manager_type, name) is getattr(CheckpointManager, name)

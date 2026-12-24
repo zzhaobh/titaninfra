@@ -33,7 +33,7 @@ class TestModelConfig:
 
     def test_invalid_name_no_slash(self):
         """Verify invalid name no slash."""
-        with pytest.raises(ValidationError, match="格式"):
+        with pytest.raises(ValidationError, match="family/flavor"):
             make_test_model_config(name="qwen3-8B")
 
     def test_invalid_name_empty_family(self):
@@ -111,7 +111,7 @@ class TestNoDefaultRequiredFields:
     )
     def test_model_missing_a_field_raises(self, missing):
         """Verify model missing a field raises."""
-        from titaninfra.config.model import ModelConfig
+        from titaninfra.config import ModelConfig
 
         kwargs = {
             "name": "qwen3/8B",
@@ -128,7 +128,7 @@ class TestNoDefaultRequiredFields:
 
     def test_model_bare_name_raises(self):
         """Verify model bare name raises."""
-        from titaninfra.config.model import ModelConfig
+        from titaninfra.config import ModelConfig
 
         with pytest.raises(ValidationError):
             ModelConfig(name="qwen3/8B")
@@ -136,81 +136,60 @@ class TestNoDefaultRequiredFields:
     @pytest.mark.parametrize(
         "missing",
         [
-            "local_batch_size", "global_batch_size", "seq_len", "optimizer_name",
-            "lr", "beta1", "beta2", "eps", "weight_decay", "optimizer_state_dtype",
-            "min_lr_ratio", "lr_decay_type", "max_grad_norm",
+            "local_batch_size", "global_batch_size", "seq_len", "optimizer", "scheduler", "max_grad_norm",
+            "optimizer.name", "optimizer.lr", "optimizer.beta1", "optimizer.beta2", "optimizer.eps",
+            "optimizer.weight_decay", "optimizer.state_dtype", "scheduler.min_lr_ratio", "scheduler.name",
         ],
     )
     def test_train_missing_a_field_raises(self, missing):
-        """Verify train missing a field raises."""
-        from titaninfra.config.train import TrainConfig
+        """Require every scalar, nested component and discriminator in dictionary inputs."""
+        from titaninfra.config import TrainConfig
 
-        kwargs = {
-            "local_batch_size": 1,
-            "global_batch_size": -1,
-            "seq_len": 4096,
-            "optimizer_name": "AdamW",
-            "lr": 1e-4,
-            "beta1": 0.9,
-            "beta2": 0.95,
-            "eps": 1e-8,
-            "weight_decay": 0.1,
-            "optimizer_state_dtype": "fp32",
-            "min_lr_ratio": 0.1,
-            "lr_decay_type": "cosine",
-            "max_grad_norm": 1.0,
-            "warmup_steps": 200,
-        }
-        kwargs.pop(missing)
-        with pytest.raises(ValidationError, match=missing):
+        kwargs = make_test_train_config().model_dump(exclude_unset=True)
+        parent, _, field = missing.rpartition(".")
+        owner = kwargs[parent] if parent else kwargs
+        del owner[field]
+        with pytest.raises(ValidationError):
             TrainConfig(**kwargs)
 
     def test_train_bare_raises(self):
         """Verify train bare raises."""
-        from titaninfra.config.train import TrainConfig
+        from titaninfra.config import TrainConfig
 
         with pytest.raises(ValidationError):
             TrainConfig()
 
     def test_warmup_must_be_explicit(self):
         """Verify warmup must be explicit."""
-        from titaninfra.config.train import TrainConfig
+        from titaninfra.config import TrainConfig
 
-        base = {
-            "local_batch_size": 1, "global_batch_size": -1, "seq_len": 4096,
-            "optimizer_name": "AdamW", "lr": 1e-4, "beta1": 0.9, "beta2": 0.95,
-            "eps": 1e-8, "weight_decay": 0.1, "optimizer_state_dtype": "fp32",
-            "min_lr_ratio": 0.1, "lr_decay_type": "cosine", "max_grad_norm": 1.0,
-        }
+        base = make_test_train_config().model_dump(exclude_unset=True)
+        schedule = base.pop("scheduler")
+        del schedule["warmup_steps"]
         with pytest.raises(ValidationError, match="warmup"):
-            TrainConfig(**base)
-        assert TrainConfig(**base, warmup_steps=100).warmup_steps == 100
-        assert TrainConfig(**base, warmup_ratio=0.05).warmup_ratio == 0.05
+            TrainConfig(**base, scheduler=schedule)
+        assert TrainConfig(**base, scheduler={**schedule, "warmup_steps": 100}).scheduler.warmup_steps == 100
+        assert TrainConfig(**base, scheduler={**schedule, "warmup_ratio": 0.05}).scheduler.warmup_ratio == 0.05
 
     def test_muon_requires_all_muon_fields(self):
         """Verify muon requires all muon fields."""
-        from titaninfra.config.train import TrainConfig
+        from titaninfra.config import TrainConfig
 
-        base = {
-            "local_batch_size": 1, "global_batch_size": -1, "seq_len": 4096,
-            "optimizer_name": "MuonAdamW", "lr": 1e-4, "beta1": 0.9, "beta2": 0.95,
-            "eps": 1e-8, "weight_decay": 0.1, "optimizer_state_dtype": "fp32",
-            "min_lr_ratio": 0.1, "lr_decay_type": "cosine", "max_grad_norm": 1.0,
-            "warmup_steps": 200,
-        }
+        base = make_test_train_config().model_dump(exclude_unset=True)
+        base["optimizer"]["name"] = "MuonAdamW"
         with pytest.raises(ValidationError, match="Muon"):
             TrainConfig(**base)
 
     def test_muon_not_required_for_adamw(self):
         """Verify muon not required for adamw."""
-        c = make_test_train_config(optimizer_name="AdamW", warmup_steps=100)
-        assert c.optimizer_name == "AdamW"
+        c = make_test_train_config(optimizer={"name": "AdamW"}, scheduler={"warmup_steps": 100})
+        assert c.optimizer.name == "AdamW"
 
     def test_factory_muon_fills_fields(self):
         """Verify factory muon fills fields."""
-        c = make_test_train_config(optimizer_name="MuonAdamW", warmup_steps=100)
-        assert c.optimizer_name == "MuonAdamW"
-        assert c.muon_lr == 0.02
+        c = make_test_train_config(optimizer={"name": "MuonAdamW"}, scheduler={"warmup_steps": 100})
+        assert c.optimizer.name == "MuonAdamW"
+        assert c.optimizer.muon_lr == 0.02
 
 
 
@@ -221,21 +200,21 @@ class TestTrainConfig:
         c = make_test_train_config()
         assert c.local_batch_size == 1
         assert c.seq_len == 4096
-        assert c.lr == 1e-4
+        assert c.optimizer.lr == 1e-4
         assert c.steps == 100
-        assert c.warmup_steps == 200
+        assert c.scheduler.warmup_steps == 200
 
     def test_custom_values(self):
         """Verify custom values."""
-        c = make_test_train_config(local_batch_size=8, lr=1e-5, seq_len=8192, steps=5000)
+        c = make_test_train_config(local_batch_size=8, optimizer={"lr": 1e-5}, seq_len=8192, steps=5000)
         assert c.local_batch_size == 8
-        assert c.lr == 1e-5
+        assert c.optimizer.lr == 1e-5
         assert c.seq_len == 8192
 
     def test_invalid_lr(self):
         """Verify invalid lr."""
         with pytest.raises(ValidationError):
-            make_test_train_config(lr=-1e-4)
+            make_test_train_config(optimizer={"lr": -1e-4})
 
     def test_comm_timeout_defaults(self):
         """Verify comm timeout defaults."""
@@ -265,34 +244,38 @@ class TestTrainConfig:
         """Verify train on inputs field removed."""
         from titaninfra.config import TrainConfig
         assert "train_on_inputs" not in TrainConfig.model_fields
-        c = make_test_train_config(train_on_inputs=True)  # extra="ignore"
-        assert not hasattr(c, "train_on_inputs")
+        with pytest.raises(ValidationError, match="train_on_inputs"):
+            make_test_train_config(train_on_inputs=True)
 
     def test_chat_template_field_removed(self):
         """Verify chat template field removed."""
         from titaninfra.config import TrainConfig
         assert "chat_template" not in TrainConfig.model_fields
-        c = make_test_train_config(chat_template="qwen3")
-        assert not hasattr(c, "chat_template")
+        with pytest.raises(ValidationError, match="chat_template"):
+            make_test_train_config(chat_template="qwen3")
 
     def test_new_dataloader_fields_defaults(self):
-        """Verify new dataloader fields defaults."""
+        """Unused error controls must not appear in a fresh recipe."""
         c = make_test_train_config()
-        assert c.skip_corrupted_samples is True
-        assert c.max_consecutive_errors == 10
+        assert "skip_corrupted_samples" not in c.model_dump()
+        assert "max_consecutive_errors" not in c.model_dump()
 
     def test_new_dataloader_fields_custom(self):
-        """Verify new dataloader fields custom."""
-        c = make_test_train_config(skip_corrupted_samples=False, max_consecutive_errors=5)
-        assert c.skip_corrupted_samples is False
-        assert c.max_consecutive_errors == 5
+        """A request to change data error handling cannot silently succeed."""
+        with pytest.raises(ValidationError, match="skip_corrupted_samples"):
+            make_test_train_config(skip_corrupted_samples=False)
+        with pytest.raises(ValidationError, match="max_consecutive_errors"):
+            make_test_train_config(max_consecutive_errors=5)
 
     def test_stream_cache_limit_field(self):
         """Verify stream cache limit field."""
         from titaninfra.config import StreamConfig, TrainConfig
         assert "cache_limit" not in TrainConfig.model_fields
         assert StreamConfig(local="/x", tokenizer_name="qwen3").cache_limit is None
-        assert StreamConfig(local="/x", tokenizer_name="qwen3", cache_limit="10gb").cache_limit == "10gb"
+        remote = StreamConfig(local="/x", remote="s3://bucket/train", tokenizer_name="qwen3", cache_limit="10gb")
+        assert remote.cache_limit == "10gb"
+        with pytest.raises(ValidationError, match="cache_limit.*remote"):
+            StreamConfig(local="/x", tokenizer_name="qwen3", cache_limit="10gb")
 
 
 
@@ -510,18 +493,14 @@ class TestTrainConfigWarnings:
 
 
 
-class TestTrainConfigExtraIgnore:
-    def test_extra_fields_are_ignored(self):
-        """Verify extra fields are ignored."""
-
-        c = make_test_train_config(
-            lr=1e-4,
-            nonexistent_field="should_be_ignored",
-            another_unknown=42,
-        )
-        assert c.lr == 1e-4
-        assert not hasattr(c, "nonexistent_field")
-        assert not hasattr(c, "another_unknown")
+class TestTrainConfigExtraForbid:
+    def test_unknown_fields_report_each_typo(self):
+        with pytest.raises(ValidationError, match="global_batch_szie") as error:
+            make_test_train_config(global_batch_szie=8, another_unknown=42)
+        assert {(item["loc"], item["type"]) for item in error.value.errors()} == {
+            (("global_batch_szie",), "extra_forbidden"),
+            (("another_unknown",), "extra_forbidden"),
+        }
 
 
 
@@ -601,27 +580,37 @@ class TestModelConfigNeedsPacking:
 
 
 
-class TestModelConfigEPWarning:
-    def test_ep_on_dense_model_warns(self):
-        """Verify ep on dense model warns."""
-
-        with pytest.warns(UserWarning, match="不是 MoE 结构"):
+class TestModelConfigParallelism:
+    def test_dense_model_rejects_expert_parallelism(self):
+        with pytest.raises(ValidationError, match=r"ep=8.*MoE.*llama3/70B.*ep=1"):
             make_test_model_config(name="llama3/70B", ep=8)
+        assert make_test_model_config(name="llama3/70B", ep=1).ep == 1
 
-    def test_ep_on_moe_model_no_ep_warning(self):
-        """Verify ep on moe model no ep warning."""
+    @pytest.mark.parametrize("backend", ["deepep", "hybridep"])
+    def test_ep_backend_requires_expert_parallelism(self, backend):
+        name = "kimi_k2_7/Kimi-VL-A3B"
+        with pytest.raises(ValidationError, match=rf"ep_backend='{backend}'.*ep>1.*ep=1"):
+            make_test_model_config(name=name, ep_backend=backend, ep=1)
+        assert make_test_model_config(name=name, ep_backend="standard", ep=1).ep_backend == "standard"
+        assert make_test_model_config(name=name, ep_backend=backend, ep=2).ep_backend == backend
 
-        with warnings.catch_warnings(record=True) as w:
-            warnings.simplefilter("always")
-            make_test_model_config(name="kimi_k2_7/Kimi-VL-A3B", ep=8, attn_backend="flex")
+    def test_standard_moe_communication_is_a_valid_advisory(self):
+        with pytest.warns(UserWarning, match="standard.*NCCL AllToAll"):
+            model = make_test_model_config(name="kimi_k2_7/Kimi-VL-A3B", ep=8)
+        assert (model.ep, model.ep_backend) == (8, "standard")
 
-            ep_warnings = [
-                x for x in w
-                if "不是 MoE 结构" in str(x.message)
-            ]
-            assert len(ep_warnings) == 0
+    @pytest.mark.parametrize("compiled", [False, True])
+    @pytest.mark.parametrize("enabled", [False, True])
+    def test_compilation_cannot_activate_retired_async_tp(self, compiled, enabled):
+        with pytest.raises(ValidationError, match="Remove model.enable_async_tensor_parallel"):
+            make_test_model_config(name="qwen3/8B", tp=2, compile=compiled, enable_async_tensor_parallel=enabled)
 
-
+    @pytest.mark.parametrize("compiled", [False, True])
+    def test_retired_memory_budget_is_not_emulated_by_compilation(self, compiled):
+        with pytest.raises(ValidationError, match="memory_budget.*TorchTitan 0.5.*compile=True.*selective"):
+            make_test_model_config(name="qwen3/8B", compile=compiled, ac_mode="memory_budget")
+        model = make_test_model_config(name="qwen3/8B", compile=compiled, ac_mode="selective")
+        assert model.compile is compiled and model.ac_mode == "selective"
 
 
 class TestTrainConfigNewFields:
@@ -688,52 +677,44 @@ class TestWarmupRatio:
     def test_warmup_ratio_default_none(self):
         """Verify warmup ratio default none."""
         config = make_test_train_config()
-        assert config.warmup_ratio is None
+        assert config.scheduler.warmup_ratio is None
 
     def test_warmup_ratio_accepted(self):
         """Verify warmup ratio accepted."""
-        config = make_test_train_config(warmup_ratio=0.1)
-        assert config.warmup_ratio == 0.1
+        config = make_test_train_config(scheduler={"warmup_ratio": 0.1})
+        assert config.scheduler.warmup_ratio == 0.1
 
     def test_resolve_warmup_steps_with_ratio(self):
         """Verify resolve warmup steps with ratio."""
         from titaninfra.config.train import resolve_warmup_steps
-        config = make_test_train_config(warmup_ratio=0.1, steps=10_000)
+        config = make_test_train_config(scheduler={"warmup_ratio": 0.1}, steps=10_000)
         result = resolve_warmup_steps(config, total_steps=10_000)
         assert result == 1000
 
     def test_resolve_warmup_steps_without_ratio(self):
         """Verify resolve warmup steps without ratio."""
         from titaninfra.config.train import resolve_warmup_steps
-        config = make_test_train_config(warmup_steps=500, steps=10_000)
+        config = make_test_train_config(scheduler={"warmup_steps": 500}, steps=10_000)
         result = resolve_warmup_steps(config, total_steps=10_000)
         assert result == 500
 
-    def test_resolve_warmup_steps_ratio_overrides_steps(self):
-        """Verify resolve warmup steps ratio overrides steps."""
+    def test_zero_warmup_steps_is_explicit(self):
         from titaninfra.config.train import resolve_warmup_steps
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            config = make_test_train_config(warmup_ratio=0.05, warmup_steps=999, steps=10_000)
-        result = resolve_warmup_steps(config, total_steps=10_000)
-        assert result == 500  # 0.05 x 10000 = 500, not 999
+
+        config = make_test_train_config(scheduler={"warmup_steps": 0}, steps=10_000)
+        assert resolve_warmup_steps(config, total_steps=10_000) == 0
 
     def test_resolve_warmup_steps_epoch_mode(self):
         """Verify resolve warmup steps epoch mode."""
         from titaninfra.config.train import resolve_warmup_steps
-        config = make_test_train_config(warmup_ratio=0.1, steps=100_000)
+        config = make_test_train_config(scheduler={"warmup_ratio": 0.1}, steps=100_000)
         result = resolve_warmup_steps(config, total_steps=6000)
         assert result == 600  # 0.1 x 6000
 
-    def test_warmup_ratio_conflict_warns(self):
-        """Verify warmup ratio conflict warns."""
-        with warnings.catch_warnings(record=True) as w:
-            warnings.simplefilter("always")
-            make_test_train_config(warmup_ratio=0.1, warmup_steps=500)
-            warmup_warnings = [
-                x for x in w if "warmup_ratio" in str(x.message) and "warmup_steps" in str(x.message)
-            ]
-            assert len(warmup_warnings) >= 1
+    @pytest.mark.parametrize("steps", [0, 500])
+    def test_warmup_ratio_conflict_rejected(self, steps):
+        with pytest.raises(ValidationError, match=rf"exactly one.*warmup_steps={steps}, warmup_ratio=0\.1"):
+            make_test_train_config(scheduler={"warmup_ratio": 0.1, "warmup_steps": steps})
 
 
 # ============================================================================
@@ -748,7 +729,7 @@ class TestSchedulingCombinationValidation:
 
     @classmethod
     def _stream(cls, **kw):
-        from titaninfra.config.data import StreamConfig
+        from titaninfra.config import StreamConfig
         defaults = {"local": "/tmp/fake_train", "stream_id": f"stream-{next(cls._stream_ids)}"}
         defaults.update(kw)
         return StreamConfig(tokenizer_name="qwen3", **defaults)
@@ -811,7 +792,7 @@ class TestPrecisionConfig:
         m = self._model()
         t = make_test_train_config(steps=10)
         assert m.param_dtype == "fp32"
-        assert t.optimizer_state_dtype == "fp32"
+        assert t.optimizer.state_dtype == "fp32"
 
     def test_dtype_and_param_dtype_decoupled(self):
         m = self._model(dtype="bf16", param_dtype="fp32")
@@ -834,14 +815,14 @@ class TestPrecisionConfig:
         from titaninfra import Trainer
         from titaninfra.config import StreamConfig
         m = self._model(param_dtype="bf16")
-        t = make_test_train_config(steps=10, optimizer_state_dtype="bf16")
+        t = make_test_train_config(steps=10, optimizer={"state_dtype": "bf16"})
         s = [StreamConfig(local="/tmp/x", tokenizer_name="refmoe",
                           data_type="text", proportion=1.0)]
         with pytest.raises(ValueError, match="param_dtype='fp32'"):
             Trainer(model=m, train=t, streams=s)
 
     def test_optimizer_state_dtype_bf16_maps_to_bf16_moments(self):
-        # optimizer_state_dtype=bf16 -> _build_optimizer_config -> catch-all
+        # optimizer.state_dtype=bf16 -> _build_optimizer_config -> catch-all
         # AdamW.Config(fused=True, moment_dtype="bfloat16"). upstream removed the
         # container-level `implementation` string ("fused_opt_states_bf16"); the
         # per-entry moment_dtype field replaced it (and requires fused=True,
@@ -857,47 +838,59 @@ class TestPrecisionConfig:
 
         # AdamW branch
         cfg = _build_optimizer_config(
-            make_test_train_config(steps=10, optimizer_name="AdamW", optimizer_state_dtype="bf16"), []
+            make_test_train_config(steps=10, optimizer={"name": "AdamW", "state_dtype": "bf16"}), []
         )
         assert catch_all(cfg).moment_dtype == "bfloat16"
         assert catch_all(cfg).fused is True
         # fp32 state -> moments follow the parameter dtype; default impl is fused
         cfg_fp32 = _build_optimizer_config(
-            make_test_train_config(steps=10, optimizer_name="AdamW", optimizer_state_dtype="fp32"), []
+            make_test_train_config(steps=10, optimizer={"name": "AdamW", "state_dtype": "fp32"}), []
         )
         assert catch_all(cfg_fp32).moment_dtype == "parameter"
         assert catch_all(cfg_fp32).fused is True
-        # MuonAdamW branch translates the same way (shared _adamw_shared_kwargs)
+        # BF16 Newton-Schulz remains independent of native AdamW moment storage.
         cfg_muon = _build_optimizer_config(
-            make_test_train_config(steps=10, optimizer_name="MuonAdamW", optimizer_state_dtype="bf16"), []
+            make_test_train_config(steps=10, optimizer={"name": "MuonAdamW", "state_dtype": "fp32"}), []
         )
-        assert catch_all(cfg_muon).moment_dtype == "bfloat16"
-        assert catch_all(cfg_muon).fused is True
+        assert cfg_muon.muon_ns_dtype == "bf16"
+        assert catch_all(cfg_muon).moment_dtype == "parameter"
+        with pytest.raises(ValidationError, match="MuonAdamW.*state_dtype"):
+            make_test_train_config(steps=10, optimizer={"name": "MuonAdamW", "state_dtype": "bf16"})
 
 
-def test_fsdp_explicit_prefetch_default_false():
-    from titaninfra import ModelConfig
-    cfg = ModelConfig(name="deepseek_v3/20B_titaninfra", dtype="bf16", param_dtype="fp32",
-                      attn_backend="flex", attn_mask_type="block_causal", ac_mode="full", compile=True)
-    assert cfg.fsdp_explicit_prefetch is False
+def test_fsdp_explicit_prefetch_removed_from_schema():
+    model = make_test_model_config(name="deepseek_v3/20B_titaninfra", ac_mode="full", compile=True)
+    assert "fsdp_explicit_prefetch" not in type(model).model_fields
+    assert "fsdp_explicit_prefetch" not in model.model_dump()
 
 
-def test_fsdp_explicit_prefetch_settable():
-    from titaninfra import ModelConfig
-    cfg = ModelConfig(name="deepseek_v3/20B_titaninfra", dtype="bf16", param_dtype="fp32",
-                      attn_backend="flex", attn_mask_type="block_causal", ac_mode="full", compile=True,
-                      fsdp_explicit_prefetch=True)
-    assert cfg.fsdp_explicit_prefetch is True
+@pytest.mark.parametrize("family", ["deepseek_v3/20B_titaninfra", "qwen3/8B"])
+@pytest.mark.parametrize("pp", [1, 2])
+def test_unsupported_explicit_prefetch_fails_before_engine_startup(family, pp):
+    with pytest.raises(ValidationError, match=r"Remove model\.fsdp_explicit_prefetch.*prefetch chain.*parallel layout"):
+        make_test_model_config(name=family, pp=pp, fsdp_explicit_prefetch=True)
 
 
-def test_fsdp_gas_no_sync_default_false():
+def test_fsdp_gas_no_sync_is_absent_from_fresh_recipes():
     cfg = make_test_train_config()
-    assert cfg.fsdp_gas_no_sync is False
+    assert "fsdp_gas_no_sync" not in type(cfg).model_fields
+    assert "fsdp_gas_no_sync" not in cfg.model_dump()
 
 
-def test_fsdp_gas_no_sync_settable():
-    cfg = make_test_train_config(fsdp_gas_no_sync=True)
-    assert cfg.fsdp_gas_no_sync is True
+@pytest.mark.parametrize("old", [False, True, 0, None])
+def test_legacy_replica_flag_never_turns_on_deferred_shard_reduction(old):
+    cfg = make_test_train_config()
+    manifest = {**cfg.model_dump(), "fsdp_gas_no_sync": old}
+    with pytest.raises(ValidationError, match="Remove train.fsdp_gas_no_sync.*separate FSDP"):
+        make_test_train_config(fsdp_gas_no_sync=old)
+    with pytest.raises(ValidationError, match="Remove train.fsdp_gas_no_sync"):
+        cfg.model_copy(update={"fsdp_gas_no_sync": old})
+    if old is False:
+        assert type(cfg).from_manifest(manifest) == cfg
+        assert manifest["fsdp_gas_no_sync"] is False
+    else:
+        with pytest.raises(ValidationError, match="fsdp_gas_no_sync"):
+            type(cfg).from_manifest(manifest)
 
 
 # ============================================================

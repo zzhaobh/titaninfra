@@ -62,6 +62,13 @@ class UpdateDispatch:
         self.moe, self.sv, self.norm = moe, sv, norm
         self.closed = False
         self.pending = None
+        self._blocks = None
+
+    def stage_blocks(self, step, values):
+        """Hold standalone block results until the Grain journal is durable."""
+        if self.pending is None or self.pending[0] != step or self._blocks is not None:
+            raise RuntimeError("block metrics require one active diagnostic update")
+        self._blocks = values
 
     def begin_update(self, step):
         if self.pending is not None or self.closed:
@@ -88,10 +95,13 @@ class UpdateDispatch:
     def finish_update(self, committed):
         step, due = self.pending
         self.pending = None
+        blocks, self._blocks = self._blocks, None
         values = self.moe.finish_update(committed) if self.moe is not None else {}
         if not committed:
             return
         values = dict(values or {})
+        if blocks:
+            values.update(blocks)
         if self.sv is not None:
             self._results(self.sv.poll(step))
             if due.sv_entropy:
@@ -114,11 +124,13 @@ class UpdateDispatch:
             self._results(self.sv.close(step))
 
 
-def install_dispatch(trainer, train, *, moe=None, sv=None):
+def install_dispatch(trainer, train, *, moe=None, sv=None, schedule=None):
+    from titaninfra.config.schedule import resolve_schedule
     from titaninfra.monitoring.mtp_builtin import BuiltinMTPMetrics
-    from titaninfra.monitoring.schedule import resolve_schedule
 
-    schedule = resolve_schedule(train)
+    schedule = schedule or resolve_schedule(train)
+    if not schedule.has_metrics:
+        return
     processor = trainer.metrics_processor
     if callable(getattr(sv, "bind_consumer", None)):
         sv.bind_consumer(any(not isinstance(logger, BuiltinMTPMetrics) for logger in processor.loggers))
@@ -127,6 +139,7 @@ def install_dispatch(trainer, train, *, moe=None, sv=None):
 
     failed_sinks = set()
     first_failure = None
+    resource_only = schedule.diagnostics.resources.enabled and not schedule.metrics.enabled
 
     def emit(event):
         nonlocal first_failure
@@ -159,12 +172,15 @@ def install_dispatch(trainer, train, *, moe=None, sv=None):
     original_close = processor.close
 
     def should_log(step):
+        if not schedule.metrics.enabled:
+            return False
         if processor.step_last_log is None:
             processor.step_last_log = step - 1
         return schedule.due(step, final=step == horizon).metrics
 
     @wraps(original_step)
     def train_step(*args, **kwargs):
+        nonlocal first_failure
         candidate = engine.num_completed_steps + 1
         dispatcher.begin_update(candidate)
         try:
@@ -172,7 +188,16 @@ def install_dispatch(trainer, train, *, moe=None, sv=None):
         except BaseException:
             dispatcher.finish_update(False)
             raise
-        dispatcher.finish_update(engine.num_completed_steps == candidate)
+        committed = engine.num_completed_steps == candidate
+        dispatcher.finish_update(committed)
+        if committed and resource_only and first_failure is None:
+            # Grain connects the owner before dispatch, in-memory afterwards.
+            drain = getattr(processor, "drain_resources", None)
+            if drain is not None:
+                try:
+                    drain(force=False)
+                except Exception as error:
+                    first_failure = (dispatcher.attempt, candidate, error.with_traceback(None))
         return result
 
     def close():
@@ -191,7 +216,7 @@ def install_dispatch(trainer, train, *, moe=None, sv=None):
             attempt, source, error = first_failure
             raise RuntimeError(f"diagnostic export failed at attempt {attempt}, update {source}") from error
 
-    if train.logging.metrics is not None or not hasattr(processor, "should_log"):
+    if not schedule.metrics.enabled or train.logging.metrics is not None or not hasattr(processor, "should_log"):
         processor.should_log = should_log
     trainer.train_step = train_step
     processor.close = close

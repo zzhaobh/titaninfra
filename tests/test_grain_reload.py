@@ -1,8 +1,9 @@
 import pytest
 
 from tests.grain_train_support import recipe
-from titaninfra.config.data import StreamConfig, validate_scheduling_combination
-from titaninfra.config.train import TrainConfig, resolve_warmup_steps
+from titaninfra.config import StreamConfig, TrainConfig
+from titaninfra.config.data import validate_scheduling_combination
+from titaninfra.config.train import resolve_warmup_steps
 
 
 @pytest.fixture(params=["dict", "json"])
@@ -29,14 +30,15 @@ def test_stream(reload_config, kind):
 def test_training(reload_config, mix):
     val = StreamConfig(local="val", tokenizer_name="qwen3", data_type="messages")
     options = recipe(val_streams=[val], eval_steps=1).model_dump(exclude_unset=True)
-    del options["warmup_steps"]
+    del options["scheduler"]["warmup_steps"]
+    options["scheduler"]["warmup_ratio"] = 0.25
     if "proportion" in mix:
         options["steps"] = 100
-    cfg = TrainConfig(**options, warmup_ratio=0.25)
+    cfg = TrainConfig(**options)
     restored = reload_config(cfg)
     assert restored == cfg
     assert ("steps" in restored.model_fields_set) == ("proportion" in mix)
-    assert "warmup_steps" not in restored.model_fields_set
+    assert "warmup_steps" not in restored.scheduler.model_fields_set
     assert resolve_warmup_steps(restored, 12) == 3
     assert "add_bos_eos" not in restored.val_streams[0].model_fields_set
     stream = reload_config(StreamConfig(local="train", tokenizer_name="qwen3", **mix))
@@ -60,5 +62,5 @@ def test_explicit(reload_config):
     restored = reload_config(stream)
     assert restored.add_bos_eos is False
     validate_scheduling_combination([restored], recipe())
-    with pytest.raises(ValueError, match="data_backend"):
-        recipe(data_backend="mds", global_batch_size=-1, steps=100, val_streams=[stream], eval_steps=1)
+    with pytest.raises(ValueError, match="data_loading"):
+        recipe(data_loading="mds", global_batch_size=-1, steps=100, val_streams=[stream], eval_steps=1)

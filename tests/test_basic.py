@@ -10,10 +10,10 @@ def test_basic_config_creation():
     assert model.name == "qwen3/8B"
 
     train = make_test_train_config()
-    assert train.lr > 0
+    assert train.optimizer.lr > 0
 
     train_sft = make_test_train_config()
-    assert train_sft.lr > 0
+    assert train_sft.optimizer.lr > 0
 
 
 def test_basic_data_config_creation():

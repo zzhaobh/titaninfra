@@ -32,6 +32,7 @@ de-rotated (inverse RoPE) before the grouped output projection.
 from __future__ import annotations
 
 import logging
+from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -253,6 +254,7 @@ class DeepSeekV4Attention(Attention):
 
     def __init__(self, config: Config):
         super().__init__()
+        self._kineto_ranges = False
         self.dim = config.dim
         self.n_heads = config.n_heads
         self.head_dim = config.head_dim
@@ -352,7 +354,7 @@ class DeepSeekV4Attention(Attention):
         if self.compressor is None:
             # ---- Sliding path (dense/sliding-window FlexInnerAttention) ----
             # Apply RoPE to the last `qk_rope_head_dim` dims of q and the KV head.
-            with torch.profiler.record_function("joyai/rope"):
+            with torch.profiler.record_function("joyai/rope") if self._kineto_ranges else nullcontext():
                 q_pe, k_pe = self.rope(q[..., -rd:], kv[..., -rd:], positions)
                 q = torch.cat([q[..., :-rd], q_pe], dim=-1)
                 # DeepSeek V4 shares one latent KV: the SAME rope'd kv feeds
@@ -380,7 +382,7 @@ class DeepSeekV4Attention(Attention):
             # conjugate branch: build the ComplexRoPE cache aligned to o's
             # rope-slice, conjugate it, and re-apply. (DeepSeek V4 uses
             # ComplexRoPE; `.conj()` is exact inverse there.)
-            with torch.profiler.record_function("joyai/rope_inv"):
+            with torch.profiler.record_function("joyai/rope_inv") if self._kineto_ranges else nullcontext():
                 o_pe = o[..., -rd:]
                 inv_cache = self.rope._reshape_cache(o_pe, positions).conj()
                 o_pe, _ = type(self.rope).apply_rotary_emb(o_pe, o_pe, inv_cache)
@@ -612,6 +614,7 @@ class DeepSeekV4TransformerBlock(TransformerBlock):
 
     def __init__(self, config: Config):
         super().__init__()
+        self._kineto_ranges = False
         self.dim = config.dim
         self.hc_mult = config.hc_mult
         self.hc_sinkhorn_iters = config.hc_sinkhorn_iters
@@ -669,7 +672,7 @@ class DeepSeekV4TransformerBlock(TransformerBlock):
         unsqueeze(0)/squeeze(0) here, matching the same call-boundary adapter
         pattern used for compressor.py/indexer.py.
         """
-        with torch.profiler.record_function("joyai/hc_pre"):
+        with torch.profiler.record_function("joyai/hc_pre") if self._kineto_ranges else nullcontext():
             y, post, comb = self._hc_pre_impl(
                 x.unsqueeze(0), hc_fn, hc_scale, hc_base,
                 self.hc_mult, self.hc_sinkhorn_iters, self.hc_eps,
@@ -689,7 +692,7 @@ class DeepSeekV4TransformerBlock(TransformerBlock):
         Delegates to the pure ``hc_post_fn`` (swappable seam; same batch=1
         wrapper as ``hc_pre`` above).
         """
-        with torch.profiler.record_function("joyai/hc_post"):
+        with torch.profiler.record_function("joyai/hc_post") if self._kineto_ranges else nullcontext():
             return self._hc_post_impl(
                 x.unsqueeze(0), residual.unsqueeze(0), post.unsqueeze(0), comb.unsqueeze(0)
             ).squeeze(0)
@@ -768,6 +771,12 @@ class DeepSeekV4Model(Decoder):
 
     _skip_mtp: bool = True
 
+    def set_kineto_ranges(self, enabled: bool) -> None:
+        """Apply the effective trace policy to this partition before its first forward."""
+        for module in self.modules():
+            if isinstance(module, (DeepSeekV4Attention, DeepSeekV4TransformerBlock, DeepSeekV4Model)):
+                module._kineto_ranges = enabled
+
     @classmethod
     def _register_optimizer_hooks(
         cls, optimizers, model_parts, parallelism_context
@@ -845,6 +854,7 @@ class DeepSeekV4Model(Decoder):
 
     def __init__(self, config: Config):
         super().__init__(config)
+        self._kineto_ranges = False
         self.hc_mult = config.hc_mult
         self.hc_eps = config.hc_eps
         self.norm_eps = config.norm_eps
@@ -911,7 +921,7 @@ class DeepSeekV4Model(Decoder):
         RMS-scaled sigmoid-gated weighted sum, no Sinkhorn). Same batch=1
         wrapper as ``DeepSeekV4TransformerBlock.hc_pre``/``hc_post``.
         """
-        with torch.profiler.record_function("joyai/hc_head"):
+        with torch.profiler.record_function("joyai/hc_head") if self._kineto_ranges else nullcontext():
             return self._hc_head_impl(
                 x.unsqueeze(0), self.hc_head_fn, self.hc_head_scale, self.hc_head_base, self.hc_eps
             ).squeeze(0)

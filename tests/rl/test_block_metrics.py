@@ -7,7 +7,7 @@ import pytest
 pytest.importorskip("torchtitan.rl.trainer.batcher")
 from tests.rl.test_message_env import _TOOL_CALL, _make_renderer, _sample
 from tests.rl.test_message_supervision import _run
-from titaninfra.rl.config import DiagnosticsConfig, GRPOConfig, MessageEnvironmentConfig
+from titaninfra.config import GRPOConfig, MessageEnvironmentConfig, RLDiagnosticsConfig
 from titaninfra.rl.environments.message import LocalToolEnv
 from titaninfra.rl.services.rollout import RolloutService
 from titaninfra.rl.training import rollout_to_training_sample
@@ -15,8 +15,8 @@ from titaninfra.rl.types import Completion, RubricOutput
 
 
 def test_block_metrics(tmp_path):
-    assert not DiagnosticsConfig().block_metrics
-    cfg = DiagnosticsConfig(block_metrics=True)
+    assert not RLDiagnosticsConfig().block_metrics
+    cfg = RLDiagnosticsConfig(block_metrics=True)
     from titaninfra.rl.diagnostics.blocks import policy_counts
     from titaninfra.rl.diagnostics.rollouts import summarize_rollout_groups
     from titaninfra.rl.metrics_export import RLMetricsExporter, RLWandBLogger

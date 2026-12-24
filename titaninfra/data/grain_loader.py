@@ -14,7 +14,7 @@ import torch.distributed as dist
 from torchtitan.components.data.loader import BaseDataLoader
 from torchtitan.components.data.types import TokenizedTrainingMicrobatch
 
-from titaninfra.config.data import StreamConfig
+from titaninfra.config import StreamConfig
 from titaninfra.data.budget import DEFAULT_DEVICE_MEMORY_BUDGET, TOKEN_BYTES, patch_bytes
 from titaninfra.data.cpu_affinity import affinity, partition
 from titaninfra.data.elastic_plan import Counts, StepPlan, place_rows
@@ -181,8 +181,10 @@ class GrainLoader(BaseDataLoader):
         build_mrope_positions: bool | None = None,
         dp_ranks=None,
         cp_group=None,
+        auto_close_validation: bool = True,
     ):
         self.cfg = config
+        self._auto_close_validation = auto_close_validation
         self.group = g = Group()
         self.size = max_context_length
         self.closed = False
@@ -986,7 +988,7 @@ class GrainLoader(BaseDataLoader):
                     self.drawn = 0
                     self.info = self.pending = None
         finally:
-            if self.cfg.validation:
+            if self.cfg.validation and self._auto_close_validation:
                 self.close()
 
     def close(self):

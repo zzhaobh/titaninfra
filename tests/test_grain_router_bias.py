@@ -27,10 +27,10 @@ def _worker(rank, store):
 def _step(rank, frozen, fail, bad_norm=None):
     from titaninfra.data.grain_workers import Group
     from titaninfra.engine import grain
-    from titaninfra.models.inkling2_loop.flavors import _DEBUG, _moe
+    from titaninfra.models.inkling2_loop.flavors import MODEL_FLAVORS, _moe
     from titaninfra.models.inkling2_loop.model import Inkling2Mini
 
-    shape = replace(_DEBUG, num_experts=4, top_k=1)
+    shape = replace(MODEL_FLAVORS["debugmodel"], num_experts=4, top_k=1)
     moe = replace(_moe(shape, enable_ep=False), freeze_expert_bias=frozen).build()
     model = nn.Module()
     model.layers = nn.ModuleList([nn.Module()])

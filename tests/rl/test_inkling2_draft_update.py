@@ -10,6 +10,7 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 from torch import nn
 
+from titaninfra.rl import inkling2_draft
 from titaninfra.rl.backends.vllm import inkling2_draft_update as update
 from titaninfra.rl.backends.vllm.errors import VLLMResponseError
 from titaninfra.rl.backends.vllm.inkling2_dspark import MTP_SHA256
@@ -111,6 +112,8 @@ def _setup(tmp_path, monkeypatch, *, wire=None, policy=2, draft_version=1):
             "tensors": {key: {"shape": list(tensor.shape), "dtype": "BF16"} for key, tensor in wire.items()},
         }
 
+    # The miniature loader fixture has three projection slices and one fusion weight.
+    monkeypatch.setattr(inkling2_draft, "MINI_DRAFT_TENSOR_COUNT", len(_wire()))
     monkeypatch.setattr(inkling2_draft_export, "verify_draft_export", verify_export)
     monkeypatch.setattr(update, "verify_production_worker", lambda *args: None)
     monkeypatch.setattr(update, "_fold_readback", lambda *args: {})
@@ -160,7 +163,7 @@ def test_install_full_native_tensors_without_touching_target_and_retry_is_readon
     assert (draft.loads, draft.refreshes) == (1, 1)
 
 
-@pytest.mark.parametrize("error", ["wrong-target", "stale-version", "path", "not-opted-in", "nan"])
+@pytest.mark.parametrize("error", ["wrong-target", "stale-version", "path", "not-opted-in", "nan", "short-layout"])
 def test_reject_before_loading(tmp_path, monkeypatch, error):
     wire = _wire()
     if error == "nan":
@@ -174,6 +177,8 @@ def test_reject_before_loading(tmp_path, monkeypatch, error):
         request["basename"] = "../unsafe"
     if error == "not-opted-in":
         monkeypatch.delenv(update.DRAFT_ROOT_ENV)
+    if error == "short-layout":
+        monkeypatch.setattr(inkling2_draft, "MINI_DRAFT_TENSOR_COUNT", len(wire) + 1)
     with pytest.raises(ValueError):
         _install(worker, request)
     assert not draft.loads
@@ -224,7 +229,7 @@ def test_online_client_passes_manifest_as_serialized_rpc_and_checks_version():
             result.update(
                 draft_sha256="1" * 64,
                 resident_draft_sha256="2" * 64,
-                verified_tensors=3,
+                verified_tensors=inkling2_draft.MINI_DRAFT_TENSOR_COUNT,
                 worker={"host": "replica", "pid": 7, "gpu_uuid": "gpu"},
             )
             if self.bad:
@@ -232,7 +237,8 @@ def test_online_client_passes_manifest_as_serialized_rpc_and_checks_version():
             return {"results": [result]}
 
     client = Client()
-    assert asyncio.run(update.install_online_draft(client, _request()))["verified_tensors"] == 3
+    result = asyncio.run(update.install_online_draft(client, _request()))
+    assert result["verified_tensors"] == inkling2_draft.MINI_DRAFT_TENSOR_COUNT
     client.bad = True
     with pytest.raises(VLLMResponseError, match="verification receipt"):
         asyncio.run(update.install_online_draft(client, _request()))
@@ -283,7 +289,7 @@ def test_joint_receipt_must_bind_returned_digests(corrupt):
                 _request(),
                 draft_sha256="1" * 64,
                 resident_draft_sha256="2" * 64,
-                verified_tensors=3,
+                verified_tensors=inkling2_draft.MINI_DRAFT_TENSOR_COUNT,
                 target_checksums={"target": "d" * 64},
                 worker={"host": "replica", "pid": 7, "gpu_uuid": "gpu"},
             )

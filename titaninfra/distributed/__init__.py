@@ -1,7 +1,7 @@
 """Distributed-training helpers, including MoE-safe per-submodule compilation.
 
-Activation checkpointing uses TorchTitan's native FullAC, SelectiveAC, and
-MemoryBudgetAC policies; TitanInfra does not maintain a separate AC policy.
+Training uses TorchTitan's activation rematerialization and named compile regions.
+The standalone compile helper is independent of those recipe settings.
 """
 
 from .compile import apply_compile_moe_safe

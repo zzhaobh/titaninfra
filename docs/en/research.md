@@ -145,12 +145,12 @@ TitanInfra instead treats text and messages as two data types flowing through th
 same engine.
 
 For the 16B Kimi-VL MoE, start with the model and training settings in the
-[four-GPU tutorial](kimi-vl-5d.md). Keep `data_backend="in_memory"` and
+[four-GPU tutorial](kimi-vl-5d.md). Keep `data_loading="full_preload"` and
 replace its single stream with these two inputs. Pass `streams=streams`
 to `Trainer`. Supply text-only conversations for the Kimi-VL message encoder.
 
 ```python
-from titaninfra import PackStrategy, StreamConfig
+from titaninfra.config import PackStrategy, StreamConfig
 
 streams = [
     StreamConfig(
@@ -170,7 +170,7 @@ streams = [
 ]
 ```
 
-The in-memory loader builds separate packed pools and draws rows according
+The `full_preload` loader builds separate packed pools and draws rows according
 to the stream weights. For example, 70 text rows and 30 conversation rows
 could yield a much smaller message share of the loss if most conversation
 tokens are masked. Compare the number of supervised targets per stream as
@@ -194,9 +194,9 @@ ranks follows selection, so the logical order is independent of placement.
 
 ### Two LR conventions
 
-MuonAdamW assigns eligible 2D matrices and named 3D expert tensors to Muon and
-other parameters to AdamW. The important recipe choice is how the Muon update is
-scaled.
+MuonAdamW uses Muon for eligible 2D matrices, 3D expert tensors and packed 4D
+W13 weights. AdamW updates the remaining trainable parameters. The Muon learning
+rate and update scale work together.
 
 For a matrix of shape `m × n`, the scaling part of the optimizer is:
 
@@ -224,26 +224,38 @@ training-scale evidence to choose between the conventions.
 
 ### Parameter routing and stability
 
-Normal parameter routing is:
+The [MuonAdamW eligibility rules](config.md#muonadamw) apply the
+`muon_min_ndim_size` threshold to each whole trainable tensor. Setting
+`muon_include_router=True` removes only the 2D `gate` name exclusion.
+Layer learning-rate overrides scale the assigned optimizer's rate.
 
-| Parameter | Optimizer |
-|---|---|
-| Eligible 2D linear matrices and named 3D expert tensors | Muon |
-| Embeddings, lm_head, norms, biases, and routers by default | AdamW |
-
-Muon uses momentum, Nesterov, a configurable number of Newton–Schulz steps, and
-an NS precision (`bf16` by default, `fp32` optional). `muon_min_ndim_size` keeps
-small matrices out of Muon. `muon_gather_mode` selects exact gathered NS where
-supported rather than per-shard NS.
-
-For large MoE runs, QK-Clip can limit excessive per-head attention logits through
-`muon_qk_clip_tau`. This is a recipe-dependent stability mechanism, not a reason
-to claim that every scale or model has been validated equally.
+Muon uses momentum, optional Nesterov acceleration and a configurable number
+of Newton–Schulz (NS) steps in `bf16` or `fp32`. For sharded 2D matrices,
+`muon_gather_mode=True` gathers the full matrix before NS. For 3D and 4D
+experts, NS operates on a batch of local matrices. Each expert's packed W13
+contributes two matrices, one for the gate projection and one for the up
+projection. Sharding only across experts keeps each matrix intact.
 
 Open questions remain for per-shard versus full-matrix NS at very large scale,
 bf16 versus fp32 NS stability, and model-specific LR multipliers. Recipes should
 record these choices explicitly and monitor loss, gradient norms, expert health,
 and singular-value entropy.
+
+### QK-Clip thresholds
+
+[Kimi K2](https://arxiv.org/pdf/2507.20534#page=3) uses the maximum attention
+logit observed per query head. The native `kimi_k2_7` FlexAttention hook
+uses a fixed threshold of 100. When using `MuonAdamWConfig`, leave
+`train.optimizer.muon_qk_clip_tau` unset so only the native hook runs.
+
+The optional [MuonAdamW hook](config.md#muonadamw) computes a weight
+proxy after each optimizer step. For each head it uses
+`s = ‖Wq‖_F × ‖Wk‖_F / sqrt(width)`, where `F` denotes the Frobenius norm.
+An observed logit can exceed the threshold even when this proxy does not.
+For `s > tau`, separate Q and K heads each receive a factor of `sqrt(tau / s)`.
+When GQA shares a key, only Q receives the full factor `tau / s`.
+For MLA the score and width use only the NoPE rows. The rotary Q rows
+receive the full factor and the shared rotary K stays unchanged.
 
 ## Multimodal data organization
 

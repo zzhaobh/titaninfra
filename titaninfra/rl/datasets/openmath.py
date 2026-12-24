@@ -15,16 +15,19 @@ import logging
 import random
 import unicodedata
 from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
-from pydantic import BaseModel, ConfigDict, Field
-
+from titaninfra.config.datasets import OPENMATH_REVISION as OPENMATH_REVISION
 from titaninfra.rl.rubrics.math import canonical_math_value
 from titaninfra.rl.types import Sample
+
+if TYPE_CHECKING:
+    from titaninfra.config import OpenMathDatasetConfig
 
 logger = logging.getLogger(__name__)
 
 OPENMATH_DATASET = "nvidia/OpenMathInstruct-2"
-OPENMATH_REVISION = "469216e3f46f4dacf476b382e192485ea51a143e"
 OPENMATH_SPLIT = "train_1M"
 OPENMATH_FIRST_SHARD = "data/train_1M-00000-of-00003.parquet"
 MATH_SOURCES = frozenset({"math", "augmented_math"})
@@ -67,97 +70,85 @@ def load_openmath_rows(revision: str, *, max_rows: int) -> list[Mapping]:
     return rows[:max_rows]
 
 
+@dataclass(frozen=True, slots=True)
 class OpenMathDataset:
     """Deterministic small training subset with no evaluation/test rows."""
 
-    class Config(BaseModel):
-        model_config = ConfigDict(extra="forbid", frozen=True)
+    config: OpenMathDatasetConfig
 
-        revision: str = OPENMATH_REVISION
-        seed: int = 0
-        max_samples: int = Field(default=64, ge=1, strict=True)
-        offset: int = Field(default=0, ge=0, strict=True)
-        max_prompt_chars: int = Field(default=4096, ge=1, strict=True)
-        scan_rows: int = Field(default=1024, ge=1, strict=True)
-
-        def build(self) -> Iterator[Sample]:
-            if self.scan_rows < self.offset + self.max_samples:
-                raise ValueError("scan_rows must cover offset + max_samples")
-            rows = load_openmath_rows(self.revision, max_rows=self.scan_rows)
-            samples: list[Sample] = []
-            canonical_by_problem: dict[str, object] = {}
-            counts = {
-                "non_math": 0,
-                "overlong": 0,
-                "unsupported_answer": 0,
-                "duplicate": 0,
-            }
-            for row in rows:
-                source = str(row.get("problem_source", "")).lower()
-                if source not in MATH_SOURCES:
-                    counts["non_math"] += 1
-                    continue
-                problem = str(row.get("problem", ""))
-                if not problem:
-                    raise ValueError("OpenMath row has an empty problem")
-                if len(problem) > self.max_prompt_chars:
-                    counts["overlong"] += 1
-                    continue
-                expected = str(row.get("expected_answer", ""))
-                canonical = canonical_math_value(expected)
-                if canonical is None:
-                    counts["unsupported_answer"] += 1
-                    continue
-                normalized_problem = " ".join(
-                    unicodedata.normalize("NFKC", problem).split()
+    def build(self) -> Iterator[Sample]:
+        config = self.config
+        if config.scan_rows < config.offset + config.max_samples:
+            raise ValueError("scan_rows must cover offset + max_samples")
+        rows = load_openmath_rows(config.revision, max_rows=config.scan_rows)
+        samples: list[Sample] = []
+        canonical_by_problem: dict[str, object] = {}
+        counts = {
+            "non_math": 0,
+            "overlong": 0,
+            "unsupported_answer": 0,
+            "duplicate": 0,
+        }
+        for row in rows:
+            source = str(row.get("problem_source", "")).lower()
+            if source not in MATH_SOURCES:
+                counts["non_math"] += 1
+                continue
+            problem = str(row.get("problem", ""))
+            if not problem:
+                raise ValueError("OpenMath row has an empty problem")
+            if len(problem) > config.max_prompt_chars:
+                counts["overlong"] += 1
+                continue
+            expected = str(row.get("expected_answer", ""))
+            canonical = canonical_math_value(expected)
+            if canonical is None:
+                counts["unsupported_answer"] += 1
+                continue
+            normalized_problem = " ".join(unicodedata.normalize("NFKC", problem).split())
+            previous = canonical_by_problem.get(normalized_problem)
+            if previous is not None:
+                if previous != canonical:
+                    raise ValueError(f"conflicting expected answers for duplicate problem {problem[:120]!r}")
+                counts["duplicate"] += 1
+                continue
+            canonical_by_problem[normalized_problem] = canonical
+            digest = hashlib.sha1(problem.encode("utf-8")).hexdigest()[:12]
+            problem_sha256 = hashlib.sha256(normalized_problem.encode("utf-8")).hexdigest()
+            samples.append(
+                Sample(
+                    sample_id=f"openmath-{digest}",
+                    messages=(
+                        {"role": "system", "content": MATH_SYSTEM_PROMPT},
+                        {"role": "user", "content": problem},
+                    ),
+                    metadata={
+                        "expected": expected,
+                        "answer": expected,
+                        "source": OPENMATH_DATASET,
+                        "revision": config.revision,
+                        "split": OPENMATH_SPLIT,
+                        "problem_source": source,
+                        "problem_sha256": problem_sha256,
+                    },
                 )
-                previous = canonical_by_problem.get(normalized_problem)
-                if previous is not None:
-                    if previous != canonical:
-                        raise ValueError(
-                            f"conflicting expected answers for duplicate problem {problem[:120]!r}"
-                        )
-                    counts["duplicate"] += 1
-                    continue
-                canonical_by_problem[normalized_problem] = canonical
-                digest = hashlib.sha1(problem.encode("utf-8")).hexdigest()[:12]
-                problem_sha256 = hashlib.sha256(
-                    normalized_problem.encode("utf-8")
-                ).hexdigest()
-                samples.append(
-                    Sample(
-                        sample_id=f"openmath-{digest}",
-                        messages=(
-                            {"role": "system", "content": MATH_SYSTEM_PROMPT},
-                            {"role": "user", "content": problem},
-                        ),
-                        metadata={
-                            "expected": expected,
-                            "answer": expected,
-                            "source": OPENMATH_DATASET,
-                            "revision": self.revision,
-                            "split": OPENMATH_SPLIT,
-                            "problem_source": source,
-                            "problem_sha256": problem_sha256,
-                        },
-                    )
-                )
-            required = self.offset + self.max_samples
-            if len(samples) < required:
-                raise RuntimeError(
-                    f"OpenMath scan yielded {len(samples)} usable unique problems in "
-                    f"{self.scan_rows} rows, fewer than offset + max_samples="
-                    f"{self.offset}+{self.max_samples}; increase scan_rows rather "
-                    "than silently shrinking the requested data window"
-                )
-            random.Random(self.seed).shuffle(samples)
-            samples = samples[self.offset : required]
-            logger.info(
-                "OpenMath data window: kept=%d offset=%d before_limit=%d filters=%s revision=%s",
-                len(samples),
-                self.offset,
-                len(canonical_by_problem),
-                counts,
-                self.revision,
             )
-            return iter(samples)
+        required = config.offset + config.max_samples
+        if len(samples) < required:
+            raise RuntimeError(
+                f"OpenMath scan yielded {len(samples)} usable unique problems in "
+                f"{config.scan_rows} rows, fewer than offset + max_samples="
+                f"{config.offset}+{config.max_samples}; increase scan_rows rather "
+                "than silently shrinking the requested data window"
+            )
+        random.Random(config.seed).shuffle(samples)
+        samples = samples[config.offset : required]
+        logger.info(
+            "OpenMath data window: kept=%d offset=%d before_limit=%d filters=%s revision=%s",
+            len(samples),
+            config.offset,
+            len(canonical_by_problem),
+            counts,
+            config.revision,
+        )
+        return iter(samples)

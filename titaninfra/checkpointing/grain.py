@@ -9,10 +9,12 @@ import pickle
 import random
 import re
 import shutil
+import stat
 import tempfile
 import time
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
@@ -20,10 +22,16 @@ import numpy as np
 import torch
 import torch.distributed.checkpoint as dcp
 
+from titaninfra.config._dist_muon import mini_dist_muon_layout, validate_shard_local_muon_resume
+from titaninfra.config._dist_muon import muon_recipe as _muon_recipe
+from titaninfra.config._grain_schedule import execution_settings, layer_rates
+from titaninfra.config._grain_schedule import schedule_recipe as _schedule_recipe
 from titaninfra.data.grain_packing import digest
 from titaninfra.profiling import grain_nsys
 from titaninfra.recipes.action.assets import MANIFEST, copy_override, read_override
 from titaninfra.utils.checkpoint_hash import _fingerprint, read_checkpoint_hash
+
+from ._generation import WriterGeneration, admit_writer, check_writer
 
 _DEFAULT_HASH_WORKERS = 4
 
@@ -58,38 +66,76 @@ def sync(path):
         os.close(fd)
 
 
-def publish(target, write, group=None):
-    """Single writer: the DCP metadata name is the commit point."""
+@dataclass(frozen=True)
+class _CommitParent:
+    path: Path | None
+    receipt: str | None = None
+
+    def check(self, root: Path) -> None:
+        if latest(root) != self.path:
+            raise ValueError("Grain checkpoint parent changed. Reload the latest committed checkpoint.")
+        if self.path is not None and self.receipt is not None:
+            # Compare the already verified seal, without scanning the shards in the critical section.
+            if digest(json.loads((self.path / "READY").read_text())) != self.receipt:
+                raise ValueError("Grain checkpoint parent receipt changed. Recheck the selected checkpoint.")
+
+
+@contextmanager
+def _publication_lock(root: Path):
+    """Keep one lock inode across attempts. The shared filesystem must support advisory locking."""
+    import fcntl
+
+    fd = os.open(root / ".grain-commit.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("The Grain commit lock must be a regular file.")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+def publish(target, write, group=None, *, parent: _CommitParent | None = None, writer: WriterGeneration | None = None):
+    """Stage outside the lock. Recheck the parent before committing via the DCP metadata name."""
     root = target.parent
 
     def staged():
         root.mkdir(parents=True, exist_ok=True)
         # A previous failed mkdir/fsync pair can leave any ancestor visible.
-        for parent in reversed(root.resolve().parents):
-            sync(parent)
-        return Path(tempfile.mkdtemp(prefix=".grain-", dir=root))
+        for ancestor in reversed(root.resolve().parents):
+            sync(ancestor)
+        expected = parent if parent is not None else _CommitParent(latest(root))
+        return Path(tempfile.mkdtemp(prefix=".grain-", dir=root)), expected
 
     def finish():
         (tmp / ".metadata").rename(tmp / ".pending")
         for file in tmp.iterdir():
             sync(file)
         sync(tmp)
-        if target.exists():
-            if (target / ".metadata").exists():
-                raise FileExistsError(target)
-            target.rename(root / (tmp.name + "-interrupted"))
-        tmp.rename(target)
-        sync(root)
-        try:
-            (target / ".pending").rename(target / ".metadata")
-            sync(target)
-        except BaseException:
-            (target / ".metadata").unlink(missing_ok=True)
-            sync(target)
-            raise
+        with _publication_lock(root):
+            check_writer(root, writer)
+            expected.check(root)
+            if target.exists():
+                if (target / ".metadata").exists():
+                    raise FileExistsError(target)
+                target.rename(root / (tmp.name + "-interrupted"))
+            tmp.rename(target)
+            sync(root)
+            pending = target / ".pending"
+            marker = target / ".metadata"
+            staged_marker = pending.stat()
+            try:
+                pending.rename(marker)
+                sync(target)
+            except BaseException:
+                # A failed rename can have an ambiguous result. Never remove another writer's marker.
+                if marker.exists() and os.path.samestat(staged_marker, marker.lstat()):
+                    marker.unlink()
+                    sync(target)
+                raise
 
     leader = group.leader if group else lambda fn: fn()
-    tmp = leader(staged)
+    tmp, expected = leader(staged)
     result = write(tmp)
     leader(finish)
     return result
@@ -188,14 +234,11 @@ def _source_mesh(trainer, loader):
     return {"dp_shard": shard, "dp_replicate": replicate, "ep": ep}
 
 
-_MINI_DIST_MUON_EP4 = "mini-hsdp2x4-ep4-full-matrix-v1"
-
-
 def _mini_dist_muon_layout(mesh):
-    if mesh == {"dp_replicate": 2, "dp_shard": 4, "ep": 4}:
-        return _MINI_DIST_MUON_EP4
-    require(mesh == {"dp_replicate": 1, "dp_shard": 8, "ep": 8})
-    return "mini-fsdp1x8-ep8-full-matrix-v1"
+    require(isinstance(mesh, dict) and mesh.keys() == {"dp_replicate", "dp_shard", "ep"})
+    layout = mini_dist_muon_layout(**mesh)
+    require(layout is not None)
+    return layout
 
 
 def _validate_source_mesh(info):
@@ -205,6 +248,9 @@ def _validate_source_mesh(info):
     mini = schedule.get("mini_dist_muon")
     if "mini_dist_muon" in schedule:
         require(isinstance(mini, dict))
+        # Both Mini FULL layouts use eight ranks and TP=CP=PP=1, even
+        # when the older EP4 seal has no physical mesh.
+        require(info.get("dp") == 8 and info.get("world_size", 8) == 8)
         if "ns_backend" in mini:
             require(
                 mini["ns_backend"] == "torchtitan"
@@ -215,7 +261,7 @@ def _validate_source_mesh(info):
             )
     if "source_mesh" not in info:
         # Only the original EP4 layout predates source_mesh.
-        require(mini is None or mini.get("layout") == _MINI_DIST_MUON_EP4)
+        require(mini is None or mini.get("layout") == mini_dist_muon_layout(2, 4, 4))
         return None
     mesh = info["source_mesh"]
     require(isinstance(mesh, dict) and mesh.keys() == {"dp_shard", "dp_replicate", "ep"})
@@ -266,38 +312,23 @@ def _bias_schedule(model, train, end):
     return result
 
 
-_RECIPE_FIELDS = (
-    "lr",
-    "lr_decay_type",
-    "min_lr_ratio",
-    "beta1",
-    "beta2",
-    "eps",
-    "weight_decay",
-    "max_grad_norm",
-    "optimizer_state_dtype",
-)
-
-
-def _muon_recipe(train):
-    # Preserve older fields, including the nullable QK-clip setting.
-    return {
-        name: value
-        for name, value in vars(train).items()
-        if name.startswith("muon_") and (name != "muon_ns_inductor_deterministic" or value is not None)
-    }
+# Position 8 of the original Grain schedule identifies the moment precision.
+_MOMENT_DTYPE_INDEX = 8
 
 
 def _mini_dist_muon_recipe(train, mesh):
+    optimizer = train.optimizer
     recipe = {
         "layout": _mini_dist_muon_layout(mesh),
-        "compile_ns": train.dist_muon_compile_ns,
+        "compile_ns": optimizer.dist_muon_compile_ns,
         "muon": _muon_recipe(train),
     }
     # Keep v1 Grain headers unchanged for the original quintic implementation.
-    backend = getattr(train, "dist_muon_ns_backend", None)
+    backend = optimizer.dist_muon_ns_backend
     if backend not in (None, "titaninfra"):
-        require(backend == "torchtitan" and train.dist_muon_compile_ns is False and train.muon_ns_dtype == "bf16")
+        require(
+            backend == "torchtitan" and optimizer.dist_muon_compile_ns is False and optimizer.muon_ns_dtype == "bf16"
+        )
         recipe["ns_backend"] = backend
     return recipe
 
@@ -306,8 +337,8 @@ def _moment_dtype(dtype, schedule):
     if schedule is None:
         return dtype
     recipe = schedule["recipe"]
-    require(len(recipe) >= len(_RECIPE_FIELDS))
-    precision = recipe[_RECIPE_FIELDS.index("optimizer_state_dtype")]
+    require(len(recipe) > _MOMENT_DTYPE_INDEX)
+    precision = recipe[_MOMENT_DTYPE_INDEX]
     require(precision in ("fp32", "bf16"))
     if precision == "bf16":
         require(dtype == torch.float32)
@@ -324,6 +355,17 @@ def _text_encoders(model, loader):
 
 _FLEX_MUON = "Inkling2DistMuon"
 _MUON_TYPES = ("Muon", _FLEX_MUON)
+
+
+def _optimizer_kind(optimizer):
+    """Keep the private foreach scheduler on Mini's existing momentum-only wire format."""
+    cls = type(optimizer)
+    if cls.__qualname__ == "_ForeachInkling2DistMuon":
+        from titaninfra.optimizers.inkling2_dist_muon import _ForeachInkling2DistMuon
+
+        if cls is _ForeachInkling2DistMuon:
+            return _FLEX_MUON
+    return cls.__qualname__
 
 
 def _moments(kind):
@@ -349,11 +391,8 @@ def _check_frozen(names, frozen, inactive, schedule):
         gates = {name for name in names if _ROUTER_GATE.fullmatch(name)}
         require(gates)
     if "vision_training" in (schedule or {}):
-        from titaninfra.models.vision_training import (
-            VisionParameterLayout,
-            VisionTrainingConfig,
-            resolve_vision_training,
-        )
+        from titaninfra.config import VisionTrainingConfig
+        from titaninfra.models.vision_training import VisionParameterLayout, resolve_vision_training
 
         require("frozen_vision" not in schedule)
         spec = schedule["vision_training"]
@@ -382,11 +421,7 @@ def _check_frozen(names, frozen, inactive, schedule):
 
 def _layer_schedule(model_config, train):
     """Bind optimizer group order and freezing only for recipes using them."""
-    additions = {}
-    overrides = getattr(train, "layer_lr_overrides", None)
-    if overrides:
-        # Regex precedence is significant. A key-sorted mapping would lose it.
-        additions["layer_lr_overrides"] = [[key, value] for key, value in overrides.items()]
+    additions = layer_rates(train)
     layers = getattr(model_config, "layers", ())
     flags = [
         getattr(getattr(getattr(getattr(layer, "feed_forward", None), "router", None), "gate", None),
@@ -414,12 +449,12 @@ def contract(model, optimizers, step, schedule=None, inactive=()):
         layout[key] = (None, tuple(bias.shape), bias.dtype)
     groups = {}
     for opt in optimizers:
+        kind = _optimizer_kind(opt)
         members = set()
         for group in opt.param_groups:
             settings = {k: v for k, v in group.items() if k not in ("params", "lr", "param_names")}
             for p in group["params"]:
                 require(p in names and names[p] not in groups)
-                kind = type(opt).__qualname__
                 groups[names[p]] = (kind, settings)
                 members.add(p)
                 moment_dtype = p.dtype if kind in _MUON_TYPES else _moment_dtype(p.dtype, schedule)
@@ -756,7 +791,12 @@ def _plan_hash(state):
 
 
 def header(path):
+    from .execution import check_execution
+
     keys = extents(path)
+    # Grain supports only the historical choices (including Qwen2.5 Flex).
+    # Reject changed execution before reconciling or migrating a FULL source.
+    check_execution(keys, "")
     # TorchTitan flattens model keys into the root alongside named checkpoint states.
     non_model = ("optimizer.", "lr_scheduler.", "train_state.", "grain.", "dataloader.")
     model = {key for key in keys if not key.startswith(non_model)}
@@ -790,6 +830,8 @@ def header(path):
     step = x["train_state"]["step"]
     data = _plans(x["dataloader"])
     info = pickle.loads(x["grain"]["snapshot"])
+    if "writer" in info:
+        WriterGeneration.from_header(info["writer"])
     require(step == x["lr_scheduler"]["last_epoch"] == info["step"] > 0)
     require(
         info["plan"] == _plan_hash(x["dataloader"])
@@ -891,7 +933,7 @@ def _history(data, info, events, calibration, auto, base, attempt=None):
             and target >= size > 0
         )
     if finite:
-        from titaninfra.data.grain_plan import finite_steps
+        from titaninfra.planning.inputs import finite_steps
 
         budget = data["finite_budget"]
         require(isinstance(budget, list) and len(budget) == 2 and all(type(x) is int for x in budget))
@@ -1186,6 +1228,28 @@ class Selection:
     folder: bool = False
     hash_workers: int = _DEFAULT_HASH_WORKERS
     seed_seal: str | None = None
+    writer: WriterGeneration | None = None
+    approved_receipt: str | None = None
+
+    def claim(self, root: Path) -> None:
+        """Fence the previous generation before migrating a source or publishing updates."""
+        local = self.folder and self.source is None
+        prior = None
+        if local and self.info and "writer" in self.info:
+            prior = WriterGeneration.from_header(self.info["writer"])
+        if self.writer is None:
+            if prior is not None:
+                raise ValueError("A protected Grain checkpoint requires a planned elastic writer")
+            check_writer(root, None)
+            return
+        parent = _CommitParent(self.path, self.receipt if self.info else None) if local else _CommitParent(None)
+        root.mkdir(parents=True, exist_ok=True)
+        with _publication_lock(root):
+            parent.check(root)
+            if prior is not None and not self.writer.follows(self.info["writer"]):
+                if self.writer.owner == prior.owner or self.approved_receipt != self.receipt or not self.receipt:
+                    raise ValueError("A new Grain writer requires approval of the exact parent receipt")
+            admit_writer(root, self.writer, replace=prior)
 
     def verify(self, path):
         if self.seed_seal is not None:
@@ -1203,6 +1267,7 @@ class Selection:
         if self.source is None:
             return
         self.verify(self.source)
+        self.claim(self.path.parent)
 
         def copy(tmp):
             shutil.copytree(self.source, tmp, dirs_exist_ok=True)
@@ -1210,7 +1275,7 @@ class Selection:
             if self.info:
                 require(header(tmp) == (self.data, self.info))
 
-        publish(self.path, copy)
+        publish(self.path, copy, parent=_CommitParent(None), writer=self.writer)
 
     def setup(self, setup):
         initial = str(self.path) if self.path and not self.folder else None
@@ -1233,7 +1298,7 @@ def candidate(path, train):
     return Selection(path, seal, data, info, hash_workers=train.grain_checkpoint_hash_workers)
 
 
-def discover(fn):
+def discover(fn, *, writer: WriterGeneration | None = None):
     """Exchange local decisions without taking ownership of TorchTitan's default PG."""
     import torch.distributed as dist
 
@@ -1243,6 +1308,8 @@ def discover(fn):
         nonlocal choice
         try:
             choice = fn()
+            if writer is not None:
+                choice = replace(choice, writer=writer)
         except dcp.CheckpointException as exc:
             raise ValueError(str(exc)) from exc
         return (
@@ -1255,6 +1322,7 @@ def discover(fn):
             choice.hf,
             digest(choice.data),
             (choice.info or {}).get("plan"),
+            choice.writer,
         )
 
     choice = None
@@ -1265,7 +1333,10 @@ def discover(fn):
 
         rendezvous = dist.rendezvous("env://", timeout=timedelta(minutes=10))
         store, rank, size = next(rendezvous)
-        store = dist.PrefixStore("grain-discovery/" + os.getenv("TORCHELASTIC_RESTART_COUNT", "0"), store)
+        namespace = (
+            f"{writer.epoch}/{writer.slot}" if writer is not None else os.getenv("TORCHELASTIC_RESTART_COUNT", "0")
+        )
+        store = dist.PrefixStore("grain-discovery/" + namespace, store)
         # The agent store outlives each collective, including failed selections.
         round_id = store.add(f"round/{rank}", 1)
         store = dist.PrefixStore(f"rounds/{round_id}", store)
@@ -1295,6 +1366,11 @@ def select(train, setup):
             raise ValueError(f"no completed DCP checkpoint in {parent}")
         source = candidate(path, train)
         if not chosen:
+            # A sealed writer belongs to its original root. Read the FULL
+            # state in place so a retry before the first local commit cannot
+            # mistake that writer for the destination's admitted generation.
+            if source.info and "writer" in source.info:
+                return source
             return replace(source, path=root / path.name, source=path, folder=True)
         target = candidate(chosen, train)
         if source.receipt != target.receipt:
@@ -1344,7 +1420,7 @@ def phase(trainer, schedule=None):
                 rates[names[param]] = host
                 following[names[param]] = next_rate
         if step:
-            if type(s.optimizer).__qualname__ == _FLEX_MUON:
+            if _optimizer_kind(s.optimizer) == _FLEX_MUON:
                 require(set(s.optimizer.state) == {p for g in s.optimizer.param_groups for p in g["params"]})
                 for param, state in s.optimizer.state.items():
                     _validate_flex_state(state, param, schedule)
@@ -1357,9 +1433,7 @@ def phase(trainer, schedule=None):
                     for p, v in s.optimizer.state.items()
                 )
             )
-    if _group_rates(schedule) or any(
-        type(s.optimizer).__qualname__ in _MUON_TYPES for s in schedulers.schedulers
-    ):
+    if _group_rates(schedule) or any(_optimizer_kind(s.optimizer) in _MUON_TYPES for s in schedulers.schedulers):
         return dict(lr=rates, next_lr=following, metrics=schedulers.get_metrics())
     (rate,) = set(rates.values())
     (next_rate,) = set(following.values())
@@ -1391,6 +1465,8 @@ class Transaction:
                 selection.hf,
                 selection.model_only,
                 selection.source,
+                selection.writer,
+                selection.approved_receipt,
                 getattr(m, "load_only", False),
             )
         )
@@ -1405,24 +1481,17 @@ class Transaction:
             end=trainer.config.training.steps,
             calibration=phases.calibration.main_steps if phases else loader.cfg.calibration,
             scheduler=asdict(trainer.config.optim.lr_scheduler),
-            recipe=[getattr(train, field) for field in _RECIPE_FIELDS],
+            recipe=_schedule_recipe(train),
         )
-        if getattr(train, "deterministic_training", False):
-            self.schedule["deterministic_training"] = {"seed": train.seed}
-        # Preserve historical headers by recording only an enabled shape change.
-        if (alignment := getattr(train, "grain_trim_alignment", None)) is not None:
-            self.schedule["grain_trim_alignment"] = alignment
+        self.schedule.update(execution_settings(train))
         if (
             getattr(getattr(loader, "cfg", None), "moe", False)
             and (ep := trainer.config.parallelism.expert_parallel_degree) > 1
         ):
             self.schedule["expert_parallel_degree"] = ep
-        if getattr(train, "optimizer_name", None) == "MuonAdamW":
-            self.schedule["recipe"].append(_muon_recipe(train))
-        if getattr(train, "dist_muon_compile_ns", None) is not None:
+        optimizer = train.optimizer
+        if optimizer.name == "DistMuon" and optimizer.dist_muon_compile_ns is not None:
             self.schedule["mini_dist_muon"] = _mini_dist_muon_recipe(train, _source_mesh(trainer, loader))
-        if getattr(train, "chunked_loss", False):
-            self.schedule["recipe"].append({"loss_num_chunks": train.loss_num_chunks})
         self.schedule.update(_layer_schedule(getattr(trainer.config, "model", None), train))
         if hasattr(trainer.engine, "model_parts"):
             routing = _bias_schedule(trainer.engine.model_parts[0], train, self.schedule["end"])
@@ -1436,14 +1505,14 @@ class Transaction:
 
         def preflight():
             if selection.info:
-                if (
-                    getattr(train, "optimizer_name", None) == "MuonAdamW"
-                    and not train.muon_gather_mode
-                    and selection.info["dp"] != loader.dp_size
-                ):
-                    raise ValueError(
-                        "Grain MuonAdamW with muon_gather_mode=False requires unchanged DP: "
-                        f"checkpoint={selection.info['dp']}, current={loader.dp_size}"
+                if optimizer.name == "MuonAdamW" and not optimizer.muon_gather_mode:
+                    saved = selection.info.get("source_mesh")
+                    current = _source_mesh(trainer, loader) if saved is not None else None
+                    validate_shard_local_muon_resume(
+                        saved_dp=selection.info["dp"],
+                        dp=loader.dp_size,
+                        saved_shard=saved["dp_shard"] if saved is not None else None,
+                        shard=current["dp_shard"] if current is not None else None,
                     )
                 require(
                     ("main" in selection.data) == (phases is not None)
@@ -1467,14 +1536,21 @@ class Transaction:
         if selection.source and selection.info:
             self.prefix = selection.source / "steps.jsonl"
         self.seen = g.leader(lambda: reconcile(self))
-        g.leader(selection.migrate)
-        if selection.info:
-            self.prefix = selection.path / "steps.jsonl"
+        read_only = getattr(m, "load_only", False)
+        if selection.source is not None:
+            require(not read_only)
+            g.leader(selection.migrate)
+            if selection.info:
+                self.prefix = selection.path / "steps.jsonl"
         # Sealed model-only inputs are verified once at the last barrier
         # before loading. No optimizer, cursor or run lineage is inherited.
         if selection.seed_seal is None:
             g.leader(lambda: selection.verify(selection.path))
-        g.agree(self.check_folder)
+        # A light header lookup alone must never authorize a takeover.
+        if not read_only and selection.source is None:
+            g.leader(lambda: selection.claim(self.root))
+        committed = g.agree(self.check_folder)
+        self._commit_parent = _CommitParent(committed, selection.receipt if selection.info else None)
 
     def check_folder(self):
         path = latest(self.root)
@@ -1622,6 +1698,8 @@ class Transaction:
         source_mesh = g.agree(physical_mesh)
         info = g.agree(lambda: self.prepare(curr_step))
         info.update(boundaries=self.boundaries.copy(), auto=loader.auto)
+        if self.selection.writer is not None:
+            info["writer"] = asdict(self.selection.writer)
         require(g.agree(lambda: live(t, curr_step, self.schedule)) == self.contract)
         history = g.leader(
             lambda: (self.prefix.read_bytes() if self.prefix else b"") + Path(t.events.name).read_bytes()
@@ -1684,7 +1762,9 @@ class Transaction:
 
             return g.leader(seal)
 
-        receipt = publish(self.root / f"step-{curr_step}", write, g)
+        target = self.root / f"step-{curr_step}"
+        receipt = publish(target, write, g, parent=self._commit_parent, writer=self.selection.writer)
+        self._commit_parent = _CommitParent(target, receipt)
         self.boundaries[receipt] = curr_step
         self.ancestors += (receipt,)
         return True

@@ -9,7 +9,7 @@
 本文完整描述当前公开的 Message IR、原生编码路径和 RecordV1 集成。函数签名也可
 在 API 参考文档中查阅。
 
-**Kimi-VL-A3B（16B MoE）** 的纯文本对话采用 `data_type="messages"`、`family="kimi_vl"`、`sft_mask_mode="manual"` 和 `pack_strategy="full_sample"`。`in_memory` 训练只使用二值消息权重。保留完整轮次并关闭分段截断。消息不宜用 `hard_truncate` 和 `sentence_boundary`。未截断的 `no_pack` 轨迹超长会报错。Grain 可独立检查数据，模型执行见 [Kimi-VL 训练与并行](kimi-vl-5d.md)。
+**Kimi-VL-A3B（16B MoE）** 的纯文本对话采用 `data_type="messages"`、`family="kimi_vl"`、`sft_mask_mode="manual"` 和 `pack_strategy="full_sample"`。`full_preload` 训练只使用二值消息权重。保留完整轮次并关闭分段截断。消息不宜用 `hard_truncate` 和 `sentence_boundary`。未截断的 `no_pack` 轨迹超长会报错。Grain 可独立检查数据，模型执行见 [Kimi-VL 训练与并行](kimi-vl-5d.md)。
 
 ## 1. 范围与设计原则
 
@@ -54,6 +54,9 @@ SFTSample(
 | `tools` | `list[Tool] | None` | 由原生 family encoder 渲染的工具声明。 |
 | `loss_config` | `LossConfig` | 通过 `type_overrides` 设置 block 类型 loss 覆盖。 |
 | `thinking_intent` | `ThinkingIntent | None` | 样本级推理 mode 和 effort。 |
+
+`titaninfra.data.schema.LossConfig` 是保存在单条样本里的 `msgspec.Struct`。
+要设置数据流的监督规则，请从 `titaninfra.config` 导入 `MessageMaskConfig`。
 
 `history_policy` 刻意配置在 **`StreamConfig`**，而不是每条 sample 上。这样
 同一份落盘数据可以在不同 recipe 中复用。
@@ -239,7 +242,7 @@ family。`compressed_turn_count` 记录摘要替代的历史轮数。
 
 ### `sft_mask_mode="manual"`
 
-编码器会保留 `[0, 1]` 范围内的逐消息权重。普通 `in_memory` 交叉熵用 0 屏蔽回复，用 1 监督回复。移位后，除了标为 `-100` 的位置，其余位置只要有效权重不为 1，加载器就会拒绝。[独立编码示例](api.md#to_ir_messages)可以在训练之外检查分数权重。
+编码器会保留 `[0, 1]` 范围内的逐消息权重。普通 `full_preload` 交叉熵用 0 屏蔽回复，用 1 监督回复。移位后，除了标为 `-100` 的位置，其余位置只要有效权重不为 1，加载器就会拒绝。[独立编码示例](api.md#to_ir_messages)可以在训练之外检查分数权重。
 
 ### `train_on_inputs=True`
 
@@ -252,7 +255,7 @@ Qwen3 的 `message_mask` 使用原生 `tokenize_sample` 校验思考参数、历
 
 Qwen3 助手正文、思考正文及每个完整工具调用按生效消息权重乘块倍率。显式 `weight`（0–1）优先，否则使用 `type_overrides.text`、`.thinking` 或 `.tool_use`（默认 1，支持 3 等非负有限倍率）。`manual` 保留消息权重，`auto` 按角色解析。零权重屏蔽标签。思考协议标记与停符沿用消息权重；合并的同类正文块不能使用不同倍率。
 
-**仅用于检查 Grain 数据处理。** 请勿将此例用于 `in_memory` 训练。在 Grain 的 `kimi_vl` 单轮流上设置 `sft_mask_mode="manual"` 和 `message_mask={}`，使样本的倍率生效。下例中，助手消息权重 0.5 乘以文本倍率 0.5，得到正文权重 0.25，停止标记仍为 0.5。此例使用 Grain 专用回复处理。直接调用 `tokenize_sample` 和处理多轮 Kimi 文本时，文本倍率须为 1。
+**仅用于检查 Grain 数据处理。** 请勿将此例用于 `full_preload` 训练。在 Grain 的 `kimi_vl` 单轮流上设置 `sft_mask_mode="manual"` 和 `message_mask={}`，使样本的倍率生效。下例中，助手消息权重 0.5 乘以文本倍率 0.5，得到正文权重 0.25，停止标记仍为 0.5。此例使用 Grain 专用回复处理。直接调用 `tokenize_sample` 和处理多轮 Kimi 文本时，文本倍率须为 1。
 
 ```json
 {
@@ -297,7 +300,8 @@ BOS/EOS 作为文档边界。
 
 ## 6. History policy
 
-在 `StreamConfig(history_policy=...)` 上配置：
+在 `data_type="messages"` 的 `StreamConfig` 上设置 `history_policy`。
+下例删除历史中的思考块和工具结果，保留最近一轮助手回复的完整内容。
 
 ```python
 history_policy = {
@@ -313,21 +317,29 @@ history_policy = {
 
 | 字段 | 含义 |
 |---|---|
-| `per_type` | 将 block 类型映射到 `HistoryAction` (`keep`, `drop`, `summarize`)；未声明类型默认 keep。 |
-| `keep_last_n` | 将最近 N 个 assistant 回合保留为 current，更早轮次为 history。 |
-| `insert_summary` | 用上游提供的 `HistorySummaryBlock` 内容替换整个 history 区域。 |
+| `keep_last_n` | 从后向前数 N 条助手消息，并纳入其前面的提示，遇到上一条助手或工具消息时停止。助手回复不超过 N 条时，整条样本都视为当前上下文。 |
+| `per_type` | 为历史中的各类块指定操作。内置编码器可用 `keep` 或 `drop`，未指定的类型默认 `keep`。 |
+| `insert_summary` | 用上游提供的摘要替换历史，默认为 `False`。 |
 
-`NormalizedMessage.turn_role` 描述上下文位置，与说话者角色独立。未指定窗口时，
-最后一条 user 之前为 `history`，其余为 `current`。指定 `keep_last_n` 后，从后数 N 条
-assistant，并纳入前导 user/system，遇到 tool 或 assistant 停止；若全部能放下则全为
-current。普通显式策略要求在 `StreamConfig` 同时提供 N ≥ 1 和非空 `per_type`。
-归一化将历史消息权重置零，删除块后可能保留空消息壳。无策略时，history 标签本身
-不会屏蔽消息。Dispatch 不自动套用 `DEFAULT_HISTORY_POLICY`。
+**默认行为。** 当 `history_policy=None` 时，最后一次用户提问之前的消息标为
+`turn_role="history"`。`user_query=False` 的用户观察消息不改变这条边界。
+没有提问时，所有消息都属于当前上下文。历史标签本身不会屏蔽损失，分发器也不会
+自动应用 `DEFAULT_HISTORY_POLICY`。
 
-逐块 `summarize` 用 `summary_template` 格式化文本。另一条路径 `insert_summary=True`
-与 `keep_last_n` 互斥，忽略 `per_type`；若上游摘要块到达归一化层，用标为 `summary`
-的零权重 system 轮替换历史。没有摘要块时历史会消失。**这些 encoder 仅建议使用
-keep/drop**。符合 schema 不保证摘要会被渲染，各摘要样式均无保底回退。
+**逐块筛选。** 同时设置 `keep_last_n >= 1` 和非空的 `per_type`。归一化时，
+历史消息的权重统一置零，保留的块也不参与损失。删除全部块后可能留下空消息。
+
+**当前没有内置编码器支持逐块 `summarize`。** `msgspec` 消息结构和
+`StreamConfig` 都能解析该操作。归一化时，每个匹配的块会替换为按
+`summary_template` 生成的 `TextBlock`，省略模板时使用 `[history block summarized]`。
+模板仅可用于 `summarize`，提供时不得为空白。编码时会因历史能力校验失败而报错。
+
+**插入已有摘要。** 设置 `history_policy={"insert_summary": True}`，省略
+`keep_last_n` 和 `per_type`。配方会拒绝指定的窗口或非空操作表。在最后一次用户
+提问之前提供且仅提供一个正文非空白的 `HistorySummaryBlock`。摘要不参与损失。
+Kimi-VL 将默认样式 `system_prefix` 渲染为系统消息，DeepSeek V4 要求显式使用
+`latest_reminder`。缺少摘要或样式不受支持都会报错。当前没有内置编码器支持
+`ephemeral_block`。
 
 ## 7. Tool 声明与转换
 

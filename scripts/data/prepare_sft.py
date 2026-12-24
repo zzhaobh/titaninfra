@@ -15,7 +15,8 @@ from scripts.data.format_examples.openai_thinking_converter import _THINK_RE, co
 from scripts.data.format_examples.qa_converter import convert_qa, convert_qa_with_system
 from scripts.data.format_examples.sharegpt_converter import ROLE_MAP, convert_sharegpt, convert_sharegpt_alt
 from scripts.data.normalized_records import prepare_records
-from titaninfra.config.message_mask import MessageMaskConfig, block_multiplier
+from titaninfra.config import MessageMaskConfig
+from titaninfra.config.message_mask import block_multiplier
 
 ADAPTERS = {
     "alpaca": convert_alpaca,

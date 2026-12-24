@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from titaninfra.config.data import StreamConfig
+from titaninfra.config import StreamConfig
 from titaninfra.data import token_dataloader
 
 _QWEN = {"<|vision_start|>": 10, "<|image_pad|>": 11, "<|vision_end|>": 12, "<|video_pad|>": 13}

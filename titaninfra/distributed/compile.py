@@ -7,15 +7,11 @@ fullgraph). When expert parameters have been converted to FP8 via torchao's
 Float8GroupedMMConverter, the MoE grouped GEMM ops ARE Dynamo-traceable and
 REQUIRE compile for kernel fusion — in that case, compile is applied.
 
-Compatibility note: upstream now uses LocalCompileConfig for operator-level
-compile regions, which is a different concept from this module's per-submodule
-backend selection. TitanInfra therefore owns a minimal CompileConfig with only
-backend and enable_async_tensor_parallel; it is not a renamed upstream type.
-The GPU-only call sites that construct this config require separate validation.
+This standalone helper compiles direct children of a block. The training
+adapter instead selects named callbacks using TorchTitan's LocalCompileConfig.
 """
 
 import logging
-from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
@@ -24,19 +20,6 @@ from torchtitan.models.common.moe import MoE
 
 logger = logging.getLogger(__name__)
 
-
-@dataclass(kw_only=True)
-class CompileConfig:
-    """titaninfra-owned minimal compile-config shape (NOT torchtitan's --
-    see module docstring). Carries exactly the 2 fields apply_compile_
-    moe_safe/maybe_enable_async_tp read; callers (parallelize.py across
-    the migrated families) are responsible for constructing one of these
-    -- a GPU-only wiring concern flagged for dedicated follow-up, not
-    solved here.
-    """
-
-    backend: str = "inductor"
-    enable_async_tensor_parallel: bool = False
 
 # Workaround for PyTorch issue #178887: FakeTensorMode.__init__ triggers
 # recompilation when tracing. Same patch as torchtitan/distributed/compile.py,
@@ -68,31 +51,7 @@ def _unwrap_checkpoint(block: nn.Module) -> nn.Module:
     return inner if inner is not None else block
 
 
-def maybe_enable_async_tp(compile_config: CompileConfig, tp_mesh) -> None:
-    """Enable Inductor async tensor parallelism when configured.
-
-    This mirrors upstream's opt-in symmetric-memory setup. It is a no-op when
-    async TP is disabled or tp_mesh is None.
-    """
-    if not getattr(compile_config, "enable_async_tensor_parallel", False) or tp_mesh is None:
-        return
-
-    import warnings
-
-    group_name = tp_mesh.get_group().group_name
-    from torch.distributed._symmetric_memory import enable_symm_mem_for_group
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", FutureWarning)
-        enable_symm_mem_for_group(group_name)
-
-    torch._inductor.config._micro_pipeline_tp = True
-    logger.info("Async TP is enabled (titaninfra moe-safe path)")
-
-
-def apply_compile_moe_safe(
-    model: nn.Module, compile_config: CompileConfig, tp_mesh=None
-) -> None:
+def apply_compile_moe_safe(model: nn.Module, *, backend: str = "inductor") -> None:
     """Per-submodule compile that skips MoE unless FP8-quantized.
 
     For each TransformerBlock, compiles attention, norms, and dense FFN
@@ -104,10 +63,7 @@ def apply_compile_moe_safe(
     Handles the AC + compile ordering: after AC wraps blocks in
     CheckpointWrapper, we unwrap to reach the actual TransformerBlock
     and compile its direct children (not the whole block).
-
-    Pass the dense TP mesh to enable async TP when applicable.
     """
-    maybe_enable_async_tp(compile_config, tp_mesh)
 
     torch._dynamo.config.capture_scalar_outputs = True
     torch._dynamo.config.skip_fwd_side_effects_in_bwd_under_checkpoint = True
@@ -124,10 +80,10 @@ def apply_compile_moe_safe(
             if is_moe and not _is_fp8_quantized(submodule):
                 skipped_count += 1
                 continue
-            submodule.compile(backend=compile_config.backend, fullgraph=False)
+            submodule.compile(backend=backend, fullgraph=False)
             compiled_count += 1
 
     logger.info(
         f"MoE-safe compile: {compiled_count} submodules compiled, "
-        f"{skipped_count} MoE modules skipped (backend={compile_config.backend})"
+        f"{skipped_count} MoE modules skipped (backend={backend})"
     )

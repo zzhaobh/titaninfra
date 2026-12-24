@@ -16,7 +16,7 @@ import pytest
 from pydantic import ValidationError
 
 from examples.rl.kimi_tool_math import make_kimi_tool_math_config
-from titaninfra.rl import MessageEnvironmentConfig, RLConfig
+from titaninfra.config import ActorEnvironmentConfig, MessageEnvironmentConfig, RLConfig, RLGymConfig
 
 _RECIPE_KWARGS = {"dump_folder": "/tmp/runs", "ckpt_subdir": "ckpt"}
 _FACTORY_PATH = "examples.rl.kimi_tool_math:make_environment"
@@ -37,8 +37,6 @@ def make_actor_config(*, workers=1):
 
 
 def test_actor_environment_config_round_trip_is_distinct_from_inline():
-    from titaninfra.rl import ActorEnvironmentConfig, RLConfig
-
     base = make_kimi_tool_math_config(dump_folder="/tmp/runs", ckpt_subdir="ckpt")
     inline = RLConfig(**base.model_dump(mode="python"))
     assert not isinstance(inline.environment, ActorEnvironmentConfig)
@@ -52,8 +50,6 @@ def test_actor_environment_config_round_trip_is_distinct_from_inline():
 
 
 def test_actor_environment_accepts_multiple_workers():
-    from titaninfra.rl import ActorEnvironmentConfig
-
     config = make_actor_config(workers=3)
     assert type(config.environment) is ActorEnvironmentConfig
     assert config.environment.workers == 3
@@ -81,9 +77,7 @@ def test_actor_environment_accepts_the_rlgym_paths_with_canonical_kwargs():
     # other message environment; the pinned paths carry the same derived
     # invariants on this arm as on the typed arm (the root validates them
     # whichever union arm the payload resolved to).
-    from titaninfra.rl import ActorEnvironmentConfig
-    from titaninfra.rl.gym import RLGymConfig
-    from titaninfra.rl.gym.config import RL_GYM_DATASET_PATH, RL_GYM_FACTORY_PATH
+    from titaninfra.config.gym import RL_GYM_DATASET_PATH, RL_GYM_FACTORY_PATH
 
     config = RLConfig(
         **_actor_payload(
@@ -132,10 +126,9 @@ def test_actor_environment_accepts_the_rlgym_paths_with_canonical_kwargs():
 
 
 def test_actor_environment_requires_workers_and_keeps_message_fields():
-    import titaninfra.rl
-    from titaninfra.rl import ActorEnvironmentConfig
+    import titaninfra.config
 
-    assert "ActorEnvironmentConfig" in titaninfra.rl.__all__
+    assert "ActorEnvironmentConfig" in titaninfra.config.__all__
 
     config = make_actor_config()
     environment = config.environment
@@ -173,8 +166,6 @@ def test_actor_environment_rejects_invalid_turn_counts(value):
 
 
 def test_inline_and_actor_dumps_never_validate_as_the_other_arm():
-    from titaninfra.rl import ActorEnvironmentConfig
-
     base = make_kimi_tool_math_config(**_RECIPE_KWARGS)
     inline_dump = base.model_dump(mode="python")["environment"]
     assert "workers" not in inline_dump

@@ -3,12 +3,9 @@
 The observer is a compositional wrapper over the upstream trainer loss
 (``engine.loss_fn``): it forwards to the inner loss verbatim — the original
 loss and metrics objects come back unchanged — and additionally recomputes
-the per-token trainer logprobs under ``torch.no_grad()`` with exactly the
-upstream DAPO arguments (``compute_logprobs`` with
-``vocab_parallel_group=spmd_mesh_group("tp")``, ``return_entropy=True``,
-``global_vocab_size=inner.global_vocab_size`` and the batch
-``temperature``). No second model forward happens: the observation reuses
-the logits the engine already produced for the loss.
+the per-token trainer logprobs under ``torch.no_grad()`` with the upstream
+DAPO vocabulary, temperature and TP group. Observation reuses the loss
+logits and skips the entropy calculation.
 
 Contract pinned here:
 
@@ -102,6 +99,31 @@ def test_observer_returns_inner_loss_and_metrics_verbatim():
     assert labels_seen is labels
     assert gltc_seen is None
     assert kwargs_seen == loss_inputs
+
+
+def test_observer_skips_redundant_entropy_with_identical_scores(monkeypatch):
+    from torchtitan.components import loss
+
+    real = loss.compute_logprobs
+    calls = []
+
+    def record(*args, **kwargs):
+        calls.append(kwargs.get("return_entropy"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(loss, "compute_logprobs", record)
+    logits, labels = _logits_labels(9, seed=1)
+    temperature = torch.linspace(0.5, 1.5, 9)
+    expected, _ = real(
+        logits, labels, temperature=temperature, global_vocab_size=_VOCAB,
+        vocab_parallel_group=None, return_entropy=True,
+    )
+    inputs = _loss_inputs(9, behavior=expected)
+    inputs["temperature"] = temperature
+    observer = LogprobULPObserver(_FakeInnerLoss())
+    observer(logits, labels, global_loss_token_counts=None, **inputs)
+    assert calls == [False]
+    assert observer.drain()["exact_fraction"] == 1.0
 
 
 def test_observer_recomputes_logprobs_bitwise_against_cross_entropy():
@@ -354,7 +376,7 @@ def test_chunk_alignment_failures():
 
 
 def test_response_origin_uses_final_coordinates_after_empty_unequal_microbatch():
-    from titaninfra.rl.config import RolloutParityConfig
+    from titaninfra.config import RolloutParityConfig
     from titaninfra.rl.diagnostics.response_origin import PackedResponseSpan
 
     observer = LogprobULPObserver(

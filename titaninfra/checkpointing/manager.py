@@ -28,6 +28,7 @@ class CheckpointEvent:
     step: int | None
     result: Any = None
     error: BaseException | None = None
+    last_step: bool = False
 
 
 def _observed(method):
@@ -41,12 +42,14 @@ def _observed(method):
         step = None if operation == "close" else (
             args[0] if args else kwargs.get("curr_step" if operation == "save" else "step", -1)
         )
+        last_step = operation == "save" and (args[1] if len(args) > 1 else kwargs.get("last_step", False))
         path = getattr(self, "folder", None)
         started = monotonic()
 
         def emit(stage, *, result=None, error=None):
             try:
-                observer(CheckpointEvent(operation, stage, monotonic() - started, path, step, result, error))
+                observer(CheckpointEvent(operation, stage, monotonic() - started, path, step, result, error,
+                                         last_step=last_step))
             except BaseException:
                 try:
                     logger.warning("checkpoint observer failed: %s %s", operation, stage, exc_info=True)
@@ -130,7 +133,13 @@ def _with_save_heartbeat(method):
     return call
 
 
+class _TrainingRestore(dict):
+    """Preserve a full load request even when exclusions reduce it to just model keys."""
+
+
 class TitanInfraCheckpointManager(CheckpointManager):
+    _execution_tag: str | None = None
+
     @dataclass(kw_only=True, slots=True)
     class Config(CheckpointManager.Config):
         heartbeat_enabled: bool = True
@@ -169,6 +178,35 @@ class TitanInfraCheckpointManager(CheckpointManager):
         self.heartbeat_interval_seconds = config.heartbeat_interval_seconds
         self.heartbeat_join_timeout_seconds = config.heartbeat_join_timeout_seconds
         super().__init__(config=config, **kwargs)
+
+    def _flattened_model_states_sd(self, state_dict=None):
+        states = super()._flattened_model_states_sd(state_dict)
+        # The pinned manager calls without arguments for full saves only.
+        # Last-step weight exports bypass this path.
+        if state_dict is None and self._execution_tag:
+            from .execution import _KEY
+
+            states["train_state"] = {**states["train_state"].state_dict(), _KEY + self._execution_tag: True}
+        return states
+
+    def _states_to_load(self, model_only):
+        states = super()._states_to_load(model_only)
+        return states if model_only or self._execution_tag is None else _TrainingRestore(states)
+
+    def _load_checkpoint(self, states, checkpoint_id, *, from_hf, from_quantized):
+        if from_hf or not isinstance(states, _TrainingRestore):
+            return super()._load_checkpoint(
+                states, checkpoint_id, from_hf=from_hf, from_quantized=from_quantized
+            )
+        import torch.distributed.checkpoint as dcp
+
+        from .execution import execution_reader
+
+        # Mirror TorchTitan 0.5's native DCP branch with a checked storage reader.
+        # DCP propagates metadata errors through its existing plan collective.
+        data = self._flattened_model_states_sd(states)
+        dcp.load(data, storage_reader=execution_reader(checkpoint_id, self._execution_tag))
+        states["model"].load_state_dict(data)
 
     def maybe_wait_for_staging(self):
         if not getattr(self, "load_only", False):

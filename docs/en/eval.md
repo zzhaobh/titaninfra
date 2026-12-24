@@ -1,6 +1,6 @@
 # Offline checkpoint evaluation
 
-[简体中文](../zh-CN/eval.md) · [README](../../README.md) · [Message system specification](message-system.md)
+[简体中文](../zh-CN/eval.md) · [Python · EvalConfig](public-api.md#evalconfig) · [README](../../README.md) · [Message system specification](message-system.md)
 
 `python -m titaninfra.eval` manually evaluates a local training checkpoint without network access.
 Prompt encoding and completion parsing always use the native TitanInfra family encoders
@@ -13,7 +13,7 @@ stack for DCP conversion. Use `--trust-remote-code` only for reviewed local code
 
 ## Run and compare
 
-This comparison scores generated answers. To check the binary loss masks used by `in_memory` training, inspect the [encoded labels](api.md#to_ir_messages) separately.
+This comparison scores generated answers. To check the binary loss masks used by `full_preload` training, inspect the [encoded labels](api.md#to_ir_messages) separately.
 
 Compare two Kimi-VL-A3B Thinking checkpoints (16B MoE) on the same text questions. Use the matching local tokenizer for both steps. Review `tokenization_moonshot.py` before allowing local Python code to run.
 

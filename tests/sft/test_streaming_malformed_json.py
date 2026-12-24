@@ -7,7 +7,7 @@ import logging
 
 import pytest
 
-from titaninfra.config.data import StreamConfig
+from titaninfra.config import StreamConfig
 from titaninfra.data.native_documents import _make_messages_doc_iter
 
 _GOOD_MESSAGES = json.dumps(

@@ -5,9 +5,10 @@ import os
 from types import SimpleNamespace
 
 import pytest
+from pydantic import ValidationError
 
 from tests.conftest import make_test_train_config
-from titaninfra.monitoring.config import LoggingConfig
+from titaninfra.config import LoggingConfig
 from titaninfra.monitoring.experiment import TrackioProjection
 from titaninfra.monitoring.run import resolve_run_paths
 from titaninfra.utils import wandb
@@ -109,6 +110,26 @@ def test_archive_restore_requires_training_state():
     setup.initial_load_path = "step-3"
     assert _resume_metrics(train, setup)
     assert not _resume_metrics(train.model_copy(update={"initial_load_model_only": True}), setup)
-    assert not _resume_metrics(train.model_copy(update={"exclude_from_loading": ["optimizer"]}), setup)
     setup.initial_load_in_hf = True
     assert not _resume_metrics(train, setup)
+
+
+@pytest.mark.parametrize("component", ["optimizer", "train_state"])
+def test_archive_does_not_resume_metrics_on_partial_restore(component):
+    from titaninfra.engine.pretrain import _resume_metrics
+
+    train = make_test_train_config(data_loading="full_preload", logging={"project": "archive"})
+    setup = SimpleNamespace(initial_load_path="step-3", initial_load_in_hf=False)
+    assert _resume_metrics(train, setup)
+    partial = train.model_copy(update={"exclude_from_loading": [component]})
+    assert not _resume_metrics(partial, setup)
+
+
+def test_grain_rejects_partial_restore_before_archive_setup():
+    options = {"data_loading": "streaming", "logging": {"project": "archive"}}
+    train = make_test_train_config(**options)
+    with pytest.raises(ValidationError, match="Grain requires full checkpoint state"):
+        make_test_train_config(**options, exclude_from_loading=["optimizer"])
+    with pytest.raises(ValidationError, match="Grain requires full checkpoint state"):
+        train.model_copy(update={"exclude_from_loading": ["optimizer"]})
+    assert train.exclude_from_loading == []

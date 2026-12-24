@@ -6,7 +6,7 @@ import pytest
 from pydantic import ValidationError
 
 from examples.rl.inkling2_mini_grpo import build_config
-from titaninfra.rl import RLConfig
+from titaninfra.config import RLConfig
 from titaninfra.rl.runtime import monarch
 
 

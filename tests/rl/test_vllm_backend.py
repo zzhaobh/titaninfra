@@ -20,9 +20,8 @@ import pytest
 from pydantic import ValidationError
 
 from tests.rl.vllm_response_support import _config, _FakeTransport, _tokens_response
-from titaninfra.rl import ExpertReplayConfig
+from titaninfra.config import ExpertReplayConfig, VLLMConfig
 from titaninfra.rl.backends.vllm.client import VLLMGenerateClient
-from titaninfra.rl.backends.vllm.config import VLLMConfig
 from titaninfra.rl.backends.vllm.errors import (
     VLLMBackendError,
     VLLMHTTPError,

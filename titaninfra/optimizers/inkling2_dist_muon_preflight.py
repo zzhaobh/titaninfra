@@ -88,54 +88,9 @@ _EP8_EXPERT_PLAN = {
 
 def _language_inventory():
     """Expected FQNs, global shapes and first-stage roles for this one Mini revision."""
-    expected = {
-        "tok_embeddings.weight": ((201024, 2304), _ADAMW),
-        "lm_head.weight": ((200058, 2304), _ADAMW),
-        "embed_norm.weight": ((2304,), _ADAMW),
-        "norm.weight": ((2304,), _ADAMW),
-        "final_query": ((2304,), _ADAMW),
-        "message_query": ((12, 4, 2304), _ADAMW),
-    }
-    for layer in range(24):
-        full = (layer + 1) % 6 == 0
-        table = {
-            "attention.wq.weight": ((3072, 2304), _NATIVE_DENSE),
-            "attention.wk.weight": ((1024, 2304), _NATIVE_DENSE),
-            "attention.wv.weight": ((1024, 2304), _NATIVE_DENSE),
-            "attention.wo.weight": ((2304, 3072), _NATIVE_DENSE),
-            "attention.wr.weight": ((384, 2304), _NATIVE_DENSE),
-            "attention.wsink.weight": ((24, 2304), _NATIVE_DENSE),
-            "attention.wgate.weight": ((3072, 2304), _ADAMW),
-            "attention.q_scale": ((24, 128), _ADAMW),
-            "attention.rel_scale": ((24, 16), _ADAMW),
-            "attention.rel_proj": ((16, 1024), _NATIVE_DENSE),
-            "attention_norm.weight": ((2304,), _ADAMW),
-            "ffn_norm.weight": ((2304,), _ADAMW),
-            "mlp_query": ((2304,), _ADAMW),
-            "attention_conv": ((2304, 1, 4), _ADAMW),
-            "ffn_conv": ((2304, 1, 4), _ADAMW),
-            "feed_forward.router.gate.weight": ((128, 2304), _ADAMW),
-            "feed_forward.routed_experts.w13.weight": ((128, 2, 1152, 2304), _NATIVE_EXPERT),
-            "feed_forward.routed_experts.w2.weight": ((128, 2304, 1152), _NATIVE_EXPERT),
-        }
-        for kind in ("k", "v"):
-            table[f"attention.{kind}_conv_weight"] = ((4, 1024), _NATIVE_DENSE) if full else ((1024, 1, 4), _ADAMW)
-        if full:
-            for kind in ("k", "v"):
-                table[f"attention.w{kind}_taps.weight"] = ((32, 2304), _NATIVE_DENSE)
-                table[f"{kind}_norm.weight"] = ((2304,), _ADAMW)
-        if layer:
-            # Three rows across a four-rank shard mesh need a real empty-shard
-            # validation before changing this parameter's optimizer.
-            table["attn_query"] = ((3, 2304), _DEFERRED_QUERY) if full else ((2304,), _ADAMW)
-        if 6 <= layer < 18:
-            for branch in ("q", "k", "v", "mlp"):
-                prefix = f"message_gates.{branch}"
-                table[f"{prefix}.down_proj.weight"] = ((64, 4608), _ADAMW)
-                table[f"{prefix}.forget_gate_proj.weight"] = ((2304, 64), _ADAMW)
-                table[f"{prefix}.message_gate_proj.weight"] = ((2304, 64), _ADAMW)
-        expected.update({f"layers.{layer}.{name}": record for name, record in table.items()})
-    return expected
+    from titaninfra.planning.shapes import mini_language_inventory
+
+    return mini_language_inventory()
 
 
 def _inventory(model, overrides, *, ep=4):

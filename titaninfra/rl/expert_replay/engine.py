@@ -28,7 +28,8 @@ route bytes (the C-contiguous CPU tensor exactly as the
 plus the native-vs-replay route-mismatch counts per microbatch (compared
 rows, mismatched rows and the total-counts-derived mismatch rate; only
 counts reach the accumulator — the raw ID rows never leave the replay
-state), all computed on CPU before the device move.
+state). The CPU padding count identifies empty microbatches before the
+device move. Other microbatches compare native routes on the router device.
 ``drain_expert_replay_metrics`` returns the snapshot and resets it — the
 raw arrays never leave the engine.
 
@@ -92,9 +93,11 @@ class _ReplayStepAccumulator:
         "_num_native_route_rows",
         "_num_route_mismatch_rows",
         "_hasher",
+        "_compare_native_routes",
     )
 
-    def __init__(self) -> None:
+    def __init__(self, *, compare_native_routes: bool = True) -> None:
+        self._compare_native_routes = compare_native_routes
         self._num_route_rows = 0
         self._num_padding_rows = 0
         self._num_consumed_layers = 0
@@ -102,12 +105,29 @@ class _ReplayStepAccumulator:
         self._num_route_mismatch_rows = 0
         self._hasher = hashlib.sha256()
 
-    def note_routes(self, routes_cpu: torch.Tensor) -> None:
-        """Accumulate one microbatch's packed routes (CPU, signed integer)."""
-        canonical = routes_cpu.contiguous()
+    def prepare_state(
+        self, container: RoutedExpertsReplayInput, device: torch.device, expected_layers: tuple[int, ...]
+    ) -> ReplayState:
+        """Count the packed CPU rows once, before moving this microbatch to the router."""
+        canonical = container.tensor.contiguous()
         self._hasher.update(canonical.numpy().tobytes())
-        self._num_route_rows += int(canonical.shape[0])
-        self._num_padding_rows += int((canonical == -1).all(dim=(1, 2)).sum().item())
+        rows = int(canonical.shape[0])
+        padding = int((canonical == -1).all(dim=(1, 2)).sum().item())
+        self._num_route_rows += rows
+        self._num_padding_rows += padding
+        state = ReplayState(
+            routes=container.to(device),
+            expected_layer_indices=expected_layers,
+            compare_native_routes=self._compare_native_routes,
+        )
+        if not state.compare_native_routes:
+            return state
+        # Only the exact packed input can prove that every visit is empty.
+        # The loss mask and cumulative step counts cannot establish this.
+        state._native_stats().padding_only = (
+            padding == rows and type(container) is RoutedExpertsReplayInput and type(container.tensor) is torch.Tensor
+        )
+        return state
 
     def note_consumed_layers(self, count: int) -> None:
         self._num_consumed_layers += count
@@ -127,12 +147,17 @@ class _ReplayStepAccumulator:
         return self._num_route_rows == 0
 
     def snapshot(self) -> dict[str, Any]:
-        num_native_route_rows = self._num_native_route_rows
-        return {
+        required = {
             "expert_replay/num_route_rows": self._num_route_rows,
             "expert_replay/num_padding_rows": self._num_padding_rows,
             "expert_replay/num_consumed_layers": self._num_consumed_layers,
             "expert_replay/routes_sha256": self._hasher.hexdigest(),
+        }
+        if not self._compare_native_routes:
+            return required
+        num_native_route_rows = self._num_native_route_rows
+        return {
+            **required,
             "expert_replay/num_native_route_rows": num_native_route_rows,
             "expert_replay/num_route_mismatch_rows": self._num_route_mismatch_rows,
             # Derived from the TOTAL counts — never an average of per-layer or
@@ -151,7 +176,15 @@ def replay_microbatch(
     model_kwargs: dict[str, Any],
     expected_layers: tuple[int, ...],
     accumulator: _ReplayStepAccumulator | None = None,
+    *,
+    compare_native_routes: bool | None = None,
 ) -> Iterator[None]:
+    """Use the accumulator's audit policy, or the standalone caller's explicit request."""
+    if compare_native_routes is not None:
+        if accumulator is not None:
+            raise ValueError("the replay accumulator owns the native route comparison policy")
+        if not isinstance(compare_native_routes, bool):
+            raise TypeError("compare_native_routes must be a bool")
     if isinstance(inputs, tuple):
         raise ValueError(
             "expert replay does not support tuple/MTP microbatch inputs: the recorded "
@@ -170,9 +203,15 @@ def replay_microbatch(
             "model_kwargs['routed_experts'] must be a RoutedExpertsReplayInput, got "
             f"{type(container).__name__}; native fallback is forbidden."
         )
-    if accumulator is not None:
-        accumulator.note_routes(container.tensor)
-    state = ReplayState(routes=container.to(inputs.device), expected_layer_indices=expected_layers)
+    state = (
+        accumulator.prepare_state(container, inputs.device, expected_layers)
+        if accumulator is not None
+        else ReplayState(
+            routes=container.to(inputs.device),
+            expected_layer_indices=expected_layers,
+            compare_native_routes=True if compare_native_routes is None else compare_native_routes,
+        )
+    )
     with activate_replay(state):
         yield
     if not state.all_layers_consumed():
@@ -183,7 +222,8 @@ def replay_microbatch(
         )
     if accumulator is not None:
         accumulator.note_consumed_layers(len(state.consumed_layer_indices))
-        accumulator.note_native_route_rows(state.native_route_rows, state.native_mismatch_rows)
+        if state.compare_native_routes:
+            accumulator.note_native_route_rows(state.native_route_rows, state.native_mismatch_rows)
 
 
 class ExpertReplayEngineMixin:
@@ -199,7 +239,11 @@ class ExpertReplayEngineMixin:
     _expert_replay_expected_layers: tuple[int, ...]
     _expert_replay_accumulator: _ReplayStepAccumulator
 
+    def _new_replay_accumulator(self) -> _ReplayStepAccumulator:
+        return _ReplayStepAccumulator(compare_native_routes=self.compare_native_routes)
+
     def __init__(self, *args: Any, expert_replay_expected_layers: tuple[int, ...], **kwargs: Any) -> None:
+        self.compare_native_routes = True
         self._expert_replay_expected_layers = _validate_expected_layers(expert_replay_expected_layers)
         super().__init__(*args, **kwargs)
         model_config = getattr(self, "model_config", None)
@@ -229,7 +273,7 @@ class ExpertReplayEngineMixin:
                     "the recorded routes cover the full packed sequence while CP shards "
                     "the inputs per rank, so replay rows would misalign with tokens."
                 )
-        self._expert_replay_accumulator = _ReplayStepAccumulator()
+        self._expert_replay_accumulator = self._new_replay_accumulator()
 
     def _non_pp_forward_backward_microbatch(
         self,
@@ -258,7 +302,7 @@ class ExpertReplayEngineMixin:
     ) -> Any:
         # Per-step isolation: counters accumulated by a failed or abandoned
         # step never leak into the next committed step's drain.
-        self._expert_replay_accumulator = _ReplayStepAccumulator()
+        self._expert_replay_accumulator = self._new_replay_accumulator()
         return super().forward_backward(
             microbatch_groups=microbatch_groups,
             global_loss_token_counts=global_loss_token_counts,
@@ -274,7 +318,7 @@ class ExpertReplayEngineMixin:
         packed route bytes.
         """
         accumulator = self._expert_replay_accumulator
-        self._expert_replay_accumulator = _ReplayStepAccumulator()
+        self._expert_replay_accumulator = self._new_replay_accumulator()
         if accumulator.empty:
             return {}
         return accumulator.snapshot()

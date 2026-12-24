@@ -2,7 +2,7 @@
 
 Pure Python domain code: no network happens at import time. The optional
 ``datasets`` dependency is imported lazily inside ``load_squad_rows`` and is
-only exercised when ``SQuADDataset.Config.build()`` is called explicitly.
+only exercised when ``SQuADDatasetConfig.build()`` is called explicitly.
 """
 
 from __future__ import annotations
@@ -10,21 +10,18 @@ from __future__ import annotations
 import hashlib
 import random
 from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any
 
-from pydantic import BaseModel, ConfigDict, Field
-
+from titaninfra.config.datasets import SQUAD_REVISION as SQUAD_REVISION
+from titaninfra.config.datasets import DatasetSplit as Split
 from titaninfra.rl.types import Sample
 
-SQUAD_DATASET = "rajpurkar/squad"
-# Verified ``main`` branch HEAD of ``rajpurkar/squad`` via the HF Hub API on
-# 2026-11-28 (the ``/api/datasets`` ``sha`` agrees with the ``refs/heads/main``
-# ``targetCommit``). The ``script`` branch and ``refs/convert/parquet`` ref are
-# deliberately not pinned.
-SQUAD_REVISION = "7b6d24c440a36b6815f21b70d25016731768db1f"
+if TYPE_CHECKING:
+    from titaninfra.config import SQuADDatasetConfig
 
-Split = Literal["train", "validation"]
+SQUAD_DATASET = "rajpurkar/squad"
 
 
 def load_squad_rows(split: Split, revision: str) -> list[Mapping]:
@@ -73,6 +70,7 @@ def squad_sample(row: Mapping) -> Sample:
     )
 
 
+@dataclass(frozen=True, slots=True)
 class SQuADDataset:
     """Fixed-revision, short-context SQuAD dataset over the shared Sample record.
 
@@ -84,32 +82,24 @@ class SQuADDataset:
     ``revision`` / ``split`` provenance in their metadata.
     """
 
-    class Config(BaseModel):
-        model_config = ConfigDict(extra="forbid", frozen=True)
+    config: SQuADDatasetConfig
 
-        split: Split
-        revision: str = SQUAD_REVISION
-        seed: int = 0
-        max_samples: int | None = Field(default=None, ge=1)
-        max_prompt_chars: int | None = Field(default=None, ge=1)
-
-        def build(self) -> Iterator[Sample]:
-            rows = list(load_squad_rows(self.split, self.revision))
-            if self.max_samples is not None:
-                random.Random(self.seed).shuffle(rows)
-            kept: list[Sample] = []
-            for row in rows:
-                sample = squad_sample(row)
-                content = sample.messages[0]["content"]
-                if self.max_prompt_chars is not None and len(content) > self.max_prompt_chars:
-                    continue
-                metadata = dict(sample.metadata)
-                metadata["source"] = SQUAD_DATASET
-                metadata["revision"] = self.revision
-                metadata["split"] = self.split
-                kept.append(
-                    Sample(sample_id=sample.sample_id, messages=sample.messages, metadata=metadata)
-                )
-                if self.max_samples is not None and len(kept) >= self.max_samples:
-                    break
-            return iter(kept)
+    def build(self) -> Iterator[Sample]:
+        config = self.config
+        rows = list(load_squad_rows(config.split, config.revision))
+        if config.max_samples is not None:
+            random.Random(config.seed).shuffle(rows)
+        kept: list[Sample] = []
+        for row in rows:
+            sample = squad_sample(row)
+            content = sample.messages[0]["content"]
+            if config.max_prompt_chars is not None and len(content) > config.max_prompt_chars:
+                continue
+            metadata = dict(sample.metadata)
+            metadata["source"] = SQUAD_DATASET
+            metadata["revision"] = config.revision
+            metadata["split"] = config.split
+            kept.append(Sample(sample_id=sample.sample_id, messages=sample.messages, metadata=metadata))
+            if config.max_samples is not None and len(kept) >= config.max_samples:
+                break
+        return iter(kept)

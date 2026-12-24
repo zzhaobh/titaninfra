@@ -3,8 +3,7 @@ import os
 
 import pytest
 
-from titaninfra.config.data import StreamConfig
-from titaninfra.config.message_mask import MessageMaskConfig
+from titaninfra.config import MessageMaskConfig, StreamConfig
 from titaninfra.rl.environments.message import LocalToolEnv
 from titaninfra.rl.environments.renderer import FamilyMessageRenderer
 from titaninfra.rl.message_mask import apply_message_mask
@@ -205,7 +204,8 @@ def test_replay_length(tok, tmp_path, thought):
 
 
 def observation_case(tok, tmp_path, thought):
-    from titaninfra.rl.environments.message import MessageRolloutConfig, run_message_rollout
+    from titaninfra.config import MessageRolloutConfig
+    from titaninfra.rl.environments.message import run_message_rollout
     from titaninfra.rl.training import rollout_to_training_sample
 
     r = FamilyMessageRenderer(tok, "qwen3")

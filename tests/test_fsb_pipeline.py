@@ -7,8 +7,7 @@ import pytest
 from transformers import AutoTokenizer
 
 from tests.oracle._jinja_oracle._jinja_renderer import tokenize_with_hf_template
-from titaninfra.config.data import StreamConfig
-from titaninfra.config.message_mask import MessageMaskConfig
+from titaninfra.config import MessageMaskConfig, StreamConfig
 from titaninfra.data.grain_documents import process_window
 from titaninfra.data.grain_records import convert, inspect, read
 from titaninfra.data.grain_sources import RawRow

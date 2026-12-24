@@ -8,7 +8,7 @@ from titaninfra.rl.services.trainer import _default_loss_config
 
 
 def _config(**kwargs):
-    from titaninfra.rl import GSPOConfig
+    from titaninfra.config import GSPOConfig
 
     return GSPOConfig(**dict(dict(group_size=2, num_prompts_per_step=1, clip_epsilon=0.2), **kwargs))
 
@@ -105,7 +105,7 @@ def test_sequence_mean_counts_only_active_documents_across_microbatches():
 
 def test_recipe_roundtrip_and_off_policy_gate():
     from examples.rl.kimi_dr_grpo import build_config
-    from titaninfra.rl import GSPOConfig, PipelinedConfig, RLConfig
+    from titaninfra.config import GSPOConfig, PipelinedConfig, RLConfig
 
     base = build_config()
     data = base.model_dump()
@@ -124,3 +124,47 @@ def test_recipe_roundtrip_and_off_policy_gate():
 def test_gspo_rejects_chunk_local_backward_explicitly():
     with pytest.raises(ValueError, match='complete responses'):
         _config(num_loss_chunks=2)
+
+
+@pytest.mark.parametrize("reduction", ["sequence_mean", "token_mean"])
+@pytest.mark.parametrize("counts", [None, torch.tensor([5])])
+def test_unmetered_gspo_preserves_sequence_clipping_and_mask(monkeypatch, reduction, counts):
+    from titaninfra.rl.backends import gspo
+
+    calls = []
+    compute = gspo.compute_logprobs
+
+    def observe(*args, **kwargs):
+        calls.append(kwargs["return_entropy"])
+        return compute(*args, **kwargs)
+
+    monkeypatch.setattr(gspo, "compute_logprobs", observe)
+    algorithm = _config(loss_reduction=reduction)
+    # The first sequence has ratio one, the third clips, and the last has no valid token.
+    ratios = torch.tensor([2.0, 0.5, 1.0, 1.1, 2.0, 2.0, float("nan"), 1.0])
+    inputs = dict(
+        generator_logprobs=torch.log(0.5 / ratios),
+        temperature=torch.full((8,), 0.75),
+        advantages=torch.tensor([1.0, 1.0, 0.0, -1.0, 1.0, 1.0, 1.0, -1.0]),
+        loss_mask=torch.tensor([True, True, False, True, True, True, True, False]),
+        positions=torch.tensor([0, 1, 2, 0, 0, 1, 0, 1]),
+        global_sequences=torch.tensor(3),
+    )
+
+    def run(count, **options):
+        loss_fn = _default_loss_config(algorithm, global_vocab_size=2, **options).build()
+        logits = torch.zeros(8, 2, requires_grad=True)
+        loss, metrics = loss_fn(logits, torch.zeros(8, dtype=torch.long), count, **inputs)
+        loss.backward()
+        return loss.detach(), logits.grad, metrics
+
+    expected, gradient, full = run(counts)
+    loss, grad, metrics = run(counts, collect_metrics=False)
+    assert calls == [True, False]
+    assert "trainer/entropy/mean" in full and "loss/ratio_clipped_frac" in full
+    assert metrics.keys() == {"loss/mean"} and not metrics["loss/mean"].requires_grad
+    assert torch.equal(metrics["loss/mean"], loss) and torch.equal(loss, expected)
+    assert torch.equal(grad, gradient)
+    assert grad.abs().sum(dim=1).nonzero().flatten().tolist() == [0, 1, 3]
+    with pytest.raises(ValueError, match="global_loss_token_counts"):
+        run(torch.tensor([5, 1]), collect_metrics=False)

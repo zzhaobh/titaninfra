@@ -8,7 +8,7 @@ import torch.nn as nn
 import torch.optim as optim
 
 from tests.conftest import make_test_train_config
-from titaninfra.config.train import MoEBiasSchedule
+from titaninfra.config import MoEBiasSchedule
 from titaninfra.engine._pretrain_helpers import _setup_moe_bias_schedule, apply_calibration_schedule
 
 
@@ -26,11 +26,11 @@ class TestMoEBiasScheduleConfig:
         assert cfg.freeze_after == 5000
 
     def test_train_config_none_by_default(self):
-        t = make_test_train_config(lr=1e-4, seq_len=4096, global_batch_size=8)
+        t = make_test_train_config(optimizer={"lr": 1e-4}, seq_len=4096, global_batch_size=8)
         assert t.moe_bias_schedule is None
 
     def test_train_config_with_schedule(self):
-        t = make_test_train_config(lr=1e-4, seq_len=4096, global_batch_size=8,
+        t = make_test_train_config(optimizer={"lr": 1e-4}, seq_len=4096, global_batch_size=8,
                         moe_bias_schedule=MoEBiasSchedule(calibration_steps=100, freeze_after=9000))
         assert t.moe_bias_schedule.calibration_steps == 100
         assert t.moe_bias_schedule.freeze_after == 9000
@@ -89,7 +89,7 @@ def _make_trainer(model):
 
 
 def _tc(calibration_steps=0, calibration_multiplier=50.0, freeze_after=None):
-    return make_test_train_config(lr=0.1, seq_len=4096, global_batch_size=8,
+    return make_test_train_config(optimizer={"lr": 0.1}, seq_len=4096, global_batch_size=8,
                        moe_bias_schedule=MoEBiasSchedule(
                            calibration_steps=calibration_steps,
                            calibration_multiplier=calibration_multiplier,
@@ -120,7 +120,7 @@ class TestSetupMoeBiasSchedule:
     def test_noop_when_schedule_none(self):
         model = _MockModel()
         trainer, optimizer = _make_trainer(model)
-        tc = make_test_train_config(lr=0.1, seq_len=4096, global_batch_size=8)
+        tc = make_test_train_config(optimizer={"lr": 0.1}, seq_len=4096, global_batch_size=8)
         _setup_moe_bias_schedule(trainer, tc, _mc())
         _step(trainer, optimizer, model)
         assert model.moe.load_balance_coeff == 1e-3
@@ -236,7 +236,7 @@ class TestApplyCalibrationSchedule:
         assert abs(optimizer.param_groups[0]["lr"] - 0.1) < 1e-6
 
     def test_noop_when_no_schedule(self):
-        train_config = make_test_train_config(lr=0.1, seq_len=4096, global_batch_size=8)
+        train_config = make_test_train_config(optimizer={"lr": 0.1}, seq_len=4096, global_batch_size=8)
         trainer = MagicMock()
         trainer.config.training.steps = 100
         apply_calibration_schedule(trainer, train_config)
@@ -248,11 +248,11 @@ def test_native_bias_schedule(coeff, completed, frozen):
     from dataclasses import replace
     from types import SimpleNamespace as NS
 
-    from titaninfra.models.inkling2_loop.flavors import _DEBUG, _moe
+    from titaninfra.models.inkling2_loop.flavors import MODEL_FLAVORS, _moe
     from titaninfra.models.inkling2_loop.model import Inkling2Mini
 
     base = coeff or 0.001
-    spec = _moe(replace(_DEBUG, num_experts=4, top_k=1), enable_ep=False)
+    spec = _moe(replace(MODEL_FLAVORS["debugmodel"], num_experts=4, top_k=1), enable_ep=False)
     moe = replace(spec, load_balance_coeff=base, freeze_expert_bias=frozen).build()
     model = nn.Module()
     model.layers = nn.ModuleList([nn.Module()])
@@ -292,7 +292,7 @@ def test_torchtitan_backend_applies_the_calibration_schedule():
 
     ``apply_calibration_schedule`` extends the training step count by the
     calibration prefix and keeps the LR at zero during it. It used to run
-    only on the Grain backend, so a ``data_backend="torchtitan"`` run
+    only on the Grain backend, so a ``data_loading="full_preload"`` run
     silently trained ``steps`` instead of ``steps + calibration_steps``.
     """
     import ast

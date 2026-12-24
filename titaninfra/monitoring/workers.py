@@ -23,9 +23,9 @@ class _BareWorkerFormatter(logging.Formatter):
 
 
 class WorkerLoggingOutput:
-    def __init__(self, identity: RunIdentity, *, role: str, rank: int, replica_index=None, monitor_config=None):
-        from titaninfra.monitoring.adapters import open_structured_logging
-
+    def __init__(
+        self, identity: RunIdentity, *, role: str, rank: int, replica_index=None, monitor_config=None, enabled=True
+    ):
         _validate_claimed_path(identity.paths.attempt_root)
         self.identity = identity
         self.closed = False
@@ -41,7 +41,7 @@ class WorkerLoggingOutput:
         self.console = None
         self.monitor = None
         self.native_console = None
-        from titaninfra.monitoring.config import ResourceMonitorConfig
+        from titaninfra.config import ResourceMonitorConfig
 
         self.monitor_config = monitor_config or ResourceMonitorConfig()
         label = role if replica_index is None else f"{role}-{replica_index}"
@@ -51,11 +51,21 @@ class WorkerLoggingOutput:
                       "role": role, "rank": rank, "pid": os.getpid(), "host": socket.gethostname(),
                       "replica_index": replica_index, "status": "starting", "config_digest": identity.config_digest,
                       "console_coverage": "worker Python logging; native vLLM/EngineCore fds not captured"}
-        self.handler = logging.FileHandler(self.directory.with_suffix(".log"), encoding="utf-8")
-        self.handler.setFormatter(_BareWorkerFormatter())
+        self.handler = None
         try:
-            self.persist()
+            # Keep ownership, failures, placement and checkpoint receipts in
+            # the attempt directory even when no log sinks are opened.
+            if not enabled:
+                self.state.update(status="ready", console_coverage="disabled")
+                self.persist()
+                return
+
+            from titaninfra.monitoring.adapters import open_structured_logging
             from titaninfra.monitoring.console import NativeConsoleCapture
+
+            self.handler = logging.FileHandler(self.directory.with_suffix(".log"), encoding="utf-8")
+            self.handler.setFormatter(_BareWorkerFormatter())
+            self.persist()
 
             console_directory = (identity.paths.attempt_root / 'console' / socket.gethostname()
                                  / label / self.directory.name)

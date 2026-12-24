@@ -10,7 +10,7 @@ from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.models.common.multimodal import add_zero_vision_dependency
 
-from titaninfra.config.data import ResolutionPolicy, StreamConfig
+from titaninfra.config import ResolutionPolicy, StreamConfig
 from titaninfra.data.grain_loader import GrainLoader
 from titaninfra.models.inkling2_loop.flavors import model_registry
 

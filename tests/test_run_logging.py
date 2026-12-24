@@ -9,7 +9,7 @@ from dataclasses import FrozenInstanceError, fields
 import pytest
 
 from tests.conftest import make_test_train_config
-from titaninfra.monitoring.config import LoggingConfig
+from titaninfra.config import LoggingConfig
 from titaninfra.monitoring.logging import LocalLoggingSink
 from titaninfra.monitoring.run import claim_run_paths, resolve_run_paths
 
@@ -208,7 +208,7 @@ def test_config_default_independent_and_no_io(tmp_path):
 
 
 def test_lightweight_imports():
-    subprocess.run([sys.executable, "-c", "import sys; import titaninfra.monitoring.config; "
+    subprocess.run([sys.executable, "-c", "import sys; import titaninfra.config; "
                     "import titaninfra.monitoring.run; import titaninfra.monitoring.logging; "
                     "assert not any(x in sys.modules for x in ('torch', 'monarch', 'wandb'))"], check=True)
 
@@ -263,7 +263,7 @@ def test_sink_exclusion_across_processes(tmp_path):
     paths = paths_for(tmp_path)
     claim_run_paths(paths)
     code = (
-        "from titaninfra.monitoring.config import LoggingConfig; "
+        "from titaninfra.config import LoggingConfig; "
         "from titaninfra.monitoring.run import resolve_run_paths; "
         "from titaninfra.monitoring.logging import LocalLoggingSink; "
         f"p=resolve_run_paths(LoggingConfig(log_root={str(tmp_path)!r}), "

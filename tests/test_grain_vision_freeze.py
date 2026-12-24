@@ -4,6 +4,7 @@ import pytest
 import torch
 import torch.distributed.checkpoint as dcp
 
+from tests.conftest import make_test_train_config
 from titaninfra.checkpointing import grain as ck
 
 
@@ -55,11 +56,11 @@ def test_frozen_vision(tmp_path):
 
 def test_vision_optimizer():
     from tests.grain_train_support import recipe
-    from titaninfra import ModelConfig
+    from titaninfra.config import ModelConfig
     from titaninfra.engine._pretrain_helpers import _build_optimizer_config
     from titaninfra.engine.pretrain import build_model_spec
 
-    train = recipe(freeze_params=["vision_encoder"], optimizer_implementation="for-loop")
+    train = recipe(freeze_params=["vision_encoder"], optimizer={"implementation": "for-loop"})
     config = ModelConfig(
         name="kimi_k2_7/debugmodel",
         dtype="bf16",
@@ -96,11 +97,11 @@ def test_vision_optimizer():
 
 def test_freeze_layout():
     from tests.grain_train_support import recipe
-    from titaninfra import ModelConfig
+    from titaninfra.config import ModelConfig
     from titaninfra.engine._pretrain_helpers import _build_optimizer_config
     from titaninfra.engine.pretrain import build_model_spec
 
-    train = recipe(freeze_params=["vision_encoder"], optimizer_implementation="for-loop")
+    train = recipe(freeze_params=["vision_encoder"], optimizer={"implementation": "for-loop"})
     config = ModelConfig(
         name="kimi_k2_7/debugmodel",
         dtype="bf16",
@@ -130,12 +131,18 @@ def test_freeze_layout():
     assert all(p.requires_grad for p in model.parameters())
     for opts in (
         dict(freeze_params=["vision"]),
-        dict(freeze_params=["vision_encoder"], optimizer_name="MuonAdamW"),
+        dict(freeze_params=["vision_encoder"], optimizer={"name": "MuonAdamW"}),
     ):
-        bad_train = train.model_copy(update=opts)
+        bad_train = make_test_train_config(**(train.model_dump(exclude_unset=True) | opts))
         with pytest.raises(ValueError, match="vision freeze layout"):
             _build_optimizer_config(bad_train, [], config, spec, streams=[NS(data_type="text", resolution_policy=None)])
     from titaninfra.engine.grain import loaders
 
     with pytest.raises(ValueError, match="layer_lr_overrides"):
-        loaders([NS(data_type="text", resolution_policy=None)], recipe(layer_lr_overrides={"foo": 1.0}), config, spec, "unused")
+        loaders(
+            [NS(data_type="text", resolution_policy=None)],
+            recipe(optimizer={"layer_lr_overrides": {"foo": 1.0}}),
+            config,
+            spec,
+            "unused",
+        )

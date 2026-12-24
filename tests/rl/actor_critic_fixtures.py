@@ -3,17 +3,17 @@
 from __future__ import annotations
 
 from tests.conftest import make_test_model_config, make_test_train_config
-from titaninfra.rl import (
+from titaninfra.config import (
     CriticConfig,
+    DisjointGPUConfig,
     FunctionEnvConfig,
     FunctionRubricConfig,
-    MonarchConfig,
     PPOConfig,
     RLConfig,
+    RLGeneratorConfig,
     RolloutConfig,
     StabilityConfig,
     SyncConfig,
-    VLLMConfig,
     VLLMWeightConfig,
 )
 
@@ -22,7 +22,7 @@ _NUM_PROMPTS = 2
 _GAMMA = 0.5
 _LAM = 0.5
 
-_DATASET_PATH = "titaninfra.rl.datasets.arithmetic:ArithmeticDataset.Config"
+_DATASET_PATH = "titaninfra.config:ArithmeticDatasetConfig"
 _ROLLOUT_FN_PATH = "examples.rl.math_env:rollout"
 _REWARD_FN_PATH = "examples.rl.math_env:reward"
 
@@ -102,13 +102,13 @@ def _config(**overrides) -> RLConfig:
             logprobs_mode="processed_logprobs",
             seed=42,
         ),
-        resources=MonarchConfig(
+        resources=DisjointGPUConfig(
             trainer_gpus=2,
             generator_gpus=1,
             rollout_workers=1,
             max_concurrent_rollouts=8,
         ),
-        generator=VLLMConfig(
+        generator=RLGeneratorConfig(
             base_url="http://127.0.0.1:18090",
             stop_token_ids=(163586,),
             policy_version=0,

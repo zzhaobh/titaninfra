@@ -8,9 +8,8 @@ from unittest.mock import AsyncMock
 import pytest
 from pydantic import ValidationError
 
-from titaninfra.rl.backends.vllm.config import VLLMConfig
+from titaninfra.config import VLLMConfig, VLLMWeightConfig
 from titaninfra.rl.backends.vllm.weights import VLLMWeightClient
-from titaninfra.rl.config import VLLMWeightConfig
 from titaninfra.rl.services.generator import GeneratorService, _sample_names
 from titaninfra.rl.services.generator_pool import GeneratorPool
 

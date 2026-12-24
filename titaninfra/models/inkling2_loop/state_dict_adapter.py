@@ -193,8 +193,7 @@ class Inkling2StateDictAdapter(StateDictAdapter):
         self.validate_hf_assets(self.model_config, source)
         reader = super().get_hf_storage_reader(path, thread_count=thread_count)
         # DCP loads only requested keys and casts into the destination buffers.
-        with torch.device("meta"):
-            expected = self.to_hf(self.model_config.build().state_dict())
+        expected = self._base_hf_metadata()
         metadata = reader.read_metadata()
         actual = metadata.state_dict_metadata
         if different := actual.keys() ^ expected.keys():
@@ -214,3 +213,20 @@ class Inkling2StateDictAdapter(StateDictAdapter):
                 if files[item.fqn] != Path(info.relative_path).name:
                     raise ValueError(f"Wrong HF shard for {item.fqn}")
         return reader
+
+    def _base_hf_metadata(self) -> dict[str, torch.Tensor]:
+        """Describe the original HF weights even after a LoRA config transform."""
+        with torch.device("meta"):
+            state = self.model_config.build().state_dict()
+            # TorchTitan marks LoRA factors NEW in its fresh-start view. Rebuild
+            # that inventory only for the reader. Export must never drop factors.
+            for name in self._to_hf:
+                if not name.endswith(".weight") or name not in state:
+                    continue
+                prefix = name.removesuffix(".weight")
+                a, b = f"{prefix}.lora_a.weight", f"{prefix}.lora_b.weight"
+                if a in state and b in state:
+                    del state[a], state[b]
+            if unknown := state.keys() - self._to_hf.keys():
+                raise ValueError(f"Unexpected native tensor in Mini HF load view: {min(unknown)}")
+            return self.to_hf(state)

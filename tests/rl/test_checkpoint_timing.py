@@ -72,8 +72,12 @@ def _save(service, *, optimizer_updated=True, serial=1):
         "step_serial": serial,
         "data_cursor": serial,
         "totals": {"accepted": 1, "excluded": serial - 1, "pending": 0},
-        "weight_receipt": None,
-        "weight_verification": None,
+        # Only an effective update publishes. An empty draw reuses the
+        # committed pair while advancing the input cursor.
+        "weight_receipt": {"policy_version": 1, "weight_version": "1", "channel_workers": [{"pid": 9}]}
+        if optimizer_updated else None,
+        "weight_verification": {"policy_version": 1, "weight_version": "1", "changed_keys": ["a"]}
+        if optimizer_updated else None,
     }
     return asyncio.run(trainer.TrainerService.save_checkpoint(service, state, optimizer_updated=optimizer_updated))
 
@@ -92,6 +96,8 @@ def test_checkpoint_timing_records_real_receipt_and_reuses_it_for_empty_step(mon
         assert service._engine.save_checkpoint.call_count == 1
         refreshed = json.loads((step / "rl_state.json").read_bytes())
         assert refreshed["checkpoint_integrity"] == original
+        assert refreshed["weight_receipt"] == payload["weight_receipt"]
+        assert refreshed["weight_verification"] == payload["weight_verification"]
         assert refreshed.keys() == payload.keys()
         assert refreshed["step_serial"] == 2
         assert "phases" not in refreshed
@@ -270,5 +276,7 @@ def test_logs_only_bound_skips_scan_writer_and_empty_refresh(monkeypatch, tmp_pa
     assert _save(service, optimizer_updated=False, serial=2) is False
     assert service._joint_state["data_cursor"] == 2
     assert service._joint_state["policy_version"] == 1
+    assert service._joint_state["weight_receipt"]["channel_workers"] == [{"pid": 9}]
+    assert service._joint_state["weight_verification"]["changed_keys"] == ["a"]
     service._engine.save_checkpoint.assert_not_called()
     assert not step.exists() and not events

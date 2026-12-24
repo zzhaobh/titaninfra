@@ -1,8 +1,8 @@
 """Critic-free PPO tool-math recipe (PPO Task 2).
 
 Pins ``examples/rl/kimi_ppo.py``: ``make_kimi_ppo_config`` reuses the trusted
-two-turn tool-math :class:`~titaninfra.rl.config.RLConfig` field by field and
-swaps exactly the algorithm arm — a :class:`~titaninfra.rl.config.PPOConfig`
+two-turn tool-math :class:`~titaninfra.config.RLConfig` field by field and
+swaps exactly the algorithm arm — a :class:`~titaninfra.config.PPOConfig`
 whose numerics and batch shape mirror the GRPO base one to one. The arm is
 critic-free: one ``batch_mean`` baseline over the whole pre-DP train batch,
 with no value model, GAE, value loss or KL reference policy. No Monarch, no
@@ -16,7 +16,7 @@ from pydantic import ValidationError
 
 from examples.rl.kimi_ppo import make_kimi_ppo_config
 from examples.rl.kimi_tool_math import make_kimi_tool_math_config
-from titaninfra.rl import PPOConfig, RLConfig
+from titaninfra.config import PPOConfig, RLConfig
 
 
 def _make_config() -> RLConfig:
@@ -53,7 +53,7 @@ def test_ppo_recipe_swaps_only_the_algorithm_arm():
     assert config.stability == base.stability
     assert config.rollout_test == base.rollout_test
     assert config.evaluation == base.evaluation
-    assert config.diagnostics == base.diagnostics
+    assert config.train.logging.rl == base.train.logging.rl
 
 
 def test_ppo_recipe_algorithm_numerics_and_shape_match_the_base():

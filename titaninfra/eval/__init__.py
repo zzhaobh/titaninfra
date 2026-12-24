@@ -6,7 +6,7 @@ import these checks after a non-editable ``pip install``.
 """
 
 from titaninfra.eval.api import ComparisonResult, EvalResult, Evaluator, GenerationResult, compare
-from titaninfra.eval.offline import EvalConfig, run_eval
+from titaninfra.eval.offline import run_eval
 from titaninfra.eval.pretrain_checks import (
     check_checkpoint_dir,
     check_checkpoint_resume_continuity,
@@ -29,7 +29,6 @@ __all__ = [
     "EvalResult",
     "compare",
     "ComparisonResult",
-    "EvalConfig",
     "run_eval",
     "check_checkpoint_dir",
     "check_checkpoint_resume_continuity",

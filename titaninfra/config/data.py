@@ -1,38 +1,75 @@
 """Stream-level data-source, packing, and mixing configuration.
 
-Each StreamConfig declares one text or message source. TrainConfig.data_backend
+Each StreamConfig declares one text or message source. TrainConfig.data_loading
 selects the reader and scheduler, while family selects the native SFT encoder."""
 
 
+import re
 from enum import Enum
-from typing import TYPE_CHECKING, Literal
+from pathlib import PurePosixPath
+from typing import TYPE_CHECKING, Annotated, Literal
+from urllib.parse import urlsplit
+
+import msgspec
+from pydantic import (
+    Field,
+    ValidationInfo,
+    WithJsonSchema,
+    field_serializer,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
+
+from titaninfra.config._base import ConfigModel
+from titaninfra.config.image_budget import ImageBudgetConfig, Inkling2ImageBudgetConfig
+from titaninfra.config.message_mask import MessageMaskConfig
+from titaninfra.data.message_family import message_stream_options
+from titaninfra.data.schema import HistoryAction, HistoryPolicy
 
 if TYPE_CHECKING:
     from titaninfra.config.train import TrainConfig
 
-from pydantic import BaseModel, Field, model_serializer, model_validator
-
-from titaninfra.config.message_mask import MessageMaskConfig
-from titaninfra.data.message_family import message_stream_options
-from titaninfra.data.multimodal.image_budget import ImageBudgetConfig
-from titaninfra.data.schema import HistoryPolicy
-
-# ============================================================================
-# ============================================================================
+_REPLAY_CONTEXT = object()
+_HISTORY_BLOCK_TYPES = ("text", "action", "thinking", "image", "tool_use", "tool_result", "history_summary")
 
 
-class ResolutionPolicy(BaseModel):
+def _history_policy_schema() -> dict:
+    """Embed the two msgspec objects without leaking references into Pydantic's $defs."""
+    _, definitions = msgspec.json.schema_components((HistoryPolicy,))
+    policy = definitions[HistoryPolicy.__name__]
+    action = definitions[HistoryAction.__name__]
+    # Recipes reject unknown keys even though the dataset reader ignores them.
+    policy["additionalProperties"] = action["additionalProperties"] = False
+    action["properties"]["summary_template"]["pattern"] = r"\S"
+    action["if"] = {"properties": {"action": {"enum": ["keep", "drop"]}}}
+    action["then"] = {"properties": {"summary_template": {"type": "null"}}}
+    policy["properties"]["per_type"].update(
+        additionalProperties=action, propertyNames={"enum": list(_HISTORY_BLOCK_TYPES)}
+    )
+    # Full replays include null and empty defaults even if the user omitted them.
+    policy["if"] = {"required": ["insert_summary"], "properties": {"insert_summary": {"const": True}}}
+    policy["then"] = {"properties": {"keep_last_n": {"type": "null"}, "per_type": {"maxProperties": 0}}}
+    policy["else"] = {
+        "required": ["keep_last_n", "per_type"],
+        "properties": {"keep_last_n": {"type": "integer", "minimum": 1}, "per_type": {"minProperties": 1}},
+    }
+    return policy
+
+
+_HistoryPolicyJSON = Annotated[dict, WithJsonSchema(_history_policy_schema())]
+
+
+class ResolutionPolicy(ConfigModel):
     """Resolution policy configuration and behavior."""
 
-    min_pixels: int = Field(default=65536, ge=1, description="Minimum pixel count. Upscale smaller images.")
-    max_pixels: int = Field(default=16777216, ge=1, description="Maximum pixel count. Downscale larger images.")
+    min_pixels: int = Field(default=65536, ge=1, description="Minimum area in pixels for image resizing.")
+    max_pixels: int = Field(default=16777216, ge=1, description="Maximum area in pixels for image resizing.")
 
     @model_validator(mode="after")
     def _check_order(self) -> "ResolutionPolicy":
         if self.min_pixels > self.max_pixels:
-            raise ValueError(
-                f"min_pixels({self.min_pixels}) 不能大于 max_pixels({self.max_pixels})"
-            )
+            raise ValueError(f"min_pixels={self.min_pixels} must not exceed max_pixels={self.max_pixels}")
         return self
 
 
@@ -45,15 +82,12 @@ class PackStrategy(str, Enum):  # noqa: UP042 - Preserve the public str() repres
     HARD_TRUNCATE = "hard_truncate"
 
 
-# ============================================================================
-# ============================================================================
-
-
-class StreamConfig(BaseModel):
+class StreamConfig(ConfigModel):
     """One Grain source with its packing and sampling policy.
 
     Choose one mixing mode across training streams: proportion, repeat or choose.
-    Message streams default to full_sample and reject hard truncation.
+    Messages and streams with a resolution policy default to full_sample.
+    Media require full_sample. Plain messages can also use no_pack.
     """
 
     model_config = {"arbitrary_types_allowed": True}
@@ -195,7 +229,7 @@ class StreamConfig(BaseModel):
     )
     choose: int | None = Field(
         default=None, gt=0,
-        description="Grain record quota. For in_memory, a sampling weight requiring explicit steps.",
+        description="Grain record quota. For full_preload, a sampling weight requiring explicit steps.",
     )
 
     stream_id: str | None = Field(
@@ -220,20 +254,70 @@ class StreamConfig(BaseModel):
         ),
     )
 
+    @field_validator("local", "remote", "split", "stream_id", "family", "tokenizer_name", "text_key", "messages_key")
+    @classmethod
+    def _nonempty_name(cls, value: str | None, info: ValidationInfo) -> str | None:
+        if value is not None and (not value.strip() or "\x00" in value):
+            raise ValueError(f"{info.field_name} must be nonblank and contain no NUL characters")
+        return value
+
+    @field_validator("local")
+    @classmethod
+    def _local_path(cls, value: str) -> str:
+        if "://" in value and urlsplit(value).scheme:
+            raise ValueError("local requires a filesystem path. Use remote for an origin URI and local for its cache.")
+        return value
+
+    @field_validator("remote")
+    @classmethod
+    def _remote_path(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        uri = urlsplit(value)
+        if uri.scheme not in {"", "file", "s3", "gs", "gcs", "hdfs", "abfs", "abfss"}:
+            raise ValueError(f"unsupported remote scheme {uri.scheme!r}")
+        if uri.scheme in {"s3", "gs", "gcs", "abfs", "abfss"} and not uri.netloc:
+            raise ValueError("remote requires a bucket or container in the origin URI")
+        if uri.query or uri.fragment or "@" in uri.netloc or ".." in PurePosixPath(uri.path).parts:
+            raise ValueError("remote must omit credentials, queries, fragments and parent directory components")
+        if uri.path.rstrip("/").endswith(".jsonl"):
+            raise ValueError("JSONL requires local input. Set local to the file and omit remote.")
+        return value
+
+    @field_validator("split")
+    @classmethod
+    def _split_name(cls, value: str | None) -> str | None:
+        if value is not None and (value in (".", "..") or "/" in value or "\\" in value):
+            raise ValueError("split must name one child of the source directory")
+        return value
+
+    @field_validator("cache_limit")
+    @classmethod
+    def _cache_size(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not re.fullmatch(r"0*[1-9][0-9]*\s*(?:[kmgt]i?b?|b)?", value, re.IGNORECASE):
+            raise ValueError("cache_limit requires positive bytes or a binary size such as '1 GiB'")
+        return value
+
+    @field_serializer("history_policy", when_used="json-unless-none")
+    def _serialize_history(self, value: HistoryPolicy) -> _HistoryPolicyJSON | None:
+        return msgspec.to_builtins(value)
+
     @model_serializer(mode="wrap")
-    def _serialize_recipe(self, handler):
+    def _serialize_recipe(self, handler, info):
         values = handler(self)
         if self.image_budget is None:
             values.pop("image_budget", None)
         if self.message_mask is None:
             values.pop("message_mask", None)
-        if "add_bos_eos" not in self.model_fields_set:
+        if "add_bos_eos" not in self.model_fields_set and info.context is not _REPLAY_CONTEXT:
             values.pop("add_bos_eos", None)
         return values
 
     def replay_options(self, **kwargs):
         """Include resolved defaults in Grain replay fingerprints."""
-        return self.model_copy(update={"add_bos_eos": self.add_bos_eos}).model_dump(**kwargs)
+        return self.model_dump(context=_REPLAY_CONTEXT, **kwargs)
 
     @model_validator(mode="before")
     @classmethod
@@ -251,11 +335,14 @@ class StreamConfig(BaseModel):
                 if data.get("thinking_scale") is not None:
                     raise ValueError("use message_mask.type_overrides.thinking instead of thinking_scale")
                 data = {"sft_mask_mode": "manual", **data}
-            hp = data.get("history_policy")
-            if isinstance(hp, dict):
-                import msgspec
-                data = {**data, "history_policy": msgspec.convert(hp, type=HistoryPolicy)}
         return data
+
+    @field_validator("image_budget")
+    @classmethod
+    def _validate_minimum_image(cls, value: ImageBudgetConfig | None) -> ImageBudgetConfig | None:
+        if value is not None:
+            Inkling2ImageBudgetConfig.model_validate(value.model_dump())
+        return value
 
     @model_validator(mode="after")
     def _validate_image_budget(self) -> "StreamConfig":
@@ -273,9 +360,6 @@ class StreamConfig(BaseModel):
             )
         if self.validate_template_alignment:
             raise ValueError("image_budget is incompatible with tokenizer-only validate_template_alignment")
-        from titaninfra.data.multimodal.inkling2_image_budget import Inkling2ImageBudgetConfig
-
-        Inkling2ImageBudgetConfig.model_validate(self.image_budget.model_dump())
         return self
 
     @model_validator(mode="after")
@@ -286,42 +370,71 @@ class StreamConfig(BaseModel):
                 raise ValueError("action and supervise_only require inkling2_loop or qwen3 messages")
         return self
 
-    @model_validator(mode="after")
-    def _validate_history_policy(self) -> "StreamConfig":
-        """Validate the supplied configuration."""
-        hp = self.history_policy
-        if hp is None:
-            return self
-        errs: list[str] = []
-        # insert_summary replaces the entire history region using the last-user
-        # boundary. It does not use keep_last_n or per_type, but conflicts with
-        # keep_last_n because their history boundaries differ.
-        if hp.insert_summary:
-            if hp.keep_last_n is not None:
-                errs.append("keep_last_n 与 insert_summary 不能同时设置（边界语义冲突）")
-            if errs:
-                raise ValueError("StreamConfig.history_policy 配置非法:\n  - " + "\n  - ".join(errs))
-            return self
-        if hp.keep_last_n is None:
-            errs.append("缺 keep_last_n；keep_last_n 与 per_type 必须一起给（防呆）")
-        elif hp.keep_last_n < 1:
-            errs.append(f"keep_last_n 必须 >=1，得到 {hp.keep_last_n}")
-        if not hp.per_type:
-            errs.append("缺 per_type；keep_last_n 与 per_type 必须一起给（防呆）")
-        if errs:
-            raise ValueError(
-                "StreamConfig.history_policy 配置非法:\n  - " + "\n  - ".join(errs)
-            )
-        return self
+    @field_validator("history_policy", mode="before", json_schema_input_type=_HistoryPolicyJSON | None)
+    @classmethod
+    def _validate_history_policy(cls, value) -> HistoryPolicy | None:
+        if value is None:
+            return None
+        if isinstance(value, HistoryPolicy):
+            value = msgspec.to_builtins(value)
+        # msgspec ignores unknown wire fields by default. A recipe typo must
+        # fail before it changes the selected history or its supervision.
+        if isinstance(value, dict):
+            unknown = value.keys() - set(HistoryPolicy.__struct_fields__)
+            if unknown:
+                raise ValueError(f"unknown history_policy fields {unknown}")
+            actions = value.get("per_type")
+            if isinstance(actions, dict):
+                for kind, action in actions.items():
+                    if isinstance(action, dict) and (extra := action.keys() - set(HistoryAction.__struct_fields__)):
+                        raise ValueError(f"unknown history_policy.per_type.{kind} fields {extra}")
+        policy = msgspec.convert(value, type=HistoryPolicy)
+        if policy.insert_summary:
+            if policy.keep_last_n is not None or policy.per_type:
+                raise ValueError("insert_summary=True replaces all history. Omit keep_last_n and per_type.")
+        elif not policy.per_type or policy.keep_last_n is None or policy.keep_last_n < 1:
+            raise ValueError("history_policy requires keep_last_n >= 1 and a nonempty per_type mapping")
+        for kind, action in policy.per_type.items():
+            if kind not in _HISTORY_BLOCK_TYPES:
+                raise ValueError(f"unknown history_policy.per_type block type {kind!r}")
+            if action.summary_template is not None and (
+                action.action != "summarize" or not action.summary_template.strip()
+            ):
+                raise ValueError(f"per_type.{kind}.summary_template must be nonblank and requires action='summarize'")
+        return policy
 
     @model_validator(mode="before")
     @classmethod
-    def _default_pack_strategy_for_sft(cls, data):
-        """Default pack strategy for sft."""
-        if isinstance(data, dict):
-            if data.get("data_type") == "messages" and "pack_strategy" not in data:
+    def _default_pack_strategy(cls, data):
+        """Preserve complete trajectories and image grids when packing is omitted."""
+        if isinstance(data, dict) and "pack_strategy" not in data:
+            if data.get("data_type") == "messages" or data.get("resolution_policy") is not None:
                 data = {**data, "pack_strategy": PackStrategy.FULL_SAMPLE}
         return data
+
+    @model_validator(mode="after")
+    def _validate_source_options(self) -> "StreamConfig":
+        if self.cache_limit is not None and self.remote is None:
+            raise ValueError("cache_limit applies only to remote sources. Set remote or omit cache_limit.")
+        if self.remote == self.local:
+            raise ValueError("local must be a dedicated cache directory separate from the remote source")
+        if self.resolution_policy is not None and self.pack_strategy != PackStrategy.FULL_SAMPLE:
+            raise ValueError(
+                f"resolution_policy requires pack_strategy='full_sample', got {self.pack_strategy.value!r}"
+            )
+        if self.data_type == "messages":
+            if self.text_key != "text":
+                raise ValueError("text_key only applies to data_type='text'. Use messages_key for messages.")
+            if self.pack_strategy == PackStrategy.SENTENCE_BOUNDARY:
+                raise ValueError("data_type='messages' cannot use sentence_boundary. Choose full_sample or no_pack.")
+        else:
+            for name in (
+                "messages_key", "sft_mask_mode", "thinking_scale", "thinking_mode",
+                "max_turns", "validate_template_alignment", "history_policy",
+            ):
+                if getattr(self, name) != type(self).model_fields[name].default:
+                    raise ValueError(f"{name} requires data_type='messages'. Omit {name} for text streams.")
+        return self
 
     @model_validator(mode="after")
     def _validate_mixing_mode(self) -> "StreamConfig":
@@ -339,10 +452,10 @@ class StreamConfig(BaseModel):
     @model_validator(mode="after")
     def _validate_sentence_tokens(self) -> "StreamConfig":
         """Validate the supplied configuration."""
-        if (
-            self.sentence_end_tokens
-            and self.pack_strategy != PackStrategy.SENTENCE_BOUNDARY
-        ):
+        if self.pack_strategy == PackStrategy.SENTENCE_BOUNDARY:
+            if not self.sentence_end_tokens or "" in self.sentence_end_tokens:
+                raise ValueError("pack_strategy='sentence_boundary' requires nonempty sentence_end_tokens")
+        elif self.sentence_end_tokens:
             raise ValueError(
                 f"sentence_end_tokens 仅在 pack_strategy='sentence_boundary' 下有效，"
                 f"当前 pack_strategy='{self.pack_strategy.value}'"
@@ -409,6 +522,8 @@ def _mode_of(s: "StreamConfig") -> str:
 
 def validate_streams_mixing_mode(streams: list["StreamConfig"]) -> None:
     """Validate the supplied configuration."""
+    if streams and all(s.proportion == 0 for s in streams):
+        raise ValueError("at least one stream must have proportion > 0")
     if len(streams) <= 1:
         return
 
@@ -429,7 +544,7 @@ def validate_scheduling_combination(
     train_config: "TrainConfig",
 ) -> None:
     """Validate the supplied configuration."""
-    if getattr(train_config, "data_backend", None) == "grain":
+    if getattr(train_config, "uses_grain", False):
         if getattr(train_config, "grain_end_policy", None) == "cycle" and any(
             s.data_type != "text" or s.pack_strategy != PackStrategy.HARD_TRUNCATE
             or s.resolution_policy is not None or s.choose is not None or s.repeat is not None for s in streams
@@ -454,10 +569,10 @@ def validate_scheduling_combination(
     if mixing == "none":
         mixing = "proportion"
 
-    if train_config.data_backend == "in_memory" and mixing != "repeat":
+    if train_config.data_loading == "full_preload" and mixing != "repeat":
         if "steps" not in train_config.model_fields_set:
             raise ValueError(
-                "data_backend='in_memory' needs explicit steps for weighted draws "
+                "data_loading='full_preload' needs explicit steps for weighted draws "
                 "(proportion or choose). Use Grain on a supported model for exact record quotas."
             )
         return

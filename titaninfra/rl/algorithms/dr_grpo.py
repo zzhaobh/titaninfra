@@ -4,10 +4,9 @@ from dataclasses import dataclass
 
 from torchtitan.rl.trainer.losses.grpo import GRPOLoss
 
-from titaninfra.rl.config import DrGRPOConfig
 from titaninfra.rl.token_counts import single_objective_count
 
-__all__ = ["DrGRPOConfig", "DrGRPOLoss"]
+__all__ = ["DrGRPOLoss"]
 
 
 class DrGRPOLoss(GRPOLoss):

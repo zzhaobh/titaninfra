@@ -105,7 +105,7 @@ __all__ = ["LossPolicy", "resolve_weights"]
 
 def masked_messages(messages, mask, loss_config):
     """Keep the entire wire context; only assistant targets in scope earn loss."""
-    from titaninfra.config.message_mask import MessageMaskConfig
+    from titaninfra.config import MessageMaskConfig
 
     overrides = MessageMaskConfig(type_overrides=(loss_config or {}).get("type_overrides", {})).type_overrides
     import msgspec

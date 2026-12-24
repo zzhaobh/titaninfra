@@ -36,7 +36,7 @@ import math
 
 import pytest
 
-from titaninfra.rl import MessageEnvironmentConfig, RLConfig
+from titaninfra.config import MessageEnvironmentConfig, RLConfig
 from titaninfra.rl.environments import LocalToolEnv, ToolCallError
 from titaninfra.rl.types import RolloutStatus, Sample
 
@@ -66,7 +66,7 @@ def test_tool_math_config_reuses_math16_model_optimizer_nccl_and_topology():
 
     assert isinstance(config, RLConfig)
     assert config.model.name == "kimi_k2_7/Kimi-VL-A3B"
-    assert config.train.optimizer_name == "AdamW"
+    assert config.train.optimizer.name == "AdamW"
     assert config.weights.backend == "nccl"
     assert config.weights.transfer_dtype == "bfloat16"
     assert config.weights.nccl_base_port == 29500
@@ -149,8 +149,8 @@ def test_tool_math_config_enables_r3_and_diagnostics_without_evaluation():
     assert config.rollout_test is None
     assert config.algorithm.expert_replay.enabled
     assert config.generator.enable_prefix_caching
-    assert config.diagnostics.record_rollouts is True
-    assert config.diagnostics.weight_ulp_sample_size == 1024
+    assert config.train.logging.rl.record_rollouts is True
+    assert config.train.logging.rl.weight_ulp_sample_size == 1024
     assert config.rubric.fn == "examples.rl.math_env:reward"
 
 

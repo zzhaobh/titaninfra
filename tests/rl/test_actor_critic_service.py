@@ -53,7 +53,7 @@ from tests.rl.actor_critic_fixtures import (
     _ppo_algorithm,
     _train,
 )
-from titaninfra.rl import ExpertReplayConfig, RLConfig, VLLMConfig
+from titaninfra.config import ExpertReplayConfig, LoggingConfig, RLConfig, RLDiagnosticsConfig, RLGeneratorConfig
 from titaninfra.rl.algorithms.gae import compute_gae
 from titaninfra.rl.services.trainer import (
     TrainerService,
@@ -237,9 +237,8 @@ class _FakeActorCriticEngine:
 
     def initialize(self, *, hf_assets_path, extra_states=None, create_seed_checkpoint=False):
         self.calls.append(("initialize", hf_assets_path))
+        # Register checkpoint participants. Only load_checkpoint can restore them.
         self.extra_states = dict(extra_states or {})
-        for stateful in self.extra_states.values():
-            stateful.loaded = {"committed_step": 0}
 
     def load_checkpoint(self):
         self.calls.append(("load_checkpoint",))
@@ -519,7 +518,7 @@ def test_select_engine_base_rejects_tensor_parallelism_for_gae():
 
 
 def _replay_generator():
-    return VLLMConfig(
+    return RLGeneratorConfig(
         base_url="http://127.0.0.1:18090",
         stop_token_ids=(163586,),
         policy_version=0,
@@ -805,29 +804,29 @@ def test_rl_param_groups_give_the_critic_group_priority_over_layer_overrides():
     from titaninfra.engine._pretrain_helpers import _adamw_shared_kwargs
     from titaninfra.rl.services.trainer import _rl_param_groups
 
-    train = _train(layer_lr_overrides={"layers": 4.0, "embed": 0.5})
+    train = _train(optimizer={"layer_lr_overrides": {"layers": 4.0, "embed": 0.5}})
     critic = _critic(lr_multiplier=0.1)
     groups = _rl_param_groups(train, critic, _adamw_shared_kwargs(train))
     # The critic group is FIRST (priority), then the layer overrides in order.
     assert groups[0].pattern == ".*value_head.*"
-    assert groups[0].lr == train.lr * 0.1
-    assert [group.pattern for group in groups[1:]] == [".*layers.*", ".*embed.*"]
+    assert groups[0].lr == train.optimizer.lr * 0.1
+    assert [group.pattern for group in groups[1:]] == ["layers", "embed"]
 
     def first_match_lr(name):
         for group in groups:
             if re.search(group.pattern, name):
                 return group.lr
-        return train.lr
+        return train.optimizer.lr
 
     # An overlapping broad "layers" override never shadows the value head...
-    assert first_match_lr("value_head.proj.weight") == train.lr * 0.1
+    assert first_match_lr("value_head.proj.weight") == train.optimizer.lr * 0.1
     # ...while other parameters fall through to their layer overrides.
-    assert first_match_lr("layers.0.attn.weight") == train.lr * 4.0
-    assert first_match_lr("embed_tokens.weight") == train.lr * 0.5
+    assert first_match_lr("layers.0.attn.weight") == train.optimizer.lr * 4.0
+    assert first_match_lr("embed_tokens.weight") == train.optimizer.lr * 0.5
 
     # Without lr_multiplier there is no critic group (layer overrides unchanged).
     plain = _rl_param_groups(train, _critic(), _adamw_shared_kwargs(train))
-    assert [group.pattern for group in plain] == [".*layers.*", ".*embed.*"]
+    assert [group.pattern for group in plain] == ["layers", "embed"]
 
 
 def test_initialize_routes_the_actor_critic_marker_to_the_batcher(monkeypatch, tmp_path):
@@ -1273,9 +1272,11 @@ def test_logprob_ulp_wraps_the_inner_loss_of_the_critic_chunked_wrapper(
     from titaninfra.rl.diagnostics.loss_observer import LogprobULPObserver
     from titaninfra.rl.services.actor_critic.engine import ActorCriticChunkedLossWrapper
 
-    config = _native_config(train=_train(ckpt_subdir=str(tmp_path / "rl-ckpt")))
-    config = config.model_copy(
-        update={"diagnostics": config.diagnostics.model_copy(update={"logprob_ulp": True})}
+    config = _native_config(
+        train=_train(
+            ckpt_subdir=str(tmp_path / "rl-ckpt"),
+            logging=LoggingConfig(rl=RLDiagnosticsConfig(logprob_ulp=True)),
+        ),
     )
     wrapper = _default_loss_config(config.algorithm, global_vocab_size=6).build()
     assert isinstance(wrapper, ActorCriticChunkedLossWrapper)
@@ -1335,20 +1336,20 @@ def test_gae_step_persists_an_independently_readable_evidence_record(monkeypatch
     rank with the pre-update values, the written-back GAE targets and the
     span identities, so the acceptance verifier can recompute GAE for EVERY
     update — diagnostics only: never DCP state, never an algorithm input.
-    The heavy npz is opt-in (``diagnostics.record_gae_evidence=True``)."""
+    The heavy npz is opt-in (``train.logging.rl.record_gae_evidence=True``)."""
     import hashlib
 
     import numpy as np
-
-    from titaninfra.rl import DiagnosticsConfig
 
     fakes = _initialize(
         _make_service(
             monkeypatch,
             tmp_path,
             config=_native_config(
-                train=_train(ckpt_subdir=str(tmp_path / "rl-ckpt")),
-                diagnostics=DiagnosticsConfig(record_gae_evidence=True),
+                train=_train(
+                    ckpt_subdir=str(tmp_path / "rl-ckpt"),
+                    logging=LoggingConfig(rl=RLDiagnosticsConfig(record_gae_evidence=True)),
+                ),
             ),
         )
     )
@@ -1424,7 +1425,7 @@ def test_gae_evidence_is_opt_in_and_off_by_default(monkeypatch, tmp_path):
     from pathlib import Path
 
     fakes = _initialize(_make_service(monkeypatch, tmp_path))
-    assert fakes.service._config.diagnostics.record_gae_evidence is False
+    assert fakes.service._config.train.logging.rl.record_gae_evidence is False
     groups = [_trainable_group("g0", rewards=(1.0, 0.0)), _trainable_group("g1", rewards=(1.0, 0.0))]
 
     result = _run(fakes.service.train_with_metrics(groups, expected_version=0))
@@ -1438,13 +1439,13 @@ def test_gae_evidence_is_opt_in_and_off_by_default(monkeypatch, tmp_path):
 
 
 def test_gae_evidence_write_failure_is_loud_and_names_the_committed_version(monkeypatch, tmp_path):
-    from titaninfra.rl import DiagnosticsConfig
-
     fakes = _initialize(
         _make_service(
             monkeypatch,
             tmp_path,
-            config=_native_config(diagnostics=DiagnosticsConfig(record_gae_evidence=True)),
+            config=_native_config(
+                train=_train(logging=LoggingConfig(rl=RLDiagnosticsConfig(record_gae_evidence=True))),
+            ),
         )
     )
 
@@ -1469,6 +1470,37 @@ def test_gae_evidence_write_failure_is_loud_and_names_the_committed_version(monk
 def test_gae_initialize_registers_the_rng_extra_state(monkeypatch, tmp_path):
     fakes = _initialize(_make_service(monkeypatch, tmp_path))
     assert set(fakes.engine.extra_states) == {"resume", "gae_rng"}
+    mirror = fakes.engine.extra_states["resume"]
+    assert mirror.loaded is None
+    committed = _run(fakes.service.resume_state())
+    assert mirror.value == committed
+    assert committed["step_serial"] == committed["policy_version"] == committed["data_cursor"] == 0
+
+
+@pytest.mark.parametrize(
+    ("payload", "reason"),
+    [
+        ({"committed_step": 0}, "step 0 unexpectedly restored"),
+        ({"prompt_filter": {"selected_ids": ["stale"]}}, "prompt_filter"),
+    ],
+)
+def test_gae_zero_step_rejects_a_loaded_mirror(monkeypatch, tmp_path, payload, reason):
+    class RestoringEngine(_FakeActorCriticEngine):
+        def load_checkpoint(self):
+            super().load_checkpoint()
+            mirror = self.extra_states["resume"]
+            saved = type(mirror)()
+            saved.value = payload
+            mirror.load_state_dict(saved.state_dict())
+
+    engine = RestoringEngine()
+    fakes = _make_service(monkeypatch, tmp_path, engine=engine)
+    with pytest.raises(TrainerStateError, match=reason):
+        _initialize(fakes)
+    assert engine.extra_states["resume"].loaded == payload
+    assert engine.num_completed_steps == 0
+    assert not fakes.service._initialized
+    assert fakes.service._joint_state is None
 
 
 def test_batch_mean_initialize_keeps_the_legacy_extra_states(monkeypatch, tmp_path):

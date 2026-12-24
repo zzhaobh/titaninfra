@@ -6,7 +6,7 @@ from collections import deque
 from threading import TIMEOUT_MAX, Condition, Thread
 from time import monotonic
 
-from titaninfra.config.diagnostics import MetricQueueConfig
+from titaninfra.config import MetricQueueConfig
 
 
 class QueuedLogger:
@@ -28,6 +28,18 @@ class QueuedLogger:
         self._unconfirmed = 0
         self._worker = Thread(target=self._run, name=f"rl-{type(sink).__name__}", daemon=True)
         self._started = False
+
+    def bind_trainer_performance(self, receipt, *, preflight=None):
+        """Finish SDK configuration before the scalar consumer can own the sink."""
+        with self._condition:
+            if self._started or self._closing:
+                raise RuntimeError("bind trainer configuration before queuing the first metric")
+            bind = getattr(self._sink, "bind_trainer_performance", None)
+            if bind is not None:
+                if preflight is None:
+                    bind(receipt)
+                else:
+                    bind(receipt, preflight=preflight)
 
     def log(self, metrics, step):
         # Only projected CPU scalars enter this queue. Preserve the step type

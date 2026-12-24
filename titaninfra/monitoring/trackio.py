@@ -5,12 +5,12 @@ import os
 import socket
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from importlib.metadata import version
 from pathlib import Path
 from uuid import uuid4
 
-from titaninfra.monitoring.config import validate_run_id
+from titaninfra.config.monitoring import validate_run_id
 
 _SDK_VERSION = "0.47.1"
 _AXES = ("trainer/step", "rl/step_serial", "eval/policy_version", "system/sample_time")
@@ -61,7 +61,7 @@ def _serve(fd: int):
                         "metrics": json.loads(request),
                         # The sequence orders heterogeneous events. Actual axes stay in metrics.
                         "step": index,
-                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                        "timestamp": datetime.now(UTC).isoformat(),
                         "log_id": uuid4().hex,
                     }
                 )
@@ -97,6 +97,18 @@ class TrackioLogger:
         self._timeout = timeout_seconds
         self._process = None
         self._closed = False
+
+    def bind_trainer_performance(self, receipt, *, preflight=None):
+        """Attach the verified worker settings to the first SDK record."""
+        if self._process is not None or self._closed:
+            raise RuntimeError("Trackio configuration is already sealed")
+        project, name, config = json.loads(self._header)
+        if "trainer_performance" in config:
+            raise RuntimeError("trainer configuration was already bound")
+        config["trainer_performance"] = receipt
+        if preflight is not None:
+            config["preflight"] = preflight
+        self._header = json.dumps([project, name, config], allow_nan=False).encode() + b"\n"
 
     def _start(self):
         local, peer = socket.socketpair()

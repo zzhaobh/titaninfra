@@ -5,8 +5,8 @@ from types import SimpleNamespace
 import torch
 from torch import nn
 
+from titaninfra.config import Inkling2MTPConfig
 from titaninfra.models.inkling2_loop.draft_taps import DraftTaps
-from titaninfra.rl import Inkling2MTPConfig
 from titaninfra.rl.inkling2_draft_step import _select_anchors, train_draft_step
 from titaninfra.rl.inkling2_sft_draft import sft_draft_rows
 from titaninfra.rl.services.inkling2_mtp import _draft_rows

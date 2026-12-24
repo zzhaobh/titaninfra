@@ -89,7 +89,7 @@ class TestTrainConfigValidation:
         """Retired margin is absent from the schema and rejected when passed."""
         from pydantic import ValidationError
 
-        from titaninfra.config.data import StreamConfig
+        from titaninfra.config import StreamConfig
 
         assert "epoch_size_margin" not in StreamConfig.model_fields
         with pytest.raises(ValidationError, match="epoch_size_margin"):
@@ -107,7 +107,7 @@ class TestStreamConfigValidation:
         """Verify requires local."""
         from pydantic import ValidationError
 
-        from titaninfra.config.data import StreamConfig
+        from titaninfra.config import StreamConfig
 
         with pytest.raises(ValidationError):
             StreamConfig(tokenizer_name="qwen3", proportion=0.1)
@@ -116,7 +116,7 @@ class TestStreamConfigValidation:
         """Verify mixing modes mutually exclusive."""
         from pydantic import ValidationError
 
-        from titaninfra.config.data import StreamConfig
+        from titaninfra.config import StreamConfig
 
         with pytest.raises(ValidationError, match="互斥"):
             StreamConfig(
@@ -128,7 +128,7 @@ class TestStreamConfigValidation:
 
     def test_proportion_valid(self):
         """Verify proportion valid."""
-        from titaninfra.config.data import StreamConfig
+        from titaninfra.config import StreamConfig
 
         config = StreamConfig(
             tokenizer_name="qwen3",
@@ -139,7 +139,7 @@ class TestStreamConfigValidation:
 
     def test_repeat_valid(self):
         """Verify repeat valid."""
-        from titaninfra.config.data import StreamConfig
+        from titaninfra.config import StreamConfig
 
         config = StreamConfig(
             tokenizer_name="qwen3",
@@ -150,7 +150,7 @@ class TestStreamConfigValidation:
 
     def test_choose_valid(self):
         """Verify choose valid."""
-        from titaninfra.config.data import StreamConfig
+        from titaninfra.config import StreamConfig
 
         config = StreamConfig(
             tokenizer_name="qwen3",
@@ -161,7 +161,7 @@ class TestStreamConfigValidation:
 
     def test_no_mixing_mode(self):
         """Verify no mixing mode."""
-        from titaninfra.config.data import StreamConfig
+        from titaninfra.config import StreamConfig
 
         config = StreamConfig(tokenizer_name="qwen3", local="./data/train")
         assert config.proportion is None

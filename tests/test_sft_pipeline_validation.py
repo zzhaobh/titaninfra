@@ -452,8 +452,7 @@ class TestThinkingScalePipeline:
 @pytest.fixture(scope="module")
 def fsb_chain(tmp_path_factory):
     from tests.test_fsb_pipeline import _load_fsb_samples
-    from titaninfra.config.data import StreamConfig
-    from titaninfra.config.message_mask import MessageMaskConfig
+    from titaninfra.config import MessageMaskConfig, StreamConfig
     from titaninfra.data.grain_documents import process_window
     from titaninfra.data.grain_records import read
     from titaninfra.data.grain_sources import RawRow

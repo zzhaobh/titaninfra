@@ -7,7 +7,8 @@ gets one EOS and, if defined, one BOS. Long-document cuts add no markers.
 import argparse
 from pathlib import Path
 
-from titaninfra import ModelConfig, PackStrategy, StreamConfig, TrainConfig, Trainer
+from titaninfra import Trainer
+from titaninfra.config import AdamWConfig, CosineSchedulerConfig, ModelConfig, PackStrategy, StreamConfig, TrainConfig
 
 
 def build_config(
@@ -34,22 +35,24 @@ def build_config(
         compile=False,
     )
     train = TrainConfig(
-        data_backend="grain",
+        data_loading="streaming",
         tokenizer_path=model_dir,
         local_batch_size=1,
         global_batch_size=-1,
         seq_len=16_384,
         steps=100_000,
-        optimizer_name="AdamW",
-        lr=3e-4,
-        beta1=0.9,
-        beta2=0.95,
-        eps=1e-8,
-        weight_decay=0.1,
-        optimizer_state_dtype="fp32",
-        warmup_steps=2_000,
-        min_lr_ratio=0.1,
-        lr_decay_type="cosine",
+        optimizer=AdamWConfig(
+            lr=3e-4,
+            beta1=0.9,
+            beta2=0.95,
+            eps=1e-8,
+            weight_decay=0.1,
+            state_dtype="fp32",
+        ),
+        scheduler=CosineSchedulerConfig(
+            warmup_steps=2_000,
+            min_lr_ratio=0.1,
+        ),
         max_grad_norm=1.0,
         ckpt_interval=1_000,
         keep_latest_k=3,

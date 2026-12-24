@@ -12,7 +12,7 @@ Expected production interface (age-one Task 1):
 * ``GRPOConfig``/``PPOConfig`` carry
   ``off_policy_correction: Literal["ppo_clip"] | None = None`` — an explicit
   recipe declaration of the already-used PPO ratio/clip, never a new loss.
-  The root :class:`~titaninfra.rl.config.RLConfig` requires the declaration
+  The root :class:`~titaninfra.config.RLConfig` requires the declaration
   for age 1 and keeps every P3a pipeline exclusion; age-0 recipes without
   the field keep validating unchanged.
 * ``StepResult.policy_age`` is a trailing ``int | None = None`` field,
@@ -33,21 +33,23 @@ import pytest
 from pydantic import ValidationError
 
 from tests.conftest import make_test_model_config, make_test_train_config
-from titaninfra.rl import (
+from titaninfra.config import (
+    ColocatedGPUConfig,
+    DisjointGPUConfig,
+    EvaluationConfig,
     ExpertReplayConfig,
     FunctionEnvConfig,
     FunctionRubricConfig,
     GRPOConfig,
-    MonarchConfig,
+    PipelinedConfig,
     PPOConfig,
     RLConfig,
+    RLGeneratorConfig,
     RolloutConfig,
     RolloutTestConfig,
     StabilityConfig,
-    VLLMConfig,
     VLLMWeightConfig,
 )
-from titaninfra.rl.config import EvaluationConfig, PipelinedConfig
 from titaninfra.rl.scheduling.controller import RunState, StepResult
 from titaninfra.rl.scheduling.pipelined import PipelinedController
 from titaninfra.rl.types import (
@@ -59,7 +61,7 @@ from titaninfra.rl.types import (
     Turn,
 )
 
-_DATASET_PATH = "titaninfra.rl.datasets.arithmetic:ArithmeticDataset.Config"
+_DATASET_PATH = "titaninfra.config:ArithmeticDatasetConfig"
 _ROLLOUT_FN_PATH = "examples.rl.math_env:rollout"
 _REWARD_FN_PATH = "examples.rl.math_env:reward"
 
@@ -135,7 +137,7 @@ def _resources(**overrides):
         max_concurrent_rollouts=8,
     )
     kwargs.update(overrides)
-    return MonarchConfig(**kwargs)
+    return DisjointGPUConfig(**kwargs)
 
 
 def _generator(**overrides):
@@ -147,7 +149,7 @@ def _generator(**overrides):
         seed=42,
     )
     kwargs.update(overrides)
-    return VLLMConfig(**kwargs)
+    return RLGeneratorConfig(**kwargs)
 
 
 def _make_config(**overrides):
@@ -254,11 +256,11 @@ def test_age_and_overlap_are_pinned_pairs():
 
 
 def test_age_one_keeps_the_p3a_pipeline_exclusions():
-    with pytest.raises(ValidationError, match="colocate_generators"):
+    with pytest.raises(ValidationError, match="disjoint|DisjointGPUConfig"):
         make_pipeline_config(
             max_policy_age=1,
             overlap="train",
-            resources=_resources(generator_gpus=2, colocate_generators=True),
+            resources=ColocatedGPUConfig(gpus=2),
         )
     replay = make_pipeline_config(
         max_policy_age=1,
@@ -352,16 +354,17 @@ def test_age_one_recipe_round_trips_through_the_root():
     assert restored.algorithm.off_policy_correction == "ppo_clip"
 
 
-def test_age_one_surface_is_a_public_lazy_export():
-    import titaninfra.rl as rl_package
-    from titaninfra.rl import config as rl_config
+def test_age_one_surface_is_exported_by_the_config_package():
+    import titaninfra.config as public_config
+    from titaninfra.config import rl as rl_config
 
-    assert rl_package.PipelinedConfig is rl_config.PipelinedConfig
-    assert rl_package.GRPOConfig is rl_config.GRPOConfig
-    assert rl_package.PPOConfig is rl_config.PPOConfig
-    schedule = rl_package.PipelinedConfig(max_policy_age=1, overlap="train")
+    assert {"PipelinedConfig", "GRPOConfig", "PPOConfig"} <= set(public_config.__all__)
+    assert public_config.PipelinedConfig is rl_config.PipelinedConfig
+    assert public_config.GRPOConfig is rl_config.GRPOConfig
+    assert public_config.PPOConfig is rl_config.PPOConfig
+    schedule = public_config.PipelinedConfig(max_policy_age=1, overlap="train")
     assert schedule.max_policy_age == 1
-    assert rl_package.GRPOConfig(
+    assert public_config.GRPOConfig(
         group_size=2,
         num_prompts_per_step=2,
         clip_epsilon=0.2,

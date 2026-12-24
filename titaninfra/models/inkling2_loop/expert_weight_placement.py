@@ -136,9 +136,13 @@ class Inkling2PreW2Experts(RoutedExperts):
     class Config(RoutedExperts.Config):
         def __post_init__(self):
             super(Inkling2PreW2Experts.Config, self).__post_init__()
+            if type(self.token_dispatcher) is not AllToAllTokenDispatcher.Config:
+                raise ValueError(
+                    "pre-W2 score exchange needs standard AllToAll dispatch permutations and split sizes. "
+                    "Set model.ep_backend='standard' or disable inkling2_pre_w2."
+                )
             if (
-                type(self.token_dispatcher) is not AllToAllTokenDispatcher.Config
-                or type(self.w13) is not GroupedLinear.Config
+                type(self.w13) is not GroupedLinear.Config
                 or type(self.w2) is not GroupedLinear.Config
                 or self.token_dispatcher.num_experts != 128
                 or self.token_dispatcher.top_k != 8
@@ -149,7 +153,7 @@ class Inkling2PreW2Experts(RoutedExperts):
                 or self.sharding_config is None
                 or not self.sharding_config.local_spmd
             ):
-                raise ValueError("pre-W2 requires the native Mini grouped experts and standard dispatcher")
+                raise ValueError("pre-W2 requires the native Mini grouped experts")
 
     def _parallelize(self, parallelism_context):
         _check_parallelism(parallelism_context)

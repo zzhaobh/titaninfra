@@ -3,7 +3,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from titaninfra.rl.environments.message import LocalToolEnv, MessageRolloutConfig, run_message_rollout
+from titaninfra.config import MessageRolloutConfig
+from titaninfra.rl.environments.message import LocalToolEnv, run_message_rollout
 from titaninfra.rl.types import BridgeAction, Completion, RolloutStatus, Sample, Turn
 
 

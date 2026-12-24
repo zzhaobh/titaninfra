@@ -5,9 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 
 from examples.rl.kimi_tool_math import REWARD_FN_PATH, make_kimi_tool_math_config, tool_math_messages
-from titaninfra.rl import RLConfig
-from titaninfra.rl.datasets.gsm8k_tool import GSM8KToolDataset
-from titaninfra.rl.task_pair import ToolTaskPair
+from titaninfra.config import GSM8KToolDatasetConfig, RLConfig, ToolTaskPair
 from titaninfra.rl.types import Sample
 
 DATASET_PATH = "examples.rl.kimi_gsm8k_tool:gsm8k_tool_dataset"
@@ -20,7 +18,7 @@ TASK_PAIR = ToolTaskPair(
 
 def gsm8k_tool_dataset() -> Iterator[Sample]:
     """Select two non-integral, single-calculation GSM8K train tasks."""
-    samples = GSM8KToolDataset.Config(
+    samples = GSM8KToolDatasetConfig(
         split="train",
         seed=TASK_PAIR.dataset_seed,
         max_samples=2,

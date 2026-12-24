@@ -2,62 +2,21 @@
 
 import asyncio
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from tests.rl.inkling2_serving_fixtures import factory_source as _source
+from tests.rl.inkling2_serving_fixtures import factory_worker as _worker
+from titaninfra.config import ExpertReplayConfig, Inkling2MTPConfig, RLConfig, VLLMConfig
 from titaninfra.rl.backends.vllm import inkling2_dspark
-from titaninfra.rl.backends.vllm.config import VLLMConfig
 from titaninfra.rl.backends.vllm.errors import VLLMResponseError
 from titaninfra.rl.backends.vllm.http import HttpResponse
 from titaninfra.rl.backends.vllm.weights import VLLMWeightClient
-from titaninfra.rl.expert_replay import ExpertReplayConfig
+from titaninfra.rl.inkling2_draft import MINI_DRAFT_TENSOR_COUNT
 from titaninfra.rl.services.generator import GeneratorQuarantinedError, GeneratorService, GeneratorVerificationError
-
-
-def _source():
-    return {
-        "config": inkling2_dspark._factory_config(),
-        "config_sha256": inkling2_dspark.MINI_CONFIG_SHA256,
-        "bytes": inkling2_dspark.MTP_SIZE,
-        "sha256": inkling2_dspark.MTP_SHA256,
-        "witness_sha256": dict.fromkeys(inkling2_dspark._WITNESSES, "a" * 64),
-    }
-
-
-def _worker(path, source):
-    options = inkling2_dspark.options(path)
-    del options["method"]
-    return {
-        **options,
-        "host": "worker-host",
-        "pid": 25,
-        "gpu_uuid": "1234",
-        "proposer": "Inkling2DSparkSpeculator",
-        "draft_architecture": "Inkling2DSparkModel",
-        "target_architecture": "Inkling2LoopForRL",
-        "draft_layer_count": 3,
-        "draft_block_size": 8,
-        "target_layer_ids": inkling2_dspark.FEATURE_LAYERS,
-        "draft_kv_dtypes": ["torch.bfloat16"] * 3,
-        "draft_kv_initialized": True,
-        "shared_embedding": True,
-        "shared_lm_head": True,
-        "shared_embedding_norm": True,
-        "target_rejection_sampler": "RejectionSampler",
-        "processed_logprobs": True,
-        "one_hot_draft_proposal": True,
-        "routed_experts": True,
-        "witness_sha256": dict(source["witness_sha256"]),
-        "fold": {
-            "start_row": inkling2_dspark._FOLD_START,
-            "stop_row": inkling2_dspark._FOLD_START + inkling2_dspark._BLOCK_ROWS,
-            "target_rows_sha256": "b" * 64,
-            "fold_weight_rows_sha256": "c" * 64,
-            "fold_bias_rows_sha256": "d" * 64,
-        },
-    }
 
 
 class _Client:
@@ -257,7 +216,7 @@ def _online_receipt(binding, version, draft):
 
 
 def test_online_pair_is_bound_across_pause_reuse_restore_and_all_replicas(monkeypatch, tmp_path):
-    from dataclasses import asdict, replace
+    from dataclasses import asdict
 
     from titaninfra.rl.backends.vllm import inkling2_draft_update
     from titaninfra.rl.inkling2_draft_publication import DraftBinding
@@ -328,6 +287,75 @@ def test_online_pair_is_bound_across_pause_reuse_restore_and_all_replicas(monkey
         state["weight_verification"]["replicas"][1]["draft_pair"] = {}
         with pytest.raises(ValueError, match="generator-1"):
             binding.validate_barrier(state, 2)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("method,version", [("verify_and_resume", 1), ("restore", 2)])
+@pytest.mark.parametrize("joint", [False, True])
+@pytest.mark.parametrize(
+    "count,accepted",
+    [
+        (None, False),
+        (True, False),
+        (float(MINI_DRAFT_TENSOR_COUNT), False),
+        (MINI_DRAFT_TENSOR_COUNT - 1, False),
+        (MINI_DRAFT_TENSOR_COUNT + 1, False),
+        (MINI_DRAFT_TENSOR_COUNT, True),
+    ],
+)
+def test_draft_rpc_count_gates_native_resume(tmp_path, method, version, joint, count, accepted):
+    from titaninfra.rl.backends.vllm.inkling2_draft_update import _inventory_sha256
+    from titaninfra.rl.inkling2_draft_publication import DraftBinding
+
+    async def run():
+        binding = DraftBinding(tmp_path, "b" * 64, "c" * 64)
+        service, client = _service(tmp_path, binding, joint=joint)
+        await service.start()
+        await service.pause(mode="wait")
+        client.label = str(version)
+        client.checksums = {"only-target-weight": "a" * 64}
+        client._config = service._config
+        client._weight_transport = object()
+
+        async def post(path, body, *, transport):
+            assert path == "/collective_rpc" and transport is client._weight_transport
+            recheck = body["method"] == "titaninfra_verify_inkling2_dspark"
+            assert service._paused and client.calls.count("resume") == int(recheck)
+            row = json.loads(body["args"][0])
+            row.update(worker=client.worker, draft_sha256="d" * 64, resident_draft_sha256="e" * 64)
+            if joint and not recheck:
+                row.update(
+                    target_checksums=client.checksums,
+                    target_inventory_sha256=_inventory_sha256(client.checksums),
+                    target_checksum_seconds=0.0,
+                )
+            if count is not None:
+                row["verified_tensors"] = MINI_DRAFT_TENSOR_COUNT - 1 if recheck else count
+            return {"results": [row]}
+
+        client._post = post
+        receipt = _online_receipt(binding, version, 1)
+        transition = getattr(service, method)
+        if accepted:
+            proof = await transition(version, receipt)
+            assert proof.draft_pair["draft_receipt"]["draft_version"] == 1
+            assert client.calls.count("resume") == 1 and service._version == version
+            await service.pause(mode="wait")
+            with pytest.raises(GeneratorVerificationError, match="Invalid single-worker"):
+                await service.resume()
+        else:
+            with pytest.raises(GeneratorVerificationError, match="Invalid single-worker"):
+                await transition(version, receipt)
+            assert service._version == 0 and service._draft_request is None
+        assert service._paused
+        with pytest.raises(GeneratorQuarantinedError):
+            await service.resume()
+        with pytest.raises(GeneratorQuarantinedError):
+            await service.generate("sample", [1])
+        with pytest.raises(GeneratorQuarantinedError):
+            await service.probe(version)
+        assert client.calls.count("resume") == int(accepted)
 
     asyncio.run(run())
 
@@ -493,20 +521,24 @@ def test_unrequested_schedule_rejected_at_startup(tmp_path):
 
 def test_factory_retention_recipe(tmp_path):
     from examples.rl.inkling2_mini_grpo import build_mtp_config
-    from titaninfra.rl.config import Inkling2MTPConfig, RLConfig
 
     mtp = Inkling2MTPConfig(raw_model_path=str(tmp_path))
     cfg = build_mtp_config(mtp=mtp, rollout_draft="factory", sleep_level=2)
-    assert cfg.generator.factory_sleep_retention
-    assert RLConfig.model_validate_json(cfg.model_dump_json()).generator.sleep_level == 2
+    assert cfg.generator_for_replica().factory_sleep_retention
+    assert RLConfig.model_validate_json(cfg.model_dump_json()).generator_for_replica().sleep_level == 2
     for patterns in (["visual.*"], ["draft.*"], ["*"], ["visual.*", "draft.*", "model.*"]):
         data = cfg.model_dump()
-        data["generator"]["sleep_preserve_parameter_names"] = patterns
-        with pytest.raises(ValueError, match="level-2 retention"):
+        data["resources"]["sleep_preserve_parameter_names"] = patterns
+        with pytest.raises(ValueError, match="level-2 retention") as error:
             RLConfig.model_validate(data)
+        assert "resources.sleep_preserve_parameter_names" in str(error.value)
     data = cfg.model_dump()
     data["weights"]["verification_mode"] = "sampled"
     with pytest.raises(ValueError):
+        RLConfig.model_validate(data)
+    data = cfg.model_dump()
+    data["weights"]["backend"] = "sparse_nccl"
+    with pytest.raises(ValueError, match="NCCL"):
         RLConfig.model_validate(data)
     with pytest.raises(ValueError, match="factory"):
         build_mtp_config(mtp=mtp, rollout_draft="online", sleep_level=2)

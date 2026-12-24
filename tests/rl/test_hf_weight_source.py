@@ -342,6 +342,8 @@ def _make_source(
     expected_hf_keys: tuple[str, ...] | None = None,
     transfer_dtype: torch.dtype = torch.bfloat16,
     ulp_sample_size: int = 1024,
+    *,
+    collect_ulp_metrics: bool = True,
 ) -> KimiHFWeightSource:
     return KimiHFWeightSource(
         state_dict=state_dict if state_dict is not None else _train_state_dict(),
@@ -352,6 +354,7 @@ def _make_source(
             expected_hf_keys if expected_hf_keys is not None else _expected_hf_keys()
         ),
         ulp_sample_size=ulp_sample_size,
+        collect_ulp_metrics=collect_ulp_metrics,
     )
 
 
@@ -371,10 +374,12 @@ def test_constructor_has_exactly_the_minimal_keyword_surface():
         "scope",
         "expected_hf_keys",
         "ulp_sample_size",
+        "collect_ulp_metrics",
         "export_input_dtypes",
     }
     assert all(p.kind is inspect.Parameter.KEYWORD_ONLY for p in params.values())
     assert params["ulp_sample_size"].default == 1024
+    assert params["collect_ulp_metrics"].default is True
     assert params["export_input_dtypes"].default is None
 
 
@@ -980,13 +985,16 @@ def test_ulp_metrics_track_across_two_publishes():
     json.dumps(metrics)
 
 
-def test_ulp_monitoring_never_adds_gathers_or_changes_the_wire():
+@pytest.mark.parametrize("collect", [False, True])
+def test_ulp_monitoring_never_adds_gathers_or_changes_the_wire(collect):
     """Monitoring samples the already-converted per-tensor tensors on the
     existing publish path: gather counts, key order, shapes and dtypes are
     untouched."""
     state = _train_state_dict()
-    source = _make_source(state_dict=state)
+    source = _make_source(state_dict=state, collect_ulp_metrics=collect)
     drained = _drain(source)
+    assert (source.consume_last_ulp_metrics() is not None) is collect
+    assert (source._ulp._prev is not None) is collect
     for name, tensor in state.items():
         if isinstance(tensor, FakeDTensor):
             assert tensor.full_tensor_calls == 1, name
@@ -1099,9 +1107,10 @@ def test_non_finite_exported_tensor_fails_publish_loud_before_yield():
 
 
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), torch.finfo(torch.float32).max])
-def test_nonfinite_tail_aborts_before_component_yield(bad):
+@pytest.mark.parametrize("collect", [False, True])
+def test_nonfinite_tail_aborts_before_component_yield(bad, collect):
     adapter = FakeKimiAdapter()
-    source = _make_source(adapter=adapter)
+    source = _make_source(adapter=adapter, collect_ulp_metrics=collect)
     names = [m.name for m in source.metadata if m.name.startswith("model.layers.0.")]
     assert len(names) > 1
     adapter.real_pass_hooks[names[-1]] = lambda t: torch.full_like(t, bad)

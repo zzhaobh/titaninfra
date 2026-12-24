@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from titaninfra.monitoring.config import LoggingConfig
+from titaninfra.config import LoggingConfig
 
 _WORKER = '''
 import json, os, pickle, sys, time
@@ -18,7 +18,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import torch
 import torch.distributed as dist
-from titaninfra.monitoring.config import LoggingConfig
+from titaninfra.config import LoggingConfig
 from titaninfra.monitoring.lifecycle import resolve_lifecycle
 rank = int(os.environ['RANK'])
 root = Path(sys.argv[1])
@@ -105,6 +105,55 @@ def test_explicit_launcher_identity_reuse_and_conflict(tmp_path, monkeypatch):
     config.logging.run_id = "conflicting"
     with pytest.raises(ValueError, match="identity|configuration"):
         resolve_lifecycle(config, inferred_task="rl")
+
+
+@pytest.mark.parametrize(
+    "policy,change",
+    [
+        ({"enabled": False, "checkpoint": {"interval": 7}}, {"checkpoint": {"interval": 8}}),
+        (
+            {"metrics": {"interval": 3}, "diagnostics": {"interval": 7, "weight_norm": {"enabled": True}}},
+            # The effective period is unchanged, but future edits will no longer inherit it.
+            {"diagnostics": {"weight_norm": {"interval": 7}}},
+        ),
+    ],
+)
+def test_launcher_digest_survives_full_recipe_reload(tmp_path, monkeypatch, policy, change):
+    from tests.conftest import make_test_train_config
+    from titaninfra.config import TrainConfig
+    from titaninfra.monitoring.lifecycle import _configuration, resolve_lifecycle
+
+    for key in ("TITANINFRA_RUN_IDENTITY", "WORLD_SIZE", "RANK", "TORCHELASTIC_RUN_ID", "TORCHELASTIC_RESTART_COUNT"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.chdir(tmp_path)
+    train = make_test_train_config(dump_folder="outputs", logging={"log_root": "runs", **policy})
+    train.logging.run_id = "shared"
+    restored = TrainConfig.model_validate_json(train.model_dump_json())
+    assert restored.model_dump(mode="json") == train.model_dump(mode="json")
+    identity = resolve_lifecycle(train, inferred_task="sft")
+    assert _configuration(restored, "sft")[2] == identity.config_digest
+
+    worker = tmp_path / "worker"
+    worker.mkdir()
+    monkeypatch.chdir(worker)
+    monkeypatch.setenv("TITANINFRA_RUN_IDENTITY", identity.to_json())
+    assert resolve_lifecycle(restored, inferred_task="sft") == identity
+    for patch in (change, {"log_root": "other"}):
+        changed = restored.model_copy(update={"logging": patch})
+        assert _configuration(changed, "sft", launcher_root=identity.paths.log_root)[2] != identity.config_digest
+        with pytest.raises(ValueError, match="launcher identity conflicts"):
+            resolve_lifecycle(changed, inferred_task="sft")
+
+
+def test_launcher_digest_falls_back_to_logging_on_partial_train_objects(tmp_path):
+    from titaninfra.monitoring.lifecycle import _configuration
+
+    config = _train(tmp_path)
+    digest = _configuration(config, "rl")[2]
+    config.model_dump = lambda **kwargs: {"dump_folder": config.dump_folder}
+    assert _configuration(config, "rl")[2] == digest
+    config.logging = LoggingConfig(enabled=False)
+    assert _configuration(config, "rl")[2] != digest
 
 
 def test_missing_agent_store_fails_without_infrastructure(tmp_path, monkeypatch):
@@ -260,7 +309,7 @@ def test_custom_structured_factory_remains_active(tmp_path):
 import logging, os, sys
 from pathlib import Path
 from types import SimpleNamespace
-from titaninfra.monitoring.config import LoggingConfig
+from titaninfra.config import LoggingConfig
 from titaninfra.monitoring.lifecycle import resolve_lifecycle
 from titaninfra.monitoring.adapters import open_structured_logging
 from torchtitan.observability import structured_logger as sl
@@ -346,7 +395,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import torch
 import torch.distributed as dist
-from titaninfra.monitoring.config import LoggingConfig
+from titaninfra.config import LoggingConfig
 from titaninfra.monitoring.lifecycle import resolve_lifecycle
 root = Path(sys.argv[1])
 rank, restart = int(os.environ['RANK']), int(os.environ['TORCHELASTIC_RESTART_COUNT'])
@@ -458,7 +507,7 @@ def test_attempt_scoped_custom_factory_rotates_and_closes(tmp_path):
 import json, logging, os, sys
 from pathlib import Path
 from types import SimpleNamespace
-from titaninfra.monitoring.config import LoggingConfig
+from titaninfra.config import LoggingConfig
 from titaninfra.monitoring.lifecycle import resolve_lifecycle
 from titaninfra.monitoring.adapters import open_structured_logging
 from torchtitan.observability import structured_logger as sl
@@ -622,7 +671,7 @@ def test_ordinary_training_memory_config_reaches_engine_observer(tmp_path, monke
     train = make_test_train_config(
         dump_folder=str(tmp_path / 'run'),
         ckpt_subdir=str(checkpoint_dir),
-        logging={'resources': {'enabled': True, 'training_memory': enabled}},
+        logging={'diagnostics': {'resources': {'enabled': True, 'training_memory': enabled}}},
     )
     setup = resolve_checkpoint_config(
         dump_folder=train.dump_folder, ckpt_subdir=train.ckpt_subdir,
@@ -655,7 +704,8 @@ def test_ordinary_training_memory_config_reaches_engine_observer(tmp_path, monke
         assert output.monitor.checkpoint_path is None
         output.checkpoint(setup)
         evidence.bind_engine_evidence(output, engine)
-        assert output.monitor_config is train.logging.resources
+        assert output.monitor_config is output.schedule.diagnostics.resources
+        assert output.monitor_config.training_memory is enabled
         assert output.monitor.checkpoint_path == checkpoint_dir
         assert output.state['resource_journal'] == str(output.monitor.path)
         assert output.monitor.path.is_relative_to(output.paths.resources)
@@ -667,14 +717,14 @@ def test_ordinary_training_memory_config_reaches_engine_observer(tmp_path, monke
 
 def test_archive_atomic_collision_and_resume(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
-    from datetime import datetime, timezone
+    from datetime import UTC, datetime
 
     from titaninfra.monitoring import lifecycle
 
     class FixedClock:
         @staticmethod
         def now(tz):
-            assert tz is timezone.utc
+            assert tz is UTC
             return datetime(2026, 12, 23, 14, 30, 25, tzinfo=tz)
 
     monkeypatch.setattr(lifecycle, "datetime", FixedClock)
@@ -704,7 +754,9 @@ def test_archive_grain_resume_uses_source_lineage(tmp_path):
     from titaninfra.monitoring.lifecycle import resolve_lifecycle
 
     train = _train(tmp_path, experiment_name="probe")
-    train.data_backend = "grain"
+    train.data_loading = "streaming"
+    train.uses_grain = True
+    train.receives_rollouts = False
     first = resolve_lifecycle(train, inferred_task="sft")
     source = tmp_path / "source"
     for step, run in ((1, "older"), (2, first.run_id)):
@@ -726,13 +778,13 @@ def test_schedule_resolved_recipe_and_digest(tmp_path, stage):
     import hashlib
 
     from tests.conftest import make_test_train_config
+    from titaninfra.config.schedule import resolve_schedule
     from titaninfra.monitoring.ordinary import OrdinaryRunOutput
     from titaninfra.monitoring.output import RunOutput
-    from titaninfra.monitoring.schedule import resolve_schedule
 
     logging_options = {"metrics": {"interval": 3}, "checkpoint": {"save_last": False}}
     if stage == "rl":
-        from tests.rl.test_public_config import _make_config, _train
+        from tests.rl.public_config_fixtures import _make_config, _train
 
         recipe = _make_config(train=_train(dump_folder=str(tmp_path), logging=logging_options))
         train = recipe.train
@@ -753,7 +805,7 @@ def test_schedule_resolved_recipe_and_digest(tmp_path, stage):
     assert payload == expected
     canonical = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
     assert digest == manifest["resolved_config_sha256"] == canonical
-    schedule = resolve_schedule(train).model_dump(mode="json")
+    schedule = resolve_schedule(train, rl=stage == "rl").model_dump(mode="json")
     assert manifest["logging_schedule"] == schedule
     assert payload["train"]["ckpt_interval"] == schedule["checkpoint"]["interval"]
     assert payload["train"]["enable_first_step_checkpoint"] == schedule["checkpoint"]["save_first"]

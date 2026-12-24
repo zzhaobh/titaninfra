@@ -32,7 +32,7 @@ from titaninfra.data.sft.types import RenderedPrompt, StopPolicy
 from titaninfra.rl.types import BridgeAction
 
 if TYPE_CHECKING:
-    from titaninfra.rl.config import RendererConfig
+    from titaninfra.config import RendererConfig
 
 __all__ = [
     "BridgeResult",

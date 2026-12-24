@@ -435,6 +435,7 @@ class _FakeEngineBase:
         self.config = SimpleNamespace(
             parallelism=SimpleNamespace(
                 fsdp_enable_cpu_offloading=False, fsdp_reshard_after_forward="default",
+                fsdp_symm_mem_scope=None, fsdp_unshard_in_current_stream=False,
             )
         )
         self.device = torch.device("cpu")
@@ -611,6 +612,59 @@ def test_apply_value_head_fsdp_distributes_before_fully_shard(monkeypatch):
     assert calls.index("_distribute_value_head_params") < calls.index("fully_shard"), (
         "the head parameters must become SPMD DTensors before fully_shard"
     )
+
+
+@pytest.mark.parametrize("scope", [None, "dense", "all"])
+@pytest.mark.parametrize("current_stream", [False, True])
+def test_late_value_head_applies_decoder_communication_policy_once(monkeypatch, scope, current_stream):
+    from torch.distributed import fsdp as torch_fsdp
+    from torchtitan.distributed import fsdp as titan_fsdp
+
+    from titaninfra.rl.services.actor_critic import engine as critic
+
+    engine = _MixinEngine(loss_fn=_real_wrapper())
+    model = engine.model_parts[0]
+    if scope is not None:
+        engine.config.parallelism.fsdp_symm_mem_scope = scope
+    if current_stream:
+        engine.config.parallelism.fsdp_unshard_in_current_stream = True
+    events = []
+
+    def shard(head, **kwargs):
+        assert head is model.value_head
+        assert kwargs["reshard_after_forward"] is False
+        events.append("shard")
+        head.set_force_sum_reduction_for_comms = lambda enabled: events.append(("force_sum", enabled))
+        head.set_symm_mem_for_comm = lambda: events.append("symmetric")
+        head.set_gradient_divide_factor = lambda factor: events.append(("divide", factor))
+        head.set_unshard_in_current_stream = lambda enabled: events.append(("current", enabled))
+
+    enable = titan_fsdp.enable_fsdp_symm_mem
+
+    def apply_scope(head, selected):
+        assert head is model.value_head
+        events.append(("scope", selected))
+        enable(head, selected)
+
+    # Use TorchTitan's own scope filter and gradient policy on a CPU stand-in
+    # for the single FSDP unit, without a distributed process group.
+    monkeypatch.setattr(critic, "_distribute_value_head_params", lambda head, context: events.append("place"))
+    monkeypatch.setattr(torch_fsdp, "fully_shard", shard)
+    monkeypatch.setattr(torch_fsdp, "FSDPModule", ValueHead)
+    monkeypatch.setattr(titan_fsdp, "FSDPModule", ValueHead)
+    monkeypatch.setattr(titan_fsdp, "resolve_fsdp_mesh", lambda context: (object(), None))
+    monkeypatch.setattr(titan_fsdp, "enable_fsdp_symm_mem", apply_scope)
+    engine._initialize_model(hf_assets_path="unused")
+    expected = ["place", "shard", ("scope", scope)]
+    if scope is not None:
+        expected.extend([("force_sum", True), "symmetric"])
+    expected.append(("divide", 1.0))
+    if current_stream:
+        expected.append(("current", True))
+    assert events == expected
+    with pytest.raises(ValueError, match="already"):
+        engine._initialize_model(hf_assets_path="unused")
+    assert events == expected
 
 
 def test_initialize_model_places_the_head_on_the_lm_head_device(monkeypatch):
@@ -1335,7 +1389,8 @@ def test_three_turn_artifact_chain_flows_from_bridge_to_packing_to_engine():
 
     import numpy as np
 
-    from titaninfra.rl.expert_replay import ExpertReplayConfig, decode_routed_experts
+    from titaninfra.config import ExpertReplayConfig
+    from titaninfra.rl.expert_replay import decode_routed_experts
     from titaninfra.rl.services.actor_critic.batcher import (
         ActorCriticExpertReplayBatcher,
     )

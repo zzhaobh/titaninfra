@@ -8,7 +8,7 @@ import torch
 import torch.nn.functional as F
 from torchtitan.components.loss import ChunkedLossWrapper, CrossEntropyLoss
 
-from titaninfra.config.diagnostics import BlockMetricsConfig
+from titaninfra.config import BlockMetricsConfig
 from titaninfra.data.block_metrics import BlockWindow
 from titaninfra.data.loss import WeightedCELoss
 from titaninfra.engine.pretrain import _wire_grain_loss

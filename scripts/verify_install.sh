@@ -115,15 +115,11 @@ PY
 echo ""
 echo "=== Import smoke tests ==="
 
-"$PYTHON" -c "from titaninfra.config import ModelConfig, TrainConfig, StreamConfig" \
+"$PYTHON" -c "from titaninfra.config import LoggingConfig, ModelConfig, PackStrategy, RLConfig, StreamConfig, TrainConfig, VLLMConfig" \
     || fail "titaninfra.config import failed"
 pass "titaninfra.config"
 
-"$PYTHON" -c "from titaninfra.config.data import PackStrategy, StreamConfig" \
-    || fail "titaninfra.config.data import failed"
-pass "titaninfra.config.data"
-
-"$PYTHON" -c "from titaninfra.data.schema import SFTSample, StreamStats" \
+"$PYTHON" -c "from titaninfra.data.schema import Message, SFTSample" \
     || fail "titaninfra.data.schema import failed"
 pass "titaninfra.data.schema"
 
@@ -156,6 +152,7 @@ import sys
 HEAVY = {'transformers', 'datasets', 'pandas', 'pyarrow', 'grain', 'lance', 'torchdata', 'vllm', 'sglang',
          'omegaconf', 'hydra', 'boto3', 'wandb', 'math_verify', 'torchtitan', 'torch', 'monarch'}
 before = set(sys.modules)
+import titaninfra.config
 import titaninfra.eval
 import titaninfra.eval.cli
 leaked = sorted(m for m in (set(sys.modules) - before)

@@ -64,13 +64,8 @@ import re
 import pytest
 from pydantic import ValidationError
 
-from titaninfra.rl.environments import (
-    EnvInit,
-    EnvStep,
-    LocalToolEnv,
-    MessageRolloutConfig,
-    run_message_rollout,
-)
+from titaninfra.config import MessageRolloutConfig
+from titaninfra.rl.environments import EnvInit, EnvStep, LocalToolEnv, run_message_rollout
 from titaninfra.rl.environments.renderer import KimiVLRenderer
 from titaninfra.rl.types import BridgeAction, Completion, RolloutStatus, Sample
 

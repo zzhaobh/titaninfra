@@ -36,7 +36,7 @@ edp_shard = S / ep                    (S must be divisible by ep)
 W = pp × dp_replicate × edp_shard × ep
 ```
 
-With `dp_shard=-1`, solve the first equation for an integer shard count.
+With `dp_shard=-1`, divide `W` exactly by `dp_replicate × cp × tp × pp`.
 For EP greater than one, the sparse mesh regroups the same ranks.
 `edp_shard` gives the remaining sharding degree for each expert partition.
 The current [configuration](../../titaninfra/config/model.py) exposes no
@@ -76,7 +76,7 @@ sets `result.stage` to `"pretrain"`. Mixing `text` and `messages` selects `"cpt"
 Save this as `train_kimi.py` in the repository root. Supply a trusted [Thinking snapshot](https://huggingface.co/moonshotai/Kimi-VL-A3B-Thinking)
 with weights and tokenizer, JSONL records with a `text` field and a fresh output
 location. The model uses TorchTitan's `kimi_k2_7` registry. The stream uses
-`kimi_vl` for tokenization. This example uses the TitanInfra in-memory token loader.
+`kimi_vl` for tokenization. This example uses `data_loading="full_preload"` with zero loader workers.
 
 Choose compute and storage precision separately. BF16 reduces memory for
 eligible operations. FP32 master weights retain small updates that could round
@@ -92,7 +92,8 @@ It leaves AdamW state unchanged. For per-layer learning rates, see the
 [configuration guide](config.md).
 
 ```python
-from titaninfra import ModelConfig, PackStrategy, StreamConfig, TrainConfig, Trainer
+from titaninfra import Trainer
+from titaninfra.config import AdamWConfig, CosineSchedulerConfig, ModelConfig, PackStrategy, StreamConfig, TrainConfig
 
 hf = "/models/Kimi-VL-A3B-Thinking"
 model = ModelConfig(
@@ -110,7 +111,7 @@ model = ModelConfig(
     attn_backend="flex",
     attn_mask_type="block_causal",  # Isolate packed documents and conversations.
     ac_mode="selective",  # Recompute selected activations to save memory.
-    compile=False,  # Avoid the initial graph compilation cost.
+    compile=False,  # Keep Kimi-VL defaults. FlexAttention compiles separately.
 )
 stream = StreamConfig(
     local="/data/kimi-text.jsonl",
@@ -123,7 +124,7 @@ stream = StreamConfig(
 )
 train = TrainConfig(
     # Keep tokenizer_path and hf_ckpt_path on the same snapshot.
-    data_backend="in_memory",  # Materialize packed rows in host RAM on each rank.
+    data_loading="full_preload",  # Materialize packed rows in host RAM on each rank.
     tokenizer_path=hf,
     # Preserve global batch for a fixed row budget. Here we accumulate twice.
     local_batch_size=1,  # Rows per data rank per microbatch.
@@ -131,16 +132,18 @@ train = TrainConfig(
     seq_len=2_048,  # Maximum input positions per row, including padding.
     # Revisit warmup and save cadence when changing the update count.
     steps=20,
-    warmup_steps=5,  # Ramp up the learning rate for this many updates.
-    optimizer_name="AdamW",
-    optimizer_state_dtype="fp32",
-    lr=1e-5,  # Peak rate before per-group scaling.
-    beta1=0.9,
-    beta2=0.95,
-    eps=1e-8,
-    weight_decay=0.1,  # Decoupled AdamW weight decay.
-    lr_decay_type="cosine",
-    min_lr_ratio=0.1,  # Set the decay floor relative to each group's peak.
+    scheduler=CosineSchedulerConfig(
+        warmup_steps=5,  # Ramp up the learning rate for this many updates.
+        min_lr_ratio=0.1,  # Set the decay floor relative to each group's peak.
+    ),
+    optimizer=AdamWConfig(
+        state_dtype="fp32",
+        lr=1e-5,  # Peak rate before per-group scaling.
+        beta1=0.9,
+        beta2=0.95,
+        eps=1e-8,
+        weight_decay=0.1,  # Decoupled AdamW weight decay.
+    ),
     max_grad_norm=1.0,  # Clip the global gradient norm before the update.
     dump_folder="/outputs/kimi",
     task_name="ep4",
@@ -174,10 +177,33 @@ Each stage and replica has `2 × 2 × 2 = 8` ranks to regroup, so
 Only four independent DP rows enter each microbatch at local batch one.
 Even though 16 divides 32, EP=16 cannot fit inside that eight-rank group.
 
-The mesh calculation alone cannot establish Kimi-VL support. PP is outside
-the supported scope. Keep TP at one for this model because the QK-Clip hook
+The mesh calculation alone cannot establish Kimi-VL support. This example
+keeps `pp=1` and `num_pp_microbatches=1`. For other models, check the
+[pipeline constraints](config.md#parallelism-and-memory). Keep TP at one for this model because the QK-Clip hook
 can apply global head scales to TP-local MLA shards at TP=2. Keep CP at one
 for the recipes here.
+
+## RL GPU layouts
+
+Start with `W = resources.trainer_gpus`. A generator-only card adds a vLLM
+replica and leaves `W` unchanged. The examples below use `dp_shard=-1` and
+TP=CP=PP=1. Check the rank arithmetic and then the model's constraints.
+
+| [Allocation](rl-settings.md#5-placement) | Trainers `W` | Replicas `dp_replicate` | `dp_shard` | Example EP and result |
+|---|---:|---:|---:|---|
+| Eight shared | 8 | 1 | 8 | EP8 gives `edp_shard=1` |
+| Eight shared | 8 | 2 | 4 | EP4 fits within each replica. EP8 crosses replicas |
+| Four trainers sharing eight generator cards | 4 | 1 | 4 | EP4 fits. Replicas 4–7 have a dedicated memory budget |
+| Four trainers plus four separate generators | 4 | 1 | 4 | EP4 fits. Explicit `dp_shard=8` fails |
+| Two trainers plus six separate generators | 2 | 1 | 2 | EP2 fits. Six TP1 vLLM replicas serve rollouts |
+| Six shared, Mini with 128 experts | 6 | 1 | 6 | EP2 gives `edp_shard=3`. EP6 fails because 128 cannot be divided by six |
+
+A fractional shard count is invalid. For example, four trainers cannot form
+three equal replicas. With `device_ids=("3", "1", "0", "2")` and two
+trainers, devices 3 and 1 train. All four generate under
+`ColocatedGPUConfig(gpus=4, trainer_gpus=2)`. Only 0 and 2 generate under
+`DisjointGPUConfig(trainer_gpus=2, generator_gpus=2)`. The IDs are logical
+positions in the allocation. Pass the ordered list to the placement you choose.
 
 ## Check before launching
 
@@ -186,10 +212,9 @@ for the recipes here.
   The router still selects six experts per token. Check per-rank token counts for routing skew.
 - Recompute accumulation when changing DP. Compare runs at the same global
   input budget and report the slowest rank's step time along with valid tokens.
-- For [GRPO](../../examples/rl/kimi_math.py), two trainers use EP=2 and one
-  separate GPU serves vLLM. For [PPO](../../examples/rl/kimi_ppo.py), two
-  trainers use EP=2 and two separate GPUs serve vLLM. Start one Python
-  controller. The [RL support matrix](rl.md) keeps TP, CP and PP at one.
-  Its four-trainer EP=4 option shares four devices with sleeping generators.
-  Image GRPO requires expert replay off. Text MoE recipes can replay the
-  expert IDs selected during rollout.
+- Launch one Python controller. [GRPO](../assets/kimi_vl/train_grpo.py)
+  uses two EP2 trainers and one separate vLLM GPU.
+  [PPO](../assets/kimi_vl/train_ppo.py) uses two EP2 trainers and two
+  separate vLLM GPUs. For a shared four-GPU example, see
+  [OpenMath16](rl.md#gpu-placement). Image GRPO requires expert replay off.
+  Text MoE recipes can replay expert IDs selected during rollout.

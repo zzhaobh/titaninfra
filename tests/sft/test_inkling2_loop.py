@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 from transformers import AutoTokenizer
 
-from titaninfra.config.data import StreamConfig
+from titaninfra.config import StreamConfig
 from titaninfra.data.grain_documents import process_window
 from titaninfra.data.grain_records import convert, read
 from titaninfra.data.grain_sources import RawRow

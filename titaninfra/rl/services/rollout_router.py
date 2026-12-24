@@ -12,7 +12,7 @@ Data-plane calls go through the Monarch rank slices with
 ``run_group.call_one``; ``.call`` (fan-out) would duplicate every group on
 every rank and is never used here. The log pair
 ``rl_group assigned|released group=<id> worker=<i>`` is the lifecycle evidence
-the routing verifier consumes, so construction configures the module logger
+the routing verifier consumes. When enabled, the router sets up logging
 through :func:`~titaninfra.rl.services.worker_logging.configure_worker_logging`
 exactly like the other worker services: INFO reaches the driver console once,
 never doubled through the root. No Monarch, vLLM, TorchStore, torch or
@@ -53,6 +53,9 @@ def _worker_index(group_id: str, workers: int) -> int:
 class _RankWorker:
     """One rollout rank behind the router: a rank slice + ``run_group.call_one``."""
 
+    # Cancelling the local RPC waiter does not acknowledge remote completion.
+    cancellation_confirms_drain = False
+
     def __init__(self, actor: Any, rank: int) -> None:
         self._rank = actor.flatten("rank").slice(rank=rank)
 
@@ -84,7 +87,7 @@ class RolloutGroupRouter:
     the assignment and lease contracts testable without Monarch.
     """
 
-    def __init__(self, workers: Sequence[Any]) -> None:
+    def __init__(self, workers: Sequence[Any], *, log_sessions: bool = True) -> None:
         workers = tuple(workers)
         if not workers:
             raise ValueError(
@@ -92,14 +95,16 @@ class RolloutGroupRouter:
             )
         self._workers = workers
         self._inflight: set[str] = set()
-        configure_worker_logging(logger)
+        self._log_sessions = log_sessions
+        if log_sessions:
+            configure_worker_logging(logger)
 
     @classmethod
-    def from_actor(cls, actor: Any, workers: int) -> RolloutGroupRouter:
+    def from_actor(cls, actor: Any, workers: int, *, log_sessions: bool = True) -> RolloutGroupRouter:
         """Build one deterministic rank-slice worker per configured rank."""
         if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
             raise ValueError(f"workers must be a positive integer, got {workers!r}")
-        return cls(tuple(_RankWorker(actor, rank) for rank in range(workers)))
+        return cls(tuple(_RankWorker(actor, rank) for rank in range(workers)), log_sessions=log_sessions)
 
     @property
     def workers(self) -> int:
@@ -110,6 +115,13 @@ class RolloutGroupRouter:
     def active_groups(self) -> tuple[str, ...]:
         """Sorted ids currently holding a routing lease."""
         return tuple(sorted(self._inflight))
+
+    @property
+    def cancellation_confirms_drain(self) -> bool:
+        """Whether the local tasks own the full lifetime of their workers' calls."""
+        return not self._inflight and all(
+            getattr(worker, "cancellation_confirms_drain", True) is True for worker in self._workers
+        )
 
     async def run_group(
         self,
@@ -131,7 +143,8 @@ class RolloutGroupRouter:
         if group_id in self._inflight:
             raise RuntimeError(f"rollout group {group_id!r} is already in flight")
         self._inflight.add(group_id)
-        logger.info("rl_group assigned group=%s worker=%d", group_id, index)
+        if self._log_sessions:
+            logger.info("rl_group assigned group=%s worker=%d", group_id, index)
         try:
             kwargs = {} if request_seed is None else {"request_seed": request_seed}
             return await self._workers[index].run_group(
@@ -139,4 +152,5 @@ class RolloutGroupRouter:
             )
         finally:
             self._inflight.discard(group_id)
-            logger.info("rl_group released group=%s worker=%d", group_id, index)
+            if self._log_sessions:
+                logger.info("rl_group released group=%s worker=%d", group_id, index)

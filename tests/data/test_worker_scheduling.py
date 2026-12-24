@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 from pydantic import ValidationError
 
-from titaninfra.config.data import StreamConfig
+from titaninfra.config import StreamConfig
 from titaninfra.data import grain_loader, grain_workers
 from titaninfra.data.cpu_affinity import slice_for_worker
 from titaninfra.data.grain_workers import Admission, Workers, _worker_binding
@@ -229,7 +229,7 @@ def test_admission_tracks_charge_and_rejection_reasons(monkeypatch):
     monkeypatch.setattr(grain_workers, "estimate_image_tokens", lambda *args, **kwargs: 4)
     monkeypatch.setattr(grain_workers, "image_family", lambda config: "qwen3_5")
     config = SimpleNamespace(resolution_policy=SimpleNamespace(min_pixels=0, max_pixels=None))
-    from titaninfra.data.budget import PATCHES_PER_TOKEN, PATCH_BYTES, PATCH_PIXELS
+    from titaninfra.data.budget import PATCH_BYTES, PATCH_PIXELS, PATCHES_PER_TOKEN
 
     image_budget = Admission(1 << 20, 1 << 20)
     image_budget._charge_images([b"raw"], config)

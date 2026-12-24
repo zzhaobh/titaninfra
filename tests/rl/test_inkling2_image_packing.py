@@ -8,7 +8,7 @@ import torch
 from PIL import Image
 from torchtitan.rl.trainer.training_sample_builder import TrainingSampleGroup
 
-from titaninfra.rl.expert_replay import ExpertReplayConfig
+from titaninfra.config import ExpertReplayConfig
 from titaninfra.rl.expert_replay.artifact import RoutedExpertsArtifact
 from titaninfra.rl.expert_replay.container import RoutedExpertsReplayInput
 from titaninfra.rl.services.trainer import _default_batcher_factory

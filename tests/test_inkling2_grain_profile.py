@@ -1,10 +1,78 @@
-from unittest.mock import Mock
+import runpy
+import sys
+from contextlib import nullcontext
+from pathlib import Path
+from unittest.mock import Mock, patch
 
 import pytest
+from pydantic import ValidationError
 
 from examples.inkling2_loop import build_config
+from tests.conftest import make_test_model_config, make_test_train_config
 from titaninfra.engine import grain
 from titaninfra.engine.pretrain import build_model_spec
+
+
+@pytest.mark.parametrize("stage", ["pretrain", "sft"])
+@pytest.mark.parametrize("world,local", [(8, 8), (12, 4)])
+def test_mini_recipe_switches_only_the_dispatcher(stage, world, local, monkeypatch, tmp_path):
+    from torchtitan.models.common.moe.token_dispatcher import AllToAllTokenDispatcher
+
+    from titaninfra import Trainer
+    from titaninfra.config import ModelConfig
+    from titaninfra.engine import pretrain
+    from titaninfra.models._deepep_group_uniform import GroupUniformDeepEPTokenDispatcher
+    from titaninfra.monitoring import ordinary
+
+    monkeypatch.setenv("WORLD_SIZE", str(world))
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", str(local))
+    path = Path(__file__).resolve().parents[1] / "recipes" / "inkling2_mini" / f"{stage}.py"
+    monkeypatch.setattr(sys, "argv", [str(path)])
+    with patch("titaninfra.Trainer") as launch:
+        recipe = runpy.run_path(str(path), run_name="__main__")
+    model, train, streams = recipe["model"], recipe["train"], recipe["streams"]
+    launch.assert_called_once_with(model=model, train=train, streams=streams)
+    assert (model.dp_replicate, model.dp_shard, model.ep) == (world // local, local, local)
+    assert model.ep_backend == "standard"
+    selected = model.model_copy(update={"ep_backend": "deepep"})
+    selected = ModelConfig.model_validate_json(selected.model_dump_json())
+    assert selected.model_dump() == {**model.model_dump(), "ep_backend": "deepep"}
+    with pytest.raises(ValidationError, match="ep_backend='deepep'.*ep>1"):
+        selected.ep = 1
+    assert selected.ep == local
+
+    # Keep the public launch and Grain profile checks. Stop before device
+    # preflight, creating output or opening any data files.
+    monkeypatch.setattr(ordinary, "OrdinaryRunOutput", lambda *a, **kw: nullcontext())
+    prepare = Mock(wraps=build_model_spec)
+    monkeypatch.setattr(pretrain, "build_model_spec", prepare)
+    native = Mock(return_value=(object(), None))
+    monkeypatch.setattr(grain, "data_loaders", native)
+
+    def inspect(model, train, streams, *args, model_spec, **kwargs):
+        if model.ep_backend == "deepep":
+            assert model_spec is not None
+        if model_spec is None:
+            model_spec = pretrain.build_model_spec(model, train)
+        assert grain.loaders(streams, train, model, model_spec, tmp_path) == native.return_value
+        return model_spec
+
+    monkeypatch.setattr(pretrain, "_run_train", inspect)
+    regular = Trainer(model, train, streams)
+    deep = Trainer(selected, train, streams)
+    assert prepare.call_count == native.call_count == 2
+    assert len(deep.layers) == len(regular.layers) == 24
+    for standard_layer, deep_layer in zip(regular.layers, deep.layers, strict=True):
+        assert type(standard_layer.feed_forward.routed_experts.token_dispatcher) is AllToAllTokenDispatcher.Config
+        dispatcher = deep_layer.feed_forward.routed_experts.token_dispatcher
+        assert type(dispatcher) is GroupUniformDeepEPTokenDispatcher.Config
+        assert (dispatcher.hidden_dim, dispatcher.num_max_tokens_per_rank) == (2304, train.seq_len)
+    with pytest.raises(ValueError, match="ep_backend='deepep'.*AllToAllTokenDispatcher"):
+        grain.loaders(streams, train, selected, regular, tmp_path)
+    wider = train.model_copy(update={"local_batch_size": 2})
+    with pytest.raises(ValueError, match=f"num_max_tokens_per_rank={2 * train.seq_len}"):
+        grain.loaders(streams, wider, selected, deep, tmp_path)
+    assert native.call_count == 2
 
 
 @pytest.fixture
@@ -32,7 +100,7 @@ def eight_rank_profile(tmp_path, monkeypatch):
             "shuffle": False,
             "deterministic_training": True,
             "steps": 2,
-            "warmup_steps": 1,
+            "scheduler": {"warmup_steps": 1},
             "ckpt_interval": 1,
         }
     )
@@ -84,7 +152,7 @@ def test_eight_rank_mini_context_is_restricted_to_ordinary_sft(eight_rank_profil
     train = train.model_copy(update={"seq_len": 32768})
     spec = build_model_spec(model, train)
     assert grain.loaders(streams, train, model, spec, path) == native.return_value
-    trial = train.model_copy(update=_mini_dist_settings())
+    trial = train.model_copy(update=_mini_dist_settings(train))
     with pytest.raises(ValueError, match="Grain SFT"):
         grain.loaders(streams, trial, model, spec, path)
     native.assert_called_once()
@@ -103,8 +171,7 @@ def test_eight_rank_mini_sft_dispatch_preserves_restore_options(eight_rank_profi
 def test_budgeted_frozen_vision_dispatches_on_both_eight_rank_meshes(
     eight_rank_profile, monkeypatch, replicas, shard, ep
 ):
-    from titaninfra.config.data import ResolutionPolicy, StreamConfig
-    from titaninfra.config.vision_training import VisionTrainingConfig
+    from titaninfra.config import ResolutionPolicy, StreamConfig, VisionTrainingConfig
     from titaninfra.models.inkling2_loop.sharding import resolve_data_parallel
 
     streams, train, model, _, path = eight_rank_profile
@@ -164,15 +231,18 @@ def test_eight_rank_mini_sft_rejects_unvalidated_profiles(eight_rank_profile, in
     if invalid == "router":
         model = model.model_copy(update={"freeze_router": False})
     elif invalid == "lr":
-        train = train.model_copy(update={"layer_lr_overrides": {".*": 0.5}})
+        train = train.model_copy(update={"optimizer": {"layer_lr_overrides": {".*": 0.5}}})
     elif invalid == "optimizer":
-        train = train.model_copy(update={"optimizer_name": "MuonAdamW"})
+        train = make_test_train_config(
+            **train.model_dump(exclude_unset=True, exclude={"optimizer"}),
+            optimizer={**train.optimizer.model_dump(), "name": "MuonAdamW", "state_dtype": "fp32"},
+        )
     elif invalid == "ranks":
         monkeypatch.setenv("WORLD_SIZE", "6")
     elif invalid == "action":
         (path / "vocab_override.json").touch()
     elif invalid == "vision":
-        from titaninfra.config.data import ResolutionPolicy
+        from titaninfra.config import ResolutionPolicy
 
         streams = [
             streams[0].model_copy(update={"resolution_policy": ResolutionPolicy(min_pixels=1, max_pixels=4096**2)})
@@ -180,7 +250,7 @@ def test_eight_rank_mini_sft_rejects_unvalidated_profiles(eight_rank_profile, in
     else:
         streams = [streams[0].model_copy(update={"remote": "remote-only"})]
     with pytest.raises(
-        ValueError, match="global world size" if invalid == "ranks" else "unsupported .*Inkling-2-Mini Grain"
+        ValueError, match="WORLD_SIZE=6 cannot realize" if invalid == "ranks" else "unsupported .*Inkling-2-Mini Grain"
     ):
         grain.loaders(streams, train, model, spec, path)
     native.assert_not_called()
@@ -235,43 +305,63 @@ def test_mini_grain_follows_mesh_and_preserves_saved_budget(
         {"dp_shard": 8},
         {"dp_shard": -1, "dp_replicate": 3},
         {"dp_shard": -1, "ep": 8},
-        {"dp_shard": 0},
-        {"ep": 0},
         {"tp": 2},
         {"pp": 2},
         {"cp": 2},
     ],
 )
 def test_mini_mesh_rejects_inconsistent_topology(eight_rank_profile, update):
+    from types import SimpleNamespace
+
     from titaninfra.models.inkling2_loop.sharding import resolve_data_parallel
 
-    model = eight_rank_profile[2].model_copy(update=update)
+    original = eight_rank_profile[2]
+    if update.keys() & {"tp", "cp", "pp"}:
+        with pytest.raises(ValidationError, match="inkling2_loop requires .*pp=1"):
+            original.model_copy(update=update)
+        assert original.tp == original.cp == original.pp == 1
+        # Also exercise the runtime guard with a layout supplied outside the recipe API.
+        model = SimpleNamespace(**(original.model_dump() | update))
+    else:
+        model = original.model_copy(update=update)
     with pytest.raises(ValueError):
         resolve_data_parallel(model, world_size=8)
 
 
+@pytest.mark.parametrize("field", ["dp_shard", "ep"])
+def test_mini_mesh_rejects_zero_degrees_before_resolution(eight_rank_profile, field):
+    model = eight_rank_profile[2]
+    with pytest.raises(ValidationError, match=field):
+        model.model_copy(update={field: 0})
+
+
 def test_mini_grain_rejects_width_incompatible_with_loss_chunks(eight_rank_profile):
-    streams, train, model, _, path = eight_rank_profile
-    train = train.model_copy(update={"seq_len": 3073})
-    with pytest.raises(ValueError, match="unsupported Inkling-2-Mini Grain"):
-        grain.loaders(streams, train, model, build_model_spec(model, train), path)
+    train = eight_rank_profile[1]
+    with pytest.raises(ValidationError, match="seq_len.*loss_num_chunks"):
+        train.model_copy(update={"seq_len": 3073})
 
 
-def _mini_dist_settings():
+def _mini_dist_settings(train=None, **changes):
+    # A branch replacement carries the complete AdamW group of the originating recipe.
+    adam = train.optimizer.model_dump(exclude={"adamw_moment_cpu_offload_fraction"}) if train is not None else {}
     return {
-        "optimizer_name": "DistMuon",
         "freeze_params": ["vision_encoder"],
-        "dist_muon_compile_ns": False,
-        "muon_lr": 5e-6,
-        "muon_momentum": 0.95,
-        "muon_nesterov": True,
-        "muon_ns_steps": 5,
-        "muon_weight_decay": 0.01,
-        "muon_min_ndim_size": 4096,
-        "muon_ns_dtype": "bf16",
-        "muon_scale_factor": 0.2,
-        "muon_gather_mode": True,
-        "muon_include_router": False,
+        "optimizer": {
+            **adam,
+            "name": "DistMuon",
+            "dist_muon_compile_ns": False,
+            "muon_lr": 5e-6,
+            "muon_momentum": 0.95,
+            "muon_nesterov": True,
+            "muon_ns_steps": 5,
+            "muon_weight_decay": 0.01,
+            "muon_min_ndim_size": 4096,
+            "muon_ns_dtype": "bf16",
+            "muon_scale_factor": 0.2,
+            "muon_gather_mode": True,
+            "muon_include_router": False,
+            **changes,
+        },
     }
 
 
@@ -281,11 +371,12 @@ def test_mini_dist_muon_grain_opt_in_and_engine(eight_rank_profile, monkeypatch)
 
 
 @pytest.mark.parametrize("shard", [8, -1], ids=["explicit", "inferred"])
-def test_mini_dist_muon_grain_ep8(eight_rank_profile, monkeypatch, shard):
-    _assert_mini_dist_muon_engine(eight_rank_profile, monkeypatch, replicas=1, shard=shard, ep=8)
+@pytest.mark.parametrize("backend", ["standard", "deepep"])
+def test_mini_dist_muon_grain_ep8(eight_rank_profile, monkeypatch, shard, backend):
+    _assert_mini_dist_muon_engine(eight_rank_profile, monkeypatch, replicas=1, shard=shard, ep=8, backend=backend)
 
 
-def _assert_mini_dist_muon_engine(eight_rank_profile, monkeypatch, *, replicas, shard, ep):
+def _assert_mini_dist_muon_engine(eight_rank_profile, monkeypatch, *, replicas, shard, ep, backend="standard"):
     from titaninfra.engine._pretrain_helpers import (
         _adamw_shared_kwargs,
         _build_optimizer_config,
@@ -295,13 +386,13 @@ def _assert_mini_dist_muon_engine(eight_rank_profile, monkeypatch, *, replicas, 
     from titaninfra.optimizers.inkling2_dist_muon_container import Inkling2DistMuonContainer
 
     streams, train, model, spec, path = eight_rank_profile
-    assert "dist_muon_compile_ns" not in train.model_dump()
-    assert "dist_muon_ns_backend" not in train.model_dump()
+    assert "dist_muon_compile_ns" not in train.optimizer.model_dump()
+    assert "dist_muon_ns_backend" not in train.optimizer.model_dump()
     with pytest.raises(ValueError, match="dist_muon_ns_backend"):
-        train.model_copy(update={"dist_muon_ns_backend": "torchtitan"})
-    model = model.model_copy(update={"dp_replicate": replicas, "dp_shard": shard, "ep": ep})
+        train.model_copy(update={"optimizer": {"dist_muon_ns_backend": "torchtitan"}})
+    model = model.model_copy(update={"dp_replicate": replicas, "dp_shard": shard, "ep": ep, "ep_backend": backend})
     overrides = layer_lr_overrides("Mini", loop_lr_multiplier=0.5, freeze_router=True)
-    trial = train.model_copy(update={**_mini_dist_settings(), "layer_lr_overrides": overrides})
+    trial = train.model_copy(update=_mini_dist_settings(train, layer_lr_overrides=overrides))
     spec = build_model_spec(model, trial)
     native = Mock(return_value=(object(), None))
     monkeypatch.setattr(grain, "data_loaders", native)
@@ -311,16 +402,17 @@ def _assert_mini_dist_muon_engine(eight_rank_profile, monkeypatch, *, replicas, 
     inner = config.full_matrix_optimizer
     assert isinstance(inner, Inkling2DistMuonContainer.Config)
     assert inner.ep == ep
-    assert inner.muon_lr == trial.muon_lr and inner.adamw.lr == trial.lr
-    assert inner.adamw.moment_dtype == "bfloat16" and inner.layer_lr_overrides == overrides
+    assert inner.muon_lr == trial.optimizer.muon_lr and inner.adamw.lr == trial.optimizer.lr
+    assert inner.adamw.fused is True and inner.adamw.moment_dtype == "bfloat16"
+    assert inner.layer_lr_overrides == overrides
     assert inner.muon_adjust_lr_fn == "match_rms_adamw" and inner.muon_compile_ns is False
     assert inner.muon_ns_backend == "titaninfra"
-    reference = trial.model_copy(update={"dist_muon_ns_backend": "torchtitan"})
+    reference = trial.model_copy(update={"optimizer": {"dist_muon_ns_backend": "torchtitan"}})
     config = _build_optimizer_config(reference, [], model, spec, streams=streams)
     assert config.full_matrix_optimizer.muon_ns_backend == "torchtitan"
     for invalid in ({"muon_ns_dtype": "fp32"}, {"dist_muon_compile_ns": True}, {"dist_muon_ns_backend": "shard"}):
         with pytest.raises(ValueError):
-            reference.model_copy(update=invalid)
+            reference.model_copy(update={"optimizer": invalid})
     with pytest.raises(ValueError, match="Grain SFT"):
         _build_optimizer_config(trial, [], model, spec, streams=streams, stage="rl")
     with pytest.raises(ValueError, match="Grain SFT"):
@@ -338,7 +430,7 @@ def test_ep8_dist_muon_requires_eager_bf16_in_loader_and_builder(eight_rank_prof
 
     streams, train, model, _, path = eight_rank_profile
     model = model.model_copy(update={"dp_replicate": 1, "dp_shard": 8, "ep": 8})
-    trial = train.model_copy(update={**_mini_dist_settings(), **settings})
+    trial = train.model_copy(update=_mini_dist_settings(train, **settings))
     spec = build_model_spec(model, trial)
     native = Mock()
     monkeypatch.setattr(grain, "data_loaders", native)
@@ -352,17 +444,17 @@ def test_ep8_dist_muon_requires_eager_bf16_in_loader_and_builder(eight_rank_prof
 @pytest.mark.parametrize(
     "override",
     [
-        {"dist_muon_compile_ns": 1},
-        {"muon_ns_inductor_deterministic": True},
-        {"muon_scale_factor": 1.0},
-        {"muon_gather_mode": False},
-        {"muon_include_router": True},
-        {"muon_min_ndim_size": 1},
+        {"optimizer": {"dist_muon_compile_ns": 1}},
+        {"optimizer": {"muon_ns_inductor_deterministic": True}},
+        {"optimizer": {"muon_scale_factor": 1.0}},
+        {"optimizer": {"muon_gather_mode": False}},
+        {"optimizer": {"muon_include_router": True}},
+        {"optimizer": {"muon_min_ndim_size": 1}},
         {"freeze_params": None},
-        {"muon_lr": 0.0},
-        {"muon_lr": float("inf")},
-        {"optimizer_name": "AdamW"},
-        {"data_backend": "torchtitan"},
+        {"optimizer": {"muon_lr": 0.0}},
+        {"optimizer": {"muon_lr": float("inf")}},
+        {"optimizer": {"name": "AdamW", "muon_lr": 5e-6}},
+        {"data_loading": "unsupported"},
     ],
 )
 def test_mini_dist_muon_rejects_invalid_copy(override):
@@ -373,35 +465,45 @@ def test_mini_dist_muon_rejects_invalid_copy(override):
         train.model_copy(update=override)
     assert (
         train.model_copy(
-            update={"dist_muon_compile_ns": True, "muon_ns_inductor_deterministic": True}
-        ).muon_ns_inductor_deterministic
+            update={"optimizer": {"dist_muon_compile_ns": True, "muon_ns_inductor_deterministic": True}}
+        ).optimizer.muon_ns_inductor_deterministic
         is True
     )
 
 
 @pytest.mark.parametrize("compiled", [False, True])
-def test_mini_dist_muon_grain_candidate_cannot_cross_into_rl(tmp_path, compiled):
+def test_mini_dist_muon_rejects_ordinary_full_preload_and_non_mini_rl(tmp_path, compiled):
     from examples.rl.kimi_math import make_kimi_math_config
     from tests.grain_train_support import recipe
-    from titaninfra.rl.config import RLConfig
+    from titaninfra.config import RLConfig
+    from titaninfra.config._dist_muon import validate_muon_layout
 
-    trial = recipe(**(_mini_dist_settings() | {"dist_muon_compile_ns": compiled}))
+    trial = recipe(**_mini_dist_settings(dist_muon_compile_ns=compiled))
     config = make_kimi_math_config(dump_folder=str(tmp_path), ckpt_subdir="checkpoints")
-    # Both entry points normalize the training backend before creating workers.
-    with pytest.raises(ValueError, match="dist_muon_compile_ns"):
-        RLConfig.model_validate(config.model_dump() | {"train": trial.model_dump(exclude_unset=True)})
-    with pytest.raises(ValueError, match="dist_muon_compile_ns"):
+    fields = trial.model_dump(exclude_unset=True)
+    with pytest.raises(ValidationError, match="Omit train.data_loading"):
+        RLConfig.model_validate(config.model_dump() | {"train": fields})
+    with pytest.raises(ValidationError, match="Omit train.data_loading"):
         config.model_copy(update={"train": trial})
-    assert trial.data_backend == "grain" and trial.dist_muon_compile_ns is compiled
+    # Direct rollout input still cannot turn the Kimi recipe into Mini.
+    del fields["data_loading"]
+    with pytest.raises(ValidationError, match="dist_muon_compile_ns"):
+        RLConfig.model_validate(config.model_dump() | {"train": fields})
+    inline = trial.model_copy(update={"data_loading": "full_preload"})
+    assert not inline.uses_grain and not inline.receives_rollouts and inline.num_workers == 0
+    with pytest.raises(ValueError, match="Mini DistMuon requires streaming for ordinary text SFT"):
+        validate_muon_layout(inline, make_test_model_config(name="inkling2_loop/Mini"))
+    assert trial.data_loading == "streaming" and trial.optimizer.dist_muon_compile_ns is compiled
 
 
-def test_grain_full_matrix_momentum_has_no_synthetic_adam_step():
+@pytest.mark.parametrize("foreach", [False, True])
+def test_grain_full_matrix_momentum_has_no_synthetic_adam_step(foreach):
     import torch
 
     from titaninfra.checkpointing.grain import contract
+    from titaninfra.optimizers.inkling2_dist_muon import Inkling2DistMuon, _ForeachInkling2DistMuon
 
-    class_name = type("Inkling2DistMuon", (), {})
-    opt = class_name()
+    opt = object.__new__(_ForeachInkling2DistMuon if foreach else Inkling2DistMuon)
     model = torch.nn.Linear(4, 2, bias=False)
     p = model.weight
     opt.param_groups = [{"params": [p], "lr": 1e-5}]

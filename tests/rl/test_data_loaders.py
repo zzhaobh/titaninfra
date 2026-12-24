@@ -1,8 +1,4 @@
-"""RED tests for the pinned-revision GSM8K / SQuAD data loaders (plan Task 6).
-
-These tests pin the production interface that
-``titaninfra/rl/datasets/gsm8k.py`` and ``titaninfra/rl/datasets/squad.py``
-must implement:
+"""Contracts for GSM8K and SQuAD dataset settings and pinned row loaders.
 
 - ``GSM8K_REVISION`` / ``SQUAD_REVISION`` module constants hold the verified
   ``main`` branch HEAD of ``openai/gsm8k`` / ``rajpurkar/squad`` (evidence:
@@ -14,8 +10,8 @@ must implement:
 - ``load_gsm8k_rows(split, revision)`` / ``load_squad_rows(split, revision)``
   are the only network seams; tests monkeypatch them with offline rows and
   never assert on the network.
-- ``GSM8KDataset.Config`` / ``SQuADDataset.Config`` mirror
-  ``ArithmeticDataset.Config``: frozen Pydantic models with ``extra="forbid"``
+- ``GSM8KDatasetConfig`` / ``SQuADDatasetConfig`` mirror
+  ``ArithmeticDatasetConfig``: frozen Pydantic models with ``extra="forbid"``
   and a ``build() -> Iterator[Sample]``. Split is ``Literal["train",
   "validation"]`` — the GSM8K ``test`` split and SQuAD validation must never
   feed training (design §5.3 data rules 1-2).
@@ -33,6 +29,7 @@ import copy
 
 import pytest
 
+from titaninfra.config import GSM8KDatasetConfig, SQuADDatasetConfig
 from titaninfra.rl.datasets import gsm8k, squad
 from titaninfra.rl.datasets.arithmetic import gsm8k_sample
 from titaninfra.rl.types import Sample
@@ -104,21 +101,21 @@ def test_gsm8k_revision_is_pinned_to_verified_main_head():
 
 
 def test_gsm8k_config_defaults_to_pinned_revision_and_forbids_unknown_fields():
-    cfg = gsm8k.GSM8KDataset.Config(split="train")
+    cfg = GSM8KDatasetConfig(split="train")
     assert cfg.revision == GSM8K_MAIN_SHA
     assert cfg.split == "train"
     with pytest.raises(ValueError):
-        gsm8k.GSM8KDataset.Config(split="train", unknown=True)
+        GSM8KDatasetConfig(split="train", unknown=True)
 
 
 def test_gsm8k_rejects_test_split():
     with pytest.raises(ValueError):
-        gsm8k.GSM8KDataset.Config(split="test")
+        GSM8KDatasetConfig(split="test")
 
 
 def test_gsm8k_build_loads_with_pinned_revision_and_records_provenance(monkeypatch):
     calls = _install_fake_rows(monkeypatch, gsm8k, "load_gsm8k_rows", {"train": _GSM8K_TRAIN_ROWS})
-    samples = list(gsm8k.GSM8KDataset.Config(split="train").build())
+    samples = list(GSM8KDatasetConfig(split="train").build())
     assert calls == [("train", GSM8K_MAIN_SHA)]
     assert [s.sample_id for s in samples] == ["gsm8k-train-1", "gsm8k-train-2", "gsm8k-train-3"]
     for sample in samples:
@@ -136,8 +133,8 @@ def test_gsm8k_train_and_validation_builds_are_isolated(monkeypatch):
         "load_gsm8k_rows",
         {"train": _GSM8K_TRAIN_ROWS, "validation": _GSM8K_VALIDATION_ROWS},
     )
-    train_ids = {s.sample_id for s in gsm8k.GSM8KDataset.Config(split="train").build()}
-    val_ids = {s.sample_id for s in gsm8k.GSM8KDataset.Config(split="validation").build()}
+    train_ids = {s.sample_id for s in GSM8KDatasetConfig(split="train").build()}
+    val_ids = {s.sample_id for s in GSM8KDatasetConfig(split="validation").build()}
     assert train_ids == {"gsm8k-train-1", "gsm8k-train-2", "gsm8k-train-3"}
     assert val_ids == {"gsm8k-val-1"}
     assert train_ids.isdisjoint(val_ids)
@@ -145,7 +142,7 @@ def test_gsm8k_train_and_validation_builds_are_isolated(monkeypatch):
 
 def test_gsm8k_custom_revision_is_forwarded_to_loader(monkeypatch):
     calls = _install_fake_rows(monkeypatch, gsm8k, "load_gsm8k_rows", {"train": _GSM8K_TRAIN_ROWS})
-    list(gsm8k.GSM8KDataset.Config(split="train", revision="abc123").build())
+    list(GSM8KDatasetConfig(split="train", revision="abc123").build())
     assert calls == [("train", "abc123")]
 
 
@@ -153,7 +150,7 @@ def test_gsm8k_missing_final_answer_raises(monkeypatch):
     bad_rows = [_gsm8k_row("no final marker here", "work without marker", "bad-1")]
     _install_fake_rows(monkeypatch, gsm8k, "load_gsm8k_rows", {"train": bad_rows})
     with pytest.raises(ValueError, match="####"):
-        list(gsm8k.GSM8KDataset.Config(split="train").build())
+        list(GSM8KDatasetConfig(split="train").build())
 
 
 def test_gsm8k_filters_overlong_questions(monkeypatch):
@@ -162,19 +159,19 @@ def test_gsm8k_filters_overlong_questions(monkeypatch):
         _gsm8k_row("x" * 100, "2+2=4.\n#### 4", "long-1"),
     ]
     _install_fake_rows(monkeypatch, gsm8k, "load_gsm8k_rows", {"train": rows})
-    samples = list(gsm8k.GSM8KDataset.Config(split="train", max_prompt_chars=10).build())
+    samples = list(GSM8KDatasetConfig(split="train", max_prompt_chars=10).build())
     assert [s.sample_id for s in samples] == ["ok-1"]
 
 
 def test_gsm8k_seed_selects_deterministic_subset(monkeypatch):
     rows = [_gsm8k_row(f"q{i}", f"{i}+{i}={2*i}.\n#### {2*i}", f"id-{i}") for i in range(8)]
     _install_fake_rows(monkeypatch, gsm8k, "load_gsm8k_rows", {"train": rows})
-    cfg = gsm8k.GSM8KDataset.Config(split="train", max_samples=3, seed=11)
+    cfg = GSM8KDatasetConfig(split="train", max_samples=3, seed=11)
     first = [s.sample_id for s in cfg.build()]
     second = [s.sample_id for s in cfg.build()]
     assert first == second
     assert len(first) == 3
-    other = [s.sample_id for s in gsm8k.GSM8KDataset.Config(split="train", max_samples=3, seed=23).build()]
+    other = [s.sample_id for s in GSM8KDatasetConfig(split="train", max_samples=3, seed=23).build()]
     assert other != first
 
 
@@ -197,15 +194,15 @@ def test_squad_revision_is_pinned_to_verified_main_head():
 
 
 def test_squad_config_defaults_to_pinned_revision_and_forbids_unknown_fields():
-    cfg = squad.SQuADDataset.Config(split="validation")
+    cfg = SQuADDatasetConfig(split="validation")
     assert cfg.revision == SQUAD_MAIN_SHA
     with pytest.raises(ValueError):
-        squad.SQuADDataset.Config(split="validation", unknown=True)
+        SQuADDatasetConfig(split="validation", unknown=True)
 
 
 def test_squad_rejects_test_split():
     with pytest.raises(ValueError):
-        squad.SQuADDataset.Config(split="test")
+        SQuADDatasetConfig(split="test")
 
 
 @pytest.mark.parametrize(
@@ -228,7 +225,7 @@ def test_squad_loads_requested_split_from_pinned_offline_snapshot(tmp_path, monk
         shard = data_dir / f"{split}-{index:05d}-of-{len(rows):05d}.parquet"
         parquet.write_table(arrow.Table.from_pylist([row]), shard)
 
-    samples = list(squad.SQuADDataset.Config(split=split).build())
+    samples = list(SQuADDatasetConfig(split=split).build())
     assert [sample.sample_id for sample in samples] == [row["id"] for row in rows]
     assert [sample.metadata["references"] for sample in samples] == [row["answers"]["text"] for row in rows]
     assert all(
@@ -260,8 +257,8 @@ def test_squad_build_is_split_isolated_and_filters_overlong_context(monkeypatch)
         "validation": _SQUAD_VALIDATION_ROWS,
     }
     _install_fake_rows(monkeypatch, squad, "load_squad_rows", rows)
-    train = list(squad.SQuADDataset.Config(split="train", max_prompt_chars=70).build())
-    val = list(squad.SQuADDataset.Config(split="validation", max_prompt_chars=70).build())
+    train = list(SQuADDatasetConfig(split="train", max_prompt_chars=70).build())
+    val = list(SQuADDatasetConfig(split="validation", max_prompt_chars=70).build())
     assert {s.sample_id for s in train} == {"squad-train-1", "squad-train-2"}
     assert {s.sample_id for s in val} == {"squad-val-1"}
     assert all(s.metadata["split"] == "train" for s in train)
@@ -272,7 +269,7 @@ def test_squad_build_raises_on_row_without_references(monkeypatch):
     rows = {"train": [_squad_row("ctx", "q?", ["a"], "ok-1"), _squad_row("ctx2", "q2?", [], "bad-1")]}
     _install_fake_rows(monkeypatch, squad, "load_squad_rows", rows)
     with pytest.raises(ValueError, match="reference"):
-        list(squad.SQuADDataset.Config(split="train").build())
+        list(SQuADDatasetConfig(split="train").build())
 
 
 def test_squad_sample_does_not_mutate_input_row():

@@ -1,3 +1,4 @@
+import asyncio
 import json
 from copy import deepcopy
 from dataclasses import replace
@@ -58,10 +59,10 @@ def test_version_zero_requires_explicit_bootstrap_and_pin(pair, monkeypatch):
         run_online_draft_update(SimpleNamespace(), json.dumps(request), install=True, bootstrap=True)
 
 
-def test_bootstrap_waits_for_all_distinct_replicas(pair):
+def _bootstrap_rows(pair, count):
     binding, export = pair
     request = binding.request(export, 0, _BORN_INVENTORY, bootstrap=True)
-    rows = [
+    return [
         {
             **request,
             "worker": {"host": "h20", "pid": 100 + index, "gpu_uuid": f"gpu-{index}"},
@@ -71,8 +72,13 @@ def test_bootstrap_waits_for_all_distinct_replicas(pair):
             "draft_sha256": "7" * 64,
             "installed_weights": True,
         }
-        for index in range(8)
+        for index in range(count)
     ]
+
+
+def test_bootstrap_waits_for_all_distinct_replicas(pair):
+    binding, export = pair
+    rows = _bootstrap_rows(pair, 8)
     binding.validate_bootstrap(export, rows, 8)
     with pytest.raises(ValueError, match="missing"):
         binding.validate_bootstrap(export, rows[:-1], 8)
@@ -123,6 +129,76 @@ def test_consistent_replica_acknowledgements_cannot_replace_calibration(pair, mi
         binding.validate_bootstrap(export, rows, 8)
 
 
+@pytest.mark.parametrize("online, version", [(True, 3), (True, 0), (False, 3)])
+def test_start_calls_only_hold_online_recovery(pair, online, version):
+    from titaninfra.rl.runtime.monarch import _start_generator_actors
+
+    calls = []
+
+    async def start(**kwargs):
+        calls.append(kwargs)
+
+    binding = replace(pair[0], warm_manifest_sha256=None, warm_target_pair_sha256=None)
+    actor = SimpleNamespace(start=SimpleNamespace(call=start, call_one=start))
+    asyncio.run(_start_generator_actors([actor], version, binding if online else None))
+    assert calls == ([{"admission_version": version}] if online and version else [{}])
+
+
+@pytest.mark.parametrize("outcome", ["ok", "mismatch", "cancel"])
+def test_warm_start_pool_holds_fast_actor_until_all_receipts_match(pair, monkeypatch, outcome):
+    from titaninfra.rl.runtime.monarch import _start_generator_actors
+
+    original, export = pair
+    binding = replace(original, root=original.root / "drafts")
+    monkeypatch.setattr(DraftBinding, "bootstrap_export", lambda self: export)
+    rows = _bootstrap_rows(pair, 2)
+    if outcome == "mismatch":
+        rows[1]["resident_draft_sha256"] = "a" * 64
+    acknowledgement = original.root / "warm-start-v0.json"
+
+    async def run():
+        fast, release = asyncio.Event(), asyncio.Event()
+        activated = []
+
+        def actor(index):
+            async def start(*, bootstrap_draft):
+                assert bootstrap_draft == export
+                if index:
+                    await release.wait()
+                else:
+                    fast.set()
+                return rows[index]
+
+            async def activate(*args):
+                assert json.loads(acknowledgement.read_text())["replicas"] == rows
+                assert args == (0, _BORN_INVENTORY, "6" * 64)
+                activated.append(index)
+                return 0.0
+
+            return SimpleNamespace(
+                start=SimpleNamespace(call_one=start), activate_pair=SimpleNamespace(call_one=activate)
+            )
+
+        task = asyncio.create_task(_start_generator_actors([actor(0), actor(1)], 0, binding))
+        await asyncio.wait_for(fast.wait(), 3)
+        assert not activated and not acknowledgement.exists()
+        if outcome == "cancel":
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            release.set()
+            if outcome == "mismatch":
+                with pytest.raises(ValueError, match="mismatched"):
+                    await task
+            else:
+                await task
+        assert sorted(activated) == ([0, 1] if outcome == "ok" else [])
+        assert acknowledgement.exists() is (outcome == "ok")
+
+    asyncio.run(run())
+
+
 def test_calibration_has_a_stable_canonical_digest():
     assert warm_target_pair_sha256("1" * 64, "2" * 64) == (
         "6f976915be560bafadc303fb28e4f79392f91f00a701c11651bf56b03590e0c6"
@@ -143,9 +219,7 @@ def test_calibration_applies_only_to_v0_bootstrap(pair):
 @pytest.mark.parametrize("failure", [None, "install", "target"])
 @pytest.mark.parametrize("joint", [False, True])
 def test_generator_binds_draft_under_pause_before_start(pair, failure, joint):
-    import asyncio
-
-    from titaninfra.rl.services.generator import GeneratorService
+    from titaninfra.rl.services.generator import GeneratorService, GeneratorStateError
 
     binding, export = pair
     events = []
@@ -205,9 +279,17 @@ def test_generator_binds_draft_under_pause_before_start(pair, failure, joint):
         assert events == expected
     else:
         receipt = asyncio.run(service.start(bootstrap_draft=export))
-        assert service._started and service._version == 0 and not service._paused
+        assert service._started and service._version == 0 and service._paused
         assert service._draft_request["manifest_sha256"] == export["manifest_sha256"]
         assert receipt["weight_version"] == "default"
         assert service._committed_checksums == _BORN_WEIGHTS
         assert "target_checksums" not in receipt
-        assert events == ["label", *([] if joint else ["checksum"]), "factory", "pause", "install", "resume", "label"]
+        assert events == ["label", *([] if joint else ["checksum"]), "factory", "pause", "install", "label"]
+        with pytest.raises(GeneratorStateError, match="pending pool verification"):
+            asyncio.run(service.resume())
+        assert "resume" not in events
+        asyncio.run(service.activate_pair(0, _BORN_INVENTORY, "7" * 64))
+        assert not service._paused and events[-2:] == ["resume", "label"]
+        with pytest.raises(GeneratorStateError, match="no pending"):
+            asyncio.run(service.activate_pair(0, _BORN_INVENTORY, "7" * 64))
+        assert events.count("resume") == 1

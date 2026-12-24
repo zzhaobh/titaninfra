@@ -2,7 +2,7 @@ import pytest
 from pydantic import ValidationError
 
 from tests.rl.actor_critic_fixtures import _config, _ppo_algorithm
-from titaninfra.rl import AsyncConfig, RLConfig, ScheduleMode
+from titaninfra.config import AsyncConfig, ColocatedGPUConfig, RLConfig, ScheduleMode
 
 
 def test_defaults():
@@ -35,11 +35,11 @@ def test_invalid(kwargs):
 
 def test_root_guards():
     cfg = _config(algorithm=_ppo_algorithm(), schedule=AsyncConfig())
-    with pytest.raises(ValidationError, match="colocate_generators"):
+    with pytest.raises(ValidationError, match="disjoint|DisjointGPUConfig"):
         _config(
             algorithm=cfg.algorithm,
             schedule=cfg.schedule,
-            resources=cfg.resources.model_copy(update={"colocate_generators": True}),
+            resources=ColocatedGPUConfig(gpus=2),
         )
     with pytest.raises(ValidationError, match="model.pp"):
         _config(algorithm=cfg.algorithm, schedule=cfg.schedule, model=cfg.model.model_copy(update={"pp": 2}))
@@ -52,7 +52,7 @@ def test_root_guards():
 
 
 def test_async_tis_age_pairing():
-    from titaninfra.rl import TISConfig
+    from titaninfra.config import TISConfig
 
     algorithm = _ppo_algorithm(tis=TISConfig())
     with pytest.raises(ValidationError, match="max_policy_age"):

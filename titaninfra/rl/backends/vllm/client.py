@@ -59,11 +59,11 @@ from time import monotonic_ns
 from typing import Any, Protocol, runtime_checkable
 from uuid import uuid4
 
-from titaninfra.rl.expert_replay import ExpertReplayConfig, decode_routed_experts
+from titaninfra.config import ExpertReplayConfig, VLLMConfig
+from titaninfra.rl.expert_replay import decode_routed_experts
 from titaninfra.rl.repetition import valid_finish
 from titaninfra.rl.types import Completion
 
-from .config import VLLMConfig
 from .errors import (
     VLLMResponseError,
     VLLMUnsupportedSchemaError,

@@ -1,6 +1,6 @@
 # 离线 Checkpoint 评估
 
-[English](../en/eval.md) · [README](../../README.zh-CN.md) · [Message 系统完整规范](message-system.md)
+[English](../en/eval.md) · [Python · EvalConfig](public-api.md#evalconfig) · [README](../../README.zh-CN.md) · [Message 系统完整规范](message-system.md)
 
 `python -m titaninfra.eval` 提供手动、完全离线的 checkpoint 评估入口。提示词编码与输出解析始终走
 TitanInfra 原生 family encoder（`render_prompt` / `parse_completion` / `stop_policy_for`），推理使用
@@ -12,7 +12,7 @@ vLLM token-in/token-out；评估生产路径不会调用 Jinja `apply_chat_templ
 
 ## 运行与多 Checkpoint 对比
 
-这里对生成的答案评分。要核对 `in_memory` 训练的二值损失掩码，请单独检查[编码标签](api.md#to_ir_messages)。
+这里对生成的答案评分。要核对 `full_preload` 训练的二值损失掩码，请单独检查[编码标签](api.md#to_ir_messages)。
 
 用同一组纯文本问题对比 Kimi-VL-A3B Thinking（16B MoE）的两个检查点。两次评估使用同一套配套的本地分词器。允许执行本地 Python 代码前，请先审查 `tokenization_moonshot.py`。
 

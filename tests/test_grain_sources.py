@@ -291,7 +291,7 @@ def test_worker_projection(tmp_path, suffix, monkeypatch):
 @pytest.mark.parametrize("change", ["new", "alias", "other"])
 @pytest.mark.parametrize("mounted", [True, False])
 def test_directory_identity(tmp_path, change, mounted):
-    from titaninfra.config.data import StreamConfig
+    from titaninfra.config import StreamConfig
     from titaninfra.data.grain_sources import IndexedSource
 
     cache = tmp_path / "cache"
@@ -351,7 +351,7 @@ def test_structured_chat_schema(tmp_path, table):
 
 @pytest.mark.parametrize("remote", [True, False])
 def test_stream_binding(tmp_path, remote):
-    from titaninfra.config.data import StreamConfig
+    from titaninfra.config import StreamConfig
     from titaninfra.data.grain_sources import IndexedSource
 
     root = tmp_path / "origin"
@@ -378,7 +378,7 @@ def test_stream_binding(tmp_path, remote):
 
 @pytest.mark.parametrize("field", ["id", "images", "image_positions", "text_segments", "metadata", "image_sizes"])
 def test_lance_stream_schema(tmp_path, field):
-    from titaninfra.config.data import ResolutionPolicy, StreamConfig
+    from titaninfra.config import ResolutionPolicy, StreamConfig
     from titaninfra.data.grain_sources import IndexedSource
 
     path = tmp_path / "train.lance"
@@ -398,7 +398,7 @@ def test_lance_stream_schema(tmp_path, field):
 
 @pytest.mark.parametrize("field", ["tools", "system", "loss_config", "thinking_intent"])
 def test_optional_schema(tmp_path, field):
-    from titaninfra.config.data import StreamConfig
+    from titaninfra.config import StreamConfig
     from titaninfra.data.grain_sources import IndexedSource
 
     p = tmp_path / "a.parquet"

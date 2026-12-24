@@ -30,7 +30,7 @@ def prepare(root):
 
 
 def recipe(root):
-    from titaninfra import ModelConfig, StreamConfig, TrainConfig
+    from titaninfra.config import AdamWConfig, CosineSchedulerConfig, ModelConfig, StreamConfig, TrainConfig
 
     model = ModelConfig(
         name="kimi_k2_7/debugmodel",
@@ -44,7 +44,7 @@ def recipe(root):
         compile=False,
     )
     config = TrainConfig(
-        data_backend="grain",
+        data_loading="streaming",
         grain_end_policy="cycle",
         use_torchtitan_npu=True,
         torchtitan_overrides=["torchtitan_npu.override.common.rope.workaround"],
@@ -55,26 +55,25 @@ def recipe(root):
         seq_len=64,
         local_batch_size=1,
         global_batch_size=2,
-        optimizer_name="AdamW",
-        optimizer_implementation="for-loop",
-        optimizer_state_dtype="fp32",
-        lr=3e-4,
-        beta1=0.9,
-        beta2=0.95,
-        eps=1e-8,
-        weight_decay=0.1,
+        optimizer=AdamWConfig(
+            implementation="for-loop",
+            state_dtype="fp32",
+            lr=3e-4,
+            beta1=0.9,
+            beta2=0.95,
+            eps=1e-8,
+            weight_decay=0.1,
+        ),
         max_grad_norm=1.0,
-        warmup_steps=1,
-        min_lr_ratio=0.1,
-        lr_decay_type="cosine",
+        scheduler=CosineSchedulerConfig(
+            warmup_steps=1,
+            min_lr_ratio=0.1,
+        ),
         log_interval=1,
         ckpt_interval=2,
         async_checkpoint="disabled",
         seed=42,
         num_workers=0,
-        persistent_workers=False,
-        prefetch_factor=None,
-        pin_memory=False,
         freeze_params=["vision_encoder"],
     )
     stream = StreamConfig(

@@ -75,6 +75,7 @@ def compute_geometric_sequence_mask(
     low: float = 0.5,
     high: float = 2.0,
     mode: Literal["geometric", "upper_only"] = "geometric",
+    collect_metrics: bool = True,
 ) -> tuple[Tensor, dict[str, Any]]:
     """Filter by mean action log-ratio. Rejection rate excludes empty IDs."""
     if not 0 < low < 1 < high < math.inf:
@@ -90,10 +91,13 @@ def compute_geometric_sequence_mask(
     total = ids.numel()
     counts = torch.bincount(actions, minlength=total)
     _, keep = geometric_sequence_stats(delta, actions, counts, low, high, mode)
+    selected = loss_mask & keep[inverse]
+    if not collect_metrics:
+        return selected, {}
     kept = int(keep.sum().item())
     empty = int((counts == 0).sum().item())
     rejected = total - empty - kept
-    return loss_mask & keep[inverse], {
+    return selected, {
         "num_sequences": total,
         "kept_sequences": kept,
         "rejected_sequences": rejected,

@@ -5,7 +5,7 @@ Preserve the recipe cadence for acceptance and matched comparisons.
 """
 
 from examples.rl.kimi_openmath16 import make_kimi_openmath16_config
-from titaninfra.rl import AsyncConfig, DAPOConfig, GRPOConfig, RLConfig, TISConfig
+from titaninfra.config import AsyncConfig, DAPOConfig, GRPOConfig, RLConfig, TISConfig
 
 
 def clip_higher_algorithm(grpo: GRPOConfig) -> DAPOConfig:

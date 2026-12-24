@@ -5,8 +5,7 @@ import json
 from collections import Counter
 from pathlib import Path
 
-from titaninfra.config.data import ResolutionPolicy, StreamConfig
-from titaninfra.config.message_mask import MessageMaskConfig
+from titaninfra.config import MessageMaskConfig, ResolutionPolicy, StreamConfig
 from titaninfra.data.budget import DEFAULT_RECORD_WINDOW_BYTES
 from titaninfra.data.grain_documents import process_window
 from titaninfra.data.grain_records import read
@@ -142,7 +141,7 @@ def main():
     if raw_budget is not None:
         if "resolution_policy" not in args:
             parser.error("--image-budget requires --vision")
-        from titaninfra.data.multimodal.inkling2_image_budget import Inkling2ImageBudgetConfig
+        from titaninfra.config import Inkling2ImageBudgetConfig
 
         try:
             args["image_budget"] = Inkling2ImageBudgetConfig.model_validate_json(raw_budget)

@@ -1,23 +1,33 @@
-from typing import Literal
+"""Typed controls for block metrics, profiling and RL diagnostics."""
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_serializer
+import re
+from typing import Literal, Self
 
-from titaninfra.monitoring.config import ResourceMonitorConfig
+from pydantic import ConfigDict, Field, field_validator, model_validator
+
+from titaninfra.config._base import ConfigModel
 
 
-class BlockMetricsConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+class BlockMetricsConfig(ConfigModel):
+    model_config = ConfigDict(frozen=True, strict=True)
     enabled: bool = False
     loss: bool = True
     token_counts: bool = True
     accuracy: Literal[False] = False
     entropy: Literal[False] = False
 
+    @field_validator("accuracy", "entropy", mode="before")
+    @classmethod
+    def _unsupported_metrics(cls, value: object) -> object:
+        if value is not False:
+            raise ValueError("Block accuracy and entropy are unsupported. Leave both set to False.")
+        return value
 
-class RolloutParityConfig(BaseModel):
+
+class RolloutParityConfig(ConfigModel):
     """Per-rank limits over a full packed step; bitwise ignores native limits."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, allow_inf_nan=False)
+    model_config = ConfigDict(frozen=True, strict=True)
 
     mode: Literal["off", "native", "bitwise"] = "off"
     max_ulp: float = Field(default=1073741824.0, ge=0)
@@ -26,69 +36,33 @@ class RolloutParityConfig(BaseModel):
     max_exceed_fraction: float = Field(default=0.1, ge=0, le=1)
 
 
-class MetricQueueConfig(BaseModel):
+class MetricQueueConfig(ConfigModel):
     """Limits per RL scalar sink, including the payload currently being sent."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, allow_inf_nan=False)
+    model_config = ConfigDict(frozen=True, strict=True)
 
     max_items: int = Field(default=64, ge=1, description="Maximum outstanding scalar batches per sink.")
     max_bytes: int = Field(default=1048576, ge=1, description="Maximum outstanding encoded payload bytes per sink.")
     timeout_seconds: float = Field(default=10.0, gt=0, description="Maximum admission or shutdown wait per sink.")
 
 
-class DiagnosticsConfig(BaseModel):
-    """Switches for optional heavy diagnostics artifacts.
+def parse_step_range(value: str) -> tuple[int, int]:
+    """Parse an inclusive range of absolute, one-based update steps."""
+    match = re.fullmatch(r"([1-9][0-9]*):([1-9][0-9]*)", value)
+    if match is None:
+        raise ValueError("expected an absolute step range FIRST:LAST with positive integers")
+    first, last = map(int, match.groups())
+    if last < first:
+        raise ValueError("the last capture step must be at least the first")
+    return first, last
 
-    ``record_rollouts`` gates only the complete raw rollout JSONL dump.
-    Training scalar metrics and sample identity are always recorded and can
-    never be switched off through this config. The default (``False``) keeps
-    the legacy no-rollout-artifact behavior.
-    """
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+class ProfilingConfig(ConfigModel):
+    """Independent Kineto and CUDA allocator diagnostics, plus Grain Nsight capture."""
 
-    block_metrics: StrictBool | BlockMetricsConfig = False
-    resources: ResourceMonitorConfig = Field(default_factory=ResourceMonitorConfig)
-    enable_sv_entropy_monitor: bool = Field(
-        default=False,
-        description=(
-            "Sample 2D Muon weights, compute singular-value entropy on the CPU and report it under sv_entropy/ "
-            "in W&B. Values near 1 indicate a flatter spectrum. Values near 0 indicate concentration in a few "
-            "singular values."
-        ),
-    )
-    sv_entropy_interval: int = Field(
-        default=100,
-        ge=1,
-        description=(
-            "Training steps between singular-value entropy samples. A typical interval is 50 to 200 steps. With "
-            "the legacy logging schedule, use a multiple of log_interval."
-        ),
-    )
-    sv_entropy_max_layers: int = Field(
-        default=4,
-        ge=1,
-        description="Maximum number of Muon layers sampled at random per measurement. Lower this to limit CPU work.",
-    )
+    model_config = ConfigDict(frozen=True, strict=True)
 
-    enable_moe_health_monitor: bool = Field(
-        default=False,
-        description=(
-            "Collect per-layer token counts with forward hooks and report load variation and the fraction of "
-            "inactive experts under moe/ in W&B. Disabled by default to avoid unnecessary hooks on dense "
-            "models."
-        ),
-    )
-    moe_health_ep_reduce_interval: int = Field(
-        default=0,
-        ge=0,
-        description=(
-            "Steps between expert-parallel reductions to rank 0. Zero keeps statistics local. Requires "
-            "enable_moe_health_monitor and EP greater than one. A typical interval is 50 steps. With the legacy "
-            "schedule, use a multiple of log_interval."
-        ),
-    )
-    enable_profiling: bool = Field(
+    kineto: bool = Field(
         default=False,
         description="Collect torch.profiler traces for debugging. Leave disabled in production.",
     )
@@ -101,8 +75,7 @@ class DiagnosticsConfig(BaseModel):
         default=2,
         ge=1,
         description=(
-            "Consecutive steps to trace. Two steps can show the microbatch pipeline during gradient "
-            "accumulation."
+            "Consecutive steps to trace. Two steps can show the microbatch pipeline during gradient accumulation."
         ),
     )
     profile_warmup: int = Field(
@@ -117,9 +90,10 @@ class DiagnosticsConfig(BaseModel):
     )
     profile_export_dir: str = Field(
         default="profile_traces",
+        min_length=1,
         description="Trace output directory relative to dump_folder.",
     )
-    profile_memory: bool = Field(
+    memory_snapshot: bool = Field(
         default=False,
         description="Capture memory snapshots to diagnose out-of-memory failures. This generates substantial I/O.",
     )
@@ -134,9 +108,39 @@ class DiagnosticsConfig(BaseModel):
             "utilization."
         ),
     )
+    nsys_range: str | None = Field(
+        default=None, description="Inclusive Grain Nsight Systems capture range FIRST:LAST in one-based updates."
+    )
+    nsys_moe: bool = Field(default=False, description="Add MoE markers during Grain Nsight Systems capture.")
 
+    @field_validator("nsys_range")
+    @classmethod
+    def _validate_range(cls, value: str | None) -> str | None:
+        if value is not None:
+            parse_step_range(value)
+        return value
+
+    @model_validator(mode="after")
+    def _profile_cycle(self) -> Self:
+        if self.kineto and self.profile_freq < self.profile_warmup + self.profile_active:
+            raise ValueError(
+                f"profile_freq={self.profile_freq} must cover profile_warmup={self.profile_warmup} "
+                f"plus profile_active={self.profile_active} updates"
+            )
+        if self.kineto and self.nsys_range is not None:
+            raise ValueError("kineto and nsys_range cannot capture the same run")
+        return self
+
+
+class RLDiagnosticsConfig(ConfigModel):
+    """Optional RL probes and artifacts. Required sample and update records are independent."""
+
+    model_config = ConfigDict(frozen=True, strict=True)
+
+    block_metrics: bool = Field(default=False, description="Report per-block counts for RL updates.")
     metric_queue: MetricQueueConfig | None = Field(
-        default=None, exclude_if=lambda value: value is None,
+        default=None,
+        exclude_if=lambda value: value is None,
         description="Opt in to ordered background RL scalar export. The local journal stays synchronous.",
     )
     record_rollouts: bool = Field(default=False, strict=True)
@@ -148,8 +152,6 @@ class DiagnosticsConfig(BaseModel):
     def needs_rollout_groups(self) -> bool:
         return self.record_rollouts or self.rollout_parquet
 
-    """Persist the full raw rollout JSONL; metrics and sample identity stay
-    always-on regardless of this switch."""
     weight_ulp_sample_size: int = Field(default=1024, strict=True, ge=1)
     """Deterministic per-tensor sample budget for served-weight ULP metrics."""
     parity: RolloutParityConfig = Field(default_factory=RolloutParityConfig)
@@ -240,38 +242,3 @@ class DiagnosticsConfig(BaseModel):
     Acceptance harnesses that independently recompute GAE enable it
     explicitly. Critic-free arms never produce these records regardless of
     the switch."""
-
-    @model_serializer(mode="wrap")
-    def _serialize(self, handler):
-        data = handler(self)
-        for key in TRAIN_OPTIONS | {
-            "resources",
-            "block_metrics",
-            "rollout_parquet",
-            "rollout_parquet_queue_size",
-            "rollout_parquet_prompt_mode",
-        }:
-            if key not in self.model_fields_set:
-                data.pop(key, None)
-        return data
-
-
-TRAIN_OPTIONS = frozenset(
-    [
-        "enable_sv_entropy_monitor",
-        "sv_entropy_interval",
-        "sv_entropy_max_layers",
-        "enable_moe_health_monitor",
-        "moe_health_ep_reduce_interval",
-        "enable_profiling",
-        "profile_freq",
-        "profile_active",
-        "profile_warmup",
-        "profile_skip_first",
-        "profile_export_dir",
-        "profile_memory",
-        "profile_with_stack",
-        "profile_with_flops",
-    ]
-)
-RL_OPTIONS = DiagnosticsConfig.model_fields.keys() - TRAIN_OPTIONS - {"resources", "block_metrics"}

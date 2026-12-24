@@ -3,7 +3,7 @@ import logging
 import time
 from collections import defaultdict
 from collections.abc import Mapping
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 
 from titaninfra.monitoring.resources import allocator_snapshot
 
@@ -125,12 +125,13 @@ def observe_weight_channel_init_memory(
         emit("returned", elapsed_seconds=(time.monotonic_ns() - start_ns) / 1_000_000_000)
 
 
-def install_training_memory_observer(engine, journal):
+def install_training_memory_observer(engine, journal, *, grain=False):
+    """Observe one engine. The owning run can undo every installed hook at close."""
     if getattr(engine, '_training_memory_observer_installed', False):
         return
-    engine._training_memory_observer_installed = True
 
     forward_index = -1
+    gradients = None
 
     def emit(name, boundary, *, optimizer=False):
         try:
@@ -159,37 +160,63 @@ def install_training_memory_observer(engine, journal):
                 except Exception:
                     pass
 
-    def wrap(function, name):
-        @functools.wraps(function)
-        def observed(*args, **kwargs):
-            nonlocal forward_index
-            if name == 'trainer.forward_backward':
-                forward_index = -1
-            emit(name, 'started', optimizer=True)
-            try:
-                result = function(*args, **kwargs)
-            except BaseException:
-                emit(name, 'failed', optimizer=True)
-                raise
-            emit(name, 'returned', optimizer=True)
-            return result
-        return observed
+    @contextmanager
+    def phase(name):
+        emit(name, 'started', optimizer=True)
+        try:
+            yield
+        except BaseException:
+            emit(name, 'failed', optimizer=True)
+            raise
+        emit(name, 'returned', optimizer=True)
 
-    engine.forward_backward = wrap(engine.forward_backward, 'trainer.forward_backward')
-    engine.optim_step = wrap(engine.optim_step, 'trainer.optimizer')
+    forward_backward = engine.forward_backward
+
+    @functools.wraps(forward_backward)
+    def observed_forward_backward(*args, **kwargs):
+        nonlocal forward_index, gradients
+        forward_index = -1
+        with phase("trainer.forward_backward"), ExitStack() as hooks:
+            gradients = hooks
+            try:
+                return forward_backward(*args, **kwargs)
+            finally:
+                gradients = None
 
     def before_forward(module, args):
         nonlocal forward_index
+        if gradients is None:
+            return  # Validation uses the same model parts outside forward_backward.
         forward_index += 1
         emit('trainer.model_forward', 'started')
 
     def after_forward(module, args, output):
+        if gradients is None:
+            return
         emit('trainer.model_forward', 'returned')
         tensors = output if isinstance(output, (tuple, list)) else (output,)
         for tensor in tensors:
             if getattr(tensor, 'requires_grad', False):
-                tensor.register_hook(lambda gradient: emit('trainer.model_backward', 'output_gradient'))
+                handle = tensor.register_hook(lambda gradient: emit('trainer.model_backward', 'output_gradient'))
+                gradients.callback(handle.remove)
 
-    for part in engine.model_parts:
-        part.register_forward_pre_hook(before_forward)
-        part.register_forward_hook(after_forward)
+    with ExitStack() as cleanup:
+        def attach(name, value):
+            # Restore instance overrides and reveal class methods again.
+            if name in vars(engine):
+                cleanup.callback(setattr, engine, name, vars(engine)[name])
+            else:
+                cleanup.callback(delattr, engine, name)
+            setattr(engine, name, value)
+
+        for part in engine.model_parts:
+            cleanup.callback(part.register_forward_pre_hook(before_forward).remove)
+            cleanup.callback(part.register_forward_hook(after_forward).remove)
+        attach("forward_backward", observed_forward_backward)
+        if grain:
+            # Grain performs the update directly and advances the version only after rank agreement.
+            attach("_observe_grain_optimizer", functools.partial(phase, "trainer.optimizer"))
+        else:
+            attach("optim_step", phase("trainer.optimizer")(engine.optim_step))
+        attach("_training_memory_observer_installed", True)
+        return cleanup.pop_all().close

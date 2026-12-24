@@ -96,7 +96,7 @@ def test_mini_step_matches_torchtitan_mtp_loss_and_gradients(scale, chunk):
     from torchtitan.components.loss import IGNORE_INDEX
     from torchtitan.models.common.mtp import MTPCrossEntropyLoss
 
-    from titaninfra.rl import Inkling2MTPConfig
+    from titaninfra.config import Inkling2MTPConfig
 
     class DepthDecoder(nn.Module):
         block_size = 8

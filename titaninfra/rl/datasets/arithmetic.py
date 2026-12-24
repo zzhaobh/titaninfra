@@ -8,11 +8,14 @@ from __future__ import annotations
 import hashlib
 import random
 from collections.abc import Iterator, Mapping
-
-from pydantic import BaseModel, ConfigDict, Field
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from titaninfra.rl.rubrics.math import extract_gsm8k_final_answer
 from titaninfra.rl.types import Sample
+
+if TYPE_CHECKING:
+    from titaninfra.config import ArithmeticDatasetConfig
 
 _GENERATOR_DOC = "Compute the expression step by step, then report the final answer."
 
@@ -65,39 +68,33 @@ def gsm8k_sample(row: Mapping) -> Sample:
     )
 
 
+@dataclass(frozen=True, slots=True)
 class ArithmeticDataset:
     """Fixed-seed arithmetic dataset over the shared Sample record."""
 
-    class Config(BaseModel):
-        model_config = ConfigDict(extra="forbid", frozen=True)
+    config: ArithmeticDatasetConfig
 
-        seed: int = 0
-        num_samples: int = Field(default=16, ge=1)
-        max_value: int = Field(default=20, ge=1)
-        num_steps: int = Field(default=2, ge=1)
-
-        def build(self) -> Iterator[Sample]:
-            """Iterate deterministically; two builds with the same config yield equal samples."""
-            rng = random.Random(self.seed)
-            seen: set[str] = set()
-            attempts = 0
-            max_attempts = self.num_samples * 1000
-            while len(seen) < self.num_samples:
-                attempts += 1
-                if attempts > max_attempts:
-                    raise RuntimeError(
-                        "could not generate enough unique arithmetic prompts; "
-                        "increase max_value or num_steps"
-                    )
-                expression, answer = _render_expression(rng, self.num_steps, self.max_value)
-                if expression in seen:
-                    continue
-                index = len(seen)
-                seen.add(expression)
-                expected = str(answer)
-                prompt = f"{_GENERATOR_DOC}\n\n{expression} ="
-                yield Sample(
-                    sample_id=f"arith-{self.seed}-{index}",
-                    messages=({"role": "user", "content": prompt},),
-                    metadata={"expected": expected, "answer": expected},
+    def build(self) -> Iterator[Sample]:
+        config = self.config
+        rng = random.Random(config.seed)
+        seen: set[str] = set()
+        attempts = 0
+        max_attempts = config.num_samples * 1000
+        while len(seen) < config.num_samples:
+            attempts += 1
+            if attempts > max_attempts:
+                raise RuntimeError(
+                    "could not generate enough unique arithmetic prompts; increase max_value or num_steps"
                 )
+            expression, answer = _render_expression(rng, config.num_steps, config.max_value)
+            if expression in seen:
+                continue
+            index = len(seen)
+            seen.add(expression)
+            expected = str(answer)
+            prompt = f"{_GENERATOR_DOC}\n\n{expression} ="
+            yield Sample(
+                sample_id=f"arith-{config.seed}-{index}",
+                messages=({"role": "user", "content": prompt},),
+                metadata={"expected": expected, "answer": expected},
+            )

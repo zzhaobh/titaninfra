@@ -2,10 +2,8 @@
 
 import pytest
 
-from titaninfra.data.multimodal.inkling2_image_budget import (
-    Inkling2ImageBudgetConfig,
-    plan_inkling2_image_budget,
-)
+from titaninfra.config import Inkling2ImageBudgetConfig
+from titaninfra.data.multimodal.inkling2_image_budget import plan_inkling2_image_budget
 
 
 def test_mixed_extreme_views_share_budget_without_reordering_or_stretching():

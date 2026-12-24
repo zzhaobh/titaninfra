@@ -1,30 +1,91 @@
 from types import SimpleNamespace
 
-from titaninfra.engine import _pretrain_helpers
+import pytest
+
+from tests.conftest import make_test_model_config, make_test_train_config
+from titaninfra.config._execution import resolve_execution
 
 
-def _should_disable():
-    fn = getattr(_pretrain_helpers, "_should_disable_accelerator_graphs", None)
-    assert fn is not None
-    return fn
+def _should_disable(model_spec, ep):
+    model = make_test_model_config(name="deepseek_v3/16B", ep=ep)
+    train = make_test_train_config(data_loading="full_preload")
+    result = resolve_execution(train, model, model_spec=model_spec, graphs_supported=True)
+    assert result.reason
+    return result.disable_accelerator_graphs
 
 
 def test_multimodal_models_disable_accelerator_graphs():
-    should_disable = _should_disable()
     model_spec = SimpleNamespace(multimodal_encoder_fqns=("vision_encoder",))
-    assert should_disable(model_spec, 1) is True
+    assert _should_disable(model_spec, 1) is True
 
 
 def test_multimodal_owner_class_disables_accelerator_graphs():
-    should_disable = _should_disable()
-    model_spec = SimpleNamespace(
-        _owner=SimpleNamespace(multimodal_encoder_fqns=("vision_encoder",))
-    )
-    assert should_disable(model_spec, 1) is True
+    model_spec = SimpleNamespace(_owner=SimpleNamespace(multimodal_encoder_fqns=("vision_encoder",)))
+    assert _should_disable(model_spec, 1) is True
+    model_spec.multimodal_encoder_fqns = ()
+    assert _should_disable(model_spec, 1) is True
+    assert _should_disable(SimpleNamespace(_owner=SimpleNamespace(vision_parameter_layout=object())), 1)
+
+
+@pytest.mark.parametrize(
+    ("name", "reason"),
+    [
+        ("kimi_vl/A3B", "vision tower"),
+        ("kimi_k2_7/Kimi-VL-A3B", "multimodal_encoder_fqns"),
+    ],
+)
+def test_kimi_vl_disables_capture_even_for_text_before_starting_a_worker(monkeypatch, name, reason):
+    from titaninfra.engine import pretrain
+
+    model = make_test_model_config(name=name, ep=1)
+    train = make_test_train_config(data_loading="full_preload")
+    decision = resolve_execution(train, model)
+    assert decision.disable_accelerator_graphs and reason in decision.reason
+    monkeypatch.setattr(pretrain, "_run_train", lambda *a, **kw: pytest.fail("worker started"))
+    for mode in ("all_groups", "per_group"):
+        with pytest.raises(ValueError, match=rf"train.accelerator_graph.*model.name.*{reason}.*'off'"):
+            pretrain.run_train(model, train.model_copy(update={"accelerator_graph": mode}), [])
+
+
+@pytest.mark.parametrize(
+    ("family", "flavor", "owner", "vision"),
+    [
+        ("kimi_vl", "A3B", "KimiVLModel", True),
+        ("deepseek_v3", "kimi_vl_a3b", "DeepSeekV3Model", False),
+        ("kimi_k2_7", "debugmodel", "KimiK25Model", True),
+        ("kimi_k2_7", "Kimi-VL-A3B", "KimiK25Model", True),
+        ("kimi_k2_7", "Kimi-K2.5", "KimiK25Model", True),
+        ("kimi_k2_7", "moonlight-16B-A3B", "KimiK2Model", False),
+        ("inkling2_loop", "debugmodel", "Inkling2Mini", True),
+        ("qwen3_5", "debugmodel", "Qwen35MultimodalModel", True),
+        ("muse_glimmer", "debugmodel", "MuseGlimmerModel", False),
+        ("muse_glimmer", "debugmodel_mm", "MuseGlimmerMultimodalModel", True),
+        ("muse_spark", "debugmodel", "MuseSparkModel", False),
+        ("muse_spark", "debugmodel_mm", "MuseSparkMultimodalModel", True),
+    ],
+)
+def test_graph_preflight_agrees_with_the_bound_model_class(family, flavor, owner, vision):
+    pytest.importorskip("torchtitan")
+    from titaninfra.engine.pretrain import _load_model_spec
+
+    model = make_test_model_config(name=f"{family}/{flavor}")
+    spec = _load_model_spec(family, flavor, seq_len=512)
+    assert spec._owner.__name__ == owner
+    train = make_test_train_config(data_loading="full_preload", seq_len=512)
+    result = resolve_execution(train, model, model_spec=spec, graphs_supported=True)
+    assert result.disable_accelerator_graphs is vision
+    assert resolve_execution(train, model) == result
+    for mode in ("all_groups", "per_group"):
+        explicit = train.model_copy(update={"accelerator_graph": mode})
+        if vision:
+            with pytest.raises(ValueError, match="train.accelerator_graph.*model.name"):
+                resolve_execution(explicit, model)
+        else:
+            assert resolve_execution(explicit, model).mode == mode
+            assert resolve_execution(explicit, model, model_spec=spec, graphs_supported=True).mode == mode
 
 
 def test_text_only_models_only_disable_accelerator_graphs_for_ep():
-    should_disable = _should_disable()
     model_spec = SimpleNamespace(multimodal_encoder_fqns=())
-    assert should_disable(model_spec, 1) is False
-    assert should_disable(model_spec, 2) is True
+    assert _should_disable(model_spec, 1) is False
+    assert _should_disable(model_spec, 2) is True

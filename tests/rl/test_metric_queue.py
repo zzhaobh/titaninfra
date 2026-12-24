@@ -4,19 +4,36 @@ from unittest.mock import Mock
 
 import pytest
 
-from titaninfra.config.diagnostics import DiagnosticsConfig, MetricQueueConfig
+from titaninfra.config import MetricQueueConfig, RLDiagnosticsConfig
 from titaninfra.rl.diagnostics.metric_queue import QueuedLogger
 from titaninfra.rl.metrics_export import RLMetricsExporter
 from titaninfra.rl.scheduling.controller import RunState, StepResult
 
 
+def test_queue_binds_worker_settings_before_first_write_only():
+    writer = Mock()
+    queue = QueuedLogger(writer, MetricQueueConfig())
+    receipt = {"execution_source": "trainer_config"}
+    try:
+        queue.bind_trainer_performance(receipt)
+        writer.bind_trainer_performance.assert_called_once_with(receipt)
+        writer.log.assert_not_called()
+        queue.log({"train/loss": 1.2}, 1)
+        with pytest.raises(RuntimeError, match="before queuing"):
+            queue.bind_trainer_performance(receipt)
+    finally:
+        queue.close()
+    writer.log.assert_called_once_with({"train/loss": 1.2}, 1)
+    writer.bind_trainer_performance.assert_called_once()
+
+
 def test_queue_config_roundtrip():
-    assert "metric_queue" not in DiagnosticsConfig().model_dump()
-    config = DiagnosticsConfig(metric_queue={"max_items": 3})
-    assert DiagnosticsConfig.model_validate_json(config.model_dump_json()).metric_queue.max_items == 3
+    assert "metric_queue" not in RLDiagnosticsConfig().model_dump()
+    config = RLDiagnosticsConfig(metric_queue={"max_items": 3})
+    assert RLDiagnosticsConfig.model_validate_json(config.model_dump_json()).metric_queue.max_items == 3
     for invalid in ({"max_items": True}, {"max_bytes": 0}, {"timeout_seconds": float("inf")}):
         with pytest.raises(ValueError):
-            DiagnosticsConfig(metric_queue=invalid)
+            RLDiagnosticsConfig(metric_queue=invalid)
 
 
 def test_slow_sink_preserves_journal_order_and_immutable_payloads():

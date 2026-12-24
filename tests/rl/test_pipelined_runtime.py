@@ -9,9 +9,9 @@ and the controller-first teardown. Sync behavior is pinned by
 Pinned surface:
 
 * Controller selection is by schedule config TYPE, never a truthy string:
-  a :class:`~titaninfra.rl.config.PipelinedConfig` recipe builds the real
+  a :class:`~titaninfra.config.PipelinedConfig` recipe builds the real
   :class:`~titaninfra.rl.scheduling.pipelined.PipelinedController`; a
-  :class:`~titaninfra.rl.config.SyncConfig` recipe keeps the
+  :class:`~titaninfra.config.SyncConfig` recipe keeps the
   :class:`~titaninfra.rl.scheduling.controller.SyncController` (never a pipelined
   instance). The custom ``controller_factory`` test seam is preserved: it is
   called with the same positional services and ``initial_state`` keyword for
@@ -22,7 +22,7 @@ Pinned surface:
   ``.result()``); ``commit_prepared(batch)`` and ``wait_checkpoint(commit)``
   are blocking bridges returning the controller's ``PipelineCommit`` /
   ``StepResult`` verbatim. ``include_groups`` is bridged from
-  ``config.diagnostics.record_rollouts`` exactly like ``run_step``.
+  ``config.train.logging.rl.record_rollouts`` exactly like ``run_step``.
 * Refusals: a pipelined runtime rejects a direct ``run_step`` with
   :class:`~titaninfra.rl.scheduling.controller.ControllerStateError` before touching the
   loop; a sync runtime rejects all three pipeline bridges the same way (they
@@ -59,6 +59,7 @@ import pytest
 from tests.rl.test_runtime import (
     _RESUME_STATE_N3,
     _committed_result,
+    _Endpoint,
     _FakeController,
     _FakeRolloutMeshActor,
     _make_config,
@@ -66,7 +67,14 @@ from tests.rl.test_runtime import (
     _make_seams,
     _with_budgets,
 )
-from titaninfra.rl import DiagnosticsConfig, PipelinedConfig, ScheduleMode
+from titaninfra.config import (
+    AsyncConfig,
+    ColocatedGPUConfig,
+    PipelinedConfig,
+    RLDiagnosticsConfig,
+    ScheduleMode,
+    SyncConfig,
+)
 from titaninfra.rl.scheduling.controller import (
     ControllerStateError,
     RunState,
@@ -91,6 +99,11 @@ _GROUP_SIZE = 2
 _NUM_PROMPTS = 2
 
 
+@pytest.fixture(autouse=True)
+def _fake_gpu_allocation(monkeypatch):
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+
+
 def _pipelined_config(**overrides):
     config = _make_config(**overrides)
     return config.model_copy(update={"schedule": PipelinedConfig()})
@@ -101,8 +114,7 @@ def _age1_config(**overrides):
 
     Mirrors the real recipe path — the root ``RLConfig`` requires
     ``algorithm.off_policy_correction="ppo_clip"`` for age 1, so the fixture
-    carries the same declaration even though ``model_copy`` does not
-    re-validate.
+    carries the same declaration when replacing the schedule.
     """
     config = _make_config(**overrides)
     return config.model_copy(
@@ -200,8 +212,73 @@ def test_sync_config_keeps_the_sync_controller_and_never_a_pipelined_one():
     runtime.close()
 
 
+@pytest.mark.parametrize("schedule", [SyncConfig(), PipelinedConfig()])
+def test_partial_colocation_sleeps_every_replica_and_resumes_on_published_policy(schedule):
+    config = _make_config(resources=ColocatedGPUConfig(gpus=3, trainer_gpus=2)).model_copy(update={"schedule": schedule})
+    rollouts = _RewardingRolloutMeshActor([], ranks=1)
+    seams = _make_seams(config, rollout_actor=rollouts, train_result=1)
+    seams.trainer_actor.release_unused_memory = _Endpoint(
+        seams.events, "trainer.release_unused_memory", returns={"released_reserved": 0}, num_actors=2
+    )
+    _drop_factory(seams)
+    runtime = _make_runtime(config, seams)
+    try:
+        if isinstance(schedule, SyncConfig):
+            result = runtime.run_step(_samples())
+        else:
+            batch = runtime.prepare_step(_samples()).result(timeout=30)
+            result = runtime.wait_checkpoint(runtime.commit_prepared(batch))
+        assert result.state is RunState.COMMITTED and result.committed_version == 1
+        for index, replica in enumerate(seams.generator_actors):
+            name = f"generator_{index}"
+            phases = [
+                f"{name}.pause",
+                f"{name}.hibernate",
+                "trainer.train",
+                "trainer.release_unused_memory",
+                f"{name}.wake_for_publish",
+                "trainer.publish_weights",
+                f"{name}.complete_wakeup",
+                f"{name}.verify_and_resume",
+                f"{name}.probe",
+            ]
+            assert [event for event in seams.events if event in phases] == phases
+            assert replica.probe.calls == [((1,), {})]
+    finally:
+        runtime.close()
+
+
+def test_disjoint_async_drains_lookahead_without_sleep_and_resumes_on_current_policy():
+    config = _make_config().model_copy(
+        update={"schedule": AsyncConfig(), "algorithm": {"off_policy_correction": "ppo_clip"}}
+    )
+    rollouts = _RewardingRolloutMeshActor([], ranks=1)
+    seams = _make_seams(config, rollout_actor=rollouts, train_result=lambda groups, version: version + 1)
+    _drop_factory(seams)
+    runtime = _make_runtime(config, seams)
+    try:
+        assert runtime.gpu_topology["max_policy_age"] == 1
+        assert runtime.gpu_topology["physical_schedule"] == ScheduleMode.STATIC_DISJOINT.value
+        assert runtime.submit_step(_samples()) == 1
+        assert runtime.submit_step(_samples()) == 2
+        first = runtime.commit_next()
+        assert first.state is RunState.COMMITTED and first.policy_age == 0
+        assert [call[3] for call in rollouts.ranks[0].run_group.calls] == [0, 0, 0, 0]
+        second = runtime.commit_next()
+        assert second.state is RunState.COMMITTED and second.policy_age == 1
+        assert second.committed_version == 2 and runtime.in_flight_count == 0
+        assert runtime.run_rollout_test(_samples()).state is RunState.COMMITTED
+        assert [call[3] for call in rollouts.ranks[0].run_group.calls[-2:]] == [2, 2]
+        assert not seams.generator_actor.hibernate.calls
+        assert not seams.generator_actor.wake_for_publish.calls and not seams.generator_actor.complete_wakeup.calls
+        phases = ["trainer.train", "generator.pause", "trainer.publish_weights", "generator.verify_and_resume"]
+        assert [event for event in seams.events if event in phases] == phases * 2
+    finally:
+        runtime.close()
+
+
 def test_parallel_generator_start_precedes_resume_replay():
-    config = _pipelined_config(generator_gpus=2, colocate_generators=True)
+    config = _pipelined_config(resources=ColocatedGPUConfig(gpus=2))
     evidence = WeightVerification(
         policy_version=3,
         previous_policy_version=0,
@@ -243,7 +320,7 @@ def test_parallel_generator_start_precedes_resume_replay():
 
 
 def test_generator_start_failure_cancels_peer_and_tears_down_all_meshes():
-    config = _pipelined_config(generator_gpus=2, colocate_generators=True)
+    config = _pipelined_config(resources=ColocatedGPUConfig(gpus=2))
     seams = _make_seams(config, device_ids=("0", "1"), resume_state=_RESUME_STATE_N3)
     first, second = seams.generator_actors
     first.start._error = RuntimeError("start failed")
@@ -366,7 +443,7 @@ def test_prepare_bridge_runs_on_the_runtime_loop_not_the_calling_thread():
 
 def test_include_groups_is_bridged_from_diagnostics_into_prepare():
     config = _pipelined_config().model_copy(
-        update={"diagnostics": DiagnosticsConfig(record_rollouts=True)}
+        update={"train": {"logging": {"rl": RLDiagnosticsConfig(record_rollouts=True)}}}
     )
     rollout_actor = _RewardingRolloutMeshActor([], ranks=1)
     seams = _make_seams(config, rollout_actor=rollout_actor, train_result=1)

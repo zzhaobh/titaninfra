@@ -166,7 +166,7 @@ def test_inkling_text_only_zero_guard(inkling_tokenizer, inline):
 
 @pytest.mark.parametrize("explicit", [False, True])
 def test_inkling_zero_text_with_reasoning(inkling_tokenizer, explicit):
-    from titaninfra.config.data import StreamConfig
+    from titaninfra.config import StreamConfig
     from titaninfra.data.grain_documents import process_window
     from titaninfra.data.grain_sources import RawRow
 

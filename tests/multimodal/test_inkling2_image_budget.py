@@ -5,9 +5,9 @@ import pytest
 from PIL import Image
 from pydantic import ValidationError
 
+from titaninfra.config import Inkling2ImageBudgetConfig
 from titaninfra.data.multimodal.image_processor import preprocess_image
 from titaninfra.data.multimodal.inkling2_image_budget import (
-    Inkling2ImageBudgetConfig,
     apply_inkling2_image_budget,
     plan_inkling2_image_budget,
 )
@@ -114,7 +114,8 @@ def test_apply_preserves_transparency_and_native_grid():
 
 
 def test_common_planner_does_not_assume_mini_grid_or_minimum():
-    from titaninfra.data.multimodal.image_budget import ImageBudgetConfig, ImageTokenMeasurement, plan_image_budget
+    from titaninfra.config import ImageBudgetConfig
+    from titaninfra.data.multimodal.image_budget import ImageTokenMeasurement, plan_image_budget
 
     config = ImageBudgetConfig(min_side=16, max_side=512, max_tokens_per_image=4, max_tokens_total=8)
 

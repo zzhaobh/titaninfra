@@ -4,7 +4,8 @@ import pytest
 from pydantic import ValidationError
 
 from examples.inkling2_loop import build_config
-from titaninfra.config.train import TrainConfig
+from tests.conftest import _MUON_DEFAULTS, _OPTIMIZER_DEFAULTS
+from titaninfra.config import TrainConfig
 from titaninfra.engine._pretrain_helpers import _adamw_shared_kwargs, _build_optimizer_config, _layer_lr_adamw_groups
 
 _KEY = "adamw_moment_cpu_offload_fraction"
@@ -19,29 +20,29 @@ def test_fraction_is_a_finite_number_in_the_closed_unit_interval(bad):
     with pytest.raises(ValidationError, match=_KEY):
         _recipe(bad)
     with pytest.raises(ValidationError, match=_KEY):
-        _recipe()[1].model_copy(update={_KEY: bad})
+        _recipe()[1].model_copy(update={"optimizer": {_KEY: bad}})
 
 
 def test_zero_preserves_the_original_recipe_and_fingerprints():
     train = _recipe()[1]
     original = train.model_dump()
-    assert _KEY not in original
+    assert _KEY not in original["optimizer"]
     assert "moment_cpu_offload_fraction" not in _adamw_shared_kwargs(train)
     assert TrainConfig.model_validate(original).model_dump_json() == train.model_dump_json()
-    enabled = train.model_copy(update={_KEY: 0.5})
-    assert enabled.model_dump() == original | {_KEY: 0.5}
-    assert TrainConfig.model_validate_json(enabled.model_dump_json()).adamw_moment_cpu_offload_fraction == 0.5
-    assert enabled.model_copy(update={_KEY: 0}).model_dump() == original
+    enabled = train.model_copy(update={"optimizer": {_KEY: 0.5}})
+    assert enabled.model_dump() == original | {"optimizer": original["optimizer"] | {_KEY: 0.5}}
+    assert TrainConfig.model_validate_json(enabled.model_dump_json()).optimizer.adamw_moment_cpu_offload_fraction == 0.5
+    assert enabled.model_copy(update={"optimizer": {_KEY: 0}}).model_dump() == original
 
 
 @pytest.mark.parametrize(
     "update",
     [
-        {"data_backend": "torchtitan"},
-        {"optimizer_name": "MuonAdamW"},
-        {"optimizer_name": "DistMuon"},
-        {"optimizer_implementation": "foreach"},
-        {"optimizer_implementation": "for-loop"},
+        {"data_loading": "full_preload"},
+        {"optimizer": {**_OPTIMIZER_DEFAULTS, **_MUON_DEFAULTS, "name": "MuonAdamW", _KEY: 0.5}},
+        {"optimizer": {**_OPTIMIZER_DEFAULTS, "name": "DistMuon", _KEY: 0.5}},
+        {"optimizer": {"implementation": "foreach"}},
+        {"optimizer": {"implementation": "for-loop"}},
         {"use_torchtitan_npu": True},
     ],
 )
@@ -54,10 +55,10 @@ def test_offload_requires_a_fused_grain_optimizer_even_after_config_copy(update)
 @pytest.mark.parametrize("dtype,expected", [("bf16", "bfloat16"), ("fp32", "parameter")])
 def test_fused_adamw_uses_the_same_placement_for_loop_and_base_groups(fraction, dtype, expected):
     model, train = _recipe(fraction)
-    train = train.model_copy(update={"optimizer_state_dtype": dtype})
+    train = train.model_copy(update={"optimizer": {"state_dtype": dtype}})
     params = _layer_lr_adamw_groups(train, _adamw_shared_kwargs(train))
     loop, base = _build_optimizer_config(train, params, model).optimizers
-    assert loop.lr == 0.5 * base.lr == 0.5 * train.lr
+    assert loop.lr == 0.5 * base.lr == 0.5 * train.optimizer.lr
     for group in (loop, base):
         assert group.fused and not group.foreach
         assert group.moment_dtype == expected
@@ -80,3 +81,21 @@ def test_torchtitan_05_offload_requires_cuda_not_rocm(monkeypatch):
     monkeypatch.setattr(torch.version, "hip", "simulated")
     with pytest.raises(ValueError, match="CPU-offloaded Adam moments require CUDA"):
         _build_optimizer_config(train, [], model)
+
+
+@pytest.mark.parametrize("available,hip,fsdp", [(True, "simulated", False), (False, None, False), (True, None, True)])
+def test_offload_rejected_before_opening_run_output(monkeypatch, available, hip, fsdp):
+    import torch
+
+    from titaninfra.engine import pretrain
+    from titaninfra.monitoring import ordinary
+
+    model, train = _recipe(0.5)
+    if fsdp:
+        model = model.model_copy(update={"cpu_offload": True})
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: available)
+    monkeypatch.setattr(torch.version, "hip", hip)
+    monkeypatch.setattr(ordinary, "OrdinaryRunOutput", lambda *a, **kw: pytest.fail("run output opened"))
+    with pytest.raises(ValueError, match=r"adamw_moment_cpu_offload_fraction.*CUDA.*model.cpu_offload=False"):
+        pretrain.run_train(model, train, [])

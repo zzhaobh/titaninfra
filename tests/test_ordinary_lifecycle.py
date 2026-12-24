@@ -4,12 +4,15 @@ import os
 import socket
 import subprocess
 import sys
+from concurrent.futures import CancelledError, Future
+from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
 from tests.conftest import make_test_model_config, make_test_train_config
-from titaninfra import StreamConfig
+from titaninfra.config import StreamConfig
 
 
 def _streams(task):
@@ -17,6 +20,238 @@ def _streams(task):
     message = StreamConfig(tokenizer_name="qwen3", family="qwen3", local="/unused/messages",
                            data_type="messages", add_bos_eos=False)
     return [text] if task == "pretrain" else [message] if task == "sft" else [text, message]
+
+
+def _checkpoint_output(tmp_path, task, **kwargs):
+    from titaninfra.checkpointing.manager import TitanInfraCheckpointManager
+    from titaninfra.monitoring.ordinary import OrdinaryRunOutput
+
+    train = make_test_train_config(dump_folder=str(tmp_path), enable_wandb=False, **kwargs)
+    output = OrdinaryRunOutput(make_test_model_config(name="qwen3/8B"), train, _streams(task),
+                               stage=task, hf_ckpt_path=None, task_name=None)
+    manager = object.__new__(TitanInfraCheckpointManager)
+    manager.load_only = not train.logging.save_weights
+    manager.last_save_model_only = train.last_save_model_only
+    manager.async_mode = train.async_checkpoint
+    manager.heartbeat_enabled = False
+    manager.save_future = manager.staging_future = manager.stager = None
+    manager.event_observer = output.observe_checkpoint
+    engine = SimpleNamespace(num_completed_steps=0, checkpointer=manager)
+    output.trainer = SimpleNamespace(engine=engine, close=manager.close)
+    return output
+
+
+@pytest.mark.parametrize("loading", [None, "streaming", "full_preload"])
+def test_ordinary_input_dispatch_reaches_only_the_selected_loader(tmp_path, monkeypatch, loading):
+    from titaninfra.checkpointing import grain as checkpoint
+    from titaninfra.engine import grain, pretrain
+
+    class Selected(Exception):
+        pass
+
+    def stop(name):
+        def selected(*args, **kwargs):
+            assert args[1] is train
+            raise Selected(name)
+
+        return selected
+
+    model = make_test_model_config(name="qwen3/8B")
+    options = {} if loading is None else {"data_loading": loading}
+    train = make_test_train_config(dump_folder=str(tmp_path), tokenizer_path=str(tmp_path), **options)
+    selection = SimpleNamespace(path=None, data=None, setup=lambda setup: setup)
+    output = SimpleNamespace(schedule=SimpleNamespace(has_metrics=False), checkpoint=lambda setup: None)
+    monkeypatch.setattr(checkpoint, "discover", lambda choose: selection)
+    monkeypatch.setattr(grain, "loaders", stop("streaming"))
+    monkeypatch.setattr(pretrain, "_run_torchtitan_token_backend", stop("full_preload"))
+    with pytest.raises(Selected, match=loading or "streaming"):
+        pretrain._run_train(model, train, _streams("pretrain"), _run_output=output, model_spec=SimpleNamespace())
+
+
+def test_ordinary_entrypoint_rejects_bound_rollout_input_before_any_loader(monkeypatch):
+    from tests.rl.public_config_fixtures import _make_config
+    from titaninfra.engine import pretrain
+
+    config = _make_config()
+    monkeypatch.setattr(pretrain, "check_grain_runtime", lambda: pytest.fail("initialized Grain"))
+    monkeypatch.setattr(pretrain, "_run_train", lambda *a, **kw: pytest.fail("started ordinary training"))
+    with pytest.raises(ValueError, match="Ordinary training cannot consume an RL rollout"):
+        pretrain.run_train(config.model, config.train, _streams("sft"))
+
+
+@pytest.mark.parametrize("validated", [False, True])
+def test_grain_progress_waits_for_validated_restore(tmp_path, validated):
+    from titaninfra.checkpointing.manager import CheckpointEvent
+
+    with nullcontext() if validated else pytest.raises(ValueError, match="corrupt"):
+        with _checkpoint_output(tmp_path, "sft", data_loading="streaming", logging={"save_weights": False}) as output:
+            engine = output.trainer.engine
+            output.observe_checkpoint(CheckpointEvent("load", "returned", .1, "ckpt", -1, True))
+            assert output.state["last_durable_checkpoint"] is None
+            engine.num_completed_steps = 3
+            if not validated:
+                raise ValueError("corrupt checkpoint")
+            output.checkpoint_loaded()
+            for path in output.paths.run_manifest, output.worker_state:
+                restored = json.loads(path.read_text())
+                assert restored["latest_effective_update"] == restored["last_durable_checkpoint"] == 3
+            engine.num_completed_steps = 4
+            assert engine.checkpointer.save(4, last_step=True) is False
+    state = json.loads(output.paths.run_manifest.read_text())
+    assert state["save_weights"] is False
+    assert state["latest_effective_update"] == (4 if validated else None)
+    assert state["last_durable_checkpoint"] == (3 if validated else None)
+
+
+def test_grain_progress_logging_failure_preserves_training_error(tmp_path, monkeypatch):
+    from titaninfra.checkpointing.manager import CheckpointEvent
+
+    def unavailable():
+        raise OSError("manifest unavailable")
+
+    primary = RuntimeError("training failed")
+    with pytest.raises(RuntimeError) as caught:
+        with _checkpoint_output(tmp_path, "sft", data_loading="streaming", logging={"save_weights": False}) as output:
+            output.observe_checkpoint(CheckpointEvent("load", "returned", .1, "ckpt", -1, True))
+            output.trainer.engine.num_completed_steps = 3
+            monkeypatch.setattr(output, "persist", unavailable)
+            output.checkpoint_loaded()
+            assert output.state["checkpoint_events"]["recorder_failures"] == 1
+            raise primary
+    assert caught.value is primary
+    assert output.state["status"] == "failed"
+    assert output.state["last_durable_checkpoint"] == 3
+
+
+@pytest.mark.parametrize("restored_step", [0, 2])
+def test_ordinary_load_persists_once(tmp_path, restored_step):
+    from titaninfra.checkpointing.manager import CheckpointEvent
+
+    with _checkpoint_output(tmp_path, "pretrain", data_loading="full_preload") as output:
+        output.trainer.engine.num_completed_steps = restored_step
+        with patch.object(output, "persist", wraps=output.persist) as persist:
+            output.observe_checkpoint(CheckpointEvent("load", "returned", .1, "ckpt", -1, True))
+            persist.assert_called_once_with()
+        state = json.loads(output.paths.run_manifest.read_text())
+        assert state["latest_effective_update"] == restored_step
+        assert state["last_durable_checkpoint"] == (restored_step or None)
+
+
+def test_ordinary_progress_excludes_model_export_and_missing_receipts(tmp_path):
+    with _checkpoint_output(tmp_path, "pretrain", data_loading="full_preload", last_save_model_only=True) as output:
+        engine = output.trainer.engine
+        receipts = iter([True, False, None, True])
+        engine.checkpointer._save = lambda step, last: next(receipts)
+        for step in range(1, 5):
+            engine.num_completed_steps = step
+            engine.checkpointer.save(step, step == 4)
+    state = json.loads(output.paths.run_manifest.read_text())
+    assert state["save_weights"] is True
+    assert state["latest_effective_update"] == 4
+    assert state["last_durable_checkpoint"] == 1
+    assert state["checkpoint_events"]["durability_claim"] is False
+
+
+class _Upload(Future):
+    """Fail immediately if a monitor or cleanup tries to wait on an unfinished fixture."""
+
+    def result(self, timeout=0):
+        return super().result(timeout)
+
+    def exception(self, timeout=0):
+        return super().exception(timeout)
+
+
+@pytest.mark.parametrize("outcome", ["uploaded", "failed", "cancelled", "unknown", "terminal"])
+def test_ordinary_progress_requires_async_upload_receipt(tmp_path, outcome):
+    from titaninfra.checkpointing.manager import CheckpointEvent
+
+    error = {"failed": OSError, "cancelled": CancelledError}.get(outcome)
+    with pytest.raises(error) if error else nullcontext():
+        with _checkpoint_output(tmp_path, "sft", data_loading="full_preload", async_checkpoint="async") as output:
+            engine = output.trainer.engine
+            manager = engine.checkpointer
+            engine.num_completed_steps = 2
+            output.observe_checkpoint(CheckpointEvent("load", "returned", .1, "ckpt", -1, True))
+            manager._save = lambda step, last: True
+            engine.num_completed_steps = 3
+            upload = _Upload()
+            if outcome not in ("unknown", "terminal"):
+                manager.save_future = upload
+            assert manager.save(3, last_step=outcome == "terminal") is True
+            assert output.state["last_durable_checkpoint"] == (3 if outcome == "terminal" else 2)
+            engine.num_completed_steps = 4
+            if outcome == "uploaded":
+                upload.set_result(None)
+            elif outcome == "failed":
+                upload.set_exception(OSError("upload failed"))
+            elif outcome == "cancelled":
+                upload.cancel()
+    state = json.loads(output.paths.run_manifest.read_text())
+    assert state["status"] == ("failed" if error else "completed")
+    assert state["latest_effective_update"] == 4
+    assert state["last_durable_checkpoint"] == (3 if outcome in ("uploaded", "terminal") else 2)
+
+
+@pytest.mark.parametrize("failed_step", [1, 2])
+def test_consecutive_async_saves_keep_the_last_completed_upload(tmp_path, failed_step):
+    uploads = {1: _Upload(), 2: _Upload()}
+
+    with pytest.raises(OSError, match=f"upload {failed_step}"):
+        with _checkpoint_output(tmp_path, "pretrain", data_loading="full_preload", async_checkpoint="async") as output:
+            engine = output.trainer.engine
+            manager = engine.checkpointer
+
+            def save(step, last):
+                if step == 2:
+                    if failed_step == 1:
+                        uploads[1].set_exception(OSError("upload 1"))
+                    else:
+                        uploads[1].set_result(None)
+                    manager.maybe_wait_for_saving()
+                manager.save_future = uploads[step]
+                return True
+
+            manager._save = save
+            for step in (1, 2):
+                engine.num_completed_steps = step
+                assert manager.save(step) is True
+            assert json.loads(output.paths.run_manifest.read_text())["last_durable_checkpoint"] == 1
+            uploads[2].set_exception(OSError("upload 2"))
+    state = json.loads(output.paths.run_manifest.read_text())
+    assert state["status"] == "failed"
+    assert state["latest_effective_update"] == 2
+    assert state["last_durable_checkpoint"] == (None if failed_step == 1 else 1)
+
+
+@pytest.mark.parametrize("failure", [None, "loader", "manager"])
+def test_async_upload_completes_during_close(tmp_path, failure):
+    with pytest.raises(OSError, match=failure) if failure else nullcontext():
+        with _checkpoint_output(tmp_path, "sft", data_loading="full_preload", async_checkpoint="async") as output:
+            engine = output.trainer.engine
+            manager = engine.checkpointer
+            engine.num_completed_steps = 1
+            manager._save = lambda step, last: True
+            manager.save_future = upload = _Upload()
+            assert manager.save(1) is True
+            assert output.state["last_durable_checkpoint"] is None
+            wait = manager._wait_for_saving
+
+            def finish():
+                upload.set_result(None)
+                if failure == "loader":
+                    raise OSError("loader")
+                wait()
+                if failure == "manager":
+                    raise OSError("manager")
+
+            if failure == "loader":
+                output.trainer.close = finish
+            else:
+                manager._wait_for_saving = finish
+    state = json.loads(output.paths.run_manifest.read_text())
+    assert state["status"] == ("failed" if failure else "completed")
+    assert state["last_durable_checkpoint"] == 1
 
 
 @pytest.mark.parametrize("task", ["pretrain", "sft", "cpt"])
@@ -115,12 +350,16 @@ def test_real_static_entrypoint_before_model_then_gloo(tmp_path):
 import json, os, sys
 from pathlib import Path
 from types import SimpleNamespace
-from titaninfra import ModelConfig, TrainConfig, StreamConfig
+from titaninfra.config import ModelConfig, StreamConfig, TrainConfig
 from titaninfra.engine import pretrain
 import torch.distributed as dist
 root = Path(sys.argv[1])
 rank = int(os.environ['RANK'])
-train = TrainConfig(dump_folder=str(root),local_batch_size=1,global_batch_size=-1,seq_len=128,optimizer_name='AdamW',lr=.001,beta1=.9,beta2=.95,eps=1e-8,weight_decay=.1,optimizer_state_dtype='fp32',min_lr_ratio=.1,lr_decay_type='cosine',max_grad_norm=1.,warmup_steps=0)
+train = TrainConfig(
+    dump_folder=str(root), local_batch_size=1, global_batch_size=-1, seq_len=128, max_grad_norm=1.,
+    optimizer=dict(name='AdamW', lr=.001, beta1=.9, beta2=.95, eps=1e-8, weight_decay=.1, state_dtype='fp32'),
+    scheduler=dict(name='cosine', min_lr_ratio=.1, warmup_steps=0),
+)
 model = ModelConfig(name='qwen3/8B',dtype='bf16',param_dtype='fp32',attn_backend='flex',attn_mask_type='causal',ac_mode='none',compile=False)
 def fail(*a,**kw):
  assert not dist.is_initialized()
@@ -161,7 +400,7 @@ def test_real_entry_body_preserves_checkpoint_setup(tmp_path, monkeypatch, task,
     from titaninfra.engine import pretrain, train_step
     from titaninfra.utils.resume import resolve_checkpoint_config
 
-    train = make_test_train_config(data_backend="torchtitan", dump_folder=str(tmp_path / "dump"), steps=2,
+    train = make_test_train_config(data_loading="full_preload", dump_folder=str(tmp_path / "dump"), steps=2,
                                    ckpt_subdir=str(tmp_path / "absolute") if absolute else "checkpoints",
                                    logging={"task": "rl"}, enable_wandb=False)
     model = make_test_model_config(name="qwen3/8B")
@@ -274,7 +513,7 @@ def test_engine_constructor_failure_keeps_original_and_resolved_checkpoint(tmp_p
 
     monkeypatch.setattr(pretrain, "build_torchtitan_trainer_config", config)
     monkeypatch.setattr(train_step, "TitanInfraTrainer", engine)
-    train = make_test_train_config(data_backend="torchtitan", dump_folder=str(tmp_path),
+    train = make_test_train_config(data_loading="full_preload", dump_folder=str(tmp_path),
                                    ckpt_subdir=str(tmp_path / "ckpt"))
     with pytest.raises(RuntimeError) as caught:
         pretrain.run_train(make_test_model_config(name="qwen3/8B"), train, _streams("pretrain"))
@@ -291,7 +530,7 @@ def test_grain_initialization_log_follows_selection(tmp_path, monkeypatch, caplo
     path = tmp_path / "step-2"
     path.mkdir()
     config = make_test_train_config(
-        data_backend="grain", dump_folder=str(tmp_path / "out"), ckpt_subdir="ckpt",
+        data_loading="streaming", dump_folder=str(tmp_path / "out"), ckpt_subdir="ckpt",
         initial_load_path=str(path) if source in ("model_only", "hf") else None,
         initial_load_model_only=True if source == "model_only" else None,
         initial_load_in_hf=source == "hf",
@@ -366,7 +605,7 @@ def test_resume_from_enables_wandb_legacy_lookup(tmp_path, monkeypatch):
     monkeypatch.setattr("titaninfra.engine.train_step.TitanInfraTrainer", data)
     with pytest.raises(RuntimeError) as caught:
         pretrain.run_train(make_test_model_config(name="qwen3/8B"),
-                           make_test_train_config(data_backend="torchtitan", dump_folder=str(tmp_path),
+                           make_test_train_config(data_loading="full_preload", dump_folder=str(tmp_path),
                                                   resume_from=str(tmp_path / "source")),
                            _streams("pretrain"))
     assert caught.value is stop

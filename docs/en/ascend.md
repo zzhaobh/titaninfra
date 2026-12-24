@@ -20,7 +20,7 @@ TorchTitan revision used by TitanInfra.
 | TorchTitan | `3f967b10` with the [HCCL metrics patch](../assets/ascend/torchtitan.patch) |
 | TorchTitan-NPU | `2d82a1d7` with the [compatibility patch](../assets/ascend/torchtitan-npu.patch) |
 
-The default Grain run reads `data.jsonl` with the local 2048-token WordLevel tokenizer. Only this two-rank Kimi debug layout accepts the RoPE override. CPU/Gloo tests cover two input updates and TorchTitan configuration; NPU execution and checkpoint creation with Grain still need hardware validation.
+The smoke test sets `data_loading="streaming"` and `num_workers=0`. Grain reads `data.jsonl` in the training process with the local 2048-token WordLevel tokenizer. Only this two-rank Kimi debug layout accepts the RoPE override. CPU/Gloo tests cover two input updates and TorchTitan configuration; NPU execution and checkpoint creation with Grain still need hardware validation.
 
 For text-only FULL checkpoints, a model-declared, fully frozen `vision_encoder` stays in model state and must be excluded from optimizer groups. For Grain text-only AdamW with PP=TP=CP=EP=1, `freeze_params=["vision_encoder"]` freezes the declared module before optimizer construction. CPU tests cover this optimizer boundary.
 
@@ -94,7 +94,7 @@ export PYTHONPATH="$TI_ROOT:$ASCEND_WORK/tt:$ASCEND_WORK/npu:$ASCEND_WORK/gym:$A
 export ASCEND_RT_VISIBLE_DEVICES=0,1
 python - <<'PY'
 import torch, torch_npu, torchtitan, torchtitan_npu
-from titaninfra import TrainConfig
+from titaninfra.config import TrainConfig
 assert {"use_torchtitan_npu", "torchtitan_overrides"} <= TrainConfig.model_fields.keys()
 assert torch.npu.is_available() and torch.npu.device_count() >= 2
 print(torch.__version__, torch_npu.__version__, torch.npu.get_device_name(0))

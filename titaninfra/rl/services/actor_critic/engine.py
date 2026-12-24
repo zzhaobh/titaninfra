@@ -62,7 +62,7 @@ from titaninfra.rl.expert_replay.engine import (
     ExpertReplayEngineMixin,
     _ReplayStepAccumulator,
 )
-from titaninfra.rl.expert_replay.state import ReplayState, activate_replay
+from titaninfra.rl.expert_replay.state import activate_replay
 
 __all__ = [
     "VALUE_HEAD_STATE_DICT_PREFIX",
@@ -204,8 +204,8 @@ def _apply_value_head_fsdp(
     disabled exactly like the rest of the model — the RL losses are
     pre-normalized by the global token counts.
     """
-    from torch.distributed.fsdp import fully_shard
-    from torchtitan.distributed.fsdp import disable_fsdp_gradient_division
+    from torch.distributed.fsdp import FSDPModule, fully_shard
+    from torchtitan.distributed.fsdp import disable_fsdp_gradient_division, enable_fsdp_symm_mem
 
     fsdp_config = _value_head_fsdp_config(
         parallelism_context=parallelism_context,
@@ -215,7 +215,13 @@ def _apply_value_head_fsdp(
     with parallelism_context.activate_spmd():
         _distribute_value_head_params(value_head, parallelism_context)
         fully_shard(value_head, **fsdp_config)
+    # The decoder was configured before this head existed. Apply its communication
+    # policy only to the new unit. The head has no ordered block prefetch chain.
+    enable_fsdp_symm_mem(value_head, parallelism.fsdp_symm_mem_scope)
     disable_fsdp_gradient_division(value_head)
+    if parallelism.fsdp_unshard_in_current_stream:
+        assert isinstance(value_head, FSDPModule)
+        value_head.set_unshard_in_current_stream(True)
 
 
 class ActorCriticChunkedLossWrapper(ChunkedLossWrapper):
@@ -545,7 +551,7 @@ class ActorCriticExpertReplayEngineMixin(ActorCriticEngineMixin, ExpertReplayEng
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        self._expert_replay_value_accumulator = _ReplayStepAccumulator()
+        self._expert_replay_value_accumulator = self._new_replay_accumulator()
 
     def forward_values(
         self,
@@ -556,7 +562,7 @@ class ActorCriticExpertReplayEngineMixin(ActorCriticEngineMixin, ExpertReplayEng
         # Per-step isolation for the value phase, mirroring the train-phase
         # reset in ExpertReplayEngineMixin.forward_backward: counters from a
         # failed or abandoned pre-pass never leak into the next drain.
-        self._expert_replay_value_accumulator = _ReplayStepAccumulator()
+        self._expert_replay_value_accumulator = self._new_replay_accumulator()
         return super().forward_values(
             microbatch_groups=microbatch_groups,
             global_routing_token_counts=global_routing_token_counts,
@@ -590,12 +596,7 @@ class ActorCriticExpertReplayEngineMixin(ActorCriticEngineMixin, ExpertReplayEng
                 f"{type(container).__name__}; native fallback is forbidden."
             )
         accumulator = self._expert_replay_value_accumulator
-        accumulator.note_routes(container.tensor)  # CPU counters before the device move
-        routes = container.to(inputs.device)
-        state = ReplayState(
-            routes=routes,
-            expected_layer_indices=self._expert_replay_expected_layers,
-        )
+        state = accumulator.prepare_state(container, inputs.device, self._expert_replay_expected_layers)
         with activate_replay(state):
             hidden = super()._forward_value_microbatch(inputs, model_kwargs)
         if not state.all_layers_consumed():
@@ -608,7 +609,8 @@ class ActorCriticExpertReplayEngineMixin(ActorCriticEngineMixin, ExpertReplayEng
         accumulator.note_consumed_layers(len(state.consumed_layer_indices))
         # Only the state's per-microbatch counts move into the accumulator —
         # raw native/replay ID rows never do (same bound as the train phase).
-        accumulator.note_native_route_rows(state.native_route_rows, state.native_mismatch_rows)
+        if state.compare_native_routes:
+            accumulator.note_native_route_rows(state.native_route_rows, state.native_mismatch_rows)
         return hidden
 
     def drain_expert_replay_metrics(self) -> dict[str, Any]:
@@ -620,7 +622,7 @@ class ActorCriticExpertReplayEngineMixin(ActorCriticEngineMixin, ExpertReplayEng
         """
         drained = super().drain_expert_replay_metrics()
         accumulator = self._expert_replay_value_accumulator
-        self._expert_replay_value_accumulator = _ReplayStepAccumulator()
+        self._expert_replay_value_accumulator = self._new_replay_accumulator()
         if not accumulator.empty:
             for key, value in accumulator.snapshot().items():
                 drained[f"expert_replay/value_{key.removeprefix('expert_replay/')}"] = value

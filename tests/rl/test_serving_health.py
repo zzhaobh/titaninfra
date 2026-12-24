@@ -3,6 +3,7 @@
 import asyncio
 import errno
 import json
+from itertools import chain, repeat
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -10,9 +11,9 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 
-def test_screening_progress_tracks_only_the_current_owned_server(monkeypatch):
+def test_replica_progress_tracks_only_the_current_owned_server(monkeypatch):
     from titaninfra.monitoring.resources import VLLMMetrics
-    from titaninfra.rl.runtime.serving_health import ScreeningProgress, probe_replica
+    from titaninfra.rl.runtime.serving_health import ReplicaProgress, probe_replica
 
     actor = MagicMock()
     rank = actor.flatten.return_value.slice.return_value
@@ -31,7 +32,7 @@ def test_screening_progress_tracks_only_the_current_owned_server(monkeypatch):
         )
 
     monkeypatch.setattr(VLLMMetrics, "scrape", scrape)
-    progress = ScreeningProgress("http://localhost:8001/v1", max_bytes=262144)
+    progress = ReplicaProgress("http://localhost:8001/v1", max_bytes=262144)
 
     def observe():
         return asyncio.run(probe_replica(1, actor, http, timeout=0.25, progress=progress))
@@ -55,14 +56,14 @@ def test_screening_progress_tracks_only_the_current_owned_server(monkeypatch):
     rank.probe.call_one.assert_not_called()
 
 
-def test_unreadable_screening_version_keeps_rpc_and_http_health_independent():
-    from titaninfra.rl.runtime.serving_health import ScreeningProgress, probe_replica
+def test_unreadable_replica_version_keeps_rpc_and_http_health_independent():
+    from titaninfra.rl.runtime.serving_health import ReplicaProgress, probe_replica
 
     actor = MagicMock()
     rank = actor.flatten.return_value.slice.return_value
     rank.health.call_one = AsyncMock(return_value={"actor_pid": 8, "server_pid": 42, "server_exit": None})
     http = SimpleNamespace(request=AsyncMock(return_value=SimpleNamespace(status=200, body=b"no version")))
-    observer = ScreeningProgress("http://localhost:8002", max_bytes=4096)
+    observer = ReplicaProgress("http://localhost:8002", max_bytes=4096)
     row = asyncio.run(probe_replica(0, actor, http, timeout=0.1, progress=observer))
     assert row["actor"]["available"] and row["http"]["available"]
     assert row["serving"]["status"] == "unavailable"
@@ -154,3 +155,93 @@ def test_health_journal_append_failure_records_monitor_outcome(tmp_path, monkeyp
     assert outcome["errno"] == errno.EIO
     assert not journal.exists()
     rank.generate.call_one.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("actor_pid", "pid", "exit_code", "valid"),
+    [
+        (7, None, None, True),
+        (7, 42, -9, True),
+        (0, 42, None, False),
+        (7, True, None, False),
+        (7, 42, False, False),
+        (7, None, 9, False),
+        (7, 2**128, None, False),
+    ],
+)
+def test_actor_heartbeat_keeps_only_owned_process_fields(actor_pid, pid, exit_code, valid):
+    from titaninfra.rl.runtime.serving_health import probe_replica
+
+    actor = MagicMock()
+    identity = {"actor_pid": actor_pid, "server_pid": pid, "server_exit": exit_code}
+    actor.flatten.return_value.slice.return_value.health.call_one = AsyncMock(
+        return_value={**identity, "available": False, "private": object()}
+    )
+    http = SimpleNamespace(request=AsyncMock(return_value=SimpleNamespace(status=200)))
+    row = asyncio.run(probe_replica(0, actor, http, timeout=1))
+    expected = {"available": True, **identity} if valid else {"available": False, "error": "ValueError"}
+    assert row["actor"] == expected
+    assert row["http"] == {"available": True, "status": 200}
+
+
+def test_malformed_heartbeats_leave_peers_and_recovery_visible(tmp_path, monkeypatch):
+    from titaninfra.monitoring.resources import VLLMMetrics
+    from titaninfra.rl.runtime.serving_health import ReplicaProgress, watch_replicas
+
+    def scrape(sampler):
+        now = sampler.last["sample_time"] + 1 if sampler.last else 1
+        return sampler.parse(f"vllm:generation_tokens_total {now}", now=now)
+
+    monkeypatch.setattr(VLLMMetrics, "scrape", scrape)
+    journal = tmp_path / "replica_health.jsonl"
+    replicas, progress = [], []
+    healthy = SimpleNamespace(status=200, body=b'{"version":"0.35.0"}')
+    for index in range(3):
+        actor = MagicMock()
+        identity = {"actor_pid": 10 + index, "server_pid": 20 + index, "server_exit": None}
+        # Only the middle round has faulty replies. Replica 2 stays healthy.
+        actor.flatten.return_value.slice.return_value.health.call_one = AsyncMock(
+            side_effect=chain((identity, None if index == 0 else identity), repeat(identity))
+        )
+        middle = SimpleNamespace(status="private response") if index == 1 else healthy
+        request = AsyncMock(side_effect=chain((healthy, middle), repeat(healthy)))
+        replicas.append((actor, SimpleNamespace(request=request)))
+        progress.append(ReplicaProgress(f"http://localhost:{8000 + index}", max_bytes=4096))
+
+    async def observe():
+        task = asyncio.create_task(watch_replicas(replicas, journal, interval=0.01, timeout=1, progress=progress))
+        try:
+            async with asyncio.timeout(3):
+                while not journal.exists() or journal.read_text().count("\n") < 9:
+                    assert not task.done()
+                    await asyncio.sleep(0.01)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        assert task.cancelled()
+
+    asyncio.run(observe())
+    assert not (tmp_path / "replica_health_failure.json").exists()
+    data = journal.read_text()
+    assert "private response" not in data
+    rows = [json.loads(line) for line in data.splitlines()[:9]]
+    assert [row["replica"] for row in rows] == [0, 1, 2] * 3
+    assert rows[3]["actor"] == rows[4]["http"] == {"available": False, "error": "ValueError"}
+    for index, row in enumerate(rows[3:6]):
+        assert row["actor"]["available"] is (index != 0)
+        assert row["http"]["available"] is (index != 1)
+        serving = row["serving"]
+        if index == 2:
+            assert serving["status"] == "fresh" and serving["generation_progress"] == "advancing"
+        else:
+            assert serving["status"] == "stale" and serving["generation_progress"] == "unknown"
+            assert serving["sample_time"] == rows[index]["serving"]["sample_time"]
+    for row, (actor, http) in zip(rows[6:], replicas, strict=True):
+        assert row["actor"]["available"] and row["http"]["available"]
+        assert row["serving"]["status"] == "fresh"
+        assert row["serving"]["generation_progress"] == "advancing"
+        rank = actor.flatten.return_value.slice.return_value
+        rank.generate.call_one.assert_not_called()
+        rank.probe.call_one.assert_not_called()
+        rank.close.call_one.assert_not_called()
+        assert all(call.args == ("GET", "/version") for call in http.request.await_args_list)

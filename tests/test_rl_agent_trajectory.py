@@ -2,7 +2,8 @@ from dataclasses import replace
 
 import pytest
 
-from titaninfra.rl.agent.config import CompactionConfig, PartialRolloutConfig
+from titaninfra.config import BaseCompactionConfig
+from titaninfra.config import PartialRolloutConfig
 from titaninfra.rl.agent.trajectory import version_counts
 from titaninfra.rl.types import Completion, Turn
 
@@ -38,7 +39,7 @@ def test_span_integrity(spans):
 @pytest.mark.parametrize("value", [True, 0, 1.0, "1"])
 def test_strict_budget(value):
     with pytest.raises(ValueError):
-        CompactionConfig(trigger_tokens=value)
+        BaseCompactionConfig(trigger_tokens=value)
 
 
 def test_summary_receipt_masks_entire_child_prompt():

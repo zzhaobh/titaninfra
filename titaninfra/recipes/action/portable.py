@@ -9,6 +9,7 @@ _FILES = (
     "recipes/action/assets",
     "recipes/action/parsing",
     "recipes/action/validation",
+    "config/_base",
     "config/message_mask",
     "data/schema",
     "data/inkling2_effort",
@@ -51,11 +52,21 @@ def load_encoder(**options):
 def _sources(family):
     root = Path(__file__).resolve().parents[2]
     files = [*_FILES, f"data/sft/encoders/{family}"]
+    # Preserve the encoder's public config imports without pulling in training or serving.
+    config_entry = "from .message_mask import MessageMaskConfig\n"
     if family == "inkling2_loop":
+        config_entry += "from .image_budget import ImageBudgetConfig, Inkling2ImageBudgetConfig\n"
         files.extend(
-            ("data/templates/definition", "data/multimodal/image_budget", "data/multimodal/inkling2_image_budget")
+            (
+                "config/image_budget",
+                "data/budget",
+                "data/templates/definition",
+                "data/multimodal/image_budget",
+                "data/multimodal/inkling2_image_budget",
+            )
         )
     yield "__init__.py", _ENTRY
+    yield "config/__init__.py", config_entry
     for module in files:
         name = module + ".py"
         source = (root / name).read_text(encoding="utf-8")

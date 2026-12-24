@@ -3,7 +3,7 @@
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from titaninfra.config.message_mask import MessageMaskConfig
+from titaninfra.config import MessageMaskConfig
 from titaninfra.recipes.action.assets import read_override
 from titaninfra.recipes.action.protocol import PROTOCOLS
 

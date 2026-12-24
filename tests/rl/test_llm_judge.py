@@ -10,8 +10,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from titaninfra.config import LLMJudgeConfig
 from titaninfra.rl.rubrics.composed import ComposedRewardFn, ResolvedRewardTerm
-from titaninfra.rl.rubrics.llm_judge import LLMJudgeConfig, LLMJudgeError, LLMJudgeReward
+from titaninfra.rl.rubrics.llm_judge import LLMJudgeError, LLMJudgeReward
 from titaninfra.rl.types import Completion, RubricOutput, Sample
 
 _SAMPLE = Sample("q", ({"role": "user", "content": "Question?"},), {"references": ["expected"]})

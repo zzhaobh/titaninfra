@@ -12,29 +12,8 @@ from titaninfra.data.elastic_plan import END_EPOCH, Counts, Crossing, Cursor, Sh
 from titaninfra.data.grain_documents import Occurrence
 from titaninfra.data.grain_packing import Stream, digest, next_row
 from titaninfra.data.grain_sources import MAX_WINDOW
-
-
-def bind_target(seq_len, global_batch_size, *, dp, local_batch_size, pipeline_microbatches=1, saved=None):
-    if (
-        any(
-            type(x) is not int or x < 1
-            for x in (seq_len, dp, local_batch_size, pipeline_microbatches, saved if saved is not None else 1)
-        )
-        or type(global_batch_size) is not int
-    ):
-        raise ValueError("invalid dimensions")
-    if global_batch_size == -1 and saved is not None:
-        return saved
-    rows = dp * local_batch_size * pipeline_microbatches if global_batch_size == -1 else global_batch_size
-    target = seq_len * rows
-    if target <= 0 or saved is not None and target != saved:
-        raise ValueError("target override conflicts with saved budget")
-    return target
-
-
-def finite_steps(total, longest, target):
-    nearest = (2 * total + target - 1) // (2 * target)
-    return min(max(1, nearest), total // longest)
+from titaninfra.planning.inputs import bind_target as bind_target
+from titaninfra.planning.inputs import finite_steps
 
 
 def _add(ledger, rows):

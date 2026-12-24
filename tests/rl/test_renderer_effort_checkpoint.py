@@ -35,7 +35,11 @@ def test_bare_mini_resolves_minimum_before_logging_without_mutating_archive(monk
     config = _bare_recipe(tmp_path)
     archived = config.model_dump()
     monkeypatch.setattr(RLTrainer, "_run_with_output", lambda runner: runner._config)
-    resolved = RLTrainer(config).run()
+    # Inspect the invocation before logging. Never reserve or probe the host's GPUs.
+    def unexpected_runtime(*_):
+        pytest.fail("renderer resolution must precede runtime creation")
+
+    resolved = RLTrainer(config, runtime_factory=unexpected_runtime).run()
     assert resolved.rollout.effort == resolved.renderer.reasoning_effort == 0.0
     assert resolved.model_dump() == build_config(tmp_path).model_dump()
     assert config.model_dump() == archived

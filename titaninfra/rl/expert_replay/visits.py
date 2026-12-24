@@ -17,6 +17,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from titaninfra.config.expert_replay import _validate_loop_bounds, num_layer_visits
+
 __all__ = [
     "LayerVisit",
     "layer_visit_schedule",
@@ -33,54 +35,6 @@ class LayerVisit:
     layer_index: int
     loop_pass: int
     is_core: bool
-
-
-def _check_int(name: str, value: object) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"{name} must be an int, got {value!r}.")
-    return value
-
-
-def num_layer_visits(
-    num_layers: int,
-    *,
-    loop_start: int | None = None,
-    loop_end: int | None = None,
-    loop_passes: int | None = None,
-) -> int:
-    """Return the number of route columns needed for one forward pass."""
-    _validate_loop_bounds(num_layers, loop_start, loop_end, loop_passes)
-    if loop_start is None:
-        return num_layers
-    assert loop_end is not None and loop_passes is not None
-    return num_layers + (loop_passes - 1) * (loop_end - loop_start)
-
-
-def _validate_loop_bounds(
-    num_layers: int,
-    loop_start: int | None,
-    loop_end: int | None,
-    loop_passes: int | None,
-) -> None:
-    _check_int("num_layers", num_layers)
-    if num_layers < 1:
-        raise ValueError(f"num_layers must be >= 1, got {num_layers}.")
-    if loop_start is None and loop_end is None and loop_passes is None:
-        return
-    if loop_start is None or loop_end is None or loop_passes is None:
-        raise ValueError(
-            "loop_start, loop_end and loop_passes must be either all None or all set, "
-            f"got ({loop_start}, {loop_end}, {loop_passes})."
-        )
-    for name, value in (("loop_start", loop_start), ("loop_end", loop_end), ("loop_passes", loop_passes)):
-        _check_int(name, value)
-    if not 0 < loop_start < loop_end <= num_layers:
-        raise ValueError(
-            f"loop bounds must satisfy 0 < loop_start < loop_end <= num_layers ({num_layers}), "
-            f"got loop_start={loop_start}, loop_end={loop_end}."
-        )
-    if loop_passes < 2:
-        raise ValueError(f"A recurrent loop needs loop_passes >= 2, got {loop_passes}.")
 
 
 def layer_visit_schedule(

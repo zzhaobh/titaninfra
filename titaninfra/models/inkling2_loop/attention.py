@@ -126,16 +126,25 @@ _compiled_projected_flex_attention = compile(
 )
 
 
-def bind_deterministic_flex(*, dynamic: bool = False) -> dict:
-    """Rebind the model-specific helper after TorchTitan sets its deterministic options."""
-    global _compiled_projected_flex_attention
-
+def deterministic_flex_options() -> dict:
+    """Keep Mini's multiply-add rounding independent of the Triton block size."""
     options = dict(FlexInnerAttention.inductor_configs)
+    # TorchTitan 0.5 sets both tuning flags but can omit the FMA control.
+    # Pin it on this callable only, preserving explicit conflicts for validation.
+    options.setdefault("triton.enable_fp_fusion", False)
     for key in ("max_autotune", "coordinate_descent_tuning", "triton.enable_fp_fusion"):
         if options.get(key) is not False:
             raise ValueError(f"Unexpected deterministic FlexAttention option {key}")
     if not torch.are_deterministic_algorithms_enabled() or torch.is_deterministic_algorithms_warn_only_enabled():
         raise ValueError("Expected strict deterministic training")
+    return options
+
+
+def bind_deterministic_flex(*, dynamic: bool = False) -> dict:
+    """Rebind the model-specific helper after TorchTitan sets its deterministic options."""
+    global _compiled_projected_flex_attention
+
+    options = deterministic_flex_options()
     _compiled_projected_flex_attention = compile(
         _projected_flex_attention, fullgraph=True, options=options, recompile_limit=16,
         **({"dynamic": True} if dynamic else {}),

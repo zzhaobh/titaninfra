@@ -4,15 +4,13 @@
 
 Build a four-GPU CPT job for [Kimi-VL-A3B, a 16B MoE](kimi-vl-5d.md). Copy the first five Python blocks, from the imports through `Trainer`, into `train_api.py` in order. Prepare the two files in the [training tutorial](training.md) and a complete trusted local model snapshot. Run the asset and message checks below separately before launching. The RL, conversion and inspection examples are independent of the training script.
 
-## Root exports
+## Imports for the training script
 
-Import the six names used by this job. See the [Public API by task](public-api.md) for the full set of root exports and related subpackages.
+Import the six configuration types from `titaninfra.config`. The trainer and result type live in `titaninfra`. See [Public API by task](public-api.md) for the other entry points.
 
 ```python
-from titaninfra import (
-    ModelConfig, TrainConfig, StreamConfig, PackStrategy,
-    Trainer, TrainResult,
-)
+from titaninfra import Trainer, TrainResult
+from titaninfra.config import AdamWConfig, CosineSchedulerConfig, ModelConfig, PackStrategy, StreamConfig, TrainConfig
 ```
 
 ## ModelConfig
@@ -45,7 +43,7 @@ model = ModelConfig(
 )
 ```
 
-`dtype` controls compute and `param_dtype` keeps small optimizer updates in FP32. With `flex` and `block_causal`, packed documents cannot attend across boundaries. Selective activation recomputation trades extra compute for memory. Start with compilation off when inspecting shapes.
+`dtype` controls compute and `param_dtype` keeps small optimizer updates in FP32. With `flex` and `block_causal`, packed documents cannot attend across boundaries. Selective activation recomputation trades extra compute for memory. With `compile=False`, Kimi-VL keeps its [default local compilation settings](config.md#activation-and-compilation-regions). FlexAttention compiles separately.
 
 Read the five dimensions together. DP = `dp_shard × dp_replicate`, and the process count is DP × TP × CP × PP = 4. EP partitions experts across the same four ranks. If you resize DP, check EP divisibility, the launcher process count and gradient accumulation against the [supported layouts](kimi-vl-5d.md).
 
@@ -53,11 +51,11 @@ Read the five dimensions together. DP = `dp_shard × dp_replicate`, and the proc
 
 ### Required fields
 
-Set batch size, sequence length, optimizer parameters, decay and clipping together. Specify `warmup_steps` or `warmup_ratio`. The example uses a fixed 100-step warmup. For the `proportion` mix below, set `steps` explicitly.
+Set the AdamW base rate in `train.optimizer.lr` and global clipping in `train.max_grad_norm`. For `train.scheduler`, specify `warmup_steps` or `warmup_ratio`. The example uses a fixed 100-step warmup. For the `proportion` mix below, set `steps` explicitly.
 
 ```python
 train = TrainConfig(
-    data_backend="in_memory",
+    data_loading="full_preload",
     tokenizer_path=hf,
     # For this mesh, global batch = 4 * local batch * accumulation steps.
     local_batch_size=1,
@@ -65,18 +63,20 @@ train = TrainConfig(
     # Check memory and packed sample lengths when changing this width.
     seq_len=4_096,
     steps=1_000,
-    optimizer_name="AdamW",
-    # Store AdamW first and second moments in FP32.
-    optimizer_state_dtype="fp32",
-    lr=3e-4,
-    beta1=0.9,
-    beta2=0.95,
-    eps=1e-8,
-    weight_decay=0.1,
-    # Shorten warmup as well when reducing steps for a trial.
-    warmup_steps=100,
-    lr_decay_type="cosine",
-    min_lr_ratio=0.1,
+    optimizer=AdamWConfig(
+        # Store AdamW first and second moments in FP32.
+        state_dtype="fp32",
+        lr=3e-4,
+        beta1=0.9,
+        beta2=0.95,
+        eps=1e-8,
+        weight_decay=0.1,
+    ),
+    scheduler=CosineSchedulerConfig(
+        # Shorten warmup as well when reducing steps for a trial.
+        warmup_steps=100,
+        min_lr_ratio=0.1,
+    ),
     max_grad_norm=1.0,
     seed=42,
     shuffle=False,
@@ -95,7 +95,14 @@ train = TrainConfig(
 
 Each update accumulates `8 / (4 × 1) = 2` microbatches per rank. The global batch has room for 32,768 input positions. Padding and ignored prompt labels reduce the supervised count. If a trial uses fewer steps, shorten warmup and review the save interval and retention. Use a new `dump_folder` to keep a previous checkpoint from selecting a resume.
 
-`in_memory` packs the source on each rank and samples rows. Legacy `"torchtitan"` selects the same loader. Both this loader and the default `"grain"` use TorchTitan. Grain has separate [model and budget requirements](training.md#grain-dcp).
+`TrainConfig.data_loading` defaults to `"streaming"`. Grain reads indexed records
+in windows with one worker per rank by default. For finite `choose` quotas,
+omit `steps` and check the [model and budget requirements](training.md#grain-dcp).
+This Kimi-VL example uses `data_loading="full_preload"`. Every process packs all
+sources in host RAM before selecting its DP rows. Allow enough RAM for all local
+ranks. Omit `num_workers` or use zero and omit prefetch settings.
+[RL](rl.md) requires omitting `train.data_loading`. Rollouts supply batches
+directly. Select prompts through `environment.dataset` and `dataset_kwargs`.
 
 ## StreamConfig
 
@@ -141,7 +148,7 @@ streams = [
 ]
 ```
 
-Keep one mixing mode across all streams. For this loader `proportion` controls row sampling probabilities, so 70/30 describes the expected row mix. Token shares can differ. With `in_memory`, `choose` also gives relative weights and requires explicit `steps`. Only `repeat` derives the horizon from packed row counts. For a single stream, set its proportion to 1.0. Use `history_policy` on the stream if you filter history, then recheck the assistant labels.
+Keep one mixing mode across all streams. For this loader `proportion` controls row sampling probabilities, so 70/30 describes the expected row mix. Token shares can differ. With `full_preload`, `choose` also gives relative weights and requires explicit `steps`. Only `repeat` derives the horizon from packed row counts. For a single stream, set its proportion to 1.0. Use `history_policy` on the stream if you filter history, then recheck the assistant labels.
 
 ## PackStrategy
 
@@ -173,11 +180,11 @@ torchrun --standalone --nproc-per-node=4 train_api.py
 
 ## RL API
 
-Native RL lives in its own package and is imported explicitly; the root
-`titaninfra` namespace does not re-export RL names:
+RL uses the same configuration namespace. Import its trainer and result type from `titaninfra.rl`.
 
 ```python
-from titaninfra.rl import RLConfig, RLTrainer, RLResult, GRPOConfig, DAPOConfig, PPOConfig, CriticConfig
+from titaninfra.config import CriticConfig, DAPOConfig, GRPOConfig, PPOConfig, RLConfig
+from titaninfra.rl import RLResult, RLTrainer
 ```
 
 `RLConfig` nests the same `ModelConfig` and `TrainConfig` described above, plus
@@ -193,7 +200,9 @@ optional decoupled `tis=TISConfig(...)` on GRPO/DAPO and critic-free PPO
 (with optional paired IcePop `mask_low` / `mask_high` bounds),
 schedule (`SyncConfig`, `PipelinedConfig` with age-0 DCP-save / age-1
 lookahead overlap, or `AsyncConfig` bounded FIFO async with `wait`/`drop`/`correct`),
-rollout budgets, Monarch resources, the vLLM generator,
+rollout budgets, [GPU placement](rl-settings.md#5-placement)
+(`ColocatedGPUConfig` or `DisjointGPUConfig`), the vLLM server
+(`RLGeneratorConfig`),
 weight transfer (`nccl` full BF16 or `sparse_nccl` sharded local BF16 delta),
 and stability gates. `RLTrainer(config, hf_ckpt_path=...)`
 constructs side-effect free; `run()` executes the configured schedule and
@@ -400,7 +409,7 @@ for message, weight in zip(messages, weights, strict=True):
 sample = {"messages": messages}
 ```
 
-`to_ir_messages` reconstructs `blocks`. For the `in_memory` training stream, use binary supervision. `auto` maps positive assistant weights to 1 and preserves explicit zero. Ordinary cross-entropy reads the shifted labels and ignores `-100`. The loader rejects any supervised position whose effective weight differs from 1.
+`to_ir_messages` reconstructs `blocks`. For the `full_preload` training stream, use binary supervision. `auto` maps positive assistant weights to 1 and preserves explicit zero. Ordinary cross-entropy reads the shifted labels and ignores `-100`. The loader rejects any supervised position whose effective weight differs from 1.
 
 ```python
 import json
@@ -433,7 +442,7 @@ print(n, len(valid), encoded.positions[:5])
 
 `-100` marks ignored labels. If the length check fails, shorten the conversation or raise `seq_len` and repeat the memory and token-budget checks. If every label is ignored, inspect the assistant content and weights before packing.
 
-**Optional encoder-only check.** Using the tokenizer and sample above, inspect how `manual` encodes a fractional message weight. The copy keeps the training example binary. Ordinary `in_memory` cross-entropy cannot train on these fractional weights. A successful encoding or token count only verifies data processing.
+**Optional encoder-only check.** Using the tokenizer and sample above, inspect how `manual` encodes a fractional message weight. The copy keeps the training example binary. Ordinary `full_preload` cross-entropy cannot train on these fractional weights. A successful encoding or token count only verifies data processing.
 
 ```python
 from copy import deepcopy

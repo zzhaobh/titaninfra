@@ -2,14 +2,18 @@
 
 Every KernelSpec contains a PyTorch reference used by default and an optional
 Triton, Helion, or torch.compile implementation. get_kernel selects the custom
-implementation only when explicitly enabled, available, and supported by the
-current CUDA capability. This module has no TorchTitan dependency.
+implementation only when explicitly enabled. Unavailable requests fail before
+training. This module has no TorchTitan dependency.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import torch
 
 
 @dataclass(frozen=True)
@@ -18,7 +22,7 @@ class KernelSpec:
 
     pytorch_ref is the always-available oracle and default path. custom_impl is
     optional; None means only the reference exists. rtol/atol define parity
-    tolerances, and min_cuda_capability controls hardware fallback.
+    tolerances, and min_cuda_capability specifies the required hardware.
     """
 
     name: str
@@ -53,39 +57,29 @@ def get_spec(name: str) -> KernelSpec:
     return _REGISTRY[name]
 
 
-def _has_cuda_capability(major: int, minor: int) -> bool:
-    """Return whether the current device meets the required CUDA capability."""
+def _has_cuda_capability(major: int, minor: int, device: torch.device | None = None) -> bool:
+    """Check the worker's assigned device, including before torch.cuda.set_device."""
     import torch
 
-    if not torch.cuda.is_available():
+    if (device is not None and device.type != "cuda") or torch.version.hip is not None or not torch.cuda.is_available():
         return False
-    cap = torch.cuda.get_device_capability()
-    return cap >= (major, minor)
+    return torch.cuda.get_device_capability(device) >= (major, minor)
 
 
-def get_kernel(name: str, enabled: list[str] | None) -> Callable:
-    """Resolve the implementation selected by ModelConfig.kernel_impls.
-
-    Return the reference when the operator is not enabled, no custom
-    implementation exists, or the device is below min_cuda_capability.
-    Otherwise return custom_impl.
-    """
+def get_kernel(name: str, enabled: list[str] | None, *, device: torch.device | None = None) -> Callable:
+    """Resolve the native reference unless the caller explicitly requires a custom kernel."""
     spec = get_spec(name)
     if not enabled or name not in enabled:
         return spec.pytorch_ref
-    if spec.custom_impl is None:
-        import logging
-
-        logging.getLogger(__name__).warning(
-            "kernel '%s' 请求 custom_impl 但未实现，回退 pytorch_ref", name
+    if not callable(spec.custom_impl) or spec.custom_impl is spec.pytorch_ref:
+        raise ValueError(
+            f"model.kernel_impls requested {name!r}, but its custom implementation is unavailable. "
+            "Install its dependencies or remove the name to keep the native implementation."
         )
-        return spec.pytorch_ref
-    if not _has_cuda_capability(*spec.min_cuda_capability):
-        import logging
-
-        logging.getLogger(__name__).warning(
-            "kernel '%s' 请求 custom_impl 但算力 < sm%d%d，回退 pytorch_ref",
-            name, spec.min_cuda_capability[0], spec.min_cuda_capability[1],
+    major, minor = spec.min_cuda_capability
+    if not _has_cuda_capability(major, minor, device):
+        raise ValueError(
+            f"model.kernel_impls requested {name!r}, which requires CUDA capability >= {major}.{minor}. "
+            "Remove the name to keep the native implementation."
         )
-        return spec.pytorch_ref
     return spec.custom_impl

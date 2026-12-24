@@ -15,7 +15,7 @@ from tests.rl.test_trainer_service import (
     _train,
     _write_sidecar,
 )
-from titaninfra.rl.config import LengthPenaltyConfig
+from titaninfra.config import LengthPenaltyConfig
 from titaninfra.rl.services.trainer import TrainerStateError
 
 _POLICY = LengthPenaltyConfig(max_penalty=0.15)

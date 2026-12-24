@@ -11,7 +11,7 @@ from PIL import Image
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 
-from titaninfra.config.data import ResolutionPolicy, StreamConfig
+from titaninfra.config import ResolutionPolicy, StreamConfig
 from titaninfra.data.grain_sources import IndexedSource, RawRow
 from titaninfra.data.packer import PackMode, StreamingPacker
 
@@ -415,10 +415,16 @@ def test_summary(tok):
 
 @pytest.mark.parametrize("strategy", ["no_pack", "sentence_boundary", "hard_truncate"])
 def test_image_strategy(tok, strategy):
-    from titaninfra.config.data import PackStrategy
+    from pydantic import ValidationError
+
+    from titaninfra.config import PackStrategy
 
     config = cfg(data_type="messages", resolution_policy=ResolutionPolicy())
-    config.pack_strategy = PackStrategy(strategy)
+    with pytest.raises(ValidationError, match="full_sample"):
+        config.pack_strategy = PackStrategy(strategy)
+    assert config.pack_strategy == PackStrategy.FULL_SAMPLE
+    # A damaged object reaching the document reader must still fail there.
+    object.__setattr__(config, "pack_strategy", PackStrategy(strategy))
     with pytest.raises(ValueError, match="full_sample"):
         run([RawRow("s", 0, dict(messages=chat()))], tok, config)
 

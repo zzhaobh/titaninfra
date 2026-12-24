@@ -5,11 +5,18 @@ from dataclasses import replace
 from typing import Any, Literal
 
 from examples.rl.kimi_math import make_kimi_math_config
+from titaninfra.config import (
+    ColocatedGPUConfig,
+    DistMuonConfig,
+    Inkling2MTPConfig,
+    LengthPenaltyConfig,
+    MuonAdamWConfig,
+    RLConfig,
+    SyncConfig,
+)
 from titaninfra.data.inkling2_effort import INKLING_EFFORTS, InklingEffortName
 from titaninfra.models.inkling2_loop.training import MINI_CONTEXT_TOKENS, MINI_RESPONSE_TOKENS, layer_lr_overrides
-from titaninfra.rl import Inkling2MTPConfig, RLConfig
-from titaninfra.rl.config import LengthPenaltyConfig, ScheduleMode, SyncConfig
-from titaninfra.rl.services.trainer import serving_preserve_parameter_globs
+from titaninfra.rl.rubrics.math import boxed_math_reward
 
 DEFAULT_REASONING_EFFORT = float(INKLING_EFFORTS["none"])
 LEGACY_REASONING_EFFORT = 0.1
@@ -69,6 +76,10 @@ def build_config(
     ep: int | None = None,
     saturated: bool = False,
     expert_replay: bool = True,
+    max_candidate_groups: int | None = None,
+    dist_muon_compile_ns: bool | None = None,
+    dist_muon_ns_backend: Literal["titaninfra", "torchtitan"] | None = None,
+    muon_lr: float | None = None,
     mtp: Inkling2MTPConfig | None = None,
     max_num_documents: int | None = None,
     deterministic_training: bool = False,
@@ -106,7 +117,15 @@ def build_config(
     to the dataset system message. The optional router multiplier composes
     with the loop multiplier unless router weights are frozen.
     Set `length_penalty` to opt in to training-only reward shaping. Rubric
-    rewards and prompt screening are independent of this option.
+    rewards remain unchanged.
+    For an unfiltered OpenMath comparison use `saturated=True` on both
+    arms. Leave `max_candidate_groups` unset for the fixed 32 prompts.
+    A value of 48 allows one refill of up to 16 more prompts, with the
+    same global batch and request concurrency. Start each arm fresh.
+    Leave `dist_muon_compile_ns` unset for MuonAdamW. To compare full
+    matrices, explicitly choose the NS mode and the base `muon_lr`.
+    DistMuon scales each logical matrix by 0.2 times the square root
+    of its larger dimension. The scheduler and layer rules also apply.
     """
     _check_concise_prompt(concise_system_prompt)
     if type(gpus) is not int or gpus not in (4, 8):
@@ -116,12 +135,19 @@ def build_config(
         raise ValueError("Inkling EP must be 4 or 8 and divide the trainer GPU count")
     if type(saturated) is not bool or (saturated and gpus != 8):
         raise ValueError("The saturated Inkling recipe requires eight GPUs")
+    if max_candidate_groups is not None and not saturated:
+        raise ValueError("max_candidate_groups requires the unfiltered OpenMath stream (saturated=True)")
+    if dist_muon_compile_ns is not None and muon_lr is None:
+        raise ValueError("Mini DistMuon requires an explicit muon_lr for match_rms_adamw scaling")
+    if dist_muon_compile_ns is None and dist_muon_ns_backend is not None:
+        raise ValueError("dist_muon_ns_backend requires an explicit dist_muon_compile_ns choice")
     if type(expert_replay) is not bool:
         raise ValueError("expert_replay must be a boolean")
     prompts = 32 if saturated else gpus // 2
     siblings = 4
     slots = prompts * siblings
-    data = make_kimi_math_config(dump_folder=str(root), ckpt_subdir=f"{root}/checkpoints").model_dump()
+    base = make_kimi_math_config(dump_folder=str(root), ckpt_subdir=f"{root}/checkpoints")
+    data = base.model_dump(exclude={"resources"})
     data["model"].update(
         name="inkling2_loop/Mini",
         ep=ep,
@@ -163,13 +189,7 @@ def build_config(
     data["generator"].pop("max_tokens", None)
     data["generator"].update(max_model_len=window, request_timeout_seconds=None)
     data["environment"].update(timeout_seconds=None)
-    data["generator"].update(
-        stop_token_ids=(200006,),
-        enforce_eager=True,
-        enable_sleep_mode=True,
-        sleep_level=1,
-        sleep_preserve_parameter_names=serving_preserve_parameter_globs("inkling2_loop"),
-    )
+    data["generator"].update(stop_token_ids=(200006,), enforce_eager=True)
     # RLConfig resolves Mini routing geometry and cache isolation.
     # Discard the Kimi recipe's resolved routing settings.
     data["algorithm"].pop("expert_replay", None)
@@ -179,6 +199,8 @@ def build_config(
         data["algorithm"]["expert_replay"] = {"enabled": False}
         data["generator"].update(enable_prefix_caching=False, inkling2_r3_cache_isolation=False)
     data["algorithm"].update(num_loss_chunks=8, group_size=siblings, num_prompts_per_step=prompts)
+    if max_candidate_groups is not None:
+        data["algorithm"]["max_candidate_groups"] = max_candidate_groups
     if length_penalty is not None:
         data["algorithm"]["length_penalty"] = length_penalty
     dataset = "openmath_pool" if saturated else "hard_math"
@@ -187,28 +209,75 @@ def build_config(
         dataset_kwargs={"concise_system_prompt": concise_system_prompt} if concise_system_prompt is not None else {},
         dataset_mode="stream",
     )
-    data["rubric"]["fn"] = "titaninfra.rl.rubrics.math:boxed_math_reward"
-    data["schedule"] = SyncConfig(mode=ScheduleMode.COLOCATED_SLEEP)
-    data["resources"].update(
-        trainer_gpus=gpus,
-        generator_gpus=gpus,
-        colocate_generators=True,
-        colocated_gpu_memory_utilization=0.45,
+    data["rubric"]["fn"] = boxed_math_reward
+    data["schedule"] = SyncConfig()
+    data["resources"] = ColocatedGPUConfig(
+        gpus=gpus,
+        shared_gpu_memory_utilization=0.45,
+        sleep_level=1,
+        sleep_preserve_parameter_names=ColocatedGPUConfig.serving_preserve_parameter_globs("inkling2_loop"),
         device_ids=tuple(map(str, range(gpus))),
+        startup_timeout_seconds=base.resources.startup_timeout_seconds,
         rollout_workers=1 if saturated else prompts,
+        global_rollout_pool=saturated,
         max_concurrent_rollout_groups=prompts,
         max_concurrent_rollouts=64 if saturated else slots,
     )
-    data["train"].update(global_batch_size=slots, optimizer_name="MuonAdamW", muon_lr=1e-4)
-    data["train"]["layer_lr_overrides"] = layer_lr_overrides(
+    adam = base.train.optimizer
+    overrides = layer_lr_overrides(
         "Mini",
         loop_lr_multiplier=loop_lr_multiplier,
         router_lr_multiplier=router_lr_multiplier,
         freeze_router=freeze_router,
     )
+    if dist_muon_compile_ns is None:
+        optimizer = MuonAdamWConfig(
+            lr=adam.lr,
+            beta1=adam.beta1,
+            beta2=adam.beta2,
+            eps=adam.eps,
+            weight_decay=adam.weight_decay,
+            implementation=adam.implementation,
+            state_dtype=adam.state_dtype,
+            layer_lr_overrides=overrides,
+            muon_lr=1e-4 if muon_lr is None else muon_lr,
+            muon_momentum=0.95,
+            muon_nesterov=True,
+            muon_ns_steps=5,
+            muon_weight_decay=0.0,
+            muon_min_ndim_size=4096,
+            muon_scale_factor=1.0,
+            muon_ns_dtype="bf16",
+            muon_gather_mode=False,
+            muon_include_router=False,
+        )
+    else:
+        optimizer = DistMuonConfig(
+            lr=adam.lr,
+            beta1=adam.beta1,
+            beta2=adam.beta2,
+            eps=adam.eps,
+            weight_decay=adam.weight_decay,
+            implementation=adam.implementation,
+            state_dtype=adam.state_dtype,
+            layer_lr_overrides=overrides,
+            muon_lr=1e-4 if muon_lr is None else muon_lr,
+            muon_momentum=0.95,
+            muon_nesterov=True,
+            muon_ns_steps=5,
+            muon_weight_decay=0.0,
+            muon_min_ndim_size=4096,
+            muon_scale_factor=0.2,
+            muon_ns_dtype="bf16",
+            muon_gather_mode=True,
+            muon_include_router=False,
+            dist_muon_compile_ns=dist_muon_compile_ns,
+            dist_muon_ns_backend=dist_muon_ns_backend,
+        )
+        data["train"]["freeze_params"] = ["vision_encoder"]
+    data["train"].update(global_batch_size=slots, optimizer=optimizer)
     data["train"].update(steps=2, ckpt_interval=1, keep_latest_k=2)
     if saturated:
-        data["resources"]["global_rollout_pool"] = True
         data["generator"]["max_num_seqs"] = 8
     data["deterministic_training"] = deterministic_training
     data["deterministic_flex_dynamic"] = deterministic_flex_dynamic
@@ -266,7 +335,7 @@ def build_mtp_config(
     """
     if not isinstance(mtp, Inkling2MTPConfig):
         raise ValueError("build_mtp_config requires an Inkling2MTPConfig")
-    data = build_config(
+    base = build_config(
         root,
         ep=ep,
         saturated=True,
@@ -285,27 +354,29 @@ def build_mtp_config(
         loop_lr_multiplier=loop_lr_multiplier,
         router_lr_multiplier=router_lr_multiplier,
         freeze_router=freeze_router,
-    ).model_dump()
-    data["generator"]["inkling2_dspark"] = rollout_draft
-    data["generator"]["sleep_level"] = sleep_level
+    )
+    retained = base.resources.sleep_preserve_parameter_names
     if sleep_level == 2:
         if rollout_draft != "factory":
             raise ValueError("level-2 sleep requires the factory rollout draft")
-        data["generator"]["sleep_preserve_parameter_names"] = ["visual.*", "draft.*"]
-    data["generator"]["inkling2_single_decode_split"] = single_decode_split
+        retained = ["visual.*", "draft.*"]
+    resources = base.resources.model_copy(
+        update={"sleep_level": sleep_level, "sleep_preserve_parameter_names": retained}
+    )
+    generator = {"inkling2_dspark": rollout_draft, "inkling2_single_decode_split": single_decode_split}
     if dspark_verify_cap is not None:
-        data["generator"]["inkling2_dspark_verify_cap"] = dspark_verify_cap
+        generator["inkling2_dspark_verify_cap"] = dspark_verify_cap
     if inkling2_warm_target_pair_sha256 is not None:
-        data["generator"]["inkling2_warm_target_pair_sha256"] = inkling2_warm_target_pair_sha256
-    return RLConfig.model_validate(data)
+        generator["inkling2_warm_target_pair_sha256"] = inkling2_warm_target_pair_sha256
+    return base.model_copy(update={"resources": resources, "generator": base.generator.model_copy(update=generator)})
 
 
 def openmath_pool(*, concise_system_prompt: str | None = None):
     """Use the full pinned, deduplicated seed-0 pool in source schedule order."""
-    from titaninfra.rl.datasets.openmath import OpenMathDataset
+    from titaninfra.config import OpenMathDatasetConfig
 
     _check_concise_prompt(concise_system_prompt)
-    samples = tuple(OpenMathDataset.Config(seed=0, max_samples=128).build())
+    samples = tuple(OpenMathDatasetConfig(seed=0, max_samples=128).build())
     if len(samples) != 128 or len({sample.sample_id for sample in samples}) != len(samples):
         raise ValueError("Expected 128 distinct pinned OpenMath prompts")
     if concise_system_prompt is None:

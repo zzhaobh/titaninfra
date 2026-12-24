@@ -1,276 +1,226 @@
-"""
-QK-Clip — Per-head Q/K weight clipping for attention logit stability.
+"""MuonAdamW post-step clipping using a per-head weight-norm proxy.
 
-After each optimizer step, checks whether the maximum possible attention logit
-||q_h|| * ||k_h|| / sqrt(d) exceeds threshold τ for any head. If so, scales
-Q and K weights down so the product is bounded by τ.
-
-For MLA (DeepSeek-V3/V4), follows Kimi K2's per-component scaling:
-  - q_nope, k_nope (head-specific): scaled by √γ
-  - q_rope (head-specific): scaled by γ (stronger, since rope contributes additively)
-  - k_rope (shared across heads, lives in wkv_a): untouched
-
-Prevents softmax saturation during Muon training where orthogonalized updates
-can grow Q/K norms unboundedly.
-
-Reference: Kimi K2 Technical Report §3.2 (QK-Clip + MuonClip Algorithm 1).
+The threshold applies to ||Wq||_F * ||Wk||_F / sqrt(width). This does
+not measure attention scores. The Kimi K2 report motivates separate
+scales for the shared and head-specific components of MLA.
 """
 
 import logging
 import math
 import re
+from typing import NamedTuple
 
 import torch
 import torch.nn as nn
+from torch.distributed.tensor import DTensor, Replicate, Shard
 
 logger = logging.getLogger(__name__)
 
-_STANDARD_Q = re.compile(r"layers\.(\d+)\..*?\.wq\.weight$")
-_STANDARD_K = re.compile(r"layers\.(\d+)\..*?\.wk\.weight$")
-_FUSED_QKV = re.compile(r"layers\.(\d+)\..*?\.wqkv\.weight$")
-_MLA_Q = re.compile(r"layers\.(\d+)\..*?\.wq_b\.weight$")
-_MLA_KV = re.compile(r"layers\.(\d+)\..*?\.wkv_b\.weight$")
+
+class _Pair(NamedTuple):
+    q_name: str
+    q: nn.Parameter
+    k_name: str
+    k: nn.Parameter
+    mode: str
+    width: int
+    heads: int
+    kv_heads: int
 
 
-def _find_qk_params(
-    model_parts: list[nn.Module],
-) -> list[tuple[str, nn.Parameter, str, nn.Parameter, str]]:
-    """Find paired Q/K weight parameters across all model parts.
+def _require(ok: bool, reason: str) -> None:
+    if not ok:
+        raise ValueError(
+            f"train.optimizer.muon_qk_clip_tau: {reason}. "
+            "Set train.optimizer.muon_qk_clip_tau=None to disable the hook."
+        )
 
-    Supports three attention styles:
-    - "standard": separate wq/wk (Qwen3, Qwen2.5, Gemma4, GPT-OSS)
-    - "fused": wqkv single param (torchtitan FusedQKV variant)
-    - "mla": wq_b/wkv_b (DeepSeek-V3/V4 Multi-head Latent Attention)
 
-    Returns list of (q_name, q_param, k_name, k_param, mode) tuples.
-    """
-    std_q: dict[str, tuple[str, nn.Parameter]] = {}
-    std_k: dict[str, tuple[str, nn.Parameter]] = {}
-    fused: dict[str, tuple[str, nn.Parameter]] = {}
-    mla_q: dict[str, tuple[str, nn.Parameter]] = {}
-    mla_kv: dict[str, tuple[str, nn.Parameter]] = {}
+def _mla_heads(q_rows, kv_rows, width, *, heads=None, rope=None, value=None):
+    # Older standalone projections expose only the two row counts.
+    choices = [
+        q_rows // (width + r)
+        for r in ((rope,) if rope is not None else (64, 128, 32))
+        if r > 0 and q_rows > 0 and q_rows % (width + r) == 0
+    ]
+    valid = [
+        h
+        for h in choices
+        if (heads is None or h == heads)
+        and kv_rows % h == 0
+        and kv_rows // h > width
+        and (value is None or kv_rows // h == width + value)
+    ]
+    _require(len(valid) == 1, f"ambiguous or invalid MLA rows ({q_rows}, {kv_rows}) for NoPE width {width}")
+    return valid[0]
 
-    for model in model_parts:
-        for name, param in model.named_parameters():
-            m = _STANDARD_Q.search(name)
-            if m:
-                std_q[m.group(1)] = (name, param)
-                continue
-            m = _STANDARD_K.search(name)
-            if m:
-                std_k[m.group(1)] = (name, param)
-                continue
-            m = _FUSED_QKV.search(name)
-            if m:
-                fused[m.group(1)] = (name, param)
-                continue
-            m = _MLA_Q.search(name)
-            if m:
-                mla_q[m.group(1)] = (name, param)
-                continue
-            m = _MLA_KV.search(name)
-            if m:
-                mla_kv[m.group(1)] = (name, param)
-                continue
 
+def _find_qk_params(model_parts: list[nn.Module], head_dim: int = 128) -> list[_Pair]:
+    """Bind to the owning module, even when multiple towers reuse a layer number."""
     pairs = []
-
-    for layer_idx in sorted(std_q.keys(), key=int):
-        if layer_idx in std_k:
-            qn, qp = std_q[layer_idx]
-            kn, kp = std_k[layer_idx]
-            pairs.append((qn, qp, kn, kp, "standard"))
-
-    for layer_idx in sorted(mla_q.keys(), key=int):
-        if layer_idx in mla_kv:
-            qn, qp = mla_q[layer_idx]
-            kn, kp = mla_kv[layer_idx]
-            pairs.append((qn, qp, kn, kp, "mla"))
-
-    for layer_idx in sorted(fused.keys(), key=int):
-        fn, fp = fused[layer_idx]
-        pairs.append((fn, fp, fn, fp, "fused"))
-
+    seen = set()
+    for part in model_parts:
+        for path, module in part.named_modules():
+            if not re.search(r"(?:^|\.)layers\.\d+(?:\.|$)", path):
+                continue
+            if hasattr(module, "wqkv"):
+                q_key = k_key = "wqkv"
+                mode = "fused"
+            elif hasattr(module, "wq") and hasattr(module, "wk"):
+                q_key, k_key, mode = "wq", "wk", "standard"
+            elif hasattr(module, "wkv_b") or hasattr(getattr(module, "inner_attention", None), "wkv_b"):
+                q_key = "wq_b" if hasattr(module, "wq_b") else "wq"
+                if not hasattr(module, q_key):
+                    # The inner MLA module owns only the KV up-projection.
+                    continue
+                k_key = "wkv_b" if hasattr(module, "wkv_b") else "inner_attention.wkv_b"
+                mode = "mla"
+            else:
+                continue
+            q = getattr(module.get_submodule(q_key), "weight", None)
+            k = getattr(module.get_submodule(k_key), "weight", None)
+            _require(isinstance(q, nn.Parameter) and isinstance(k, nn.Parameter), f"missing weights at {path}")
+            if not q.requires_grad and not k.requires_grad:
+                continue
+            # Compiled wrappers can expose both their own and the wrapped module's weights.
+            key = (id(q), id(k))
+            if key in seen:
+                continue
+            seen.add(key)
+            _require(q.requires_grad and k.requires_grad, f"partially frozen Q/K pair at {path}")
+            _require(q.ndim == k.ndim == 2 and min(*q.shape, *k.shape) > 0, f"invalid projection at {path}")
+            for weight in (q, k):
+                if isinstance(weight, DTensor):
+                    _require(
+                        all(type(p) is Replicate or (type(p) is Shard and p.dim in (0, 1)) for p in weight.placements),
+                        f"unsupported Q/K placement {weight.placements} at {path}",
+                    )
+            spec = getattr(module, "config", None)
+            width = getattr(module, "head_dim", getattr(spec, "head_dim", head_dim))
+            heads = getattr(module, "n_heads", getattr(spec, "n_heads", None))
+            kv_heads = getattr(module, "n_kv_heads", getattr(spec, "n_kv_heads", None))
+            if mode == "mla":
+                width = getattr(module, "qk_nope_head_dim", getattr(spec, "qk_nope_head_dim", head_dim))
+            _require(type(width) is int and width > 0, f"invalid head width at {path}")
+            if mode == "mla":
+                heads = kv_heads = _mla_heads(
+                    q.shape[0],
+                    k.shape[0],
+                    width,
+                    heads=heads,
+                    rope=getattr(module, "qk_rope_head_dim", getattr(spec, "qk_rope_head_dim", None)),
+                    value=getattr(module, "v_head_dim", getattr(spec, "v_head_dim", None)),
+                )
+            elif mode == "fused":
+                ratio = getattr(module, "heads_per_kv", None)
+                _require(type(ratio) is int and ratio > 0, f"unknown fused QKV packing at {path}")
+                stride = width * (ratio + 2)
+                _require(q.shape[0] % stride == 0, f"invalid grouped QKV width at {path}")
+                kv_heads = q.shape[0] // stride
+                heads = ratio * kv_heads
+            else:
+                if heads is None:
+                    heads = q.shape[0] // width
+                if kv_heads is None:
+                    kv_heads = k.shape[0] // width
+                _require(
+                    heads > 0
+                    and kv_heads > 0
+                    and heads % kv_heads == 0
+                    and k.shape[0] == kv_heads * width
+                    and q.shape[0] in (heads * width, 2 * heads * width),
+                    f"invalid Q/K rows or head grouping at {path}",
+                )
+                if q.shape[0] == 2 * heads * width:
+                    mode = "gated"
+                elif getattr(module, "wv", True) is None:
+                    mode = "shared_kv"
+            pairs.append(_Pair(f"{path}.{q_key}.weight", q, f"{path}.{k_key}.weight", k, mode, width, heads, kv_heads))
     return pairs
 
 
-def _mla_clip_heads(
-    q_data: torch.Tensor,
-    k_data: torch.Tensor,
-    head_dim: int,
-    tau: float,
-) -> int:
-    """Apply per-component QK-Clip for MLA following Kimi K2's algorithm.
+def _row_norms(weight):
+    dtype = torch.float32 if weight.dtype in (torch.float16, torch.bfloat16) else weight.dtype
+    norms = torch.linalg.vector_norm(weight, dim=1, dtype=dtype)
+    # Only one scalar per row crosses the mesh. A storage shard may split a head.
+    return norms.full_tensor() if isinstance(norms, DTensor) else norms
 
-    MLA structure:
-      wq_b: [n_heads * (nope_dim + rope_dim), q_lora_rank]
-      wkv_b: [n_heads * (nope_dim + v_dim), kv_lora_rank]
 
-    Per Kimi K2 Algorithm 1:
-      γ_h = min(1, τ / S_max^h)
-      q_nope_h ← √γ_h · q_nope_h
-      k_nope_h ← √γ_h · k_nope_h
-      q_rope_h ← γ_h · q_rope_h
-      k_rope (shared, in wkv_a) ← unchanged
+def _scale_rows(weight, scales):
+    scales = scales.reshape(-1, 1).to(weight.dtype)
+    if isinstance(weight, DTensor):
+        mesh = weight.device_mesh
+        placements = tuple(p if type(p) is Shard and p.dim == 0 else Replicate() for p in weight.placements)
+        replicated = DTensor.from_local(scales, mesh, (Replicate(),) * mesh.ndim, run_check=False)
+        scales = replicated.redistribute(placements=placements).to_local()
+        weight = weight.to_local()
+    weight.mul_(scales)
 
-    We approximate S_max^h with the weight-norm upper bound:
-      S_max^h ≈ ‖q_nope_h‖ · ‖k_nope_h‖ / √d_nope
 
-    This is conservative (overestimates logit), so we clip slightly more than
-    runtime-triggered clipping would. Safe for stability.
+def _scales(gamma, width, stride, *, rotary=False):
+    primary = gamma[:, None].expand(-1, width)
+    if width == stride:
+        return primary
+    rest = gamma.square() if rotary else torch.ones_like(gamma)
+    return torch.cat((primary, rest[:, None].expand(-1, stride - width)), dim=1)
 
-    Returns number of heads clipped.
-    """
-    q_out = q_data.shape[0]
-    k_out = k_data.shape[0]
 
-    # Infer per-head structure by trying common rope_dim values
-    for rope_dim in (64, 128, 32):
-        q_per_head = head_dim + rope_dim
-        if q_out % q_per_head != 0:
-            continue
-        n_heads = q_out // q_per_head
-        if k_out % n_heads != 0:
-            continue
-        k_per_head = k_out // n_heads
-        if k_per_head < head_dim:
-            continue
-
-        lora_rank_q = q_data.shape[1]
-        lora_rank_k = k_data.shape[1]
-
-        # Reshape to [n_heads, per_head_dim, lora_rank]
-        q_reshaped = q_data.view(n_heads, q_per_head, lora_rank_q)
-        k_reshaped = k_data.view(n_heads, k_per_head, lora_rank_k)
-
-        # Slice views: nope = [:head_dim], rope = [head_dim:]
-        q_nope = q_reshaped[:, :head_dim, :]  # [n_heads, nope_dim, lora_rank_q]
-        q_rope = q_reshaped[:, head_dim:, :]  # [n_heads, rope_dim, lora_rank_q]
-        k_nope = k_reshaped[:, :head_dim, :]  # [n_heads, nope_dim, lora_rank_k]
-        # k_rope is shared (in wkv_a), not in wkv_b — don't touch
-
-        # Compute per-head nope norm product as S_max proxy
-        sqrt_d = math.sqrt(head_dim)
-        q_norms = q_nope.flatten(1).norm(dim=1)  # [n_heads]
-        k_norms = k_nope.flatten(1).norm(dim=1)  # [n_heads]
-        s_max = q_norms * k_norms / sqrt_d       # [n_heads]
-
-        # Per-head γ_h = min(1, τ / S_max^h)
-        gamma = torch.clamp(tau / (s_max + 1e-12), max=1.0)  # [n_heads]
-        exceed_mask = gamma < 1.0
-
-        if not exceed_mask.any():
-            return 0
-
-        # Apply Kimi K2 scaling:
-        #   q_nope, k_nope ← √γ · (nope)
-        #   q_rope ← γ · (rope)
-        sqrt_gamma = torch.sqrt(gamma).view(-1, 1, 1)
-        gamma_full = gamma.view(-1, 1, 1)
-
-        q_nope.mul_(sqrt_gamma)
-        k_nope.mul_(sqrt_gamma)
-        q_rope.mul_(gamma_full)
-
-        return int(exceed_mask.sum().item())
-
-    logger.warning(
-        f"QK-Clip MLA: cannot infer head structure from wq_b={list(q_data.shape)}, "
-        f"wkv_b={list(k_data.shape)}, head_dim={head_dim}. Skipping."
-    )
-    return 0
+def _clip_pair(pair: _Pair, tau: float) -> torch.Tensor:
+    """Scale the weights in place and return the pre-clip scores."""
+    _, q, _, k, mode, width, heads, groups = pair
+    ratio = heads // groups
+    if mode == "fused":
+        # TorchTitan stores [KV group, queries..., key, value, head width].
+        rows = _row_norms(q).view(groups, ratio + 2, width)
+        q_norm = rows[:, :ratio].norm(dim=-1).reshape(-1)
+        k_norm = rows[:, ratio].norm(dim=-1)
+    else:
+        q_norm = _row_norms(q).view(heads, -1)[:, :width].norm(dim=-1)
+        k_norm = _row_norms(k).view(groups, -1)[:, :width].norm(dim=-1)
+    scores = q_norm * k_norm.repeat_interleave(ratio) / math.sqrt(width)
+    gamma = tau / scores.clamp_min(tau)
+    # With shared keys apply the full scale to Q. V and gate rows stay unchanged.
+    symmetric = ratio == 1 and mode != "shared_kv"
+    q_scale = gamma.sqrt() if symmetric else gamma
+    if mode == "fused":
+        keys = q_scale if symmetric else torch.ones_like(k_norm)
+        scales = torch.cat((q_scale.view(groups, ratio), keys[:, None], torch.ones_like(keys[:, None])), dim=1)
+        _scale_rows(q, scales.unsqueeze(-1).expand(-1, -1, width))
+    else:
+        _scale_rows(q, _scales(q_scale, width, q.shape[0] // heads, rotary=mode == "mla"))
+        if symmetric:
+            _scale_rows(k, _scales(q_scale, width, k.shape[0] // groups))
+    return scores
 
 
 @torch.no_grad()
-def _qk_clip_step(
-    qk_pairs: list[tuple[str, nn.Parameter, str, nn.Parameter, str]],
-    tau: float,
-    head_dim: int,
-) -> int:
-    """Clip Q/K weights per head where max attention logit exceeds tau.
+def _mla_clip_heads(q_data, k_data, head_dim, tau):
+    heads = _mla_heads(q_data.shape[0], k_data.shape[0], head_dim)
+    pair = _Pair("wq_b", q_data, "wkv_b", k_data, "mla", head_dim, heads, heads)
+    return _qk_clip_step([pair], tau, head_dim)
 
-    Handles three modes:
-    - "standard": separate Q/K, symmetric √γ scaling on both
-    - "fused": single wqkv, symmetric √γ scaling on Q and K slices
-    - "mla": per-component asymmetric scaling (Kimi K2 Algorithm 1)
 
-    Returns number of heads clipped.
-    """
-    sqrt_d = math.sqrt(head_dim)
-    clipped = 0
+@torch.no_grad()
+def _qk_clip_step(qk_pairs: list[_Pair], tau: float, head_dim: int, *, collect_metrics: bool = True) -> int | None:
+    """Always clip every local pair. Only scalar reporting requires a host read."""
+    counts = [] if collect_metrics else None
+    for pair in qk_pairs:
+        scores = _clip_pair(pair, tau)
+        if counts is not None:
+            counts.append((scores > tau).sum())
+    if counts is None:
+        return None
+    return int(torch.stack(counts).sum().item()) if counts else 0
 
-    for _, q_param, _, k_param, mode in qk_pairs:
-        q_data = q_param.data
-        k_data = k_param.data
 
-        if mode == "mla":
-            clipped += _mla_clip_heads(q_data, k_data, head_dim, tau)
-            continue
-
-        if mode == "standard":
-            n_q_heads = q_data.shape[0] // head_dim
-            n_k_heads = k_data.shape[0] // head_dim
-            q_heads = q_data.view(n_q_heads, head_dim, -1)
-            k_heads = k_data.view(n_k_heads, head_dim, -1)
-
-        elif mode == "fused":
-            total_out = q_data.shape[0]
-            if total_out % (3 * head_dim) == 0:
-                n_heads = total_out // (3 * head_dim)
-                q_dim = n_heads * head_dim
-                k_dim = n_heads * head_dim
-            else:
-                found = False
-                for ratio in (8, 4, 2, 1):
-                    denom = head_dim * (1 + 2.0 / ratio)
-                    if total_out % int(denom) == 0:
-                        n_q = total_out // int(denom)
-                        q_dim = n_q * head_dim
-                        k_dim = (n_q // ratio) * head_dim
-                        found = True
-                        break
-                if not found:
-                    continue
-
-            q_slice = q_data[:q_dim]
-            k_slice = q_data[q_dim : q_dim + k_dim]
-            n_q_heads = q_dim // head_dim
-            n_k_heads = k_dim // head_dim
-            q_heads = q_slice.view(n_q_heads, head_dim, -1)
-            k_heads = k_slice.view(n_k_heads, head_dim, -1)
-        else:
-            continue
-
-        q_norms = q_heads.flatten(1).norm(dim=1)
-        k_norms = k_heads.flatten(1).norm(dim=1)
-
-        # For GQA, expand K norms to match Q heads
-        if len(q_norms) != len(k_norms) and len(k_norms) > 0:
-            repeat_factor = len(q_norms) // len(k_norms)
-            k_norms_expanded = k_norms.repeat_interleave(repeat_factor)
-        else:
-            k_norms_expanded = k_norms
-
-        max_logits = q_norms * k_norms_expanded / sqrt_d
-        exceed_mask = max_logits > tau
-
-        if not exceed_mask.any():
-            continue
-
-        scale = tau * sqrt_d / (q_norms * k_norms_expanded + 1e-12)
-        scale = torch.where(exceed_mask, torch.sqrt(scale), torch.ones_like(scale))
-
-        q_scale = scale.view(-1, 1, 1)
-        q_heads.mul_(q_scale)
-
-        if mode == "standard" and len(q_norms) == len(k_norms):
-            k_heads.mul_(q_scale[:len(k_norms)])
-        elif mode == "fused" and n_q_heads == n_k_heads:
-            k_heads.mul_(q_scale)
-
-        clipped += exceed_mask.sum().item()
-
-    return clipped
+def _local_pairs(optimizer, model_parts, tau, head_dim):
+    _require(math.isfinite(tau) and tau > 0, "expected a finite positive threshold")
+    _require(not hasattr(optimizer, "_qk_clip_state"), "QK-Clip hook already registered")
+    pairs = _find_qk_params(model_parts, head_dim)
+    owned = {id(p) for group in optimizer.param_groups for p in group["params"]}
+    for pair in pairs:
+        _require(id(pair.q) in owned and id(pair.k) in owned, f"optimizer does not own {pair.q_name} and {pair.k_name}")
+    return pairs
 
 
 def register_qk_clip_hook(
@@ -278,32 +228,50 @@ def register_qk_clip_hook(
     model_parts: list[nn.Module],
     tau: float,
     head_dim: int,
+    *,
+    parallelism_context=None,
+    collect_metrics: bool = True,
+    report_to_plugin: bool = True,
 ) -> None:
-    """Register a post-step hook on the optimizer for QK-Clip.
+    """Validate the whole pipeline once, then clip only the projections owned by this rank."""
+    if parallelism_context is not None and parallelism_context.pp_enabled:
+        import torch.distributed as dist
 
-    Args:
-        optimizer: OptimizersContainer (has register_step_post_hook)
-        model_parts: List of model modules to scan for Q/K params
-        tau: Clipping threshold for max attention logit
-        head_dim: Attention head dimension (e.g. 128 for Qwen3-30B-A3B)
-    """
-    qk_pairs = _find_qk_params(model_parts)
-    if not qk_pairs:
-        logger.warning("QK-Clip: No Q/K parameter pairs found, hook not registered")
-        return
-
-    modes = set(m for *_, m in qk_pairs)
-    state = {"step": 0, "n_clipped": 0}
+        mesh = parallelism_context.get_mesh("pp")
+        # Norm/head-only stages are legal. Reach consensus even if one stage
+        # rejects its layout so peers don't start training with partial hooks.
+        error = None
+        try:
+            pairs = _local_pairs(optimizer, model_parts, tau, head_dim)
+        except Exception as exc:
+            pairs, error = [], exc
+        vote = torch.tensor([len(pairs), int(error is not None)], device=mesh.device_type)
+        dist.all_reduce(vote, group=mesh.get_group())
+        count, failures = vote.tolist()
+        if error is not None:
+            raise error
+        _require(not failures, "another pipeline stage rejected Q/K clipping")
+        _require(count > 0, "no supported trainable Q/K pairs found in the pipeline")
+        if not pairs:
+            return
+    else:
+        pairs = _local_pairs(optimizer, model_parts, tau, head_dim)
+        _require(bool(pairs), "no supported trainable Q/K pairs found")
+    # The attribute also guards against double registration when reporting is disabled.
+    state = {"step": 0, "n_clipped": 0} if collect_metrics else None
 
     def _clip_hook(optimizer, args, kwargs):
+        # RL has no scalar consumer for QK counts. Its only reader is the periodic log below.
+        log_due = state is not None and (state["step"] + 1) % 100 == 0 and logger.isEnabledFor(logging.INFO)
+        count = state is not None and (state.pop("requested", report_to_plugin) or log_due)
+        n_clipped = _qk_clip_step(pairs, tau, head_dim, collect_metrics=count)
+        if state is None:
+            return
         state["step"] += 1
-        state["n_clipped"] = _qk_clip_step(qk_pairs, tau, head_dim)
-        if state["n_clipped"] > 0 and state["step"] % 100 == 0:
-            logger.info(f"QK-Clip step {state['step']}: clipped {state['n_clipped']} heads (tau={tau})")
+        state["n_clipped"] = n_clipped
+        if log_due and n_clipped:
+            logger.info("QK-Clip step %d: clipped %d heads (tau=%s)", state["step"], n_clipped, tau)
 
     optimizer.register_step_post_hook(_clip_hook)
     optimizer._qk_clip_state = state
-    logger.info(
-        f"QK-Clip hook registered: {len(qk_pairs)} Q/K pairs, "
-        f"modes={modes}, tau={tau}, head_dim={head_dim}"
-    )
+    logger.info("QK-Clip hook registered for %d Q/K pairs (tau=%s)", len(pairs), tau)

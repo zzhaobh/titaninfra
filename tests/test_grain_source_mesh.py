@@ -63,15 +63,16 @@ def test_source_mesh_rejects_mismatch_and_invalid_topology():
 
 
 def test_mini_dist_muon_keeps_legacy_header_and_binds_native_reference():
+    from tests.test_preflight_mini_grain import _dist_muon_config
     from titaninfra.checkpointing.grain import _mini_dist_muon_recipe
 
     mesh = {"dp_replicate": 1, "dp_shard": 8, "ep": 8}
-    train = SimpleNamespace(dist_muon_compile_ns=False, muon_ns_dtype="bf16")
+    _, train = _dist_muon_config(1, 8)
     old = _mini_dist_muon_recipe(train, mesh)
     assert "ns_backend" not in old
-    train.dist_muon_ns_backend = "titaninfra"
+    train.optimizer.dist_muon_ns_backend = "titaninfra"
     assert _mini_dist_muon_recipe(train, mesh) == old
-    train.dist_muon_ns_backend = "torchtitan"
+    train.optimizer.dist_muon_ns_backend = "torchtitan"
     native = _mini_dist_muon_recipe(train, mesh)
     assert native == {**old, "ns_backend": "torchtitan"}
     info = {"dp": 8, "source_mesh": mesh, "schedule": {"mini_dist_muon": native}}
@@ -108,6 +109,14 @@ def test_mini_dist_muon_binds_mesh_and_rejects_cross_topology_headers():
 def test_header_rejects_malformed_optimizer_schedule(schedule):
     with pytest.raises(ValueError, match="inconsistent Grain FULL"):
         _validate_source_mesh({"dp": 8, "schedule": schedule})
+
+
+def test_legacy_mini_ep4_still_requires_eight_training_ranks():
+    info = {"dp": 8, "schedule": {"mini_dist_muon": {"layout": "mini-hsdp2x4-ep4-full-matrix-v1"}}}
+    assert _validate_source_mesh(info) is None
+    for changed in (dict(dp=16), dict(world_size=16)):
+        with pytest.raises(ValueError, match="inconsistent Grain FULL"):
+            _validate_source_mesh({**info, **changed})
 
 
 def test_header_source_mesh_is_optional_for_legacy_and_valid_for_new_seals():
@@ -149,3 +158,15 @@ def test_header_accepts_matching_source_mesh_and_expert_parallelism():
     schedule = {"expert_parallel_degree": 8}
     assert _validate_source_mesh({"dp": 8, "source_mesh": mesh, "schedule": schedule}) == mesh
     assert _validate_source_mesh({"dp": 8, "schedule": schedule}) is None
+
+
+def test_grain_v1_schedule_keeps_its_positional_checkpoint_identity():
+    from tests.grain_train_support import recipe
+    from titaninfra.checkpointing.grain import _schedule_recipe
+
+    train = recipe(
+        optimizer={"lr": 2e-5, "beta1": 0.87, "beta2": 0.98, "eps": 1e-7, "weight_decay": 0.04, "state_dtype": "bf16"},
+        scheduler={"name": "linear", "min_lr_ratio": 0.25},
+        max_grad_norm=0.75,
+    )
+    assert _schedule_recipe(train) == [2e-5, "linear", 0.25, 0.87, 0.98, 1e-7, 0.04, 0.75, "bf16"]

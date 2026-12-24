@@ -1,47 +1,47 @@
 """Exercise the tutorial through public entry points without launching workers."""
 
-import re
 import runpy
 from pathlib import Path
 
 import pytest
 
 from tests.grain_train_support import recipe
-from titaninfra import StreamConfig, TrainConfig, Trainer
+from titaninfra import Trainer
+from titaninfra.config import StreamConfig, TrainConfig
 from titaninfra.config.data import validate_scheduling_combination
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "docs" / "assets" / "kimi_vl"
 
 
-@pytest.mark.parametrize("spelling", ["in_memory", "torchtitan"])
-def test_loader_name_and_recipe_round_trip(spelling):
-    config = recipe(data_backend=spelling, steps=2)
-    assert config.data_backend == "in_memory"
-    assert config.model_dump()["data_backend"] == "in_memory"
+@pytest.mark.parametrize("loading", ["streaming", "full_preload"])
+def test_loader_name_and_recipe_round_trip(loading):
+    config = recipe(data_loading=loading, steps=2)
+    assert config.data_loading == loading
+    assert config.model_dump()["data_loading"] == loading
     assert TrainConfig.model_validate_json(config.model_dump_json()) == config
-    assert recipe(steps=2).model_copy(update={"data_backend": spelling}) == config
-    with pytest.raises(ValueError, match="data_backend"):
-        config.model_copy(update={"data_backend": "torch"})
+    assert recipe(steps=2).model_copy(update={"data_loading": loading}) == config
+    with pytest.raises(ValueError, match="data_loading"):
+        config.model_copy(update={"data_loading": "torch"})
 
 
 def test_unknown_optimizer_does_not_fall_back_to_adamw():
-    with pytest.raises(ValueError, match="optimizer_name"):
-        recipe(data_backend="in_memory", optimizer_name="Adam")
-    with pytest.raises(ValueError, match="optimizer_name"):
-        recipe(data_backend="in_memory").model_copy(update={"optimizer_name": "Adam"})
+    with pytest.raises(ValueError, match="optimizer"):
+        recipe(data_loading="full_preload", optimizer={"name": "Adam"})
+    with pytest.raises(ValueError, match="optimizer"):
+        recipe(data_loading="full_preload").model_copy(update={"optimizer": {"name": "Adam"}})
 
 
-def test_in_memory_choose_does_not_silently_run_default_steps():
+def test_full_preload_choose_does_not_silently_run_default_steps():
     stream = StreamConfig(local="train", family="kimi_vl", tokenizer_name="kimi_vl", choose=4)
     validate_scheduling_combination([stream], recipe())
     with pytest.raises(ValueError, match="explicit steps"):
-        validate_scheduling_combination([stream], recipe(data_backend="in_memory"))
-    validate_scheduling_combination([stream], recipe(data_backend="in_memory", steps=2))
+        validate_scheduling_combination([stream], recipe(data_loading="full_preload"))
+    validate_scheduling_combination([stream], recipe(data_loading="full_preload", steps=2))
 
 
 def test_default_grain_reports_kimi_loader_before_launch():
     scope = runpy.run_path(str(SCRIPTS / "train_pretrain.py"))
-    with pytest.raises(ValueError, match="data_backend='in_memory'"):
+    with pytest.raises(ValueError, match="data_loading='full_preload'"):
         Trainer(model=scope["model"], train=recipe(steps=2), streams=scope["streams"])
 
 
@@ -73,26 +73,43 @@ def test_tutorial_builds_trainer_configuration(monkeypatch, tmp_path, stage, row
     identity = resolve_lifecycle(train, inferred_task=stage)
     monkeypatch.setenv("TITANINFRA_RUN_IDENTITY", identity.to_json())
     monkeypatch.setenv("WORLD_SIZE", "4")
-    assert train.data_backend == "in_memory"
+    assert train.data_loading == "full_preload"
+    assert not train.uses_grain and not train.receives_rollouts and train.num_workers == 0
     if stage == "sft":
+        from torch import nn
+
+        from titaninfra.optimizers.resume import OptimizersContainer
+
         groups = _layer_lr_adamw_groups(train, _adamw_shared_kwargs(train))
         assert [group.lr for group in groups] == pytest.approx([5e-6, 1e-6], rel=1e-12, abs=0)
-        assert re.fullmatch(groups[0].pattern, "layers.3.attention.wq.weight")
-        assert not re.fullmatch(groups[0].pattern, "layers.30.attention.wq.weight")
-        assert not re.fullmatch(groups[0].pattern, "vision_encoder.layers.0.weight")
-        assert re.fullmatch(groups[1].pattern, "tok_embeddings.weight")
+        # Exercise the pinned optimizer's first-match search on actual parameter names.
+        model = nn.Module()
+        model.layers = nn.ModuleDict({str(i): nn.Linear(1, 1, bias=False) for i in (0, 3, 4, 30)})
+        model.vision_encoder = nn.Module()
+        model.vision_encoder.layers = nn.ModuleList([nn.Linear(1, 1, bias=False)])
+        model.tok_embeddings = nn.Embedding(2, 1)
+        claimed = set()
+        assigned = [OptimizersContainer._build_param_group(model, group, claimed) for group in groups]
+        assert assigned[0]["param_names"] == ["layers.0.weight", "layers.3.weight"]
+        assert assigned[1]["param_names"] == ["tok_embeddings.weight"]
+        assert set(dict(model.named_parameters())) - claimed == {
+            "layers.4.weight",
+            "layers.30.weight",
+            "vision_encoder.layers.0.weight",
+        }
     with pytest.raises(ConfigReady):
         Trainer(model=scope["model"], train=train, streams=scope["streams"])
 
 
 @pytest.mark.parametrize("stage", ["grpo", "ppo"])
 def test_rl_inputs_use_the_environment(stage):
-    from titaninfra.rl import RLConfig
+    from titaninfra.config import RLConfig
 
     scope = runpy.run_path(str(SCRIPTS / f"train_{stage}.py"))
-    assert "data_backend" not in scope["train"].model_fields_set
+    assert "data_loading" not in scope["train"].model_fields_set
     config = scope["config"]
-    assert config.train.data_backend == "in_memory"
+    assert config.train.receives_rollouts and not config.train.uses_grain
+    assert config.train.num_workers == 0
     assert config.environment.dataset
     if stage == "grpo":
         assert config.environment.rollout_fn == "examples.rl.math_env:rollout"
@@ -101,14 +118,14 @@ def test_rl_inputs_use_the_environment(stage):
         assert config.environment.rollout_fn is None
     assert config.resources.trainer_gpus == config.model.dp_shard == config.model.ep == 2
     raw = config.model_dump()
+    assert "data_loading" not in raw["train"]
+    assert RLConfig.model_validate(raw).train.receives_rollouts
     raw["train"]["data_backend"] = "torchtitan"
-    assert RLConfig.model_validate(raw).train.data_backend == "in_memory"
-    raw["train"]["data_backend"] = "typo"
     with pytest.raises(ValueError, match="data_backend"):
         RLConfig.model_validate(raw)
 
 
-def test_in_memory_rejects_unapplied_loss_weights(monkeypatch):
+def test_full_preload_rejects_unapplied_loss_weights(monkeypatch):
     from types import SimpleNamespace
 
     from titaninfra.data import token_dataloader as loader

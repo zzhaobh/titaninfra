@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from examples.rl.inkling2_mini_grpo import build_config
-from titaninfra.rl import RLConfig
+from titaninfra.config import RLConfig
 from titaninfra.rl.expert_replay.container import RoutedExpertsReplayInput
 from titaninfra.rl.services.packed_trim import trim_rank_column
 from titaninfra.rl.services.supervision import MessageMicrobatch
@@ -162,14 +162,16 @@ def _assert_alignment_budget(original, *, width, response, ep):
     for invalid in (False, True, "128", 0, -1, 3, 4, 384, width * 2):
         with pytest.raises(ValueError, match="packed_trim_alignment"):
             RLConfig(**config, packed_trim_alignment=invalid)
-    # The model gate precedes the more general packing checks.
-    with pytest.raises(ValueError, match="inkling2_loop requires tp=cp=pp=1 and standard EP"):
-        RLConfig.model_validate(
-            {**config, "model": {**config["model"], "ep_backend": "deepep"}, "packed_trim_alignment": 128}
-        )
+    # DeepEP uses the full training width as its group stride even for shorter rows.
+    deep = selected.model_copy(update={"model": {"ep_backend": "deepep"}})
+    assert RLConfig.model_validate_json(deep.model_dump_json()) == deep
+    assert deep.packed_trim_alignment == 128 and deep.train.seq_len == width
+    assert deep.model.ep_backend == "deepep" and deep.algorithm.expert_replay.enabled
+    with pytest.raises(ValueError, match="packed_trim_alignment.*QK-Clip"):
+        deep.model_copy(update={"train": {"optimizer": {"muon_qk_clip_tau": 30.0}}})
     for section, overrides in (
         ("train", {"local_batch_size": 2}),
-        ("train", {"muon_qk_clip_tau": 30.0}),
+        ("train", {"optimizer": {**config["train"]["optimizer"], "muon_qk_clip_tau": 30.0}}),
         ("algorithm", {"loss_reduction": "sequence_mean"}),
         ("algorithm", {"tis": {}}),
     ):

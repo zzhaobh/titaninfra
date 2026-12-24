@@ -1,6 +1,6 @@
 """Qwen2.5 model configuration and registration.
 
-model_registry returns Qwen2_5Model.Config for debugmodel and 7B-Instruct."""
+model_registry selects the attention implementation when constructing each block."""
 
 import dataclasses
 from collections.abc import Callable
@@ -224,27 +224,30 @@ def _make_dense_model(
 # ========================================
 
 qwen2_5_configs = {
-    "debugmodel": lambda parallelism=None: _make_dense_model(
+    "debugmodel": lambda parallelism=None, attn_backend="flex": _make_dense_model(
         vocab_size=151936, dim=256, n_layers=8, n_heads=16, n_kv_heads=8,
         head_dim=128, hidden_dim=3072, max_seq_len=4096,
+        attn_backend=attn_backend,
         parallelism=parallelism,
     ),
 
-    "32B-Instruct": lambda parallelism=None: _make_dense_model(
+    "32B-Instruct": lambda parallelism=None, attn_backend="flex": _make_dense_model(
         vocab_size=152064, dim=5120, n_layers=64, n_heads=40, n_kv_heads=8,
         head_dim=128, hidden_dim=27648, max_seq_len=32768, theta=1000000.0,
+        attn_backend=attn_backend,
         parallelism=parallelism,
     ),
 
-    "7B-Instruct": lambda parallelism=None: _make_dense_model(
+    "7B-Instruct": lambda parallelism=None, attn_backend="flex": _make_dense_model(
         vocab_size=152064, dim=3584, n_layers=28, n_heads=28, n_kv_heads=4,
         head_dim=128, hidden_dim=18944, max_seq_len=32768, theta=1000000.0,
+        attn_backend=attn_backend,
         parallelism=parallelism,
     ),
 }
 
 
-def model_registry(flavor: str, parallelism=None) -> Qwen2_5Model.Config:
+def model_registry(flavor: str, parallelism=None, *, attn_backend: str = "flex") -> Qwen2_5Model.Config:
     """
     Return a Qwen2_5Model.Config for the requested flavor.
 
@@ -252,4 +255,4 @@ def model_registry(flavor: str, parallelism=None) -> Qwen2_5Model.Config:
     from enable_sequence_parallel. Root and per-layer declarations use that
     value rather than a hardcoded False.
     """
-    return qwen2_5_configs[flavor](parallelism=parallelism)
+    return qwen2_5_configs[flavor](parallelism=parallelism, attn_backend=attn_backend)

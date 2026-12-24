@@ -32,8 +32,7 @@ def image_options(family, budget, prompt_limit):
         raise ValueError("image budgeting requires an Inkling-2 image budget and a prompt limit")
     if type(prompt_limit) is not int or prompt_limit < 1:
         raise ValueError("image_prompt_tokens must be a positive integer after reserving the response")
-    from titaninfra.data.multimodal.image_budget import ImageBudgetConfig
-    from titaninfra.data.multimodal.inkling2_image_budget import Inkling2ImageBudgetConfig
+    from titaninfra.config import ImageBudgetConfig, Inkling2ImageBudgetConfig
 
     if isinstance(budget, ImageBudgetConfig):
         budget = budget.model_dump()

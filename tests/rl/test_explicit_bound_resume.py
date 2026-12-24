@@ -311,6 +311,90 @@ def test_explicit_step_restores_its_own_logging_lineage(tmp_path):
     assert train.logging.run_id == "step-2"
 
 
+@pytest.mark.parametrize("mode", ["explicit", "logs-only", "automatic"])
+@pytest.mark.parametrize("binding", ["mtp", "mini-dist-muon"])
+def test_driver_uses_the_bound_checkpoint_for_run_identity(tmp_path, monkeypatch, binding, mode):
+    from examples.rl.inkling2_mini_grpo import build_config
+    from titaninfra.config import Inkling2MTPConfig
+    from titaninfra.monitoring import output
+    from titaninfra.rl.trainer import RLTrainer
+
+    source = tmp_path / "source"
+    for step in (2, 10):
+        path = _commit(source, step) / integrity.SIDECAR_NAME
+        state = json.loads(path.read_text())
+        state.pop("task_pair_digest")
+        state["logging_lineage"]["wandb_run_id"] = f"wandb-{step}"
+        path.write_text(json.dumps(state))
+
+    options = (
+        {"mtp": Inkling2MTPConfig(raw_model_path=str(tmp_path))}
+        if binding == "mtp"
+        else {"dist_muon_compile_ns": False, "muon_lr": 5e-6}
+    )
+    recipe = build_config(tmp_path, saturated=True, **options)
+    automatic = mode == "automatic"
+    recipe = recipe.model_copy(update={
+        "train": {
+            "ckpt_subdir": str(source if automatic else tmp_path / "destination"),
+            "resume_from": None if automatic else str(source / "step-2"),
+            "logging": {"save_weights": mode != "logs-only"},
+        },
+        "resources": {"checkpoint_hash_workers": 6},
+    })
+    assert recipe.task_pair is None and recipe.resources.checkpoint_hash_workers == 6
+
+    class BeforeOutput(Exception):
+        pass
+
+    def inspect_identity(train, *args, **kwargs):
+        expected = 10 if automatic else 2
+        assert train.logging.run_id == f"step-{expected}"
+        assert train.wandb_run_id == f"wandb-{expected}"
+        raise BeforeOutput
+
+    monkeypatch.setattr(output, "RunOutput", inspect_identity)
+    with pytest.raises(BeforeOutput):
+        RLTrainer(recipe, runtime_factory=lambda *_: pytest.fail("unexpected startup")).run()
+
+
+def test_plain_mini_has_no_bound_checkpoint_hash_budget(tmp_path):
+    from examples.rl.inkling2_mini_grpo import build_config
+
+    recipe = build_config(tmp_path, saturated=True)
+    with pytest.raises(ValueError, match="checkpoint_hash_workers"):
+        recipe.model_copy(update={"resources": {"checkpoint_hash_workers": 6}})
+
+
+def test_explicit_step_rejects_selected_cursor_before_copy(tmp_path):
+    source = _commit(tmp_path / "source", 2)
+    path = source / integrity.SIDECAR_NAME
+    state = json.loads(path.read_text())
+    state["prompt_filter"] = {"selected_ids": ["first", "fourth"]}
+    path.write_text(json.dumps(state))
+    destination = tmp_path / "destination"
+    with pytest.raises(CheckpointIntegrityError, match="prompt_filter"):
+        _bound_checkpoint_step(_config(destination, source), _DIGEST)
+    assert not (destination / "step-2").exists()
+
+
+@pytest.mark.parametrize("with_lineage", [True, False])
+def test_legacy_selection_rejected_before_restoring_logging_identity(tmp_path, with_lineage):
+    from titaninfra.rl.lineage import restore_logging_lineage
+
+    requested = _commit(tmp_path, 2)
+    path = requested / integrity.SIDECAR_NAME
+    state = json.loads(path.read_text())
+    if not with_lineage:
+        del state["logging_lineage"]
+    state["prompt_filter"] = {"selected_ids": ["first", "fourth"]}
+    path.write_text(json.dumps(state))
+    train = _config(tmp_path / "destination", requested).train
+    with pytest.raises(ValueError, match="prompt_filter"):
+        restore_logging_lineage(train, bound=True)
+    assert train.logging.run_id is None and train.wandb_run_id is None
+
+
 def test_logs_only_verifies_source_without_copy(tmp_path):
     source = tmp_path / "source"
     requested = _commit(source, 2)

@@ -5,8 +5,8 @@ import re
 import pytest
 from PIL import Image
 
+from titaninfra.config import VLLMConfig
 from titaninfra.rl.backends.vllm.client import VLLMGenerateClient
-from titaninfra.rl.backends.vllm.config import VLLMConfig
 from titaninfra.rl.environments.renderer import KimiVLRenderer
 from titaninfra.rl.training import rollout_to_training_sample
 from titaninfra.rl.types import Completion, Rollout, RolloutStatus, Turn
@@ -140,7 +140,8 @@ def test_normalized_placeholders_drops_unset_is_embed_only():
 async def test_image_session(fault):
     from dataclasses import replace
 
-    from titaninfra.rl.environments.message import EnvInit, EnvStep, MessageRolloutConfig, run_message_rollout
+    from titaninfra.config import MessageRolloutConfig
+    from titaninfra.rl.environments.message import EnvInit, EnvStep, run_message_rollout
     from titaninfra.rl.types import BridgeAction, Sample, SessionScore
     from titaninfra.rl.vision import image_payload
 
@@ -200,7 +201,7 @@ async def test_image_session(fault):
 
 def test_image_turn_config():
     from examples.rl.kimi_vlm_grpo import build_config
-    from titaninfra.rl import RLConfig
+    from titaninfra.config import RLConfig
 
     data = build_config().model_dump()
     for n in range(2, 9):

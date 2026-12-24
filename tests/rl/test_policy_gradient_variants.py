@@ -15,31 +15,31 @@ import pytest
 import torch
 from pydantic import ValidationError
 
-from titaninfra.rl import AsyncConfig, CISPOConfig, DPPOConfig, IcePopConfig, PipelinedConfig, TISConfig
+from titaninfra.config import AsyncConfig, CISPOConfig, DPPOConfig, IcePopConfig, PipelinedConfig, TISConfig
 from titaninfra.rl.algorithms import advantages_for_groups
 from titaninfra.rl.services.trainer import _default_loss_config
 
 _LOSS_META = [
     (
         CISPOConfig,
-        "titaninfra.rl.config",
-        "titaninfra.rl.algorithms.policy_gradient",
+        "titaninfra.config",
+        "titaninfra.rl.backends.policy_gradient",
         "CISPOLoss",
         {"max_ratio": 2.0},
         {"max_ratio": 1.0},
     ),
     (
         IcePopConfig,
-        "titaninfra.rl.config",
-        "titaninfra.rl.algorithms.policy_gradient",
+        "titaninfra.config",
+        "titaninfra.rl.backends.policy_gradient",
         "IcePopLoss",
         {"ratio_mask_low": 0.5, "ratio_mask_high": 5.0},
         {"ratio_mask_low": 0.4, "ratio_mask_high": 4.0},
     ),
     (
         DPPOConfig,
-        "titaninfra.rl.config",
-        "titaninfra.rl.algorithms.policy_gradient",
+        "titaninfra.config",
+        "titaninfra.rl.backends.policy_gradient",
         "DPPOLoss",
         {"divergence_threshold": 0.2, "max_ratio": 5.0},
         {"divergence_threshold": 0.15, "max_ratio": 4.0},
@@ -59,8 +59,9 @@ def _make_config(cls, **overrides):
     return cls(**base)
 
 
-@pytest.mark.parametrize("cls,_,loss_mod,loss_name,defaults,custom", _LOSS_META)
-def test_config_strict_validation(cls, _, loss_mod, loss_name, defaults, custom):
+@pytest.mark.parametrize("cls,config_mod,loss_mod,loss_name,defaults,custom", _LOSS_META)
+def test_config_strict_validation(cls, config_mod, loss_mod, loss_name, defaults, custom):
+    assert _load_cls(config_mod, cls.__name__) is cls
     cfg = _make_config(cls, **custom)
     assert cfg.group_size == 4 and cfg.num_prompts_per_step == 2
     assert cfg.loss_reduction == "token_mean" and cfg.kl_coef == 0.0
@@ -226,7 +227,7 @@ def test_icepop_masks_band_on_p_over_q_not_old_over_q():
     old_over_q = 0.35 / 0.4
     assert 0.5 <= old_over_q <= 5.0
     fn = _default_loss_config(_make_config(IcePopConfig), global_vocab_size=2)
-    icepop_loss = _load_cls("titaninfra.rl.algorithms.policy_gradient", "IcePopLoss")(fn)
+    icepop_loss = _load_cls("titaninfra.rl.backends.policy_gradient", "IcePopLoss")(fn)
     lw = icepop_loss.log_token_weight(
         log_ratio=torch.tensor([math.log(0.25)]),
         advantages=torch.tensor([1.0]),
@@ -279,7 +280,7 @@ def test_nonfinite_generator_logprobs_excluded_from_loss_and_gradient():
 )
 def test_rl_config_union_and_sync_schedule_gate(cls, _, loss_mod, loss_name, defaults, custom, schedule):
     from examples.rl.kimi_dr_grpo import build_config
-    from titaninfra.rl import RLConfig
+    from titaninfra.config import RLConfig
 
     base = build_config()
     algorithm = _make_config(cls, **custom)
@@ -338,3 +339,76 @@ def test_split_policy_losses_share_global_counts_and_ignore_invalid_tokens(cls):
     (full_grad,) = torch.autograd.grad(full, logits)
     torch.testing.assert_close(split_grad, full_grad)
     assert torch.count_nonzero(full_grad[2:]) == 0
+
+
+@pytest.mark.parametrize(
+    "cls,active",
+    [
+        (CISPOConfig, [0, 1, 2, 3, 4, 5]),
+        (IcePopConfig, [0, 1, 4, 5]),
+        (DPPOConfig, [1, 3, 4, 5]),
+    ],
+)
+def test_unmetered_policy_loss_preserves_weights_and_chunk_gradients(monkeypatch, cls, active):
+    from unittest.mock import Mock
+
+    from torchtitan.components.loss import ChunkedLossWrapper
+
+    from titaninfra.rl.backends import policy_gradient
+
+    calls = []
+    compute = policy_gradient.compute_logprobs
+
+    def observe(*args, **kwargs):
+        calls.append(kwargs["return_entropy"])
+        return compute(*args, **kwargs)
+
+    monkeypatch.setattr(policy_gradient, "compute_logprobs", observe)
+    normalize = Mock(wraps=policy_gradient._normalize)
+    monkeypatch.setattr(policy_gradient, "_normalize", normalize)
+    # Ratios and signed moves exercise the two rejection rules and a kept, capped ratio.
+    # The final chunk has no live token after the generator and explicit masks.
+    p = torch.tensor([0.5, 0.05, 0.1, 0.3, 0.2, 0.2, 0.2, 0.2])
+    ratio = torch.tensor([2.5, 4.0, 0.25, 30.0, 0.9, 4.0, float("nan"), 1.0])
+    temperature = torch.full((8,), 0.75)
+    inputs = dict(
+        generator_logprobs=(p / ratio).log(),
+        temperature=temperature,
+        advantages=torch.tensor([1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0]),
+        loss_mask=torch.tensor([True] * 7 + [False]),
+    )
+
+    def run(chunks, count, **options):
+        algorithm = _make_config(cls, num_loss_chunks=chunks)
+        fn = _default_loss_config(algorithm, global_vocab_size=2, **options).build()
+        hidden = torch.stack((p.logit() * temperature, torch.zeros_like(p)), dim=1).requires_grad_()
+        head = torch.nn.Linear(2, 2, bias=False)
+        with torch.no_grad():
+            head.weight.copy_(torch.eye(2))
+        if chunks > 1:
+            assert isinstance(fn, ChunkedLossWrapper)
+            fn.set_lm_head(head)
+        loss, metrics = fn(hidden if chunks > 1 else head(hidden), torch.zeros(8, dtype=torch.long), count, **inputs)
+        loss.backward()
+        return (loss.detach(), hidden.grad, head.weight.grad), metrics
+
+    reference = None
+    count = torch.tensor([6])
+    for chunks in (1, 4):
+        calls.clear()
+        baseline, full = run(chunks, count)
+        normalize.reset_mock()
+        result, metrics = run(chunks, count, collect_metrics=False)
+        assert calls == [True] * chunks + [False] * chunks
+        assert normalize.call_count == chunks  # Only the training loss uses the global denominator.
+        assert "trainer/entropy/mean" in full and "bit_wise/logprob_diff/max" in full
+        assert metrics.keys() == {"loss/mean"} and not metrics["loss/mean"].requires_grad
+        assert torch.equal(metrics["loss/mean"], result[0])
+        assert result[1].abs().sum(dim=1).nonzero().flatten().tolist() == active
+        torch.testing.assert_close(result, baseline, rtol=0, atol=0)
+        if reference is None:
+            reference = result
+        else:
+            torch.testing.assert_close(result, reference)
+    with pytest.raises(ValueError, match="global_loss_token_counts"):
+        run(1, torch.tensor([6, 1]), collect_metrics=False)

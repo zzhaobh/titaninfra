@@ -7,7 +7,7 @@ import pytest
 import torch
 from torchtitan.rl.trainer.losses.dapo import DAPOLoss
 
-from titaninfra.rl import DAPOConfig, TISConfig
+from titaninfra.config import DAPOConfig, TISConfig
 from titaninfra.rl.services.old_policy import run_tis_correction_writeback
 from titaninfra.rl.services.trainer import _default_loss_config
 
@@ -19,7 +19,8 @@ class _Batch:
 
 
 @pytest.mark.parametrize("replace_denominator", [True, False], ids=["frozen-old", "behavior-ablation"])
-def test_dapo_loss_and_gradient_after_tis_writeback(replace_denominator):
+@pytest.mark.parametrize("collect_metrics", [True, False])
+def test_dapo_loss_and_gradient_after_tis_writeback(replace_denominator, collect_metrics):
     tis = TISConfig(cap=1.5, mask_low=0.5, mask_high=3.0, replace_denominator=replace_denominator)
     config = DAPOConfig(name="dapo", group_size=2, num_prompts_per_step=1, tis=tis)
     # TIS owns a chunk wrapper even for one chunk. Here logits have already been projected.
@@ -46,7 +47,8 @@ def test_dapo_loss_and_gradient_after_tis_writeback(replace_denominator):
         parallelism_context=SimpleNamespace(dp_enabled=False),
     )
 
-    corrected, _ = run_tis_correction_writeback(engine, [[mb]], batch, tis)
+    corrected, metrics = run_tis_correction_writeback(engine, [[mb]], batch, tis, collect_metrics=collect_metrics)
+    assert bool(metrics) is collect_metrics
     assert mb.loss_mask.tolist() == [False, True, True, True, False, False]
     assert batch.global_loss_token_counts.item() == 4
     assert corrected.global_loss_token_counts.item() == mb.loss_token_counts.item() == 3

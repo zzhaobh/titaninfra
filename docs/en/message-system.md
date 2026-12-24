@@ -10,7 +10,7 @@ This document is the complete public specification for the current Message IR,
 native encoding path, and RecordV1 integration. Exact signatures are also listed in
 the [API reference](api.md#message-format-conversion-apis).
 
-**Kimi-VL-A3B (16B MoE).** For plain-text conversations set `data_type="messages"`, `family="kimi_vl"`, `sft_mask_mode="manual"` and `pack_strategy="full_sample"`. Use binary message weights for `in_memory` training. Keep complete turns and disable segment truncation. Avoid `hard_truncate` and `sentence_boundary` for messages. An oversized untruncated `no_pack` trajectory fails. Grain can check the data independently. See [Kimi-VL training and parallelism](kimi-vl-5d.md) for model execution.
+**Kimi-VL-A3B (16B MoE).** For plain-text conversations set `data_type="messages"`, `family="kimi_vl"`, `sft_mask_mode="manual"` and `pack_strategy="full_sample"`. Use binary message weights for `full_preload` training. Keep complete turns and disable segment truncation. Avoid `hard_truncate` and `sentence_boundary` for messages. An oversized untruncated `no_pack` trajectory fails. Grain can check the data independently. See [Kimi-VL training and parallelism](kimi-vl-5d.md) for model execution.
 
 ## 1. Scope and design principles
 
@@ -57,6 +57,9 @@ SFTSample(
 | `tools` | `list[Tool] | None` | Tool declarations rendered by the native family encoder. |
 | `loss_config` | `LossConfig` | Per-block-type loss overrides through `type_overrides`. |
 | `thinking_intent` | `ThinkingIntent | None` | Sample-level reasoning mode and effort. |
+
+`titaninfra.data.schema.LossConfig` is a `msgspec.Struct` stored with a sample.
+For supervision rules across a stream, import `MessageMaskConfig` from `titaninfra.config`.
 
 `history_policy` is intentionally configured on **`StreamConfig`**, not stored
 on each sample. This keeps the on-disk sample reusable with different recipes.
@@ -249,7 +252,7 @@ only exception.
 
 ### `sft_mask_mode="manual"`
 
-The encoder preserves per-message weights in `[0, 1]`. For ordinary `in_memory` cross-entropy, use 0 to mask a reply and 1 to supervise it. After shifting, the loader rejects any label other than `-100` whose effective weight differs from 1. The [standalone encoder example](api.md#to_ir_messages) inspects fractional weights without training.
+The encoder preserves per-message weights in `[0, 1]`. For ordinary `full_preload` cross-entropy, use 0 to mask a reply and 1 to supervise it. After shifting, the loader rejects any label other than `-100` whose effective weight differs from 1. The [standalone encoder example](api.md#to_ir_messages) inspects fractional weights without training.
 
 ### `train_on_inputs=True`
 
@@ -262,7 +265,7 @@ Qwen3 `message_mask` uses native `tokenize_sample` validation for thinking setti
 
 Qwen3 multiplies the effective assistant weight by the multiplier for text, reasoning content and each complete tool call. Explicit block `weight` (0–1) wins over `type_overrides.text`, `.thinking` or `.tool_use` (default 1; finite nonnegative multipliers such as 3 are supported). `manual` respects message weights; `auto` resolves them by role. Zero masks labels. Reasoning markers and stops retain message weight. Merged same-type text blocks require equal multipliers.
 
-**Grain data check only.** Keep this example out of `in_memory` training. For single-turn Grain `kimi_vl`, set `sft_mask_mode="manual"` and `message_mask={}` on the stream to enable sample overrides. In the record below, an assistant message weight of 0.5 and a text multiplier of 0.5 give the answer weight 0.25. The stop retains weight 0.5. This example uses Grain's dedicated reply handling. Direct `tokenize_sample` and multi-turn Kimi text require a unit text multiplier.
+**Grain data check only.** Keep this example out of `full_preload` training. For single-turn Grain `kimi_vl`, set `sft_mask_mode="manual"` and `message_mask={}` on the stream to enable sample overrides. In the record below, an assistant message weight of 0.5 and a text multiplier of 0.5 give the answer weight 0.25. The stop retains weight 0.5. This example uses Grain's dedicated reply handling. Direct `tokenize_sample` and multi-turn Kimi text require a unit text multiplier.
 
 ```json
 {
@@ -308,7 +311,9 @@ messages individually.
 
 ## 6. History policy
 
-Configure history on `StreamConfig(history_policy=...)`:
+Set `history_policy` on a `StreamConfig` with `data_type="messages"`. This
+example drops thinking and tool results from history and keeps the latest
+assistant turn intact.
 
 ```python
 history_policy = {
@@ -324,25 +329,33 @@ history_policy = {
 
 | Field | Meaning |
 |---|---|
-| `per_type` | Maps block type to `HistoryAction` (`keep`, `drop`, `summarize`). Missing types default to keep. |
-| `keep_last_n` | Keep the latest N assistant turns as current; earlier turns are history. |
-| `insert_summary` | Replace the whole history region with supplied `HistorySummaryBlock` content. |
+| `keep_last_n` | Count back N assistant messages. Include the preceding prompt up to the previous assistant or tool message. If there are at most N replies, the entire sample is current. |
+| `per_type` | Map historical block types to actions. Use `keep` or `drop` with built-in encoders. Unlisted types default to `keep`. |
+| `insert_summary` | Replace the history with a supplied summary. Defaults to `False`. |
 
-`NormalizedMessage.turn_role` describes context, independently of the speaker.
-Without a window, messages before the last user are `history`; the rest are
-`current`. With `keep_last_n`, count back N assistant messages, including their
-leading user/system messages up to a tool or assistant boundary. If all fit,
-all are current. For ordinary explicit policies, `StreamConfig` requires N ≥ 1
-and nonempty `per_type`. Normalization zeroes historical message weights and
-can leave empty message shells after dropping blocks. Without a policy, the
-history tag alone does not silence a message. Dispatch does not automatically
-apply `DEFAULT_HISTORY_POLICY`.
+**Default.** With `history_policy=None`, messages before the last user query
+have `turn_role="history"`. A user observation with `user_query=False` does
+not move this boundary. Without a query, all messages are current. The tag
+alone does not mask loss. Dispatch does not apply `DEFAULT_HISTORY_POLICY`
+automatically.
 
-Block `summarize` formats text with `summary_template`. Separately,
-`insert_summary=True` excludes `keep_last_n`, ignores `per_type`, and replaces
-history with a zero-weight system turn tagged `summary` if supplied blocks
-reach normalization. Without those blocks the history disappears. **Use only
-keep/drop for these encoders.** Schema acceptance alone does not guarantee rendering. DeepSeek V4 supports `latest_reminder` and Kimi-VL supports `system_prefix`; no style has a fallback.
+**Filter blocks.** Set both `keep_last_n >= 1` and a nonempty `per_type`.
+Normalization sets historical message weights to zero, even for retained
+blocks. Dropping all blocks can leave an empty message.
+
+**No built-in encoder supports per-block `summarize`.** The `msgspec`
+schema and `StreamConfig` accept it. Normalization creates a `TextBlock` for
+each match using `summary_template` or, by default, `[history block summarized]`.
+Only `summarize` accepts a template, which must be nonblank if supplied.
+Encoding then fails the history capability check.
+
+**Insert a supplied summary.** Use `history_policy={"insert_summary": True}`.
+Omit `keep_last_n` and `per_type`. The recipe rejects a window or a nonempty
+action map. Supply exactly one `HistorySummaryBlock` with nonblank text
+before the last user query. The summary has zero loss. Kimi-VL renders
+`system_prefix` (the default style) as a system turn. DeepSeek V4 requires
+`latest_reminder`. A missing summary or unsupported style fails validation.
+No built-in encoder supports `ephemeral_block`.
 
 ## 7. Tool declarations and conversion
 

@@ -34,7 +34,8 @@ def prepare(data: Path) -> None:
 
 
 def train(data: Path, tokenizer: Path, output: Path) -> None:
-    from titaninfra import ModelConfig, StreamConfig, TrainConfig, Trainer
+    from titaninfra import Trainer
+    from titaninfra.config import AdamWConfig, CosineSchedulerConfig, ModelConfig, StreamConfig, TrainConfig
 
     model = ModelConfig(
         name="qwen3/0.6B",
@@ -54,7 +55,7 @@ def train(data: Path, tokenizer: Path, output: Path) -> None:
         repeat=2.0,
     )
     config = TrainConfig(
-        data_backend="grain",
+        data_loading="streaming",
         grain_end_policy="strict",
         tokenizer_path=str(tokenizer.resolve()),
         dump_folder=str(output.resolve()),
@@ -64,17 +65,19 @@ def train(data: Path, tokenizer: Path, output: Path) -> None:
         shuffle=False,
         num_workers=0,
         seed=9176,
-        optimizer_name="AdamW",
-        optimizer_state_dtype="fp32",
-        lr=1e-4,
-        beta1=0.9,
-        beta2=0.95,
-        eps=1e-8,
-        weight_decay=0.01,
+        optimizer=AdamWConfig(
+            state_dtype="fp32",
+            lr=1e-4,
+            beta1=0.9,
+            beta2=0.95,
+            eps=1e-8,
+            weight_decay=0.01,
+        ),
         max_grad_norm=1.0,
-        warmup_steps=1,
-        min_lr_ratio=0.1,
-        lr_decay_type="cosine",
+        scheduler=CosineSchedulerConfig(
+            warmup_steps=1,
+            min_lr_ratio=0.1,
+        ),
         log_interval=2,
         ckpt_interval=4,
     )

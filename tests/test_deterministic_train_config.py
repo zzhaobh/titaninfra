@@ -45,3 +45,56 @@ def test_common_training_builder_forwards_strict_torchtitan_debug(enabled):
     assert config.debug.seed == 0
     assert config.debug.deterministic is enabled
     assert config.debug.deterministic_warn_only is False
+
+
+@pytest.mark.parametrize("strict,worker_seed", [(False, 42), (True, 0), (True, 42), (True, 2**32 + 9)])
+def test_grain_host_streams_follow_effective_seed_and_restore(monkeypatch, strict, worker_seed):
+    import random
+    from types import SimpleNamespace
+
+    import numpy as np
+    import torch
+
+    from titaninfra.checkpointing import grain as checkpoint
+    from titaninfra.engine import grain
+
+    class EngineCreated(Exception):
+        pass
+
+    def initialize_engine(engine):
+        # Simulate TorchTitan applying a rank-specific seed before the loader exists.
+        torch.random.default_generator.manual_seed(worker_seed)
+        engine.parallelism_context = SimpleNamespace(cp_enabled=False)
+
+    def initialize_trainer(trainer, config):
+        trainer.engine_cls()
+        raise EngineCreated
+
+    def draw():
+        return random.random(), np.random.random(), torch.rand(()).item()
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(grain.TitanInfraTrainingEngine, "__init__", initialize_engine)
+    monkeypatch.setattr(grain.TitanInfraTrainer, "__init__", initialize_trainer)
+    config = SimpleNamespace(parallelism=SimpleNamespace())
+    train = make_test_train_config(data_loading="streaming", seed=42, deterministic_training=strict)
+    original = checkpoint.capture()
+    try:
+        for previous in (71, 72):
+            random.seed(previous)
+            np.random.seed(previous)
+            with pytest.raises(EngineCreated):
+                grain.build(config, train, None)
+            expected = worker_seed if strict else previous
+            assert draw() == (
+                random.Random(expected).random(),
+                np.random.RandomState(expected % 2**32).random_sample(),
+                torch.rand((), generator=torch.Generator().manual_seed(worker_seed)).item(),
+            )
+            committed = checkpoint.capture()
+            next_draw = draw()
+            draw()
+            checkpoint.restore({0: committed}, 0)
+            assert draw() == next_draw
+    finally:
+        checkpoint.restore({0: original}, 0)

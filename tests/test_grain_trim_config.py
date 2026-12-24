@@ -4,7 +4,7 @@ import pytest
 from pydantic import ValidationError
 
 from examples.inkling2_loop import build_config
-from titaninfra.config.train import TrainConfig
+from titaninfra.config import TrainConfig
 
 
 def _recipe(**kwargs):
@@ -33,7 +33,7 @@ def test_trim_keeps_the_budget_and_round_trips_only_when_enabled():
     [
         {"seq_len": 256 + 8},
         {"local_batch_size": 2},
-        {"data_backend": "torchtitan"},
+        {"data_loading": "full_preload", "num_workers": 0},
         {"chunked_loss": False},
         {"loss_num_chunks": 256},
     ],

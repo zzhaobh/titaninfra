@@ -5,40 +5,18 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
-
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from typing import TYPE_CHECKING
 
 from titaninfra.data.schema import HistoryPolicy
 from titaninfra.data.sft.history import HistoryWindow
 from titaninfra.rl.agent.compaction import compact
-from titaninfra.rl.agent.config import CompactionConfig as BaseCompactionConfig
 from titaninfra.rl.agent.trajectory import require_current_turn, validate_completion_versions
 
 if TYPE_CHECKING:
+    from titaninfra.config import CompactionConfig
     from titaninfra.rl.types import Completion
 
 logger = logging.getLogger(__name__)
-
-
-class PolicyCompactionConfig(BaseModel):
-    model_config = ConfigDict(strict=True, frozen=True, extra="forbid")
-
-    enabled: bool = False
-    max_summary_tokens: int = Field(default=128, gt=0)
-    train_summary_tokens: bool = False
-    summarizer_policy: Literal["current"] = "current"
-    on_invalid_summary: Literal["drop_oldest", "fail"] = "drop_oldest"
-
-    @model_validator(mode="after")
-    def _validate_training(self) -> PolicyCompactionConfig:
-        if self.train_summary_tokens and not self.enabled:
-            raise ValueError("train_summary_tokens requires enabled policy compaction")
-        return self
-
-
-class CompactionConfig(BaseCompactionConfig):
-    policy: PolicyCompactionConfig = PolicyCompactionConfig()
 
 
 @dataclass(frozen=True, slots=True)

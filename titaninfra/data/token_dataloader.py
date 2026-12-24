@@ -11,8 +11,8 @@ Scheduling semantics:
   ``local_batch_size`` share by ``dp_rank`` (peers sharing ``dp_rank`` receive
   identical rows).
 - ``proportion`` streams draw with their explicit weights for ``steps``.
-- ``repeat`` streams use repeat quotas for slot weights and derive finite
-  total microbatches from total quota slot budget.
+- ``repeat`` streams use repeat quotas for slot weights. Training continues
+  the same draws until the final optimizer step has all its microbatches.
 - ``state_dict`` / ``load_state_dict`` checkpoint a deterministic cursor and
   restore by exact replay of the microbatch stream (no MDS state format).
 """
@@ -21,13 +21,13 @@ from __future__ import annotations
 
 import math
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import torch
 from torchtitan.components.data.loader import BaseDataLoader
 
-from titaninfra.config.data import StreamConfig
+from titaninfra.config import StreamConfig
 from titaninfra.data.grain_documents import process_window
 from titaninfra.data.grain_sources import IndexedSource
 from titaninfra.data.packer import MMDoc, PackedSample, StreamingPacker, strategy_to_pack_mode
@@ -56,6 +56,22 @@ def packed_sample_to_item(ps: PackedSample) -> tuple[dict[str, object], torch.Te
         item["pixel_values"] = ps.pixel_values
         item["grid_thw"] = ps.grid_thw
     return item, torch.tensor(labels, dtype=torch.long)
+
+
+def _ordinary_ce_item(ps: PackedSample) -> tuple[dict[str, object], torch.Tensor] | None:
+    """Use shifted labels as the only mask for ordinary text cross entropy."""
+    if ps.loss_weights is not None:
+        for label, weight in zip(ps.labels[1:], ps.loss_weights[1:], strict=True):
+            if label == -100:
+                if ps.pixel_values is None and weight != 0.0:
+                    raise ValueError("data_loading='full_preload' requires zero loss weight for masked text labels")
+            elif weight != 1.0:
+                raise ValueError("data_loading='full_preload' supports binary loss masks only")
+        if ps.pixel_values is None:
+            # Replay rows can repeat the label mask explicitly. Keep one graph
+            # input structure even when a plain text batch follows a replay.
+            ps = replace(ps, loss_weights=None)
+    return packed_sample_to_item(ps)
 
 
 def pack_stream_pool(
@@ -101,14 +117,7 @@ def pack_stream_pool(
     packed = list(packer.flush_ready()) + list(packer.flush_all())
     pool: list[tuple[dict[str, object], torch.Tensor]] = []
     for ps in packed:
-        # The ordinary CE path only reads labels. Never silently train a
-        # fractional-weight example as if every supervised token weighed one.
-        if ps.loss_weights is not None and any(
-            label != -100 and weight != 1.0
-            for label, weight in zip(ps.labels[1:], ps.loss_weights[1:], strict=True)
-        ):
-            raise ValueError("data_backend='in_memory' supports binary loss masks only")
-        item = packed_sample_to_item(ps)
+        item = _ordinary_ce_item(ps)
         if item is not None:
             pool.append(item)
     return pool
@@ -175,6 +184,14 @@ def effective_streams(streams: list[StreamConfig]) -> list[StreamConfig]:
     return out
 
 
+def _repeat_budget(slots: float, global_microbatch_size: int, gas: int) -> tuple[int, int]:
+    """Return complete optimizer steps and microbatches, including the final pipeline group."""
+    per_step = max(1, gas)
+    microbatches = max(1, math.ceil(slots / max(1, global_microbatch_size)))
+    steps = (microbatches + per_step - 1) // per_step
+    return steps, steps * per_step
+
+
 def compute_repeat_plan(
     rows_per_stream: list[list],
     streams: list[StreamConfig],
@@ -215,14 +232,12 @@ def compute_repeat_plan(
     if total_raw <= 0:
         return 1, [1.0 / len(streams)] * len(streams)
     weights = [w / total_raw for w in raw]
-    k_global = max(1, local_batch_size * dp_world_size)
-    microbatches = max(1, math.ceil(total_raw / k_global))
-    total_steps = max(1, math.ceil(microbatches / max(1, gas)))
+    total_steps, _ = _repeat_budget(total_raw, local_batch_size * dp_world_size, gas)
     return total_steps, weights
 
 
 class TokenTextDataLoader(BaseDataLoader):
-    """Plain iterable + Stateful token data loader for ``data_backend='in_memory'``."""
+    """Plain iterable + Stateful token data loader for ``data_loading='full_preload'``."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(BaseDataLoader.Config):
@@ -233,11 +248,13 @@ class TokenTextDataLoader(BaseDataLoader):
         shuffle: bool = True
         shuffle_seed: int = 9176
         training_steps: int | None = None
-        gas: int = 1
+        gas: int = 1  # Local microbatches per optimizer step, including pipeline microbatches.
         num_workers: int = 0
 
         def __post_init__(self):
             BaseDataLoader.Config.__post_init__(self)
+            if type(self.num_workers) is not int or self.num_workers != 0:
+                raise ValueError("TokenTextDataLoader packs in the current process. Set num_workers=0.")
             if not self.streams:
                 raise ValueError("TokenTextDataLoader requires at least one stream")
 
@@ -307,7 +324,7 @@ class TokenTextDataLoader(BaseDataLoader):
         if not config.repeat:
             self._max_microbatches: int | None = max(1, sum(base_lengths) // k_global)
         elif is_repeat_mode:
-            self._max_microbatches = max(1, math.ceil(total_raw / k_global))
+            _, self._max_microbatches = _repeat_budget(total_raw, k_global, config.gas)
         else:
             self._max_microbatches = None
 

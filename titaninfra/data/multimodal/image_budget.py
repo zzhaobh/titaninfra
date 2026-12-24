@@ -7,26 +7,10 @@ from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from titaninfra.config import ImageBudgetConfig as _ImageBudgetConfig
 
 if TYPE_CHECKING:
     from PIL import Image
-
-
-class ImageBudgetConfig(BaseModel):
-    """Limits for one ordered group of prompt images."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
-    min_side: int = Field(ge=1, description="Positive minimum pixel length of either side after resizing.")
-    max_side: int = Field(ge=1, description="Pixel ceiling on either side, at least min_side.")
-    max_tokens_per_image: int = Field(ge=1, description="Positive per-image placeholder limit after grid padding.")
-    max_tokens_total: int = Field(ge=1, description="Shared placeholder limit, also bounded by remaining prompt space.")
-
-    @model_validator(mode="after")
-    def _validate_limits(self):
-        if self.min_side > self.max_side:
-            raise ValueError("min_side cannot exceed max_side")
-        return self
 
 
 @dataclass(frozen=True)
@@ -56,7 +40,7 @@ class ImageDecision:
 @dataclass(frozen=True)
 class ImageBudgetPlan:
     decisions: tuple[ImageDecision, ...]
-    config: ImageBudgetConfig
+    config: _ImageBudgetConfig
     available_prompt_tokens: int
 
     @property
@@ -100,7 +84,7 @@ def _max_fitting(lower, upper, fits):
 
 def plan_image_budget(
     sizes: Sequence[tuple[int, int]],
-    config: ImageBudgetConfig,
+    config: _ImageBudgetConfig,
     *,
     available_prompt_tokens: int,
     measure: Callable[[int, int], ImageTokenMeasurement],

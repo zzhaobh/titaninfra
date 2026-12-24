@@ -2,6 +2,8 @@
 
 import importlib.util
 import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -11,9 +13,7 @@ REQUIRED_MODEL_FIELDS = {
     "dtype", "param_dtype", "attn_backend", "attn_mask_type", "ac_mode", "compile",
 }
 REQUIRED_TRAIN_FIELDS = {
-    "local_batch_size", "global_batch_size", "seq_len", "optimizer_name", "lr",
-    "beta1", "beta2", "eps", "weight_decay", "optimizer_state_dtype",
-    "min_lr_ratio", "lr_decay_type", "max_grad_norm",
+    "local_batch_size", "global_batch_size", "seq_len", "optimizer", "scheduler", "max_grad_norm",
 }
 
 
@@ -34,10 +34,45 @@ def test_example_configs_validate(name: str) -> None:
     model, train, streams = module.build_config()
     assert REQUIRED_MODEL_FIELDS <= model.model_fields_set
     assert REQUIRED_TRAIN_FIELDS <= train.model_fields_set
-    assert {"warmup_steps", "warmup_ratio"} & train.model_fields_set
+    assert train.data_loading == "streaming" and train.uses_grain and not train.receives_rollouts
+    assert {"lr", "beta1", "beta2", "eps", "weight_decay", "state_dtype"} <= train.optimizer.model_fields_set
+    assert train.optimizer.name == "AdamW" and train.scheduler.name == "cosine"
+    assert "min_lr_ratio" in train.scheduler.model_fields_set
+    assert {"warmup_steps", "warmup_ratio"} & train.scheduler.model_fields_set
     assert streams
     validate_streams_mixing_mode(streams)
     validate_scheduling_combination(streams, train)
+
+
+def _assert_default_sampling(config) -> None:
+    from titaninfra.config.vllm import DEFAULT_ROLLOUT_TEMPERATURE
+
+    assert config.train.receives_rollouts and not config.train.uses_grain
+    assert config.train.num_workers == 0
+    assert "data_loading" not in config.model_dump()["train"]
+    for sampler in (config.rollout, config.generator):
+        assert (sampler.temperature, sampler.top_p, sampler.top_k) == (DEFAULT_ROLLOUT_TEMPERATURE, 1.0, 0)
+
+
+def test_math_recipe_imports_without_running_the_training_service():
+    source = """
+import sys
+sys.path.insert(0, sys.argv[1])
+class Guard:
+    def find_spec(self, fullname, path, target=None):
+        if fullname in {
+            "torch", "torchtitan", "vllm", "monarch", "titaninfra.rl.services.trainer",
+            "titaninfra.rl.runtime.monarch", "titaninfra.rl.trainer", "titaninfra.engine",
+        }:
+            raise AssertionError(fullname)
+
+sys.meta_path.insert(0, Guard())
+from examples.rl.kimi_math import make_kimi_math_config
+recipe = make_kimi_math_config(dump_folder="/runs", ckpt_subdir="checkpoints")
+assert recipe.environment.rollout_fn == "examples.rl.math_env:rollout"
+assert recipe.rubric.fn == "examples.rl.math_env:reward"
+"""
+    subprocess.run([sys.executable, "-IB", "-c", source, str(REPO_ROOT)], check=True, timeout=60)
 
 
 def test_native_rl_recipe_is_import_safe_and_valid() -> None:
@@ -47,13 +82,15 @@ def test_native_rl_recipe_is_import_safe_and_valid() -> None:
     assert config.model.tp == 1
     assert REQUIRED_MODEL_FIELDS <= config.model.model_fields_set
     assert REQUIRED_TRAIN_FIELDS <= config.train.model_fields_set
+    assert {"lr", "beta1", "beta2", "eps", "weight_decay", "state_dtype"} <= config.train.optimizer.model_fields_set
+    assert "min_lr_ratio" in config.train.scheduler.model_fields_set
     assert config.algorithm.kl_coef == 0
     assert config.algorithm.loss_reduction == "token_mean"
     assert config.train.global_batch_size == (
         config.algorithm.group_size * config.algorithm.num_prompts_per_step
     )
     assert config.environment.max_turns == 1
-    assert (config.rollout.temperature, config.rollout.top_p, config.rollout.top_k) == (1, 1, 0)
+    _assert_default_sampling(config)
 
 
 def test_openmath_rl_recipe_is_import_safe_and_valid() -> None:
@@ -69,7 +106,7 @@ def test_openmath_rl_recipe_is_import_safe_and_valid() -> None:
     assert config.algorithm.num_loss_chunks == 8
     assert config.evaluation.sample_count == 16
     assert config.rollout_test.sample_count == 16
-    assert (config.rollout.temperature, config.rollout.top_p, config.rollout.top_k) == (1, 1, 0)
+    _assert_default_sampling(config)
 
 
 def _build_rl_example(name: str, factory: str):
@@ -86,7 +123,7 @@ def test_tool_math_message_recipe_is_import_safe_and_valid() -> None:
     assert config.train.global_batch_size == (
         config.algorithm.group_size * config.algorithm.num_prompts_per_step
     )
-    assert (config.rollout.temperature, config.rollout.top_p, config.rollout.top_k) == (1, 1, 0)
+    _assert_default_sampling(config)
 
 
 def test_ppo_recipe_is_critic_free_batch_mean() -> None:
@@ -134,8 +171,8 @@ def test_rl_gym_actor_environment_example_uses_fixed_batch() -> None:
     update reuses the same ``num_prompts_per_step`` samples. This test builds
     exactly that documented construction inside a full recipe.
     """
-    from titaninfra.rl import ActorEnvironmentConfig, RLConfig
-    from titaninfra.rl.gym import RL_GYM_DATASET_PATH, RL_GYM_FACTORY_PATH, RLGymConfig
+    from titaninfra.config import ActorEnvironmentConfig, RLConfig, RLGymConfig
+    from titaninfra.config.gym import RL_GYM_DATASET_PATH, RL_GYM_FACTORY_PATH
 
     base = _build_rl_example("kimi_rl_gym", "make_kimi_rl_gym_config")
     gym = RLGymConfig(size=base.algorithm.num_prompts_per_step)
@@ -180,14 +217,14 @@ def test_tool_recipes_reuse_the_bounded_two_turn_contract() -> None:
 
 def test_pretrain_recipe_uses_packed_row_proportions() -> None:
     """Grain mixes raw text by packed row while retaining the Qwen3 recipe."""
-    from titaninfra.config.data import PackStrategy
+    from titaninfra.config import PackStrategy
 
     model, train, streams = _load_example("pretrain").build_config()
-    assert train.data_backend == "grain"
+    assert train.data_loading == "streaming"
     assert train.tokenizer_path and Path(train.tokenizer_path).is_absolute()
     assert (model.name, model.attn_backend, model.attn_mask_type) == ("qwen3/8B", "flex", "block_causal")
     assert (train.local_batch_size, train.global_batch_size, train.seed) == (1, -1, 42)
-    assert (train.optimizer_name, train.lr, train.warmup_steps) == ("AdamW", 3e-4, 2_000)
+    assert (train.optimizer.name, train.optimizer.lr, train.scheduler.warmup_steps) == ("AdamW", 3e-4, 2_000)
     assert (train.ckpt_interval, train.keep_latest_k) == (1_000, 3)
     assert [s.stream_id for s in streams] == ["general-text", "code-text"]
     assert [Path(s.local).suffix for s in streams] == [".jsonl", ".parquet"]
@@ -298,7 +335,7 @@ def test_sft_recipe_uses_native_messages_and_repeat() -> None:
     """SFT uses the native Qwen3 encoder, full samples, and three epochs."""
     from unittest.mock import patch
 
-    from titaninfra.config.data import PackStrategy
+    from titaninfra.config import PackStrategy
 
     module = _load_example("sft")
     with patch("builtins.open", side_effect=AssertionError), patch("io.open", side_effect=AssertionError):
@@ -306,11 +343,11 @@ def test_sft_recipe_uses_native_messages_and_repeat() -> None:
     assert (model.name, model.family, model.attn_backend, model.attn_mask_type) == (
         "qwen3/8B", "qwen3", "flex", "block_causal",
     )
-    assert (train.data_backend, train.grain_end_policy) == ("grain", "strict")
-    assert {"data_backend", "grain_end_policy", "tokenizer_path"} <= train.model_fields_set
+    assert (train.data_loading, train.grain_end_policy) == ("streaming", "strict")
+    assert {"data_loading", "grain_end_policy", "tokenizer_path"} <= train.model_fields_set
     assert "steps" not in train.model_fields_set
     assert (train.local_batch_size, train.global_batch_size, train.seed) == (1, -1, 42)
-    assert (train.optimizer_name, train.lr, train.warmup_steps) == ("AdamW", 1e-5, 200)
+    assert (train.optimizer.name, train.optimizer.lr, train.scheduler.warmup_steps) == ("AdamW", 1e-5, 200)
     assert (train.ckpt_interval, train.keep_latest_k) == (500, 3)
     assert train.seq_len == 8_192
     assert len(streams) == 1
@@ -416,17 +453,18 @@ def test_api_tour_mixed_recipe_and_model_families() -> None:
     """The opening API tour builds valid mixed streams and model families."""
     from unittest.mock import patch
 
-    from titaninfra.config.data import PackStrategy, validate_scheduling_combination, validate_streams_mixing_mode
+    from titaninfra.config import PackStrategy
+    from titaninfra.config.data import validate_scheduling_combination, validate_streams_mixing_mode
 
     module = _load_example("api_tour")
     models = module.build_model_configs()
     assert tuple(models) == module.MODEL_NAMES
     with patch("builtins.open", side_effect=AssertionError), patch("io.open", side_effect=AssertionError):
         model, train, streams = module.build_config()
-    assert train.data_backend == "grain"
+    assert train.data_loading == "streaming"
     assert train.tokenizer_path == "/models/Qwen3-8B"
     assert (train.steps, train.seq_len, train.local_batch_size, train.global_batch_size) == (1000, 4096, 1, 8)
-    assert (train.optimizer_name, train.lr, train.warmup_steps) == ("AdamW", 3e-4, 100)
+    assert (train.optimizer.name, train.optimizer.lr, train.scheduler.warmup_steps) == ("AdamW", 3e-4, 100)
     text, chat = streams
     assert [Path(s.local).suffix for s in streams] == [".jsonl", ".parquet"]
     assert [s.proportion for s in streams] == [0.7, 0.3]
@@ -636,7 +674,7 @@ def test_pretrain_qwen3_resume(tmp_path):
     text = "hello" + " hello" * 193
     path.write_text(json.dumps({"text": text}) + "\n")
     source = sources[0].model_copy(update=dict(local=str(path), proportion=None, choose=1))
-    train = train.model_copy(update=dict(val_streams=[source]))
+    train = train.model_copy(update=dict(val_streams=[source], eval_steps=1))
     cfg, val = grain.loaders([source], train, model, spec, assets)
     stream, = streams(cfg).values()
     assert processor_key(val.dataloader.processors[0]()) == processor_key(stream.tokenizer)

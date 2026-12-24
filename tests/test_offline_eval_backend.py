@@ -9,7 +9,7 @@ import pytest
 
 @pytest.mark.parametrize("bad", [None, "count", "many", "abort"])
 def test_tito(tmp_path, monkeypatch, bad):
-    from titaninfra.eval.offline import EvalConfig
+    from titaninfra.config import EvalConfig
     from titaninfra.eval.vllm_backend import VLLMOfflineBackend
 
     llm = Mock()

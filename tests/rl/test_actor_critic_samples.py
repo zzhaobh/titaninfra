@@ -142,7 +142,8 @@ def _artifact(payload: np.ndarray):
     import base64
     import io
 
-    from titaninfra.rl.expert_replay import ExpertReplayConfig, decode_routed_experts
+    from titaninfra.config import ExpertReplayConfig
+    from titaninfra.rl.expert_replay import decode_routed_experts
 
     buffer = io.BytesIO()
     np.save(buffer, payload)
@@ -563,7 +564,7 @@ def _ac_replay_sample(
 
 
 def _combined_batcher(*, num_tokens: int = 16, per_sample_pad_multiple: int = 1):
-    from titaninfra.rl.expert_replay import ExpertReplayConfig
+    from titaninfra.config import ExpertReplayConfig
     from titaninfra.rl.services.actor_critic.batcher import (
         ActorCriticExpertReplayBatcher,
     )
@@ -656,7 +657,7 @@ def test_combined_batcher_config_requires_the_expert_replay_spec():
 
 
 def test_real_batcher_factory_selects_the_combined_subclass_for_gae_plus_r3():
-    from titaninfra.rl.expert_replay import ExpertReplayConfig
+    from titaninfra.config import ExpertReplayConfig
     from titaninfra.rl.services.actor_critic.batcher import (
         ActorCriticExpertReplayBatcher,
     )

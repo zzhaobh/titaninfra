@@ -2,11 +2,9 @@
 
 Expected production interface:
 
-* ``titaninfra.rl.config.ScheduleMode.PIPELINED`` (``"pipelined"``) names the
-  on-policy pipeline schedule. It is selected by config *type*, never by a
-  truthy string: ``PipelinedConfig`` carries it as a pinned ``Literal`` and a
-  ``SyncConfig(mode=PIPELINED)`` is rejected loudly by the root
-  :class:`~titaninfra.rl.config.RLConfig` validator.
+* ``PipelinedConfig`` pins its marker to ``ScheduleMode.PIPELINED``.
+  ``SyncConfig`` rejects a phase selector. GPU placement determines the
+  physical schedule for either controller.
 * ``PipelinedConfig`` is frozen and extra-forbid with exactly the on-policy
   surface: ``max_policy_age`` (a strict integer 0 or 1 — ``False``/``0.0``/
   ``"0"``/``None`` are rejected) paired with ``overlap`` by the model's own
@@ -16,7 +14,7 @@ Expected production interface:
   arm's ``off_policy_correction="ppo_clip"`` declaration) and the
   same empty-step/zero-variance budgets as :class:`SyncConfig` so the facade
   budget reads stay schedule-agnostic.
-* ``RLConfig.schedule`` is the ``SyncConfig | PipelinedConfig`` union. The
+* ``RLConfig.schedule`` is the ``SyncConfig | PipelinedConfig | AsyncConfig`` union. The
   root validator keeps every existing sampling/loss/checkpoint invariant and
   additionally rejects, for the pipelined schedule only: age-one colocated
   generators and age-one periodic evaluation.
@@ -39,23 +37,26 @@ import pytest
 from pydantic import ValidationError
 
 from tests.conftest import make_test_model_config, make_test_train_config
-from titaninfra.rl import (
+from titaninfra.config import (
+    ColocatedGPUConfig,
+    CriticConfig,
+    DisjointGPUConfig,
     EvaluationConfig,
     ExpertReplayConfig,
     FunctionEnvConfig,
     FunctionRubricConfig,
     GRPOConfig,
-    MonarchConfig,
+    PipelinedConfig,
+    PPOConfig,
     RLConfig,
+    RLGeneratorConfig,
     RolloutConfig,
     RolloutTestConfig,
     ScheduleMode,
     StabilityConfig,
     SyncConfig,
-    VLLMConfig,
     VLLMWeightConfig,
 )
-from titaninfra.rl.config import CriticConfig, PipelinedConfig, PPOConfig
 from titaninfra.rl.scheduling.controller import RunState, SyncController
 from titaninfra.rl.types import (
     Completion,
@@ -67,7 +68,7 @@ from titaninfra.rl.types import (
     Turn,
 )
 
-_DATASET_PATH = "titaninfra.rl.datasets.arithmetic:ArithmeticDataset.Config"
+_DATASET_PATH = "titaninfra.config:ArithmeticDatasetConfig"
 _ROLLOUT_FN_PATH = "examples.rl.math_env:rollout"
 _REWARD_FN_PATH = "examples.rl.math_env:reward"
 
@@ -77,7 +78,7 @@ def _model():
 
 
 def _train(**overrides):
-    kwargs = dict(steps=2, global_batch_size=4, seq_len=2048, ckpt_interval=1, data_backend="torchtitan")
+    kwargs = dict(steps=2, global_batch_size=4, seq_len=2048, ckpt_interval=1)
     kwargs.update(overrides)
     return make_test_train_config(**kwargs)
 
@@ -129,7 +130,7 @@ def _resources(**overrides):
         max_concurrent_rollouts=8,
     )
     kwargs.update(overrides)
-    return MonarchConfig(**kwargs)
+    return DisjointGPUConfig(**kwargs)
 
 
 def _generator(**overrides):
@@ -141,7 +142,7 @@ def _generator(**overrides):
         seed=42,
     )
     kwargs.update(overrides)
-    return VLLMConfig(**kwargs)
+    return RLGeneratorConfig(**kwargs)
 
 
 def _make_config(**overrides):
@@ -274,40 +275,35 @@ def test_pipelined_schedule_union_validates_plain_dicts_by_shape():
     assert isinstance(sync.schedule, SyncConfig)
 
 
-def test_sync_config_with_pipelined_mode_is_rejected_at_the_root():
-    # The pipelined schedule is selected by config type; a SyncConfig carrying
-    # the pipelined mode must never fall through to the sync controller.
-    with pytest.raises(ValidationError, match="PipelinedConfig"):
-        _make_config(schedule=SyncConfig(mode=ScheduleMode.PIPELINED))
+def test_sync_config_rejects_a_pipeline_marker():
+    with pytest.raises(ValidationError, match="mode"):
+        SyncConfig(mode=ScheduleMode.PIPELINED)
 
 
 def _colocated(**overrides):
-    kwargs = dict(
-        resources=_resources(generator_gpus=2, colocate_generators=True),
-        generator=_generator(enable_sleep_mode=True, sleep_level=1),
-    )
-    kwargs.update(overrides)
-    return _make_config(**kwargs)
+    overrides.setdefault("resources", ColocatedGPUConfig(gpus=2))
+    return _make_config(**overrides)
 
 
 def test_colocated_pipeline_resolves_sleep_phases():
     config = _colocated(schedule=PipelinedConfig(mode="pipelined", max_policy_age=0, overlap="dcp_save"))
     assert config.schedule.mode is ScheduleMode.PIPELINED
     assert config.physical_schedule is ScheduleMode.COLOCATED_SLEEP
+    assert config.generator_for_replica().enable_sleep_mode
     assert _make_config().physical_schedule is ScheduleMode.STATIC_DISJOINT
 
 
 def test_colocated_pipeline_requires_level_one_sleep_and_device_coverage():
     with pytest.raises(ValidationError, match="enable_sleep_mode"):
         _colocated(generator=_generator(enable_sleep_mode=False))
-    with pytest.raises(ValidationError, match="sleep_level=1"):
-        _colocated(generator=_generator(enable_sleep_mode=True, sleep_level=2))
-    with pytest.raises(ValidationError, match="generator_gpus >= trainer_gpus"):
-        _colocated(resources=_resources(colocate_generators=True))
+    with pytest.raises(ValidationError, match="sleep_level"):
+        _colocated(resources=ColocatedGPUConfig(gpus=2, sleep_level=2))
+    with pytest.raises(ValidationError, match="trainer_gpus"):
+        _colocated(resources=ColocatedGPUConfig(gpus=1, trainer_gpus=2))
 
 
 def test_colocated_pipeline_rejects_train_overlap():
-    with pytest.raises(ValidationError, match="colocate_generators"):
+    with pytest.raises(ValidationError, match="disjoint|DisjointGPUConfig"):
         _colocated(
             schedule=PipelinedConfig(max_policy_age=1, overlap="train"),
             algorithm=_algorithm(off_policy_correction="ppo_clip"),
@@ -376,7 +372,7 @@ def test_pipelined_schedule_allows_rollout_test_preflight():
 
 def test_pipelined_schedule_rejects_engine_async_checkpoint():
     with pytest.raises(ValidationError, match="async_checkpoint"):
-        _make_config(train=_train(async_checkpoint="async"))
+        _make_config(train=_train().model_dump(exclude_unset=True) | {"async_checkpoint": "async"})
 
 
 def test_pipelined_schedule_allows_non_unit_checkpoint_interval():

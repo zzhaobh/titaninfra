@@ -9,7 +9,7 @@ import pytest
 from PIL import Image
 
 from examples.rl import kimi_geometry3k, kimi_gsm8k_tool, kimi_search_qa, kimi_vlm_grpo
-from titaninfra.rl import RLConfig
+from titaninfra.config import RLConfig
 from titaninfra.rl.datasets import geometry3k, gsm8k_tool, squad_search
 from titaninfra.rl.runtime.monarch import _resolve_rubric_callables, _resolve_trusted_path
 from titaninfra.rl.trainer import _fixed_batch_samples, _resolve_dataset_iterator, _skip_samples

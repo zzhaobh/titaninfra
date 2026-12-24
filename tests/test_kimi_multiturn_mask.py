@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from titaninfra import StreamConfig
+from titaninfra.config import StreamConfig
 from titaninfra.data.grain_documents import _document
 from titaninfra.data.native_documents import _make_messages_doc_iter
 from titaninfra.data.sft_utils import load_tokenizer

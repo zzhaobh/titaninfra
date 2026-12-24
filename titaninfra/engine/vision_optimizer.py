@@ -4,8 +4,12 @@ import logging
 import math
 import re
 from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING
 
 from titaninfra.models.vision_training import resolve_vision_training
+
+if TYPE_CHECKING:
+    from titaninfra.config import TrainConfig
 
 logger = logging.getLogger(__name__)
 
@@ -27,14 +31,14 @@ def bind_trainable_clipping(optim):
     optim.parameters = active
 
 
-def vision_optimizer_config(train, model_config, model_spec, streams, optimizers):
+def vision_optimizer_config(train: "TrainConfig", model_config, model_spec, streams, optimizers):
     from titaninfra.optimizers.resume import OptimizersContainer
 
     layout = getattr(getattr(model_spec, "_owner", None), "vision_parameter_layout", None)
     if not (
         layout is not None
-        and train.data_backend == "grain"
-        and train.optimizer_name == "AdamW"
+        and train.uses_grain
+        and train.optimizer.name == "AdamW"
         and not train.freeze_params
         and getattr(model_config, "pp", None) == 1
         and streams

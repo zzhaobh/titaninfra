@@ -15,7 +15,7 @@ from PIL import Image
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
-from titaninfra.config.data import ResolutionPolicy, StreamConfig
+from titaninfra.config import ResolutionPolicy, StreamConfig
 from titaninfra.data import grain_documents, grain_workers
 from titaninfra.data.cpu_affinity import available_cpus
 from titaninfra.data.grain_documents import Occurrence, process_window
@@ -863,7 +863,7 @@ def test_split_reads_each_window_once_for_both_stages():
 
 def _interleaved_config():
     """A structured interleaved stream: text segments, media and insert points."""
-    from titaninfra.config.data import ResolutionPolicy, StreamConfig
+    from titaninfra.config import ResolutionPolicy, StreamConfig
 
     return StreamConfig(
         local="fixture",

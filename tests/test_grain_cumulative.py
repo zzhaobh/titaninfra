@@ -3,7 +3,7 @@ from dataclasses import replace
 
 import pytest
 
-from titaninfra.config.data import PackStrategy, StreamConfig
+from titaninfra.config import PackStrategy, StreamConfig
 from titaninfra.data.elastic_plan import Crossing
 from titaninfra.data.grain_packing import Probe, Stream, digest
 from titaninfra.data.grain_plan import Planner, ProbeLimit

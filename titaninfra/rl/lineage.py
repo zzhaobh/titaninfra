@@ -3,9 +3,17 @@ import logging
 from collections.abc import Mapping
 from pathlib import Path
 
-from titaninfra.monitoring.config import validate_run_id
+from titaninfra.config.monitoring import validate_run_id
 
 logger = logging.getLogger(__name__)
+
+
+def validate_stream_cursor(state: Mapping[str, object]) -> None:
+    """A cursor over previously selected IDs cannot address the original stream."""
+    if "prompt_filter" in state:
+        raise ValueError(
+            "This prompt_filter checkpoint uses a selected dataset. Resume with the revision that created it."
+        )
 
 
 def validate_logging_lineage(lineage):
@@ -56,6 +64,7 @@ def restore_logging_lineage(train, *, bound: bool = False):
         return
     if not isinstance(state, dict):
         raise ValueError(f"committed sidecar {path} must hold a JSON object")
+    validate_stream_cursor(state)
     if "logging_lineage" not in state:
         logger.debug("RL resume checkpoint has no logging lineage: %s; retaining configured defaults", path)
         return

@@ -2,16 +2,15 @@
 
 import pytest
 
+from tests.rl.test_renderer_effort_checkpoint import _make_mini_service, _renderer_record
+from tests.rl.test_renderer_effort_checkpoint import _recipe as _mini_recipe
 from tests.rl.test_trainer_service import (
     _admitted_groups,
     _barrier_state,
-    _config,
     _empty_barrier_after,
     _initialize,
-    _make_service,
     _read_sidecar,
     _run,
-    _train,
     _write_sidecar,
 )
 from titaninfra.rl.services.trainer import TrainerStateError
@@ -20,20 +19,26 @@ _KEY = "match_inkling2_hf_export_dtypes"
 
 
 def _recipe(tmp_path, enabled):
-    config = _config(train=_train(ckpt_subdir=str(tmp_path / "rl-ckpt")))
-    # The fake trainer fixture models Kimi; production enables this mode only on Mini.
+    config = _mini_recipe(tmp_path, effort=0.0)
     return config.model_copy(update={"weights": config.weights.model_copy(update={_KEY: enabled})})
+
+
+def _mini_checkpoint():
+    # Both artifacts must bind the same renderer even when the export mode differs.
+    return {**_barrier_state(1, 2, 1), "renderer_effort": _renderer_record(0.0)}
 
 
 @pytest.mark.parametrize("enabled", [False, True])
 def test_export_dtype_checkpoint_save_refresh_and_resume(monkeypatch, tmp_path, enabled):
     config = _recipe(tmp_path, enabled)
-    fakes = _initialize(_make_service(monkeypatch, tmp_path, config=config))
+    fakes = _initialize(_make_mini_service(monkeypatch, tmp_path, config=config))
     _run(fakes.service.train(_admitted_groups(fakes), expected_version=0))
     assert _run(fakes.service.save_checkpoint(_barrier_state(1, 2, 1)))
     mirror = fakes.engine.saved_resume_values[-1]
-    expected = {_KEY: True} if enabled else {}
-    assert mirror == _read_sidecar(fakes.ckpt_root, 1) == {**_barrier_state(1, 2, 1), **expected}
+    expected = _mini_checkpoint()
+    if enabled:
+        expected[_KEY] = True
+    assert mirror == _read_sidecar(fakes.ckpt_root, 1) == expected
 
     assert _run(
         fakes.service.save_checkpoint(
@@ -42,12 +47,9 @@ def test_export_dtype_checkpoint_save_refresh_and_resume(monkeypatch, tmp_path, 
     )
     assert len(fakes.engine.saved_resume_values) == 1
     restarted = _initialize(
-        _make_service(monkeypatch, tmp_path, config=config, num_completed_steps=1, restored_resume=mirror)
+        _make_mini_service(monkeypatch, tmp_path, config=config, num_completed_steps=1, restored_resume=mirror)
     )
-    assert _run(restarted.service.resume_state()) == {
-        **_empty_barrier_after(_barrier_state(1, 2, 1), config.algorithm),
-        **expected,
-    }
+    assert _run(restarted.service.resume_state()) == _empty_barrier_after(expected, config.algorithm)
 
 
 @pytest.mark.parametrize(
@@ -61,9 +63,9 @@ def test_export_dtype_checkpoint_save_refresh_and_resume(monkeypatch, tmp_path, 
     ],
 )
 def test_resume_refuses_export_dtype_mismatch(monkeypatch, tmp_path, enabled, sidecar_mode, mirror_mode, source):
-    barrier = _barrier_state(1, 2, 1)
+    barrier = _mini_checkpoint()
     _write_sidecar(str(tmp_path / "rl-ckpt"), 1, {**barrier, **sidecar_mode})
-    fakes = _make_service(
+    fakes = _make_mini_service(
         monkeypatch,
         tmp_path,
         config=_recipe(tmp_path, enabled),
@@ -78,11 +80,13 @@ def test_resume_refuses_export_dtype_mismatch(monkeypatch, tmp_path, enabled, si
 @pytest.mark.parametrize("enabled", [False, True])
 def test_same_step_cannot_rewrite_export_dtype_identity(monkeypatch, tmp_path, optimizer_updated, enabled):
     config = _recipe(tmp_path, enabled)
-    fakes = _initialize(_make_service(monkeypatch, tmp_path, config=config))
+    fakes = _initialize(_make_mini_service(monkeypatch, tmp_path, config=config))
     _run(fakes.service.train(_admitted_groups(fakes), expected_version=0))
     barrier = _barrier_state(1, 2, 1)
     assert _run(fakes.service.save_checkpoint(barrier))
-    bad = barrier if enabled else {**barrier, _KEY: True}
+    bad = _mini_checkpoint()
+    if not enabled:
+        bad[_KEY] = True
     _write_sidecar(fakes.ckpt_root, 1, bad)
     with pytest.raises(TrainerStateError, match=f"{_KEY} differs from existing checkpoint sidecar"):
         _run(

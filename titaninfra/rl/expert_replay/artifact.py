@@ -32,7 +32,7 @@ import numpy as np
 from titaninfra.rl.backends.vllm.errors import VLLMResponseError
 
 if TYPE_CHECKING:
-    from titaninfra.rl.expert_replay import ExpertReplayConfig
+    from titaninfra.config import ExpertReplayConfig
 
 __all__ = [
     "RoutedExpertsArtifact",

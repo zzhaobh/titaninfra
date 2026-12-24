@@ -1,7 +1,7 @@
 import msgspec
 import pytest
 
-from titaninfra.config.message_mask import MessageMaskConfig
+from titaninfra.config import MessageMaskConfig
 from titaninfra.data.schema import decode_sample
 from titaninfra.data.sft.loss_policy import masked_messages
 from titaninfra.data.sft.message_converter import to_ir_messages

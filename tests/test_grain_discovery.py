@@ -30,6 +30,17 @@ def worker():
     second = Selection(Path("step-2"))
     assert discover(lambda: first) == first
 
+    from titaninfra.checkpointing._generation import WriterGeneration
+
+    writer = WriterGeneration("a" * 64, "b" * 64, 1, "c" * 64)
+    before = os.environ["TORCHELASTIC_RESTART_COUNT"]
+    try:
+        os.environ["TORCHELASTIC_RESTART_COUNT"] = str(rank)
+        admitted = discover(lambda: first, writer=writer)
+        assert admitted.path == first.path and admitted.writer == writer
+    finally:
+        os.environ["TORCHELASTIC_RESTART_COUNT"] = before
+
     def select():
         if rank == 0:
             gate.set("entered", "1")

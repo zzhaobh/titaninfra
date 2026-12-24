@@ -56,7 +56,7 @@ python -m build
 bash scripts/verify_install.sh
 ```
 
-`tests/test_public_snapshot.py` checks required documents, local Markdown links, internal-path cleanup, private residue, BSD metadata, and the native RL public surface (a dedicated `titaninfra.rl` API with no root re-export and no legacy externally backed RL engine). `tests/test_public_examples.py` validates the complete Pretrain/SFT configurations and the import-safe native RL recipes (GRPO, PPO, tool/message environments, RLGym, and the IF gym) against the real models and scheduling validators.
+`tests/test_public_snapshot.py` checks required documents, local Markdown links, internal-path cleanup, private residue, BSD metadata, and the native RL public surface (configuration types in `titaninfra.config` and the controller in `titaninfra.rl`). `tests/test_public_examples.py` validates the complete Pretrain/SFT configurations and the import-safe native RL recipes (GRPO, PPO, tool/message environments, RLGym, and the IF gym) against the real models and scheduling validators.
 
 The public release contains every tracked file outside the top-level `internal/` directory. The release tool verifies each path, file mode and Git blob against a single source commit. The same snapshot tests check the public subset during development and every tracked file after release.
 

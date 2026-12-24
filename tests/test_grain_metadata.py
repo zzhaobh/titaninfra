@@ -6,7 +6,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from titaninfra.config.data import StreamConfig
+from titaninfra.config import StreamConfig
 from titaninfra.data.grain_packing import Stream
 from titaninfra.data.grain_plan import Planner
 from titaninfra.data.grain_sources import IndexedSource

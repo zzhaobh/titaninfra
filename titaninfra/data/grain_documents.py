@@ -13,7 +13,7 @@ from typing import Any, NamedTuple
 import msgspec
 from PIL import Image, UnidentifiedImageError
 
-from titaninfra.config.data import StreamConfig
+from titaninfra.config import StreamConfig
 from titaninfra.config.message_mask import block_multiplier
 from titaninfra.data.error_wire import pack_error, unpack_error
 from titaninfra.data.grain_sources import JSONL_MEDIA_ERROR, RawRow, row_has_media

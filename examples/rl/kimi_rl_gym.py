@@ -20,9 +20,9 @@ keeps this recipe byte-identical.
 from __future__ import annotations
 
 from examples.rl.kimi_tool_math import make_kimi_tool_math_config
-from titaninfra.rl import RLConfig, RLGymEnvironmentConfig
-from titaninfra.rl.gym import RLGym, RLGymConfig, rl_gym_dataset
-from titaninfra.rl.gym.config import RL_GYM_REWARD_FN_PATH
+from titaninfra.config import RLConfig, RLGymConfig, RLGymEnvironmentConfig
+from titaninfra.config.gym import RL_GYM_REWARD_FN_PATH
+from titaninfra.rl.gym import RLGym, rl_gym_dataset
 
 
 def make_environment() -> RLGym:

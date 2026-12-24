@@ -52,12 +52,16 @@ def test_tensorboard_from_real_metrics_config_writes_attempt(tmp_path):
 def test_profiles_both_tools_remain_inside_attempt(tmp_path):
     from titaninfra.profiling import build_profiler_config
 
-    train, identity = _identity(tmp_path, enable_profiling=True, profile_memory=True,
-                                profile_export_dir="/historical/absolute/traces")
+    train, identity = _identity(
+        tmp_path,
+        logging={"profiling": {
+            "kineto": True, "memory_snapshot": True, "profile_export_dir": "/historical/absolute/traces"
+        }},
+    )
     config = build_profiler_config(train, run_paths=identity.paths)
     assert Path(config.trace.save_folder) == identity.paths.profiles / "traces"
     assert Path(config.memory_snapshot.save_folder) == identity.paths.profiles / "memory"
-    assert train.profile_export_dir == "/historical/absolute/traces"
+    assert train.logging.profiling.profile_export_dir == "/historical/absolute/traces"
     assert train.dump_folder == str(tmp_path / "checkpoints")
 
 

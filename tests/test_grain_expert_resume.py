@@ -41,7 +41,7 @@ def _run(root, source, rank=None):
     moe.experts.w1 = torch.nn.Parameter(values)
     train = recipe(steps=2)
     choice = ck.select(train, setup(root))
-    opt = torch.optim.AdamW(model.parameters(), lr=train.lr, foreach=False)
+    opt = torch.optim.AdamW(model.parameters(), lr=train.optimizer.lr, foreach=False)
     sched = LR.Config(decay_type="cosine", warmup_steps=1, min_lr_factor=0.1)
     lr = LR(sched, optimizers=[opt], training_steps=2)
     options = StateDictOptions(flatten_optimizer_state_dict=True)

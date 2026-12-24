@@ -1,6 +1,6 @@
 """Pure deterministic GAE for the actor-critic PPO arm.
 
-The typed config lives in :mod:`titaninfra.rl.config` (``CriticConfig``);
+The typed config lives in :mod:`titaninfra.config` (``CriticConfig``);
 this module is the hand-checkable math only: flat one-dimensional NumPy
 arrays in, flat arrays out, no torch/backend imports.
 

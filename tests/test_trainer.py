@@ -33,7 +33,8 @@ class TestTrainerRouting:
     @patch("titaninfra.engine.pretrain.run_train")
     def test_train_config_routes_to_run_train(self, mock_run):
         """Verify train config routes to run train."""
-        from titaninfra import StreamConfig, Trainer
+        from titaninfra import Trainer
+        from titaninfra.config import StreamConfig
         from titaninfra.trainer import TrainResult
 
         mock_run.return_value = TrainResult("train", "./ckpts", 1000, "qwen3/8B")
@@ -50,7 +51,8 @@ class TestTrainerRouting:
     @patch("titaninfra.engine.pretrain.run_train")
     def test_train_config_with_sft_fields(self, mock_run):
         """TrainConfig with SFT fields routes to run_train"""
-        from titaninfra import StreamConfig, Trainer
+        from titaninfra import Trainer
+        from titaninfra.config import StreamConfig
         from titaninfra.trainer import TrainResult
 
         mock_run.return_value = TrainResult("train", "./ckpts", 500, "qwen3/8B")
@@ -66,7 +68,8 @@ class TestTrainerRouting:
 
     def test_invalid_train_type_raises(self):
         """Verify invalid train type raises."""
-        from titaninfra import StreamConfig, Trainer
+        from titaninfra import Trainer
+        from titaninfra.config import StreamConfig
 
         with pytest.raises(TypeError, match="无法从 train 类型"):
             Trainer(
@@ -81,14 +84,15 @@ class TestMultiStreamRouting:
     @patch("titaninfra.engine.pretrain.run_train")
     def test_multi_stream_cpt(self, mock_run):
         """Verify multi stream cpt."""
-        from titaninfra import StreamConfig, Trainer
+        from titaninfra import Trainer
+        from titaninfra.config import StreamConfig
         from titaninfra.trainer import TrainResult
 
         mock_run.return_value = TrainResult("train", "./ckpts", 1000, "qwen3/8B")
 
         Trainer(
             model=make_test_model_config(name="qwen3/8B"),
-            train=make_test_train_config(lr=5e-5, steps=100),
+            train=make_test_train_config(optimizer={"lr": 5e-5}, steps=100),
             streams=[
                 StreamConfig(tokenizer_name="qwen3", local="/data/text", proportion=0.7),
                 StreamConfig(tokenizer_name="qwen3", local="/data/sft", data_type="messages", add_bos_eos=False, proportion=0.3),
@@ -99,7 +103,7 @@ class TestMultiStreamRouting:
 
 def test_mixed_stream_stage_is_cpt():
     """Text+message streams produce CPT, not SFT checkpoint/result metadata."""
-    from titaninfra import StreamConfig
+    from titaninfra.config import StreamConfig
     from titaninfra.engine.pretrain import _infer_stage
 
     text = StreamConfig(tokenizer_name="qwen3", local="/data/text", proportion=0.7)

@@ -7,7 +7,7 @@ import torch.distributed.checkpoint as dcp
 from safetensors.torch import load_file, save_file
 
 from titaninfra.rl import inkling2_draft_export as export
-from titaninfra.rl.inkling2_draft import _draft_shapes
+from titaninfra.rl.inkling2_draft import MINI_DRAFT_TENSOR_COUNT, _draft_shapes
 from titaninfra.rl.inkling2_dspark import Inkling2DSparkDecoder
 
 
@@ -114,7 +114,7 @@ def test_export_round_trip_recombines_fusion_and_preserves_all_native_markov_wei
     assert (path / "config.json").read_bytes() == before["config.json"]
     payload = load_file(path / "mtp.safetensors")
     assert set(payload) == set(manifest["tensors"]) == set(state) - {"markov_head.fuse_weight"}
-    assert len(payload) == 54
+    assert len(payload) == MINI_DRAFT_TENSOR_COUNT == 54
     assert all(value.dtype == torch.bfloat16 for value in payload.values())
     assert not any("lm_head" in name or "embed_tokens" in name for name in payload)
     for name, value in payload.items():

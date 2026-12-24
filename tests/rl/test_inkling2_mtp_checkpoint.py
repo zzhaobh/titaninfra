@@ -7,7 +7,7 @@ import torch
 import torch.distributed.checkpoint as dcp
 from torch import nn
 
-from titaninfra.rl.config import Inkling2MTPConfig
+from titaninfra.config import Inkling2MTPConfig
 from titaninfra.rl.services.inkling2_mtp import (
     MINI_CONFIG_SHA256,
     MINI_DRAFT_SHA256,
@@ -39,7 +39,7 @@ class _MiniDecoder(nn.Module):
 
 
 @pytest.fixture
-def make_draft(monkeypatch, tmp_path):
+def mini_decoder(monkeypatch, tmp_path):
     def from_raw(path, *, expected_sha256, expected_config_sha256, device):
         assert path == tmp_path
         assert device == _CPU
@@ -49,6 +49,9 @@ def make_draft(monkeypatch, tmp_path):
 
     monkeypatch.setattr(Inkling2DSparkDecoder, "from_raw", staticmethod(from_raw))
 
+
+@pytest.fixture
+def make_draft(mini_decoder, tmp_path):
     def make(*, probe_loss=False, **config):
         draft = OnlineDraft(Inkling2MTPConfig(raw_model_path=str(tmp_path), **config), probe_loss=probe_loss)
         draft.initialize(_CPU)
@@ -65,7 +68,7 @@ def _policy():
     )
 
 
-def _update(draft, policy, *, expected_version, eligible=True):
+def _draft_inputs(eligible=True):
     labels = torch.tensor([0, 1, 0, 1, -100])
     positions = torch.tensor([0, 1, 2, 0, 0])
     padding = torch.tensor([False, False, False, False, True])
@@ -84,6 +87,11 @@ def _update(draft, policy, *, expected_version, eligible=True):
             features=torch.arange(40, dtype=torch.float32).reshape(5, 4, 2) / 40,
         )
     ]
+    return batch, taps
+
+
+def _update(draft, policy, *, expected_version, eligible=True):
+    batch, taps = _draft_inputs(eligible)
     metrics = draft.update(policy, [[batch]], taps, expected_version)
     assert not taps
     return metrics
@@ -134,6 +142,82 @@ def test_committed_draft_dcp_restores_adamw_and_exact_next_step(make_draft, tmp_
     assert _update(resumed, policy, expected_version=2) == _update(continuous, policy, expected_version=2)
     assert resumed.commit(3) == continuous.commit(3) == 2
     _assert_equal_state(resumed.state_dict(), continuous.state_dict())
+
+
+def test_logs_only_actor_keeps_draft_and_publication_across_empty_draw(mini_decoder, monkeypatch, tmp_path):
+    from contextlib import nullcontext
+    from dataclasses import asdict
+
+    from tests.rl import test_trainer_service as service
+    from tests.rl.test_monarch_actors import _call
+    from tests.rl.test_renderer_effort_checkpoint import _make_mini_service, _recipe
+    from titaninfra.models.inkling2_loop import draft_taps
+    from titaninfra.rl.runtime.actors import TrainerActor
+    from titaninfra.rl.services import trainer
+
+    recipe = _recipe(tmp_path, effort=0.0)
+    config = recipe.model_copy(
+        update={
+            "train": recipe.train.model_copy(update={"logging": {"save_weights": False}}),
+            "mtp": Inkling2MTPConfig(raw_model_path=str(tmp_path)),
+        }
+    )
+    fakes = _make_mini_service(monkeypatch, tmp_path, config=config)
+    monkeypatch.setattr(trainer, "_get_local_device", lambda: _CPU)
+    monkeypatch.setattr(trainer, "_expected_hf_keys", lambda path: ("lm_head.weight",))
+    actor = TrainerActor(fakes.service)
+    run = service._run
+    run(_call(actor, "initialize"))
+    draft = fakes.engine.extra_states["inkling2_mtp"]
+
+    # Supply the tiny policy projections and aligned hidden features. The
+    # service owns the real draft AdamW update, commit and barrier receipt.
+    vars(fakes.engine.model_parts[0]).update(vars(_policy()))
+    taps = []
+    monkeypatch.setattr(draft_taps, "capture_draft_taps", lambda model: nullcontext(taps))
+    forward = fakes.engine.forward_backward
+
+    def forward_backward(**kwargs):
+        for group in kwargs["microbatch_groups"]:
+            for microbatch in group:
+                batch, features = _draft_inputs()
+                vars(microbatch).update(vars(batch))
+                taps.extend(features)
+        return forward(**kwargs)
+
+    monkeypatch.setattr(fakes.engine, "forward_backward", forward_backward)
+    groups = [service._trainable_group(f"g{i}", rewards=(1.0, 0.0, 0.0, 1.0)) for i in range(2)]
+    result = run(_call(actor, "train_with_metrics", groups, expected_version=0))
+    assert result.policy_version == result.metrics["mtp/updated"] == result.metrics["mtp/version"] == 1
+    snapshot = deepcopy(draft.state_dict())
+    assert all(slot["step"].item() == 1 for slot in snapshot["adamw"]["state"].values())
+    assert any(torch.count_nonzero(slot["exp_avg"]) for slot in snapshot["adamw"]["state"].values())
+    receipt = run(_call(actor, "publish_weights", 1))
+    assert fakes.transfer.send_calls == 1
+    verification = service._bound_publication()["weight_verification"]
+    state = service._barrier_state(1, len(groups), 1)
+    state["totals"]["accepted"] = sum(len(group.rollouts) for group in groups)
+    issued = dict(state, weight_receipt=asdict(receipt), weight_verification=verification)
+    assert run(_call(actor, "save_checkpoint", issued, optimizer_updated=True)) is False
+    committed = run(_call(actor, "resume_state"))
+    assert committed["inkling2_mtp"] == draft.receipt(1)
+    assert committed["weight_receipt"] == asdict(receipt)
+    assert committed["weight_verification"] == verification
+
+    path = service._sidecar_path(fakes.ckpt_root, 1)
+    assert not path.parent.exists()
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"read-only sentinel")
+    empty = service._empty_barrier_after(state, config.algorithm)
+    changed = dict(empty, weight_verification=dict(verification, changed_keys=("other",)))
+    with pytest.raises(trainer.TrainerStateError, match="publication weight_verification"):
+        run(_call(actor, "save_checkpoint", changed, optimizer_updated=False))
+    assert run(_call(actor, "resume_state")) == committed
+    assert run(_call(actor, "save_checkpoint", empty, optimizer_updated=False)) is False
+    assert run(_call(actor, "resume_state")) == service._empty_barrier_after(committed, config.algorithm)
+    _assert_equal_state(draft.state_dict(), snapshot)
+    assert not any(call[0] == "save_checkpoint" for call in fakes.engine.calls)
+    assert list(path.parent.iterdir()) == [path] and path.read_bytes() == b"read-only sentinel"
 
 
 def test_initializing_factory_drafter_preserves_cpu_rng(make_draft):

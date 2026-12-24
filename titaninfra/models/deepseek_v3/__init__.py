@@ -47,6 +47,7 @@ from torchtitan.models.common.moe.sharding import router_gate_sharding_config, r
 from torchtitan.models.common.param_init import depth_scaled_std
 from torchtitan.models.common.rope import YaRNScalingConfig
 
+from titaninfra.config._moe_balance import get_moe_balance
 from titaninfra.models._tt_compat import make_token_dispatcher_config
 
 from .attention import DeepSeekMLAAttention
@@ -343,7 +344,7 @@ def _build_dsv3_layers(
                     w2_param_init=_depth_init(layer_id),
                     enable_sp=enable_sp,
                 ),
-                load_balance_coeff=1e-3,
+                load_balance_coeff=get_moe_balance("deepseek_v3").bias_gamma,
                 enable_sp=enable_sp,
             )
 

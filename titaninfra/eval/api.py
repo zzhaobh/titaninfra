@@ -10,8 +10,10 @@ from pathlib import Path
 from time import perf_counter
 from typing import TYPE_CHECKING
 
+import titaninfra.config as _config
+
 from . import reporting
-from .offline import EvalConfig, _build_summary, _evaluate, _parse, _validate_hf
+from .offline import _build_summary, _evaluate, _parse, _validate_hf
 from .scoring import validate_gold
 from .tasks import DEFAULT_SCORERS, _messages, examples_from_rows, load_examples
 from .vllm_backend import GenerationBackend, VLLMOfflineBackend
@@ -234,7 +236,7 @@ class Evaluator:
             tokenizer_loader = load_tokenizer
         self.tokenizer = tokenizer_loader(str(tok_path), local_files_only=True, trust_remote_code=trust_remote_code)
         self._policy = stop_policy_for(self.tokenizer, family)
-        self._config = EvalConfig(
+        self._config = _config.EvalConfig(
             self._model,
             Path("<memory>"),
             Path("<memory>"),
@@ -267,14 +269,14 @@ class Evaluator:
         messages = [dict(m) if isinstance(m, Mapping) else m for m in prompt]
         return self._render({"messages": _messages(messages)}, "prompt")
 
-    def _check_length(self, p: RenderedPrompt, c: EvalConfig, sid: str) -> None:
+    def _check_length(self, p: RenderedPrompt, c: _config.EvalConfig, sid: str) -> None:
         n = len(p.token_ids)
         if c.max_new_tokens < 1:
             raise ValueError("max_new_tokens must be positive")
         if c.max_model_len is not None and n + c.max_new_tokens > c.max_model_len:
             raise ValueError(f"{sid}: prompt {n} + {c.max_new_tokens} exceeds {c.max_model_len}")
 
-    def _generate(self, prompts, c: EvalConfig):
+    def _generate(self, prompts, c: _config.EvalConfig):
         backend = self._backend
         if backend is None:
             raise RuntimeError("Evaluator is closed")

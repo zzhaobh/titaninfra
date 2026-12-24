@@ -47,7 +47,7 @@ import numpy as np
 from torchtitan.rl.rollout.types import RolloutTurnID
 from torchtitan.rl.trainer.training_sample_builder import TrainingSample
 
-from titaninfra.rl.agent.config import PartialRolloutConfig
+from titaninfra.config import PartialRolloutConfig
 from titaninfra.rl.agent.trajectory import require_current_turn, validate_completion_versions
 from titaninfra.rl.agent.tree import iter_training_documents
 from titaninfra.rl.environments.message import MessageRollout
@@ -75,11 +75,13 @@ def rollout_to_training_documents(
     rollout: Rollout, advantage: float, *, group_index: int, rollout_index: int,
     partial_rollout: PartialRolloutConfig | None = None,
     record_response_origins: bool = False,
+    collect_block_ids: bool = True,
 ) -> list[Any]:
     """Project one rollout into independent Batcher documents, one per verified segment."""
     if isinstance(rollout, TreeRollout):
         return _tree_documents(
-            rollout, advantage, group_index, rollout_index, partial_rollout or rollout.partial_rollout
+            rollout, advantage, group_index, rollout_index, partial_rollout or rollout.partial_rollout,
+            collect_block_ids=collect_block_ids,
         )
     if not any(
         turn.compaction_event is not None or turn.bridge_action is BridgeAction.FULL_RENDER
@@ -87,7 +89,7 @@ def rollout_to_training_documents(
     ):
         sample = rollout_to_training_sample(
             rollout, advantage, group_index=group_index, rollout_index=rollout_index,
-            partial_rollout=partial_rollout,
+            partial_rollout=partial_rollout, collect_block_ids=collect_block_ids,
         )
         if record_response_origins and isinstance(sample, ExpertReplayTrainingSample) and len(rollout.turns) == 1:
             (turn,) = rollout.turns
@@ -110,7 +112,9 @@ def rollout_to_training_documents(
         turns = rollout.turns[segment.turn_start : segment.turn_end]
         first = replace(turns[0], bridge_action=None, prompt_prefix_len=None, compaction_event=None)
         view = replace(rollout, turns=(first, *turns[1:]))
-        sample = _pack_training_sample(view, advantage, group_index, rollout_index)
+        sample = _pack_training_sample(
+            view, advantage, group_index, rollout_index, collect_block_ids=collect_block_ids
+        )
         documents.append(
             replace(
                 sample,
@@ -132,7 +136,7 @@ def rollout_to_training_documents(
     return documents
 
 
-def _tree_documents(rollout, advantage, group_index, rollout_index, partial_rollout):
+def _tree_documents(rollout, advantage, group_index, rollout_index, partial_rollout, *, collect_block_ids):
     from titaninfra.rl.agent.trajectory import summary_training_samples
 
     if not rollout.status.is_trainable:
@@ -170,7 +174,9 @@ def _tree_documents(rollout, advantage, group_index, rollout_index, partial_roll
     samples = []
     for doc in iter_training_documents(tree):
         view = Rollout(rollout.sample_id, rollout.policy_version, rollout.status, doc.turns)
-        sample = _pack_training_sample(view, advantage * doc.weight, group_index, rollout_index)
+        sample = _pack_training_sample(
+            view, advantage * doc.weight, group_index, rollout_index, collect_block_ids=collect_block_ids
+        )
         sample.loss_mask[:] &= doc.loss_mask
         sample.logprobs[~sample.loss_mask] = 0
         sample.advantage[~sample.loss_mask] = 0
@@ -187,6 +193,7 @@ def rollout_to_training_sample(
     group_index: int = 0,
     rollout_index: int = 0,
     partial_rollout: PartialRolloutConfig | None = None,
+    collect_block_ids: bool = True,
 ) -> TrainingSample:
     """Pack one trainable ``rollout`` into an upstream ``TrainingSample``.
 
@@ -234,7 +241,9 @@ def rollout_to_training_sample(
     if isinstance(rollout, TreeRollout):
         raise ValueError('tree training requires rollout_to_training_documents')
     _validate_training_versions(rollout, partial_rollout)
-    return _pack_training_sample(rollout, advantage, group_index, rollout_index)
+    return _pack_training_sample(
+        rollout, advantage, group_index, rollout_index, collect_block_ids=collect_block_ids
+    )
 
 
 @dataclass(kw_only=True, slots=True)
@@ -274,10 +283,13 @@ def _message_weight(completion: Completion, *, resolved=False) -> float:
     return float(weight)
 
 
-def _supervise(sample: TrainingSample, rollout: Rollout) -> TrainingSample:
+def _supervise(sample: TrainingSample, rollout: Rollout, *, collect_block_ids: bool) -> TrainingSample:
+    # The metric-only tags are independent of the policy weights and loss mask.
     weights = [_message_weight(turn.completion, resolved=bool(turn.token_scales)) for turn in rollout.turns]
     ids = None
-    if any(t.block_spans for t in rollout.turns) and not isinstance(sample, ExpertReplayTrainingSample):
+    if collect_block_ids and not isinstance(sample, ExpertReplayTrainingSample) and any(
+        t.block_spans for t in rollout.turns
+    ):
         from titaninfra.rl.diagnostics.blocks import KINDS
 
         ids = np.zeros(len(sample.token_ids), dtype=np.uint8)
@@ -308,10 +320,10 @@ def _supervise(sample: TrainingSample, rollout: Rollout) -> TrainingSample:
 
 
 def _pack_training_sample(
-    rollout: Rollout, advantage: float, group_index: int, rollout_index: int
+    rollout: Rollout, advantage: float, group_index: int, rollout_index: int, *, collect_block_ids: bool
 ) -> TrainingSample:
     sample = _pack_unweighted_sample(rollout, advantage, group_index, rollout_index)
-    return _supervise(sample, rollout)
+    return _supervise(sample, rollout, collect_block_ids=collect_block_ids)
 
 
 def _pack_unweighted_sample(
@@ -702,7 +714,7 @@ def rollout_to_actor_critic_training_sample(
     if any(turn.token_scales or _message_weight(turn.completion) != 1 for turn in rollout.turns):
         raise ValueError("GAE requires independent temporal and critic masks for message weights")
     base = rollout_to_training_sample(
-        rollout, 0.0, group_index=group_index, rollout_index=rollout_index
+        rollout, 0.0, group_index=group_index, rollout_index=rollout_index, collect_block_ids=False
     )
     if rollout.reward is None:
         raise ValueError(

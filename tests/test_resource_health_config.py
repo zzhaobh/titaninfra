@@ -1,11 +1,11 @@
 import pytest
 from pydantic import ValidationError
 
-from titaninfra.monitoring.config import LoggingConfig
+from titaninfra.config import PeriodicDiagnosticsConfig
 
 
 def test_resource_monitor_defaults_and_bounds():
-    config = LoggingConfig()
+    config = PeriodicDiagnosticsConfig()
     assert config.resources.enabled is False
     assert config.resources.training_memory is False
     assert config.resources.interval_seconds == 5
@@ -13,9 +13,9 @@ def test_resource_monitor_defaults_and_bounds():
     assert config.resources.vllm_scrape is False
     for value in (0, -1, float("inf")):
         with pytest.raises(ValidationError):
-            LoggingConfig(resources={"interval_seconds": value})
+            PeriodicDiagnosticsConfig(resources={"interval_seconds": value})
     with pytest.raises(ValidationError):
-        LoggingConfig(resources={"queue_capacity": True})
+        PeriodicDiagnosticsConfig(resources={"queue_capacity": True})
 
 
 @pytest.mark.parametrize('switch', ['vllm_scrape', 'training_memory'])
@@ -25,13 +25,13 @@ def test_resource_subswitch_requires_explicit_enable(switch, enabled):
     if enabled is not None:
         resources['enabled'] = enabled
     with pytest.raises(ValueError, match='enabled=True'):
-        LoggingConfig(resources=resources)
+        PeriodicDiagnosticsConfig(resources=resources)
 
 
 @pytest.mark.parametrize('switches', [{}, {'vllm_scrape': True}, {'training_memory': True},
                                     {'vllm_scrape': True, 'training_memory': True}])
 def test_resource_monitor_explicit_opt_in(switches):
-    config = LoggingConfig(resources={'enabled': True, **switches})
+    config = PeriodicDiagnosticsConfig(resources={'enabled': True, **switches})
     assert config.resources.enabled is True
     for name, value in switches.items():
         assert getattr(config.resources, name) is value

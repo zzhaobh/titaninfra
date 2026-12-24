@@ -82,15 +82,15 @@ def make_completion(text):
 
 def make_rl_config(rubric):
     from tests.conftest import make_test_model_config, make_test_train_config
-    from titaninfra.rl import (
+    from titaninfra.config import (
+        DisjointGPUConfig,
         FunctionEnvConfig,
         GRPOConfig,
-        MonarchConfig,
         RLConfig,
+        RLGeneratorConfig,
         RolloutConfig,
         StabilityConfig,
         SyncConfig,
-        VLLMConfig,
         VLLMWeightConfig,
     )
 
@@ -107,7 +107,7 @@ def make_rl_config(rubric):
             loss_reduction="token_mean",
         ),
         environment=FunctionEnvConfig(
-            dataset="titaninfra.rl.datasets.arithmetic:ArithmeticDataset.Config",
+            dataset="titaninfra.config:ArithmeticDatasetConfig",
             rollout_fn="examples.rl.math_env:rollout",
             max_turns=1,
             timeout_seconds=30,
@@ -122,13 +122,13 @@ def make_rl_config(rubric):
             logprobs_mode="processed_logprobs",
             seed=42,
         ),
-        resources=MonarchConfig(
+        resources=DisjointGPUConfig(
             trainer_gpus=2,
             generator_gpus=1,
             rollout_workers=1,
             max_concurrent_rollouts=8,
         ),
-        generator=VLLMConfig(
+        generator=RLGeneratorConfig(
             base_url="http://127.0.0.1:18090",
             stop_token_ids=(163586,),
             policy_version=0,
@@ -151,7 +151,7 @@ def make_rl_config(rubric):
 
 
 def test_composite_requires_explicit_positive_weights_and_a_term():
-    from titaninfra.rl import CompositeRubricConfig, RewardTermConfig
+    from titaninfra.config import CompositeRubricConfig, RewardTermConfig
 
     with pytest.raises(ValidationError):
         CompositeRubricConfig(normalize="weight_sum")
@@ -163,7 +163,7 @@ def test_composite_requires_explicit_positive_weights_and_a_term():
 
 
 def test_term_configs_are_frozen_forbid_extra_and_validate_trusted_paths():
-    from titaninfra.rl import GroupTermConfig, RewardTermConfig
+    from titaninfra.config import GroupTermConfig, RewardTermConfig
 
     term = RewardTermConfig(fn="pkg.rewards:accuracy", weight=0.5)
     assert term.fn == "pkg.rewards:accuracy"
@@ -192,7 +192,7 @@ def test_term_configs_are_frozen_forbid_extra_and_validate_trusted_paths():
 
 
 def test_composite_config_admits_terms_group_or_both_but_never_neither():
-    from titaninfra.rl import CompositeRubricConfig, GroupTermConfig, RewardTermConfig
+    from titaninfra.config import CompositeRubricConfig, GroupTermConfig, RewardTermConfig
 
     term = RewardTermConfig(fn="pkg.rewards:accuracy", weight=1.0)
     group = GroupTermConfig(fn="pkg.rewards:rank", weight=1.0)
@@ -218,7 +218,7 @@ def test_composite_config_admits_terms_group_or_both_but_never_neither():
 
 
 def test_composite_config_rejects_group_fn_duplicating_a_term_fn():
-    from titaninfra.rl import CompositeRubricConfig, GroupTermConfig, RewardTermConfig
+    from titaninfra.config import CompositeRubricConfig, GroupTermConfig, RewardTermConfig
 
     term = RewardTermConfig(fn="pkg.rewards:accuracy", weight=1.0)
     with pytest.raises(ValidationError, match="group fn"):
@@ -238,7 +238,7 @@ def test_composite_config_rejects_group_fn_duplicating_a_term_fn():
 
 
 def test_rl_config_rubric_union_accepts_function_and_composite_payloads():
-    from titaninfra.rl import (
+    from titaninfra.config import (
         CompositeRubricConfig,
         FunctionRubricConfig,
         GroupTermConfig,

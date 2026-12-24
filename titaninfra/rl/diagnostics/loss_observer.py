@@ -6,12 +6,9 @@ globals, or running a second model forward. On every call it:
 
 1. forwards to the inner loss and returns the original ``(loss, metrics)``
    objects verbatim — training semantics are untouched;
-2. under ``torch.no_grad()``, recomputes the per-token trainer logprobs from
-   the logits the engine already produced, with exactly the upstream DAPO
-   arguments (``compute_logprobs`` with ``vocab_parallel_group=
-   spmd_mesh_group("tp")``, ``return_entropy=True``,
-   ``global_vocab_size=inner.global_vocab_size`` and the batch
-   ``temperature``);
+2. under ``torch.no_grad()``, scores those logits with the same TP group,
+   global vocabulary and temperature as the upstream DAPO loss. The
+   observer skips entropy because it consumes only log probabilities.
 3. stashes a detached ``(trainer_logprobs, generator_logprobs, mask)`` triple,
    where the effective mask is ``loss_mask & isfinite(generator_logprobs)``
    in observation-only mode. Parity checks the original loss mask so
@@ -167,11 +164,11 @@ class LogprobULPObserver:
         from torchtitan.distributed.spmd_types import spmd_mesh_group
 
         with torch.no_grad():
-            trainer_logprobs, _entropy = compute_logprobs(
+            trainer_logprobs = compute_logprobs(
                 pred,
                 labels,
                 vocab_parallel_group=spmd_mesh_group("tp"),
-                return_entropy=True,
+                return_entropy=False,
                 global_vocab_size=self._inner.global_vocab_size,
                 temperature=temperature,
             )

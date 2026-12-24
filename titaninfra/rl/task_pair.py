@@ -10,95 +10,14 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from importlib import metadata
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 
-from pydantic import BaseModel, ConfigDict
+import titaninfra.config.task_pair as task_pair
+from titaninfra.config import DistMuonConfig, MuonAdamWConfig
+from titaninfra.config._gpu_manifest import _LEGACY_DEDICATED_MEMORY
 
 if TYPE_CHECKING:
-    from titaninfra.rl.config import RLConfig
-
-
-class ToolTaskPair(BaseModel):
-    """Binding published by a trusted two-turn dataset module and verified at resolution."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-    dataset: str
-    factory: str
-    rubric: str
-    tool: Literal["calculator", "search"]
-    dataset_seed: int
-
-
-_GEOMETRY = "titaninfra.rl.datasets.geometry3k:tasks"
-_GRID = "titaninfra.rl.gym:image_qa_dataset"
-_IMAGE_FACTORY = "titaninfra.rl.gym:make_image_qa_environment"
-_IMAGE_REWARDS = {
-    _GEOMETRY: "titaninfra.rl.rubrics.geometry3k:geometry3k_reward",
-    _GRID: "titaninfra.rl.gym:image_qa_reward",
-}
-
-
-def _validate_geometry(config: RLConfig) -> None:
-    env = config.environment
-    kwargs = env.dataset_kwargs
-    path = kwargs.get("path")
-    limit = kwargs.get("max_samples")
-    if (
-        not isinstance(path, str)
-        or not path.strip()
-        or kwargs.get("split") != "train"
-        or kwargs.keys() - {"path", "split", "max_samples"}
-        or ("max_samples" in kwargs and (type(limit) is not int or limit < 1))
-    ):
-        raise ValueError("Geometry3K task pair requires a local path, train split and optional positive max_samples")
-    evaluation = config.evaluation
-    if evaluation and (
-        evaluation.dataset != _GEOMETRY or evaluation.dataset_kwargs != {"path": path, "split": "validation"}
-    ):
-        raise ValueError("Geometry3K task pair requires validation from the training snapshot")
-
-
-def validate_task_pair(config: RLConfig) -> None:
-    """Check config-only constraints before importing a dataset or opening its files."""
-    env = config.environment
-    factory = getattr(env, "factory", None)
-    reward = getattr(config.rubric, "fn", None)
-    pair = config.task_pair
-    if env.dataset in _IMAGE_REWARDS:
-        if (
-            pair
-            or factory != _IMAGE_FACTORY
-            or reward != _IMAGE_REWARDS[env.dataset]
-            or (env.dataset == _GEOMETRY and env.max_turns != 1)
-            or not config.generator.image_inputs
-        ):
-            raise ValueError("image task pair requires the matching factory, turn budget, input mode and rubric")
-        if env.dataset == _GEOMETRY:
-            _validate_geometry(config)
-        else:
-            count = env.dataset_kwargs.get("count", 64)
-            if env.dataset_kwargs.keys() - {"count"} or type(count) is not int or count < 1:
-                raise ValueError("grid task pair accepts only a positive integer count")
-    elif pair is not None:
-        if (
-            (env.dataset, factory, reward) != (pair.dataset, pair.factory, pair.rubric)
-            or env.dataset_kwargs
-            or env.max_turns != 2
-            or env.dataset_mode != "fixed_batch"
-            or config.generator.image_inputs
-        ):
-            raise ValueError(
-                "tool task pair requires its declared dataset, factory and rubric in two-turn fixed_batch mode"
-            )
-    elif (
-        isinstance(env.dataset, str)
-        and env.dataset.startswith("examples.rl.")
-        and env.dataset.endswith((":gsm8k_tool_dataset", ":search_qa_dataset"))
-    ):
-        # A serialized example must not become an unchecked custom recipe by dropping its binding.
-        raise ValueError("missing task pair declaration for the tool dataset")
-    elif reward == _IMAGE_REWARDS[_GEOMETRY]:
-        raise ValueError("image task pair rubric does not match the dataset")
+    from titaninfra.config import RLConfig, TrainConfig
 
 
 def _digest(value: Any) -> str:
@@ -169,17 +88,13 @@ def _versions() -> dict:
     return versions
 
 
-def uses_task_pair_binding(config: RLConfig) -> bool:
-    return config.environment.dataset in _IMAGE_REWARDS or config.task_pair is not None
-
-
 def resolve_task_pair(
     config: RLConfig, *, runtime_identity: Mapping[str, Any] | None = None
 ) -> TaskPairManifest | None:
     """Resolve the same trusted callables and inputs on each participant, once at startup."""
-    validate_task_pair(config)
+    task_pair.validate_task_pair(config)
     env = config.environment
-    if not uses_task_pair_binding(config):
+    if not task_pair.uses_task_pair_binding(config):
         return None
 
     from titaninfra.rl.runtime.monarch import _resolve_trusted_path
@@ -195,7 +110,7 @@ def resolve_task_pair(
         if role == "dataset" and config.task_pair and getattr(module, "TASK_PAIR", None) != config.task_pair:
             raise ValueError("task pair differs from trusted dataset declaration")
         sources[role] = hashlib.sha256(inspect.getsource(module).encode()).hexdigest()
-    content = _geometry_content(config) if env.dataset == _GEOMETRY else _sample_content(config)
+    content = _geometry_content(config) if env.dataset == task_pair.GEOMETRY_DATASET_PATH else _sample_content(config)
     content.update(
         **paths,
         source_sha256=sources,
@@ -265,55 +180,140 @@ def _assets(root: Path, cached: tuple[_Asset, ...] = ()) -> tuple[_Asset, ...]:
         return tuple(pool.map(inspect_asset, paths))
 
 
+def _optimization_identity(train: TrainConfig) -> dict:
+    """Bind active optimizer choices while preserving fixed-warmup AdamW digests.
+
+    Older checkpoints cannot attest a warmup ratio, Muon recipe or rule order.
+    Resume those runs with their original revision or use a fresh checkpoint root.
+    """
+    from titaninfra.config.optimizer import _MUON_REQUIRED_FIELDS
+    from titaninfra.config.train import resolve_warmup_steps
+
+    optimizer = train.optimizer
+    scheduler = train.scheduler
+    # The task-pair digest is over the existing flat wire format, even for
+    # newly typed recipes. Preserve omissions and the original field names.
+    optimization = train.model_dump(
+        mode="json",
+        include={
+            "seed", "freeze_params", "vision_training", "seq_len", "global_batch_size",
+            "local_batch_size", "max_grad_norm", "shuffle_seed",
+        },
+    )
+    optimization.update(
+        optimizer_name=optimizer.name,
+        optimizer_implementation=optimizer.implementation,
+        optimizer_state_dtype=optimizer.state_dtype,
+        **optimizer.model_dump(
+            mode="json", include={"lr", "beta1", "beta2", "eps", "weight_decay", "layer_lr_overrides"}
+        ),
+        lr_decay_type=scheduler.name,
+        min_lr_ratio=scheduler.min_lr_ratio,
+        decay_ratio=scheduler.decay_ratio,
+        warmup_steps=resolve_warmup_steps(train, train.steps),
+    )
+    if isinstance(optimizer, (MuonAdamWConfig, DistMuonConfig)):
+        if optimizer.muon_ns_inductor_deterministic is not None:
+            optimization["muon_ns_inductor_deterministic"] = optimizer.muon_ns_inductor_deterministic
+        if isinstance(optimizer, DistMuonConfig) and optimizer.dist_muon_compile_ns is None:
+            # K3 has a fixed layout and RMS scaling.
+            fields = {"muon_lr", "muon_weight_decay", "muon_momentum", "muon_nesterov", "muon_ns_steps"}
+        else:
+            fields = set(_MUON_REQUIRED_FIELDS)
+        optimization.update(optimizer.model_dump(mode="json", include=fields))
+        if isinstance(optimizer, DistMuonConfig) and optimizer.dist_muon_compile_ns is not None:
+            # Mini binds the training horizon and the effective kernel.
+            optimization["steps"] = train.steps
+            optimization["dist_muon_compile_ns"] = optimizer.dist_muon_compile_ns
+            optimization["dist_muon_ns_backend"] = optimizer.dist_muon_ns_backend or "titaninfra"
+        elif isinstance(optimizer, MuonAdamWConfig) and optimizer.muon_qk_clip_tau is not None:
+            optimization["muon_qk_clip_tau"] = optimizer.muon_qk_clip_tau
+    if optimizer.layer_lr_overrides and len(optimizer.layer_lr_overrides) > 1:
+        # Canonical JSON sorts mapping keys, but the first matching pattern wins.
+        optimization["layer_lr_order"] = list(optimizer.layer_lr_overrides)
+    if scheduler.warmup_ratio is not None:
+        optimization["warmup_ratio"] = scheduler.warmup_ratio
+    return optimization
+
+
+def mini_dist_muon_digest(config: RLConfig) -> str | None:
+    """Bind the Mini optimizer on RL checkpoints even without a task pair."""
+    train = getattr(config, "train", None)
+    optimizer = getattr(train, "optimizer", None)
+    if not isinstance(optimizer, DistMuonConfig) or optimizer.dist_muon_compile_ns is None:
+        return None
+    from titaninfra.config._dist_muon import mini_dist_muon_layout
+    from titaninfra.config._pipeline import validate_rl_mesh
+
+    mesh = validate_rl_mesh(config)
+    layout = mini_dist_muon_layout(mesh["dp_replicate"], mesh["dp_shard"], mesh["ep"])
+    if layout is None or config.model.name != "inkling2_loop/Mini":
+        raise ValueError("Mini DistMuon checkpoint requires a supported full-matrix trainer layout")
+    return _digest(
+        {
+            "layout": layout,
+            "trainer_gpus": config.resources.trainer_gpus,
+            "ep_backend": config.model.ep_backend,
+            "freeze_router": config.model.freeze_router,
+            "param_dtype": config.model.param_dtype,
+            "dtype": config.model.dtype,
+            "reduce_dtype": config.model.reduce_dtype,
+            "optimization": _optimization_identity(train),
+        }
+    )
+
+
 def _runtime_identity(config: RLConfig, assets: tuple[_Asset, ...]) -> dict:
-    resources = {"trainer_gpus", "generator_gpus", "colocate_generators", "rollout_workers"}
-    if config.resources.global_rollout_pool:
-        resources.update({"global_rollout_pool", "max_concurrent_rollouts", "max_concurrent_rollout_groups"})
+    from titaninfra.config import AsyncConfig, PipelinedConfig
+
+    # Preserve the task-pair wire format across the placement migration.
+    # The resolved recipe checksum covers the shared-card budget and device IDs.
+    placement = config.resources
+    resources = {
+        "trainer_gpus": placement.trainer_gpus,
+        "generator_gpus": placement.generator_gpus,
+        "colocate_generators": placement.is_colocated,
+        "rollout_workers": placement.rollout_workers,
+    }
+    if placement.global_rollout_pool:
+        resources.update(
+            global_rollout_pool=True,
+            max_concurrent_rollouts=placement.max_concurrent_rollouts,
+            max_concurrent_rollout_groups=placement.max_concurrent_rollout_groups,
+        )
+
+    # The historical generator section contained the dedicated-card budget.
+    # On partial overlap the final replica is dedicated. Fully shared runs
+    # carried the unused generator default, even with a custom shared budget.
+    generator = config.generator_for_replica(placement.generator_gpus - 1).model_dump(
+        mode="json",
+        exclude={
+            "base_url",
+            "policy_version",
+            "expected_weight_version",
+            "request_timeout_seconds",
+            "weight_request_timeout_seconds",
+        },
+    )
+    if placement.is_colocated and placement.trainer_gpus == placement.generator_gpus:
+        generator["gpu_memory_utilization"] = _LEGACY_DEDICATED_MEMORY
+    schedule = config.schedule
+    if isinstance(schedule, AsyncConfig):
+        schedule_identity = schedule.model_dump(mode="json")
+    elif isinstance(schedule, PipelinedConfig):
+        schedule_identity = schedule.mode
+    else:
+        schedule_identity = config.physical_schedule
     return {
         "asset_sha256": {asset.name: asset.sha256 for asset in assets},
         "model": config.model.model_dump(mode="json"),
         **({"balance_packed_rows": True} if config.balance_packed_rows else {}),
         **({"deterministic_training": True} if config.deterministic_training else {}),
         "algorithm": config.algorithm.model_dump(mode="json"),
-        "optimization": config.train.model_dump(
-            mode="json",
-            include={
-                "seed",
-                "lr",
-                "optimizer_name",
-                "optimizer_implementation",
-                "optimizer_state_dtype",
-                "muon_ns_inductor_deterministic",
-                "beta1",
-                "beta2",
-                "eps",
-                "weight_decay",
-                "freeze_params",
-                "vision_training",
-                "seq_len",
-                "warmup_steps",
-                "global_batch_size",
-                "local_batch_size",
-                "max_grad_norm",
-                "min_lr_ratio",
-                "shuffle_seed",
-                "decay_ratio",
-                "layer_lr_overrides",
-                "lr_decay_type",
-            },
-        ),
-        "resources": config.resources.model_dump(mode="json", include=resources),
-        "generator": config.generator.model_dump(
-            mode="json",
-            exclude={
-                "base_url",
-                "policy_version",
-                "expected_weight_version",
-                "request_timeout_seconds",
-                "weight_request_timeout_seconds",
-            },
-        ),
-        "schedule": config.schedule.mode,
+        "optimization": _optimization_identity(config.train),
+        "resources": resources,
+        "generator": generator,
+        "schedule": schedule_identity,
         "transfer_dtype": config.weights.transfer_dtype,
         **config.weights.model_dump(mode="json", include={"match_inkling2_hf_export_dtypes"}),
         **config.model_dump(mode="json", include={"max_num_documents"}, exclude_none=True),
@@ -338,8 +338,8 @@ class TaskPairBinding:
 
 def bind_task_pair(config: RLConfig, hf_path: str, attempt_root: Path | None = None) -> TaskPairBinding | None:
     """Resolve known inputs before allocating actors. Custom recipes retain their existing contract."""
-    validate_task_pair(config)
-    if not uses_task_pair_binding(config):
+    task_pair.validate_task_pair(config)
+    if not task_pair.uses_task_pair_binding(config):
         return None
     assets = _assets(Path(hf_path))
     manifest = resolve_task_pair(config, runtime_identity=_runtime_identity(config, assets))

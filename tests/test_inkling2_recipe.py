@@ -21,13 +21,14 @@ def test_mini_recipe(mode, expected_stage, ep, lr, steps, tmp_path):
     assert model.name == "inkling2_loop/Mini"
     assert (model.ep, model.dp_shard, model.ep_backend) == (ep, 4, "standard")
     assert model.freeze_expert_bias == (mode != "scratch")
-    assert (train.lr, train.steps) == (lr, steps)
+    assert train.data_loading == "streaming" and train.uses_grain and not train.receives_rollouts
+    assert (train.optimizer.lr, train.steps) == (lr, steps)
     assert train.tokenizer_path == "mini"
     assert (train.initial_load_path, train.initial_load_in_hf) == (
         (None, False) if mode == "scratch" else ("mini", True)
     )
     assert train.seq_len == 32_768 and train.global_batch_size == -1
-    assert model.param_dtype == "fp32" and train.optimizer_state_dtype == "bf16"
+    assert model.param_dtype == "fp32" and train.optimizer.state_dtype == "bf16"
     assert streams[0].family == streams[0].tokenizer_name == "inkling2_loop"
     assert (streams[0].resolution_policy is not None) == (mode == "vision-sft")
     assert streams[0].add_bos_eos == (expected_stage == "pretrain")
@@ -72,8 +73,12 @@ def test_recipe_preserves_explicit_batch_and_rejects_incompatible_mesh(monkeypat
     assert train.global_batch_size == 4
     with pytest.raises(ValueError, match="dp_shard"):
         build_config("sft", dp_shard=3, **opts)
-    with pytest.raises(ValueError, match="ep must divide"):
+    with pytest.raises(ValueError, match=r"model\.ep=4.*divide model\.dp_shard=2"):
         build_config("sft", dp_shard=2, ep=4, **opts)
+    monkeypatch.setenv("WORLD_SIZE", "6")
+    assert build_config("sft", dp_shard=-1, ep=2, **opts)[0].ep == 2
+    with pytest.raises(ValueError, match=r"WORLD_SIZE=6 resolves model\.dp_shard=6.*model\.ep=4 must divide"):
+        build_config("sft", dp_shard=-1, ep=4, **opts)
 
 
 def test_auto_grain_target_scales_with_resolved_dp():
@@ -95,7 +100,7 @@ def test_resume_from_exact_dcp_with_original_schedule(tmp_path):
     _, train, _ = build_config("pretrain", resume_step=str(step), **kwargs)
     assert train.initial_load_path == str(step) and train.resume_from is None
     assert train.initial_load_in_hf is False and train.initial_load_model_only is False
-    assert train.tokenizer_path == "mini" and train.steps == 20 and train.warmup_steps == 5
+    assert train.tokenizer_path == "mini" and train.steps == 20 and train.scheduler.warmup_steps == 5
     assert train.exclude_from_loading == []
     assert train.seq_len == 32_768
     _, old_train, _ = build_config("pretrain", resume_step=str(step), seq_len=2048, **kwargs)
@@ -227,7 +232,7 @@ def test_sft_conversion_cli(tmp_path, fmt):
 
     from tests.multimodal.test_inkling2_loop import image
     from tests.sft.test_inkling2_loop import FAMILY, QA, ROOT
-    from titaninfra.config.data import ResolutionPolicy, StreamConfig
+    from titaninfra.config import ResolutionPolicy, StreamConfig
     from titaninfra.data.grain_documents import process_window
     from titaninfra.data.grain_records import read
     from titaninfra.data.grain_sources import RawRow
@@ -282,7 +287,7 @@ def test_grain_preview(mode):
     from titaninfra.engine.grain import loaders
 
     model, train, streams = build_config(mode, hf_path="mini", data="x", output="unused", check_data=True)
-    assert train.data_backend == "grain" and train.chunked_loss and train.loss_num_chunks == 8
+    assert train.data_loading == "streaming" and train.chunked_loss and train.loss_num_chunks == 8
     assert train.steps == (15 if mode == "sft" else 20)
     assert model.ep == (2 if mode == "pretrain" else 4)
     with pytest.raises(ValueError, match="requires a validated Inkling-2-Mini model spec"):
@@ -311,7 +316,7 @@ def test_vision_grain_preview():
         "vision-sft", hf_path="mini", data="x", output="unused", check_data=True, seq_len=2048
     )
     assert (model.ep, train.steps, train.global_batch_size, train.seq_len) == (4, 15, -1, 2048)
-    assert train.data_backend == "grain" and train.chunked_loss and train.loss_num_chunks == 8
+    assert train.data_loading == "streaming" and train.chunked_loss and train.loss_num_chunks == 8
     assert streams[0].data_type == "messages" and streams[0].resolution_policy.min_pixels == 1
     with pytest.raises(ValueError, match="requires a validated Inkling-2-Mini model spec"):
         loaders(streams, train, model, SimpleNamespace(layers=[]), "mini")
@@ -426,7 +431,7 @@ def test_mini_native_data(tmp_path, mode, trim):
     ) as dl:
         bind_schedule(candidate, train, dl)
         assert candidate.training.steps == train.steps and dl.target == (512 if trim else 256)
-        assert candidate.optim.lr_scheduler.warmup_steps == train.warmup_steps
+        assert candidate.optim.lr_scheduler.warmup_steps == train.scheduler.warmup_steps
         step = dl.prepare_step()
         it = iter(dl)
         if trim:
@@ -487,7 +492,17 @@ def test_mini_long_document_resume(tmp_path):
     model, train, streams = build_config(
         "scratch", hf_path=root, data=str(src), output="unused", seq_len=64, check_data=True
     )
-    train = train.model_copy(update=dict(global_batch_size=1, steps=3, shuffle=False, num_workers=0, warmup_steps=1))
+    train = train.model_copy(
+        update=dict(
+            global_batch_size=1,
+            steps=3,
+            shuffle=False,
+            num_workers=0,
+            scheduler={
+                "warmup_steps": 1,
+            },
+        )
+    )
     from titaninfra.models.inkling2_loop.flavors import model_registry
 
     cfg, _ = data_loaders(streams, train, model, root, model_registry(model.parse_name()[1]))

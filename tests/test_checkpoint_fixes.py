@@ -31,7 +31,7 @@ def test_exclude_from_loading_custom_still_works():
     """Verify exclude from loading custom still works."""
 
     config = make_test_train_config(
-        data_backend="torchtitan", exclude_from_loading=["dataloader", "lr_scheduler"]
+        data_loading="full_preload", exclude_from_loading=["dataloader", "lr_scheduler"]
     )
     assert "lr_scheduler" in config.exclude_from_loading
 
@@ -64,7 +64,7 @@ def test_new_checkpoint_advanced_fields_custom():
     """Verify new checkpoint advanced fields custom."""
 
     config = make_test_train_config(
-        data_backend="torchtitan",
+        data_loading="full_preload",
         async_checkpoint="async",
     )
     assert config.async_checkpoint == "async"
@@ -85,7 +85,7 @@ def test_config_serialization_roundtrip_with_new_fields():
     """Verify config serialization roundtrip with new fields."""
 
     config = make_test_train_config(
-        data_backend="torchtitan",
+        data_loading="full_preload",
         async_checkpoint="async_with_pinned_mem",
         exclude_from_loading=["dataloader"],
     )

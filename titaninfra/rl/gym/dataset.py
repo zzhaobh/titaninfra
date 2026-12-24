@@ -26,7 +26,8 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from titaninfra.rl.gym.config import (
+from titaninfra.config import IFGymConfig, RLGymConfig
+from titaninfra.config.gym import (
     BUILTIN_LICENSE,
     BUILTIN_SOURCE_DATASET,
     IF_GYM_VERSION,
@@ -36,8 +37,6 @@ from titaninfra.rl.gym.config import (
     MULTI_IF_DATASET,
     MULTI_IF_LICENSE,
     MULTI_IF_REVISION,
-    IFGymConfig,
-    RLGymConfig,
 )
 from titaninfra.rl.gym.instructions import check_instruction
 from titaninfra.rl.gym.scoring import IF_VERIFIER_VERSION

@@ -90,8 +90,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from titaninfra.rl.algorithms.grpo import GRPOConfig
-from titaninfra.rl.config import ScheduleMode
+from titaninfra.config import GRPOConfig, ScheduleMode
 from titaninfra.rl.errors import RolloutPolicyError
 from titaninfra.rl.scheduling.controller import (
     ControllerStateError,
@@ -1338,7 +1337,7 @@ import asyncio
 import logging
 import sys
 
-from titaninfra.rl.algorithms.grpo import GRPOConfig
+from titaninfra.config import GRPOConfig
 from titaninfra.rl.scheduling.pipelined import PipelinedController
 from titaninfra.rl.types import Rollout, RolloutGroup, RolloutStatus, RubricOutput, Sample
 

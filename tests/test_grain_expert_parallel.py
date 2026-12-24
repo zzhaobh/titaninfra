@@ -30,10 +30,10 @@ def _worker(rank, store):
 
 
 def _check(ctx, rank):
-    from titaninfra.models.inkling2_loop.flavors import _DEBUG, _moe
+    from titaninfra.models.inkling2_loop.flavors import MODEL_FLAVORS, _moe
     from titaninfra.models.inkling2_loop.model import Inkling2Mini
 
-    shape = replace(_DEBUG, num_experts=4, top_k=1)
+    shape = replace(MODEL_FLAVORS["debugmodel"], num_experts=4, top_k=1)
     moe = _moe(shape, enable_ep=True).build()
     model = nn.Module()
     model.layers = nn.ModuleList([nn.Module()])

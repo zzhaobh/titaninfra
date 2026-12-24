@@ -17,7 +17,8 @@ import numpy as np
 import pytest
 import torch
 
-from titaninfra.rl.expert_replay import ExpertReplayConfig, decode_routed_experts
+from titaninfra.config import ExpertReplayConfig
+from titaninfra.rl.expert_replay import decode_routed_experts
 from titaninfra.rl.expert_replay.visits import (
     layer_visit_schedule,
     layer_visit_slots_by_layer,

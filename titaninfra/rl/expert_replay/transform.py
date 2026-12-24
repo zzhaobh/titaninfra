@@ -40,9 +40,9 @@ import re
 
 from torchtitan.models.common.moe import TokenChoiceTopKRouter
 
+from titaninfra.config import ExpertReplayConfig
 from titaninfra.models.deepseek_v3.moe import DeepSeekV3Router
 from titaninfra.models.expert_replay.router import ExpertReplayRouter
-from titaninfra.rl.expert_replay import ExpertReplayConfig
 from titaninfra.rl.expert_replay.visits import layer_visit_schedule, layer_visit_slots_by_layer
 
 __all__ = ["apply_expert_replay_transform"]

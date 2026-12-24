@@ -13,10 +13,10 @@ from titaninfra.models.inkling2_loop.training import layer_lr_overrides
 
 def test_freeze_contract_requires_declared_complete_router_set():
     spec = model_registry("debugmodel")
-    train = NS(layer_lr_overrides=None)
+    train = NS(optimizer=NS(layer_lr_overrides=None))
     assert _layer_schedule(spec, train) == {}
     rules = layer_lr_overrides("debugmodel", freeze_router=True)
-    train.layer_lr_overrides = rules
+    train.optimizer.layer_lr_overrides = rules
     spec = _apply_moe_config(spec, None, None, freeze_router=True)
     schedule = _layer_schedule(spec, train)
     assert schedule == {"freeze_router": True, "layer_lr_overrides": [list(pair) for pair in rules.items()]}
@@ -86,7 +86,9 @@ def test_disjoint_tower_and_projector_bind_both_scopes():
 def test_schedule_binds_order_for_first_match_optimizer_groups():
     a = {"router": 0.2, "layer": 0.5}
     b = dict(reversed(list(a.items())))
-    assert _layer_schedule(None, NS(layer_lr_overrides=a)) != _layer_schedule(None, NS(layer_lr_overrides=b))
+    assert _layer_schedule(None, NS(optimizer=NS(layer_lr_overrides=a))) != _layer_schedule(
+        None, NS(optimizer=NS(layer_lr_overrides=b))
+    )
 
 
 def test_grain_layered_adamw_saves_each_group_rate_even_when_warmup_rates_coincide():

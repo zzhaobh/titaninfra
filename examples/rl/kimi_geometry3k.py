@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from examples.rl.kimi_math import make_kimi_math_config
-from titaninfra.rl import EvaluationConfig, FunctionRubricConfig, MessageEnvironmentConfig, RLConfig
+from titaninfra.config import EvaluationConfig, FunctionRubricConfig, MessageEnvironmentConfig, RLConfig
 
 _DATASET = "titaninfra.rl.datasets.geometry3k:tasks"
 # After vision token expansion, the longest pinned training and validation prompts had 976 and 659 tokens.

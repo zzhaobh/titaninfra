@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from titaninfra import StreamConfig
+from titaninfra.config import StreamConfig
 from titaninfra.data.grain_documents import THINKING_2506, _document
 
 INK = "inkling2_loop"

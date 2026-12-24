@@ -1,6 +1,9 @@
 """Exercise tokenizer fixture policy without relying on network access."""
 
+import hashlib
+import sys
 from io import BytesIO
+from pathlib import Path
 from unittest.mock import Mock
 from urllib.error import HTTPError
 
@@ -52,3 +55,62 @@ def test_bad_download_preserves_existing_fixture(tmp_path, urlopen):
     assert spec["revision"] in urlopen.call_args.args[0].full_url
     assert (path / "tokenizer.json").read_bytes() == b"original"
     fixtures.require_tokenizer(path)
+
+
+def test_verify_prints_only_selected_local_digests(monkeypatch, tmp_path, urlopen, capsys):
+    data = b"pinned tokenizer"
+    digest = hashlib.sha256(data).hexdigest()
+    spec = {"files": {"tokenizer.json": digest}}
+    monkeypatch.setattr(fixtures, "TOKENIZER_REGISTRY", {"present": spec, "absent": spec})
+    path = tmp_path / "present"
+    path.mkdir()
+    (path / "tokenizer.json").write_bytes(data)
+    monkeypatch.setattr(sys, "argv", ["download_all.py", "--verify", "present"])
+    fixtures.main()
+    assert capsys.readouterr().out == f"{digest}  present/tokenizer.json\n"
+    urlopen.assert_not_called()
+
+
+def test_verify_reports_every_failure_without_writes(monkeypatch, tmp_path, urlopen, capsys):
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    path = tmp_path / "llama3"
+    path.mkdir()
+    (path / "tokenizer.json").write_bytes(b"damaged")
+    monkeypatch.setattr(sys, "argv", ["download_all.py", "--verify", "llama3", "deepseek_v4"])
+    with pytest.raises(SystemExit) as error:
+        fixtures.main()
+    assert error.value.code == 1
+    output = capsys.readouterr()
+    assert not output.out
+    assert "llama3/tokenizer.json" in output.err and "SHA256 mismatch" in output.err
+    assert "deepseek_v4/tokenizer_config.json" in output.err
+    assert (path / "tokenizer.json").read_bytes() == b"damaged"
+    assert not (tmp_path / "deepseek_v4").exists()
+    urlopen.assert_not_called()
+
+
+def test_verify_uses_the_installed_template_not_the_download_container(monkeypatch, tmp_path, urlopen, capsys):
+    source = fixtures.TOKENIZER_REGISTRY["qwen3_5"]["files"]["chat_template.json"]
+    monkeypatch.setattr(fixtures, "TOKENIZER_REGISTRY", {"qwen3_5": {"files": {"chat_template.json": source}}})
+    path = tmp_path / "qwen3_5"
+    path.mkdir()
+    data = (Path(fixtures.__file__).parent / "qwen3_5/chat_template.jinja").read_bytes()
+    (path / "chat_template.jinja").write_bytes(data)
+    monkeypatch.setattr(sys, "argv", ["download_all.py", "--verify"])
+    fixtures.main()
+    assert capsys.readouterr().out == f"{hashlib.sha256(data).hexdigest()}  qwen3_5/chat_template.jinja\n"
+    (path / "chat_template.jinja").write_bytes(b"changed")
+    (path / "chat_template.json").write_bytes(data)
+    with pytest.raises(SystemExit) as error:
+        fixtures.main()
+    assert error.value.code == 1
+    assert "qwen3_5/chat_template.jinja" in capsys.readouterr().err
+    urlopen.assert_not_called()
+
+
+def test_verify_cannot_force_a_download(monkeypatch, urlopen):
+    monkeypatch.setattr(sys, "argv", ["download_all.py", "--verify", "--force"])
+    with pytest.raises(SystemExit) as error:
+        fixtures.main()
+    assert error.value.code == 2
+    urlopen.assert_not_called()

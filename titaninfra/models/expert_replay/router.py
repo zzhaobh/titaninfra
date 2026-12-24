@@ -136,16 +136,20 @@ class ExpertReplayRouter(DeepSeekV3Router):
             expert_bias_E,
             **router_kwargs,
         )
-        # Bounded native-vs-replay route observability, counted only after the
-        # native top-k actually exists: set-semantic per-row comparison over
-        # REAL tokens only (padding rows excluded), per route slot so different
-        # loop stages never merge into one physical layer's counters.
-        replay_ids_for_stats = (
-            replay_ids_TK.masked_fill(padding_mask_T.unsqueeze(-1), -1)
-            if padding_mask_T is not None
-            else replay_ids_TK
-        )
-        state.note_native_route_rows(slot, native_ids_TK, replay_ids_for_stats)
+        if state.compare_native_routes:
+            replay_ids_for_stats = (
+                replay_ids_TK.masked_fill(padding_mask_T.unsqueeze(-1), -1)
+                if padding_mask_T is not None
+                else replay_ids_TK
+            )
+            state.note_native_route_rows(slot, native_ids_TK, replay_ids_for_stats)
+        elif (
+            not isinstance(native_ids_TK, torch.Tensor)
+            or native_ids_TK.shape != replay_ids_TK.shape
+            or native_ids_TK.device != replay_ids_TK.device
+        ):
+            # torch.where would silently broadcast a malformed native selection.
+            raise ValueError("native/replay id shape or device mismatch")
         # Real rows replay the recorded IDs; padding rows (per recorded -1
         # rows or upstream padding_mask_T) keep the current native top-k.
         # Upstream then gathers CURRENT scores at these IDs, so the existing

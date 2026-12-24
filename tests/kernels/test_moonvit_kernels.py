@@ -9,27 +9,22 @@ def test_moonvit_kernels_registered():
     assert "moonvit_rope" in names and "moonvit_patch_merge" in names
 
 
-def test_wire_moonvit_targets_live_rope_seam():
-    """_wire_moonvit must swap VisionEncoderLayer._rope_impl (the live seam),
-    not Rope2DPosEmb._rope_impl (dead). Guards the final-review miswiring bug."""
-    from titaninfra.kernels.wiring import _wire_moonvit
+def test_wire_moonvit_targets_live_rope_seam(monkeypatch):
+    """Install the requested implementation on every live VisionEncoderLayer."""
+    from tests.conftest import make_test_model_config
+    from titaninfra.kernels import registry, wiring
     from titaninfra.models.kimi_vl.vision_encoder import MoonViT, VisionEncoderLayer
 
     model = MoonViT(hidden_dim=64, num_layers=2, num_heads=4, mlp_dim=128, attn_impl="eager")
-    sentinel = object()
-    # _wire_moonvit calls get_kernel imported from registry inside the function;
-    # patch it at the source module so the sentinel flows through.
-    import titaninfra.kernels.registry as R
-    saved = R.get_kernel
-    R.get_kernel = lambda name, enabled: sentinel if name == "moonvit_rope" else saved(name, enabled)
-    try:
-        handled = _wire_moonvit([model], ["moonvit_rope"])
-    finally:
-        R.get_kernel = saved
-    assert "moonvit_rope" in handled
-    # every VisionEncoderLayer (the LIVE seam) must now hold the sentinel:
+    config = make_test_model_config(name="kimi_vl/A3B", kernel_impls=["moonvit_rope"])
+    sentinel = torch.neg
+    spec = registry.KernelSpec("moonvit_rope", torch.abs, sentinel)
+    monkeypatch.setitem(registry._REGISTRY, spec.name, spec)
+    monkeypatch.setattr(registry, "_has_cuda_capability", lambda *args: True)
     layers = [m for m in model.modules() if isinstance(m, VisionEncoderLayer)]
     assert len(layers) == 2
+    assert all(layer._rope_impl is not sentinel for layer in layers)
+    wiring.wire_custom_kernels([model], config)
     assert all(layer._rope_impl is sentinel for layer in layers), "rope kernel not wired to live seam"
 
 

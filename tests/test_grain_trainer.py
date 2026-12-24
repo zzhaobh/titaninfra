@@ -1,7 +1,10 @@
 import pytest
+from pydantic import ValidationError
 
+from tests.conftest import make_test_model_config
 from tests.grain_train_support import recipe
-from titaninfra.config.data import StreamConfig, validate_scheduling_combination
+from titaninfra.config import StreamConfig
+from titaninfra.config.data import validate_scheduling_combination
 
 
 @pytest.mark.parametrize(
@@ -25,7 +28,7 @@ def test_finite():
     validate_scheduling_combination([StreamConfig(local="x", tokenizer_name="qwen3", repeat=4)], cfg)
     with pytest.raises(ValueError, match="epoch_size_margin"):
         StreamConfig(local="x", tokenizer_name="qwen3", repeat=4, epoch_size_margin=0.1)
-    assert cfg.data_backend == "grain"
+    assert cfg.data_loading == "streaming"
 
 
 def test_horizon():
@@ -35,7 +38,9 @@ def test_horizon():
 
     cfg = NS(training=NS(), optim=NS(lr_scheduler=NS()))
     loader = NS(main_steps=4, cfg=NS(calibration=2))
-    bind_schedule(cfg, recipe(warmup_ratio=0.5, warmup_steps=1), loader)
+    with pytest.raises(ValidationError, match="warmup_steps.*warmup_ratio"):
+        recipe(scheduler={"warmup_ratio": 0.5, "warmup_steps": 1})
+    bind_schedule(cfg, recipe(scheduler={"warmup_ratio": 0.5}), loader)
     assert cfg.training.steps == 6 and cfg.optim.lr_scheduler.warmup_steps == 2
     with pytest.raises(ValueError, match="steps"):
         bind_schedule(cfg, recipe(steps=100), loader)
@@ -128,7 +133,7 @@ def test_frozen_validation(tmp_path, drift):
         return loaders(
             [train],
             recipe(val_streams=[val], eval_steps=1, steps=1),
-            NS(family="qwen3", attn_backend="flex", tp=1, pp=1, cp=1, ep=1, needs_packing=True),
+            make_test_model_config(name="qwen3/0.6B", attn_mask_type="block_causal"),
             NS(layers=[], vocab_size=152064),
             assets,
         )
@@ -273,7 +278,7 @@ def test_grain_runtime_guard(monkeypatch, installed):
 
     monkeypatch.setattr(metadata, "version", lookup)
     with pytest.raises(RuntimeError, match=r"grain==0\.2\.19.*train"):
-        run_train(None, recipe(), [])
+        run_train(make_test_model_config(name="qwen3/8B"), recipe(), [])
 
 
 @pytest.mark.parametrize("installed", [None, "0.5.0"])
@@ -291,7 +296,7 @@ def test_stock_engine_rejected(monkeypatch, installed):
 
     monkeypatch.setattr(metadata, "version", lookup)
     with pytest.raises(RuntimeError, match="torchtitan==.*grain019"):
-        run_train(None, recipe(), [])
+        run_train(make_test_model_config(name="qwen3/8B"), recipe(), [])
 
 
 def test_python_floor(monkeypatch):
@@ -302,7 +307,7 @@ def test_python_floor(monkeypatch):
     cfg = recipe()
     monkeypatch.setattr(sys, "version_info", (3, 11))
     with pytest.raises(RuntimeError, match=r"Python >=3\.12"):
-        run_train(None, cfg, [])
+        run_train(make_test_model_config(name="qwen3/8B"), cfg, [])
 
 
 @pytest.mark.parametrize("name", ["grain", "torchtitan"])
@@ -315,7 +320,7 @@ def test_shadowed_package(monkeypatch, tmp_path, name):
     spec = importlib.util.spec_from_file_location(name, tmp_path / "__init__.py")
     monkeypatch.setattr(importlib.util, "find_spec", lambda mod: spec if mod == name else original(mod))
     with pytest.raises(RuntimeError, match=f"shadowed {name}"):
-        run_train(None, recipe(), [])
+        run_train(make_test_model_config(name="qwen3/8B"), recipe(), [])
 
 
 @pytest.mark.parametrize("sharded", [True, False])
@@ -379,7 +384,7 @@ def test_tokenizer_padding(tmp_path):
     args = (
         [stream],
         recipe(val_streams=[stream], eval_steps=1, steps=1),
-        NS(family="qwen3", attn_backend="flex", tp=1, pp=1, cp=1, ep=1, needs_packing=True),
+        make_test_model_config(name="qwen3/0.6B", attn_mask_type="block_causal"),
         NS(layers=[], vocab_size=152064),
         "tests/fixtures/tokenizers/qwen3",
     )
@@ -416,7 +421,7 @@ def test_text_objective(tmp_path):
     args = (
         [text],
         recipe(steps=2, val_streams=[text], eval_steps=1),
-        NS(family="qwen3", attn_backend="flex", tp=1, pp=1, cp=1, ep=1, needs_packing=True),
+        make_test_model_config(name="qwen3/0.6B", attn_mask_type="block_causal"),
         NS(layers=[], vocab_size=152064),
         "tests/fixtures/tokenizers/qwen3",
     )
@@ -452,7 +457,7 @@ def test_validation_weights_on_resume(tmp_path, training, validation):
     args = (
         groups[training],
         recipe(steps=2, val_streams=groups[validation], eval_steps=1),
-        NS(family="qwen3", attn_backend="flex", tp=1, pp=1, cp=1, ep=1, needs_packing=True),
+        make_test_model_config(name="qwen3/0.6B", attn_mask_type="block_causal"),
         NS(layers=[], vocab_size=152064),
         "tests/fixtures/tokenizers/qwen3",
     )
@@ -487,7 +492,7 @@ def test_inherit_processor(tmp_path, family):
     opts = {"family": family} if family else {}
     text = StreamConfig(local=str(path), add_bos_eos=False, **opts)
     val = StreamConfig(local=str(chat), data_type="messages", **opts)
-    model = NS(family="qwen3", attn_backend="flex", tp=1, pp=1, cp=1, ep=1, needs_packing=True)
+    model = make_test_model_config(name="qwen3/0.6B", attn_mask_type="block_causal")
 
     def setup(t, v, **kw):
         return loaders(
@@ -547,7 +552,7 @@ def test_inherit_processor(tmp_path, family):
 @pytest.mark.parametrize(
     "opts,reason",
     [
-        (dict(data_backend="mds", steps=2), "data_backend"),
+        (dict(data_loading="mds", steps=2), "data_loading"),
         (dict(steps=2, grain_end_policy="drop_last"), "grain_end_policy"),
         (dict(steps=2, moe_bias_schedule=dict(calibration_steps=1)), "calibration"),
     ],
@@ -590,7 +595,7 @@ def test_cumulative_training(tmp_path):
     val_path = tmp_path / "val.jsonl"
     val_path.write_text('{"text":"hello world"}\n')
     val = StreamConfig(local=str(val_path), stream_id="val", tokenizer_name="qwen3", add_bos_eos=False)
-    model = NS(family="qwen3", attn_backend="flex", tp=1, pp=1, cp=1, ep=1, needs_packing=True)
+    model = make_test_model_config(name="qwen3/0.6B", attn_mask_type="block_causal")
     train = recipe(
         steps=3,
         seq_len=64,
@@ -623,7 +628,7 @@ def test_cumulative_training(tmp_path):
 
 
 def test_cumulative_schedule_boundaries():
-    from titaninfra.config.data import PackStrategy
+    from titaninfra.config import PackStrategy
 
     t = recipe(grain_budget_policy="cumulative")
     chat = StreamConfig(local="chat", family="qwen3", data_type="messages", pack_strategy="full_sample")
@@ -661,7 +666,7 @@ def test_finite_cumulative_training(tmp_path, quota):
     )
     t = recipe(seq_len=64, global_batch_size=1, grain_budget_policy="cumulative")
     validate_scheduling_combination([chat], t)
-    model = NS(family="qwen3", attn_backend="flex", tp=1, pp=1, cp=1, ep=1, needs_packing=True)
+    model = make_test_model_config(name="qwen3/0.6B", attn_mask_type="block_causal")
     cfg, _ = grain.loaders([chat], t, model, NS(layers=[], vocab_size=152064), "tests/fixtures/tokenizers/qwen3")
     assert cfg.steps is None and cfg.mode == "strict" and cfg.budget_policy == "cumulative"
 
@@ -712,7 +717,7 @@ def test_qwen25_grain(tmp_path, flavor):
     from contextlib import closing
     from pathlib import Path
 
-    from titaninfra import ModelConfig
+    from titaninfra.config import ModelConfig
     from titaninfra.engine.grain import loaders
     from titaninfra.models import load_model_spec
 
@@ -767,7 +772,15 @@ def test_qwen25_grain(tmp_path, flavor):
         )
         assert b.model_kwargs["loss_kwargs"]["loss_weights"].eq(b.labels.ne(-100)).all()
         dl.commit(0)
-    for change in (dict(tp=2), dict(cp=2), dict(ep=2), dict(pp=2), dict(attn_backend="sdpa")):
+    with pytest.raises(ValidationError, match="ep=2 requires a MoE model.*qwen2_5/.*Set ep=1"):
+        model.model_copy(update={"ep": 2})
+    assert model.ep == 1
+    with pytest.raises(ValidationError, match="attn_backend") as error:
+        model.model_copy(update={"attn_backend": "sdpa"})
+    assert error.value.errors()[0]["loc"] == ("attn_backend",)
+    with pytest.raises(ValueError, match="model.attn_backend='flex'"):
+        loaders([stream], train, model.model_copy(update={"attn_backend": "varlen"}), spec, root)
+    for change in (dict(tp=2), dict(cp=2), dict(pp=2)):
         with pytest.raises(ValueError, match="dense Qwen3"):
             loaders([stream], train, model.model_copy(update=change), spec, root)
     with pytest.raises(ValueError, match="family"):

@@ -2,18 +2,20 @@
 
 [简体中文](../zh-CN/public-api.md) · [CPT walkthrough](api.md) · [Configuration](config.md) · [Evaluation](eval.md)
 
-For a complete job start with the [Kimi-VL 16B MoE example](api.md). Use this page when changing one part of the pipeline. The table covers all 20 names exported by `titaninfra`. The sections below also introduce related subpackages. Import only what you use. Root names load their implementation on first access.
+Start with the [Kimi-VL 16B MoE example](api.md). Import all configuration types from `titaninfra.config`. The last column lists the runtime or utility package to use with them.
 
-| Task | Import from `titaninfra` |
-|---|---|
-| [Check local weights or fetch assets](#assets) | `diagnose_hf_checkpoint`, `download_hf_assets` |
-| [Choose supervision or inspect a native action prompt](#messages) | `MessageMaskConfig`, `MessageCenter` |
-| [Inspect a legacy formatter](#templates) | `list_templates`, `get_template`, `register_template` |
-| [Prepare and pack data](#records) | `StreamConfig`, `PackStrategy` |
-| [Run and check training](#training) | `ModelConfig`, `TrainConfig`, `Trainer`, `TrainResult` |
-| [Monitor training and control routing](#monitoring) | `DiagnosticsConfig`, `BlockMetricsConfig`, `MoEHealthPlugin`, `MoEBiasSchedule` |
-| [Convert weights](#conversion) | `to_hf`, `from_hf` |
-| [Compare curves and evaluate answers](#evaluation) | `compare_losses` and the `titaninfra.eval` subpackage |
+| Task | From `titaninfra.config` | Runtime or utility |
+|---|---|---|
+| [Check local weights or fetch assets](#assets) | — | `titaninfra` · `diagnose_hf_checkpoint`, `download_hf_assets` |
+| [Choose supervision or inspect a native action prompt](#messages) | `MessageMaskConfig` | `titaninfra` · `MessageCenter` |
+| [Inspect a legacy formatter](#templates) | — | `titaninfra` · `list_templates`, `get_template`, `register_template` |
+| [Set role and content block boundaries](#templateconfig) | `TemplateConfig`, `RoleTag`, `BlockTag` | `titaninfra.data.template_registry` · `get_template`, `register_template` |
+| [Prepare and pack data](#records) | `StreamConfig`, `PackStrategy` | `titaninfra.data.grain_records` · `read`, `write`, `convert`, `inspect` |
+| [Run and check training](#training) | `ModelConfig`, `TrainConfig` | `titaninfra` · `Trainer`, `TrainResult` |
+| [Monitor training and control routing](#monitoring) | `LoggingConfig`, `PeriodicDiagnosticsConfig`, `ProfilingConfig`, `RLDiagnosticsConfig`, `BlockMetricsConfig`, `MoEBiasSchedule` | `titaninfra` · `MoEHealthPlugin` |
+| [Train a policy](rl.md) | `RLConfig`, `GRPOConfig`, `PPOConfig`, `RolloutConfig` | `titaninfra.rl` · `RLTrainer`, `RLResult` |
+| [Convert weights](#conversion) | — | `titaninfra` · `to_hf`, `from_hf` |
+| [Compare curves and evaluate answers](#evaluation) | [`EvalConfig`](#evalconfig) | `titaninfra` · `compare_losses` and `titaninfra.eval` · `Evaluator`, `run_eval` |
 
 <a id="assets"></a>
 
@@ -32,12 +34,12 @@ For Kimi-VL text, follow the [message conversion example](api.md#message-format-
 
 1. `titaninfra.data.sft.message_converter.normalize_to_hf_messages(messages, system=None)` returns HF messages and aligned weights. Keep both. `to_ir_messages(messages, family="kimi_vl")` builds native blocks. Reattach the weights before encoding.
 2. `titaninfra.data.schema.decode_sample` accepts JSON bytes or a JSON string. For small files, `decode_jsonl(path)` and `decode_json_array(path)` load lists of typed samples. A valid schema alone cannot guarantee a trainable reply.
-3. Pass the original dictionary to `titaninfra.data.sft.dispatch.tokenize_sample(sample, tokenizer, family="kimi_vl")`. Omit `max_length` to inspect the full length. Check labels against `-100` before packing and again after next-token shifting. `in_memory` requires every supervised token to have effective weight 1.
+3. Pass the original dictionary to `titaninfra.data.sft.dispatch.tokenize_sample(sample, tokenizer, family="kimi_vl")`. Omit `max_length` to inspect the full length. Check labels against `-100` before packing and again after next-token shifting. `full_preload` requires every supervised token to have effective weight 1.
 
 To keep previous answers as context but supervise just the final answer, set `StreamConfig.message_mask` on a messages stream. This selects manual masking. Omit explicit `sft_mask_mode="auto"` and `thinking_scale`. Review existing per-message weights before switching. For this Kimi-VL example use plain text blocks with unit weights, no tools or reasoning fields and no text scaling.
 
 ```python
-from titaninfra import MessageMaskConfig, PackStrategy, StreamConfig
+from titaninfra.config import MessageMaskConfig, PackStrategy, StreamConfig
 
 chat = StreamConfig(
     local="/data/sft.jsonl",
@@ -93,6 +95,27 @@ for text, supervised in apply_template(get_template(name), messages):
 
 `titaninfra.data.templates.validate_messages` returns a `ValidationResult` with errors and warnings. `apply_template` emits text and loss flags. Use `add_generation_prompt=True` to append the response prompt for supported templates. `encode_with_template(tokenizer, template, messages, max_length=4096, train_on_inputs=False)` also builds labels with `IGNORE_INDEX` for masked positions. `remove_thought(content, thought_words)` uses a pair of delimiters to strip reasoning text. Apply it only if the dataset calls for that change.
 
+## `TemplateConfig`
+
+Use `titaninfra.data.template_registry` for role and block delimiters. The root `get_template` looks up the `ChatTemplate` format above. Registering tags affects only the separate registry in the current process. Native encoders still require model support.
+
+```python
+from titaninfra.config import BlockTag, RoleTag, TemplateConfig
+from titaninfra.data import template_registry
+
+template = TemplateConfig(
+    "local_preview",
+    roles={"user": RoleTag("<user>", "</user>")},
+    blocks={"text": BlockTag()},
+)
+template_registry.register_template(template)
+assert template_registry.get_template("local_preview") is template
+```
+
+Supply a lowercase `name` and both mappings, `roles` and `blocks`. Both `RoleTag` and `BlockTag` default to `start=""` and `end=""`.
+The remaining defaults are `bos=""`, `eos=""`, `image_placeholder=""`, `image_token_id=None` and `default_image_tokens=576`.
+The frozen object still contains mutable dictionaries. Copy them and choose a new name when deriving a template.
+
 <a id="records"></a>
 
 ## Check the original rows before packing
@@ -118,13 +141,13 @@ assert count == len(rows)
 
 For a [round trip](api.md#grain-cli-and-recordv1-api), pass the complete view to `write(records, dst, format=...)` or convert a path directly with `convert(src, dst, src_format=..., dst_format=...)`. Use a fresh destination. `inspect(dst, baseline=rows, stats=True)` checks order and identity. If `same_content` holds but `same_identity` fails, examine `ordinal` and `field` before reusing a saved cursor.
 
-In `StreamConfig` use `PackStrategy.HARD_TRUNCATE` for continuous text and `PackStrategy.FULL_SAMPLE` for whole conversations. With truncation disabled, check each Kimi-VL chat against `seq_len + 1` before shifting. `proportion` weights packed rows in the in-memory loader. Recheck the actual supervised token mix after changing packing or sequence length.
+In `StreamConfig` use `PackStrategy.HARD_TRUNCATE` for continuous text and `PackStrategy.FULL_SAMPLE` for whole conversations. With truncation disabled, check each Kimi-VL chat against `seq_len + 1` before shifting. `proportion` weights packed rows with `full_preload`. Recheck the actual supervised token mix after changing packing or sequence length.
 
 <a id="training"></a>
 
 ## Run a job and check its result
 
-The [five training blocks](api.md) form one script. `ModelConfig` sets the model and parallel layout. For [Kimi-VL](kimi-vl-5d.md) use `kimi_k2_7/Kimi-VL-A3B` with four ranks, `dp_shard=4` and `ep=4`. EP reuses ranks. Keep `dp_replicate=tp=cp=pp=1`. `TrainConfig` controls the optimizer, batch, schedule and outputs. Select `data_backend="in_memory"` and explicit `steps` for `proportion` or `choose`. Use `repeat` alone to derive the schedule.
+The [five training blocks](api.md) form one script. `ModelConfig` sets the model and parallel layout. For [Kimi-VL](kimi-vl-5d.md) use `kimi_k2_7/Kimi-VL-A3B` with four ranks, `dp_shard=4` and `ep=4`. EP reuses ranks. Keep `dp_replicate=tp=cp=pp=1`. `TrainConfig` controls the optimizer, batch, schedule and outputs. Select `data_loading="full_preload"` and explicit `steps` for `proportion` or `choose`. Use `repeat` alone to derive the schedule.
 
 `Trainer(model, train, streams, hf_ckpt_path=..., task_name=...)` runs immediately and returns `TrainResult`. The combination of text and messages selects CPT. `task_name` can change the output directory. The following function checks the 1,000-step example with its default path. Call it with `result` after `Trainer` returns.
 
@@ -162,10 +185,10 @@ The summary helpers read W&B files under `dump_folder/wandb`. Missing summaries 
 
 For the four-rank example, use the [independent logging schedules](config.md) to sample expert loads less often than training loss. A local sample shows skew on that rank. A group reduction adds communication and can reveal whether other ranks compensate. Use identical intervals across participating ranks. Scheduled probes require `pp=1`.
 
-- `TrainConfig.diagnostics` accepts `DiagnosticsConfig`. Use `resources` for system monitoring. For supported Grain runs only, `BlockMetricsConfig(enabled=True, loss=True, token_counts=True)` goes in `block_metrics`. Select at least one of loss or counts. Leave block metrics off for the Kimi-VL in-memory example.
+- Set `LoggingConfig` on `TrainConfig.logging`. Use `logging.diagnostics.resources` for system monitoring, `logging.profiling` for traces and `logging.rl` for optional rollout records. For supported Grain runs only, `BlockMetricsConfig(enabled=True, loss=True, token_counts=True)` goes in `logging.diagnostics.block_metrics`. Select at least one of loss or counts. Leave block metrics off for the Kimi-VL `full_preload` example.
 - For custom loops, `MoEHealthPlugin(model_parts, parallel_dims=..., mode="sample")` observes due updates. `mode="window"` accumulates across updates. Call `begin_update(step, moe_health=..., ep_reduce=...)` once before the microbatches, then `finish_update(committed=...)` once after the update. For a group reduction, supply a positive `ep_reduce_interval` and parallel dimensions with a loss mesh when constructing the plugin. Pass `committed=False` on rollback. Remove hooks with `remove_hooks()` at shutdown. The older `collect(step, trainer)` interface requires `mode=None`.
 - `titaninfra.monitoring.SVEntropyPlugin` samples weight matrices. Limit `max_layers` and increase `interval` to reduce CPU work. In asynchronous mode bound `max_pending` and `max_snapshot_bytes`, poll results and call `close(step)` at shutdown.
-- `TrainConfig.moe_bias_schedule` changes routing on models with adjustable expert bias. `MoEBiasSchedule(calibration_steps=0, calibration_multiplier=50.0, freeze_after=None)` disables calibration and leaves bias updates unfrozen. A positive calibration period scales the bias update rate while the learning rate is zero. With `freeze_after=100`, step 100 still updates bias and step 101 freezes it. `freeze_expert_bias` takes precedence. Keep these settings fixed when measuring monitoring cost.
+- `TrainConfig.moe_bias_schedule` changes routing on models with adjustable expert bias. `MoEBiasSchedule(calibration_steps=0, calibration_multiplier=50.0, freeze_after=None)` disables calibration and leaves bias updates unfrozen. A positive calibration period scales the bias update rate while the learning rate is zero. With `freeze_after=100`, step 100 still updates bias and step 101 freezes it. With `freeze_expert_bias=True`, keep only `calibration_steps` for a zero-LR phase. A custom multiplier requires positive calibration steps and active bias updates. Keep these settings fixed when measuring monitoring cost.
 
 <a id="conversion"></a>
 
@@ -210,4 +233,34 @@ with Evaluator(
 
 `generate` returns a `GenerationResult` with prompt and completion IDs. `run` returns an `EvalResult`. Give `run` a fresh `output_dir` to save predictions and summary, and `step` to label the checkpoint. `compare([result, "/eval/other/summary.json"])` returns a `ComparisonResult` with `show()`. Compare runs on the same examples, scorer and decoding settings.
 
-For a batch job, `run_eval(config)` takes an `EvalConfig` and returns the summary dictionary. Supply `checkpoint`, `data` and `output_dir` as `pathlib.Path` objects plus `family` and `task`. For `checkpoint_format="dcp"` also set `model_name`, `hf_assets` and an empty `export_dir` separate from the reports. See the [evaluation guide](eval.md) for supported tasks and comparison rules.
+### `EvalConfig`
+
+For offline batches, pass an `EvalConfig` to `run_eval(job)` to get the summary dictionary. Periodic checks during RL use [`EvaluationConfig`](rl-settings.md#evaluationconfig).
+Follow the [evaluation guide](eval.md) to prepare a GPU, vLLM, local weights and data. Review the local code before enabling it in this example.
+
+```python
+from pathlib import Path
+
+from titaninfra.config import EvalConfig
+from titaninfra.eval import run_eval
+
+job = EvalConfig(
+    checkpoint=Path("/models/Kimi-VL-A3B-Thinking"),
+    data=Path("/data/gsm8k.jsonl"),
+    output_dir=Path("/eval/kimi-100"),
+    family="kimi_vl",
+    task="gsm8k",
+    limit=16,
+    trust_remote_code=True,  # Only after reviewing the local tokenizer code.
+)
+summary = run_eval(job)
+```
+
+| Fields and defaults | How to choose |
+|---|---|
+| `checkpoint`, `data`, `output_dir`, `family`, `task` | All five are required. Use `pathlib.Path` for paths and an empty report directory separate from the inputs. |
+| `checkpoint_format="hf"`, `model_name=None`, `hf_assets=None`, `export_dir=None`, `export_dtype="bfloat16"` | For `"dcp"` specify the model name, HF assets directory and a separate empty export directory. |
+| `tokenizer=None`, `trust_remote_code=False`, `step=None` | The tokenizer defaults to the model directory. A checkpoint name such as `step-100` supplies the step when omitted. |
+| `split="test"`, `limit=None`, `scorer=None` | Score the full selected split by default with the task's scorer. |
+| `temperature=0.0`, `top_p=1.0`, `max_new_tokens=1024`, `max_model_len=None`, `seed=0` | An explicit context limit must fit the prompt and the maximum reply. |
+| `tensor_parallel_size=1`, `gpu_memory_utilization=0.9`, `dtype="auto"` | Set tensor parallelism, GPU memory fraction and precision for vLLM inference. |

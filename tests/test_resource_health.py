@@ -249,7 +249,8 @@ def test_system_export_uses_wall_axis_and_no_commits():
 
 
 def test_message_budget_timeout_real_count_and_elapsed(tmp_path):
-    from titaninfra.rl.environments.message import MessageRolloutConfig, run_message_rollout
+    from titaninfra.config import MessageRolloutConfig
+    from titaninfra.rl.environments.message import run_message_rollout
     from titaninfra.rl.types import RolloutStatus, Sample
 
     class SlowEnv:
@@ -357,7 +358,8 @@ def test_phase_records_allocator_start_and_end_without_peak_reset(tmp_path, monk
 
 
 def test_inner_timeout_not_mislabelled_as_rollout_budget(tmp_path):
-    from titaninfra.rl.environments.message import MessageRolloutConfig, run_message_rollout
+    from titaninfra.config import MessageRolloutConfig
+    from titaninfra.rl.environments.message import run_message_rollout
     from titaninfra.rl.types import Sample
 
     class TimeoutEnv:

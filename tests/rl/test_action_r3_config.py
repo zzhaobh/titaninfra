@@ -1,9 +1,8 @@
 import pytest
 from pydantic import ValidationError
 
-from tests.rl.test_public_config import _algorithm, _generator, _make_config, _rollout
-from titaninfra.config.message_mask import MessageMaskConfig
-from titaninfra.rl import ExpertReplayConfig
+from tests.rl.public_config_fixtures import _algorithm, _generator, _make_config, _rollout
+from titaninfra.config import ExpertReplayConfig, MessageMaskConfig
 
 
 def _config(mask: MessageMaskConfig | None, *, replay: bool):

@@ -7,7 +7,7 @@ import torch
 import torch.distributed.checkpoint as dcp
 
 from tests.grain_train_support import recipe
-from titaninfra.checkpointing.grain import _RECIPE_FIELDS, _check_frozen, _layer_schedule, contract, phase
+from titaninfra.checkpointing.grain import _check_frozen, _layer_schedule, _schedule_recipe, contract, phase
 from titaninfra.engine._pretrain_helpers import _adamw_shared_kwargs, _build_optimizer_config, _layer_lr_adamw_groups
 from titaninfra.engine.vision_optimizer import bind_trainable_clipping
 from titaninfra.models.vision_training import VisionParameterLayout
@@ -103,12 +103,11 @@ def test_ownership_actual_scheduled_lr_freeze_and_grain_contract(nested, freeze_
 
     model, spec = _parts(nested)
     cfg = recipe(
-        optimizer_implementation="for-loop",
+        optimizer={"implementation": "for-loop", "layer_lr_overrides": {r"^layers\.6\.": 0.5}},
         vision_training={
             "backbone": {"freeze": freeze_backbone, "lr_multiplier": 0.25},
             "connector": {"freeze": freeze_connector, "lr_multiplier": 0.75},
         },
-        layer_lr_overrides={r"^layers\.6\.": 0.5},
     )
     optim = _build(cfg, model, spec)
     optim.lr_schedulers = LRSchedulersContainer.Config(warmup_steps=2, decay_type="cosine").build(
@@ -116,7 +115,7 @@ def test_ownership_actual_scheduled_lr_freeze_and_grain_contract(nested, freeze_
     )
     engine = NS(optim=optim, model_parts=[model], num_completed_steps=0)
     schedule = _layer_schedule(spec, cfg)
-    schedule["recipe"] = [getattr(cfg, name) for name in _RECIPE_FIELDS]
+    schedule["recipe"] = _schedule_recipe(cfg)
     backbone, connector = model.vision_parameter_layout.partition(dict(model.named_parameters()))
     block_prefix, connector_prefix = (
         ("vision_encoder.layers.", "vision_encoder.merger.") if nested else ("vision_tower.blocks.", "projector.")
@@ -163,7 +162,7 @@ def test_disabled_wire_and_conflicting_rules():
     controls = {"backbone": {"freeze": True}}
     with pytest.raises(ValueError, match="freeze_params"):
         recipe(vision_training=controls, freeze_params=["vision_encoder"])
-    cfg = recipe(vision_training=controls, optimizer_implementation="for-loop")
+    cfg = recipe(vision_training=controls, optimizer={"implementation": "for-loop"})
     with pytest.raises(ValueError, match="freeze_params"):
         cfg.model_copy(update={"freeze_params": ["vision_encoder"]})
     with pytest.raises(ValueError, match="lr_multiplier"):
@@ -173,10 +172,10 @@ def test_disabled_wire_and_conflicting_rules():
     with pytest.raises(ValueError, match="image-enabled"):
         _build(cfg, model, spec, images=False)
     with pytest.raises(ValueError, match="overlaps"):
-        _build(cfg.model_copy(update={"layer_lr_overrides": {"merger": 0.2}}), model, spec)
+        _build(cfg.model_copy(update={"optimizer": {"layer_lr_overrides": {"merger": 0.2}}}), model, spec)
     assert all(p.requires_grad for p in model.parameters())
     with pytest.raises(ValueError, match="matched no parameters"):
-        _build(cfg.model_copy(update={"layer_lr_overrides": {"nonexistent": 0.2}}), model, spec)
+        _build(cfg.model_copy(update={"optimizer": {"layer_lr_overrides": {"nonexistent": 0.2}}}), model, spec)
     assert all(p.requires_grad for p in model.parameters())
     with pytest.raises(ValueError, match="clipping ownership"):
         bind_trainable_clipping(NS(parameters=list(model.parameters()), optimizers=NS(optimizers=[])))
@@ -208,7 +207,7 @@ def test_vision_adamw_dcp_next_update_matches_and_changed_freeze_is_rejected(
         with torch.no_grad():
             parameter.uniform_(-0.25, 0.25)
     cfg = recipe(
-        optimizer_implementation="for-loop",
+        optimizer={"implementation": "for-loop"},
         vision_training={
             "backbone": {"freeze": freeze_backbone, "lr_multiplier": 0.25},
             "connector": {"freeze": freeze_connector, "lr_multiplier": 0.75},
@@ -229,7 +228,7 @@ def test_vision_adamw_dcp_next_update_matches_and_changed_freeze_is_rejected(
 
     source, source_spec, source_optim = build()
     schedule = _layer_schedule(source_spec, cfg)
-    schedule["recipe"] = [getattr(cfg, name) for name in _RECIPE_FIELDS]
+    schedule["recipe"] = _schedule_recipe(cfg)
     initial = {name: value.detach().clone() for name, value in source.state_dict().items()}
     _vision_step(source_optim, source)
     step1_model = {name: value.detach().clone() for name, value in source.state_dict().items()}
@@ -252,7 +251,7 @@ def test_vision_adamw_dcp_next_update_matches_and_changed_freeze_is_rejected(
     restored_optim.optimizers.load_state_dict(restored_view["optimizer"])
     restored_optim.lr_schedulers.load_state_dict(restored_view["scheduler"])
     restored_schedule = _layer_schedule(restored_spec, cfg)
-    restored_schedule["recipe"] = [getattr(cfg, name) for name in _RECIPE_FIELDS]
+    restored_schedule["recipe"] = _schedule_recipe(cfg)
     assert _equal_tree(restored.state_dict(), step1_model)
     assert _equal_tree(restored_optim.optimizers.state_dict(), step1_optimizer)
     assert _equal_tree(restored_optim.lr_schedulers.state_dict(), step1_scheduler)
@@ -267,7 +266,7 @@ def test_vision_adamw_dcp_next_update_matches_and_changed_freeze_is_rejected(
         }
     )
     changed_schedule = _layer_schedule(restored_spec, changed_controls)
-    changed_schedule["recipe"] = [getattr(changed_controls, name) for name in _RECIPE_FIELDS]
+    changed_schedule["recipe"] = _schedule_recipe(changed_controls)
     assert changed_schedule != restored_schedule
     with pytest.raises(ValueError, match="inconsistent Grain FULL"):
         contract(restored, restored_optim.optimizers.optimizers, 1, changed_schedule)
@@ -291,8 +290,7 @@ def test_full_rejects_lr_only_drift_before_load(tmp_path, monkeypatch, change):
     def start(selection, *, connector=2.0, shared=0.5):
         train = recipe(
             steps=4,
-            optimizer_implementation="for-loop",
-            layer_lr_overrides={r"^layers\.6\.": shared},
+            optimizer={"implementation": "for-loop", "layer_lr_overrides": {r"^layers\.6\.": shared}},
             vision_training={
                 "backbone": {"freeze": False, "lr_multiplier": 0.25},
                 "connector": {"freeze": False, "lr_multiplier": connector},

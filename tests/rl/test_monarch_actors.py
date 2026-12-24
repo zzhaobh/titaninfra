@@ -605,6 +605,7 @@ _GENERATOR_ENDPOINTS = frozenset(
         "resume",
         "verify_and_resume",
         "restore",
+        "activate_pair",
         "current_version",
         "checksum",
         "hibernate",
@@ -647,6 +648,21 @@ def test_trainer_actor_delegates_initialize():
     service = _FakeTrainerService()
     actor = TrainerActor(service)
     assert _run(_call(actor, "initialize")) is None
+    assert service.calls == [("initialize",)]
+
+
+def test_trainer_actor_returns_only_the_receipt_written_during_initialize():
+    receipt = {"execution_source": "trainer_config"}
+
+    class Service(_FakeTrainerService):
+        async def initialize(self):
+            await super().initialize()
+            self.monitoring_output.state["trainer_performance"] = receipt
+
+    service = Service()
+    actor = TrainerActor(service)
+    actor._worker_output = SimpleNamespace(monitor=None, state={"host": "private"})
+    assert _run(_call(actor, "initialize")) == receipt
     assert service.calls == [("initialize",)]
 
 
@@ -1414,14 +1430,83 @@ def test_generator_actor_forwards_service_exceptions_unchanged(process_groups):
     assert exc_info.value is failure
 
 
+@pytest.mark.parametrize("mode", ["success", "transport", "cancelled"])
+def test_generator_actor_rechecks_owned_exit_and_keeps_failure_context(process_groups, mode):
+    from titaninfra.rl.backends.vllm.errors import VLLMTransportError
+
+    async def exercise():
+        failure = VLLMTransportError("generate failed")
+        errors, ownership = [], []
+
+        async def generate(*args, **kwargs):
+            process.release_exit(-9)
+            if mode == "cancelled":
+                raise asyncio.CancelledError
+            if mode == "transport":
+                raise failure from ConnectionRefusedError()
+            return _completion()
+
+        actor, process, _ = _make_generator(
+            SimpleNamespace(generate=generate, start=_FakeGeneratorService().start),
+            probe=_FakeProbe([True]), groups=process_groups,
+        )
+        await _call(actor, "start")
+        actor._worker_output = SimpleNamespace(
+            monitor=None, failure=errors.append, server_ownership=lambda **fields: ownership.append(fields)
+        )
+        if mode == "cancelled":
+            with pytest.raises(asyncio.CancelledError):
+                await _call(actor, "generate", "req-1", [1])
+            return
+        reply = await _call(actor, "generate", "req-1", [1])
+        assert isinstance(reply, RolloutPolicyFailure)
+        assert f"pid={process.pid} exited with code -9" in reply.reason and "req-1" in reply.reason
+        assert len(errors) == 1 and isinstance(errors[0], RolloutPolicyError)
+        assert ownership[0]["pid"] == process.pid and ownership[0]["owned"] is True
+        if mode == "transport":
+            assert errors[0].__cause__ is failure
+            assert isinstance(failure.__cause__, ConnectionRefusedError)
+
+    _run(exercise())
+
+
+@pytest.mark.parametrize("managed", [False, True])
+def test_generator_actor_does_not_promote_unconfirmed_transport_failure(process_groups, managed):
+    from titaninfra.rl.backends.vllm.errors import VLLMTransportError
+
+    failure = VLLMTransportError("connection refused")
+    failure.__cause__ = ConnectionRefusedError()
+    service = _FakeGeneratorService(fail=("generate",), exception=failure)
+    if managed:
+        actor, _, _ = _make_generator(service, probe=_FakeProbe([True]), groups=process_groups)
+        _run(_call(actor, "start"))
+    else:
+        actor = GeneratorActor(service, SimpleNamespace(_process=SimpleNamespace(pid=1, returncode=0), _pgid=1))
+    with pytest.raises(VLLMTransportError) as raised:
+        _run(_call(actor, "generate", "r", [1]))
+    assert raised.value is failure
+
+
 def test_policy_failure_roundtrips_through_generator_and_rollout_actor_replies(process_groups):
+    _assert_fatal_rollout_reply(process_groups, exited=False)
+
+
+def test_owned_server_exit_zero_stops_rollout_before_request(process_groups):
+    _assert_fatal_rollout_reply(process_groups, exited=True)
+
+
+def _assert_fatal_rollout_reply(process_groups, *, exited):
     from titaninfra.rl.services.generator_pool import GeneratorPool
     from titaninfra.rl.services.rollout_router import RolloutGroupRouter
 
     async def exercise():
         reason = "generation weight-version drift: request r used policy 1, expected 0"
         service = _FakeGeneratorService(fail=("generate",), exception=RolloutPolicyError(reason))
-        generator, _, _ = _make_generator(service, groups=process_groups)
+        generator, process, _ = _make_generator(service, probe=_FakeProbe([True]), groups=process_groups)
+        if exited:
+            await _call(generator, "start")
+            process.release_exit(0)
+            reason = f"owned vLLM server pid={process.pid} exited with code 0 during generation for request 'r'"
 
         class ActorWire:
             def flatten(self, dimension):
@@ -1463,8 +1548,11 @@ def test_policy_failure_roundtrips_through_generator_and_rollout_actor_replies(p
 
         rollout = RolloutWorkerActor(SimpleNamespace(run_group=run_group))
         router = RolloutGroupRouter.from_actor(wire, 1)
-        with pytest.raises(RolloutPolicyError, match="request r used policy 1, expected 0"):
+        with pytest.raises(RolloutPolicyError) as raised:
             await router.run_group(object(), "g1-0", 1, 0)
+        assert str(raised.value) == reason
+        if exited:
+            assert service.calls == []
         assert router.active_groups == ()
         assert pool.active_session_leases == ()
 
@@ -1503,6 +1591,72 @@ def test_generator_actor_restore_returns_service_evidence_verbatim(process_group
 
     assert _run(_call(actor, "restore", 3, receipt)) is evidence
     assert service.calls == [("restore", 3, receipt)]
+
+
+@pytest.mark.parametrize("method", ["verify_and_resume", "restore"])
+@pytest.mark.parametrize("online", [False, True])
+def test_generator_pool_admission_through_rank_zero_actors(process_groups, method, online):
+    from unittest.mock import AsyncMock, Mock
+
+    from titaninfra.rl.inkling2_draft_publication import DraftVerification
+    from titaninfra.rl.services.generator_pool import GeneratorPool
+    from titaninfra.rl.types import WeightVerification
+
+    def endpoint(actor, name):
+        async def dispatch(*args, **kwargs):
+            return await _call(actor, name, *args, **kwargs)
+
+        return SimpleNamespace(call_one=AsyncMock(side_effect=dispatch))
+
+    receipt = SimpleNamespace(num_generators=2)
+    target, draft = "a" * 64, "b" * 64
+    proof = WeightVerification(
+        policy_version=2,
+        previous_policy_version=0 if method == "restore" else 1,
+        weight_version="2",
+        checksum_count=1,
+        total_tensor_count=1,
+        last_full_verified_version=2,
+        changed=1,
+        unchanged=0,
+        changed_keys=("target",),
+        added=(),
+        removed=(),
+        inventory_sha256=target,
+    )
+    if online:
+        receipt.draft_export = {"draft_receipt": {"policy_version": 2, "draft_version": 1}}
+        pair = {**receipt.draft_export, "target_inventory_sha256": target}
+        proof = DraftVerification.from_target(proof, pair, 0.0, draft)
+
+    handles = []
+    for rank in range(2):
+        service = _FakeGeneratorService()
+        setattr(service, method, AsyncMock(return_value=proof))
+        service.activate_pair = AsyncMock(return_value=0.125 * (rank + 1))
+        actor, _, _ = _make_generator(service, groups=process_groups)
+        rank0 = SimpleNamespace(activate_pair=endpoint(actor, "activate_pair"))
+        setattr(rank0, method, endpoint(actor, method))
+        handle = Mock()
+        handle.flatten.return_value.slice.return_value = rank0
+        handles.append((handle, rank0, service))
+
+    pool = GeneratorPool.from_actors([handle for handle, _, _ in handles])
+    verified = _run(getattr(pool, method)(2, receipt))
+    assert verified.resume_rpc_seconds == (0.25 if online else 0.0)
+    for handle, rank0, service in handles:
+        handle.flatten.assert_called_once_with("rank")
+        handle.flatten.return_value.slice.assert_called_once_with(rank=0)
+        for verify, activate in (
+            (getattr(rank0, method).call_one, rank0.activate_pair.call_one),
+            (getattr(service, method), service.activate_pair),
+        ):
+            if online:
+                verify.assert_awaited_once_with(2, receipt, defer_admission=True)
+                activate.assert_awaited_once_with(2, target, draft)
+            else:
+                verify.assert_awaited_once_with(2, receipt)
+                activate.assert_not_called()
 
 
 def test_generator_actor_delegates_sleep_phase_methods_verbatim(process_groups):
@@ -1643,7 +1797,7 @@ def test_server_process_close_with_already_empty_group_still_signals_and_is_idem
     assert process_groups.attempts == expected_attempts
 
 
-def test_server_process_close_catches_asyncio_timeout_on_python_310(
+def test_server_process_close_escalates_on_timeout_and_retries_failed_reap(
     process_groups, monkeypatch
 ):
     process = _FakeProcess(exit_on_terminate=False)
@@ -1655,21 +1809,17 @@ def test_server_process_close_catches_asyncio_timeout_on_python_310(
     )
     _run(server.start())
 
-    class Python310TimeoutError(Exception):
-        pass
+    # The first wait timeout triggers SIGKILL. If the child still has no
+    # exit status, the second timeout must reach the caller and allow retry.
+    with monkeypatch.context() as delayed_reap:
+        delayed_reap.setattr(process, "_settle", lambda returncode: None)
+        with pytest.raises(TimeoutError):
+            _run(server.close())
+    assert process.terminate_calls == process.kill_calls == 1
 
-    async def raise_timeout(awaitable, timeout):
-        if inspect.iscoroutine(awaitable):
-            awaitable.close()
-        raise Python310TimeoutError
-
-    monkeypatch.setattr(asyncio, "TimeoutError", Python310TimeoutError)
-    monkeypatch.setattr(asyncio, "wait_for", raise_timeout)
-
-    _run(server.close())
-
-    assert process.terminate_calls == 1
-    assert process.kill_calls == 1
+    assert _run(server.close()) is None
+    assert process.terminate_calls == process.kill_calls == 2
+    assert process.returncode == -9
 
 
 def test_server_process_close_kills_process_that_ignores_terminate(process_groups):
@@ -2097,7 +2247,7 @@ def test_real_cpu_proc_environment_actor_session_lifecycle():
     from torchtitan.rl.actors.monarch.provisioning import spawn_cpu_procs
 
     from examples.rl.kimi_tool_math import make_kimi_tool_math_config
-    from titaninfra.rl import ActorEnvironmentConfig, RLConfig
+    from titaninfra.config import ActorEnvironmentConfig, RLConfig
     from titaninfra.rl.runtime.monarch import EnvironmentActorFactory
 
     base = make_kimi_tool_math_config(dump_folder="/tmp/runs", ckpt_subdir="ckpt")
@@ -2205,7 +2355,8 @@ def test_real_vllm_server_process_remote_case():
     raise AssertionError("reserved remote case must be implemented and run on the node")
 
 
-def test_one_global_worker_shares_generation_capacity_across_replicas():
+@pytest.mark.parametrize("trace_credits", [True, False])
+def test_one_global_worker_shares_generation_capacity_across_replicas(trace_credits):
     from types import SimpleNamespace
 
     handles = [_FakeGeneratorHandle() for _ in range(3)]
@@ -2213,8 +2364,9 @@ def test_one_global_worker_shares_generation_capacity_across_replicas():
     factory.config = SimpleNamespace(
         resources=SimpleNamespace(rollout_workers=1, global_rollout_pool=True, max_concurrent_rollouts=7)
     )
-    RolloutWorkerActor(factory, generator=handles)
+    RolloutWorkerActor(factory, generator=handles, trace_credits=trace_credits)
     pool = factory.received_generator._pool
+    assert pool._trace_credits is trace_credits
     assert pool.num_generators == 3
     assert pool._max_inflight == 7 and pool._replica_limit == 3
 

@@ -3,7 +3,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from titaninfra.rl.gym import RLGym, RLGymConfig, RLGymDataset, rl_gym_reward
+from titaninfra.config import RLGymConfig
+from titaninfra.rl.gym import RLGym, RLGymDataset, rl_gym_reward
 
 
 def build(seed):

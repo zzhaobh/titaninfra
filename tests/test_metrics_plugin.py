@@ -212,7 +212,7 @@ class TestIndependentDiagnosticConsumer:
         monkeypatch.setattr(sv_entropy, "SVEntropyPlugin", Delayed)
         train = make_test_train_config(
             steps=10,
-            warmup_steps=0,
+            scheduler={"warmup_steps": 0},
             logging={
                 "metrics": {"interval": 3},
                 "diagnostics": {
@@ -339,7 +339,7 @@ class TestIndependentDiagnosticConsumer:
             )
         ):
             checkpoint = dict(enabled=enabled, interval=interval, save_first=first, save_last=last, keep_latest_k=0)
-            options = dict(steps=1, warmup_steps=0, logging={"checkpoint": checkpoint})
+            options = dict(steps=1, scheduler={"warmup_steps": 0}, logging={"checkpoint": checkpoint})
             train = make_test_train_config(**options)
             cfg = TestCheckpointConfigMapping._build_config(**options)
             model = torch.nn.Linear(2, 1)
@@ -413,7 +413,7 @@ class TestIndependentDiagnosticConsumer:
             root = tmp_path / f"sv-{enabled}-save-{save_weights}"
             options = dict(
                 steps=4,
-                warmup_steps=0,
+                scheduler={"warmup_steps": 0},
                 async_checkpoint="disabled",
                 logging={
                     "metrics": {"interval": 2},

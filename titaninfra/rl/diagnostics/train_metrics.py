@@ -2,8 +2,8 @@
 
 Conversion-only module: scalar tensors/numbers -> JSON-safe python values,
 per-microbatch loss-metric aggregation, and batch token-count reduction.
-Tensors are handled through duck-typed ``.item()``/``.sum()`` (no torch import
-at module scope), so the module stays importable on a CPU-only host.
+Ordinary CUDA loss scalars share one host read. Other inputs retain the
+duck-typed ``.item()``/``.sum()`` path without requiring a torch import.
 
 Manifest contract shared with ``titaninfra.rl.services.trainer``:
 
@@ -33,6 +33,8 @@ import math
 import numbers
 from collections.abc import Iterable, Mapping
 from typing import Any
+
+from titaninfra.monitoring.scalars import read_cuda_scalars
 
 __all__ = [
     "NONFINITE_KEYS_METRIC",
@@ -92,6 +94,29 @@ def coerce_scalar(value: Any) -> float | int | None:
     )
 
 
+def _cuda_metric_items(groups: Iterable[Iterable[Mapping[str, Any]]]) -> Iterable[tuple[str, Any]] | None:
+    """Batch only TorchTitan's detached, homogeneous list-of-lists result."""
+    if type(groups) is not list:
+        return None
+    keys = []
+    values = []
+    for group in groups:
+        if type(group) is not list:
+            return None
+        for microbatch in group:
+            if type(microbatch) is not dict:
+                return None
+            for key, value in microbatch.items():
+                if type(key) is not str:
+                    return None
+                keys.append(key)
+                values.append(value)
+    if len(values) < 2:
+        return None
+    numbers = read_cuda_scalars(values)
+    return None if numbers is None else zip(keys, numbers, strict=True)
+
+
 def combine_microbatch_scalars(
     microbatch_metrics: Iterable[Iterable[Mapping[str, Any]]],
 ) -> tuple[dict[str, Any], list[str], list[str]]:
@@ -121,20 +146,21 @@ def combine_microbatch_scalars(
     maxima: dict[str, float] = {}
     unknown: dict[str, list[float]] = {}
     contaminated: set[str] = set()
-    for group in microbatch_metrics:
-        for microbatch in group:
-            for key, raw in microbatch.items():
-                value = coerce_scalar(raw)  # raises TypeError on non-scalars
-                if value is None:
-                    contaminated.add(key)
-                    continue
-                number = float(value)
-                if key.endswith("/max"):
-                    maxima[key] = number if key not in maxima else max(maxima[key], number)
-                elif key.endswith(_SUM_SUFFIXES):
-                    sums[key] = sums.get(key, 0.0) + number
-                else:
-                    unknown.setdefault(key, []).append(number)
+    items = _cuda_metric_items(microbatch_metrics)
+    if items is None:
+        items = (item for group in microbatch_metrics for microbatch in group for item in microbatch.items())
+    for key, raw in items:
+        value = coerce_scalar(raw)  # raises TypeError on non-scalars
+        if value is None:
+            contaminated.add(key)
+            continue
+        number = float(value)
+        if key.endswith("/max"):
+            maxima[key] = number if key not in maxima else max(maxima[key], number)
+        elif key.endswith(_SUM_SUFFIXES):
+            sums[key] = sums.get(key, 0.0) + number
+        else:
+            unknown.setdefault(key, []).append(number)
     aggregated: dict[str, Any] = {}
     nonfinite: set[str] = set(contaminated)
     for key, total in sums.items():

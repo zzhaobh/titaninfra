@@ -15,7 +15,8 @@ from torchtitan.components.checkpointer.utils import canonical_fqn
 from torchtitan.components.optim import AdamW, OptimizersContainer
 from torchtitan.components.optim.utils import get_flat_optim_state_dict, init_optim_state, load_flat_optim_state_dict
 
-from titaninfra.optimizers.inkling2_dist_muon import Inkling2DistMuon
+from titaninfra.optimizers.dist_muon_comms import mini_transport_meshes
+from titaninfra.optimizers.inkling2_dist_muon import Inkling2DistMuon, _ForeachInkling2DistMuon, _mixed_layer_buckets
 from titaninfra.optimizers.inkling2_dist_muon_preflight import (
     _NATIVE_DENSE,
     _NATIVE_EXPERT,
@@ -121,6 +122,8 @@ class Inkling2DistMuonContainer(OptimizersContainer):
         muon_adjust_lr_fn: str = "match_rms_adamw"
         ep: int = 4
         """Use EP4 HSDP 2×4 or opt into the validated eight-rank EP8 layout."""
+        max_nccl_ctas_for_comms: int = 0
+        """Zero keeps FlexShard on its existing storage groups."""
 
     def __init__(
         self,
@@ -129,7 +132,12 @@ class Inkling2DistMuonContainer(OptimizersContainer):
         model_parts: list[torch.nn.Module],
         parallelism_context: Any = None,
         enable_accelerator_graph: bool = False,
+        _step_experiment: str | None = None,
     ):
+        # Private construction seam for matched step replays. Keep it out of
+        # user recipes and the FQN checkpoint format.
+        if _step_experiment is not None and (_step_experiment not in ("mixed", "foreach") or config.ep != 8):
+            raise ValueError("Mini DistMuon step experiments require EP8 and a single supported mode")
         if len(model_parts) != 1 or enable_accelerator_graph:
             raise ValueError("Mini text-only DistMuon requires one model part and accelerator graphs disabled")
         if config.optimizers or not isinstance(config.adamw, AdamW.Config) or config.adamw.pattern != ".*":
@@ -169,12 +177,16 @@ class Inkling2DistMuonContainer(OptimizersContainer):
             if not math.isfinite(lr) or lr <= 0:
                 raise ValueError(f"invalid Mini effective base LR for {kind} multiplier {multiplier!r}")
             by_lr.setdefault((kind, lr), []).extend(entries)
+        meshes = mini_transport_meshes(config.max_nccl_ctas_for_comms, parallelism_context, config.ep)
         for (kind, lr), entries in sorted(by_lr.items(), key=lambda group: (group[0][0] != "muon", -group[0][1])):
             entries.sort(key=lambda entry: entry[0])
             names, params = zip(*entries, strict=True)
             if kind == "muon":
-                optimizer = Inkling2DistMuon(
+                buckets = _mixed_layer_buckets(names, ep=config.ep) if _step_experiment == "mixed" else None
+                muon_type = _ForeachInkling2DistMuon if _step_experiment == "foreach" else Inkling2DistMuon
+                optimizer = muon_type(
                     entries,
+                    bucket_configs=buckets,
                     lr=lr,
                     weight_decay=config.muon_weight_decay,
                     momentum=config.muon_momentum,
@@ -186,6 +198,7 @@ class Inkling2DistMuonContainer(OptimizersContainer):
                     ns_inductor_deterministic=config.muon_ns_inductor_deterministic,
                     adjust_lr_fn=config.muon_adjust_lr_fn,
                     ep=config.ep,
+                    transport_meshes=meshes,
                 )
             else:
                 optimizer = replace(config.adamw, lr=lr).build(
@@ -199,6 +212,8 @@ class Inkling2DistMuonContainer(OptimizersContainer):
         self._validate_params(all_params)
         self._post_init(all_params)
         recipe_config = asdict(config)
+        # A communicator limit changes neither the matrix layout nor any optimizer state.
+        recipe_config.pop("max_nccl_ctas_for_comms")
         if config.muon_ns_backend == "titaninfra":
             # Preserve the exact historical v1 payload on both meshes.
             recipe_config.pop("muon_ns_backend")

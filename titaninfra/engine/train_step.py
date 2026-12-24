@@ -1,8 +1,7 @@
 """
 titaninfra-owned Trainer/TrainingEngine extensions.
 
-TitanInfra adds only two overrides to the upstream Trainer/TrainingEngine
-split: a batch-validator hook in microbatch_generator, and MoE auxiliary-loss
+TitanInfra supports unmetered batch iteration, batch validation and MoE auxiliary-loss
 step scaling plus sequence-position injection in TrainingEngine. The helpers
 for process-group timeout compatibility and optional all-reduce toggling remain
 independent of this override surface.
@@ -174,7 +173,7 @@ if _TorchTitanTrainingEngine is not None:
         ) -> torch.Tensor:
             aux_plugin = self._moe_aux_plugin
             if aux_plugin is not None and getattr(aux_plugin, "_aux_scope", "global") == "sequence":
-                aux_plugin.set_positions(model_kwargs.get("positions"))
+                aux_plugin.set_positions(model_kwargs.get("positions"), model_kwargs.get("padding_mask"))
             return super()._non_pp_forward_backward_microbatch(
                 inputs=inputs, labels=labels, model_kwargs=model_kwargs, loss_kwargs=loss_kwargs,
             )
@@ -195,7 +194,7 @@ if _TorchTitanTrainingEngine is not None:
             if aux_plugin is not None:
                 gvt = torch.as_tensor(global_loss_token_counts)
                 main_gvt = gvt if gvt.ndim == 0 else gvt[0]
-                aux_plugin.set_step_scale(gvt=float(main_gvt), gas=len(microbatch_groups))
+                aux_plugin.set_step_scale(gvt=main_gvt, gas=len(microbatch_groups))
             result = super().forward_backward(
                 microbatch_groups=microbatch_groups,
                 global_loss_token_counts=global_loss_token_counts,
@@ -206,6 +205,14 @@ if _TorchTitanTrainingEngine is not None:
                 loss_pg = loss_mesh.get_group() if loss_mesh is not None else None
                 aux_plugin.reduce_and_cache_counts(loss_pg=loss_pg)
             return result
+
+
+def _unmetered_microbatches(batches):
+    """Preserve the upstream partial-accumulation failure without timing each batch."""
+    from torchtitan.components.data.loader import DataloaderExhaustedError
+
+    yield from batches
+    raise DataloaderExhaustedError()
 
 
 if _TorchTitanTrainer is not None:
@@ -229,7 +236,12 @@ if _TorchTitanTrainer is not None:
                 // self.config.model.max_context_length
             )
             seq_len = self.config.model.max_context_length
-            for microbatch in super().microbatch_generator(data_iterable):
+            batches = (
+                super().microbatch_generator(data_iterable)
+                if getattr(self.metrics_processor, "scalars_enabled", True)
+                else _unmetered_microbatches(data_iterable)
+            )
+            for microbatch in batches:
                 validator = self._batch_validator
                 if validator is not None:
                     step = self.engine.num_completed_steps + 1

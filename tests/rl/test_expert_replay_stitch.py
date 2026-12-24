@@ -44,11 +44,8 @@ import numpy as np
 import pytest
 
 import titaninfra.rl.expert_replay.stitch as stitch_module
-from titaninfra.rl.expert_replay import (
-    ExpertReplayConfig,
-    RoutedExpertsArtifact,
-    decode_routed_experts,
-)
+from titaninfra.config import ExpertReplayConfig
+from titaninfra.rl.expert_replay import RoutedExpertsArtifact, decode_routed_experts
 from titaninfra.rl.expert_replay.stitch import stitch_turn_artifacts
 from titaninfra.rl.types import Completion, Rollout, RolloutStatus, Turn
 

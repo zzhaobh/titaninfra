@@ -2,28 +2,25 @@
 
 Pure Python domain code: no network happens at import time. The optional
 ``datasets`` dependency is imported lazily inside ``load_gsm8k_rows`` and is
-only exercised when ``GSM8KDataset.Config.build()`` is called explicitly.
+only exercised when ``GSM8KDatasetConfig.build()`` is called explicitly.
 """
 
 from __future__ import annotations
 
 import random
 from collections.abc import Iterator, Mapping
-from typing import Literal
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
-from pydantic import BaseModel, ConfigDict, Field
-
+from titaninfra.config.datasets import GSM8K_REVISION as GSM8K_REVISION
+from titaninfra.config.datasets import DatasetSplit as Split
 from titaninfra.rl.datasets.arithmetic import gsm8k_sample
 from titaninfra.rl.types import Sample
 
-GSM8K_DATASET = "openai/gsm8k"
-# Verified ``main`` branch HEAD of ``openai/gsm8k`` via the HF Hub API on
-# 2026-11-28 (the ``/api/datasets`` ``sha`` agrees with the ``refs/heads/main``
-# ``targetCommit``). The ``script`` branch and ``refs/convert/parquet`` ref are
-# deliberately not pinned.
-GSM8K_REVISION = "740312add88f781978c0658806c59bc2815b9866"
+if TYPE_CHECKING:
+    from titaninfra.config import GSM8KDatasetConfig
 
-Split = Literal["train", "validation"]
+GSM8K_DATASET = "openai/gsm8k"
 
 
 def load_gsm8k_rows(split: Split, revision: str) -> list[Mapping]:
@@ -48,6 +45,7 @@ def load_gsm8k_rows(split: Split, revision: str) -> list[Mapping]:
     return list(dataset)
 
 
+@dataclass(frozen=True, slots=True)
 class GSM8KDataset:
     """Fixed-revision GSM8K dataset over the shared Sample record.
 
@@ -59,32 +57,24 @@ class GSM8KDataset:
     in their metadata.
     """
 
-    class Config(BaseModel):
-        model_config = ConfigDict(extra="forbid", frozen=True)
+    config: GSM8KDatasetConfig
 
-        split: Split
-        revision: str = GSM8K_REVISION
-        seed: int = 0
-        max_samples: int | None = Field(default=None, ge=1)
-        max_prompt_chars: int | None = Field(default=None, ge=1)
-
-        def build(self) -> Iterator[Sample]:
-            rows = list(load_gsm8k_rows(self.split, self.revision))
-            if self.max_samples is not None:
-                random.Random(self.seed).shuffle(rows)
-            kept: list[Sample] = []
-            for row in rows:
-                question = str(row.get("question", ""))
-                if self.max_prompt_chars is not None and len(question) > self.max_prompt_chars:
-                    continue
-                sample = gsm8k_sample(row)
-                metadata = dict(sample.metadata)
-                metadata["source"] = GSM8K_DATASET
-                metadata["revision"] = self.revision
-                metadata["split"] = self.split
-                kept.append(
-                    Sample(sample_id=sample.sample_id, messages=sample.messages, metadata=metadata)
-                )
-                if self.max_samples is not None and len(kept) >= self.max_samples:
-                    break
-            return iter(kept)
+    def build(self) -> Iterator[Sample]:
+        config = self.config
+        rows = list(load_gsm8k_rows(config.split, config.revision))
+        if config.max_samples is not None:
+            random.Random(config.seed).shuffle(rows)
+        kept: list[Sample] = []
+        for row in rows:
+            question = str(row.get("question", ""))
+            if config.max_prompt_chars is not None and len(question) > config.max_prompt_chars:
+                continue
+            sample = gsm8k_sample(row)
+            metadata = dict(sample.metadata)
+            metadata["source"] = GSM8K_DATASET
+            metadata["revision"] = config.revision
+            metadata["split"] = config.split
+            kept.append(Sample(sample_id=sample.sample_id, messages=sample.messages, metadata=metadata))
+            if config.max_samples is not None and len(kept) >= config.max_samples:
+                break
+        return iter(kept)

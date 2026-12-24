@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import torch
 from torch import Tensor
 from torch.distributed import all_gather_object, get_world_size, is_initialized
+from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor, Replicate, Shard
 from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
 from torch.distributed.tensor.placement_types import _StridedShard
@@ -17,6 +18,8 @@ from torchtitan.components.optim.utils import _unflatten_optim_state_dict, get_f
 from torchtitan.distributed.flex_shard import BucketConfig, ComputeLayout, DistMuon, Owned
 from torchtitan.distributed.flex_shard._optimizer_reshard_schedule import _RedistributionBucketPlan
 
+from titaninfra.optimizers._dist_muon_matrix import ep_edp_expert_layout
+from titaninfra.optimizers._dist_muon_state import validate_fqn_momentum
 from titaninfra.optimizers.inkling2_dist_muon_kernel import (
     inkling2_dist_muon_direction_,
     inkling2_dist_muon_native_direction_,
@@ -34,7 +37,6 @@ _EXPERT_MESH = {
     "edp_shard": _DENSE_MESH["dp_shard"] // _MESH["expert_parallel_degree"],
     "ep": _MESH["expert_parallel_degree"],
 }
-_EXPERT_ORDER = {0: ("ep", "edp_shard")}
 _EP8_DENSE = {"dp_shard": 8}
 _EP8_EXPERT = {"edp_shard": 1, "ep": 8}
 
@@ -93,24 +95,29 @@ def _make_contract(fqn, shape, role, *, ep=4):
     )
     if any(dim <= 0 for dim in shape) or (shape[0] % ep and not uneven_conv):
         raise ValueError(f"unsupported uneven Mini storage for {fqn!r}")
-    if ep == 8:
-        placements = {"ep": Shard(0)} if expert else {"dp_shard": Owned()}
-        kernel_placements = {"edp_shard": Replicate(), **placements} if expert else placements
-        order = {}
+    if expert and ep == 4:
+        upstream_layout = ep_edp_expert_layout()
     else:
-        placements = {"edp_shard": Shard(0), "ep": Shard(0)} if expert else {"dp_shard": Owned()}
-        kernel_placements = {"dp_replicate": Replicate(), **placements}
-        order = _EXPERT_ORDER if expert else {}
-    # Upstream inherits replication from DTensor storage. It rejects a
-    # declaration of explicit Replicate on an applicable compute axis.
+        # EP8 experts inherit the singleton EDP axis from storage.
+        upstream_layout = ComputeLayout(
+            shardings_by_mesh_axis={"ep": Shard(0)} if expert else {"dp_shard": Owned()},
+            compute_dtype=torch.bfloat16,
+        )
+    # FlexShard inherits replicated axes. The kernel checks them explicitly.
+    kernel_placements = dict(upstream_layout.shardings_by_mesh_axis)
+    if ep == 4:
+        kernel_placements["dp_replicate"] = Replicate()
+    elif expert:
+        kernel_placements["edp_shard"] = Replicate()
     return _Contract(
         shape=shape,
         storage_shape=None if uneven_conv else (shape[0] // ep, *shape[1:]),
         expert=expert,
-        upstream_layout=ComputeLayout(
-            shardings_by_mesh_axis=placements, shard_order_by_tensor_dim=order, compute_dtype=torch.bfloat16
+        upstream_layout=upstream_layout,
+        kernel_layout=ComputeLayout(
+            shardings_by_mesh_axis=kernel_placements,
+            shard_order_by_tensor_dim=upstream_layout.shard_order_by_tensor_dim,
         ),
-        kernel_layout=ComputeLayout(shardings_by_mesh_axis=kernel_placements, shard_order_by_tensor_dim=order),
         ep=ep,
     )
 
@@ -170,6 +177,25 @@ def _validate_storage(fqn, param, contract):
         raise ValueError(f"{fqn!r} requires contiguous CUDA local storage of shape {expected_shape}")
 
 
+def _mixed_layer_buckets(names: Sequence[str], *, ep: int) -> tuple[BucketConfig, ...]:
+    """Build the private EP8 overlap trial for one already separated LR group."""
+    if ep != 8 or type(ep) is not int:
+        raise ValueError("mixed Mini DistMuon buckets require EP8")
+    if not names or len(set(names)) != len(names):
+        raise ValueError("expected unique, nonempty Mini DistMuon FQNs")
+    inventory = _language_inventory()
+    layers: dict[str, list[str]] = {}
+    # Preserve first appearance, including the baseline's lexical layer order.
+    # Literal canonical names keep the two expert tensors local and exclude
+    # other LR groups, frozen matrices and AdamW parameters from this plan.
+    for name in names:
+        if name not in inventory or inventory[name][1] not in (_NATIVE_DENSE, _NATIVE_EXPERT):
+            raise ValueError(f"{name!r} is outside the Mini DistMuon inventory")
+        layer = ".".join(name.split(".")[:2])
+        layers.setdefault(layer, []).append(name)
+    return tuple(BucketConfig(tuple(items), name=layer) for layer, items in layers.items())
+
+
 def _dense_owner(fqn, shape, partitions):
     """Accept only one full zero-offset region and empty non-owner partitions."""
     owner = None
@@ -221,6 +247,7 @@ class Inkling2DistMuon(DistMuon):
         adjust_lr_fn: str = "match_rms_adamw",
         bucket_configs: Sequence[BucketConfig] | None = None,
         ep: int = 4,
+        transport_meshes: Sequence[DeviceMesh] = (),
     ):
         if (
             type(ns_steps) is not int
@@ -256,7 +283,8 @@ class Inkling2DistMuon(DistMuon):
         self._contracts = {}
         bucket_names = {}
         signature = (
-            tuple(fqn for fqn, _ in records), lr, ns_steps, nesterov, momentum, adjust_lr_fn, weight_decay, ns_backend
+            tuple(fqn for fqn, _ in records), lr, ns_steps, nesterov, momentum, adjust_lr_fn, weight_decay, ns_backend,
+            type(self).__name__, None if bucket_configs is None else tuple(bucket_configs),
         )
         with _agree_ep8_validation(ep, "storage", signature):
             if not records:
@@ -299,6 +327,7 @@ class Inkling2DistMuon(DistMuon):
             [{"params": params, "param_names": names, "inkling2_dist_muon_recipe": self._recipe_tag}],
             compute_sharding_by_fqn={name: contract.upstream_layout for name, contract in self._contracts.items()},
             bucket_configs=bucket_configs,
+            transport_meshes=transport_meshes,
             lr=lr,
             weight_decay=weight_decay,
             momentum=momentum,
@@ -362,8 +391,7 @@ class Inkling2DistMuon(DistMuon):
             expected = flat[keys[0]]
             if any(flat[key] != expected for key in keys[1:]):
                 raise ValueError(f"Mini DistMuon FQN checkpoint disagrees across group members on {field!r}")
-        if any(f"state.{name}.momentum_buffer" not in flat for name in names):
-            raise ValueError("Mini DistMuon FQN checkpoint is missing parameter momentum")
+        validate_fqn_momentum(group, flat, bound=True)
         init_optim_state(self)
         restored = _unflatten_optim_state_dict(self, flat)
         restored["param_groups"][0]["param_names"] = names
@@ -426,3 +454,32 @@ class Inkling2DistMuon(DistMuon):
             compile_ns=self._compile_ns,
             ns_inductor_deterministic=self._ns_inductor_deterministic,
         )
+
+
+class _ForeachInkling2DistMuon(Inkling2DistMuon):
+    """Private EP8 dense momentum trial with the original transport buckets."""
+
+    def __init__(self, named_parameters, *, ep, bucket_configs=None, **kwargs):
+        if ep != 8 or bucket_configs is not None:
+            raise ValueError("foreach momentum requires the original Mini EP8 buckets")
+        super().__init__(named_parameters, ep=ep, **kwargs)
+
+    def _initialize_plan(self, compute_layouts):
+        from titaninfra.optimizers._mini_muon_foreach import DenseBucketLerp
+
+        super()._initialize_plan(compute_layouts)
+        # DCP load rebuilds the plan. Discard references to the old layouts.
+        self._dense_foreach = DenseBucketLerp(self._bucket_plans)
+
+    def step(self, closure=None):
+        # Optimizer instruments each concrete class on first construction.
+        # Bypass a second profile/hook wrapper if a reference ran first.
+        step = DistMuon.step
+        if getattr(step, "hooked", False):
+            step = step.__wrapped__
+        with self._dense_foreach.step():
+            return step(self, closure)
+
+    def _prepare_local(self, compute_layout, out):
+        if not self._dense_foreach.prepare(self, compute_layout, out):
+            super()._prepare_local(compute_layout, out)

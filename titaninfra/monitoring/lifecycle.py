@@ -3,15 +3,24 @@ import hashlib
 import json
 import math
 import os
+import re
 import threading
 import time
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from titaninfra.monitoring.config import LoggingConfig, validate_run_id
+from titaninfra.config import LoggingConfig
+from titaninfra.config.monitoring import validate_run_id
 from titaninfra.monitoring.run import RunPaths, claim_run_paths, resolve_run_paths
+
+_MEMBER_PREFIX = "titaninfra-membership-v1:"
+
+
+def _validate_plan_digest(value: str | None) -> None:
+    if value is not None and (not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value)):
+        raise ValueError("plan_sha256 must be a lowercase SHA-256 digest")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -23,9 +32,15 @@ class RunIdentity:
     config_digest: str
     rendezvous_id: str | None = None
     restart_count: int = 0
+    plan_sha256: str | None = None
+    membership_slot: int | None = None
 
     def to_json(self) -> str:
         payload = dataclasses.asdict(self)
+        if self.membership_slot is None:
+            payload.pop("membership_slot")
+        if self.plan_sha256 is None:
+            payload.pop("plan_sha256")
         payload["paths"] = {key: str(value) for key, value in payload["paths"].items() if value is not None}
         return json.dumps(payload, sort_keys=True)
 
@@ -36,6 +51,7 @@ class RunIdentity:
         project = raw.pop("project", None)
         paths = RunPaths(project=project, **{key: Path(path) for key, path in raw.items()})
         identity = cls(paths=paths, **payload)
+        _validate_plan_digest(identity.plan_sha256)
         checked = resolve_run_paths(
             LoggingConfig(task=identity.task, run_id=identity.run_id, attempt=identity.attempt,
                           log_root=str(paths.log_root), project=paths.project),
@@ -47,11 +63,31 @@ class RunIdentity:
             raise ValueError("invalid identity configuration digest")
         if type(identity.restart_count) is not int or identity.restart_count < 0:
             raise ValueError("invalid identity restart count")
+        slot = identity.membership_slot
+        bound = isinstance(identity.rendezvous_id, str) and identity.rendezvous_id.startswith(_MEMBER_PREFIX)
+        if bound != (slot is not None) or (slot is not None and (type(slot) is not int or slot < 0)):
+            raise ValueError("invalid identity membership slot")
         return identity
 
 
 _ORDINALS: dict[tuple[str, str, int], int] = {}
 _ORDINAL_LOCK = threading.Lock()
+
+
+def _slot_lineage(lineage: str | None, slot: int | None) -> str | None:
+    if slot is None:
+        return lineage
+    return _MEMBER_PREFIX + hashlib.sha256(json.dumps([lineage, slot]).encode()).hexdigest()
+
+
+def _next_slot(lineage: str | None, role: str, restart: int, *, expected: int | None = None) -> int:
+    key = (lineage or "", role, restart)
+    with _ORDINAL_LOCK:
+        slot = _ORDINALS.get(key, 0)
+        if expected is not None and expected != slot:
+            raise ValueError("launcher identity membership slot mismatch")
+        _ORDINALS[key] = slot + 1
+        return slot
 
 
 def _configuration(
@@ -61,9 +97,12 @@ def _configuration(
     configured = Path(config.log_root if config.log_root is not None else Path(train_config.dump_folder) / "logs")
     root = str(launcher_root if launcher_root is not None and not configured.is_absolute() else configured.absolute())
     payload = train_config.model_dump(mode="json") if hasattr(train_config, "model_dump") else {
-        "logging": config.model_dump(), "dump_folder": train_config.dump_folder,
+        "dump_folder": train_config.dump_folder,
     }
-    payload = {**payload, "logging": {**config.model_dump(), "log_root": root},
+    # TrainConfig resolves checkpoint defaults and records inherited probe intervals.
+    # Dumping the child alone would hash different inputs after a full recipe reload.
+    policy = payload.get("logging") or config.model_dump()
+    payload = {**payload, "logging": {**policy, "log_root": root},
                "configured_log_root": config.log_root, "inferred_task": inferred_task}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, allow_nan=False).encode()).hexdigest()
     return config, root, digest
@@ -71,7 +110,7 @@ def _configuration(
 
 def _resume_config(config: LoggingConfig, train: Any, task: str) -> LoggingConfig:
     if (config.archive_project is None or config.run_id is not None or task == "rl"
-            or getattr(train, "data_backend", None) != "grain" or not getattr(train, "resume_from", None)):
+            or not getattr(train, "uses_grain", False) or not getattr(train, "resume_from", None)):
         return config
 
     from titaninfra.checkpointing.grain import latest
@@ -89,11 +128,18 @@ def _resume_config(config: LoggingConfig, train: Any, task: str) -> LoggingConfi
 
 
 def _claim(config: LoggingConfig, root: str, task: str, digest: str, lineage: str | None,
-           restart: int, train: Any) -> RunIdentity:
+           restart: int, train: Any, plan_sha256: str | None, *, owner: str | None = None,
+           role: str = "default", membership_slot: int | None = None) -> RunIdentity:
     config = _resume_config(config, train, task)
+    if owner is not None and config.run_id is None:
+        # Rank zero and the agent store can both change when a job resizes.
+        # Preserve the same logical run across generations, including singleton rounds.
+        key = json.dumps(["titaninfra-run-owner-v1", owner, role, membership_slot])
+        run_id = hashlib.sha256(key.encode()).hexdigest()
+        config = config.model_copy(update={"run_id": run_id})
     fresh = config.archive_project is not None and config.run_id is None
     if fresh:
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
         base = f"{config.experiment_name or config.task or task}_{stamp}"
         run_id = base
     else:
@@ -117,7 +163,9 @@ def _claim(config: LoggingConfig, root: str, task: str, digest: str, lineage: st
                 raise
             attempt += 1
         else:
-            return RunIdentity(config.task or task, run_id, attempt, paths, digest, lineage, restart)
+            return RunIdentity(
+                config.task or task, run_id, attempt, paths, digest, lineage, restart, plan_sha256, membership_slot
+            )
 
 
 def _validate_claimed_path(path: Path) -> None:
@@ -136,9 +184,31 @@ def _validate_claimed_path(path: Path) -> None:
         os.close(fd)
 
 
-def resolve_lifecycle(train_config: Any, *, inferred_task: str, timeout_seconds: float = 180.0) -> RunIdentity:
+def resolve_lifecycle(
+    train_config: Any, *, inferred_task: str, timeout_seconds: float = 180.0, plan_sha256: str | None = None,
+) -> RunIdentity:
+    _validate_plan_digest(plan_sha256)
     if isinstance(timeout_seconds, bool) or not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         raise ValueError("bootstrap timeout must be finite and positive")
+    membership = None
+    if inferred_task != "rl":
+        from titaninfra.planning.elastic_agent import worker_membership
+
+        # Use the report already verified by this worker. The plan file may have changed.
+        membership = worker_membership(plan_sha256)
+    role = os.environ.get("ROLE_NAME", "default")
+    lineage = os.environ.get("TORCHELASTIC_RUN_ID")
+    owner = None
+    if membership is None:
+        restart = int(os.environ.get("TORCHELASTIC_RESTART_COUNT", "0"))
+        if restart < 0:
+            raise ValueError("invalid bootstrap rank/world/restart")
+    else:
+        owner = membership.owner
+        restart = membership.generation
+        # The local agent retry count can differ between members of the same epoch.
+        scope = json.dumps([lineage, role, owner, membership.epoch, restart])
+        lineage = _MEMBER_PREFIX + hashlib.sha256(scope.encode()).hexdigest()
     launcher = os.environ.get("TITANINFRA_RUN_IDENTITY")
     identity = RunIdentity.from_json(launcher) if launcher is not None else None
     config, root, digest = _configuration(
@@ -148,26 +218,30 @@ def resolve_lifecycle(train_config: Any, *, inferred_task: str, timeout_seconds:
     if identity is not None:
         expected = resolve_run_paths(config.model_copy(update={"log_root": root}), dump_folder="",
                                      inferred_task=inferred_task, run_id=identity.run_id, attempt=identity.attempt)
-        if identity.config_digest != digest or expected != identity.paths:
+        if identity.config_digest != digest or expected != identity.paths or identity.plan_sha256 != plan_sha256:
             raise ValueError("launcher identity conflicts with configuration")
-        if "TORCHELASTIC_RUN_ID" in os.environ or "TORCHELASTIC_RESTART_COUNT" in os.environ:
-            lineage = os.environ.get("TORCHELASTIC_RUN_ID")
-            restart = int(os.environ.get("TORCHELASTIC_RESTART_COUNT", "0"))
-            if identity.rendezvous_id != lineage or identity.restart_count != restart:
+        if (membership is None) != (identity.membership_slot is None):
+            raise ValueError("launcher identity membership mismatch")
+        if membership is not None or lineage is not None or "TORCHELASTIC_RESTART_COUNT" in os.environ:
+            expected_lineage = _slot_lineage(lineage, identity.membership_slot)
+            if identity.rendezvous_id != expected_lineage or identity.restart_count != restart:
                 raise ValueError(
                     "launcher identity elastic lineage/restart mismatch; allocate a new attempt for this epoch"
                 )
         _validate_claimed_path(identity.paths.attempt_root)
+        if membership is not None:
+            _next_slot(lineage, role, restart, expected=identity.membership_slot)
         return identity
 
     world = int(os.environ.get("WORLD_SIZE", "1"))
     rank = int(os.environ.get("RANK", "0"))
-    restart = int(os.environ.get("TORCHELASTIC_RESTART_COUNT", "0"))
-    lineage = os.environ.get("TORCHELASTIC_RUN_ID")
-    if world < 1 or not 0 <= rank < world or restart < 0:
+    if world < 1 or not 0 <= rank < world:
         raise ValueError("invalid bootstrap rank/world/restart")
+    slot = _next_slot(lineage, role, restart) if membership is not None else None
+    lineage = _slot_lineage(lineage, slot)
     if world == 1:
-        return _claim(config, root, inferred_task, digest, lineage, restart, train_config)
+        return _claim(config, root, inferred_task, digest, lineage, restart, train_config, plan_sha256,
+                      owner=owner, role=role, membership_slot=slot)
     if os.environ.get("TORCHELASTIC_USE_AGENT_STORE") != "True":
         raise RuntimeError("shared run identity requires launcher identity or an existing agent-owned Store")
     host, port = os.environ.get("MASTER_ADDR"), os.environ.get("MASTER_PORT")
@@ -176,11 +250,7 @@ def resolve_lifecycle(train_config: Any, *, inferred_task: str, timeout_seconds:
 
     import torch.distributed as dist
 
-    role = os.environ.get("ROLE_NAME", "default")
-    ordinal_key = (lineage or "", role, restart)
-    with _ORDINAL_LOCK:
-        ordinal = _ORDINALS.get(ordinal_key, 0)
-        _ORDINALS[ordinal_key] = ordinal + 1
+    ordinal = slot if slot is not None else _next_slot(lineage, role, restart)
     namespace = hashlib.sha256(json.dumps(["titaninfra-run-v1", lineage, role, restart, ordinal]).encode()).hexdigest()
     deadline = time.monotonic() + timeout_seconds
     store = None
@@ -197,16 +267,22 @@ def resolve_lifecycle(train_config: Any, *, inferred_task: str, timeout_seconds:
             store.set_timeout(timedelta(seconds=remaining))
             return store.get(key).decode()
 
-        store.set(f"request/{rank}", json.dumps({"digest": digest, "world": world}))
+        # Check the whole admission, including missing plans and divergent future sizes.
+        # Keep this per-attempt agreement separate from the stable lineage configuration.
+        expected_request = {"digest": digest, "world": world}
+        if plan_sha256 is not None:
+            expected_request["plan_sha256"] = plan_sha256
+        store.set(f"request/{rank}", json.dumps(expected_request))
         if rank == 0:
             try:
                 for index in range(world):
                     request = json.loads(get(f"request/{index}"))
-                    if request != {"digest": digest, "world": world}:
+                    if request != expected_request:
                         raise ValueError("bootstrap configuration mismatch")
-                lineage_namespace = hashlib.sha256(
-                    json.dumps(["titaninfra-run-lineage-v1", lineage, role, ordinal]).encode()
-                ).hexdigest()
+                lineage_key = ["titaninfra-run-lineage-v1", lineage, role, ordinal]
+                if owner is not None:
+                    lineage_key = ["titaninfra-member-lineage-v1", owner, role, ordinal]
+                lineage_namespace = hashlib.sha256(json.dumps(lineage_key).encode()).hexdigest()
                 lineage_store = dist.PrefixStore(f"titaninfra/run-lineage/v1/{lineage_namespace}/", client)
                 lineage_store.set_timeout(timedelta(seconds=max(0.001, deadline - time.monotonic())))
                 lineage_config = config
@@ -217,7 +293,10 @@ def resolve_lifecycle(train_config: Any, *, inferred_task: str, timeout_seconds:
                     if config.run_id is not None and config.run_id != previous.run_id:
                         raise ValueError("restart run_id conflicts with stored run lineage")
                     lineage_config = config.model_copy(update={"run_id": previous.run_id})
-                identity = _claim(lineage_config, root, inferred_task, digest, lineage, restart, train_config)
+                identity = _claim(
+                    lineage_config, root, inferred_task, digest, lineage, restart, train_config, plan_sha256,
+                    owner=owner, role=role, membership_slot=slot,
+                )
                 lineage_store.set("identity", identity.to_json())
                 store.set("identity", identity.to_json())
                 for index in range(world):
@@ -237,8 +316,12 @@ def resolve_lifecycle(train_config: Any, *, inferred_task: str, timeout_seconds:
             if data.get("ok") is False:
                 raise RuntimeError(data["error"])
             identity = RunIdentity.from_json(payload)
-            if identity.config_digest != digest:
+            if identity.config_digest != digest or identity.plan_sha256 != plan_sha256:
                 raise ValueError("bootstrap configuration mismatch")
+            if identity.membership_slot != slot or (
+                slot is not None and (identity.rendezvous_id != lineage or identity.restart_count != restart)
+            ):
+                raise ValueError("bootstrap membership mismatch")
             store.set(f"ack/{rank}", digest)
         ready = json.loads(get("ready"))
         if not ready["ok"]:

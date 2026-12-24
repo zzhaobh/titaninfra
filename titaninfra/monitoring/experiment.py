@@ -3,6 +3,14 @@
 import logging
 import math
 import shlex
+from types import SimpleNamespace
+
+
+def ordinary_metric_names(metrics):
+    """Match the RL history namespace while keeping the scheduler's raw keys."""
+    if not any(key.startswith("lr/") for key in metrics):
+        return metrics
+    return {f"train/{key}" if key.startswith("lr/") else key: value for key, value in metrics.items()}
 
 
 def finite_scalars(metrics):
@@ -14,18 +22,275 @@ def finite_scalars(metrics):
     }
 
 
-def selected_hparams(model, train, *, rl=None):
+def _schedule_hparams(values, train, scheduler):
+    """Project the phase lengths used by TorchTitan's scheduler before calibration."""
+    steps = values["steps"]
+    if steps is None:
+        return
+    warmup = values["warmup_steps"]
+    if scheduler is not None:
+        warmup = scheduler.warmup_steps
+    elif values["warmup_ratio"] is not None:
+        from titaninfra.config.train import resolve_warmup_steps
+
+        warmup = resolve_warmup_steps(train, steps)
+    if warmup is None:
+        return
+    if values["warmup_ratio"] is not None:
+        values["warmup_steps"] = warmup
+    # The pinned scheduler bounds warmup and decay locally without updating
+    # its input config. Export the effective lengths without changing that recipe.
+    horizon = getattr(scheduler, "total_steps", None) or steps
+    warmup = min(horizon, warmup)
+    if warmup != values["warmup_steps"]:
+        values["resolved_warmup_steps"] = warmup
+    decay_ratio = scheduler.decay_ratio if scheduler is not None else values["decay_ratio"]
+    if decay_ratio is not None:
+        values["resolved_decay_steps"] = min(horizon - warmup, round(horizon * decay_ratio))
+    if scheduler is not None:
+        minimum = scheduler.min_lr_factor
+    else:
+        minimum = 1.0 if values["lr_decay_type"] == "constant" else values["min_lr_ratio"]
+    if minimum != values["min_lr_ratio"]:
+        values["resolved_min_lr_ratio"] = minimum
+
+
+def _lookahead(value, pp):
+    """Use the same JSON scalar or integer list in local and SDK records."""
+    if type(value) is str and value in ("auto", "full"):
+        return value
+    if isinstance(value, (list, tuple)) and len(value) == pp and all(type(n) is int and n > 0 for n in value):
+        return list(value)
+    return None
+
+
+def performance_hparams(model, train, *, rl=None, trainer_config=None):
+    """Project typed recipe settings and distinguish engine flags from preflight decisions."""
+    from titaninfra.config import ModelConfig, TrainConfig
+    from titaninfra.config._dist_muon import resolve_dist_muon_ctas
+    from titaninfra.config._execution import resolve_execution
+
+    if not isinstance(model, ModelConfig) or not isinstance(train, TrainConfig):
+        return None
+    requested = {
+        "dtype": model.dtype,
+        "param_dtype": model.param_dtype,
+        "reduce_dtype": model.reduce_dtype,
+        "fsdp_defer_gradient_reduction": model.fsdp_defer_gradient_reduction,
+        "fsdp_symm_mem_scope": model.fsdp_symm_mem_scope,
+        "fsdp_unshard_in_current_stream": model.fsdp_unshard_in_current_stream,
+        "cpu_offload": model.cpu_offload,
+        "ac_mode": model.ac_mode,
+        "compile": model.compile,
+        "enable_sequence_parallel": model.enable_sequence_parallel,
+        "num_pp_microbatches": model.num_pp_microbatches,
+        "accelerator_graph": train.accelerator_graph,
+        "preprocess_microbatch_groups_lazily": train.preprocess_microbatch_groups_lazily,
+    }
+    # Keep region names in resolved_config.json. Counts describe only explicit
+    # selections and do not establish which regions executed on a worker.
+    for key in ("ac_save_regions", "ac_recompute_regions", "ac_offload_regions", "local_compile_regions"):
+        regions = getattr(model, key)
+        requested[f"{key}_count"] = None if regions is None else len(regions)
+    pipeline = {}
+    if model.pp > 1:
+        pipeline = dict(
+            pipeline_parallel_schedule=model.pipeline_parallel_schedule,
+            pipeline_parallel_layers_per_stage=model.pipeline_parallel_layers_per_stage,
+            pipeline_parallel_first_stage_less_layers=model.pipeline_parallel_first_stage_less_layers,
+            pipeline_parallel_last_stage_less_layers=model.pipeline_parallel_last_stage_less_layers,
+            pipeline_parallel_max_outstanding_sends=model.pipeline_parallel_max_outstanding_sends,
+            pp_max_unsharded_active_stages=model.pp_max_unsharded_active_stages,
+        )
+        requested.update(pipeline)
+        requested["pp_num_unshard_lookahead_factor"] = _lookahead(model.pp_num_unshard_lookahead_factor, model.pp)
+    resolved = {
+        "compute_dtype": model.torchtitan_dtype(),
+        "master_dtype": model.torchtitan_param_dtype(),
+        "reduce_dtype": model.torchtitan_reduce_dtype(),
+        "sequence_parallel_degree": model.tp if model.enable_sequence_parallel else 1,
+    }
+    if train.uses_grain:
+        requested["grain_planner_window"] = train.grain_planner_window
+        # An ordinary recipe can be logged before a loader is bound. Only
+        # a constructed Grain loader config can confirm its planning width.
+        window = getattr(getattr(trainer_config, "dataloader", None), "window", None)
+        if type(window) is int and 1 <= window <= 1024:
+            resolved["grain_planner_window"] = window
+    if train.optimizer.name == "DistMuon":
+        # The communicator cap is a policy limit. Kernel occupancy is measured separately.
+        requested["max_nccl_ctas_for_comms"] = train.optimizer.max_nccl_ctas_for_comms
+        resolved["max_nccl_ctas_for_comms"] = resolve_dist_muon_ctas(train, model)
+
+    training = getattr(trainer_config, "training", None)
+    disabled = getattr(training, "disable_accelerator_graphs", None)
+    per_group = getattr(training, "accelerator_graph_per_microbatch_group", None)
+    lazy = getattr(training, "preprocess_microbatch_groups_lazily", None)
+    if all(type(flag) is bool for flag in (disabled, per_group, lazy)):
+        source = "trainer_config"
+        resolved.update(
+            accelerator_graph="off" if disabled else "per_group" if per_group else "all_groups",
+            disable_accelerator_graphs=disabled,
+            accelerator_graph_per_microbatch_group=per_group,
+            preprocess_microbatch_groups_lazily=lazy,
+        )
+        precision = getattr(trainer_config, "precision", None)
+        fields = (("compute_dtype", "param_dtype"), ("master_dtype", "dtype"), ("reduce_dtype", "reduce_dtype"))
+        for key, field in fields:
+            value = getattr(precision, field, None)
+            if type(value) is str and value in ("bfloat16", "float16", "float32"):
+                resolved[key] = value
+            elif rl is not None:
+                raise ValueError(f"RL trainer precision requires a valid {field}")
+        parallel = getattr(trainer_config, "parallelism", None)
+        for key in (
+            "fsdp_defer_gradient_reduction",
+            "fsdp_unshard_in_current_stream",
+            "cpu_offload",
+            "enable_sequence_parallel",
+            "num_pp_microbatches",
+            *pipeline,
+        ):
+            # The CPU-only receipt validator projects these fields directly from the model.
+            field = "fsdp_enable_cpu_offloading" if key == "cpu_offload" and parallel is not model else key
+            value = getattr(parallel, field, None)
+            if type(value) in (bool, int) or (type(value) is str and value == requested[key]):
+                resolved[key] = value
+        scope = getattr(parallel, "fsdp_symm_mem_scope", None)
+        if type(scope) is str and scope in ("all", "dense"):
+            resolved["fsdp_symm_mem_scope"] = scope
+        if model.pp > 1:
+            lookahead = _lookahead(getattr(parallel, "pp_num_unshard_lookahead_factor", None), model.pp)
+            if lookahead is not None and lookahead != "auto":
+                resolved["pp_num_unshard_lookahead_factor"] = lookahead
+        if "enable_sequence_parallel" in resolved:
+            resolved["sequence_parallel_degree"] = model.tp if resolved["enable_sequence_parallel"] else 1
+    else:
+        # The RL driver starts its SDKs before provisioning workers. An eligible
+        # auto request still needs the transformed model and the device probe.
+        source = "recipe"
+        decision = resolve_execution(train, model, rl=rl)
+        resolved["preprocess_microbatch_groups_lazily"] = decision.preprocess_microbatch_groups_lazily
+        if train.accelerator_graph != "auto" or decision.mode == "off":
+            resolved["accelerator_graph"] = decision.mode
+    return {"requested": requested, "resolved": resolved, "execution_source": source}
+
+
+def _same_setting(value, expected):
+    """Require exact JSON types, including bool versus int and entries in PP lists."""
+    if type(value) is not type(expected):
+        return False
+    if isinstance(expected, dict):
+        return (
+            all(type(key) is str for key in value)
+            and value.keys() == expected.keys()
+            and all(_same_setting(value[key], item) for key, item in expected.items())
+        )
+    if isinstance(expected, list):
+        return len(value) == len(expected) and all(_same_setting(v, e) for v, e in zip(value, expected, strict=True))
+    return value == expected
+
+
+def bind_model_execution(state, record):
+    """Preserve a prior execution receipt and reject any conflict before publication."""
+    if "model_execution" in state and not _same_setting(state["model_execution"], record):
+        raise ValueError("Conflicting model_execution in run state")
+    if record is not None:
+        state.setdefault("model_execution", record)
+
+
+def record_model_execution(state, model, spec, *, engine=None):
+    """Check the complete engine spec before a local or rank-agreed archive receipt."""
+    from titaninfra.config import ModelConfig
+    from titaninfra.config._model_manifest import model_execution
+
+    if not isinstance(model, ModelConfig):
+        return
+    if (record := model_execution(model)) is None:
+        return bind_model_execution(state, None)
+    if "moe_aux_loss_coeff" in record:
+        from titaninfra.data.loss import WeightedCELoss
+        from titaninfra.monitoring.moe_aux_loss import MoEAuxLossPlugin
+
+        loss = getattr(engine, "loss_fn", None)
+        plugin = getattr(engine, "_moe_aux_plugin", None)
+        if (
+            not isinstance(loss, WeightedCELoss)
+            or not isinstance(plugin, MoEAuxLossPlugin)
+            or not plugin.has_moe
+            or loss._aux_source is not plugin
+            or plugin._aux_scope != "sequence"
+            or plugin._coeff != record["moe_aux_loss_coeff"]
+        ):
+            raise ValueError("Engine loss disagrees with model.moe_aux_loss_coeff")
+        return bind_model_execution(state, record)
+    # The engine config covers all stages, even when model_parts is a PP subset.
+    layers = getattr(spec, "layers", None)
+    if not layers:
+        raise ValueError(f"Missing engine layers for {model.name!r}")
+    if "attn_backend" in record:
+        from torchtitan.models.common.attention import VarlenInnerAttention
+
+        if any(type(layer.attention.inner_attention) is not VarlenInnerAttention.Config for layer in layers):
+            raise ValueError("Qwen2.5 engine layers disagree with model.attn_backend='varlen'")
+    else:
+        for layer in layers:
+            moe = layer.moe
+            for branch in (moe.router, moe.routed_experts.token_dispatcher):
+                if type(branch.top_k) is not int or branch.top_k != model.moe_top_k:
+                    raise ValueError("Gemma4 router or dispatcher disagrees with model.moe_top_k")
+    bind_model_execution(state, record)
+
+
+def validate_trainer_performance(config, receipt):
+    """Rebuild a matching RL startup record locally. Never forward arbitrary worker fields."""
+    from titaninfra.config._execution import resolve_execution
+    from titaninfra.config._model_manifest import model_execution
+
+    model, train = config.model, config.train
+    # Auto can fall back to eager after the worker sees the transformed model
+    # and device. The driver neither probes the device nor predicts capture.
+    for supported in (None, False) if train.accelerator_graph == "auto" else (None,):
+        decision = resolve_execution(train, model, rl=config, graphs_supported=supported)
+        reference = SimpleNamespace(training=decision, parallelism=model)
+        expected = performance_hparams(model, train, trainer_config=reference)
+        if expected is not None and (record := model_execution(model)) is not None:
+            expected["model_execution"] = record
+        if expected is not None and _same_setting(receipt, expected):
+            return expected
+    raise ValueError("invalid trainer performance receipt for the resolved recipe")
+
+
+def selected_hparams(
+    model,
+    train,
+    *,
+    rl=None,
+    resolved_global_batch_size=None,
+    main_steps=None,
+    scheduler=None,
+    requested_steps=None,
+    trainer_config=None,
+):
     """Allowlist effective settings and omit raw data, paths, prompts and SDK credentials."""
-    values = {"model": model.name, "save_weights": train.logging.save_weights}
+    values = {"model": getattr(model, "name", None), "save_weights": train.logging.save_weights}
+    values["performance"] = performance_hparams(model, train, rl=rl, trainer_config=trainer_config)
+    for key in ("dp_shard", "dp_replicate", "tp", "pp", "cp", "ep"):
+        values[key] = getattr(model, key, None)
+    # Keep established SDK series names independent of the recipe structure.
+    optimizer = train.optimizer
+    schedule = train.scheduler
+    values.update(
+        optimizer_name=optimizer.name,
+        lr=optimizer.lr,
+        weight_decay=optimizer.weight_decay,
+        lr_decay_type=schedule.name,
+        decay_ratio=schedule.decay_ratio,
+        min_lr_ratio=schedule.min_lr_ratio,
+        warmup_steps=schedule.warmup_steps,
+        warmup_ratio=schedule.warmup_ratio,
+    )
     for key in (
-        "optimizer_name",
-        "lr",
-        "lr_decay_type",
-        "min_lr_ratio",
-        "weight_decay",
-        "layer_lr_overrides",
-        "warmup_steps",
-        "warmup_ratio",
         "global_batch_size",
         "local_batch_size",
         "seq_len",
@@ -35,14 +300,34 @@ def selected_hparams(model, train, *, rl=None):
         "ckpt_interval",
     ):
         values[key] = getattr(train, key, None)
+    if main_steps is not None:
+        values["steps"] = main_steps
+    if requested_steps is not None and requested_steps != values["steps"]:
+        values["requested_steps"] = requested_steps
+    if rl is None and (calibration := getattr(getattr(train, "moe_bias_schedule", None), "calibration_steps", 0)):
+        values["calibration_steps"] = calibration
+        values["resolved_steps"] = values["steps"] + calibration
+    _schedule_hparams(values, train, scheduler)
+    if values["global_batch_size"] == -1:
+        values["resolved_global_batch_size"] = resolved_global_batch_size
+    if (overrides := optimizer.layer_lr_overrides) is not None:
+        # Expressions may carry arbitrary text in regex comments. Keep rule order
+        # and multipliers in the SDKs, and retain expressions only in the local recipe.
+        values["layer_lr_overrides"] = {str(index): rate for index, rate in enumerate(overrides.values())}
     if any(getattr(train.logging, key, None) is not None for key in ("metrics", "diagnostics", "checkpoint")):
-        from titaninfra.monitoring.schedule import resolve_schedule
+        from titaninfra.config.schedule import resolve_schedule
 
-        values["schedule"] = resolve_schedule(train).model_dump(mode="json")
-    if train.optimizer_name in ("MuonAdamW", "DistMuon"):
-        values["muon_lr"] = train.muon_lr
-        values["muon_scale_factor"] = train.muon_scale_factor
+        # Export only the scalar, probe and checkpoint policy. The full
+        # schedule can contain a user-supplied profiler directory.
+        values["schedule"] = resolve_schedule(train, rl=rl is not None).model_dump(
+            mode="json", include={"metrics", "diagnostics", "checkpoint"}
+        )
+    if optimizer.name in ("MuonAdamW", "DistMuon"):
+        values["muon_lr"] = optimizer.muon_lr
+        values["muon_scale_factor"] = optimizer.muon_scale_factor
+        values["muon_weight_decay"] = optimizer.muon_weight_decay
     if rl is not None:
+        values["algorithm"] = getattr(rl.algorithm, "name", None)
         for key in ("temperature", "top_p", "top_k", "max_prompt_tokens", "max_response_tokens"):
             values[key] = getattr(rl.rollout, key)
         values["rollout_seed"] = rl.rollout.seed
@@ -51,16 +336,11 @@ def selected_hparams(model, train, *, rl=None):
     return {key: value for key, value in values.items() if value is not None}
 
 
-def trackio_enabled(train):
-    config = getattr(train.logging, "trackio", None)
-    return config is not None and config.enabled
-
-
 class TrackioProjection:
     """Queue explicit axes with each immutable scalar batch, including fractional host timestamps."""
 
     def __init__(self, output, hparams, queue_config=None, *, rl=False):
-        from titaninfra.config.diagnostics import MetricQueueConfig
+        from titaninfra.config import MetricQueueConfig
         from titaninfra.monitoring.trackio import TrackioLogger
         from titaninfra.rl.diagnostics.metric_queue import QueuedLogger
 
@@ -83,6 +363,9 @@ class TrackioProjection:
         )
         output.state["trackio"] = {"directory": str(paths.trackio_dir), "dashboard_command": command}
         logging.getLogger(__name__).info("Local Trackio dashboard command: %s", command)
+
+    def bind_trainer_performance(self, receipt, *, preflight=None):
+        self._queue.bind_trainer_performance(receipt, preflight=preflight)
 
     def log(self, metrics, step):
         if not metrics:
@@ -120,15 +403,26 @@ class OrdinaryProjection:
     """Borrowed by TorchTitan until its last completed metrics window."""
 
     def __init__(self, output, hparams, wandb, trackio):
-        from titaninfra.config.diagnostics import MetricQueueConfig
-        from titaninfra.rl.diagnostics.metric_queue import QueuedLogger
-
         self.output = output
-        self.wandb = QueuedLogger(_WandbDispatch(wandb), MetricQueueConfig()) if wandb is not None else None
-        self.trackio = TrackioProjection(output, hparams) if trackio else None
+        self.wandb = None
+        if wandb is not None:
+            from titaninfra.config import MetricQueueConfig
+            from titaninfra.rl.diagnostics.metric_queue import QueuedLogger
+
+            self.wandb = QueuedLogger(_WandbDispatch(wandb), MetricQueueConfig())
+        try:
+            self.trackio = TrackioProjection(output, hparams) if trackio else None
+        except BaseException as primary:
+            if self.wandb is not None:
+                try:
+                    self.wandb.close()
+                except BaseException as cleanup:
+                    primary.add_note(f"Closing W&B after Trackio setup failed: {cleanup!r}")
+            raise
 
     def log(self, metrics, step):
         identity = self.output.identity
+        metrics = ordinary_metric_names(metrics)
         self.output.metrics_sink.emit(
             {
                 "event": "train_metrics",
@@ -139,6 +433,8 @@ class OrdinaryProjection:
                 "scalars": {key: value for key, value in metrics.items() if isinstance(value, (int, float))},
             }
         )
+        if self.wandb is None and self.trackio is None:
+            return
         metrics = finite_scalars(metrics)
         if not metrics:
             return

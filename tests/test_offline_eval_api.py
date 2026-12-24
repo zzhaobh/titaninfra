@@ -5,7 +5,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from titaninfra.eval import EvalConfig, Evaluator, compare, run_eval
+from titaninfra.config import EvalConfig
+from titaninfra.eval import Evaluator, compare, run_eval
 from titaninfra.eval.vllm_backend import Generation
 
 

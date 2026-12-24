@@ -61,6 +61,7 @@ from torchtitan.models.common.decoder_sharding import (
 from torchtitan.models.common.moe.sharding import router_gate_sharding_config
 from torchtitan.models.common.rope import YaRNScalingConfig
 
+from titaninfra.config._moe_balance import get_moe_balance
 from titaninfra.models.deepseek_v4.model import (
     DeepSeekV4Attention,
     DeepSeekV4Model,
@@ -296,7 +297,7 @@ def _make_dsv4_moe_config(
         router=router,
         routed_experts=routed_experts_cfg,
         shared_experts=shared,
-        load_balance_coeff=1e-3,
+        load_balance_coeff=get_moe_balance("deepseek_v4").bias_gamma,
         enable_sp=enable_sp,
     )
 

@@ -1,6 +1,25 @@
-import titaninfra.rl as rl
-from titaninfra import ModelConfig, TrainConfig
-from titaninfra.monitoring.config import CheckpointSchedule, LoggingConfig, MetricsConfig
+from examples.rl import math_env
+from titaninfra.config import (
+    AdamWConfig,
+    CheckpointSchedule,
+    CosineSchedulerConfig,
+    DisjointGPUConfig,
+    ExpertReplayConfig,
+    FunctionRubricConfig,
+    LoggingConfig,
+    MessageEnvironmentConfig,
+    MetricsConfig,
+    ModelConfig,
+    PPOConfig,
+    RLConfig,
+    RLDiagnosticsConfig,
+    RLGeneratorConfig,
+    RolloutConfig,
+    StabilityConfig,
+    SyncConfig,
+    TrainConfig,
+    VLLMWeightConfig,
+)
 
 hf = "/models/Kimi-VL-A3B-Instruct"
 model = ModelConfig(
@@ -18,9 +37,9 @@ model = ModelConfig(
     attn_backend="flex",
     attn_mask_type="block_causal",  # Isolate packed documents and conversations.
     ac_mode="selective",  # Recompute selected activations to save memory.
-    compile=False,  # Avoid the initial graph compilation cost.
+    compile=False,  # Keep Kimi-VL defaults. FlexAttention compiles separately.
 )
-algorithm = rl.PPOConfig(
+algorithm = PPOConfig(
     advantage_estimator="batch_mean",
     # Each completion can include both calculator turns.
     num_prompts_per_step=2,
@@ -31,17 +50,17 @@ algorithm = rl.PPOConfig(
     normalize_advantage=True,  # Scale advantages before computing the policy loss.
     advantage_epsilon=1e-6,
     # Reuse the expert choices made during sampling when scoring the same tokens.
-    expert_replay=rl.ExpertReplayConfig(enabled=True),
+    expert_replay=ExpertReplayConfig(enabled=True),
 )
-environment = rl.MessageEnvironmentConfig(
+environment = MessageEnvironmentConfig(
     dataset="examples.rl.kimi_tool_math:tool_math_dataset",
     dataset_mode="fixed_batch",
     factory="examples.rl.kimi_tool_math:make_environment",
     timeout_seconds=60.0,
     max_context_tokens=1_024,
 )
-rubric = rl.FunctionRubricConfig(fn="examples.rl.math_env:reward")
-rollout = rl.RolloutConfig(
+rubric = FunctionRubricConfig(fn=math_env.reward)
+rollout = RolloutConfig(
     # The response limit applies per turn. The environment also caps total history.
     max_prompt_tokens=512,
     max_response_tokens=256,  # Reserve space for the generated continuation.
@@ -54,6 +73,7 @@ rollout = rl.RolloutConfig(
 
 logging = LoggingConfig(
     metrics=MetricsConfig(interval=1),
+    rl=RLDiagnosticsConfig(record_rollouts=True, weight_ulp_sample_size=1024),
     checkpoint=CheckpointSchedule(
         interval=1,
         keep_latest_k=3,
@@ -69,31 +89,34 @@ train = TrainConfig(
         "vision_encoder",
         "projector",
     ],  # Keep vision components fixed during text RL.
-    optimizer_name="AdamW",
-    optimizer_state_dtype="fp32",  # Keep AdamW first and second moments in FP32.
-    lr=1e-6,  # Peak rate before per-group scaling.
-    beta1=0.9,
-    beta2=0.95,
-    eps=1e-8,
-    weight_decay=0.1,  # Decoupled AdamW weight decay.
-    warmup_steps=0,  # Start this short run at the base rate.
-    lr_decay_type="cosine",
-    min_lr_ratio=0.1,  # Set the decay floor relative to each group's peak.
+    optimizer=AdamWConfig(
+        state_dtype="fp32",  # Keep AdamW first and second moments in FP32.
+        lr=1e-6,  # Peak rate before per-group scaling.
+        beta1=0.9,
+        beta2=0.95,
+        eps=1e-8,
+        weight_decay=0.1,  # Decoupled AdamW weight decay.
+    ),
+    scheduler=CosineSchedulerConfig(
+        warmup_steps=0,  # Start this short run at the base rate.
+        min_lr_ratio=0.1,  # Set the decay floor relative to each group's peak.
+    ),
     max_grad_norm=1.0,  # Clip the global gradient norm before the update.
     dump_folder="/outputs/kimi-ppo",
     ckpt_subdir="ckpt",
     logging=logging,
 )
-resources = rl.MonarchConfig(
+resources = DisjointGPUConfig(
     # List trainer devices first, then one device per vLLM replica.
     trainer_gpus=2,
     generator_gpus=2,  # Allocate separate devices for vLLM.
     device_ids=("0", "1", "2", "3"),
     rollout_workers=1,
     max_concurrent_rollouts=train.global_batch_size,  # Bound in-flight completions.
+    sleep_preserve_parameter_names=["vision_tower.*", "multi_modal_projector.*"],
     startup_timeout_seconds=1800.0,
 )
-generator = rl.VLLMConfig(
+generator = RLGeneratorConfig(
     base_url="http://127.0.0.1:18091",
     max_model_len=2_048,  # Keep the server context aligned with training.
     max_tokens=rollout.max_response_tokens,
@@ -108,9 +131,8 @@ generator = rl.VLLMConfig(
     expected_weight_version="default",
     request_timeout_seconds=120.0,
     weight_request_timeout_seconds=resources.startup_timeout_seconds,
-    sleep_preserve_parameter_names=["vision_tower.*", "multi_modal_projector.*"],
 )
-config = rl.RLConfig(
+config = RLConfig(
     model=model,
     train=train,
     algorithm=algorithm,
@@ -119,14 +141,13 @@ config = rl.RLConfig(
     rollout=rollout,
     resources=resources,
     generator=generator,
-    weights=rl.VLLMWeightConfig(
+    weights=VLLMWeightConfig(
         backend="nccl",
         transfer_dtype="bfloat16",
         nccl_base_port=29500,
     ),
-    schedule=rl.SyncConfig(max_consecutive_empty_steps=32),
-    diagnostics=rl.DiagnosticsConfig(record_rollouts=True, weight_ulp_sample_size=1024),
-    stability=rl.StabilityConfig(
+    schedule=SyncConfig(max_consecutive_empty_steps=32),
+    stability=StabilityConfig(
         mode="strict_native",
         max_abs_logprob_diff=0.1,  # Limit the largest token log-probability gap.
         max_k3_kl=0.01,
@@ -134,5 +155,7 @@ config = rl.RLConfig(
 )
 
 if __name__ == "__main__":
-    result = rl.RLTrainer(config, hf_ckpt_path=hf).run()
+    from titaninfra.rl import RLTrainer
+
+    result = RLTrainer(config, hf_ckpt_path=hf).run()
     print(result.steps)

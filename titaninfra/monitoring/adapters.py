@@ -11,8 +11,10 @@ from torchtitan.observability import structured_logger as sl
 from torchtitan.observability.metrics import TensorBoardLogger, WandBLogger
 from torchtitan.observability.structured_logger.jsonl_handler import TraceJsonlFormatter, register_jsonl_handler
 
-from titaninfra.monitoring.config import validate_run_id
+from titaninfra.config.monitoring import validate_run_id
+from titaninfra.monitoring.experiment import ordinary_metric_names
 from titaninfra.monitoring.lifecycle import RunIdentity
+from titaninfra.monitoring.wandb_summary import WandBSummary
 
 
 class RunTraceJsonlFormatter(TraceJsonlFormatter):
@@ -176,6 +178,8 @@ class RunTensorBoardConfig(TensorBoardLogger.Config):
 
 
 class RunWandBLogger(WandBLogger):
+    _summary: WandBSummary | None = None
+
     def __init__(self, config, *, log_dir, config_dict=None, tag=None):
         import wandb
 
@@ -190,12 +194,15 @@ class RunWandBLogger(WandBLogger):
                    tags=tags, group=os.getenv('WANDB_RUN_GROUP'), job_type=os.getenv('WANDB_RUN_JOB_TYPE'),
                    resume_from=os.getenv('WANDB_RESUME_FROM'), fork_from=os.getenv('WANDB_FORK_FROM'),
                    dir=log_dir, config=config_dict)
+        self._summary = WandBSummary(wandb.run, tag)
         self.wandb.define_metric('trainer/step')
         self.wandb.define_metric('system/sample_time')
         for prefix in ('resources/', 'timing/', 'env/', 'tool/', 'serving/'):
             self.wandb.define_metric(f'{prefix}*', step_metric='system/sample_time', step_sync=False)
 
     def log(self, metrics, step):
+        # Direct W&B logging also runs without an OrdinaryProjection.
+        metrics = ordinary_metric_names(metrics)
         for key in metrics:
             name = key if self.tag is None else f'{self.tag}/{key}'
             if name in self._defined_train_metrics:
@@ -203,19 +210,60 @@ class RunWandBLogger(WandBLogger):
             self.wandb.define_metric(name, step_metric='trainer/step', step_sync=False)
             self._defined_train_metrics.add(name)
         super().log(metrics, step)
+        self._observe(metrics, 'trainer/step', step)
 
     def log_system(self, metrics, timestamp):
         row = {(key if self.tag is None else f'{self.tag}/{key}'): value for key, value in metrics.items()}
         self.wandb.log({**row, 'system/sample_time': timestamp})
+        self._observe(metrics, 'system/sample_time', timestamp)
+
+    def _observe(self, metrics, axis, step):
+        if self._summary is not None:
+            self._summary.observe(metrics, axis, step)
+
+    def close(self):
+        summary, self._summary = self._summary, None
+        # A late close must never write to or finish a subsequent attempt.
+        if summary is None or self.wandb.run is not summary.run:
+            return
+        try:
+            summary.finish()
+        finally:
+            super().close()
 
 
 @dataclass(kw_only=True, slots=True)
 class RunWandBConfig(WandBLogger.Config):
-    output_dir: str
+    output_dir: str | None
     selected_config: dict | None = None
     display_name: str | None = None
+    defer_init: bool = False
 
     def build(self, *, log_dir: str, **kwargs):
+        directory = log_dir if self.output_dir is None else _output_directory(self.output_dir)
+        if self.defer_init:
+            # TorchTitan selects the metrics rank before the loader binds the
+            # training horizon. Do not retain its full config_dict in the interim.
+            return PendingWandB(self, directory, kwargs.get("tag"))
         if self.selected_config is not None:
             kwargs["config_dict"] = self.selected_config
-        return RunWandBLogger(self, log_dir=_output_directory(self.output_dir), **kwargs)
+        return RunWandBLogger(self, log_dir=directory, **kwargs)
+
+
+@dataclass(slots=True)
+class PendingWandB:
+    """Hold the selected rank's slot until the loader resolves batch size and steps."""
+
+    config: RunWandBConfig
+    log_dir: str
+    tag: str | None
+
+    def start(self, hparams):
+        return RunWandBLogger(self.config, log_dir=self.log_dir, config_dict=hparams, tag=self.tag)
+
+    def log(self, metrics, step):
+        raise RuntimeError("W&B must be initialized after binding the training schedule")
+
+    def close(self):
+        # No SDK resources were acquired if the trainer failed during initialization.
+        pass

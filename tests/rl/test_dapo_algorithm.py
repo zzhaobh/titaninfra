@@ -5,7 +5,7 @@ import pytest
 import torch
 from pydantic import ValidationError
 
-from titaninfra.rl import DAPOConfig, DiagnosticsConfig, GRPOConfig, TISConfig
+from titaninfra.config import DAPOConfig, GRPOConfig, RLDiagnosticsConfig, TISConfig
 from titaninfra.rl.algorithms import advantages_for_groups
 from titaninfra.rl.algorithms.dapo import dapo_objective
 from titaninfra.rl.algorithms.grpo import grpo_objective
@@ -56,7 +56,8 @@ def _run(config, ratios, advantage, observe=False):
     assert isinstance(inner, DAPOLoss.Config)
     engine = SimpleNamespace(loss_fn=DAPOLoss(inner), parallelism_context=SimpleNamespace(pp=1))
     service = object.__new__(TrainerService)
-    service._config = SimpleNamespace(algorithm=config, diagnostics=DiagnosticsConfig(logprob_ulp=observe))
+    service._config = SimpleNamespace(algorithm=config)
+    service._plan = SimpleNamespace(rl=RLDiagnosticsConfig(logprob_ulp=observe))
     observer = service._maybe_wrap_logprob_ulp(engine)
     n = len(ratios)
     logits = torch.zeros(n, 2, requires_grad=True)

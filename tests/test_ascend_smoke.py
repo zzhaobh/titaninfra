@@ -1,6 +1,5 @@
 import json
 import random
-import sys
 from contextlib import closing
 
 import pytest
@@ -20,7 +19,7 @@ def test_ascend_smoke(tmp_path):
 
     model, train, streams = smoke.recipe(tmp_path)
     assert model.name == "kimi_k2_7/debugmodel" and train.use_torchtitan_npu and train.steps == 2
-    assert train.data_backend == "grain" and streams[0].local == str(path)
+    assert train.data_loading == "streaming" and streams[0].local == str(path)
     assert train.torchtitan_overrides == ["torchtitan_npu.override.common.rope.workaround"]
     with pytest.raises(ValueError):
         type(train).model_validate({**train.model_dump(exclude_unset=True), "torchtitan_overrides": ["other"]})

@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from titaninfra.config.data import StreamConfig
+from titaninfra.config import StreamConfig
 from titaninfra.data.grain_sources import IndexedSource
 
 
@@ -74,7 +74,12 @@ def test_aime(name, kind, split):
 
 
 def test_jsonl_remote(tmp_path):
-    config = StreamConfig(local=str(tmp_path), remote="s3://bucket/a.jsonl", stream_id="x", tokenizer_name="test")
+    from pydantic import ValidationError
+
+    options = dict(local=str(tmp_path), remote="s3://bucket/a.jsonl", stream_id="x", tokenizer_name="test")
+    with pytest.raises(ValidationError, match="JSONL requires local input"):
+        StreamConfig(**options)
+    config = StreamConfig.model_construct(**options)
     with pytest.raises(ValueError, match="local"):
         IndexedSource.from_stream(config)
 
@@ -121,12 +126,14 @@ def _multimodal_jsonl_row(data_type):
 def test_jsonl_multimodal_rejected(tmp_path, data_type):
     import json
 
-    from titaninfra.config.data import ResolutionPolicy
+    from titaninfra.config import ResolutionPolicy
     from titaninfra.data.grain_sources import IndexedSource
 
     path = tmp_path / "multimodal.jsonl"
     path.write_text(json.dumps(_multimodal_jsonl_row(data_type)) + "\n")
-    options = dict(data_type=data_type, messages_key="chat", pack_strategy="full_sample")
+    options = dict(data_type=data_type, pack_strategy="full_sample")
+    if data_type == "messages":
+        options["messages_key"] = "chat"
     with pytest.raises(ValueError, match=r"JSONL.*plain text.*Parquet.*Lance.*binary") as caught:
         IndexedSource.from_stream(
             StreamConfig(
@@ -144,7 +151,7 @@ def test_jsonl_multimodal_rejected(tmp_path, data_type):
 def test_jsonl_row_media_rejected_before_decode(tmp_path, data_type):
     import json
 
-    from titaninfra.config.data import ResolutionPolicy
+    from titaninfra.config import ResolutionPolicy
     from titaninfra.data.grain_documents import process_window
     from titaninfra.data.grain_sources import IndexedSource
 
@@ -157,7 +164,7 @@ def test_jsonl_row_media_rejected_before_decode(tmp_path, data_type):
         local=str(path),
         family="qwen3_5",
         data_type=data_type,
-        messages_key="chat",
+        messages_key="chat" if data_type == "messages" else "messages",
         pack_strategy="full_sample",
         resolution_policy=ResolutionPolicy(min_pixels=1),
     )
@@ -170,7 +177,7 @@ def test_binary_messages_multimodal_allowed(tmp_path, suffix):
     import lance
     import pyarrow.parquet as pq
 
-    from titaninfra.config.data import ResolutionPolicy
+    from titaninfra.config import ResolutionPolicy
     from titaninfra.data.grain_workers import Admission
 
     raw = _png_image()

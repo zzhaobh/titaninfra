@@ -4,8 +4,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from titaninfra.rl.agent.config import CompactionConfig
-from titaninfra.rl.environments.message import EnvInit, EnvStep, MessageRolloutConfig, run_message_rollout
+from titaninfra.config import BaseCompactionConfig
+from titaninfra.config import MessageRolloutConfig
+from titaninfra.rl.environments.message import EnvInit, EnvStep, run_message_rollout
 from titaninfra.rl.types import BridgeAction, Completion, RolloutGroup, Sample
 
 
@@ -72,7 +73,7 @@ def episode(limit=2):
             request_id_prefix="r",
             policy_version=0,
             config=MessageRolloutConfig(
-                max_turns=4, max_context_tokens=5, compaction=CompactionConfig(trigger_tokens=3, max_compactions=limit)
+                max_turns=4, max_context_tokens=5, compaction=BaseCompactionConfig(trigger_tokens=3, max_compactions=limit)
             ),
         )
     )
@@ -97,7 +98,7 @@ def test_full_render():
 
 
 def test_expansion():
-    from titaninfra.rl.config import GRPOConfig
+    from titaninfra.config import GRPOConfig
     from titaninfra.rl.services.trainer import _build_training_sample_group
 
     rollout, _ = episode()

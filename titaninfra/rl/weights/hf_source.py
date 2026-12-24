@@ -263,6 +263,8 @@ class KimiHFWeightSource:
         ulp_sample_size: per-tensor element budget for ULP publish monitoring
             (strictly positive int; ``titaninfra.rl.weights.ulp``). Sampling
             rides on the publish pass and retains only bounded samples.
+        collect_ulp_metrics: keep ULP baselines and compute publication
+            statistics. The sampled finite check runs in either mode.
 
     The source is rank-agnostic: it takes no rank argument, so every trainer
     rank (sender and non-senders) runs the same ``iter_full()`` and stays in
@@ -278,6 +280,7 @@ class KimiHFWeightSource:
         scope: ExportScope,
         expected_hf_keys: tuple[str, ...] | list[str],
         ulp_sample_size: int = 1024,
+        collect_ulp_metrics: bool = True,
         export_input_dtypes: Mapping[str, torch.dtype] | None = None,
     ) -> None:
         if not isinstance(transfer_dtype, torch.dtype):
@@ -303,7 +306,7 @@ class KimiHFWeightSource:
         # rides on the per-tensor publish pass; retained state between passes
         # is capped at ulp_sample_size master fp32 + served bf16 elements per
         # exported tensor — never full previous weights.
-        self._ulp = UlpPublishMonitor(ulp_sample_size)
+        self._ulp = UlpPublishMonitor(ulp_sample_size, collect_metrics=collect_ulp_metrics)
         self._replay: bool | None = None
 
     @property

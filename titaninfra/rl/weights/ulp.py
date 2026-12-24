@@ -316,11 +316,14 @@ class UlpPublishMonitor:
     per exported tensor — never full previous weights.
     """
 
-    def __init__(self, sample_size: int) -> None:
+    def __init__(self, sample_size: int, *, collect_metrics: bool = True) -> None:
         if isinstance(sample_size, bool) or not isinstance(sample_size, int):
             raise ValueError(f"sample_size must be an integer, got {sample_size!r}")
         if sample_size <= 0:
             raise ValueError(f"sample_size must be strictly positive, got {sample_size!r}")
+        if type(collect_metrics) is not bool:
+            raise ValueError("collect_metrics must be a boolean")
+        self._collect_metrics = collect_metrics
         self.sample_size = sample_size
         self._index_cache: dict[tuple[str, tuple[int, ...], int, torch.device], torch.Tensor] = {}
         self._prev: dict[str, _TensorSample] | None = None
@@ -371,12 +374,16 @@ class UlpPublishMonitor:
         try:
             for key, shape, master, served in entries:
                 sample = self._sample(key, shape, master, served)
-                current[key] = sample
+                if self._collect_metrics:
+                    current[key] = sample
                 if sample.master is not None:
                     groups.setdefault(sample.master.device, []).append(sample)
             for samples in groups.values():
+                if not self._collect_metrics:
+                    self._validate_samples(samples)
+                    continue
                 started = time.perf_counter()
-                self._copy_and_validate(samples)
+                self._validate_samples(samples)
                 elapsed = time.perf_counter() - started
                 self._validated_seconds += elapsed
                 self._validated_samples += len(samples)
@@ -428,24 +435,25 @@ class UlpPublishMonitor:
             served=served.detach().reshape(-1).index_select(0, indices.to(served.device)).to(master.device),
         )
 
-    @staticmethod
-    def _copy_and_validate(samples: list[_TensorSample]) -> None:
-        # Concatenate the samples on the device and bring the result back in
-        # one transfer. A copy per sample would be one device synchronization
-        # per parameter, and a component holds hundreds of them; the device
-        # concatenation costs one allocation and one blocking copy instead.
+    def _validate_samples(self, samples: list[_TensorSample]) -> None:
+        # One synchronization per component. With diagnostics off, only the
+        # finite check's result crosses to the host on a normal publish.
         masters = []
         payloads = []
         for sample in samples:
             assert sample.master is not None and sample.served is not None
             masters.append(sample.master.view(torch.uint8))
             payloads.append(sample.served.view(torch.uint8))
-        packed = torch.cat(masters + payloads).to("cpu", copy=True)
+        packed = torch.cat(masters + payloads)
+        if self._collect_metrics:
+            packed = packed.to("cpu", copy=True)
         sizes = [s.sample_size for s in samples]
         boundary = sum(sizes) * 4
         master = packed[:boundary].view(torch.float32)
         served = packed[boundary:].view(torch.bfloat16)
-        finite = bool(torch.isfinite(master).all() and torch.isfinite(served).all())
+        finite = bool(torch.isfinite(master).all() & torch.isfinite(served).all())
+        if finite and not self._collect_metrics:
+            return
         for sample, m, s in zip(samples, master.split(sizes), served.split(sizes), strict=True):
             if not finite:
                 for label, values in (("master", m), ("served", s)):
@@ -456,9 +464,12 @@ class UlpPublishMonitor:
                         )
             sample.master, sample.served = m, s
 
-    def finish_pass(self) -> dict[str, Any]:
+    def finish_pass(self) -> dict[str, Any] | None:
         if self._current is None:
             raise RuntimeError("finish_pass() outside a pass; call begin_pass() first")
+        if not self._collect_metrics:
+            self._current = None
+            return None
         self._pass_version += 1
         version = self._pass_version
         current = self._current

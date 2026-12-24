@@ -133,7 +133,21 @@ def _rank_placement(context):
     return placement
 
 
-def bind_engine_evidence(output, engine):
+def bind_training_memory(output, engine, *, grain=False):
+    """Attach optional boundary observations without changing the checkpoint observer."""
+    if output.monitor is None or not getattr(getattr(output, "monitor_config", None), "training_memory", False):
+        return
+    from titaninfra.monitoring.memory import install_training_memory_observer
+
+    if grain:
+        close = install_training_memory_observer(engine, output.monitor, grain=True)
+    else:
+        close = install_training_memory_observer(engine, output.monitor)
+    if close is not None and hasattr(output, "stack"):
+        output.stack.callback(close)
+
+
+def bind_engine_evidence(output, engine, *, grain=False):
     directory = output.worker_state.parent if hasattr(output, 'worker_state') else output.directory
     snapshot = model_snapshot(engine.model_parts, optimizer=getattr(getattr(engine, 'optim', None), 'optimizers', None),
                               parallelism=getattr(engine, 'parallelism_context', None))
@@ -149,8 +163,5 @@ def bind_engine_evidence(output, engine):
     if not hasattr(output, 'checkpoint_evidence'):
         output.checkpoint_evidence = CheckpointEvidence(output)
     engine.checkpointer.event_observer = output.observe_checkpoint
-    if output.monitor is not None and getattr(getattr(output, 'monitor_config', None), 'training_memory', False):
-        from titaninfra.monitoring.memory import install_training_memory_observer
-
-        install_training_memory_observer(engine, output.monitor)
+    bind_training_memory(output, engine, grain=grain)
     output.persist()

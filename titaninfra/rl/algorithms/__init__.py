@@ -17,26 +17,23 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 
+import titaninfra.config as _config
 from titaninfra.rl.algorithms.grpo import GRPOGroupScore, group_advantages, score_grpo_group
 from titaninfra.rl.algorithms.ppo import batch_advantages
-from titaninfra.rl.config import (
-    CISPOConfig,
-    DAPOConfig,
-    DPPOConfig,
-    DrGRPOConfig,
-    GRPOConfig,
-    GSPOConfig,
-    IcePopConfig,
-    PPOConfig,
-)
 from titaninfra.rl.types import RolloutGroup
 
 __all__ = ["advantages_for_groups"]
 
-_GroupAlgorithm = (
-    GRPOConfig | PPOConfig | DAPOConfig | DrGRPOConfig | GSPOConfig
-    | CISPOConfig | IcePopConfig | DPPOConfig
+_GroupRelative = (
+    _config.GRPOConfig
+    | _config.DAPOConfig
+    | _config.DrGRPOConfig
+    | _config.GSPOConfig
+    | _config.CISPOConfig
+    | _config.IcePopConfig
+    | _config.DPPOConfig
 )
+_GroupAlgorithm = _GroupRelative | _config.PPOConfig
 
 
 def advantages_for_groups(
@@ -58,7 +55,7 @@ def advantages_for_groups(
     the batch_mean baseline is never silently substituted for an unwired or
     misrouted estimator. Any other algorithm config type raises ``ValueError``.
     """
-    if isinstance(algorithm, PPOConfig):
+    if isinstance(algorithm, _config.PPOConfig):
         if algorithm.advantage_estimator != "batch_mean":
             raise NotImplementedError(
                 "advantage_estimator='gae' requires the actor-critic trainer "
@@ -67,7 +64,7 @@ def advantages_for_groups(
                 "batch_mean baseline for an unwired estimator"
             )
         return batch_advantages(groups, algorithm)
-    if isinstance(algorithm, GRPOConfig) and algorithm.length_penalty is not None:
+    if isinstance(algorithm, _config.GRPOConfig) and algorithm.length_penalty is not None:
         scores: list[GRPOGroupScore | None] = []
         for group in groups:
             if len(group.candidate_indices) != len(group.rollouts):
@@ -96,7 +93,7 @@ def advantages_for_groups(
                     penalty_mean=math.fsum(p for s in scored for p in s.penalties) / count,
                 )
         return tuple(s.advantages if s is not None else None for s in scores)
-    if isinstance(algorithm, (GRPOConfig, DAPOConfig, DrGRPOConfig, GSPOConfig, CISPOConfig, IcePopConfig, DPPOConfig)):
+    if isinstance(algorithm, _GroupRelative):
         advantages: list[tuple[float, ...] | None] = []
         for group in groups:
             rewards = _group_rewards(group)

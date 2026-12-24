@@ -4,7 +4,7 @@ import pytest
 from pydantic import ValidationError
 
 from tests.rl.actor_critic_fixtures import _config, _gae_algorithm, _model, _ppo_algorithm
-from titaninfra.rl import DAPOConfig, GRPOConfig, TISConfig
+from titaninfra.config import AsyncConfig, DAPOConfig, GRPOConfig, StructuredOutputConfig, TISConfig
 from titaninfra.rl.services.trainer import _select_engine_base
 
 
@@ -104,6 +104,20 @@ def test_incompatible_arms():
 )
 def test_extension_guards(section, key, value):
     cfg = _config(algorithm=_ppo_algorithm(tis={}))
-    extended = getattr(cfg, section).model_copy(update={key: value})
-    with pytest.raises(ValidationError, match=f"{section}.{key}"):
-        _config(algorithm=cfg.algorithm, **{section: extended})
+    # The nested copy validates before a malformed override can reach RLConfig.
+    with pytest.raises(ValidationError, match=key):
+        getattr(cfg, section).model_copy(update={key: value})
+    data = cfg.model_dump()
+    data[section][key] = value
+    with pytest.raises(ValidationError) as caught:
+        type(cfg).model_validate(data)
+    assert any(loc[0] == section and key in loc for loc in (err["loc"] for err in caught.value.errors()) if loc)
+
+
+def test_tis_rejects_typed_extensions_at_recipe_validation():
+    algorithm = _ppo_algorithm(tis={})
+    with pytest.raises(ValidationError, match=r"algorithm\.tis requires schedule\.max_policy_age"):
+        _config(algorithm=algorithm, schedule=AsyncConfig(stale_policy="wait", max_policy_age=2))
+    generator = _config().generator.model_copy(update={"structured_outputs": StructuredOutputConfig(regex="[ab]")})
+    with pytest.raises(ValidationError, match=r"algorithm\.tis conflicts with generator\.structured_outputs"):
+        _config(algorithm=algorithm, generator=generator)

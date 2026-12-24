@@ -5,7 +5,7 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from .config import PartialRolloutConfig
+from titaninfra.config import PartialRolloutConfig
 
 if TYPE_CHECKING:
     from titaninfra.rl.types import Turn

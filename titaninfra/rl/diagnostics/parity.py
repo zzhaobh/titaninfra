@@ -6,7 +6,7 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
-from titaninfra.rl.config import RolloutParityConfig
+from titaninfra.config import RolloutParityConfig
 from titaninfra.rl.diagnostics.logprob_ulp import logprob_ulp_metrics
 from titaninfra.rl.diagnostics.response_origin import PackedResponseSpan
 

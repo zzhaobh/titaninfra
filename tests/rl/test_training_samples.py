@@ -292,7 +292,7 @@ def test_latest_only_retains_stale_context_and_trains_current_tokens(explicit_sp
     from torchtitan.rl.trainer.batcher import Batcher
     from torchtitan.rl.trainer.training_sample_builder import TrainingSampleGroup
 
-    from titaninfra.rl.agent.config import PartialRolloutConfig
+    from titaninfra.config import PartialRolloutConfig
     from titaninfra.rl.training import rollout_to_training_documents
 
     first = _rollout(_completion(policy_version=0)).turns[0]
@@ -574,7 +574,8 @@ def test_multi_turn_extend_chain_artifact_layer_or_top_k_mismatch_is_rejected():
     import base64
     import io
 
-    from titaninfra.rl.expert_replay import ExpertReplayConfig, decode_routed_experts
+    from titaninfra.config import ExpertReplayConfig
+    from titaninfra.rl.expert_replay import decode_routed_experts
 
     narrow = np.zeros((7, 27, 5), dtype=np.uint8)
     buffer = io.BytesIO()
@@ -669,7 +670,8 @@ def _artifact(payload: np.ndarray):
     import base64
     import io
 
-    from titaninfra.rl.expert_replay import ExpertReplayConfig, decode_routed_experts
+    from titaninfra.config import ExpertReplayConfig
+    from titaninfra.rl.expert_replay import decode_routed_experts
 
     buffer = io.BytesIO()
     np.save(buffer, payload)

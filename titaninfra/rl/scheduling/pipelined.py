@@ -121,8 +121,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
-from titaninfra.rl.algorithms.grpo import GRPOConfig
-from titaninfra.rl.config import PPOConfig, ScheduleMode
+from titaninfra.config import GRPOConfig, PPOConfig, ScheduleMode
 from titaninfra.rl.scheduling.controller import (
     ControllerStateError,
     RunState,
@@ -262,6 +261,7 @@ class PipelinedController(SyncController):
         max_concurrent_rollout_groups: int = 1,
         max_policy_age: int = 0,
         schedule: ScheduleMode = ScheduleMode.STATIC_DISJOINT,
+        log_events: bool = True,
     ) -> None:
         # bool first: True is an int subclass, never a policy age; floats,
         # strings and None are rejected instead of coerced, mirroring the
@@ -288,7 +288,9 @@ class PipelinedController(SyncController):
         # route them to the driver console exactly once, with the same
         # handler discipline as the router/environment/generator services
         # (an existing root/pytest handler setup is left untouched).
-        configure_worker_logging(logger)
+        self._log_events = log_events
+        if log_events:
+            configure_worker_logging(logger)
         self._max_policy_age = max_policy_age
         self._prepared: PreparedBatch | None = None
         self._prepared_include_groups = False
@@ -361,12 +363,12 @@ class PipelinedController(SyncController):
         ``include_groups`` is remembered for the commit and controls whether
         the commit's ``StepResult`` carries the raw rollout groups. A rollout
         failure latches the run and re-raises (the previous commit's pending
-        durability is never touched); external cancellation propagates
-        without latching, exactly like the synchronous rollout phase.
+        durability is never touched). The synchronous rollout rules allow
+        retry after cancellation only when the interrupted draw drained.
         """
         self._ensure_open()
         self._ensure_usable()
-        sample_list = self._validate_samples(samples)
+        sample_list = self._validate_draw_samples(samples)
         if (
             self._prepared is not None
             or self._prepare_task is not None
@@ -392,12 +394,13 @@ class PipelinedController(SyncController):
         batch_serial = self._step_serial + 1
         version = self._version
         started_ns = time.monotonic_ns()
-        _log_event("prepare_start", batch=batch_serial, version=version, ts_ns=started_ns)
+        if self._log_events:
+            _log_event("prepare_start", batch=batch_serial, version=version, ts_ns=started_ns)
         self._prepare_task = asyncio.current_task()
         try:
             groups = await self._rollout_groups(sample_list)
         except asyncio.CancelledError:
-            # Cancellation during rollouts changed no training state: no latch.
+            # The shared draw owner already decided whether a retry is safe.
             raise
         except (TypeError, ValueError):
             # Contract violations from the rollout seam are loud: latch and
@@ -421,7 +424,8 @@ class PipelinedController(SyncController):
         )
         self._prepared = batch
         self._prepared_include_groups = include_groups
-        _log_event("prepare_done", batch=batch_serial, version=version, ts_ns=finished_ns)
+        if self._log_events:
+            _log_event("prepare_done", batch=batch_serial, version=version, ts_ns=finished_ns)
         return batch
 
     async def commit_prepared(
@@ -540,7 +544,7 @@ class PipelinedController(SyncController):
                 next_prepared = None
                 self._prepared = None
                 self._prepared_include_groups = False
-            if self._max_policy_age == 1:
+            if self._log_events and self._max_policy_age == 1:
                 _log_commit_event(
                     batch=batch.batch_serial, version=pre_commit_version, age=age
                 )
@@ -563,7 +567,7 @@ class PipelinedController(SyncController):
                 # wait_checkpoint resolves durability by this identity, never
                 # by a caller-supplied serial.
                 self._pending_commit = commit
-            if result.state is RunState.COMMITTED:
+            if self._log_events and result.state is RunState.COMMITTED:
                 _log_event("gate_open", batch=batch.batch_serial, version=self._version)
             return commit
         finally:
@@ -774,14 +778,16 @@ class PipelinedController(SyncController):
         self._pending_save = _DeferredSave(
             task=task, batch_serial=batch_serial, save_started_ns=save_started_ns
         )
-        _log_event("save_scheduled", batch=batch_serial, version=version, ts_ns=save_started_ns)
+        if self._log_events:
+            _log_event("save_scheduled", batch=batch_serial, version=version, ts_ns=save_started_ns)
 
     async def _persist_deferred(
         self, state: Mapping[str, Any], *, batch_serial: int, version: int, force: bool
     ) -> tuple[int, bool | None]:
         saved = await super()._persist_barrier(state, optimizer_updated=True, force=force)
         finished_ns = time.monotonic_ns()
-        _log_event("save_done", batch=batch_serial, version=version, ts_ns=finished_ns)
+        if self._log_events:
+            _log_event("save_done", batch=batch_serial, version=version, ts_ns=finished_ns)
         return finished_ns, saved
 
     async def _train_admitted(self, admitted: Sequence[RolloutGroup]) -> tuple[int, dict[str, Any] | None]:
@@ -802,13 +808,15 @@ class PipelinedController(SyncController):
         batch = self._committing_batch
         batch_serial = batch.batch_serial if batch is not None else -1
         version = self._version
-        _log_event("train_start", batch=batch_serial, version=version)
+        if self._log_events:
+            _log_event("train_start", batch=batch_serial, version=version)
         lookahead_task = self._start_lookahead_if_requested()
         try:
             try:
                 result = await super()._train_admitted(admitted)
             finally:
-                _log_event("train_end", batch=batch_serial, version=version)
+                if self._log_events:
+                    _log_event("train_end", batch=batch_serial, version=version)
             if lookahead_task is not None:
                 await self._drain_lookahead(lookahead_task)
             return result

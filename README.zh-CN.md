@@ -11,6 +11,122 @@
 TitanInfra 基于 TorchTitan，支持用原始文本、对话和模型采样结果训练语言模型。
 下方示例直接展示如何设置数据比例、决定哪些 token 参与损失计算、分配训练与推理 GPU，以及何时保存检查点。
 
+**从[配置参考](docs/zh-CN/config.md)开始。** 所有配置类型都从 `titaninfra.config` 导入。在 IDE 中输入 `from titaninfra.config import` 可查看补全列表并跳转到字段定义。启动训练进程前，可在 CPU 上检查[配方](docs/zh-CN/recipes.md)。
+
+| 任务 | 类型、字段和函数 |
+|---|---|
+| [在 CPU 上检查 GPU 分配](docs/zh-CN/config.md#在-cpu-上检查-gpu-分配) | `ClusterConfig`、`preflight`（函数） |
+| 模型结构、精度和[并行布局](docs/zh-CN/config.md#并行与显存) | `ModelConfig` |
+| [MoE 路由、偏置更新与辅助损失](docs/zh-CN/config.md#moe-模型选项) | `ModelConfig.moe_top_k`、`ModelConfig.moe_load_balance_coeff`、`ModelConfig.moe_aux_loss_coeff` |
+| [激活保存与局部编译](docs/zh-CN/config.md#激活与编译区域) | `ModelConfig.ac_mode`、`ModelConfig.compile`、`ModelConfig.local_compile_regions` |
+| [图捕获与输入显存](docs/zh-CN/config.md#图捕获与预处理) | `TrainConfig.accelerator_graph="auto"`、`TrainConfig.preprocess_microbatch_groups_lazily=False` |
+| [训练批次来源](docs/zh-CN/data.md#选择训练数据加载方式) | `TrainConfig.data_loading="streaming"`（默认）用 Grain 按窗口读取。每个 rank 全量打包选 `data_loading="full_preload"`。RL 省略该字段，直接接收 rollout 批次。 |
+| [Grain 规划与预取](docs/zh-CN/config.md#验证数据加载与-checkpoint) | `TrainConfig.grain_planner_window=16` 控制每轮全局探测的行数，`TrainConfig.prefetch_depth=2` 控制每个进程的预取深度 |
+| 数据来源、打包和参与监督的 token | `StreamConfig`、`PackStrategy`、`MessageMaskConfig` |
+| [优化器与学习率](docs/zh-CN/config.md#优化器与-lr-调度) | `TrainConfig` 必填 `optimizer` 和 `scheduler`。用 `train.optimizer.lr` 设置 AdamW 学习率，在 `train.scheduler` 中选择一种预热方式。 |
+| [日志和断点恢复](docs/zh-CN/training-settings.md) | `LoggingConfig` 控制监控，`CheckpointSchedule` 独立控制保存。 |
+| 采样、奖励和策略更新 | `RLConfig`、`RolloutConfig`、`GRPOConfig`、`PPOConfig` |
+| [RL 训练卡、生成卡与显存](docs/zh-CN/rl-settings.md#5-资源) | `ColocatedGPUConfig`、`DisjointGPUConfig`、`RLGeneratorConfig` |
+
+<details open>
+<summary><code>titaninfra.config</code> 全部 103 个公开名称，按用途分组</summary>
+
+点击用途查看设置方法和限制。启动前可以在 CPU 上[查看必填字段、默认值和约束](docs/zh-CN/config.md#查看全部配置字段)。
+
+| 训练、数据和监控 | 从 `titaninfra.config` 导入 |
+|---|---|
+| [描述集群并逐个检查候选节点数](docs/zh-CN/config.md#在-cpu-上检查-gpu-分配) | `ClusterConfig`、`preflight`（函数） |
+| [选择精度和 GPU 布局](docs/zh-CN/config.md#modelconfig) | `ModelConfig` |
+| [读取 Mini 专家数并设置共享层学习率](docs/zh-CN/training.md#inkling-2-mini) | `inkling2_loop_settings`（函数） |
+| [设置批量和 MoE 偏置更新](docs/zh-CN/config.md#trainconfig) | `TrainConfig`、`MoEBiasSchedule` |
+| [选择更新算法](docs/zh-CN/config.md#优化器与-lr-调度)，传给 `train.optimizer` | `AdamWConfig`、`MuonAdamWConfig`、`DistMuonConfig` |
+| [指定预热与衰减](docs/zh-CN/config.md#优化器与-lr-调度)，传给 `train.scheduler` | `CosineSchedulerConfig`、`LinearSchedulerConfig`、`SqrtSchedulerConfig`、`ConstantSchedulerConfig` |
+| [混合数据流、打包样本和选择监督目标](docs/zh-CN/config.md#streamconfig) | `StreamConfig`、`PackStrategy`、`MessageMaskConfig` |
+| [定义角色和内容块的边界](docs/zh-CN/public-api.md#templateconfig) | `TemplateConfig`、`RoleTag`、`BlockTag` |
+| [限制图像尺寸和 token 用量](docs/zh-CN/config.md#嵌套数据流选项) | `ResolutionPolicy`、`ImageBudgetConfig`、`Inkling2ImageBudgetConfig` |
+| [单独设置视觉模块的学习率](docs/zh-CN/config.md#参数组) | `VisionTrainingConfig`、`VisionGroupTrainingConfig` |
+| [安排指标记录和检查点保存](docs/zh-CN/config.md#日志) | `LoggingConfig`、`MetricsConfig`、`CheckpointSchedule`、`Schedule` |
+| [跟踪实验](docs/zh-CN/training-settings.md#定位实验) | `TensorBoardConfig`、`TrackioConfig`、`WandbConfig` |
+| [监测权重和专家路由](docs/zh-CN/training-settings.md#安排测量频率) | `PeriodicDiagnosticsConfig`、`ProbeConfig`、`MoEHealthConfig`、`SVEntropyConfig` |
+| [分析训练性能，监测分块指标和资源占用](docs/zh-CN/training-settings.md#控制主机诊断开销) | `ProfilingConfig`、`BlockMetricsConfig`、`ResourceMonitorConfig` |
+| [离线评测本地检查点](docs/zh-CN/public-api.md#evalconfig) | `EvalConfig` |
+
+RL 配方须显式选择调度方式。先用同步调度验证任务和奖励，再考虑重叠采样与训练。
+
+| 强化学习 | 从 `titaninfra.config` 导入 |
+|---|---|
+| [组装控制器配方](docs/zh-CN/rl-settings.md#1-配方) | `RLConfig` |
+| [构建数学和阅读理解数据集](docs/zh-CN/rl-settings.md#数据集工厂) | `ArithmeticDatasetConfig`、`GSM8KDatasetConfig`、`GSM8KToolDatasetConfig`、`OpenMathDatasetConfig`、`SQuADDatasetConfig`、`SQuADSearchDatasetConfig` |
+| [连接任务环境、执行进程和工具](docs/zh-CN/rl-settings.md#2-任务) | `FunctionEnvConfig`、`MessageEnvironmentConfig`、`ActorEnvironmentConfig`、`ToolTaskPair` |
+| [管理多轮上下文和策略版本变化](docs/zh-CN/rl-settings.md#messageenvironmentconfig) | `MessageRolloutConfig`、`BaseCompactionConfig`、`CompactionConfig`、`PolicyCompactionConfig`、`PartialRolloutConfig` |
+| [选择任务组合和课程难度](docs/zh-CN/rl-settings.md#rlgymconfig) | `RLGymEnvironmentConfig`、`RLGymConfig`、`CurriculumConfig` |
+| [定义练习题和搜索用例](docs/zh-CN/rl-settings.md#rlgymconfig) | `ArithmeticConfig`、`DecimalArithmeticConfig`、`LegCountingConfig`、`WordSortingConfig`、`SearchConfig`、`SearchTaskConfig` |
+| [检查指令遵循能力](docs/zh-CN/rl-settings.md#ifenvironmentconfig) | `IFEnvironmentConfig`、`IFGymConfig` |
+| [为单条回复和整组回复评分](docs/zh-CN/rl-settings.md#functionrubricconfig) | `FunctionRubricConfig`、`CompositeRubricConfig`、`RewardTermConfig`、`GroupTermConfig` |
+| [用外部模型给回答评分](docs/zh-CN/rl-settings.md#llmjudgeconfig) | `LLMJudgeConfig` |
+| [选择组相对优化目标](docs/zh-CN/rl-settings.md#3-目标函数) | `GRPOConfig`、`DAPOConfig`、`DrGRPOConfig`、`GSPOConfig`、`CISPOConfig`、`IcePopConfig`、`DPPOConfig` |
+| [选择 PPO 基线或训练价值模型](docs/zh-CN/rl-settings.md#ppoconfig) | `PPOConfig`、`CriticConfig` |
+| [设置长度惩罚、重要性采样和专家路由回放](docs/zh-CN/rl-settings.md#3-目标函数) | `LengthPenaltyConfig`、`TISConfig`、`ExpertReplayConfig` |
+| [渲染提示词并控制生成](docs/zh-CN/rl-settings.md#4-采样) | `RendererConfig`、`RolloutConfig`、`RLGeneratorConfig`、`VLLMConfig`、`RepetitionDetectionConfig` |
+| [为独立评估设置输出约束，训练时禁用](docs/zh-CN/rl-settings.md#structuredoutputconfig) | `StructuredOutputConfig` |
+| [分配 GPU 并发布权重](docs/zh-CN/rl-settings.md#5-资源) | `ColocatedGPUConfig`、`DisjointGPUConfig`、`VLLMWeightConfig` |
+| [调度采样和训练更新](docs/zh-CN/rl-settings.md#6-调度) | `ScheduleMode`、`SyncConfig`、`PipelinedConfig`、`AsyncConfig` |
+| [训练前试采样](docs/zh-CN/rl-settings.md#7-核验) | `RolloutTestConfig` |
+| [检查稳定性并在留出集上评估](docs/zh-CN/rl-settings.md#7-核验) | `StabilityConfig`、`EvaluationConfig` |
+| [限制指标队列，核对采样和训练打分](docs/zh-CN/training-settings.md#rl-记录与比对) | `RLDiagnosticsConfig`、`MetricQueueConfig`、`RolloutParityConfig` |
+| [配置 Mini 多 token 预测](docs/zh-CN/rl-settings.md#inkling2mtpconfig) | `Inkling2MTPConfig` |
+
+</details>
+
+**[修改 SFT 配方](docs/zh-CN/training-settings.md#修改配方)。** 把 `AdamWConfig` 对象传给 `train.optimizer`。用 `TrainConfig.model_validate(...)` 读取字典时，优化器和调度器各自都要填写 `name`。使用 Muon 时，矩阵组的学习率单独设置在 `train.optimizer.muon_lr`。预热参数 `warmup_steps` 和 `warmup_ratio` 二选一，无需预热就写 `warmup_steps=0`。全局梯度裁剪仍由 `train.max_grad_norm` 控制。
+
+**启动前检查。** 在 CPU 上用 `preflight` 检查分配，再用 `plan.explain(...)` 查看批量、并行度和学习率。没有实际观测的项目保留为待核实。可按 [SFT 预检示例](docs/zh-CN/training-settings.md#核对计划与实际运行值)或 [RL 调试示例](docs/zh-CN/rl.md#debug-rl)逐步核对。
+
+**先确定训练批次从哪里来。** 预训练、CPT 和 SFT 用 `TrainConfig.data_loading` 选择加载方式。确定模型和训练步数前，先核对[输入要求](docs/zh-CN/data.md)。
+
+| 输入方式 | 加载与内存 | 如何设置 `steps` |
+|---|---|---|
+| `data_loading="streaming"`（默认） | Grain 按窗口读取有索引的数据源。每个 rank 默认 `num_workers=1`、`prefetch_depth=2`。 | 按 `choose` 指定记录数或用 `repeat` 指定遍数时省略，按 `proportion` 混合或未设配额时显式填写。 |
+| `data_loading="full_preload"` | 每个进程在主机内存里读入并打包全部数据源，再取自己的 DP 行。按本机所有 rank 合计预留内存。使用 `num_workers=0`。 | `choose` 和 `proportion` 都是抽样权重。两种模式及未设配额时均须显式填写步数。用 `repeat` 时省略。 |
+| [RL](#grpo) | 省略 `train.data_loading`。直接接收 rollout 批次，无需普通训练加载器和加载进程。 | 设置更新步数。用 `environment.dataset` 和 `dataset_kwargs` 选择提示词来源。 |
+
+**监控和保存可以分别开关。** 预训练、SFT 和 RL 都通过 `TrainConfig(logging=logging)` 配置。下面的写法关闭可选监控，每 500 次更新保存一次，最后一次更新也保存。
+
+```python
+from titaninfra.config import CheckpointSchedule, LoggingConfig
+
+logging = LoggingConfig(
+    enabled=False,
+    checkpoint=CheckpointSchedule(interval=500, save_last=True),
+)
+```
+
+保留监控时，可分别用 `metrics` 调整标量上报、`diagnostics` 采样专家负载和资源占用、`profiling` 采集性能轨迹、`rl` 记录采样结果。仅关闭保存可用 `LoggingConfig(checkpoint=CheckpointSchedule(enabled=False))`。运行记录和安全检查始终保留。详见[监控设置](docs/zh-CN/training-settings.md#安排测量频率)。
+
+**提交作业前先核对卡数。** [Mini 的 CPU 示例](docs/zh-CN/config.md#在-cpu-上检查-gpu-分配)使用两个数据并行副本和 EP8。每节点 8 卡时，2、4、6、8 个节点满足并行布局，最小可选 **2 个节点**。加载这份计划后，[启动脚本](docs/zh-CN/training.md#用保存的计划启动)会拒绝弹性区间 `2:8`，因为它包含无法分组的节点数。显存峰值仍需上机测量。
+
+**性能调优建议。** 先使用下表的默认值。查看[模型并行与显存](docs/zh-CN/config.md#并行与显存)和[训练配置](docs/zh-CN/config.md#trainconfig)，确认当前模型支持相应选项，再固定同一批数据，每次只改一个设置。
+
+| 配置类 | 字段默认值 | 用法和注意事项 |
+|---|---|---|
+| `ModelConfig` | `fsdp_defer_gradient_reduction=False`、`reduce_dtype="fp32"` | 延迟归约能减少通信次数，但完整梯度驻留更久。改用 BF16 会改变舍入误差。 |
+| `ModelConfig` | `fsdp_symm_mem_scope=None`、`fsdp_unshard_in_current_stream=False` | 启用对称内存前先确认 GPU 支持。在计算流上聚合参数需要按执行顺序预取。 |
+| `ModelConfig` | `enable_sequence_parallel=True` | Grain 和 RL 均要求 `tp=1`。开启序列并行时，每个微批的位置数（含填充）须能被 `cp × tp` 整除。 |
+| `ModelConfig` | `ep_backend="standard"` | Mini 的并行配置满足要求且 `ep>1` 时，只需将此字段改为 `"deepep"` 即可试用[实验性的 DeepEP v2](docs/zh-CN/training.md#deepep-v2)。`ep=1` 时保留 `"standard"`。 |
+| `ModelConfig` | `cpu_offload=False` | 将 FSDP 参数、梯度和优化器状态放到主机内存。要求 `tp=cp=1`。开启后须关闭块输入卸载和 AdamW 动量卸载。 |
+| `ModelConfig` | `ac_offload_block_input=False` | 将块输入保存到主机锁页内存。仅支持 CUDA 上的 Inkling-2-Mini Grain 训练，要求 `ac_mode="full"` 且 `compile=False`。 |
+| `ModelConfig` | `num_pp_microbatches=1`、`pipeline_parallel_schedule="1F1B"` | 只有支持流水线的普通 `full_preload` 训练能切分模型。Grain 和 RL 均要求 `pp=1`。 |
+| `ModelConfig` | `pipeline_parallel_layers_per_stage=None`、`pipeline_parallel_first_stage_less_layers=1`、`pipeline_parallel_last_stage_less_layers=1` | 先使用自动分层。首尾阶段各少分配一层，为嵌入层和输出层留出空间。 |
+| `ModelConfig` | `pipeline_parallel_max_outstanding_sends=None`、`pp_max_unsharded_active_stages=None`、`pp_num_unshard_lookahead_factor="auto"` | 仅当每个进程负责多个阶段时，才调整发送队列、常驻阶段数和预取距离。 |
+| `ModelConfig` | `ac_save_regions=None`、`ac_recompute_regions=None`、`ac_offload_regions=None` | 选择性重算时，保存名单和重算名单二选一。卸载会使用主机锁页内存。 |
+| `ModelConfig` | `local_compile_regions=None`、`kernel_impls=[]` | 指定编译区域需要 `compile=True`。显式选择内核时，模型和设备都必须支持该实现。 |
+| `TrainConfig` | `accelerator_graph="auto"`、`preprocess_microbatch_groups_lazily=False` | 延迟预处理会逐组构建掩码。此时 `"auto"` 和 `"off"` 均关闭图捕获，强制捕获会报错。 |
+| `AdamWConfig` | `adamw_moment_cpu_offload_fraction=0.0` | 使用 CUDA 上的 Grain 融合 AdamW 时，按字节指定放在主机内存的一阶、二阶矩比例，范围为 0 到 1。按完整参数向上取整，需预留内存和传输时间。 |
+| `DistMuonConfig` | `dist_muon_compile_ns=None`、`dist_muon_ns_backend=None` | Mini [纯文本 SFT](docs/zh-CN/config.md#mini-distmuon) 或 [实验性 GRPO](docs/zh-CN/rl-settings.md#mini-distmuon) 可在 `DistMuonConfig` 中设置 `dist_muon_compile_ns=False` 即时执行。恢复时保持布局和后端一致。 |
+| `DistMuonConfig` | `max_nccl_ctas_for_comms=None` | 限制 DistMuon 矩阵传输的 NCCL 线程块数。Kimi K3 要求 `data_loading="full_preload"` 和 `tp=1`，默认上限为 8。Mini 默认为 0（不设上限）。设置正数时，参数须驻留在 GPU。 |
+
+按训练阶段选择 `from titaninfra import Trainer` 或 `from titaninfra.rl import RLTrainer`。
+
 [5D](#5d) · [预训练](#pretrain) · [监督微调](#sft) · [混合续训](#cpt) · [GRPO](#grpo) · [PPO](#ppo) · [配方](#完整-recipe) · [模型](#模型家族) · [仓库地图](#仓库模块地图) · [安装](#安装) · [数据转换](#recordv1-与-message-转换) · [API](#公开-api)
 
 ## 项目目标
@@ -39,7 +155,7 @@ TitanInfra 基于 TorchTitan，支持用原始文本、对话和模型采样结�
       └──── 统一 run 日志 · 指标导出 · 监控 · resume ────┘
 ```
 
-切换阶段时，使用配套权重和新的输出目录。恢复中断的训练时，加载该次训练已提交的检查点。
+切换阶段时，使用配套权重和新的输出目录。恢复中断的训练时，加载该次训练已提交的检查点。续训 Qwen2.5、Gemma4 或 DeepSeek V3/V4 前，请核对[哪些配置必须与原 DCP 一致](docs/zh-CN/training-settings.md#完整-dcp-恢复条件)。
 
 [公开 API 导览](docs/zh-CN/public-api.md) · [训练系统配置](docs/zh-CN/training-settings.md) · [RL 参数与限制](docs/zh-CN/rl-settings.md)
 
@@ -51,21 +167,31 @@ TitanInfra 基于 TorchTitan，支持用原始文本、对话和模型采样结�
 |---|---|---|
 | 数据并行 DP | `dp_replicate=1`，`dp_shard=4` | 一个 FSDP 组内分摊参数、梯度和优化器状态，四个 rank 读不同的行。|
 | 张量并行 TP | `tp=1` | 本地完成每层矩阵计算。Kimi 的 MLA 与 QK 裁剪组合在 TP=2 时有形状限制。|
-| 流水线并行 PP | `pp=1` | 每个 rank 执行全部层。本版未开放 PP。|
+| 流水线并行 PP | `pp=1` | 每个 rank 执行全部层。本例保持 `num_pp_microbatches=1`。|
 | 上下文并行 CP | `cp=1` | 同一行的上下文留在一张卡上。此配方未验证跨卡切分序列。|
 | 专家并行 EP | `ep=4` | 复用这四个 rank，每个 rank 持有每个 MoE 层的 16 个路由专家。路由器每个 token 选 6 个，另有 2 个共享专家。|
 
 训练卡数按 `dp_replicate × dp_shard × tp × pp × cp = 4` 计算。EP 负责专家分工，计算卡数时只数这四张卡一次。可在[五维并行教程](docs/zh-CN/kimi-vl-5d.md)逐个 rank 看数据和 token 的去向。
 
-**三个精度字段分别管什么？** 假设某个权重等于 1，本次要加 `0.0001`。BF16 在 1 上方相邻值的间距为 `0.0078125`。如果每次直接写回 BF16，这次更新就会舍入到 1。下面把小更新先积累在 FP32 权重中。
+RL 先选 `RLConfig.resources`。在 8 张卡上，`ColocatedGPUConfig(gpus=8)`
+让训练和生成共用全部 8 张卡。加上 `trainer_gpus=4` 后，训练只用前 4 张，生成仍用 8 张。
+`DisjointGPUConfig(trainer_gpus=4, generator_gpus=4)` 则给训练和生成各分 4 张卡。
+[五维并行计算](docs/zh-CN/rl-settings.md#5-资源)只计训练卡。两种布局都能用 `SyncConfig()`，采样设置放在 `RLGeneratorConfig`。
+
+**四个精度字段分别管什么？** 假设某个权重等于 1，本次要加 `0.0001`。BF16 在 1 上方相邻值的间距为 `0.0078125`。如果每次直接写回 BF16，这次更新就会舍入到 1。下面把小更新先积累在 FP32 权重中。
 
 | 配置 | 生效位置 | 调节时先看什么 |
 |---|---|---|
 | `ModelConfig.dtype="bf16"` | 混合精度前后向计算，FSDP 临时转换计算权重。部分运算仍会使用 FP32。 | 计算吞吐和激活显存 |
 | `ModelConfig.param_dtype="fp32"` | 优化器实际更新的持久参数 | 小更新能否保留、权重显存 |
-| `TrainConfig.optimizer_state_dtype="fp32"` | 这组 FP32 参数对应的 AdamW 一阶和二阶矩 | 动量显存和恢复后的数值一致性 |
+| `ModelConfig.reduce_dtype="fp32"` | FSDP 梯度归约 | 使用 `"bf16"` 时的通信量与梯度舍入误差 |
+| `train.optimizer.state_dtype="fp32"` | 这组 FP32 参数对应的 AdamW 一阶和二阶矩 | 动量显存和恢复后的数值一致性 |
 
 先用短序列观察峰值显存。`ac_mode="selective"` 通过反向时重算部分激活节省显存。`CheckpointSchedule` 控制写盘恢复点。这两项可独立调整。
+
+梯度累积时，`fsdp_defer_gradient_reduction=True` 可减少通信次数，但完整梯度会驻留更久。启用 TP 时，`enable_sequence_parallel=True` 可切分支持的激活。调整前先核对[位置数整除条件和流水线分层](docs/zh-CN/config.md#并行与显存)，在相同负载下实测显存峰值与每秒有效 token 数后再决定是否采用。
+
+Hopper GPU 上沿用 BF16。MXFP8 训练要求 SM100 或更新架构和兼容的 `torchao` 内核。升级旧实验时，请先[迁移清单中的配置](docs/zh-CN/training-settings.md#读取旧清单)，再修改配方。
 
 ## 一套 API 定义 Pretrain、SFT 和 CPT，并扩展到 RL
 
@@ -79,7 +205,7 @@ TitanInfra 基于 TorchTitan，支持用原始文本、对话和模型采样结�
 | [GRPO](#grpo) | `RLTrainer` 从环境取数学题，vLLM 生成答案 | 1 题 × 2 次采样，设定 2 步 |
 | [PPO](#ppo) | `RLTrainer` 与计算器环境交互 | 2 题 × 8 次采样，设定 2 步 |
 
-**分清模型名、编码器和加载器。** `name="kimi_k2_7/Kimi-VL-A3B"` 选模型结构，`family="kimi_vl"` 选数据编码规则，`tokenizer_path` 指向实际词表。`data_backend="in_memory"` 选择 TitanInfra 的 `TokenTextDataLoader`。每个进程会在主机内存中读入并打包所有来源，再取自己的行。先用小分片核对内存，`num_workers` 不能把它变成流式加载器。默认的 [Grain](#弹性数据管道) 有自己的预算和恢复规则，目前不支持这个完整模型。两条路径都用 TorchTitan。
+**分清模型名、编码器和加载器。** `name="kimi_k2_7/Kimi-VL-A3B"` 选模型结构，`family="kimi_vl"` 选数据编码规则，`tokenizer_path` 指向实际词表。`data_loading="full_preload"` 选择 TitanInfra 的 `TokenTextDataLoader`。每个进程会在主机内存中读入并打包所有来源，再取自己的行。先用小分片核对内存，`num_workers` 省略或设为 0。默认的 [Grain](#弹性数据管道) 有自己的预算和恢复规则，目前不支持这个完整模型。两条路径都用 TorchTitan。
 
 普通训练示例都从 **Thinking** 快照初始化，RL 示例独立使用 **Instruct** 快照。准备完整权重和配套的 `tiktoken.model`、`tokenizer_config.json`、`tokenization_moonshot.py`。分词器会执行本地 Python，只使用审阅过的快照。RL 使用[单个控制进程](docs/zh-CN/rl.md)启动训练与推理，`environment.dataset` 决定题目来源，`rollout` 控制生成。没有有效样本时可能跳过更新。
 
@@ -88,8 +214,18 @@ TitanInfra 基于 TorchTitan，支持用原始文本、对话和模型采样结�
 [预训练脚本](docs/assets/kimi_vl/train_pretrain.py)从 JSONL 和 Parquet 的 `text` 字段读取原文。`HARD_TRUNCATE` 允许长文档跨行，`block_causal` 隔离同一行内的文档。`0.7/0.3` 是抽取打包行的权重。四张卡每卡一行，每步最多容纳 `4 × 16,384 = 65,536` 个输入位置，实际有效标签数还要扣除填充等位置。
 
 ```python
-from titaninfra import ModelConfig, PackStrategy, StreamConfig, TrainConfig, Trainer
-from titaninfra.monitoring.config import CheckpointSchedule, LoggingConfig, MetricsConfig
+from titaninfra import Trainer
+from titaninfra.config import (
+    AdamWConfig,
+    CheckpointSchedule,
+    CosineSchedulerConfig,
+    LoggingConfig,
+    MetricsConfig,
+    ModelConfig,
+    PackStrategy,
+    StreamConfig,
+    TrainConfig,
+)
 
 hf = "/models/Kimi-VL-A3B-Thinking"
 model = ModelConfig(
@@ -106,7 +242,7 @@ model = ModelConfig(
     attn_backend="flex",
     attn_mask_type="block_causal",  # Isolate packed documents and conversations.
     ac_mode="selective",  # Recompute selected activations to save memory.
-    compile=False,  # Avoid the initial graph compilation cost.
+    compile=False,  # Keep Kimi-VL defaults. FlexAttention compiles separately.
 )
 # Proportions select packed rows. Token counts depend on the lengths of those rows.
 streams = [
@@ -142,7 +278,7 @@ logging = LoggingConfig(
 )
 train = TrainConfig(
     tokenizer_path=hf,
-    data_backend="in_memory",  # Materialize packed rows in host RAM on each rank.
+    data_loading="full_preload",  # Materialize packed rows in host RAM on each rank.
     num_workers=0,  # Packing runs in this process.
     shuffle_seed=42,  # Fix the draw order for reproducible replay.
     # One local row per rank gives four rows per optimizer update.
@@ -150,16 +286,18 @@ train = TrainConfig(
     global_batch_size=4,
     seq_len=16_384,  # Maximum input positions per row, including padding.
     steps=100_000,
-    optimizer_name="AdamW",
-    optimizer_state_dtype="fp32",  # Keep AdamW first and second moments in FP32.
-    lr=3e-4,  # Peak rate before per-group scaling.
-    beta1=0.9,
-    beta2=0.95,
-    eps=1e-8,
-    weight_decay=0.1,  # Decoupled AdamW weight decay.
-    warmup_steps=2_000,  # Ramp up the learning rate for this many updates.
-    lr_decay_type="cosine",
-    min_lr_ratio=0.1,  # Set the decay floor relative to each group's peak.
+    optimizer=AdamWConfig(
+        state_dtype="fp32",  # Keep AdamW first and second moments in FP32.
+        lr=3e-4,  # Peak rate before per-group scaling.
+        beta1=0.9,
+        beta2=0.95,
+        eps=1e-8,
+        weight_decay=0.1,  # Decoupled AdamW weight decay.
+    ),
+    scheduler=CosineSchedulerConfig(
+        warmup_steps=2_000,  # Ramp up the learning rate for this many updates.
+        min_lr_ratio=0.1,  # Set the decay floor relative to each group's peak.
+    ),
     max_grad_norm=1.0,  # Clip the global gradient norm before the update.
     seed=42,
     dump_folder="/outputs/kimi-pretrain",
@@ -181,8 +319,18 @@ torchrun --standalone --nproc-per-node=4 docs/assets/kimi_vl/train_pretrain.py
 [微调脚本](docs/assets/kimi_vl/train_sft.py)读取 `messages`。把一行 `{"messages":[{"role":"user","content":"2+2?"},{"role":"assistant","content":"4"}]}` 写入 `/data/sft.jsonl` 即可检查编码。训练时使用足量对话。`FULL_SAMPLE` 将一段对话作为打包单位，过长样本可能被截断。原生编码器插入角色和结束标记，普通训练使用二值监督掩码。
 
 ```python
-from titaninfra import ModelConfig, PackStrategy, StreamConfig, TrainConfig, Trainer
-from titaninfra.monitoring.config import CheckpointSchedule, LoggingConfig, MetricsConfig
+from titaninfra import Trainer
+from titaninfra.config import (
+    AdamWConfig,
+    CheckpointSchedule,
+    CosineSchedulerConfig,
+    LoggingConfig,
+    MetricsConfig,
+    ModelConfig,
+    PackStrategy,
+    StreamConfig,
+    TrainConfig,
+)
 
 hf = "/models/Kimi-VL-A3B-Thinking"
 model = ModelConfig(
@@ -199,7 +347,7 @@ model = ModelConfig(
     attn_backend="flex",
     attn_mask_type="block_causal",  # Isolate packed documents and conversations.
     ac_mode="selective",  # Recompute selected activations to save memory.
-    compile=False,  # Avoid the initial graph compilation cost.
+    compile=False,  # Keep Kimi-VL defaults. FlexAttention compiles separately.
 )
 # The Kimi message encoder inserts role boundaries and the assistant stop marker.
 streams = [
@@ -226,7 +374,7 @@ logging = LoggingConfig(
 )
 train = TrainConfig(
     tokenizer_path=hf,
-    data_backend="in_memory",  # Materialize packed rows in host RAM on each rank.
+    data_loading="full_preload",  # Materialize packed rows in host RAM on each rank.
     num_workers=0,  # Packing runs in this process.
     shuffle_seed=42,  # Fix the draw order for reproducible replay.
     # One local row per rank gives four rows per optimizer update.
@@ -234,21 +382,23 @@ train = TrainConfig(
     global_batch_size=4,
     seq_len=8_192,  # Maximum input positions per row, including padding.
     steps=1_000,
-    optimizer_name="AdamW",
-    optimizer_state_dtype="fp32",  # Keep AdamW first and second moments in FP32.
-    lr=1e-5,  # Peak rate before per-group scaling.
-    beta1=0.9,
-    beta2=0.95,
-    eps=1e-8,
-    weight_decay=0.1,  # Decoupled AdamW weight decay.
-    # AdamW matches parameter names in order. Unmatched weights keep the base LR.
-    layer_lr_overrides={
-        r"^layers\.[0-3]\.": 0.5,  # Blocks 0 to 3 peak at 5e-6.
-        r"^tok_embeddings\.": 0.1,  # Token embeddings peak at 1e-6.
-    },
-    warmup_steps=100,  # Ramp up the learning rate for this many updates.
-    lr_decay_type="cosine",
-    min_lr_ratio=0.1,  # Set the decay floor relative to each group's peak.
+    optimizer=AdamWConfig(
+        state_dtype="fp32",  # Keep AdamW first and second moments in FP32.
+        lr=1e-5,  # Peak rate before per-group scaling.
+        beta1=0.9,
+        beta2=0.95,
+        eps=1e-8,
+        weight_decay=0.1,  # Decoupled AdamW weight decay.
+        # AdamW matches parameter names in order. Unmatched weights keep the base LR.
+        layer_lr_overrides={
+            r"^layers\.[0-3]\.": 0.5,  # Blocks 0 to 3 peak at 5e-6.
+            r"^tok_embeddings\.": 0.1,  # Token embeddings peak at 1e-6.
+        },
+    ),
+    scheduler=CosineSchedulerConfig(
+        warmup_steps=100,  # Ramp up the learning rate for this many updates.
+        min_lr_ratio=0.1,  # Set the decay floor relative to each group's peak.
+    ),
     max_grad_norm=1.0,  # Clip the global gradient norm before the update.
     seed=42,
     dump_folder="/outputs/kimi-sft",
@@ -280,8 +430,18 @@ torchrun --standalone --nproc-per-node=4 docs/assets/kimi_vl/train_sft.py
 [混合续训脚本](docs/assets/kimi_vl/train_cpt.py)对原文和对话分别编码、打包。全局 8 行除以 4 个 DP rank 和本地批量 1，每个 rank 在一次更新前累积 **2 个微批**。每步最多容纳 32,768 个输入位置。对话会屏蔽用户提问，70/30 的抽样权重不能直接换算为参与损失的 token 比例。
 
 ```python
-from titaninfra import ModelConfig, PackStrategy, StreamConfig, TrainConfig, Trainer
-from titaninfra.monitoring.config import CheckpointSchedule, LoggingConfig, MetricsConfig
+from titaninfra import Trainer
+from titaninfra.config import (
+    AdamWConfig,
+    CheckpointSchedule,
+    CosineSchedulerConfig,
+    LoggingConfig,
+    MetricsConfig,
+    ModelConfig,
+    PackStrategy,
+    StreamConfig,
+    TrainConfig,
+)
 
 hf = "/models/Kimi-VL-A3B-Thinking"
 model = ModelConfig(
@@ -295,10 +455,12 @@ model = ModelConfig(
     ep_backend="standard",  # 64 routed experts / 4 ranks = 16 per rank.
     dtype="bf16",  # FSDP casts parameters for mixed-precision computation.
     param_dtype="fp32",  # Keep persistent weights in FP32 for small updates.
+    reduce_dtype="fp32",  # Keep gradient reduction precision fixed across runs.
+    fsdp_defer_gradient_reduction=False,  # Reduce FSDP gradients after each group.
     attn_backend="flex",
     attn_mask_type="block_causal",  # Isolate packed documents and conversations.
     ac_mode="selective",  # Recompute selected activations to save memory.
-    compile=False,  # Avoid the initial graph compilation cost.
+    compile=False,  # Keep Kimi-VL defaults. FlexAttention compiles separately.
 )
 # Proportions select packed rows. Token counts depend on the lengths of those rows.
 streams = [
@@ -335,24 +497,29 @@ logging = LoggingConfig(
 )
 train = TrainConfig(
     tokenizer_path=hf,
-    data_backend="in_memory",  # Materialize packed rows in host RAM on each rank.
+    data_loading="full_preload",  # Materialize packed rows in host RAM on each rank.
     num_workers=0,  # Packing runs in this process.
     shuffle_seed=42,  # Fix the draw order for reproducible replay.
-    # Eight rows per update / (four ranks x one row) = two accumulation steps.
+    # Eight rows per update / (four ranks x one row) = two microbatch groups.
+    accelerator_graph="off",  # EP=4 already requires eager execution.
+    # Compare preparing both groups up front with preparing each just before use.
+    preprocess_microbatch_groups_lazily=False,  # Set True for the second run.
     local_batch_size=1,  # Rows per data rank per microbatch.
     global_batch_size=8,
     seq_len=4_096,  # Maximum input positions per row, including padding.
     steps=1_000,
-    optimizer_name="AdamW",
-    optimizer_state_dtype="fp32",  # Keep AdamW first and second moments in FP32.
-    lr=3e-4,  # Peak rate before per-group scaling.
-    beta1=0.9,
-    beta2=0.95,
-    eps=1e-8,
-    weight_decay=0.1,  # Decoupled AdamW weight decay.
-    warmup_steps=100,  # Ramp up the learning rate for this many updates.
-    lr_decay_type="cosine",
-    min_lr_ratio=0.1,  # Set the decay floor relative to each group's peak.
+    optimizer=AdamWConfig(
+        state_dtype="fp32",  # Keep AdamW first and second moments in FP32.
+        lr=3e-4,  # Peak rate before per-group scaling.
+        beta1=0.9,
+        beta2=0.95,
+        eps=1e-8,
+        weight_decay=0.1,  # Decoupled AdamW weight decay.
+    ),
+    scheduler=CosineSchedulerConfig(
+        warmup_steps=100,  # Ramp up the learning rate for this many updates.
+        min_lr_ratio=0.1,  # Set the decay floor relative to each group's peak.
+    ),
     max_grad_norm=1.0,  # Clip the global gradient norm before the update.
     dump_folder="/outputs/kimi-cpt",
     last_save_model_only=False,  # Keep optimizer and loader state for recovery.
@@ -372,6 +539,8 @@ torchrun --standalone --nproc-per-node=4 docs/assets/kimi_vl/train_cpt.py
 
 ### GRPO
 
+GRPO 和 PPO 都须在 `TrainConfig` 中省略 `data_loading`，显式填写普通训练的默认值也会报错。`environment.dataset_mode` 决定如何抽取题目，训练器直接接收筛选后的 rollout 轨迹。
+
 [Kimi 数学示例](examples/rl/kimi_math.py)每次从 GSM8K 训练集取一道题，生成两个答案。
 [采样和奖励函数](examples/rl/math_env.py)负责生成回复并对答案打分。GRPO 在同一题的组内比较奖励。
 提示词上限为 1,024 个 token，回复上限为 7,168，合计正好是 8,192 的上下文窗口。
@@ -380,13 +549,31 @@ torchrun --standalone --nproc-per-node=4 docs/assets/kimi_vl/train_cpt.py
 若使用 `HF_HUB_OFFLINE=1`，先将该版本的 `main/train-*.parquet` 文件放入各 worker 可访问的 Hugging Face Hub 缓存。
 
 从仓库根目录启动**一个控制进程**，确保各 worker 能导入 `examples.rl.math_env`。
-这里 Monarch 把设备 1、2 分给训练，设备 3 分给 vLLM。按实际分配修改编号。
+这里 Monarch 把逻辑设备 0、1 分给训练，设备 2 分给 vLLM。按实际分配修改编号。
 专家回放会记录生成时选择的 MoE 专家，并在训练时复用相同的路由。
 
 ```python
-import titaninfra.rl as rl
-from titaninfra import ModelConfig, TrainConfig
-from titaninfra.monitoring.config import CheckpointSchedule, LoggingConfig, MetricsConfig
+from examples.rl import math_env
+from titaninfra.config import (
+    AdamWConfig,
+    CheckpointSchedule,
+    CosineSchedulerConfig,
+    DisjointGPUConfig,
+    ExpertReplayConfig,
+    FunctionEnvConfig,
+    FunctionRubricConfig,
+    GRPOConfig,
+    LoggingConfig,
+    MetricsConfig,
+    ModelConfig,
+    RLConfig,
+    RLGeneratorConfig,
+    RolloutConfig,
+    StabilityConfig,
+    SyncConfig,
+    TrainConfig,
+    VLLMWeightConfig,
+)
 
 hf = "/models/Kimi-VL-A3B-Instruct"
 model = ModelConfig(
@@ -404,9 +591,9 @@ model = ModelConfig(
     attn_backend="flex",
     attn_mask_type="block_causal",  # Isolate packed documents and conversations.
     ac_mode="selective",  # Recompute selected activations to save memory.
-    compile=False,  # Avoid the initial graph compilation cost.
+    compile=False,  # Keep Kimi-VL defaults. FlexAttention compiles separately.
 )
-algorithm = rl.GRPOConfig(
+algorithm = GRPOConfig(
     # GRPO compares completions of the same prompt.
     num_prompts_per_step=1,
     group_size=2,  # Completions per prompt.
@@ -416,18 +603,18 @@ algorithm = rl.GRPOConfig(
     normalize_advantage=True,  # Scale advantages before computing the policy loss.
     advantage_epsilon=1e-6,
     # Reuse the expert choices made during sampling when scoring the same tokens.
-    expert_replay=rl.ExpertReplayConfig(enabled=True),
+    expert_replay=ExpertReplayConfig(enabled=True),
 )
-environment = rl.FunctionEnvConfig(
-    dataset="titaninfra.rl.datasets.gsm8k:GSM8KDataset.Config",
+environment = FunctionEnvConfig(
+    dataset="titaninfra.config:GSM8KDatasetConfig",
     dataset_mode="stream",
     dataset_kwargs={"split": "train", "seed": 0, "max_samples": 4, "max_prompt_chars": 4096},
-    rollout_fn="examples.rl.math_env:rollout",
+    rollout_fn=math_env.rollout,
     max_turns=1,  # Limit environment turns per completion.
     timeout_seconds=None,
 )
-rubric = rl.FunctionRubricConfig(fn="examples.rl.math_env:reward")
-rollout = rl.RolloutConfig(
+rubric = FunctionRubricConfig(fn=math_env.reward)
+rollout = RolloutConfig(
     # Keep the total prompt and reply budget within both context windows.
     max_prompt_tokens=1_024,
     max_response_tokens=7_168,  # Reserve space for the generated continuation.
@@ -455,31 +642,34 @@ train = TrainConfig(
         "vision_encoder",
         "projector",
     ],  # Keep vision components fixed during text RL.
-    optimizer_name="AdamW",
-    optimizer_state_dtype="fp32",  # Keep AdamW first and second moments in FP32.
-    lr=1e-6,  # Peak rate before per-group scaling.
-    beta1=0.9,
-    beta2=0.95,
-    eps=1e-8,
-    weight_decay=0.1,  # Decoupled AdamW weight decay.
-    warmup_steps=0,  # Start this short run at the base rate.
-    lr_decay_type="cosine",
-    min_lr_ratio=0.1,  # Set the decay floor relative to each group's peak.
+    optimizer=AdamWConfig(
+        state_dtype="fp32",  # Keep AdamW first and second moments in FP32.
+        lr=1e-6,  # Peak rate before per-group scaling.
+        beta1=0.9,
+        beta2=0.95,
+        eps=1e-8,
+        weight_decay=0.1,  # Decoupled AdamW weight decay.
+    ),
+    scheduler=CosineSchedulerConfig(
+        warmup_steps=0,  # Start this short run at the base rate.
+        min_lr_ratio=0.1,  # Set the decay floor relative to each group's peak.
+    ),
     max_grad_norm=1.0,  # Clip the global gradient norm before the update.
     dump_folder="/outputs/kimi-grpo",
     ckpt_subdir="ckpt",
     logging=logging,
 )
-resources = rl.MonarchConfig(
+resources = DisjointGPUConfig(
     # List trainer devices first, then one device per vLLM replica.
     trainer_gpus=2,
     generator_gpus=1,  # Allocate separate devices for vLLM.
-    device_ids=("1", "2", "3"),
+    device_ids=("0", "1", "2"),
     rollout_workers=1,
     max_concurrent_rollouts=train.global_batch_size,  # Bound in-flight completions.
+    sleep_preserve_parameter_names=["vision_tower.*", "multi_modal_projector.*"],
     startup_timeout_seconds=1800.0,
 )
-generator = rl.VLLMConfig(
+generator = RLGeneratorConfig(
     base_url="http://127.0.0.1:18091",
     max_model_len=train.seq_len,  # Keep the server context aligned with training.
     max_tokens=rollout.max_response_tokens,
@@ -494,9 +684,8 @@ generator = rl.VLLMConfig(
     expected_weight_version="default",
     request_timeout_seconds=None,
     weight_request_timeout_seconds=resources.startup_timeout_seconds,
-    sleep_preserve_parameter_names=["vision_tower.*", "multi_modal_projector.*"],
 )
-config = rl.RLConfig(
+config = RLConfig(
     model=model,
     train=train,
     algorithm=algorithm,
@@ -505,13 +694,13 @@ config = rl.RLConfig(
     rollout=rollout,
     resources=resources,
     generator=generator,
-    weights=rl.VLLMWeightConfig(
+    weights=VLLMWeightConfig(
         backend="nccl",
         transfer_dtype="bfloat16",
         nccl_base_port=29500,
     ),
-    schedule=rl.SyncConfig(),
-    stability=rl.StabilityConfig(
+    schedule=SyncConfig(),
+    stability=StabilityConfig(
         mode="strict_native",
         max_abs_logprob_diff=0.1,  # Limit the largest token log-probability gap.
         max_k3_kl=0.01,
@@ -519,7 +708,9 @@ config = rl.RLConfig(
 )
 
 if __name__ == "__main__":
-    result = rl.RLTrainer(config, hf_ckpt_path=hf).run()
+    from titaninfra.rl import RLTrainer
+
+    result = RLTrainer(config, hf_ckpt_path=hf).run()
     print(result.steps)
 ```
 
@@ -534,9 +725,28 @@ if __name__ == "__main__":
 `batch_mean` 使用批内奖励均值作为基线，无需价值头。
 
 ```python
-import titaninfra.rl as rl
-from titaninfra import ModelConfig, TrainConfig
-from titaninfra.monitoring.config import CheckpointSchedule, LoggingConfig, MetricsConfig
+from examples.rl import math_env
+from titaninfra.config import (
+    AdamWConfig,
+    CheckpointSchedule,
+    CosineSchedulerConfig,
+    DisjointGPUConfig,
+    ExpertReplayConfig,
+    FunctionRubricConfig,
+    LoggingConfig,
+    MessageEnvironmentConfig,
+    MetricsConfig,
+    ModelConfig,
+    PPOConfig,
+    RLConfig,
+    RLDiagnosticsConfig,
+    RLGeneratorConfig,
+    RolloutConfig,
+    StabilityConfig,
+    SyncConfig,
+    TrainConfig,
+    VLLMWeightConfig,
+)
 
 hf = "/models/Kimi-VL-A3B-Instruct"
 model = ModelConfig(
@@ -554,9 +764,9 @@ model = ModelConfig(
     attn_backend="flex",
     attn_mask_type="block_causal",  # Isolate packed documents and conversations.
     ac_mode="selective",  # Recompute selected activations to save memory.
-    compile=False,  # Avoid the initial graph compilation cost.
+    compile=False,  # Keep Kimi-VL defaults. FlexAttention compiles separately.
 )
-algorithm = rl.PPOConfig(
+algorithm = PPOConfig(
     advantage_estimator="batch_mean",
     # Each completion can include both calculator turns.
     num_prompts_per_step=2,
@@ -567,17 +777,17 @@ algorithm = rl.PPOConfig(
     normalize_advantage=True,  # Scale advantages before computing the policy loss.
     advantage_epsilon=1e-6,
     # Reuse the expert choices made during sampling when scoring the same tokens.
-    expert_replay=rl.ExpertReplayConfig(enabled=True),
+    expert_replay=ExpertReplayConfig(enabled=True),
 )
-environment = rl.MessageEnvironmentConfig(
+environment = MessageEnvironmentConfig(
     dataset="examples.rl.kimi_tool_math:tool_math_dataset",
     dataset_mode="fixed_batch",
     factory="examples.rl.kimi_tool_math:make_environment",
     timeout_seconds=60.0,
     max_context_tokens=1_024,
 )
-rubric = rl.FunctionRubricConfig(fn="examples.rl.math_env:reward")
-rollout = rl.RolloutConfig(
+rubric = FunctionRubricConfig(fn=math_env.reward)
+rollout = RolloutConfig(
     # The response limit applies per turn. The environment also caps total history.
     max_prompt_tokens=512,
     max_response_tokens=256,  # Reserve space for the generated continuation.
@@ -590,6 +800,7 @@ rollout = rl.RolloutConfig(
 
 logging = LoggingConfig(
     metrics=MetricsConfig(interval=1),
+    rl=RLDiagnosticsConfig(record_rollouts=True, weight_ulp_sample_size=1024),
     checkpoint=CheckpointSchedule(
         interval=1,
         keep_latest_k=3,
@@ -605,31 +816,34 @@ train = TrainConfig(
         "vision_encoder",
         "projector",
     ],  # Keep vision components fixed during text RL.
-    optimizer_name="AdamW",
-    optimizer_state_dtype="fp32",  # Keep AdamW first and second moments in FP32.
-    lr=1e-6,  # Peak rate before per-group scaling.
-    beta1=0.9,
-    beta2=0.95,
-    eps=1e-8,
-    weight_decay=0.1,  # Decoupled AdamW weight decay.
-    warmup_steps=0,  # Start this short run at the base rate.
-    lr_decay_type="cosine",
-    min_lr_ratio=0.1,  # Set the decay floor relative to each group's peak.
+    optimizer=AdamWConfig(
+        state_dtype="fp32",  # Keep AdamW first and second moments in FP32.
+        lr=1e-6,  # Peak rate before per-group scaling.
+        beta1=0.9,
+        beta2=0.95,
+        eps=1e-8,
+        weight_decay=0.1,  # Decoupled AdamW weight decay.
+    ),
+    scheduler=CosineSchedulerConfig(
+        warmup_steps=0,  # Start this short run at the base rate.
+        min_lr_ratio=0.1,  # Set the decay floor relative to each group's peak.
+    ),
     max_grad_norm=1.0,  # Clip the global gradient norm before the update.
     dump_folder="/outputs/kimi-ppo",
     ckpt_subdir="ckpt",
     logging=logging,
 )
-resources = rl.MonarchConfig(
+resources = DisjointGPUConfig(
     # List trainer devices first, then one device per vLLM replica.
     trainer_gpus=2,
     generator_gpus=2,  # Allocate separate devices for vLLM.
     device_ids=("0", "1", "2", "3"),
     rollout_workers=1,
     max_concurrent_rollouts=train.global_batch_size,  # Bound in-flight completions.
+    sleep_preserve_parameter_names=["vision_tower.*", "multi_modal_projector.*"],
     startup_timeout_seconds=1800.0,
 )
-generator = rl.VLLMConfig(
+generator = RLGeneratorConfig(
     base_url="http://127.0.0.1:18091",
     max_model_len=2_048,  # Keep the server context aligned with training.
     max_tokens=rollout.max_response_tokens,
@@ -644,9 +858,8 @@ generator = rl.VLLMConfig(
     expected_weight_version="default",
     request_timeout_seconds=120.0,
     weight_request_timeout_seconds=resources.startup_timeout_seconds,
-    sleep_preserve_parameter_names=["vision_tower.*", "multi_modal_projector.*"],
 )
-config = rl.RLConfig(
+config = RLConfig(
     model=model,
     train=train,
     algorithm=algorithm,
@@ -655,14 +868,13 @@ config = rl.RLConfig(
     rollout=rollout,
     resources=resources,
     generator=generator,
-    weights=rl.VLLMWeightConfig(
+    weights=VLLMWeightConfig(
         backend="nccl",
         transfer_dtype="bfloat16",
         nccl_base_port=29500,
     ),
-    schedule=rl.SyncConfig(max_consecutive_empty_steps=32),
-    diagnostics=rl.DiagnosticsConfig(record_rollouts=True, weight_ulp_sample_size=1024),
-    stability=rl.StabilityConfig(
+    schedule=SyncConfig(max_consecutive_empty_steps=32),
+    stability=StabilityConfig(
         mode="strict_native",
         max_abs_logprob_diff=0.1,  # Limit the largest token log-probability gap.
         max_k3_kl=0.01,
@@ -670,7 +882,9 @@ config = rl.RLConfig(
 )
 
 if __name__ == "__main__":
-    result = rl.RLTrainer(config, hf_ckpt_path=hf).run()
+    from titaninfra.rl import RLTrainer
+
+    result = RLTrainer(config, hf_ckpt_path=hf).run()
     print(result.steps)
 ```
 
@@ -679,11 +893,11 @@ if __name__ == "__main__":
 共享骨干网络会同时训练一个价值头，GAE 逐 token 计算优势。该配置要求同步更新，价值头只留在训练端。
 
 ```python
-import titaninfra.rl as rl
+from titaninfra.config import CriticConfig, ExpertReplayConfig, PPOConfig
 
-algorithm = rl.PPOConfig(
+algorithm = PPOConfig(
     advantage_estimator="gae",
-    critic=rl.CriticConfig(gae_gamma=0.99, gae_lambda=0.95, value_coef=0.5),
+    critic=CriticConfig(gae_gamma=0.99, gae_lambda=0.95, value_coef=0.5),
     num_prompts_per_step=2,
     group_size=8,  # Completions per prompt.
     clip_epsilon=0.2,  # Bound the clipped probability ratio around 1.
@@ -691,7 +905,7 @@ algorithm = rl.PPOConfig(
     loss_reduction="token_mean",
     normalize_advantage=True,  # Scale advantages before computing the policy loss.
     advantage_epsilon=1e-6,
-    expert_replay=rl.ExpertReplayConfig(enabled=True),
+    expert_replay=ExpertReplayConfig(enabled=True),
 )
 ```
 
@@ -703,7 +917,7 @@ algorithm = rl.PPOConfig(
 |---|---|
 | **算法** | GRPO 和无价值头的 PPO 使用采样奖励。1.4.0 加入了使用逐 token GAE 的 actor-critic PPO 和同步多轮专家回放。 |
 | **Rollout 与权重同步** | vLLM rollout 后端，NCCL 权重广播，每个 replica 的 born-fresh checksum 校验，以及 ULP 级训推一致性指标。 |
-| **调度** | 同步 static-disjoint 放置、pipelined age-0/age-1 重叠，以及**同卡 sleep 模式**：vLLM level-1 睡眠 + trainer 显存释放，让训练与 rollout 在*同一批* GPU 上时间复用——一个在 4 卡静态切分下 OOM 的 16B MoE 配方，同 4 卡即可完成两次 committed update。 |
+| **调度** | 同步运行或只重叠检查点写入时，可以同卡或分卡。同卡时，控制进程让 vLLM 在训练期间休眠。要同时采样和训练，必须分卡。 |
 | **环境与 rubric** | slime 风格函数环境、有界多轮工具循环、`rl_gym`（数学与 IFEval/MultiIF 兼容的指令遵循）、可组合 rubric 与完整 reward 分解。 |
 | **可靠性** | DCP checkpoint 与 committed-barrier resume——新进程恢复模型/optimizer/scheduler/RNG/policy version/数据游标，向每个 replica 重放权重，通过 born-fresh 探针后继续训练，accepted/excluded/pending 计数闭包。固定 held-out 评估在不接触训练数据的情况下追踪 reward。 |
 | **可观测性** | pretrain/SFT/CPT/RL 统一 run 日志，指标可写入 JSONL、TensorBoard、离线 W&B 和可选的本地 Trackio，opt-in 资源健康（GPU/allocator/vLLM serving），checkpoint 进度心跳。 |
@@ -712,7 +926,7 @@ algorithm = rl.PPOConfig(
 
 ## 弹性数据管道
 
-**以下预算规则用于支持 Grain 的模型。** 两条路径都可以从 `StreamConfig.local` 读取 JSONL、Parquet、Lance 或完整 RecordV1 包。上面的 Kimi-VL 使用 `in_memory`，旧配置中的 `"torchtitan"` 会自动转换为这个名字。内存加载器把 `choose` 作为抽样权重，必须给出 `steps`。若需要精确的样本配额，请先核对 [Grain 支持范围](docs/zh-CN/training.md#grain-cp-sft)。
+**以下预算规则用于[支持 Grain 的模型](docs/zh-CN/training.md#grain-cp-sft)。** 两种普通训练加载方式都可以从 `StreamConfig.local` 读取 JSONL、Parquet、Lance 或完整 RecordV1 包。使用 `data_loading="streaming"` 时，`choose=100` 表示选取 100 条有效记录。使用 `data_loading="full_preload"` 时，它表示抽取打包行时这条流的权重为 100，须显式指定 `steps`。
 
 `proportion` 配合显式步数；有限数据可用 `repeat` 或 `choose`。Grain 的 `grain_budget_policy` 默认使用 `exact`，每步真实输入必须恰好达到预算。固定步数或有限配额的消息 SFT 可参考[累计预算示例](docs/zh-CN/data.md#为自己的数据选择预算)。固定步数文本预训练可用 [`grain_end_policy="cycle"`](docs/zh-CN/data.md#逐流循环文本)，从同一流的下一轮补齐短行。按完整数据集的实际分词和打包结果核对预算。这些数据预算用于 Grain 数据流。RL 示例由环境提供提示词。
 
@@ -727,7 +941,7 @@ algorithm = rl.PPOConfig(
 
 | 模块 | 作用 | 主要入口 |
 |---|---|---|
-| **配置系统** | Pydantic 模型、训练和流配置，算法字段显式声明。 | `titaninfra/config/`、[配置参考](docs/zh-CN/config.md) |
+| **配置系统** | 模型、数据、训练、日志、RL 和评测配置共用一个导入入口。 | `titaninfra/config/`、[配置参考](docs/zh-CN/config.md) |
 | **数据转换** | 跨 JSONL、Parquet 和 Lance 的无损 RecordV1 导出、格式转换与来源核对。 | `titaninfra/data/grain_records.py`、`titaninfra/data/grain_cli.py`、[数据指南](docs/zh-CN/data.md#recordv1) |
 | **运行时数据管道** | Grain 本地读取、弹性 token 预算、打包与 DP/CP 调度，支持完整断点恢复。 | `grain_loader.py`、`elastic_plan.py`、`titaninfra/engine/grain.py` |
 | **Message 系统** | 训练原生 rich blocks、loss mask、history policy、thinking/effort、tools 和 HF/IR 转换。 | `data/schema.py`、`sft/dispatch.py`、`sft/message_converter.py`、[Message 完整规范](docs/zh-CN/message-system.md) |
@@ -736,7 +950,7 @@ algorithm = rl.PPOConfig(
 | **RL 训练** | 原生、以 message 为核心的 GRPO 与 critic-free PPO：类型化 recipe、函数/消息环境的有界多轮 rollout、指令遵循与任务 gym、Monarch + vLLM rollout、NCCL 权重发布、committed-barrier DCP 恢复，以及 on-policy DCP-save / age-one 流水线调度。 | `titaninfra/rl/`、[RL 指南](docs/zh-CN/rl.md) |
 | **模型注册** | 家族配置、attention/model 实现、sharding 和 HF/DCP adapter。 | `titaninfra/models/`、`engine/pretrain.py::_load_model_spec` |
 | **分布式运行时** | FSDP2/HSDP、TP/CP/EP 声明、编译和上游兼容层。 | `titaninfra/distributed/` |
-| **自研 kernels** | 可选 GPU kernel，提供注册、接入、parity 校验和回退路径。 | `titaninfra/kernels/` |
+| **自研 kernels** | GPU 内核注册、设备检查与数值一致性验证。 | `titaninfra/kernels/` |
 | **优化器** | Muon、Muon+AdamW 混合优化器、参数组和 QK-Clip。 | `titaninfra/optimizers/` |
 | **监控** | MoE 健康度、辅助负载均衡和奇异值熵。 | `titaninfra/monitoring/` |
 | **Profiling** | torch.profiler、trace 分析和算子效率归因。 | `titaninfra/profiling/` |
@@ -757,7 +971,7 @@ algorithm = rl.PPOConfig(
 | **Qwen2.5** | 带 QKV bias 的 Dense GQA，支持 FSDP2 和原生 messages。 |
 | **Llama3** | Dense GQA、position-aware 文档 mask 和原生 messages。 |
 | **DeepSeek V3** | MLA + MoE、分组路由、shared experts，以及 Kimi/Moonlight 变体。 |
-| **DeepSeek V4** | CSA/HCA 压缩注意力、MoE、MTP/hyper-connections 和自研 gather kernels。 |
+| **DeepSeek V4** | 滑窗或 CSA/HCA 压缩注意力、MoE、MTP/hyper-connections 和自研 gather kernels。[压缩注意力版本要求 `cp=1`](docs/zh-CN/config.md#并行与显存)。 |
 | **GPT-OSS** | Attention-sink 与 MoE 变体、Harmony/native messages 和 reasoning effort。 |
 | **Gemma4** | Sliding/full 混合注意力、并行 MLP+MoE、GELU experts 和 weight tying。 |
 | **Qwen3.5** | GatedDeltaNet/full-attention 混合 decoder、vision encoder、MRoPE 和多模态训练。 |
@@ -766,9 +980,10 @@ algorithm = rl.PPOConfig(
 
 ## 自研 GPU kernels
 
-项目还包含自研 GPU kernels，用于压缩注意力、视觉和 MoE 等特定计算路径，
-在支持的 GPU 上优化性能；其他后端继续使用标准实现。启用优化路径前，请查看
-`titaninfra/kernels/` 和对应模型的配置说明。
+使用原生算子时保持 `ModelConfig.kernel_impls=[]`。所有 RL 训练和本页的 `kimi_k2_7` 示例都应保留空列表。
+普通 CUDA 训练中，DeepSeek V4 可选 `hc_pre`、`hc_post` 和 `hc_head`，
+`kimi_vl` 家族可选 `moonvit_patch_merge` 和 `moonvit_rope`。显式请求的内核如果缺少依赖、设备能力或目标层，训练会报错。
+启用前请核对[模型和设备要求](docs/zh-CN/config.md#并行与显存)。
 
 ## 完整 recipe
 
@@ -791,21 +1006,23 @@ algorithm = rl.PPOConfig(
 **OpenMath 评估**使用固定批次时，每步都训练同一组 16 道题。设置 `dataset_mode="fixed_batch"`、
 `num_prompts_per_step=16`、`group_size=16` 和 `global_batch_size=256`。
 要保留独立评估集，使用相同的种子和扫描窗口，评估从训练所用的 16 条记录之后开始。
-[RL 指南](docs/zh-CN/rl.md)还介绍了训练和推理分卡或同卡部署的方式。以下片段分别展示各任务在 `RLConfig` 中的专用字段。
+[RL 指南](docs/zh-CN/rl.md)介绍全部同卡、部分同卡和分卡部署。以下片段分别展示各任务在 `RLConfig` 中的专用字段。
 
 ```python
-import titaninfra.rl as rl
+from examples.rl import math_env
+from titaninfra.config import EvaluationConfig, FunctionEnvConfig, FunctionRubricConfig
+from titaninfra.rl.rubrics.math import boxed_math_reward
 
-environment = rl.FunctionEnvConfig(
-    dataset="titaninfra.rl.datasets.openmath:OpenMathDataset.Config",
+environment = FunctionEnvConfig(
+    dataset="titaninfra.config:OpenMathDatasetConfig",
     dataset_mode="fixed_batch",
     dataset_kwargs={"seed": 0, "max_samples": 16, "scan_rows": 1024, "max_prompt_chars": 4096},
-    rollout_fn="examples.rl.math_env:rollout",
+    rollout_fn=math_env.rollout,
     max_turns=1,  # Limit environment turns per completion.
     timeout_seconds=None,
 )
-rubric = rl.FunctionRubricConfig(fn="titaninfra.rl.rubrics.math:boxed_math_reward")
-evaluation = rl.EvaluationConfig(
+rubric = FunctionRubricConfig(fn=boxed_math_reward)
+evaluation = EvaluationConfig(
     dataset=environment.dataset,
     dataset_kwargs={
         "seed": 0,
@@ -823,17 +1040,17 @@ evaluation = rl.EvaluationConfig(
 **GSM8K 计算器任务**从数据中提取算式，worker 为每次采样新建计算器会话，模型给出标注算式的值即完成任务。把 `task_pair` 传入 `RLConfig`，让它校验数据、工具和评分器的组合。
 
 ```python
-import titaninfra.rl as rl
-from titaninfra.rl.task_pair import ToolTaskPair
+from examples.rl import math_env
+from titaninfra.config import FunctionRubricConfig, MessageEnvironmentConfig, ToolTaskPair
 
-environment = rl.MessageEnvironmentConfig(
+environment = MessageEnvironmentConfig(
     dataset="examples.rl.kimi_gsm8k_tool:gsm8k_tool_dataset",
     dataset_mode="fixed_batch",
     factory="examples.rl.kimi_tool_math:make_environment",
     timeout_seconds=60.0,
     max_context_tokens=1_024,
 )
-rubric = rl.FunctionRubricConfig(fn="examples.rl.math_env:reward")
+rubric = FunctionRubricConfig(fn=math_env.reward)
 task_pair = ToolTaskPair(
     dataset=environment.dataset,
     factory=environment.factory,
@@ -846,16 +1063,19 @@ task_pair = ToolTaskPair(
 **指令遵循任务**使用 `num_prompts_per_step=4` 匹配 `gym.size`，每题采样八次，对应 `global_batch_size=32`。轮数上限由数据源决定。
 
 ```python
-import titaninfra.rl as rl
+from titaninfra.config import (
+    CompositeRubricConfig, GroupTermConfig, IFEnvironmentConfig,
+    IFGymConfig,
+)
 
-environment = rl.IFEnvironmentConfig(
-    gym=rl.IFGymConfig(source="builtin_single", split="train", size=4, seed=0),
+environment = IFEnvironmentConfig(
+    gym=IFGymConfig(source="builtin_single", split="train", size=4, seed=0),
     timeout_seconds=90.0,
     max_context_tokens=1_536,
 )
-rubric = rl.CompositeRubricConfig(
+rubric = CompositeRubricConfig(
     terms=(),
-    group=rl.GroupTermConfig(fn="titaninfra.rl.gym:if_turn_rewards", weight=1.0),
+    group=GroupTermConfig(fn="titaninfra.rl.gym:if_turn_rewards", weight=1.0),
     normalize="weight_sum",
 )
 ```
@@ -863,14 +1083,14 @@ rubric = rl.CompositeRubricConfig(
 **确定性任务**默认启用算术和搜索，种子设为零。校验器可以根据任务重建标准答案。
 
 ```python
-import titaninfra.rl as rl
+from titaninfra.config import FunctionRubricConfig, RLGymConfig, RLGymEnvironmentConfig
 
-environment = rl.RLGymEnvironmentConfig(
-    gym=rl.RLGymConfig(size=2, seed=0),
+environment = RLGymEnvironmentConfig(
+    gym=RLGymConfig(size=2, seed=0),
     timeout_seconds=60.0,
     max_context_tokens=1_024,
 )
-rubric = rl.FunctionRubricConfig(fn="titaninfra.rl.gym:rl_gym_reward")
+rubric = FunctionRubricConfig(fn="titaninfra.rl.gym:rl_gym_reward")
 ```
 
 ## 安装
@@ -907,7 +1127,7 @@ PYTHON
 
 | 运行内容 | 安装选项 | 对应的运行时 |
 |---|---|---|
-| 读取与转换数据 | `.[data]` | PyArrow、PyLance、Transformers 和 tiktoken。只做数据转换时可以跳过引擎构建。 |
+| 读取与转换数据 | `.[data]` | 只做数据转换时，在仓库根目录执行 `python -m pip install -e '.[data]'`，跳过引擎构建、wheel 安装和 Grain 检查。 |
 | Pretrain、SFT、CPT | `.[train]` | TorchTitan 0.5.0 适配包、Grain 0.2.19、TorchData 0.11.0、图像处理用的 torchvision 0.29.2 及 Kimi 分词依赖 |
 | GRPO、PPO | `.[rl]` | 包含训练依赖、TorchTitan RL 依赖、Monarch 0.8.1 和评测工具。vLLM 0.35.0 需与实际 PyTorch 一起构建，参见 [Dockerfile](Dockerfile)。 |
 | 额外日志和开发测试 | `.[train,trackio,dev]` | Trackio 为可选本地日志后端，开发工具包含 pytest 和 Ruff |
@@ -916,7 +1136,7 @@ PYTHON
 
 安装后按[四卡 Kimi-VL 教程](docs/zh-CN/training.md)准备完整模型。下方 Thinking-2506 检查只验证另一版分词器和 Grain 数据处理，不能代替模型训练验证。
 
-`data_backend="grain"` 的用法见 [RecordV1](docs/zh-CN/data.md#recordv1)、[本地图像引用](docs/zh-CN/data.md#recordv1-图片引用)和[静态 RL 任务](docs/zh-CN/rl.md#recordv1-rl)。
+`data_loading="streaming"` 的用法见 [RecordV1](docs/zh-CN/data.md#recordv1) 和[本地图像引用](docs/zh-CN/data.md#recordv1-图片引用)。[静态 RL 任务](docs/zh-CN/rl.md#recordv1-rl)也可以读取同一格式的提示词。
 
 **Kimi-VL-A3B-Thinking-2506 CPU 数据验证。** 在 Grain 测试环境的仓库根目录运行[定向测试](tests/test_grain_kimi_pipeline.py)，将路径替换为受信的本地词表目录（会执行其中的 `tokenization_moonshot.py`）。测试覆盖 JSONL、Parquet、Lance 互转、纯文本消息，以及底层 GrainLoader 的纯文本与外部 PNG 图文预训练跨格式恢复。Grain 消息入口支持一轮用户内联 Base64 PNG 多图与助手纯文本回复；独立 Kimi 编码器仍只接受文本。官方像素处理等价性和模型训练需独立验证。
 
@@ -932,7 +1152,13 @@ KIMI_VL_TOKENIZER_DIR=/path/to/Kimi-VL-A3B-Thinking-2506 HF_HUB_OFFLINE=1 CUDA_V
 
 此前 GPU 训练和恢复测试使用 PyTorch 2.15.0+cu132 和 Transformers 5.20.2。当前安装固定为 PyTorch 2.16.0 和 Transformers 5.25.1，训练和恢复需另行验证。要复现实验，请记录 TitanInfra 和 TorchTitan 的确切提交，并使用同一版本的 README、配方和 API 文档。
 
-根 Dockerfile 的目标环境：CUDA 13.2.2 / PyTorch 2.16.0+cu132 / Transformers 5.25.1 / vLLM 0.35.0 （使用已安装的 PyTorch 源码编译 vLLM）。
+根目录的 [Dockerfile](Dockerfile) 使用 CUDA 13.2.2、PyTorch 2.16.0+cu132、
+Transformers 5.25.1 和 FlashInfer 0.7.8。它基于已安装的 PyTorch 从源码
+编译 vLLM 0.35.0，并将 vLLM 的 FlashInfer 依赖固定为 0.7.8。
+服务和工作进程应使用同一个 `0.35.0+titaninfra.cu132.fi078` 构建版本。
+最后一层安装配套的 Cubin 并核对版本。部分内核首次运行时仍需编译，
+测量启动耗时时请单独记录。[托管生成器配置](docs/zh-CN/rl-settings.md)
+中的 `enable_flashinfer_autotune` 单独控制内核调优。
 
 ```bash
 git clone https://github.com/zzhaobh/titaninfra.git
@@ -953,7 +1179,7 @@ cuDNN / Ubuntu 24.04**，包含 Python 3.12、固定 TorchTitan revision 和完�
 ```bash
 docker build -t titaninfra:rolling .
 docker run --rm -it titaninfra:rolling \
-  python -c "from titaninfra import Trainer, ModelConfig; print('OK')"
+  python -c "from titaninfra import Trainer; from titaninfra.config import ModelConfig; print('OK')"
 ```
 
 GPU 训练需要宿主机安装 NVIDIA Container Toolkit，然后运行：
@@ -1004,7 +1230,7 @@ done
 ```bash
 python - "$out/chat.lance" <<'PYTHON'
 import sys
-from titaninfra import PackStrategy, StreamConfig
+from titaninfra.config import PackStrategy, StreamConfig
 
 stream = StreamConfig(
     local=sys.argv[1],
@@ -1146,7 +1372,8 @@ curves = compare_losses(["/outputs/run-a", "/outputs/run-b"], metric="loss", sho
 沿用上文的 `tokenizer` 检查助手终止符。Kimi 使用原生编码器。`model_parts=[]` 只能检查监控对象能否创建，采集路由数据还需要实际专家层。
 
 ```python
-from titaninfra import MoEBiasSchedule, MoEHealthPlugin
+from titaninfra import MoEHealthPlugin
+from titaninfra.config import MoEBiasSchedule
 from titaninfra.data.sft.encoders.kimi_vl import KIMI_VL_IM_END_TOKEN_ID
 
 # Check the tokenizer against the stop ID used by both RL examples.
@@ -1160,23 +1387,26 @@ print(health.has_moe, bias_schedule.calibration_steps)
 
 ```python
 from titaninfra import (
-    ModelConfig, TrainConfig, StreamConfig, PackStrategy,
     Trainer, TrainResult,
     to_hf, from_hf,
     download_hf_assets, compare_losses, diagnose_hf_checkpoint,
     get_template, list_templates, register_template,
-    MoEHealthPlugin, MoEBiasSchedule,
+    MoEHealthPlugin,
 )
-from titaninfra.rl import GRPOConfig, PPOConfig, RLConfig, RLResult, RLTrainer
+from titaninfra.config import (
+    GRPOConfig, ModelConfig, MoEBiasSchedule, PackStrategy,
+    PPOConfig, RLConfig, StreamConfig, TrainConfig,
+)
+from titaninfra.rl import RLResult, RLTrainer
 ```
 
 `ModelConfig`、`TrainConfig` 和 `StreamConfig` 刻意要求显式写出算法相关字段，避免 recipe 静默依赖隐藏的优化器、精度、attention 或 warmup 默认值。详见 [API 参考](docs/zh-CN/api.md)。
 
 ## 当前范围与未来方向
 
-- **训练**支持通过内存加载器和 Grain 读取文本、对话和混合数据流，提供断点恢复、监控以及适用的 FSDP2、TP、CP、EP 组合。可用架构见[模型家族](#模型家族)。
+- **训练**支持通过 `full_preload` 和 `streaming`（Grain）读取文本、对话和混合数据流，提供断点恢复、监控以及适用的 FSDP2、TP、CP、EP 组合。可用架构见[模型家族](#模型家族)。
 - **强化学习**支持 GRPO、无价值头的 PPO 和同步 actor-critic PPO。同步多轮专家回放可与价值头组合使用。支持的模型、优化器和调度方式见 [RL 指南](docs/zh-CN/rl.md)。
-- **当前限制**包括流水线并行和预填充与解码分离部署尚未开放。采用流水线调度时，采样策略最多落后一次更新。
+- **当前限制**　只有支持流水线分层的普通 `full_preload` 配方可跨卡拆分模型层。Grain 和 RL 权重发布均要求 `pp=1`。RL 的预填充与解码需要一起部署。采用流水线调度时，采样策略最多落后一次更新。
 
 ## 文档
 

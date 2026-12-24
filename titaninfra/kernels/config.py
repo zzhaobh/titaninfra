@@ -15,5 +15,6 @@ def validate_enabled(enabled: list[str]) -> None:
     unknown = [n for n in enabled if not is_registered(n)]
     if unknown:
         raise ValueError(
-            f"kernel_impls 含未注册算子 {unknown}。已注册：{list_kernels()}"
+            f"model.kernel_impls requested unregistered kernels {unknown}. "
+            f"Check their optional dependencies. Registered kernels: {list_kernels()}."
         )

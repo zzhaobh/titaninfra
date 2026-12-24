@@ -66,10 +66,11 @@ import asyncio
 import logging
 import re
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from typing import Any
 
+from titaninfra.config.gpu import replica_request_limit
 from titaninfra.rl.errors import RolloutPolicyError, RolloutPolicyFailure
 from titaninfra.rl.services.worker_logging import configure_worker_logging
 from titaninfra.rl.types import Completion, PoolWeightVerification, WeightVerification
@@ -156,11 +157,22 @@ class _RankZeroGenerator:
     async def pause(self, mode: str = "abort", *, clear_cache: bool = True) -> None:
         await self._rank0.pause.call_one(mode, clear_cache=clear_cache)
 
-    async def verify_and_resume(self, version: int, receipt: Any) -> WeightVerification:
+    async def verify_and_resume(
+        self, version: int, receipt: Any, *, defer_admission: bool = False
+    ) -> WeightVerification:
+        if defer_admission:
+            return await self._rank0.verify_and_resume.call_one(version, receipt, defer_admission=True)
         return await self._rank0.verify_and_resume.call_one(version, receipt)
 
-    async def restore(self, version: int, receipt: Any) -> WeightVerification:
+    async def restore(
+        self, version: int, receipt: Any, *, defer_admission: bool = False
+    ) -> WeightVerification:
+        if defer_admission:
+            return await self._rank0.restore.call_one(version, receipt, defer_admission=True)
         return await self._rank0.restore.call_one(version, receipt)
+
+    async def activate_pair(self, version: int, inventory_sha256: str, draft_resident_sha256: str) -> float:
+        return await self._rank0.activate_pair.call_one(version, inventory_sha256, draft_resident_sha256)
 
     async def checksum(self) -> dict[str, str]:
         return await self._rank0.checksum.call_one()
@@ -191,7 +203,13 @@ class GeneratorPool:
     """
 
     def __init__(
-        self, generators: Sequence[Any], *, first_replica: int = 0, max_inflight: int | None = None
+        self,
+        generators: Sequence[Any],
+        *,
+        first_replica: int = 0,
+        max_inflight: int | None = None,
+        trace_credits: bool = False,
+        log_sessions: bool = True,
     ) -> None:
         generators = tuple(generators)
         if not generators:
@@ -207,14 +225,22 @@ class GeneratorPool:
         self._next_index = first_replica
         self._session_replicas: dict[str, int] = {}
         self._max_inflight = max_inflight
+        self._log_sessions = log_sessions
+        self._trace_credits = log_sessions and max_inflight is not None and trace_credits
         if max_inflight is not None:
-            self._replica_limit = (max_inflight + len(generators) - 1) // len(generators)
+            self._replica_limit = replica_request_limit(max_inflight, len(generators))
             self._inflight = [0] * len(generators)
             self._capacity_changed = asyncio.Event()
 
     @classmethod
     def from_actors(
-        cls, actors: Any, *, first_replica: int = 0, max_inflight: int | None = None
+        cls,
+        actors: Any,
+        *,
+        first_replica: int = 0,
+        max_inflight: int | None = None,
+        trace_credits: bool = False,
+        log_sessions: bool = True,
     ) -> GeneratorPool:
         """Build a pool from one actor handle or a sequence of actor handles.
 
@@ -227,7 +253,11 @@ class GeneratorPool:
         else:
             actor_list = [actors]
         return cls(
-            [_RankZeroGenerator(actor) for actor in actor_list], first_replica=first_replica, max_inflight=max_inflight
+            [_RankZeroGenerator(actor) for actor in actor_list],
+            first_replica=first_replica,
+            max_inflight=max_inflight,
+            trace_credits=trace_credits,
+            log_sessions=log_sessions,
         )
 
     @property
@@ -255,12 +285,31 @@ class GeneratorPool:
             self._capacity_changed.clear()
             await self._capacity_changed.wait()
 
-    def _log_credit(self, action: str, request_id: str, replica: int, new_session: bool) -> None:
+    def _log_credit(
+        self,
+        action: str,
+        request_id: str,
+        replica: int,
+        new_session: bool,
+        *,
+        ready: tuple[int, int] | None = None,
+        outcome: str | None = None,
+    ) -> None:
+        stamp = time.monotonic_ns()
+        suffix = f" outcome={outcome}" if ready is None else f" ready_ns={ready[0]} pinned_replica={ready[1]}"
         logger.info(
             "rl_request %s monotonic_ns=%d request=%s replica=%d inflight=%d replica_inflight=%d "
-            "limit=%d replica_limit=%d new_session=%d",
-            action, time.monotonic_ns(), request_id, replica, sum(self._inflight), self._inflight[replica],
-            self._max_inflight, self._replica_limit, new_session,
+            "limit=%d replica_limit=%d new_session=%d%s",
+            action,
+            stamp,
+            request_id,
+            replica,
+            sum(self._inflight),
+            self._inflight[replica],
+            self._max_inflight,
+            self._replica_limit,
+            new_session,
+            suffix,
         )
 
     async def generate(
@@ -280,32 +329,56 @@ class GeneratorPool:
         """
         session = session_key_for_request_id(request_id)
         limit = self._max_inflight
+        ready = None
         if limit is None:
             index = self._session_replicas.get(session, self._next_index)
         else:
-            index = await self._reserve(session, limit)
+            if self._trace_credits:
+                # The environment has supplied the prompt. Do not log before
+                # reserving or charge logging time to the credit wait.
+                ready = time.monotonic_ns(), self._session_replicas.get(session, -1)
+            try:
+                index = await self._reserve(session, limit)
+            except asyncio.CancelledError:
+                if ready is not None:
+                    logger.info(
+                        "rl_request cancelled_before_admission monotonic_ns=%d request=%s "
+                        "ready_ns=%d pinned_replica=%d",
+                        time.monotonic_ns(),
+                        request_id,
+                        *ready,
+                    )
+                raise
         if session in self._session_replicas:
             event = "reused"
         else:
             self._next_index = (index + 1) % self.num_generators
             self._session_replicas[session] = index
             event = "acquired"
+        outcome = "failed"
         try:
-            logger.info("rl_session %s session=%s request=%s replica=%d", event, session, request_id, index)
-            if limit is not None:
-                self._log_credit("admitted", request_id, index, event == "acquired")
-            return await self._generators[index].generate(
+            if ready is not None:
+                self._log_credit("admitted", request_id, index, event == "acquired", ready=ready)
+            if self._log_sessions:
+                logger.info("rl_session %s session=%s request=%s replica=%d", event, session, request_id, index)
+            completion = await self._generators[index].generate(
                 request_id,
                 token_ids,
                 max_tokens=max_tokens,
                 **({"cache_salt": cache_salt} if cache_salt is not None else {}),
                 **({"images": images} if images else {}),
             )
+            outcome = "ok"
+            return completion
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            raise
         finally:
             if limit is not None:
                 self._inflight[index] -= 1
                 self._capacity_changed.set()
-                self._log_credit("returned", request_id, index, event == "acquired")
+                if ready is not None:
+                    self._log_credit("returned", request_id, index, event == "acquired", outcome=outcome)
 
     @property
     def active_session_leases(self) -> tuple[str, ...]:
@@ -323,7 +396,8 @@ class GeneratorPool:
         session = session_key_for_request_id(request_id)
         index = self._session_replicas.pop(session, None)
         if index is not None:
-            logger.info("rl_session released session=%s request=%s replica=%d", session, request_id, index)
+            if self._log_sessions:
+                logger.info("rl_session released session=%s request=%s replica=%d", session, request_id, index)
             if self._max_inflight is not None:
                 self._capacity_changed.set()
 
@@ -341,13 +415,15 @@ class GeneratorPool:
         """
         return await self._verify_transition("verify_and_resume", version, receipt, previous=version - 1)
 
-    async def restore(self, version: int, receipt: Any) -> WeightVerification:
-        """Restore a checkpoint version on every replica (recovery twin of
-        ``verify_and_resume``); same aggregation contract."""
-        return await self._verify_transition("restore", version, receipt, previous=0)
+    async def restore(
+        self, version: int, receipt: Any, *, check_pair: Callable[[WeightVerification], None] | None = None
+    ) -> WeightVerification:
+        """Compare a recovered online pair with its checkpoint before admitting requests."""
+        return await self._verify_transition("restore", version, receipt, previous=0, check_pair=check_pair)
 
     async def _verify_transition(
-        self, method: str, version: int, receipt: Any, *, previous: int
+        self, method: str, version: int, receipt: Any, *, previous: int,
+        check_pair: Callable[[WeightVerification], None] | None = None,
     ) -> WeightVerification:
         """Agreement among replicas cannot detect a unanimously stale reply."""
         if type(version) is not int or version < 1:
@@ -356,10 +432,47 @@ class GeneratorPool:
         recipients = getattr(receipt, "num_generators", expected)
         if type(recipients) is not int or recipients != expected:
             raise RuntimeError(f"{method} publish receipt covers {recipients!r} generators, expected {expected}")
-        replies = await self._fan_out(method, version, receipt)
+        # A locally verified draft cannot serve until all replicas agree on
+        # the installed pair and the sender's export. Other paths keep one RPC.
+        online = getattr(receipt, "draft_export", None) is not None
+        if check_pair is not None and not online:
+            raise RuntimeError("checkpoint recovery requires an online draft export")
+        defer = online and (expected > 1 or check_pair is not None)
+        replies = await self._fan_out(method, version, receipt, **({"defer_admission": True} if defer else {}))
         if len(replies) != expected:
             raise RuntimeError(f"{method} returned {len(replies)} verifications, expected {expected}")
-        return self._aggregate(replies, transition=(previous, version))
+        verified = self._aggregate(replies, transition=(previous, version))
+        if hasattr(receipt, "draft_export") or any(hasattr(row, "draft_pair") for row in replies):
+            from titaninfra.rl.inkling2_draft_publication import validate_live_draft_replies
+
+            try:
+                validate_live_draft_replies(getattr(receipt, "draft_export", None), version, replies)
+            except ValueError as error:
+                raise RuntimeError(f"{method} failed: {error}") from error
+        if check_pair is not None:
+            # Only the driver owns the saved DCP evidence. Unanimous replicas
+            # could still be running a different pair from that checkpoint.
+            check_pair(verified)
+        if defer:
+            times = await self._fan_out(
+                "activate_pair", version, verified.inventory_sha256, replies[0].draft_resident_sha256
+            )
+            if len(times) != expected or any(
+                type(t) not in (int, float) or not 0 <= t < float("inf") for t in times
+            ):
+                raise RuntimeError(f"{method} received invalid replica activation times")
+            if expected == 1:
+                return replace(verified, resume_rpc_seconds=times[0])
+            assert isinstance(verified, PoolWeightVerification)
+            verified = replace(
+                verified,
+                resume_rpc_seconds=max(times),
+                replicas=tuple(
+                    replace(row, resume_rpc_seconds=seconds)
+                    for row, seconds in zip(verified.replicas, times, strict=True)
+                ),
+            )
+        return verified
 
     async def verified_checksums(self) -> dict[str, str]:
         """Read back every replica and require exact key and value parity."""

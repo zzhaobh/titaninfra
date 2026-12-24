@@ -7,7 +7,7 @@ Expected public surface (``titaninfra.rl.services.generator``):
 
 * ``GeneratorService(config: VLLMConfig, detokenize=None, generate_client=None,
   weight_client=None, parse_completion=None)``. ``config`` is the existing narrow
-  ``titaninfra.rl.backends.vllm.config.VLLMConfig`` (both fake-ready clients
+  ``titaninfra.config.VLLMConfig`` (both fake-ready clients
   are built from it); the two clients are keyword test seams whose defaults are
   the real ``VLLMGenerateClient`` / ``VLLMWeightClient`` builders. At least one
   message callable is required: the legacy ``detokenize=(token_ids) -> str``
@@ -166,7 +166,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from titaninfra.rl import ExpertReplayConfig, VLLMConfig
+from titaninfra.config import ExpertReplayConfig, VLLMConfig
 from titaninfra.rl.backends.vllm.errors import VLLMVersionMismatchError
 from titaninfra.rl.errors import RolloutPolicyError
 from titaninfra.rl.services.generator import (
@@ -177,9 +177,8 @@ from titaninfra.rl.services.generator import (
 )
 from titaninfra.rl.types import Completion, WeightVerification
 
-# The ten public methods of the service; the controller seam
-# (tests/rl/test_sync_controller.py) drives pause/verify_and_resume/probe and
-# the runtime recovery path drives pause/restore.
+# The controller drives pause/verify_and_resume/probe. Recovery uses restore.
+# Only a verified online pair may cross the separate pool admission barrier.
 _PUBLIC_METHODS = frozenset(
     {
         "start",
@@ -190,6 +189,7 @@ _PUBLIC_METHODS = frozenset(
         "checksum",
         "verify_and_resume",
         "restore",
+        "activate_pair",
         "probe",
         "hibernate",
         "wake_for_publish",
@@ -476,6 +476,17 @@ def test_public_surface_matches_the_controller_seam_without_finish_update():
     # invite a second finish_weight_update = double commit.
     for banned in _FORBIDDEN_WEIGHT_CALLS:
         assert not hasattr(GeneratorService, banned), f"GeneratorService must not expose {banned}"
+
+
+@pytest.mark.parametrize("paused", [False, True])
+def test_activate_pair_never_resumes_an_unprepared_service(paused):
+    fakes = _started(_make_service(), paused=paused)
+    before = list(fakes.weight.calls)
+    with pytest.raises(GeneratorStateError, match="no pending online pair"):
+        _run(fakes.service.activate_pair(0, "a" * 64, "b" * 64))
+    assert fakes.weight.calls == before
+    assert fakes.service._paused is paused
+    assert fakes.generate.calls == []
 
 
 def test_error_hierarchy():

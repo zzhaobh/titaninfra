@@ -27,6 +27,7 @@ identical on every rank by construction.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 from torchtitan.models.common.moe.token_dispatcher import (
@@ -44,6 +45,12 @@ class GroupUniformDeepEPTokenDispatcher(DeepEPTokenDispatcher):
     hold different numbers of tokens. The actual token count is unchanged, so
     no dummy tokens are dispatched and no gradient is affected.
     """
+
+    # TorchTitan binds build() only for a Config declared on this class.
+    # Inheriting Config unchanged would silently construct the upstream dispatcher.
+    @dataclass(kw_only=True, slots=True)
+    class Config(DeepEPTokenDispatcher.Config):
+        """Build the dispatcher that keeps the layout stride constant across ranks."""
 
     def dispatch(
         self,

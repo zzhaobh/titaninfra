@@ -5,10 +5,10 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
-from types import SimpleNamespace
 
 import pytest
 
+from titaninfra.config import SQuADSearchDatasetConfig
 from titaninfra.rl.environments import ToolCallError
 from titaninfra.rl.types import Sample
 
@@ -41,7 +41,7 @@ def test_squad_search_adapter_keeps_context_out_of_prompt_and_preserves_provenan
     module = _adapter_module()
     monkeypatch.setattr(module, "load_squad_rows", lambda split, revision: copy.deepcopy(_rows()))
 
-    samples = list(module.SQuADSearchDataset.Config(split="train", max_samples=2).build())
+    samples = list(SQuADSearchDatasetConfig(split="train", max_samples=2).build())
 
     assert len(samples) == 2
     assert samples[0].sample_id == "paris"
@@ -63,7 +63,7 @@ def test_squad_search_adapter_rejects_insufficient_answerable_rows(monkeypatch):
     module = _adapter_module()
     monkeypatch.setattr(module, "load_squad_rows", lambda split, revision: [])
     with pytest.raises(RuntimeError, match="answerable"):
-        list(module.SQuADSearchDataset.Config(split="train", max_samples=2).build())
+        list(SQuADSearchDatasetConfig(split="train", max_samples=2).build())
 
 
 def test_local_search_env_retrieves_by_query_and_validates_arguments():
@@ -110,13 +110,13 @@ def test_search_qa_recipe_uses_message_factory_and_qa_outcome_reward(monkeypatch
         messages=({"role": "user", "content": "Where is the Eiffel Tower?"},),
         metadata={"context": "The Eiffel Tower is in Paris.", "references": ["Paris"]},
     )
-    monkeypatch.setattr(
-        kimi_search_qa,
-        "SQuADSearchDataset",
-        SimpleNamespace(
-            Config=lambda **kwargs: SimpleNamespace(build=lambda: iter([raw]))
-        ),
-    )
+
+    def build(config):
+        assert config.split == "train" and config.max_samples == 2
+        assert config.seed == kimi_search_qa.TASK_PAIR.dataset_seed
+        return iter([raw])
+
+    monkeypatch.setattr(SQuADSearchDatasetConfig, "build", build)
     samples = list(kimi_search_qa.search_qa_dataset())
     rendered = str(samples[0].messages)
     assert "The Eiffel Tower is in Paris." not in rendered
@@ -305,11 +305,7 @@ def test_search_qa_dataset_keeps_legacy_eiffel_few_shot(monkeypatch):
         messages=({"role": "user", "content": "Where is the Eiffel Tower?"},),
         metadata={"context": "The Eiffel Tower is in Paris.", "references": ["Paris"]},
     )
-    monkeypatch.setattr(
-        kimi_search_qa,
-        "SQuADSearchDataset",
-        SimpleNamespace(Config=lambda **kwargs: SimpleNamespace(build=lambda: iter([raw]))),
-    )
+    monkeypatch.setattr(SQuADSearchDatasetConfig, "build", lambda self: iter([raw]))
 
     (sample,) = tuple(kimi_search_qa.search_qa_dataset())
 

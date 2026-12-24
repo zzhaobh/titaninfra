@@ -47,17 +47,36 @@ RUN python -m pip install -r requirements.txt /opt/wheels/*.whl -e ".[train,data
     && cd /opt/wheels && python -c "from importlib.metadata import version; from titaninfra.engine.pretrain import check_grain_runtime; check_grain_runtime(); import grain, lance, pyarrow, torchtitan.trainer, titaninfra.engine.grain, titaninfra.data.grain_loader; assert grain.__version__ == '0.2.19' and version('torchtitan') == '0.5.0+titaninfra.grain019'; print(grain.__file__, torchtitan.__file__, titaninfra.engine.grain.__file__, titaninfra.data.grain_loader.__file__)"
 
 # The vLLM wheel pins torch 2.14. Build CUDA extensions against the training wheel.
+# Pin FlashInfer in the CUDA requirements before vLLM generates its wheel metadata.
 ARG VLLM_VERSION=0.35.0
 ARG TORCH_CUDA_ARCH_LIST="9.0;10.0"
 ARG MAX_JOBS=1
 RUN apt-get update && apt-get install -y --no-install-recommends python3-dev ffmpeg \
     && rm -rf /var/lib/apt/lists/* \
     && git -c http.version=HTTP/1.1 clone --depth 1 --branch "v${VLLM_VERSION}" https://github.com/vllm-project/vllm.git /opt/vllm \
-    && cd /opt/vllm && python tools/use_existing_torch.py \
+    && cd /opt/vllm \
+    && vllm_commit="$(git rev-parse HEAD)" \
+    && test "$vllm_commit" = 4cc0dd4cb95e7cbe783e2532778520cfda95b914 \
+    && echo "bb71463bce8c9544726c246b9e45ebbcf1e538f87436fc9c9e5224f3a624a2a7  requirements/cuda.txt" | sha256sum -c - \
+    && sed -i 's/^flashinfer-python==0\.7\.6\.post1$/flashinfer-python==0.7.8/' requirements/cuda.txt \
+    && echo "e3e520681752b2837b3b6865d971993c44a1345f451a589c04fcbe1eab7c9ccf  requirements/cuda.txt" | sha256sum -c - \
+    && python tools/use_existing_torch.py \
     && python -m pip install -r requirements/build/cuda.txt \
-    && VLLM_USE_PRECOMPILED_RUST=1 python -m pip install --no-build-isolation . \
+    && VLLM_VERSION_OVERRIDE="${VLLM_VERSION}+titaninfra.cu132.fi078" \
+       VLLM_PRECOMPILED_WHEEL_COMMIT="$vllm_commit" \
+       VLLM_USE_PRECOMPILED_RUST=1 python -m pip install --no-build-isolation . \
+        "https://files.pythonhosted.org/packages/72/9c/c964c6b703bf15e6670d049852ebb0db8965490ac0b31ff1a77e555a9a15/flashinfer_python-0.7.8-py3-none-any.whl#sha256=6892a80a909c4a3b6f9b20ca60e7d748477f79432873c78d8383ae3eace8923b" \
     && cd /workspace && python -m pip check \
-    && python -c "from importlib.metadata import version; import torch, vllm, math_verify; from monarch.actor import Actor, concurrent_endpoint; assert version('torchmonarch') == '0.8.1'; from titaninfra.eval import Evaluator; assert version('transformers') == '5.25.1' and torch.__version__ == '${TORCH_VERSION}+cu132' and version('cuda-toolkit') == '13.2.2' and version('vllm').split('+')[0] == '${VLLM_VERSION}'; x=torch.tensor(2.,requires_grad=True); x.square().backward(); assert x.grad.item()==4" \
+    && python -c "from importlib.metadata import version; import torch, vllm, math_verify; from monarch.actor import Actor, concurrent_endpoint; assert version('torchmonarch') == '0.8.1'; from titaninfra.eval import Evaluator; assert version('transformers') == '5.25.1' and torch.__version__ == '${TORCH_VERSION}+cu132' and version('cuda-toolkit') == '13.2.2' and vllm.__version__ == version('vllm') == '${VLLM_VERSION}+titaninfra.cu132.fi078'; x=torch.tensor(2.,requires_grad=True); x.square().backward(); assert x.grad.item()==4" \
     && python -m titaninfra.eval --help
+
+# Install the matching kernel data separately so a download retry can reuse the vLLM build.
+RUN python -m pip install "flashinfer-python==0.7.8" \
+        "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.8/flashinfer_cubin-0.7.8-py3-none-any.whl#sha256=fafb513bf4f891ebfcafd66fda374cdd4c5ea329a9c61f5cffd392ea12ef50c9" \
+    && python -m pip check \
+    && python -c "from importlib.metadata import requires, version; from packaging.requirements import Requirement; import sys; \
+        v = version('flashinfer-python'); \
+        v == version('flashinfer-cubin') == '0.7.8' or sys.exit('FlashInfer wheel version mismatch'); \
+        Requirement(f'flashinfer-python=={v}') in map(Requirement, requires('vllm') or []) or sys.exit('vLLM FlashInfer pin mismatch')"
 
 CMD ["python"]

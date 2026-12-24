@@ -1,47 +1,37 @@
-"""Static dependency boundary guard for the RL domain layer.
+"""Static dependency boundary guard for configuration and the RL domain layer.
 
-Scans the domain modules under ``titaninfra/rl`` — ``types.py``,
-``config.py`` and the ``algorithms``, ``datasets``, ``environments``,
-``rubrics`` and ``gym`` packages — with the ``ast`` module and
-rejects imports of inference/training backends that domain code must not
-depend on. Backend adapters under ``titaninfra/rl/backends`` live outside the
-domain layer and are not scanned. This test runs no external tools and prints
-no external output.
+Scan all configuration modules and the RL domain sources, including imports
+inside functions. Runtime adapters under ``titaninfra/rl/backends`` are excluded.
 """
 
 import ast
 from pathlib import Path
 
-import pytest
-
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-_RL_PACKAGE = _REPO_ROOT / "titaninfra" / "rl"
+_PACKAGE = _REPO_ROOT / "titaninfra"
+_RL_PACKAGE = _PACKAGE / "rl"
 # Domain-layer allowlist shared by every boundary test in this module.
 _DOMAIN_PATHS = (
-    "types.py",
-    "config.py",
-    "algorithms",
-    "datasets",
-    "environments",
-    "rubrics",
-    "gym",
+    _PACKAGE / "config",
+    _RL_PACKAGE / "types.py",
+    _RL_PACKAGE / "algorithms",
+    _RL_PACKAGE / "datasets",
+    _RL_PACKAGE / "environments",
+    _RL_PACKAGE / "rubrics",
+    _RL_PACKAGE / "gym",
 )
 _BANNED_ROOT_MODULES = frozenset({"monarch", "torchstore", "verl", "vllm", "torch"})
 
 
 def _iter_domain_sources():
-    if not _RL_PACKAGE.is_dir():
-        pytest.skip(f"RL domain package not present: {_RL_PACKAGE}")
-    sources = []
-    for relative in _DOMAIN_PATHS:
-        path = _RL_PACKAGE / relative
+    for path in _DOMAIN_PATHS:
         if path.is_file():
-            sources.append(path)
-        elif path.is_dir():
-            sources.extend(sorted(path.rglob("*.py")))
-    if not sources:
-        pytest.skip(f"No RL domain sources found under {_RL_PACKAGE}")
-    return sources
+            yield path
+            continue
+        assert path.is_dir(), f"Missing dependency scan target: {path}"
+        sources = sorted(path.rglob("*.py"))
+        assert sources, f"No Python sources under {path}"
+        yield from sources
 
 
 def _banned_imports(tree):

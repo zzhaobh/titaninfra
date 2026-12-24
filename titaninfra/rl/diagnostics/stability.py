@@ -22,7 +22,7 @@ import math
 from collections.abc import Sequence
 from typing import Any
 
-from titaninfra.rl.config import StabilityConfig
+from titaninfra.config import StabilityConfig
 from titaninfra.rl.scheduling.controller import StepResult, SyncController
 from titaninfra.rl.types import RolloutGroup
 

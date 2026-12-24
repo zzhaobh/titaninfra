@@ -62,17 +62,17 @@ import pytest
 import torch
 
 from tests.conftest import make_test_model_config, make_test_train_config
-from titaninfra.rl import (
+from titaninfra.config import (
+    DisjointGPUConfig,
     ExpertReplayConfig,
     FunctionEnvConfig,
     FunctionRubricConfig,
     GRPOConfig,
-    MonarchConfig,
     RLConfig,
+    RLGeneratorConfig,
     RolloutConfig,
     StabilityConfig,
     SyncConfig,
-    VLLMConfig,
     VLLMWeightConfig,
 )
 from titaninfra.rl.expert_replay import decode_routed_experts
@@ -100,7 +100,7 @@ _EXPECTED_LAYERS = (1, 2, 3)
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
-_DATASET_PATH = "titaninfra.rl.datasets.arithmetic:ArithmeticDataset.Config"
+_DATASET_PATH = "titaninfra.config:ArithmeticDatasetConfig"
 _ROLLOUT_FN_PATH = "examples.rl.math_env:rollout"
 _REWARD_FN_PATH = "examples.rl.math_env:reward"
 
@@ -171,6 +171,101 @@ def test_old_policy_replay_scope(case):
         assert scores[0][0].shape == (4,)
     assert current_replay_state() is None
     assert engine.loss_fn.loss_fn is original
+
+
+@pytest.mark.parametrize("real", [0, 2, 4])
+def test_tis_old_policy_honors_route_monitoring(monkeypatch, real):
+    pytest.importorskip("torchtitan")
+    from contextlib import nullcontext
+
+    from torchtitan.components.loss import ChunkedLossWrapper
+
+    from tests.rl.test_expert_replay_router import _build_replay_pair
+    from titaninfra.rl.services import old_policy
+
+    native, replay, _ = _build_replay_pair()
+    slot = replay.replay_layer_index
+    packed = torch.full((4, slot + 1, replay.top_k), -1, dtype=torch.int16)
+    packed[:real, slot] = torch.arange(replay.top_k).flip(0)
+    padding = torch.tensor([False, True, False, False])
+    scores = torch.arange(replay.num_experts, dtype=torch.float32).repeat(4, 1)
+    expected = native._select_experts(scores, padding_mask_T=padding)
+    recorded = (torch.arange(4) < real) & ~padding
+    expected[recorded] = packed[recorded, slot].long()
+
+    def model(x):
+        state = current_replay_state()
+        chosen = replay._select_experts(scores, padding_mask_T=padding)
+        assert torch.equal(chosen, expected)
+        if engine.compare_native_routes:
+            assert state.native_route_rows == int(recorded.sum())
+        else:
+            assert state._native_route_stats is None
+        return x + chosen[:, :3].float() / replay.num_experts
+
+    class Engine(old_policy.OldPolicyMixin):
+        device = "cpu"
+        parallelism_context = SimpleNamespace(activate_spmd=nullcontext)
+        model_parts = [model]
+        ntokens_seen = 0
+        _forward_backward_num_flops = 0
+        _expert_replay_expected_layers = (slot,)
+
+        def _preprocess_microbatch_groups(self, groups, *, global_routing_token_counts):
+            kwargs = {"routed_experts": RoutedExpertsReplayInput(packed)}
+            return [(torch.ones(4, 3), torch.arange(4), kwargs, {})]
+
+    engine = Engine()
+    engine.loss_fn = ChunkedLossWrapper(ChunkedLossWrapper.Config(num_chunks=2))
+    engine.loss_fn.set_lm_head(torch.nn.Linear(3, 5))
+    original = engine.loss_fn.loss_fn
+    mask = torch.tensor([False, False, True, False])
+    mb = SimpleNamespace(loss_mask=mask.clone())
+
+    def score(compare):
+        engine.compare_native_routes = compare
+        return engine.forward_old_logprobs(microbatch_groups=[[mb]], global_routing_token_counts=torch.tensor([4]))[0][0]
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("optional TIS native route comparison ran")
+
+    audited = score(True)
+    monkeypatch.setattr(ReplayState, "note_native_route_rows", unexpected)
+    assert torch.equal(score(False), audited)
+    assert torch.equal(mb.loss_mask, mask)
+
+    def nonfinite(logits, labels, **kwargs):
+        values = torch.zeros_like(labels, dtype=torch.float32)
+        values[labels == 0] = torch.nan  # Even a masked-out position must be finite.
+        return values
+
+    monkeypatch.setattr(old_policy, "compute_logprobs", nonfinite)
+    with pytest.raises(old_policy.TrainerStateError, match="finite fp32"):
+        score(False)
+    assert current_replay_state() is None
+    assert engine.loss_fn.loss_fn is original
+
+
+def test_standalone_replay_preserves_audit_default_and_rejects_conflicting_requests():
+    from titaninfra.rl.expert_replay.engine import _ReplayStepAccumulator, replay_microbatch
+
+    inputs = torch.ones(4, 3)
+    routes = RoutedExpertsReplayInput(_routes(4))
+    kwargs = {"routed_experts": routes}
+    counts = _ReplayStepAccumulator(compare_native_routes=False)
+    with pytest.raises(ValueError, match="accumulator owns"), replay_microbatch(
+        inputs, kwargs, (1,), counts, compare_native_routes=True
+    ):
+        pass
+    with pytest.raises(TypeError, match="must be a bool"), replay_microbatch(
+        inputs, kwargs, (1,), compare_native_routes=1
+    ):
+        pass
+    assert kwargs["routed_experts"] is routes
+    with replay_microbatch(inputs, kwargs, (1,)):
+        state = current_replay_state()
+        assert state.compare_native_routes is True
+        state.mark_consumed(1)
 
 
 class _RecordingReplayInput(RoutedExpertsReplayInput):
@@ -710,13 +805,13 @@ def _config(**overrides) -> RLConfig:
             logprobs_mode="processed_logprobs",
             seed=42,
         ),
-        resources=MonarchConfig(
+        resources=DisjointGPUConfig(
             trainer_gpus=2,
             generator_gpus=1,
             rollout_workers=1,
             max_concurrent_rollouts=8,
         ),
-        generator=VLLMConfig(
+        generator=RLGeneratorConfig(
             base_url="http://127.0.0.1:18090",
             stop_token_ids=(163586,),
             policy_version=0,
@@ -734,7 +829,7 @@ def _config(**overrides) -> RLConfig:
 def _replay_config(ckpt_root: str, **overrides) -> RLConfig:
     return _config(
         algorithm=_algorithm(expert_replay=ExpertReplayConfig(enabled=True)),
-        generator=VLLMConfig(
+        generator=RLGeneratorConfig(
             base_url="http://127.0.0.1:18090",
             stop_token_ids=(163586,),
             policy_version=0,
@@ -875,8 +970,7 @@ class _ServiceFakeEngine:
         return snapshot
 
     def initialize(self, *, hf_assets_path, extra_states=None, create_seed_checkpoint=False):
-        for stateful in (extra_states or {}).values():
-            stateful.loaded = None
+        self.extra_states = dict(extra_states or {})
 
     def load_checkpoint(self):
         pass
@@ -890,6 +984,17 @@ class _ServiceFakeEngine:
 
     def close(self):
         pass
+
+
+def test_replay_engine_registration_preserves_checkpoint_participants():
+    engine = _ServiceFakeEngine()
+    recorded = {"policy_version": 1, "data_cursor": 2}
+    resume = SimpleNamespace(loaded=recorded)
+    other = object()
+    engine.initialize(hf_assets_path="unused", extra_states={"resume": resume, "other": other})
+    assert engine.extra_states["resume"] is resume
+    assert resume.loaded is recorded
+    assert engine.extra_states["other"] is other
 
 
 def _run(coro):

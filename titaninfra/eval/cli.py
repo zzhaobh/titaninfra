@@ -4,7 +4,9 @@ from pathlib import Path
 
 import click
 
-from .offline import EvalConfig, run_eval
+import titaninfra.config as _config
+
+from .offline import run_eval
 from .reporting import compare_summaries
 from .tasks import DEFAULT_SCORERS
 
@@ -47,7 +49,7 @@ def main():
 def run(**kwargs):
     """Score one HF or DCP checkpoint. Use a new or empty output directory."""
     try:
-        summary = run_eval(EvalConfig(**kwargs))
+        summary = run_eval(_config.EvalConfig(**kwargs))
     except (ValueError, ImportError, OSError, RuntimeError, KeyError) as exc:
         raise click.ClickException(str(exc)) from exc
     click.echo(f"Accuracy: {summary['metrics']['accuracy']:.2%}")

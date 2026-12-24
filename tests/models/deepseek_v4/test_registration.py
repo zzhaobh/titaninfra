@@ -2,20 +2,19 @@
 
 The registration assertions need torchtitan (triton, absent on this Mac) since
 importing the family triggers model-module imports; they SKIP locally and run on
-the GPU node. The MoE-balance assertion is pure-Python (declared in
-``models/__init__.py`` independent of torchtitan) and runs anywhere.
+the GPU node. The balance defaults in ``config/_moe_balance.py`` can be
+checked without importing TorchTitan.
 """
 
 import pytest
 
 
 def test_moe_balance_declared():
-    # MoE balance is declared in models/__init__.py without importing torchtitan.
     from titaninfra.models.moe_balance import get_moe_balance
 
     spec = get_moe_balance("deepseek_v4")
     assert spec.bias_gamma == 1e-3
-    assert spec.aux_coeff == 1e-4
+    assert spec.aux_coeff == 0.0
     assert spec.aux_scope == "sequence"
 
 

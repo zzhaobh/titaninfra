@@ -1,11 +1,12 @@
 """Deterministic reward and data tests for the arithmetic dataset."""
 
-from titaninfra.rl.datasets.arithmetic import ArithmeticDataset, gsm8k_sample
+from titaninfra.config import ArithmeticDatasetConfig
+from titaninfra.rl.datasets.arithmetic import gsm8k_sample
 from titaninfra.rl.types import Sample
 
 
 def test_arithmetic_is_reproducible_and_exact():
-    cfg = ArithmeticDataset.Config(seed=7, num_samples=16, max_value=20, num_steps=2)
+    cfg = ArithmeticDatasetConfig(seed=7, num_samples=16, max_value=20, num_steps=2)
     a = list(cfg.build())
     b = list(cfg.build())
     assert a == b
@@ -14,13 +15,13 @@ def test_arithmetic_is_reproducible_and_exact():
 
 
 def test_arithmetic_seed_changes_dataset():
-    a = list(ArithmeticDataset.Config(seed=1, num_samples=8, max_value=10, num_steps=2).build())
-    b = list(ArithmeticDataset.Config(seed=2, num_samples=8, max_value=10, num_steps=2).build())
+    a = list(ArithmeticDatasetConfig(seed=1, num_samples=8, max_value=10, num_steps=2).build())
+    b = list(ArithmeticDatasetConfig(seed=2, num_samples=8, max_value=10, num_steps=2).build())
     assert a != b
 
 
 def test_arithmetic_uses_parenthesized_integer_expressions():
-    cfg = ArithmeticDataset.Config(seed=3, num_samples=32, max_value=30, num_steps=2)
+    cfg = ArithmeticDatasetConfig(seed=3, num_samples=32, max_value=30, num_steps=2)
     for sample in cfg.build():
         text = sample.messages[0]["content"]
         assert "(" in text and ")" in text
@@ -29,7 +30,7 @@ def test_arithmetic_uses_parenthesized_integer_expressions():
 
 
 def test_arithmetic_large_sample_has_unique_deterministic_prompts():
-    config = ArithmeticDataset.Config(seed=0, num_samples=128, max_value=20, num_steps=2)
+    config = ArithmeticDatasetConfig(seed=0, num_samples=128, max_value=20, num_steps=2)
     first = list(config.build())
     second = list(config.build())
     assert first == second
@@ -40,20 +41,20 @@ def test_arithmetic_fails_loud_when_the_prompt_space_is_exhausted():
     import pytest
 
     with pytest.raises(RuntimeError, match="unique"):
-        list(ArithmeticDataset.Config(seed=0, num_samples=8, max_value=1, num_steps=1).build())
+        list(ArithmeticDatasetConfig(seed=0, num_samples=8, max_value=1, num_steps=1).build())
 
 
 def test_arithmetic_config_rejects_invalid_values():
     import pytest
 
     with pytest.raises(ValueError):
-        ArithmeticDataset.Config(seed=1, num_samples=0, max_value=10, num_steps=2)
+        ArithmeticDatasetConfig(seed=1, num_samples=0, max_value=10, num_steps=2)
     with pytest.raises(ValueError):
-        ArithmeticDataset.Config(seed=1, num_samples=4, max_value=0, num_steps=2)
+        ArithmeticDatasetConfig(seed=1, num_samples=4, max_value=0, num_steps=2)
     with pytest.raises(ValueError):
-        ArithmeticDataset.Config(seed=1, num_samples=4, max_value=10, num_steps=0)
+        ArithmeticDatasetConfig(seed=1, num_samples=4, max_value=10, num_steps=0)
     with pytest.raises(ValueError):
-        ArithmeticDataset.Config(seed=1, num_samples=4, max_value=10, num_steps=2, unknown=True)
+        ArithmeticDatasetConfig(seed=1, num_samples=4, max_value=10, num_steps=2, unknown=True)
 
 
 def test_gsm8k_sample_is_pure_conversion():

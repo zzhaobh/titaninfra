@@ -8,7 +8,7 @@ from typing import Any, NamedTuple
 
 import torch
 
-from titaninfra.config.data import PackStrategy, StreamConfig
+from titaninfra.config import PackStrategy, StreamConfig
 from titaninfra.data.elastic_plan import PackedRow
 from titaninfra.data.grain_documents import Occurrence, process_window
 from titaninfra.data.grain_sources import MAX_WINDOW, IndexedSource

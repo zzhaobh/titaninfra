@@ -4,9 +4,23 @@ import pytest
 from pydantic import ValidationError
 
 from examples.rl.inkling2_mini_grpo import build_config, build_mtp_config, parse_effort
-from tests.rl.test_public_config import _make_config
-from titaninfra.rl import Inkling2MTPConfig, RLConfig
-from titaninfra.rl.config import RolloutConfig
+from tests.rl.public_config_fixtures import _make_config
+from titaninfra.config import Inkling2MTPConfig, RLConfig, RolloutConfig
+
+
+def test_refill_uses_the_same_unfiltered_stream_and_keeps_training_capacity():
+    control = build_config(saturated=True)
+    candidate = build_config(saturated=True, max_candidate_groups=48)
+    assert candidate.environment.dataset.endswith(":openmath_pool")
+    assert candidate.algorithm.num_prompts_per_step == 32
+    assert candidate.train.global_batch_size == 128
+    saved = candidate.model_dump()
+    assert saved["algorithm"].pop("max_candidate_groups") == 48
+    assert saved == control.model_dump()
+    with pytest.raises(ValueError, match="unfiltered"):
+        build_config(max_candidate_groups=6)
+    with pytest.raises(ValidationError, match="max_candidate_groups"):
+        build_config(saturated=True, max_candidate_groups=65)
 
 
 @pytest.mark.parametrize(

@@ -16,14 +16,15 @@ from transformers import AutoTokenizer
 from tests.multimodal.test_inkling2_loop import image
 from tests.rl.vllm_response_support import _config, _FakeTransport, _tokens_response
 from tests.sft.test_inkling2_loop import roundtrip
-from titaninfra import MessageCenter, MessageMaskConfig, StreamConfig
-from titaninfra.config.data import ResolutionPolicy
+from titaninfra import MessageCenter
+from titaninfra.config import MessageMaskConfig, ResolutionPolicy, StreamConfig
 from titaninfra.data.native_documents import _make_messages_doc_iter
 from titaninfra.data.schema import ActionBlock
 from titaninfra.data.sft.dispatch import finish_tokenize_sample, prepare_tokenize_sample, tokenize_sample
 from titaninfra.data.sft.segment import SegKind
 from titaninfra.recipes import ActionRecipe
 from titaninfra.recipes.action.assets import asset_hashes, bind_override, copy_override, read_override
+from titaninfra.recipes.action.portable import encoder_hashes, export_native_encoder
 from titaninfra.recipes.action.protocol import PROTOCOLS
 from titaninfra.recipes.action.vocabulary import prepare_vocab_override
 from titaninfra.rl.backends.vllm.http import HttpResponse
@@ -125,6 +126,36 @@ def test_recipe_rejects_manifest_drift_even_if_the_tokenizer_is_unchanged(mini, 
     manifest.write_text(json.dumps(dict(plan, output=plan["input"])))
     with pytest.raises(ValueError, match="dimensions"):
         read_override(tmp_path)
+
+
+@pytest.mark.parametrize("family", sorted(PROTOCOLS))
+def test_portable_encoder_pins_its_config_dependencies(family, tmp_path):
+    expected = encoder_hashes(family)
+    assert {"config/__init__.py", "config/_base.py", "config/message_mask.py"} <= expected.keys()
+    image_sources = {"config/image_budget.py", "data/budget.py"}
+    assert image_sources.intersection(expected) == (image_sources if family == MINI else set())
+    export_native_encoder(tmp_path, family=family, expected=expected)
+
+    code = """
+import sys
+from pathlib import Path
+sys.modules["titaninfra"] = sys.modules["torchtitan"] = None
+sys.path.insert(0, str(Path.cwd()))
+from encoding.config import MessageMaskConfig
+from encoding.data.sft.loss_policy import masked_messages
+
+mask = MessageMaskConfig(type_overrides={"action": 0.5})
+_, weights = masked_messages([], mask, None)
+assert weights == {"action": 0.5}
+if sys.argv[1] == "inkling2_loop":
+    from encoding.config import ImageBudgetConfig, Inkling2ImageBudgetConfig
+    from encoding.data.native_encoder import image_options
+
+    budget = Inkling2ImageBudgetConfig()
+    assert isinstance(budget, ImageBudgetConfig)
+    assert image_options(sys.argv[1], budget, 4096) == (budget, 4096)
+"""
+    subprocess.run([sys.executable, "-I", "-B", "-c", code, family], cwd=tmp_path, check=True, timeout=30)
 
 
 def test_safetensors_bundle_is_standalone(mini, tmp_path):

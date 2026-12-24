@@ -4,10 +4,10 @@ import io
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 
-from pydantic import Field, model_validator
-
+from titaninfra.config import ImageBudgetConfig as _ImageBudgetConfig
+from titaninfra.config import Inkling2ImageBudgetConfig as _Inkling2ImageBudgetConfig
+from titaninfra.data.budget import INKLING_PATCH_SIDE as _PATCH_SIDE
 from titaninfra.data.multimodal.image_budget import (
-    ImageBudgetConfig,
     ImageBudgetPlan,
     ImageTokenMeasurement,
     plan_image_budget,
@@ -18,10 +18,8 @@ from titaninfra.data.multimodal.image_budget import (
 from titaninfra.data.multimodal.image_processor import estimate_image_tokens
 from titaninfra.data.schema import InvalidSampleError
 
-_PATCH_SIDE = 40
-
 __all__ = [
-    "ImageBudgetExceeded", "Inkling2ImageBudgetConfig", "apply_inkling2_image_budget",
+    "ImageBudgetExceeded", "apply_inkling2_image_budget",
     "budget_image_bytes", "plan_inkling2_image_budget",
 ]
 
@@ -35,23 +33,8 @@ def _measure(width: int, height: int) -> ImageTokenMeasurement:
     return ImageTokenMeasurement(estimate_image_tokens(width, height, family="inkling2_loop"), grid)
 
 
-class Inkling2ImageBudgetConfig(ImageBudgetConfig):
-    """Mini image bounds from the model card and configurable token limits."""
-
-    min_side: int = Field(40, ge=40, le=4096, description="Smallest resized side in pixels, 40 to 4096.")
-    max_side: int = Field(4096, ge=40, le=4096, description="Largest resized side in pixels, min_side to 4096.")
-    max_tokens_per_image: int = Field(1024, ge=1, description="Positive limit on padded 40-pixel cells per image.")
-    max_tokens_total: int = Field(2048, ge=1, description="Positive cell limit across all views in one sequence.")
-
-    @model_validator(mode="after")
-    def _validate_minimum_grid(self):
-        if _measure(self.min_side, self.min_side).visual_tokens > min(self.max_tokens_per_image, self.max_tokens_total):
-            raise ValueError("visual token limits cannot fit even one minimum-sized image")
-        return self
-
-
 def plan_inkling2_image_budget(
-    sizes: Sequence[tuple[int, int]], config: Inkling2ImageBudgetConfig, *, available_prompt_tokens: int
+    sizes: Sequence[tuple[int, int]], config: _Inkling2ImageBudgetConfig, *, available_prompt_tokens: int
 ) -> ImageBudgetPlan:
     """Plan Mini's 40-pixel grid; the patchifier handles padding and alpha composition."""
     return plan_image_budget(sizes, config, available_prompt_tokens=available_prompt_tokens, measure=_measure)
@@ -59,7 +42,7 @@ def plan_inkling2_image_budget(
 
 def budget_image_bytes(
     raw_images: list[bytes],
-    config: ImageBudgetConfig,
+    config: _ImageBudgetConfig,
     *,
     token_limit: int,
     measure_tokens: Callable[[list], int],
@@ -72,7 +55,7 @@ def budget_image_bytes(
     """
     if type(token_limit) is not int or token_limit < 1:
         raise ValueError("expected a positive integer token_limit after reserving the response")
-    policy = Inkling2ImageBudgetConfig.model_validate(config.model_dump())
+    policy = _Inkling2ImageBudgetConfig.model_validate(config.model_dump())
     if not raw_images:
         return [], None
     import torch

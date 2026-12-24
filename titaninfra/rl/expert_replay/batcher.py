@@ -33,8 +33,8 @@ from torchtitan.rl.trainer.batcher import (
 from torchtitan.rl.trainer.training_sample_builder import TrainingSample
 from torchtitan.tools.utils import round_up
 
+from titaninfra.config import ExpertReplayConfig
 from titaninfra.rl.diagnostics.response_origin import PackedResponseSpan
-from titaninfra.rl.expert_replay import ExpertReplayConfig
 from titaninfra.rl.expert_replay.container import RoutedExpertsReplayInput
 from titaninfra.rl.expert_replay.sample import ExpertReplayTrainingSample
 

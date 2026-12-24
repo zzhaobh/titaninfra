@@ -6,7 +6,7 @@ import pyarrow.parquet as pq
 import pytest
 import torch
 
-from titaninfra.config.data import StreamConfig
+from titaninfra.config import StreamConfig
 from titaninfra.data.elastic_plan import Crossing, FiniteTail, place_rows
 from titaninfra.data.grain_sources import IndexedSource
 
@@ -524,8 +524,8 @@ def test_config_drift(tmp_path, when):
     if when == "next":
         p.ack(step)
     cfg = original if when == "original" else p.streams["a"].config
-    cfg.max_turns = 2
-    with pytest.raises(ValueError, match="drift"):
+    cfg.add_bos_eos = True
+    with pytest.raises(ValueError, match="stream config drift"):
         if when == "ack":
             p.ack(step)
         elif when == "materialize":

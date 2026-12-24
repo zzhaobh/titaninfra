@@ -321,24 +321,31 @@ _VERL_GUARD_LINE = re.compile(
 
 
 def test_native_rl_without_legacy_rl_api() -> None:
-    """Native RL has a dedicated public API; the legacy engine stays absent."""
-    for module in (REPO_ROOT / "titaninfra" / "__init__.py", REPO_ROOT / "titaninfra" / "config" / "__init__.py"):
-        exports = _literal_all_assignment(module)
-        assert "RLConfig" not in exports
-        assert "RLDataConfig" not in exports
+    """Training and RL share one configuration API and retain separate runtime entry points."""
+    source = REPO_ROOT / "titaninfra"
+    root = set(_literal_all_assignment(source / "__init__.py"))
+    config = set(_literal_all_assignment(source / "config" / "__init__.py"))
+    rl = set(_literal_all_assignment(source / "rl" / "__init__.py"))
+    assert {"Trainer", "TrainResult"} <= root
+    assert {"RLTrainer", "RLResult"} <= rl
+    assert not (root | rl) & config
+    assert "RLDataConfig" not in root | rl | config
+    assert "DiagnosticsConfig" not in root | rl | config
+    assert {
+        "ModelConfig", "TrainConfig", "StreamConfig", "RLConfig", "GRPOConfig", "PPOConfig",
+        "AdamWConfig", "DistMuonConfig", "MuonAdamWConfig", "ConstantSchedulerConfig",
+        "CosineSchedulerConfig", "LinearSchedulerConfig", "SqrtSchedulerConfig",
+        "PipelinedConfig", "MessageEnvironmentConfig", "ActorEnvironmentConfig",
+        "IFEnvironmentConfig", "RLGymConfig", "RLGymEnvironmentConfig",
+        "CompositeRubricConfig", "GroupTermConfig", "RewardTermConfig",
+        "LoggingConfig", "MetricsConfig", "PeriodicDiagnosticsConfig", "ProfilingConfig",
+        "RLDiagnosticsConfig", "TensorBoardConfig", "CheckpointSchedule",
+    } <= config
     for relative in (
         "titaninfra/engine/rl.py",
         "titaninfra/data/sft/rl_assembler.py",
     ):
         assert not (REPO_ROOT / relative).exists(), relative
-
-    rl_exports = set(_literal_all_assignment(REPO_ROOT / "titaninfra" / "rl" / "__init__.py"))
-    assert {
-        "RLConfig", "RLTrainer", "RLResult", "GRPOConfig", "PPOConfig",
-        "PipelinedConfig", "MessageEnvironmentConfig", "ActorEnvironmentConfig",
-        "IFEnvironmentConfig", "RLGymConfig", "RLGymEnvironmentConfig",
-        "CompositeRubricConfig", "GroupTermConfig", "RewardTermConfig",
-    } <= rl_exports
 
     findings = []
     for relative in _public_view_files():
@@ -447,6 +454,27 @@ def test_standard_docker_runtime() -> None:
     assert "mosaicml/streaming.git" not in text
     assert "python -m pip wheel --no-deps -w /opt/wheels ." not in text
     assert "check_grain_runtime()" in text and "0.5.0+titaninfra.grain019" in text
+    assert "ARG VLLM_VERSION=0.35.0" in text
+    # The source build must advertise the same Python dependency that the
+    # final layer checks alongside the precompiled kernels.
+    build, final = text.rsplit("\nRUN ", 1)
+    assert 'VLLM_VERSION_OVERRIDE="${VLLM_VERSION}+titaninfra.cu132.fi078"' in build
+    assert 'VLLM_PRECOMPILED_WHEEL_COMMIT="$vllm_commit"' in build
+    assert "vllm.__version__ == version('vllm')" in build
+    assert "VLLM_USE_PRECOMPILED_RUST=1" in build
+    assert "VLLM_USE_PRECOMPILED=1" not in build
+    assert build.index("flashinfer-python==0.7.8/") < build.index("python tools/use_existing_torch.py")
+    assert (
+        "flashinfer_python-0.7.8-py3-none-any.whl#sha256="
+        "6892a80a909c4a3b6f9b20ca60e7d748477f79432873c78d8383ae3eace8923b" in build
+    )
+    assert "flashinfer-python==0.7.8" in final
+    assert (
+        "flashinfer_cubin-0.7.8-py3-none-any.whl#sha256="
+        "fafb513bf4f891ebfcafd66fda374cdd4c5ea329a9c61f5cffd392ea12ef50c9" in final
+    )
+    assert final.index("flashinfer_cubin-") < final.index("python -m pip check") < final.index("CMD ")
+    assert "version('flashinfer-cubin')" in final and "requires('vllm')" in final
     dockerfiles = [
         relative
         for relative in _public_view_files()
@@ -495,7 +523,7 @@ def test_bsd_license_metadata() -> None:
 def _public_markdown_files() -> list[Path]:
     view = set(_public_view_files())
     candidates = list(REPO_ROOT.glob("*.md"))
-    for subtree in ("docs", "recipes"):
+    for subtree in ("docs", "recipes", "examples", "scripts", "titaninfra"):
         candidates.extend((REPO_ROOT / subtree).rglob("*.md"))
     return sorted(path for path in candidates if str(path.relative_to(REPO_ROOT)) in view)
 
@@ -517,38 +545,54 @@ def test_bilingual_doc_pairs_exist() -> None:
     assert (REPO_ROOT / "README.zh-CN.md").is_file()
 
 
+def _config_guide_names(source: Path) -> tuple[set[str], set[str]]:
+    """Collect exported settings and inherited fields, including those on private base classes."""
+    public = set(_literal_all_assignment(source / "__init__.py"))
+    rl_modules = {
+        "agent", "datasets", "environment", "expert_replay", "gpu", "gym", "llm_judge", "repetition", "rl", "task_pair", "vllm"
+    }
+    classes = {}
+    rl = set()
+    for path in source.glob("*.py"):
+        if path.stem.startswith("_"):
+            continue
+        for cls in ast.parse(path.read_text(encoding="utf-8")).body:
+            if isinstance(cls, ast.ClassDef):
+                classes[cls.name] = cls
+                if path.stem in rl_modules:
+                    rl.add(cls.name)
+
+    def fields(names):
+        required = set(names)
+        pending = list(names)
+        seen = set()
+        while pending:
+            name = pending.pop()
+            if name in seen or name not in classes:
+                continue
+            seen.add(name)
+            cls = classes[name]
+            pending.extend(base.id for base in cls.bases if isinstance(base, ast.Name))
+            required.update(
+                node.target.id for node in cls.body
+                if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
+                and not node.target.id.startswith("_") and "ClassVar" not in ast.unparse(node.annotation)
+            )
+        return required
+
+    shared = {"RLDiagnosticsConfig", "RolloutParityConfig", "MetricQueueConfig", "ResourceMonitorConfig"}
+    return fields(public - rl), fields(public & (rl | shared))
+
+
 def test_bilingual_api_coverage() -> None:
     """Catch missing public names in the API guides without importing training dependencies."""
     source = REPO_ROOT / "titaninfra"
-    train_modules = [
-        *sorted((source / "config").glob("*.py")),
-        source / "data/multimodal/image_budget.py",
-        source / "monitoring/config.py",
-    ]
-    rl_modules = [
-        source / name for name in (
-            "rl/config.py", "rl/gym/config.py", "rl/backends/vllm/config.py",
-            "rl/environments/function.py", "rl/expert_replay/__init__.py", "config/diagnostics.py",
-        )
-    ]
-    for package, modules, guides in (
-        (source, train_modules, ("api", "public-api", "config", "training-settings")),
-        (source / "rl", rl_modules, ("rl", "rl-settings")),
+    train, rl = _config_guide_names(source / "config")
+    for package, required, guides in (
+        (source, train, ("api", "public-api", "config", "training-settings")),
+        (source / "rl", rl, ("rl", "rl-settings")),
     ):
-        required = set(_literal_all_assignment(package / "__init__.py"))
-        for module in modules:
-            for cls in ast.parse(module.read_text(encoding="utf-8")).body:
-                if not isinstance(cls, ast.ClassDef) or not cls.name.endswith(("Config", "Policy", "Schedule")):
-                    continue
-                if package != source and cls.name not in required and cls.name != "_OnPolicyGroupConfig":
-                    continue
-                if not cls.name.startswith("_"):
-                    required.add(cls.name)
-                required.update(
-                    node.target.id for node in cls.body
-                    if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
-                    and not node.target.id.startswith("_") and "ClassVar" not in ast.unparse(node.annotation)
-                )
+        required.update(_literal_all_assignment(package / "__init__.py"))
         for language in ("en", "zh-CN"):
             root = REPO_ROOT / "docs" / language
             text = "\n".join((root / f"{page}.md").read_text(encoding="utf-8") for page in guides)
@@ -567,23 +611,28 @@ def _heading_slug(heading: str) -> str:
 def test_markdown_links_resolve() -> None:
     """Local documentation links and their optional heading anchors resolve."""
     broken = []
+    anchors: dict[Path, set[str]] = {}
     for document in _public_markdown_files():
         for link in _markdown_links(document):
             clean = link.strip()
             target, _, anchor = clean.partition("#")
             target = target.split(" ", 1)[0]
-            if not target or target.startswith(("http://", "https://", "mailto:")):
+            if target.startswith(("http://", "https://", "mailto:")):
                 continue
-            resolved = (document.parent / target).resolve()
+            resolved = (document.parent / target).resolve() if target else document
             if not resolved.exists():
                 broken.append(f"{document.relative_to(REPO_ROOT)} -> {link}")
                 continue
             if anchor and resolved.suffix == ".md":
-                headings = {
-                    _heading_slug(match.group(1))
-                    for match in re.finditer(r"^#{1,6}\s+(.+?)\s*$", resolved.read_text(encoding="utf-8"), re.MULTILINE)
-                }
-                if anchor not in headings:
+                if resolved not in anchors:
+                    text = resolved.read_text(encoding="utf-8")
+                    # The bilingual API guides also provide stable, language-independent fragment IDs.
+                    anchors[resolved] = {
+                        _heading_slug(match.group(1))
+                        for match in re.finditer(r"^#{1,6}\s+(.+?)\s*$", text, re.MULTILINE)
+                    }
+                    anchors[resolved].update(re.findall(r"""<a\s+(?:id|name)=["']([^"']+)["']""", text))
+                if anchor not in anchors[resolved]:
                     broken.append(f"{document.relative_to(REPO_ROOT)} -> missing anchor {link}")
     assert not broken, "broken local Markdown links:\n" + "\n".join(broken)
 
@@ -641,6 +690,25 @@ def test_readme_release_focus() -> None:
             code = (REPO_ROOT / script).read_text(encoding="utf-8").rstrip()
             assert f"```python\n{code}\n```" in text
             assert 'name="kimi_k2_7/Kimi-VL-A3B"' in code
+            train_calls = [
+                node for node in ast.walk(ast.parse(code))
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "TrainConfig"
+            ]
+            assert len(train_calls) == 1, script
+            settings = {item.arg: item.value for item in train_calls[0].keywords}
+            assert "data_backend" not in settings, script
+            assert not {"optimizer_name", "lr", "warmup_steps", "lr_decay_type"} & settings.keys(), script
+            for key, expected in (("optimizer", "AdamWConfig"), ("scheduler", "CosineSchedulerConfig")):
+                call = settings[key]
+                assert isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == expected, script
+            if stage in {"grpo", "ppo"}:
+                assert "data_loading" not in settings, script
+            else:
+                assert ast.literal_eval(settings["data_loading"]) == "full_preload", script
+        for source in (relative, data_guide):
+            page = (REPO_ROOT / source).read_text(encoding="utf-8")
+            for option in ("data_loading", "streaming", "full_preload", "num_workers", "environment.dataset"):
+                assert option in page, f"{source} lacks {option}"
         for topic in ("proportion", "repeat", "choose", "pack", "RecordV1", "layer_lr_overrides", "param_dtype"):
             assert topic in text, f"{relative} lacks {topic}"
         if relative == "README.md":

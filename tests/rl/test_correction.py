@@ -109,6 +109,20 @@ def test_closed_bounds_and_fp64_sum():
     assert kept.tolist() == [True, True, False, False, False]
 
 
+def test_sequence_mask_without_scalar_reads(monkeypatch):
+    def unexpected(*args):
+        raise AssertionError("sequence diagnostics read a scalar")
+
+    gaps = torch.tensor([1.0, 0.25, 3.0]).log()
+    mask = torch.ones_like(gaps, dtype=torch.bool)
+    ids = torch.tensor([0, 1, 2])
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.Tensor, "item", unexpected)
+        kept, stats = compute_geometric_sequence_mask(gaps, torch.zeros_like(gaps), mask, ids, collect_metrics=False)
+    assert kept.tolist() == [True, False, False]
+    assert stats == {}
+
+
 def test_empty_sequences():
     data = torch.zeros(2)
     kept, stats = compute_geometric_sequence_mask(data, data, data.bool(), torch.arange(2))

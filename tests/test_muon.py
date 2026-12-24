@@ -317,60 +317,59 @@ class TestTrainConfigMuon:
         """MuonAdamW config fields are accepted."""
 
         cfg = make_test_train_config(
-            optimizer_name="MuonAdamW",
-            muon_lr=0.02,
-            muon_momentum=0.95,
-            muon_ns_steps=5,
+            optimizer={"name": "MuonAdamW", "muon_lr": 0.02, "muon_momentum": 0.95, "muon_ns_steps": 5},
         )
-        assert cfg.optimizer_name == "MuonAdamW"
-        assert cfg.muon_lr == 0.02
-        assert cfg.muon_momentum == 0.95
+        assert cfg.optimizer.name == "MuonAdamW"
+        assert cfg.optimizer.muon_lr == 0.02
+        assert cfg.optimizer.muon_momentum == 0.95
 
     def test_muon_config_defaults(self):
         """Muon fields have sensible defaults."""
 
-        cfg = make_test_train_config(optimizer_name="MuonAdamW")
-        assert cfg.muon_lr == 0.02
-        assert cfg.muon_momentum == 0.95
-        assert cfg.muon_nesterov is True
-        assert cfg.muon_ns_steps == 5
-        assert cfg.muon_weight_decay == 0.0
-        assert cfg.muon_min_ndim_size == 4096
+        cfg = make_test_train_config(optimizer={"name": "MuonAdamW"})
+        assert cfg.optimizer.muon_lr == 0.02
+        assert cfg.optimizer.muon_momentum == 0.95
+        assert cfg.optimizer.muon_nesterov is True
+        assert cfg.optimizer.muon_ns_steps == 5
+        assert cfg.optimizer.muon_weight_decay == 0.0
+        assert cfg.optimizer.muon_min_ndim_size == 4096
 
     def test_adamw_still_works(self):
         """Original AdamW config path is not broken."""
 
-        cfg = make_test_train_config(optimizer_name="AdamW", lr=1e-4)
-        assert cfg.optimizer_name == "AdamW"
-        assert cfg.lr == 1e-4
+        cfg = make_test_train_config(optimizer={"name": "AdamW", "lr": 1e-4})
+        assert cfg.optimizer.name == "AdamW"
+        assert cfg.optimizer.lr == 1e-4
 
     def test_invalid_muon_momentum_rejected(self):
         """muon_momentum >= 1 rejected by Pydantic."""
 
         with pytest.raises(ValidationError):
-            make_test_train_config(optimizer_name="MuonAdamW", muon_momentum=1.0)
+            make_test_train_config(optimizer={"name": "MuonAdamW", "muon_momentum": 1.0})
 
     def test_invalid_muon_ns_steps_rejected(self):
         """muon_ns_steps < 1 rejected by Pydantic."""
 
         with pytest.raises(ValidationError):
-            make_test_train_config(optimizer_name="MuonAdamW", muon_ns_steps=0)
+            make_test_train_config(optimizer={"name": "MuonAdamW", "muon_ns_steps": 0})
 
     def test_invalid_muon_ns_steps_too_high(self):
         """muon_ns_steps > 20 rejected by Pydantic."""
 
         with pytest.raises(ValidationError):
-            make_test_train_config(optimizer_name="MuonAdamW", muon_ns_steps=21)
+            make_test_train_config(optimizer={"name": "MuonAdamW", "muon_ns_steps": 21})
 
     def test_muon_gather_mode_default_false(self):
 
-        cfg = make_test_train_config(steps=10)
-        assert cfg.muon_gather_mode is False
+        assert "muon_gather_mode" not in make_test_train_config(steps=10).optimizer.model_dump()
+        cfg = make_test_train_config(steps=10, optimizer={"name": "MuonAdamW"})
+        assert cfg.optimizer.muon_gather_mode is False
 
     def test_muon_gather_mode_settable(self):
-
-        cfg = make_test_train_config(steps=10, muon_gather_mode=True)
-        assert cfg.muon_gather_mode is True
+        with pytest.raises(ValidationError, match="muon_gather_mode"):
+            make_test_train_config(optimizer={"name": "AdamW", "muon_gather_mode": True})
+        cfg = make_test_train_config(steps=10, optimizer={"name": "MuonAdamW", "muon_gather_mode": True})
+        assert cfg.optimizer.muon_gather_mode is True
 
 
 class TestNewtonSchulzIterAdditional:
@@ -644,12 +643,12 @@ class TestBuildOptimizerConfig:
         pytest.importorskip("torchtitan")
 
     def test_adamw_returns_optimizers_container_config(self):
-        """optimizer_name='AdamW' returns standard OptimizersContainer.Config."""
+        """optimizer.name='AdamW' returns standard OptimizersContainer.Config."""
         from torchtitan.components.optim import OptimizersContainer
 
         from titaninfra.engine._pretrain_helpers import _build_optimizer_config
 
-        cfg = make_test_train_config(optimizer_name="AdamW", lr=1e-4)
+        cfg = make_test_train_config(optimizer={"name": "AdamW", "lr": 1e-4})
         result = _build_optimizer_config(cfg, param_groups=[])
 
         assert isinstance(result, OptimizersContainer.Config)
@@ -658,11 +657,11 @@ class TestBuildOptimizerConfig:
         assert catch_all.lr == 1e-4
 
     def test_muonadamw_returns_mixed_container_config(self):
-        """optimizer_name='MuonAdamW' returns MixedOptimizersContainer.Config."""
+        """optimizer.name='MuonAdamW' returns MixedOptimizersContainer.Config."""
         from titaninfra.engine._pretrain_helpers import _build_optimizer_config
         from titaninfra.optimizers.mixed_optimizer import MixedOptimizersContainer
 
-        cfg = make_test_train_config(optimizer_name="MuonAdamW", lr=1e-4, muon_lr=0.03)
+        cfg = make_test_train_config(optimizer={"name": "MuonAdamW", "lr": 1e-4, "muon_lr": 0.03})
         result = _build_optimizer_config(cfg, param_groups=[])
 
         assert isinstance(result, MixedOptimizersContainer.Config)
@@ -675,18 +674,20 @@ class TestBuildOptimizerConfig:
         from titaninfra.engine._pretrain_helpers import _build_optimizer_config
 
         cfg = make_test_train_config(
-            optimizer_name="MuonAdamW",
-            lr=2e-4,
-            beta1=0.85,
-            beta2=0.99,
-            eps=1e-6,
-            weight_decay=0.05,
-            muon_lr=0.01,
-            muon_momentum=0.9,
-            muon_nesterov=False,
-            muon_ns_steps=7,
-            muon_weight_decay=0.01,
-            muon_min_ndim_size=8192,
+            optimizer={
+                "name": "MuonAdamW",
+                "lr": 2e-4,
+                "beta1": 0.85,
+                "beta2": 0.99,
+                "eps": 1e-6,
+                "weight_decay": 0.05,
+                "muon_lr": 0.01,
+                "muon_momentum": 0.9,
+                "muon_nesterov": False,
+                "muon_ns_steps": 7,
+                "muon_weight_decay": 0.01,
+                "muon_min_ndim_size": 8192,
+            },
         )
         result = _build_optimizer_config(cfg, param_groups=[])
 
@@ -705,7 +706,7 @@ class TestBuildOptimizerConfig:
     def test_gather_mode_flows_to_config(self):
         from titaninfra.engine._pretrain_helpers import _build_optimizer_config
 
-        tc = make_test_train_config(steps=10, optimizer_name="MuonAdamW", muon_gather_mode=True)
+        tc = make_test_train_config(steps=10, optimizer={"name": "MuonAdamW", "muon_gather_mode": True})
         cfg = _build_optimizer_config(tc, param_groups=[])
         assert cfg.muon_gather_mode is True
 
@@ -854,10 +855,10 @@ class TestMoonlightScaleFactor:
         assert 0.15 < ratio < 0.25, f"Expected ratio ~0.2, got {ratio}"
 
     def test_config_field_exists(self):
-        """TrainConfig has muon_scale_factor field."""
+        """The Muon optimizer exposes its scale factor."""
 
-        cfg = make_test_train_config(optimizer_name="MuonAdamW", muon_scale_factor=0.2)
-        assert cfg.muon_scale_factor == 0.2
+        cfg = make_test_train_config(optimizer={"name": "MuonAdamW", "muon_scale_factor": 0.2})
+        assert cfg.optimizer.muon_scale_factor == 0.2
 
 
 class TestNesterovAlignment:
@@ -1101,17 +1102,26 @@ class TestQKClip:
 class TestSVEntropyPlugin:
     """Test SVEntropyPlugin for singular value entropy monitoring."""
 
-    @pytest.mark.parametrize("enabled, size", [(False, 64), (True, 8), (True, 64)])
-    def test_router_only_injection(self, enabled, size):
+    @pytest.mark.parametrize(
+        "enabled, size, optimizer, expected",
+        [
+            (False, 64, "AdamW", False),
+            (True, 8, "AdamW", False),
+            (True, 64, "AdamW", True),
+            (True, 8, "MuonAdamW", True),
+        ],
+    )
+    def test_router_only_injection(self, enabled, size, optimizer, expected):
         from types import SimpleNamespace
 
-        from titaninfra.config import DiagnosticsConfig
+        from titaninfra.config import PeriodicDiagnosticsConfig, SVEntropyConfig
         from titaninfra.engine._pretrain_helpers import build_and_inject_data_metrics
 
-        diagnostics = DiagnosticsConfig()
-        if enabled:
-            diagnostics = DiagnosticsConfig(enable_sv_entropy_monitor=True, sv_entropy_interval=2)
-        config = make_test_train_config(diagnostics=diagnostics, log_interval=1, muon_min_ndim_size=4096)
+        diagnostics = PeriodicDiagnosticsConfig(sv_entropy=SVEntropyConfig(enabled=enabled, interval=2))
+        options = {"muon_min_ndim_size": 64} if optimizer == "MuonAdamW" else {}
+        config = make_test_train_config(
+            logging={"diagnostics": diagnostics}, log_interval=1, optimizer={"name": optimizer, **options}
+        )
         model = nn.Module()
         model.gate = nn.Linear(size, size, bias=False)
         nn.init.eye_(model.gate.weight)
@@ -1126,7 +1136,7 @@ class TestSVEntropyPlugin:
         build_and_inject_data_metrics(trainer, config)
         for step in range(1, 7):
             trainer.metrics_processor.log(step, 1.0, 1.0, 0.0)
-            if enabled and size == 64 and step % 2 == 0:
+            if expected and step % 2 == 0:
                 assert logs[step]["sv_entropy/router_layer_0"] == pytest.approx(1.0)
                 assert logs[step]["sv_entropy/router_mean"] == pytest.approx(1.0)
                 assert "sv_entropy/mean" not in logs[step]
@@ -1246,61 +1256,59 @@ class TestTrainConfigNewFields:
     def test_ns_dtype_default(self):
         """Default ns_dtype is 'bf16'."""
 
-        cfg = make_test_train_config(optimizer_name="MuonAdamW")
-        assert cfg.muon_ns_dtype == "bf16"
+        cfg = make_test_train_config(optimizer={"name": "MuonAdamW"})
+        assert cfg.optimizer.muon_ns_dtype == "bf16"
 
     def test_ns_dtype_fp32(self):
         """Can set ns_dtype to 'fp32'."""
 
-        cfg = make_test_train_config(optimizer_name="MuonAdamW", muon_ns_dtype="fp32")
-        assert cfg.muon_ns_dtype == "fp32"
+        cfg = make_test_train_config(optimizer={"name": "MuonAdamW", "muon_ns_dtype": "fp32"})
+        assert cfg.optimizer.muon_ns_dtype == "fp32"
 
     def test_scale_factor_default(self):
         """Default scale_factor is 1.0."""
 
-        cfg = make_test_train_config(optimizer_name="MuonAdamW")
-        assert cfg.muon_scale_factor == 1.0
+        cfg = make_test_train_config(optimizer={"name": "MuonAdamW"})
+        assert cfg.optimizer.muon_scale_factor == 1.0
 
     def test_scale_factor_validation(self):
         """scale_factor must be > 0."""
 
         with pytest.raises(ValidationError):
-            make_test_train_config(optimizer_name="MuonAdamW", muon_scale_factor=0.0)
+            make_test_train_config(optimizer={"name": "MuonAdamW", "muon_scale_factor": 0.0})
         with pytest.raises(ValidationError):
-            make_test_train_config(optimizer_name="MuonAdamW", muon_scale_factor=-1.0)
+            make_test_train_config(optimizer={"name": "MuonAdamW", "muon_scale_factor": -1.0})
 
     def test_qk_clip_tau_default_none(self):
         """Default qk_clip_tau is None (disabled)."""
 
-        cfg = make_test_train_config(optimizer_name="MuonAdamW")
-        assert cfg.muon_qk_clip_tau is None
+        cfg = make_test_train_config(optimizer={"name": "MuonAdamW"})
+        assert cfg.optimizer.muon_qk_clip_tau is None
 
     def test_qk_clip_tau_set(self):
         """Can set qk_clip_tau to positive value."""
 
-        cfg = make_test_train_config(optimizer_name="MuonAdamW", muon_qk_clip_tau=50.0)
-        assert cfg.muon_qk_clip_tau == 50.0
+        cfg = make_test_train_config(optimizer={"name": "MuonAdamW", "muon_qk_clip_tau": 50.0})
+        assert cfg.optimizer.muon_qk_clip_tau == 50.0
 
     def test_sv_entropy_defaults(self):
         """SV entropy fields have correct defaults."""
 
-        cfg = make_test_train_config(optimizer_name="MuonAdamW")
-        assert cfg.enable_sv_entropy_monitor is False
-        assert cfg.sv_entropy_interval == 100
-        assert cfg.sv_entropy_max_layers == 4
+        cfg = make_test_train_config(optimizer={"name": "MuonAdamW"})
+        from titaninfra.config.schedule import resolve_schedule
+
+        sv = resolve_schedule(cfg).diagnostics.sv_entropy
+        assert not sv.enabled and sv.interval == 100 and sv.max_layers == 4
 
     def test_sv_entropy_custom(self):
         """Can customize SV entropy fields."""
 
         cfg = make_test_train_config(
-            optimizer_name="MuonAdamW",
-            enable_sv_entropy_monitor=True,
-            sv_entropy_interval=50,
-            sv_entropy_max_layers=8,
+            optimizer={"name": "MuonAdamW"},
+            logging={"diagnostics": {"sv_entropy": {"enabled": True, "interval": 50, "max_layers": 8}}},
         )
-        assert cfg.enable_sv_entropy_monitor is True
-        assert cfg.sv_entropy_interval == 50
-        assert cfg.sv_entropy_max_layers == 8
+        sv = cfg.logging.diagnostics.sv_entropy
+        assert sv.enabled and sv.interval == 50 and sv.max_layers == 8
 
 
 class TestBuildOptimizerConfigNewFields:
@@ -1314,7 +1322,7 @@ class TestBuildOptimizerConfigNewFields:
         """muon_ns_dtype is forwarded to MixedOptimizersContainer.Config."""
         from titaninfra.engine._pretrain_helpers import _build_optimizer_config
 
-        cfg = make_test_train_config(optimizer_name="MuonAdamW", muon_ns_dtype="fp32")
+        cfg = make_test_train_config(optimizer={"name": "MuonAdamW", "muon_ns_dtype": "fp32"})
         result = _build_optimizer_config(cfg, param_groups=[])
         assert result.muon_ns_dtype == "fp32"
 
@@ -1322,7 +1330,7 @@ class TestBuildOptimizerConfigNewFields:
         """muon_scale_factor is forwarded to MixedOptimizersContainer.Config."""
         from titaninfra.engine._pretrain_helpers import _build_optimizer_config
 
-        cfg = make_test_train_config(optimizer_name="MuonAdamW", muon_scale_factor=0.2)
+        cfg = make_test_train_config(optimizer={"name": "MuonAdamW", "muon_scale_factor": 0.2})
         result = _build_optimizer_config(cfg, param_groups=[])
         assert result.muon_scale_factor == 0.2
 
@@ -1330,7 +1338,7 @@ class TestBuildOptimizerConfigNewFields:
         """Default values are correctly forwarded."""
         from titaninfra.engine._pretrain_helpers import _build_optimizer_config
 
-        cfg = make_test_train_config(optimizer_name="MuonAdamW")
+        cfg = make_test_train_config(optimizer={"name": "MuonAdamW"})
         result = _build_optimizer_config(cfg, param_groups=[])
         assert result.muon_ns_dtype == "bf16"
         assert result.muon_scale_factor == 1.0

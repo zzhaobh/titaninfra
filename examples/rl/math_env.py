@@ -9,16 +9,19 @@ delegates to the canonical deterministic math rubric; the original sampled
 
 from __future__ import annotations
 
-from titaninfra.rl.datasets.arithmetic import ArithmeticDataset
-from titaninfra.rl.rubrics.math import math_reward
-from titaninfra.rl.types import Completion, RubricOutput
+from typing import TYPE_CHECKING
+
+from titaninfra.config import ArithmeticDatasetConfig
+
+if TYPE_CHECKING:
+    from titaninfra.rl.types import Completion, RubricOutput
 
 DEFAULT_SEED = 0
 
 
-def build_dataset(seed: int = DEFAULT_SEED, num_samples: int = 16) -> ArithmeticDataset.Config:
+def build_dataset(seed: int = DEFAULT_SEED, num_samples: int = 16) -> ArithmeticDatasetConfig:
     """Fixed-seed arithmetic dataset config for the math recipe."""
-    return ArithmeticDataset.Config(seed=seed, num_samples=num_samples)
+    return ArithmeticDatasetConfig(seed=seed, num_samples=num_samples)
 
 
 async def rollout(sample, ctx) -> Completion:
@@ -28,4 +31,6 @@ async def rollout(sample, ctx) -> Completion:
 
 def reward(sample, completion) -> RubricOutput:
     """Exact numeric-answer reward scored on the original completion text."""
+    from titaninfra.rl.rubrics.math import math_reward
+
     return math_reward(sample, completion)

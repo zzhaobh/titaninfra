@@ -3,8 +3,6 @@
 import importlib.util
 import sys
 
-import pytest
-
 # ============================================================
 # ============================================================
 
@@ -21,16 +19,22 @@ _TRAIN_DEFAULTS = {
     "local_batch_size": 1,
     "global_batch_size": -1,
     "seq_len": 4096,
-    "optimizer_name": "AdamW",
+    "max_grad_norm": 1.0,
+}
+
+_OPTIMIZER_DEFAULTS = {
+    "name": "AdamW",
     "lr": 1e-4,
     "beta1": 0.9,
     "beta2": 0.95,
     "eps": 1e-8,
     "weight_decay": 0.1,
-    "optimizer_state_dtype": "fp32",
+    "state_dtype": "fp32",
+}
+
+_SCHEDULER_DEFAULTS = {
+    "name": "cosine",
     "min_lr_ratio": 0.1,
-    "lr_decay_type": "cosine",
-    "max_grad_norm": 1.0,
 }
 
 _MUON_DEFAULTS = {
@@ -49,21 +53,36 @@ _MUON_DEFAULTS = {
 
 def make_test_model_config(**overrides):
     """Make test model config."""
-    from titaninfra.config.model import ModelConfig
+    from titaninfra.config import ModelConfig
 
     return ModelConfig(**{**_MODEL_DEFAULTS, **overrides})
 
 
 def make_test_train_config(**overrides):
     """Make test train config."""
-    from titaninfra.config.train import TrainConfig
+    from titaninfra.config import TrainConfig
 
     merged = {**_TRAIN_DEFAULTS, **overrides}
-    if "warmup_steps" not in overrides and "warmup_ratio" not in overrides:
-        merged["warmup_steps"] = 200
-    if merged.get("optimizer_name") == "MuonAdamW":
-        merged = {**_MUON_DEFAULTS, **merged}
+    optimizer = merged.get("optimizer", {})
+    if isinstance(optimizer, dict):
+        muon = _MUON_DEFAULTS if optimizer.get("name") == "MuonAdamW" else {}
+        merged["optimizer"] = {**_OPTIMIZER_DEFAULTS, **muon, **optimizer}
+    scheduler = merged.get("scheduler", {})
+    if isinstance(scheduler, dict):
+        scheduler = {**_SCHEDULER_DEFAULTS, **scheduler}
+        if "warmup_steps" not in scheduler and "warmup_ratio" not in scheduler:
+            scheduler["warmup_steps"] = 200
+        merged["scheduler"] = scheduler
     return TrainConfig(**merged)
+
+
+def pytest_addoption(parser):
+    """Register HF roundtrip options before pytest parses the command line."""
+    group = parser.getgroup("HF roundtrip")
+    group.addoption("--hf-path", help="HF checkpoint directory")
+    group.addoption("--model-name", default="qwen3/0.6B", help="Model family and flavor for the HF roundtrip")
+    group.addoption("--work-dir", help="Fresh output directory for the HF roundtrip")
+    group.addoption("--random-init", action="store_true", help="Skip the external HF checkpoint test")
 
 
 def pytest_configure(config):

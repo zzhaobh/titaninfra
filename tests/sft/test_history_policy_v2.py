@@ -53,7 +53,7 @@ def test_sft_sample_ignores_legacy_history_policy_field():
 
 # ----------------------------------------------------------------------
 # ----------------------------------------------------------------------
-from titaninfra.config.data import StreamConfig  # noqa: E402
+from titaninfra.config import StreamConfig  # noqa: E402
 
 
 def _sc(history_policy):

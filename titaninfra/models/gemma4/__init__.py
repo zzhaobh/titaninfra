@@ -38,6 +38,7 @@ from torchtitan.models.common.moe.sharding import (
 from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.common.param_init import depth_scaled_std, skip_param_init
 
+from titaninfra.config._model_manifest import GEMMA4_TOP_K
 from titaninfra.models._tt_compat import make_token_dispatcher_config
 
 from .model import (
@@ -587,7 +588,7 @@ gemma4_configs = {
         mlp_hidden_dim=512,
         moe_hidden_dim=128,
         num_experts=16,
-        top_k=4,
+        top_k=GEMMA4_TOP_K["debugmodel"],
     ),
     "26B-A4B": _make_gemma4_model(
         vocab_size=262144,
@@ -602,7 +603,7 @@ gemma4_configs = {
         mlp_hidden_dim=2112,
         moe_hidden_dim=704,
         num_experts=128,
-        top_k=8,
+        top_k=GEMMA4_TOP_K["26B-A4B"],
         max_seq_len=262144,
         sliding_theta=10000.0,
         full_theta=1000000.0,

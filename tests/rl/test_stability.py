@@ -34,8 +34,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from titaninfra.rl.algorithms.grpo import GRPOConfig
-from titaninfra.rl.config import StabilityConfig
+from titaninfra.config import GRPOConfig, StabilityConfig
 from titaninfra.rl.diagnostics.stability import StabilityError, StabilityManager, check_drift
 from titaninfra.rl.scheduling.controller import RunState, SyncController
 from titaninfra.rl.types import (

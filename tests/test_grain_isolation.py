@@ -28,7 +28,7 @@ class Guard:
 sys.meta_path.insert(0, Guard())
 from contextlib import closing
 from tests.test_grain_loader import build, config
-from titaninfra.config.data import StreamConfig
+from titaninfra.config import StreamConfig
 
 path = Path(sys.argv[1]) / "rows.jsonl"
 if not path.exists():
@@ -71,7 +71,7 @@ def test_mml_boundaries():
 def test_mml_invalid_order():
     import pytest
 
-    from titaninfra.config.data import ResolutionPolicy, StreamConfig
+    from titaninfra.config import ResolutionPolicy, StreamConfig
     from titaninfra.data.grain_documents import DocumentRejected, _interleaved
 
     class Vocabulary:

@@ -6,7 +6,7 @@ from examples.rl.kimi_openmath_stability import (
     make_kimi_openmath_grpo_baseline_config,
     make_kimi_openmath_grpo_centered_config,
 )
-from titaninfra.rl import AsyncConfig, DAPOConfig, GRPOConfig, PPOConfig, RLConfig, TISConfig
+from titaninfra.config import AsyncConfig, DAPOConfig, GRPOConfig, PPOConfig, RLConfig, TISConfig
 
 
 @pytest.fixture
@@ -21,7 +21,7 @@ def test_single_variable_recipes(roots):
     assert base.algorithm.group_size == base.algorithm.num_prompts_per_step == 4
     assert base.algorithm.tis == TISConfig(cap=2.0, replace_denominator=True, sequence_mask="geometric")
     assert base.schedule == AsyncConfig(window_size=2, max_policy_age=1, stale_policy="correct")
-    assert (base.train.lr, base.train.ckpt_interval, base.train.steps) == (2e-6, 4, 32)
+    assert (base.train.optimizer.lr, base.train.ckpt_interval, base.train.steps) == (2e-6, 4, 32)
     assert (base.evaluation.interval, base.evaluation.seed) == (8, 0)
     expected = base.model_dump()
     expected["algorithm"]["normalize_advantage"] = False

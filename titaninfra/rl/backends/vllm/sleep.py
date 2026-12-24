@@ -17,7 +17,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
-from .config import VLLMConfig
+from titaninfra.config import VLLMConfig
+
 from .errors import VLLMResponseError
 from .http import Transport, UrllibTransport, decode_json, raise_for_api_error, raise_for_status
 

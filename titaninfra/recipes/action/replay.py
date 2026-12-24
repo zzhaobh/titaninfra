@@ -2,7 +2,7 @@
 
 import msgspec
 
-from titaninfra.config.message_mask import MessageMaskConfig
+from titaninfra.config import MessageMaskConfig
 
 
 def check_action_turn(rollout, data, config, tokenizer, *, check_turn):

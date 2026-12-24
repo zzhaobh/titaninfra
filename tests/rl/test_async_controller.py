@@ -3,7 +3,7 @@ import asyncio
 import pytest
 
 from tests.rl.test_pipelined_controller import _SAMPLES, _ZERO_VARIANCE_REWARDS, _controller, _run, _services
-from titaninfra.rl import AsyncConfig
+from titaninfra.config import AsyncConfig
 from titaninfra.rl.errors import RolloutPolicyError
 from titaninfra.rl.scheduling.async_controller import AsyncController, AsyncDrainError
 from titaninfra.rl.scheduling.controller import ControllerStateError, RunState

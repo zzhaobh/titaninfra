@@ -1,9 +1,7 @@
 """Critic-free PPO advantages: one batch-level baseline for the whole batch.
 
-The typed config lives in :mod:`titaninfra.rl.config` and is re-exported here
-as the canonical import path for algorithm code. The math in this module is
-pure Python (no torch/backend imports) so domain semantics can be hand-checked
-exactly.
+Import algorithm settings from :mod:`titaninfra.config`. These reference
+calculations can run without importing a training backend.
 
 ``batch_mean`` flattens every group reward in input order and computes one
 population mean and standard deviation over the whole pre-DP train batch. It
@@ -15,11 +13,14 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
-from titaninfra.rl.config import PPOConfig
 from titaninfra.rl.types import RolloutGroup
 
-__all__ = ["PPOConfig", "batch_advantages"]
+if TYPE_CHECKING:
+    from titaninfra.config import PPOConfig
+
+__all__ = ["batch_advantages"]
 
 
 def batch_advantages(

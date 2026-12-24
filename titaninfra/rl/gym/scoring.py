@@ -26,7 +26,7 @@ from collections.abc import Mapping, Sequence
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from titaninfra.rl.gym.config import IF_GYM_VERSION, RL_GYM_VERSION
+from titaninfra.config.gym import IF_GYM_VERSION, RL_GYM_VERSION
 from titaninfra.rl.gym.instructions import check_instruction
 from titaninfra.rl.rubrics.composed import is_scoreable
 from titaninfra.rl.rubrics.math import extract_boxed_or_last_number, math_reward

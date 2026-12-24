@@ -4,6 +4,7 @@ from urllib.error import HTTPError
 
 import pytest
 
+from titaninfra.config import LLMJudgeConfig
 from titaninfra.rl.rubrics import llm_judge
 from titaninfra.rl.types import Completion, Sample
 
@@ -14,7 +15,7 @@ def test_judge_client_error_never_returns_reward(monkeypatch, status, attempts):
     opener.open.side_effect = [HTTPError("https://judge.invalid", status, "failure", {}, None) for _ in range(3)]
     monkeypatch.setattr(llm_judge, "build_opener", lambda *_: opener)
     reward = llm_judge.LLMJudgeReward(
-        llm_judge.LLMJudgeConfig(base_url="https://judge.invalid", model="judge", max_retries=2)
+        LLMJudgeConfig(base_url="https://judge.invalid", model="judge", max_retries=2)
     )
     sample = Sample(sample_id="problem", messages=({"role": "user", "content": "1+1?"},), metadata={})
     answer = Completion((1,), (-0.5,), "stop", 0, {"role": "assistant", "content": "2"}, "request")
@@ -24,17 +25,13 @@ def test_judge_client_error_never_returns_reward(monkeypatch, status, attempts):
 
 
 def test_wire_salt_and_spans():
+    from titaninfra.config import VLLMConfig
     from titaninfra.rl.backends.vllm.client import VLLMGenerateClient
 
-    config = SimpleNamespace(
+    config = VLLMConfig(
+        base_url="http://127.0.0.1:18090",
         cache_salt="base",
-        temperature=1,
-        top_p=1,
-        top_k=0,
         max_tokens=4,
-        stop_token_ids=[],
-        seed=None,
-        structured_outputs=None,
         expected_weight_version="default",
         policy_version=0,
     )

@@ -4,8 +4,9 @@ from dataclasses import asdict, replace
 
 import pytest
 
-from titaninfra.rl.agent import CompactionConfig, PolicyCompactionConfig, summary_training_samples
-from titaninfra.rl.environments.message import EnvInit, EnvStep, MessageRolloutConfig, run_message_rollout
+from titaninfra.config import CompactionConfig, MessageRolloutConfig, PolicyCompactionConfig
+from titaninfra.rl.agent import summary_training_samples
+from titaninfra.rl.environments.message import EnvInit, EnvStep, run_message_rollout
 from titaninfra.rl.environments.renderer import KimiVLRenderer
 from titaninfra.rl.types import BridgeAction, Completion, Sample
 

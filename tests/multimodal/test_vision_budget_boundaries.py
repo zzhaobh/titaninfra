@@ -6,12 +6,9 @@ import pytest
 import torch
 from PIL import Image
 
+from titaninfra.config import Inkling2ImageBudgetConfig
 from titaninfra.data.multimodal.image_processor import estimate_image_tokens, preprocess_image
-from titaninfra.data.multimodal.inkling2_image_budget import (
-    Inkling2ImageBudgetConfig,
-    budget_image_bytes,
-    plan_inkling2_image_budget,
-)
+from titaninfra.data.multimodal.inkling2_image_budget import budget_image_bytes, plan_inkling2_image_budget
 
 
 def _png(image):

@@ -9,6 +9,14 @@ from safetensors import SafetensorError, safe_open
 
 MINI_DRAFT_SHA256 = "7c3b651317f01f73bcf4e1dceba66ef8b7e1a1eac6bc171e882e690a4b10a1d2"
 MINI_CONFIG_SHA256 = "a7a349601f0984c4abf999c480ef775d8567d21f5f84b4e8a3e035b44f288dc2"
+# _draft_shapes for the pinned Mini config, before vLLM packs projections.
+# Export combines layer and Markov fusion weights and excludes shared target parameters.
+MINI_DRAFT_TENSOR_COUNT = 3 * 15 + 9
+
+
+def is_full_mini_draft_count(value: object) -> bool:
+    """Check the number of private BF16 source tensors compared by one TP1 worker."""
+    return type(value) is int and value == MINI_DRAFT_TENSOR_COUNT
 
 
 def draft_recipe_sha256(config) -> str:

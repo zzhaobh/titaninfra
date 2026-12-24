@@ -5,7 +5,7 @@ from dataclasses import replace
 import pytest
 from pydantic import ValidationError
 
-from titaninfra.rl import GRPOConfig, LengthPenaltyConfig
+from titaninfra.config import GRPOConfig, LengthPenaltyConfig
 from titaninfra.rl.algorithms import advantages_for_groups
 from titaninfra.rl.algorithms.grpo import group_advantages, score_grpo_group
 from titaninfra.rl.diagnostics.metrics_projection import reward_scalars

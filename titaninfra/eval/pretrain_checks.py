@@ -575,7 +575,7 @@ def check_sft_data_health(
 def check_moe_health_metrics(dump_folder: str) -> None:
     """Verify MoE health monitor produced metrics in WandB summary.
 
-    When enable_moe_health_monitor=True, MoEHealthPlugin should log
+    When logging.diagnostics.moe_health.enabled=True, MoEHealthPlugin should log
     moe_health/* keys (e.g. moe_health/z_loss, moe_health/max_util).
     """
     summary = _read_wandb_summary(dump_folder)

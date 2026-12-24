@@ -1,19 +1,32 @@
 """Supervise complete text or image conversations."""
 
 import math
-import os
+import sys
 
-from titaninfra import ModelConfig, StreamConfig, TrainConfig, Trainer
-from titaninfra.models.inkling2_loop.flavors import MODEL_FLAVORS
-from titaninfra.models.inkling2_loop.training import layer_lr_overrides
-from titaninfra.monitoring.config import CheckpointSchedule, LoggingConfig, MetricsConfig
+from titaninfra.config import (
+    AdamWConfig,
+    CheckpointSchedule,
+    ClusterConfig,
+    CosineSchedulerConfig,
+    LoggingConfig,
+    MetricsConfig,
+    ModelConfig,
+    StreamConfig,
+    TrainConfig,
+    inkling2_loop_settings,
+    preflight,
+)
+from titaninfra.planning.allocation import torchrun_cluster
+
+if __name__ == "__main__" and len(sys.argv) > 1:
+    raise SystemExit(f"{sys.argv[0]} accepts no script arguments. Edit the Python recipe.")
 
 hf = "/models/mini-hf"
-world = int(os.environ.get("WORLD_SIZE", "1"))
-shard = int(os.environ.get("LOCAL_WORLD_SIZE", world))
-if world < 1 or shard < 1 or world % shard:
-    raise ValueError("Expected homogeneous pods with LOCAL_WORLD_SIZE dividing WORLD_SIZE")
+preview = ClusterConfig(nodes=1, gpus_per_node=1)
+cluster = torchrun_cluster() if __name__ == "__main__" else preview
+shard = cluster.gpus_per_node
 
+loop = inkling2_loop_settings("Mini", loop_lr_multiplier=0.5)
 model = ModelConfig(
     name="inkling2_loop/Mini",
     dtype="bf16",
@@ -24,8 +37,8 @@ model = ModelConfig(
     compile=False,
     freeze_expert_bias=True,
     dp_shard=shard,
-    dp_replicate=world // shard,
-    ep=math.gcd(shard, MODEL_FLAVORS["Mini"].num_experts),
+    dp_replicate=cluster.nodes,
+    ep=math.gcd(shard, loop.num_experts),
     ep_backend="standard",
 )
 
@@ -41,31 +54,34 @@ streams = [
 ]
 
 logging = LoggingConfig(
+    # Add enabled=False to skip optional monitoring and keep the checkpoint schedule.
     metrics=MetricsConfig(interval=1),
     checkpoint=CheckpointSchedule(interval=5, keep_latest_k=2),
 )
 
 train = TrainConfig(
-    data_backend="grain",
+    data_loading="streaming",
     grain_budget_policy="cumulative",
     grain_end_policy="infinite",
     seq_len=2048,
     local_batch_size=1,
     global_batch_size=-1,
     steps=15,
-    optimizer_name="AdamW",
-    optimizer_state_dtype="bf16",
-    lr=5e-6,
-    layer_lr_overrides=layer_lr_overrides(model.flavor, loop_lr_multiplier=0.5),
+    optimizer=AdamWConfig(
+        state_dtype="bf16",
+        lr=5e-6,
+        layer_lr_overrides=loop.layer_lr_overrides,
+        beta1=0.9,
+        beta2=0.95,
+        eps=1e-8,
+        weight_decay=0.1,
+    ),
     freeze_params=["vision_encoder"],
-    beta1=0.9,
-    beta2=0.95,
-    eps=1e-8,
-    weight_decay=0.1,
     max_grad_norm=1.0,
-    warmup_steps=3,
-    min_lr_ratio=0.1,
-    lr_decay_type="cosine",
+    scheduler=CosineSchedulerConfig(
+        warmup_steps=3,
+        min_lr_ratio=0.1,
+    ),
     chunked_loss=True,
     loss_num_chunks=8,
     seed=42,
@@ -80,4 +96,7 @@ train = TrainConfig(
 )
 
 if __name__ == "__main__":
+    preflight(model=model, train=train, cluster=cluster).require_valid()
+    from titaninfra import Trainer
+
     Trainer(model=model, train=train, streams=streams)

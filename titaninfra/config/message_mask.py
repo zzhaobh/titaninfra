@@ -2,17 +2,17 @@
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer
+from pydantic import ConfigDict, Field, field_validator, model_serializer
+
+from titaninfra.config._base import ConfigModel
 
 
-class MessageMaskConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+class MessageMaskConfig(ConfigModel):
+    model_config = ConfigDict(strict=True)
 
     history_scope: Literal["all_assistant", "last_user_turn", "last_assistant"] = "all_assistant"
     type_overrides: dict[str, float] = Field(default_factory=dict)
-    supervise_only: list[Literal["action", "text", "thinking", "tool_use"]] | None = Field(
-        default=None, min_length=1
-    )
+    supervise_only: list[Literal["action", "text", "thinking", "tool_use"]] | None = Field(default=None, min_length=1)
 
     @model_serializer(mode="wrap")
     def _serialize(self, handler):
@@ -31,8 +31,15 @@ class MessageMaskConfig(BaseModel):
                     raise ValueError(f"{kind} is external input and requires weight 0")
             elif kind not in {"text", "action", "thinking", "tool_use"}:
                 raise ValueError(f"unknown message block type: {kind}")
-            elif weight < 0:
-                raise ValueError(f"{kind} weight must be non-negative")
+            else:
+                block_multiplier(kind, None, values)
+        return values
+
+    @field_validator("supervise_only")
+    @classmethod
+    def _validate_selection(cls, values: list[str] | None) -> list[str] | None:
+        if values is not None and len(set(values)) != len(values):
+            raise ValueError("supervise_only must list each block type at most once")
         return values
 
 

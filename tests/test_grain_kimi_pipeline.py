@@ -9,7 +9,7 @@ import pytest
 import torch
 from PIL import Image
 
-from titaninfra.config.data import ResolutionPolicy, StreamConfig
+from titaninfra.config import ResolutionPolicy, StreamConfig
 from titaninfra.data.auto_fallback_tokenizer import AutoFallbackTokenizer
 from titaninfra.data.grain_loader import GrainLoader
 from titaninfra.data.grain_records import convert, read
@@ -164,19 +164,32 @@ def test_images(tmp_path):
 def test_images_overlength_excluded(tmp_path):
     from titaninfra.data.grain_documents import process_window
     from titaninfra.data.grain_sources import RawRow
+    from titaninfra.data.packer import MMDoc
 
     row, media = images(tmp_path)
     raw = dict(row, images=[(media / name).read_bytes() for name in row["image_refs"]])
-    ids, _ = image_tokens((3, 2, 3))
+    ids, labels = image_tokens((3, 2, 3))
     config = StreamConfig(
-        local=str(tmp_path), stream_id="kimi", tokenizer_name="kimi_vl",
-        data_type="text", add_bos_eos=True, pack_strategy="hard_truncate",
+        local=str(tmp_path),
+        stream_id="kimi",
+        tokenizer_name="kimi_vl",
+        data_type="text",
+        add_bos_eos=True,
+        pack_strategy="full_sample",
         resolution_policy=ResolutionPolicy(min_pixels=1),
     )
-    for limit in (len(ids) - 2, 8):
+
+    def process(limit):
         (result,) = process_window(
-            [RawRow("source", 0, raw)], config, hf(), seq_len=limit, epoch=0, start_ordinal=0
+            [RawRow("source", 0, raw)], config, native(), seq_len=limit, epoch=0, start_ordinal=0
         )
+        return result
+
+    exact = process(len(ids) - 1)
+    assert exact.reason is None and isinstance(exact.document, MMDoc)
+    assert exact.document.tokens == list(zip(ids, labels, strict=True))
+    for limit in (len(ids) - 2, 8):
+        result = process(limit)
         assert result.document is None and result.reason == "overlength"
 
 

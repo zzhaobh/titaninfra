@@ -15,8 +15,7 @@ from titaninfra.data.schema import InvalidSampleError, sample_identity
 if TYPE_CHECKING:
     from torchtitan.components.tokenizer import BaseTokenizer
 
-    from titaninfra.config.data import StreamConfig
-    from titaninfra.data.multimodal.image_budget import ImageBudgetConfig
+    from titaninfra.config import ImageBudgetConfig, StreamConfig
 logger = logging.getLogger(__name__)
 
 

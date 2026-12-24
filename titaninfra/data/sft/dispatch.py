@@ -379,7 +379,8 @@ def _resolve_history_policy(family: str, user_policy):
 
 
 def _validate_supervision(sample: dict, loss_config: dict | None, family: str) -> dict[str, float]:
-    from titaninfra.config.message_mask import MessageMaskConfig, block_multiplier
+    from titaninfra.config import MessageMaskConfig
+    from titaninfra.config.message_mask import block_multiplier
 
     if loss_config is not None and not isinstance(loss_config, dict):
         raise InvalidSampleError(f"{family}: expected a loss_config object")

@@ -10,7 +10,7 @@ from titaninfra.rl.services.trainer import _default_loss_config
 
 
 def _config(**kwargs):
-    from titaninfra.rl import DrGRPOConfig
+    from titaninfra.config import DrGRPOConfig
 
     return DrGRPOConfig(**dict(dict(group_size=2, num_prompts_per_step=1, token_normalizer=4), **kwargs))
 
@@ -27,7 +27,7 @@ def test_strict_config(bad):
 
 def test_center_only_and_recipe():
     from examples.rl.kimi_dr_grpo import build_config
-    from titaninfra.rl import DrGRPOConfig, RLConfig
+    from titaninfra.config import DrGRPOConfig, RLConfig
 
     group = SimpleNamespace(rollouts=[SimpleNamespace(reward=SimpleNamespace(reward=r)) for r in (0, 1)])
     assert advantages_for_groups([group], _config()) == ((-0.5, 0.5),)
@@ -38,7 +38,7 @@ def test_center_only_and_recipe():
 
 @pytest.mark.parametrize('length', [1, 3])
 def test_fixed_weight_per_token_vs_sequence_grpo(length):
-    from titaninfra.rl import GRPOConfig
+    from titaninfra.config import GRPOConfig
 
     n = 1 + length
     logits = torch.zeros(n, 2, requires_grad=True)

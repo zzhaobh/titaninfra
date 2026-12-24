@@ -176,15 +176,18 @@ def test_packed_extent_config_is_strict_and_preserves_disabled_recipe():
     from pydantic import ValidationError
 
     from tests.rl.test_trainer_service import _config
-    from titaninfra.config.diagnostics import DiagnosticsConfig
+    from titaninfra.config import RLDiagnosticsConfig
 
-    implicit = _config().model_dump_json()
-    explicit = _config(diagnostics=DiagnosticsConfig(packed_extent_shadow=False)).model_dump_json()
-    assert implicit == explicit
-    enabled = _config(diagnostics=DiagnosticsConfig(packed_extent_shadow=True)).model_dump(mode="json")
-    assert enabled["diagnostics"]["packed_extent_shadow"] is True
+    base = _config()
+    assert "rl" not in base.model_dump()["train"]["logging"]
+    assert base.train.logging.rl.packed_extent_shadow is False
+    implicit = base.model_copy(update={"train": {"logging": {"rl": RLDiagnosticsConfig()}}})
+    explicit = implicit.model_copy(update={"train": {"logging": {"rl": {"packed_extent_shadow": False}}}})
+    assert implicit.model_dump_json() == explicit.model_dump_json()
+    enabled = base.model_copy(update={"train": {"logging": {"rl": {"packed_extent_shadow": True}}}})
+    assert enabled.model_dump(mode="json")["train"]["logging"]["rl"]["packed_extent_shadow"] is True
     with pytest.raises(ValidationError, match="packed_extent_shadow"):
-        DiagnosticsConfig.model_validate({"packed_extent_shadow": "true"})
+        RLDiagnosticsConfig.model_validate({"packed_extent_shadow": "true"})
 
 
 @pytest.mark.parametrize(
@@ -203,7 +206,7 @@ def test_trainer_dispatches_shadow_only_for_enabled_dp_zero(monkeypatch, tmp_pat
         _run,
         _train,
     )
-    from titaninfra.config.diagnostics import DiagnosticsConfig
+    from titaninfra.config import LoggingConfig, RLDiagnosticsConfig
     from titaninfra.rl.diagnostics import packed_extent_adapter
     from titaninfra.rl.services import trainer
 
@@ -219,8 +222,10 @@ def test_trainer_dispatches_shadow_only_for_enabled_dp_zero(monkeypatch, tmp_pat
     monkeypatch.setattr(trainer, "_trainer_rank", lambda: rank)
     caplog.set_level(logging.INFO, logger=trainer.__name__)
     config = _config(
-        train=_train(ckpt_subdir=str(tmp_path / "rl-ckpt")),
-        diagnostics=DiagnosticsConfig(packed_extent_shadow=enabled),
+        train=_train(
+            ckpt_subdir=str(tmp_path / "rl-ckpt"),
+            logging=LoggingConfig(rl=RLDiagnosticsConfig(packed_extent_shadow=enabled)),
+        ),
     )
     fakes = _initialize(_make_service(monkeypatch, tmp_path, config=config, dp_size=2, dp_rank=rank))
 

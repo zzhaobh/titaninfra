@@ -5,16 +5,17 @@ from pathlib import Path
 import pytest
 import torch
 
+from titaninfra.config import BlockMetricsConfig, StreamConfig
+
 
 def test_blocks(tmp_path):
-    import titaninfra
     from titaninfra.data.block_metrics import BlockWindow
     from titaninfra.data.grain_loader import GrainLoader
     from titaninfra.data.loss import WeightedCELoss
     from titaninfra.data.sft.dispatch import tokenize_sample
     from titaninfra.engine.grain import Processor
 
-    options = titaninfra.BlockMetricsConfig(enabled=True)
+    options = BlockMetricsConfig(enabled=True)
     root = Path(__file__).parent / "fixtures/tokenizers/qwen3"
     factory = Processor(str(root), True)
     tok = factory()
@@ -36,7 +37,7 @@ def test_blocks(tmp_path):
     ref = tokenize_sample(row, tok, family="qwen3", sft_mask_mode="manual")
     n = len(ref.input_ids)
     size = 2 * n - 1
-    stream = titaninfra.StreamConfig(
+    stream = StreamConfig(
         local=str(path),
         stream_id="x",
         data_type="messages",
@@ -105,12 +106,12 @@ def test_blocks(tmp_path):
     assert "loss_block/stop" not in stats and stats["tokens_block/stop"] == 0
 
 
-def test_validation_log():
+@pytest.mark.parametrize("scalars", [True, False])
+def test_validation_log(scalars):
     from contextlib import nullcontext
     from types import SimpleNamespace as NS
     from unittest.mock import Mock
 
-    from titaninfra import BlockMetricsConfig
     from titaninfra.data.grain_workers import Group
     from titaninfra.data.loss import WeightedCELoss
     from titaninfra.engine.grain import DenseValidator
@@ -141,7 +142,7 @@ def test_validation_log():
         def close(self):
             pass
 
-    logger = Mock()
+    logger = Mock(scalars_enabled=scalars)
     validator = NS(
         dl_config=NS(build=lambda **kwargs: Loader(), block_metrics=BlockMetricsConfig(enabled=True)),
         dp_world_size=1,
@@ -157,8 +158,17 @@ def test_validation_log():
         config=NS(steps=2),
     )
     DenseValidator.validate(validator, [model], 7)
-    logger.log_validation.assert_called_once()
-    extra = logger.log_validation.call_args.kwargs["extra_metrics"]
+    assert model.training
+    if scalars:
+        logger.log_validation.assert_called_once()
+        logger.log_blocks.assert_not_called()
+        extra = logger.log_validation.call_args.kwargs["extra_metrics"]
+    else:
+        logger.reset.assert_not_called()
+        logger.log_validation.assert_not_called()
+        logger.log_blocks.assert_called_once()
+        extra, step = logger.log_blocks.call_args.args
+        assert step == 7 and "validation_metrics/weight_sum" not in extra
     assert extra["eval_tokens_block/text"] == 3
     assert extra["eval_loss_block/text"] == pytest.approx(0.69314718)
 
@@ -169,17 +179,22 @@ def test_train_log_async_flushes_after_forward_before_optimization(monkeypatch, 
     from types import SimpleNamespace as NS
     from unittest.mock import Mock
 
-    from titaninfra import BlockMetricsConfig
     from titaninfra.data.grain_workers import Group
     from titaninfra.data.loss import WeightedCELoss
     from titaninfra.engine.grain import dense_step
 
     events = []
-    logger = Mock(spec_set=["step_last_log", "should_log", "reset", "flush", "log_async"])
+    logger = Mock(spec_set=["step_last_log", "should_log", "reset", "flush", "log_async", "_pending"])
+    logger._pending = None
     logger.step_last_log = 0
     logger.should_log.side_effect = [False, True]
     logger.flush.side_effect = lambda: events.append("flush")
-    logger.log_async.side_effect = lambda *args, **kwargs: events.append("log_async")
+
+    def queue(*args, **kwargs):
+        logger._pending = object()
+        events.append("log_async")
+
+    logger.log_async.side_effect = queue
     optim = Mock(ema=None, _is_first_step_call=False)
     optim.optimizers.step.side_effect = lambda: events.append("optimizer")
     optim.parallelism_context.get_optional_mesh.return_value = None
@@ -245,10 +260,8 @@ def test_train_log_async_flushes_after_forward_before_optimization(monkeypatch, 
         assert engine.num_completed_steps == i + 1
     assert events == [
         "forward_backward",
-        "flush",
         "optimizer",
         "forward_backward",
-        "flush",
         "optimizer",
         "log_async",
     ]
@@ -282,6 +295,7 @@ def test_train_log_async_flushes_after_forward_before_optimization(monkeypatch, 
     logger.step_last_log = 2
     logger.should_log.side_effect = [True]
     dense_step(trainer, iter([batch]), u, {})
+    assert events[-4:] == ["forward_backward", "flush", "optimizer", "log_async"]
     next_window = logger.log_async.call_args.kwargs["extra_metrics"]
     assert next_window["grain/window_steps"] == 1
     assert next_window["grain/window_inputs"] == 4

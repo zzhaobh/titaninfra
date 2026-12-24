@@ -31,11 +31,11 @@ from __future__ import annotations
 from collections.abc import Iterator
 
 from examples.rl.kimi_math16 import make_kimi_math16_config
-from titaninfra.rl import (
-    DiagnosticsConfig,
+from titaninfra.config import (
     FunctionRubricConfig,
     MessageEnvironmentConfig,
     RLConfig,
+    RLDiagnosticsConfig,
 )
 from titaninfra.rl.environments import LocalToolEnv, MessageEnv
 from titaninfra.rl.gym.tools import TOOL_MATH_SYSTEM_PROMPT, calculator, tool_math_messages
@@ -165,10 +165,15 @@ def make_kimi_tool_math_config(
         base_url=base_url,
         expert_replay=expert_replay,
     )
+    rl_diagnostics = RLDiagnosticsConfig(
+        record_rollouts=True,
+        weight_ulp_sample_size=1024,
+    )
     return RLConfig(
         model=base.model,
         train=base.train.model_copy(
             update={
+                "logging": base.train.logging.model_copy(update={"rl": rl_diagnostics}),
                 "global_batch_size": _GROUP_SIZE * _NUM_PROMPTS_PER_STEP,
                 "steps": _TOOL_MATH_STEPS,
             }
@@ -205,8 +210,4 @@ def make_kimi_tool_math_config(
         schedule=base.schedule.model_copy(update={"max_consecutive_empty_steps": _MAX_CONSECUTIVE_EMPTY_STEPS}),
         stability=base.stability,
         evaluation=None,
-        diagnostics=DiagnosticsConfig(
-            record_rollouts=True,
-            weight_ulp_sample_size=1024,
-        ),
     )

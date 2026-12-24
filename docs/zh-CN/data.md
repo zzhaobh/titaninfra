@@ -2,9 +2,34 @@
 
 [English](../en/data.md) · [README](../../README.zh-CN.md) · [Message 系统完整规范](message-system.md)
 
-两条数据通路都用 TorchTitan 训练。[Kimi-VL 教程](training.md)显式设置 `TrainConfig.data_backend="in_memory"`。每个 rank 都在主机内存中完成分词和打包，再抽取打包行。选择数据量时，要为本机所有 rank 预留内存。旧配置中的 `"torchtitan"` 也会选择这条通路。此时 `proportion` 和 `choose` 都是相对抽样权重，须显式指定 `steps`。如要按打包行数推导总步数，请用 `repeat`。
+## 选择训练数据加载方式
 
-默认的 `"grain"` 在[支持的训练布局](training.md#grain-dcp)上按 token 预算调度索引记录。下文的记录工具可以独立检查 Kimi-VL 输入。把数据转为 RecordV1 并不会为新模型开启 Grain 训练支持。
+预训练、CPT 和 SFT 通过 `titaninfra.config` 中的 `TrainConfig.data_loading` 选择加载方式。
+两种方式都用 TorchTitan 训练。所有训练流须使用同一种混合模式。
+
+| 设置 | 每个进程读什么 | 如何确定预算 |
+|---|---|---|
+| `data_loading="streaming"`（默认） | Grain 按窗口读取索引记录。每个 rank 默认 `num_workers=1`、`prefetch_depth=2`。设置 `num_workers=0` 可在当前进程加载。 | `choose` 指定通过筛选的记录数。有限配额 `choose` 或 `repeat` 省略 `steps`，由 Grain 按打包结果推导。 |
+| `data_loading="full_preload"` | 每个进程在主机内存中读入、分词并打包全部数据，再取自己的 DP 行。按本机所有 rank 合计预留内存。`num_workers` 省略或设为 0，省略预取设置。 | `choose` 指定打包行的抽样权重，须显式填写 `steps`。使用 `repeat` 时省略 `steps`。 |
+| [RL](rl.md) | 省略 `train.data_loading`。直接接收 rollout 批次，不启动普通训练加载器及其加载进程。 | `environment.dataset` 和 `dataset_kwargs` 选择任务，`dataset_mode` 决定如何遍历题目。 |
+
+例如，两条流分别配置 `choose=7` 和 `choose=3`。流式加载时先分别选出 7 条和 3 条有效记录，
+再打包。全量预加载时，在给定的训练步数内以 0.7 和 0.3 的概率抽取打包行。
+两种方式在使用 `proportion` 或全部流省略配额时都要显式指定 `steps`。
+详见[流式加载预算](#为自己的数据选择预算)和 [Kimi-VL 全量预加载示例](training.md)。
+
+在 `full_preload` 训练中，`repeat` 决定抽样预算。加载器会向上取整到完整的优化器步，
+包含所有梯度累积组和流水线微批。例如，预算为 3 行打包数据、每步处理 2 行时，
+训练共更新 2 步。采样器会多抽 1 行，可能从下一轮中重复取样。验证集不按训练步补齐。
+
+流式加载须使用可索引的数据源和[支持的训练布局](training.md#grain-dcp)。
+Grain 可以为本地文件建立索引，也可读取完整的 RecordV1 包。
+下文的工具可以独立检查 Kimi-VL 数据，完整模型训练另有布局要求。
+
+**恢复时保持原输入方式。** 流式加载恢复 Grain 已提交的计划和游标。
+全量预加载重新构造打包行并重放抽样。保留原始数据源、分词器和随机种子，
+全量预加载还需保持批量和并行布局不变。RL 从已提交的任务游标恢复。
+旧配方须[先核验归档再迁移](training-settings.md#读取旧清单)。
 
 ## 端到端流程
 
@@ -26,7 +51,7 @@ python -m titaninfra.data.grain_cli inspect "$out/chat.parquet" --baseline "$src
 为 [Kimi-VL-A3B（16B MoE）](kimi-vl-5d.md) 准备两个小训练文件，预训练读取 `text` 列，SFT 读取 `messages` 列。上面的 AIME 夹具仅用于检查记录结构，其中的思考块需要其他编码器。本例只使用下文所示的用户和助手纯文本。
 
 ```python
-from titaninfra import StreamConfig
+from titaninfra.config import StreamConfig
 
 # For CPT, change both proportions together and set an explicit step count.
 text = StreamConfig(
@@ -117,7 +142,7 @@ mask、history policy、精确 token 统计和 packing 所需的信息，而不�
 
 ### Loss weight 与 history
 
-`in_memory` 训练时，需要监督的助手回复权重设为 1，需要屏蔽的设为 0。普通交叉熵读取移位后的标签，屏蔽位置标为 `-100`。其余位置只要有效权重不为 1，加载器就会拒绝。流的抽样概率（如 0.7 和 0.3）与这些 token 权重相互独立。
+`full_preload` 训练时，需要监督的助手回复权重设为 1，需要屏蔽的设为 0。普通交叉熵读取移位后的标签，屏蔽位置标为 `-100`。其余位置只要有效权重不为 1，加载器就会拒绝。流的抽样概率（如 0.7 和 0.3）与这些 token 权重相互独立。
 
 编码器在打包前应用所选策略。
 
@@ -146,13 +171,15 @@ Thinking-2506 还支持 `thinking`。`history_scope` 保留上下文，可监督
 `tokenize_sample` 时还可以传入 `train_on_inputs=True`，使所有消息权重为 1；
 `StreamConfig` 不提供这个开关。
 
-History policy 属于 **`StreamConfig`**，不是落盘 sample。可在 recipe 中配置
-`per_type` 动作（`keep`、`drop`，或 family 支持的 `summarize`）和
-`keep_last_n`。未显式配置时，Qwen3、GPT-OSS 和 Gemma4 默认丢弃历史
-thinking，其他原生 family 默认保留。Current-turn block 不受修改。
-`insert_summary=True` 会将整个 history 区域替换为上游提供的
-`HistorySummaryBlock` 内容，不能与 `keep_last_n` 同用；该路径不消费
-`per_type`。如果没有 summary block，history 区域会被丢弃。
+消息流的历史策略在配方中设置，省略 **`StreamConfig.history_policy`** 时沿用编码器默认行为。
+要按类型过滤历史内容块，需同时指定 `keep_last_n`（最近保留的助手回复轮数，至少为 1）和非空的 `per_type`。
+例如，`history_policy={"keep_last_n": 1, "per_type": {"thinking": {"action": "drop"}}}`
+保留最近一轮助手回复的全部内容，删除更早的思考块。未列出的类型默认使用 `keep`。
+内置编码器逐块只支持 `keep` 和 `drop`，请省略 `summary_template`，不要使用 `summarize`。
+要用已有摘要替换历史，设置 `history_policy={"insert_summary": True}`，并省略
+`keep_last_n` 和 `per_type`。在最后一次用户提问前提供且仅提供一个 `history_summary`
+块（`HistorySummaryBlock`），`text` 不能为空或仅含空白。仅 `kimi_vl`（默认 `style="system_prefix"`）和
+`deepseek_v4`（需设置 `style="latest_reminder"`）支持此选项。缺少摘要或样式不受支持时，校验会失败。
 
 ### 校验与直接使用
 
@@ -247,14 +274,14 @@ Kimi 分词统计开启首尾标记时要求同时提供 BOS 和 EOS。上文的
 
 [Thinking-2506](https://huggingface.co/moonshotai/Kimi-VL-A3B-Thinking-2506/tree/aa1730989e7558695b44ee493623e03bd325a994) 单轮 Grain 消息显式设置 `family="kimi_vl_thinking_2506"`、`full_sample` 和 `manual`。助手 `thinking`（可选）与 `text` 分块提供。思考内容及 `◁think▷…◁/think▷` 使用 `thinking_scale`，正文与结束标记权重为 1。设为 0 时，思考内容和标记保留在输入中，标签设为 -100，不计入损失分母。纯文本省略 `resolution_policy`。
 
-以下 Thinking-2506 示例单独检查 Grain 数据处理，分数权重不适用于 `in_memory` 训练。单轮 `manual` 模式下，助手消息权重默认 1，乘以显式块权重；思考块与标记缺省取 `thinking_scale`，正文块缺省取 1。`<|im_end|>` 继承消息权重。权重须在 [0,1]，零权重、提示和图片不计入分母。不同权重之间须有稳定的 token 边界。
+以下 Thinking-2506 示例单独检查 Grain 数据处理，分数权重不适用于 `full_preload` 训练。单轮 `manual` 模式下，助手消息权重默认 1，乘以显式块权重；思考块与标记缺省取 `thinking_scale`，正文块缺省取 1。`<|im_end|>` 继承消息权重。权重须在 [0,1]，零权重、提示和图片不计入分母。不同权重之间须有稳定的 token 边界。
 
 仅在底层 Grain 的 Kimi-VL 纯文本对话流中，设置 `pack_strategy="full_sample"` 且 `truncate_at_last_segment=False` 时，完整对话编码后最多可有 `seq_len + 1` 个 token。最后一个只作预测目标。例如 `seq_len=4096` 时，4097 个 token 移位后得到 4096 个输入。
 
 使用 `messages` 中的 `user` 和 `assistant` 两条消息，均用 `blocks`。用户的 `text` 块可与二进制 `image` 块（`{"type":"image","source":{"type":"bytes","data":...}}`）交错；JSONL 仅承载纯文本，不能携带多模态行。助手使用一个 `text` 块，可在前面添加一个 `thinking` 块。底层配置示例：
 
 ```python
-from titaninfra.config.data import ResolutionPolicy, StreamConfig
+from titaninfra.config import ResolutionPolicy, StreamConfig
 stream = StreamConfig(local="chat.parquet", stream_id="kimi",
                       family="kimi_vl_thinking_2506", thinking_scale=0.25,
                       data_type="messages", pack_strategy="full_sample", sft_mask_mode="manual",
@@ -270,7 +297,7 @@ KIMI_VL_TOKENIZER_DIR=/path/to/Kimi-VL-A3B-Thinking-2506 HF_HUB_OFFLINE=1 CUDA_V
 做有限配额的数据检查时，将两路的 `proportion` 一起改为 `repeat=1.0`。下面沿用前文的两个文件，显式指定 Kimi 分词器和消息家族，便于复核长度。
 
 ```python
-from titaninfra import StreamConfig
+from titaninfra.config import StreamConfig
 
 pretrain = StreamConfig(
     local="/data/text.jsonl", stream_id="text", family="kimi_vl", tokenizer_name="kimi_vl",
@@ -536,7 +563,7 @@ for dp in (2, 3, 4):
 **比较固定步数和有限配额。** 用同一个 Kimi-VL 纯文本对话文件定义两种备选流，每次只将一种交给数据规划器。以下设置仅用于理解 Grain 输入预算。
 
 ```python
-from titaninfra import StreamConfig
+from titaninfra.config import StreamConfig
 
 # Fixed steps need a proportion. Use an explicit step count in the plan.
 fixed = StreamConfig(

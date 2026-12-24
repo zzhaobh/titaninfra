@@ -90,6 +90,50 @@ def test_rejects_invalid_hf_source_before_dcp_load(tmp_path, defect):
     assert not dest.exists()
 
 
+def test_lora_reads_only_the_original_hf_weights_and_keeps_new_factors(tmp_path):
+    pytest.importorskip("torchtitan")
+    import torch.distributed.checkpoint as dcp
+    from safetensors.torch import save_file
+    from torchtitan.config.transform import transform_model_config_
+    from torchtitan.config.transform.lora import LoRATransform
+
+    from titaninfra.models import load_model_spec
+
+    cfg = load_model_spec("inkling2_loop", "debugmodel")
+    base = cfg.build()
+    base.init_states()
+    original = base.state_dict()
+    adapter_cls = base.state_dict_adapter_cls
+    weights = adapter_cls(cfg, None).to_hf(original)
+    path = tmp_path / "model.safetensors"
+    save_file(weights, path)
+    cfg = transform_model_config_(cfg, [LoRATransform(rank=4, target_modules=["attention.wq"])])
+    model = cfg.build()
+    model.init_states()
+    adapter = adapter_cls(cfg, None)
+    state = model.state_dict()
+    new = {k: v.clone() for k, v in state.items() if ".lora_" in k}
+    assert len(new) == 2 * len(cfg.layers)
+    destination = adapter.to_hf({k: torch.zeros_like(v) for k, v in state.items() if k not in new})
+    reader = adapter.get_hf_storage_reader(str(tmp_path))
+    dcp.load(destination, storage_reader=reader)
+    incompatible = model.load_state_dict(adapter.from_hf(destination), strict=False)
+    assert set(incompatible.missing_keys) == new.keys() and not incompatible.unexpected_keys
+    for key, tensor in model.state_dict().items():
+        expected = new[key] if key in new else original[key]
+        torch.testing.assert_close(tensor, expected, rtol=0, atol=0, msg=key)
+    # The base reader must still reject extra or missing on-disk tensors.
+    save_file(weights | {"layers.0.attention.wq.lora_a.weight": torch.ones(1)}, path)
+    with pytest.raises(ValueError, match="unexpected HF tensor.*lora_a"):
+        adapter.get_hf_storage_reader(str(tmp_path))
+    del weights["lm_head.weight"]
+    save_file(weights, path)
+    with pytest.raises(ValueError, match="Missing.*lm_head.weight"):
+        adapter.get_hf_storage_reader(str(tmp_path))
+    with pytest.raises(KeyError, match="lora_"):
+        adapter.to_hf(model.state_dict())
+
+
 def test_mini_checks_actual_checkpoint_separately_from_tokenizer(tmp_path):
     pytest.importorskip("torchtitan")
     from titaninfra.models import load_model_spec

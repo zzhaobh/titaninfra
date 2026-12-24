@@ -102,8 +102,9 @@ class HistoryAction(msgspec.Struct):
     """Action applied to one block type in historical turns.
 
     A historical turn occurs strictly before the last user turn. Current-turn
-    blocks are never modified. action is keep, drop, or summarize;
-    summary_template is required for summarize and uses {content}.
+    blocks are never modified. Use keep or drop with the built-in encoders.
+    The normalizer also accepts summarize with an optional nonblank
+    summary_template. Rendering requires encoder support.
     """
     action: Literal["keep", "drop", "summarize"]
     summary_template: str | None = None

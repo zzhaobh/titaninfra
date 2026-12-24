@@ -1,9 +1,8 @@
 """Contracts for the instruction-following gym: data, environment, scoring, recipes.
 
-RED until ``titaninfra.rl.gym.config``/``dataset``/``environment``/``scoring``
-and ``examples.rl.kimi_if`` land: every test imports the production surface
-inside the test body so collection stays clean and each test fails as a
-missing-name failure instead of a collection error.
+The typed settings come from ``titaninfra.config``. The dataset, environment
+and scoring entry points live in ``titaninfra.rl.gym``. Each test imports
+its production dependencies inside the test body.
 
 Pinned contracts (plan Task 3):
 
@@ -163,7 +162,7 @@ _EARLY_FAILURE_TURNS = (
 def test_if_gym_config_is_strict_frozen_and_derives_turns():
     from pydantic import ValidationError
 
-    from titaninfra.rl.gym import IFGymConfig
+    from titaninfra.config import IFGymConfig
 
     config = IFGymConfig()
     assert config.source == "builtin_single"
@@ -192,7 +191,7 @@ def test_if_gym_config_is_strict_frozen_and_derives_turns():
 
 
 def test_pinned_provenance_constants():
-    from titaninfra.rl.gym import config as if_config
+    from titaninfra.config import gym as if_config
 
     assert if_config.IFEVAL_REVISION == "966cd89545d6b6acfd7638bc708b98261ca58e84"
     assert if_config.MULTI_IF_REVISION == "0ab97ce0b45c7f57772e8ba2ac1616f4b00bd3aa"
@@ -313,7 +312,8 @@ def test_builtin_dataset_selection_is_seeded_deterministic_without_replacement()
 
 
 def test_dataset_kwargs_round_trip_through_json():
-    from titaninfra.rl.gym import IFGymConfig, if_gym_dataset
+    from titaninfra.config import IFGymConfig
+    from titaninfra.rl.gym import if_gym_dataset
 
     config = IFGymConfig(source="builtin_multi", split="heldout", size=2, seed=3)
     direct = if_gym_dataset(**config.model_dump(mode="json"))
@@ -373,8 +373,8 @@ def _ifeval_fixture_rows() -> list[dict]:
 
 
 def test_ifeval_adapter_parses_pinned_schema_and_keeps_every_valid_row(monkeypatch):
+    from titaninfra.config.gym import IFEVAL_REVISION
     from titaninfra.rl.gym import dataset as if_dataset
-    from titaninfra.rl.gym.config import IFEVAL_REVISION
 
     rows = _ifeval_fixture_rows()
     calls = []
@@ -427,8 +427,8 @@ def test_ifeval_adapter_parses_pinned_schema_and_keeps_every_valid_row(monkeypat
 
 
 def test_multi_if_adapter_parses_double_encoded_turn_fields(monkeypatch):
+    from titaninfra.config.gym import MULTI_IF_REVISION
     from titaninfra.rl.gym import dataset as if_dataset
-    from titaninfra.rl.gym.config import MULTI_IF_REVISION
 
     rows = []
     for index in range(8):
@@ -1178,8 +1178,7 @@ def test_builtin_selection_is_sha256_ordered_and_independently_recomputed():
 
 def test_kimi_if_recipe_is_synchronous_critic_free_ppo_with_group_only_rubric():
     from examples.rl.kimi_if import make_kimi_if_config
-    from titaninfra.rl import CompositeRubricConfig, PPOConfig, RLConfig, SyncConfig
-    from titaninfra.rl.config import IFEnvironmentConfig
+    from titaninfra.config import CompositeRubricConfig, IFEnvironmentConfig, PPOConfig, RLConfig, SyncConfig
 
     config = make_kimi_if_config(dump_folder="/nonexistent/runs", ckpt_subdir="/nonexistent/ckpt")
 
@@ -1212,7 +1211,7 @@ def test_kimi_if_recipe_is_synchronous_critic_free_ppo_with_group_only_rubric():
 
 def test_kimi_if_recipe_multi_source_derives_three_turns_and_matching_batch():
     from examples.rl.kimi_if import make_kimi_if_config
-    from titaninfra.rl.gym import IFGymConfig
+    from titaninfra.config import IFGymConfig
 
     gym = IFGymConfig(source="builtin_multi", split="train", size=2, seed=1)
     config = make_kimi_if_config(
@@ -1232,9 +1231,8 @@ def test_legacy_if_gym_trusted_paths_normalize_to_the_unified_gym():
     validating; the derived IF invariants still fire after normalization, so a
     hand-written legacy payload can never bypass them."""
     from examples.rl.kimi_if import make_kimi_if_config
-    from titaninfra.rl import GroupTermConfig, RLConfig
-    from titaninfra.rl.config import IFEnvironmentConfig
-    from titaninfra.rl.gym.config import normalize_trusted_path
+    from titaninfra.config import GroupTermConfig, IFEnvironmentConfig, RLConfig
+    from titaninfra.config.gym import normalize_trusted_path
 
     assert normalize_trusted_path("titaninfra.rl.if_gym:if_gym_dataset") == "titaninfra.rl.gym:if_gym_dataset"
     assert normalize_trusted_path("titaninfra.rl.if_gym:make_environment") == "titaninfra.rl.gym:make_if_environment"

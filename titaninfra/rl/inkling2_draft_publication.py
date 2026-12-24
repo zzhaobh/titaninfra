@@ -5,11 +5,11 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any
 
-from titaninfra.rl.inkling2_draft import MINI_DRAFT_SHA256
+from titaninfra.rl.inkling2_draft import MINI_DRAFT_SHA256, is_full_mini_draft_count
 from titaninfra.rl.types import WeightVerification
 
 ROOT_ENV = "TITANINFRA_INKLING2_DRAFT_ROOT"
@@ -45,6 +45,37 @@ def _full_target_counts(row: dict, version: int, owner: str) -> tuple[int, int, 
     ):
         raise ValueError(f"{owner} did not verify the complete online target")
     return row["checksum_count"], row["changed"], row["unchanged"]
+
+
+def validate_live_draft_replies(export: dict | None, version: int, replies: list[WeightVerification]) -> None:
+    """Bind unanimous receiver evidence to the sender before the first probe.
+
+    Generator services validate the export against their configured assets.
+    Transport can still drop the draft fields on *every* reply. Reuse the
+    checkpoint scan rules without duplicating any per-tensor key lists.
+    """
+    receipt = export.get("draft_receipt") if isinstance(export, dict) else None
+    if (
+        export is None
+        or not isinstance(receipt, dict)
+        or type(receipt.get("policy_version")) is not int
+        or receipt["policy_version"] != version
+        or "target_inventory_sha256" in export
+    ):
+        raise ValueError("no matching online draft export for replies starting at generator-0")
+    target = replies[0].inventory_sha256
+    expected = {**export, "target_inventory_sha256": target}
+    for index, reply in enumerate(replies):
+        owner = f"generator-{index}"
+        if (
+            not _digest(target)
+            or not isinstance(reply, DraftVerification)
+            or reply.draft_pair != expected
+            or not _digest(reply.draft_resident_sha256)
+            or reply.total_tensor_count != replies[0].total_tensor_count
+        ):
+            raise ValueError(f"{owner} did not acknowledge the published target and online draft")
+        _full_target_counts({f.name: getattr(reply, f.name) for f in fields(WeightVerification)}, version, owner)
 
 
 def warm_target_pair_sha256(model_sha256: str, target_inventory_sha256: str) -> str:
@@ -170,7 +201,7 @@ class DraftBinding:
                 any(row.get(key) != value for key, value in request.items())
                 or row.get("weight_version") != "default"
                 or row.get("installed_weights") is not True
-                or row.get("verified_tensors") != 54
+                or not is_full_mini_draft_count(row.get("verified_tensors"))
                 or not _digest(row.get("resident_draft_sha256"))
                 or row["resident_draft_sha256"] != first["resident_draft_sha256"]
                 or not _digest(row.get("draft_sha256"))

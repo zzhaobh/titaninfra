@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from titaninfra.rl.config import RendererConfig
+from titaninfra.config import RendererConfig
 from titaninfra.rl.environments.renderer import (
     FamilyMessageRenderer,
     KimiVLRenderer,

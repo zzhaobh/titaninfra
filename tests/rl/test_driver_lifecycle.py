@@ -102,6 +102,8 @@ def test_default_factory_receives_identity_custom_factory_stays_two_args(tmp_pat
         return _FakeRuntime([_committed(1), _committed(2)])
 
     monkeypatch.setattr(facade, "_default_runtime_factory", default)
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr("titaninfra.rl.runtime.monarch._cuda_device_count", lambda: config.resources.allocated_gpu_count)
     result = RLTrainer(config).run()
     assert result.run_dir == str(received[0].paths.attempt_root)
     other = _make_config(tmp_path / "other")

@@ -49,7 +49,8 @@ from tests.rl.test_rl_trainer import (
     _train,
 )
 from tests.wandb_history import _read_wandb_history
-from titaninfra.rl import DiagnosticsConfig, RLTrainer
+from titaninfra.config import RLDiagnosticsConfig
+from titaninfra.rl import RLTrainer
 from titaninfra.rl.scheduling.controller import RunState, StepResult
 from titaninfra.rl.types import Rollout, RolloutGroup, RolloutStatus
 
@@ -526,12 +527,67 @@ def _run(config, runtime):
     return RLTrainer(config, runtime_factory=lambda config, path: runtime).run()
 
 
+@pytest.mark.parametrize("startup", ["missing", "observed", "unexpected"])
+def test_worker_performance_does_not_advance_training_history(tmp_path, startup):
+    from types import SimpleNamespace
+
+    from titaninfra.monitoring.experiment import performance_hparams
+
+    config = _make_config(tmp_path, train=_train(tmp_path, steps=1, accelerator_graph="off"))
+    runtime = _FakeRuntime([_trained(1)])
+    observed = performance_hparams(
+        config.model,
+        config.train,
+        rl=config,
+        trainer_config=SimpleNamespace(
+            training=SimpleNamespace(
+                disable_accelerator_graphs=True,
+                accelerator_graph_per_microbatch_group=False,
+                preprocess_microbatch_groups_lazily=False,
+            ),
+            parallelism=config.model.to_torchtitan_parallelism_config(),
+            precision=SimpleNamespace(
+                param_dtype=config.model.torchtitan_dtype(),
+                dtype=config.model.torchtitan_param_dtype(),
+                reduce_dtype=config.model.torchtitan_reduce_dtype(),
+            ),
+        ),
+    )
+    if startup != "missing":
+        runtime.trainer_performance = observed
+    if startup == "unexpected":
+        observed["resolved"]["untrusted"] = "unverified-worker-string"
+        with pytest.raises(ValueError):
+            _run(config, runtime)
+    else:
+        _run(config, runtime)
+    assert runtime.close_calls == 1
+    attempt = _attempt_dir(config)
+    manifest = json.loads((attempt / "run.json").read_text())
+    assert manifest["performance"]["execution_source"] == "recipe"
+    assert "unverified-worker-string" not in json.dumps(manifest)
+    if startup == "observed":
+        assert manifest["trainer_performance"] == observed
+        assert observed["execution_source"] == "trainer_config"
+    else:
+        assert "trainer_performance" not in manifest
+    events = [event for event in _read_jsonl(attempt) if event.get("event") == "rl_step"]
+    assert len(events) == (0 if startup == "unexpected" else 1)
+
+
 @pytest.mark.parametrize("queued", [False, True], ids=["inline", "queued"])
 def test_committed_steps_export_same_event_to_jsonl_tb_and_offline_wandb(tmp_path, queued):
     config = _make_config(
         tmp_path,
-        train=_train(tmp_path, steps=2, enable_wandb=True, logging={"save_weights": not queued}),
-        diagnostics=DiagnosticsConfig(record_rollouts=True, metric_queue={} if queued else None),
+        train=_train(
+            tmp_path,
+            steps=2,
+            enable_wandb=True,
+            logging={
+                "save_weights": not queued,
+                "rl": RLDiagnosticsConfig(record_rollouts=True, block_metrics=True, metric_queue={} if queued else None),
+            },
+        ),
     )
     thinking = {"thinking/observed_turns": _SLOTS, "thinking/closure_rate": 0.5}
 
@@ -635,8 +691,10 @@ def test_committed_steps_export_same_event_to_jsonl_tb_and_offline_wandb(tmp_pat
 def test_empty_step_exports_serial_evidence_without_fabricated_commit(tmp_path):
     config = _make_config(
         tmp_path,
-        train=_train(tmp_path, steps=2, enable_wandb=True),
-        diagnostics=DiagnosticsConfig(record_rollouts=True),
+        train=_train(
+            tmp_path, steps=2, enable_wandb=True,
+            logging={"rl": RLDiagnosticsConfig(record_rollouts=True)},
+        ),
     )
     draft = {"mtp/loss": 0.25, "mtp/updated": 1, "mtp/depth-1/count": 8}
     empty = dataclasses.replace(_empty_step(0), training_metrics=_combined_training_metrics((draft, draft)))
@@ -673,8 +731,10 @@ def test_empty_step_exports_serial_evidence_without_fabricated_commit(tmp_path):
 def test_failed_but_trained_step_keeps_metrics_available_but_not_durable(tmp_path):
     config = _make_config(
         tmp_path,
-        train=_train(tmp_path, steps=2, enable_wandb=True),
-        diagnostics=DiagnosticsConfig(record_rollouts=True),
+        train=_train(
+            tmp_path, steps=2, enable_wandb=True,
+            logging={"rl": RLDiagnosticsConfig(record_rollouts=True)},
+        ),
     )
     failed = StepResult(
         state=RunState.FAILED,
@@ -787,8 +847,10 @@ def test_evaluation_exports_summary_delta_and_ci_on_policy_version_axis(tmp_path
 def test_resume_continues_serial_version_and_restores_wandb_run_id(tmp_path):
     first = _make_config(
         tmp_path,
-        train=_train(tmp_path, steps=1, enable_wandb=True),
-        diagnostics=DiagnosticsConfig(record_rollouts=True),
+        train=_train(
+            tmp_path, steps=1, enable_wandb=True,
+            logging={"rl": RLDiagnosticsConfig(record_rollouts=True)},
+        ),
     )
     first.train.logging.run_id = "resume-run"
     first_runtime = _FakeRuntime([_trained(1)], record_rollouts=True)
@@ -798,8 +860,10 @@ def test_resume_continues_serial_version_and_restores_wandb_run_id(tmp_path):
 
     second = _make_config(
         tmp_path,
-        train=_train(tmp_path, steps=2, enable_wandb=True, resume_from=str(tmp_path / "outputs" / "ckpt")),
-        diagnostics=DiagnosticsConfig(record_rollouts=True),
+        train=_train(
+            tmp_path, steps=2, enable_wandb=True, resume_from=str(tmp_path / "outputs" / "ckpt"),
+            logging={"rl": RLDiagnosticsConfig(record_rollouts=True)},
+        ),
     )
     second.train.logging.run_id = "resume-run"
     initial_state = {
@@ -854,8 +918,10 @@ def test_cancelled_startup_exports_no_step_events(tmp_path):
 def test_disabled_wandb_keeps_jsonl_and_tensorboard(tmp_path):
     config = _make_config(
         tmp_path,
-        train=_train(tmp_path, steps=2),  # enable_wandb defaults to False
-        diagnostics=DiagnosticsConfig(record_rollouts=True),
+        train=_train(
+            tmp_path, steps=2,
+            logging={"rl": RLDiagnosticsConfig(record_rollouts=True)},
+        ),
     )
     runtime = _FakeRuntime([_trained(1), _trained(2)], record_rollouts=True)
 
@@ -876,8 +942,10 @@ def test_disabled_wandb_keeps_jsonl_and_tensorboard(tmp_path):
 def test_pipeline_deferred_dcp_failure_is_not_reported_durable(tmp_path):
     config = _pipeline_config(
         tmp_path,
-        train=_train(tmp_path, steps=1, enable_wandb=True),
-        diagnostics=DiagnosticsConfig(record_rollouts=True),
+        train=_train(
+            tmp_path, steps=1, enable_wandb=True,
+            logging={"rl": RLDiagnosticsConfig(record_rollouts=True)},
+        ),
     )
     deferred_failure = StepResult(
         state=RunState.FAILED,
@@ -925,8 +993,10 @@ def test_pipeline_deferred_dcp_failure_is_not_reported_durable(tmp_path):
 def test_nonfinite_training_value_counted_and_kept_out_of_scalar_sinks(tmp_path):
     config = _make_config(
         tmp_path,
-        train=_train(tmp_path, steps=1, enable_wandb=True),
-        diagnostics=DiagnosticsConfig(record_rollouts=True),
+        train=_train(
+            tmp_path, steps=1, enable_wandb=True,
+            logging={"rl": RLDiagnosticsConfig(record_rollouts=True)},
+        ),
     )
     metrics = _combined_training_metrics(({"loss": float("inf")}, {}))
     runtime = _FakeRuntime([_trained(1, metrics=metrics)], record_rollouts=True)
@@ -1137,7 +1207,10 @@ def test_resource_environment_and_tool_events_reach_real_offline_sinks(tmp_path)
     from titaninfra.monitoring.resources import ResourceJournal, observation_context, phase
     from titaninfra.rl.metrics_export import build_rl_metrics_exporter
 
-    config = _make_config(tmp_path, train=_train(tmp_path, steps=1, enable_wandb=True))
+    config = _make_config(
+        tmp_path,
+        train=_train(tmp_path, steps=1, enable_wandb=True, logging={"diagnostics": {"resources": {"enabled": True}}}),
+    )
     exporter = None
     try:
         with RunOutput(config.train, config.model_dump, inferred_task="rl", role="driver", rank=0) as output:
@@ -1270,10 +1343,11 @@ def test_default_run_id_resume_uses_only_checkpoint_lineage(tmp_path, monkeypatc
 
     # This is the first durable commit. An empty refresh requires an
     # existing committed version and cannot initialize its lineage.
-    def save_first_step(*, last_step):
+    def save_first_step(*, last_step) -> bool:
         assert last_step is False
         checkpoint.mkdir(parents=True)
         (checkpoint / ".metadata").touch()
+        return True
 
     service = TrainerService(captured[0].model_copy(deep=True), str(tmp_path / "base-model"))
     service._config.train.ckpt_subdir = str(checkpoint.parent)

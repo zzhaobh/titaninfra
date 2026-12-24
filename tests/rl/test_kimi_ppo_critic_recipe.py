@@ -1,11 +1,11 @@
 """Actor-critic PPO tool-math recipe (actor-critic R3 Task 3).
 
 Pins ``examples/rl/kimi_ppo_critic.py``: ``make_kimi_ppo_critic_config``
-reuses the trusted two-turn tool-math :class:`~titaninfra.rl.config.RLConfig`
+reuses the trusted two-turn tool-math :class:`~titaninfra.config.RLConfig`
 field by field and swaps exactly the algorithm arm — a
-:class:`~titaninfra.rl.config.PPOConfig` with
+:class:`~titaninfra.config.PPOConfig` with
 ``advantage_estimator="gae"`` and an explicit immutable
-:class:`~titaninfra.rl.config.CriticConfig`. The model-specific name lives
+:class:`~titaninfra.config.CriticConfig`. The model-specific name lives
 only in this public example; core RL code stays model-neutral. Construction
 is pure (no factory call, no filesystem access, no torch). No Monarch, no
 vLLM.
@@ -18,7 +18,7 @@ from pydantic import ValidationError
 
 from examples.rl.kimi_ppo_critic import make_kimi_ppo_critic_config
 from examples.rl.kimi_tool_math import make_kimi_tool_math_config
-from titaninfra.rl import CriticConfig, PPOConfig, RLConfig
+from titaninfra.config import CriticConfig, PPOConfig, RLConfig
 
 
 def _make_config() -> RLConfig:
@@ -54,7 +54,7 @@ def test_critic_recipe_swaps_only_the_algorithm_arm():
     assert config.stability == base.stability
     assert config.rollout_test == base.rollout_test
     assert config.evaluation == base.evaluation
-    assert config.diagnostics == base.diagnostics
+    assert config.train.logging.rl == base.train.logging.rl
 
 
 def test_critic_recipe_algorithm_shape_mirrors_the_base_and_carries_the_critic():

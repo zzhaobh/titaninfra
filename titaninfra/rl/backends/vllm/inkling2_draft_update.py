@@ -17,6 +17,7 @@ from titaninfra.rl.backends.vllm.inkling2_dspark import (
     _is_sha256,
     verify_production_worker,
 )
+from titaninfra.rl.inkling2_draft import is_full_mini_draft_count
 from titaninfra.rl.inkling2_draft_publication import (
     WARM_BOOTSTRAP_ENV,
     WARM_TARGET_PAIR_ENV,
@@ -258,6 +259,8 @@ def run_online_draft_update(
     ):
         raise ValueError("Draft weights changed without advancing the draft version")
     layout, destinations = _layout(draft, target, manifest["tensors"])
+    if not is_full_mini_draft_count(len(layout)):
+        raise ValueError("Unexpected Inkling Mini draft source tensor count")
     target_start = time.monotonic()
     # The normal checksum middleware is bypassed by the joint collective RPC.
     # Invoke the configured worker scan exactly once. The pinned readback drains
@@ -347,8 +350,7 @@ async def _worker_rpc(weight_client, request, method, *, joint=False, bootstrap=
         or any(rows[0].get(key) != value for key, value in request.items())
         or not _is_sha256(rows[0].get("resident_draft_sha256"))
         or not _is_sha256(rows[0].get("draft_sha256"))
-        or type(rows[0].get("verified_tensors")) is not int
-        or rows[0]["verified_tensors"] <= 0
+        or not is_full_mini_draft_count(rows[0].get("verified_tensors"))
     ):
         raise VLLMResponseError("Invalid single-worker Inkling online draft verification receipt")
     placement = rows[0].get("worker")

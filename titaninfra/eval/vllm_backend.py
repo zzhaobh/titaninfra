@@ -6,9 +6,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
+    from titaninfra.config import EvalConfig
     from titaninfra.data.sft.types import RenderedPrompt
-
-    from .offline import EvalConfig
 
 
 @dataclass(frozen=True)

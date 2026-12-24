@@ -38,7 +38,7 @@ import types
 import pytest
 import torch
 
-from titaninfra.rl.expert_replay import ExpertReplayConfig
+from titaninfra.config import ExpertReplayConfig
 from titaninfra.rl.expert_replay.state import (
     ReplayState,
     activate_replay,
@@ -299,6 +299,46 @@ def test_multiple_layers_accumulate_counts_and_one_rate():
     assert state.native_route_rows == 12  # 4 real rows x 3 layers
     assert state.native_mismatch_rows == 6
     assert state.native_mismatch_rate == pytest.approx(0.5)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.cuda)])
+@pytest.mark.parametrize("inspect_midway", [False, True])
+def test_native_counts_read_once_per_observed_window(monkeypatch, device, inspect_midway):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    # One differing multiset, all-zero legal IDs, an order-only change, and
+    # a masked row that would be a mismatch without the final exclusion.
+    replay = torch.tensor([[2, 2], [0, 0], [1, 2], [-1, -1]], dtype=torch.int16, device=device)
+    native = torch.tensor([[2, 1], [0, 0], [2, 1], [8, 9]], dtype=torch.int64, device=device)
+    state = _state_with_routes(replay[:, None, :].repeat(1, 48, 1), layers=tuple(range(48)))
+    reads = []
+    cpu = torch.Tensor.cpu
+    getitem = torch.Tensor.__getitem__
+
+    def read(tensor):
+        reads.append((tensor.shape, tensor.dtype))
+        return cpu(tensor)
+
+    def index(tensor, key):
+        if isinstance(key, torch.Tensor) and key.dtype == torch.bool:
+            pytest.fail("route stats gathered a variable number of rows")
+        return getitem(tensor, key)
+
+    monkeypatch.setattr(torch.Tensor, "cpu", read)
+    monkeypatch.setattr(torch.Tensor, "__getitem__", index)
+    monkeypatch.setattr(torch.Tensor, "item", lambda _: pytest.fail("per-visit scalar read"))
+    assert state.native_mismatch_rate is None
+    for slot in range(48):
+        _note(state, slot, native)
+        if inspect_midway and slot == 15:
+            assert not reads
+            assert state.native_mismatch_rows == 16
+            assert state.native_route_rows == 48
+    assert len(reads) == int(inspect_midway)
+    assert state.native_route_rows == 144
+    assert state.native_mismatch_rows == 48
+    assert state.native_mismatch_rate == pytest.approx(1 / 3)
+    assert reads == [((2,), torch.int64)] * (1 + int(inspect_midway))
 
 
 def test_native_route_note_rejects_an_unexpected_layer():

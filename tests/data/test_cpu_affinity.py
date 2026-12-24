@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 from pydantic import ValidationError
 
-from titaninfra.config.data import StreamConfig
+from titaninfra.config import StreamConfig
 from titaninfra.data.cpu_affinity import (
     is_multimodal_stream,
     partition,
@@ -255,8 +255,13 @@ def test_train_config_prefetch_and_cpu_fields():
     assert resolve_prefetch_depth(explicit) == 8
     legacy = make_test_train_config(prefetch_factor=5)
     assert resolve_prefetch_depth(legacy) == 5
-    both = make_test_train_config(prefetch_factor=5, prefetch_depth=9)
-    assert resolve_prefetch_depth(both) == 9
+    both = make_test_train_config(prefetch_factor=5, prefetch_depth=5)
+    assert resolve_prefetch_depth(both) == 5
+    with pytest.raises(ValidationError, match="prefetch_depth=9.*prefetch_factor=5"):
+        make_test_train_config(prefetch_factor=5, prefetch_depth=9)
+    with pytest.raises(ValidationError, match="prefetch_factor=65"):
+        make_test_train_config(prefetch_factor=65)
+    assert resolve_prefetch_depth(make_test_train_config(prefetch_factor=64)) == 64
     for bad in (0, 65):
         with pytest.raises(ValidationError):
             make_test_train_config(prefetch_depth=bad)
