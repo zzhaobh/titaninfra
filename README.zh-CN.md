@@ -80,6 +80,8 @@ RL 配方须显式选择调度方式。先用同步调度验证任务和奖励�
 
 </details>
 
+**选择优化器。** `train.optimizer` 支持三种配置。通用训练用 `AdamWConfig`，默认启用 `implementation="fused"`。已有 Muon 混合配方可继续使用 `MuonAdamWConfig`。在支持的 Kimi K3 和 [Inkling 2 Mini 布局](docs/zh-CN/config.md#mini-distmuon)上，新建分布式 Muon 任务优先用 **`DistMuonConfig`**。它对完整逻辑矩阵执行 Newton–Schulz。断点续训时沿用保存时的优化器。
+
 **在 PyCharm 中查字段。** 在实际运行训练的工作树中打开 [Mini SFT 配方](recipes/inkling2_mini/sft.py)。如果从 `lr=` 跳不到声明，可以从 `AdamWConfig` 进入基类，或在有类型标注的配置对象上从 `train.optimizer.lr` 跳转。查看默认值和约束时，也可直接打开 [`train.data_loading`](titaninfra/config/train.py)、[`train.optimizer.lr`](titaninfra/config/optimizer.py) 和 [`train.scheduler.warmup_steps`](titaninfra/config/scheduler.py) 所在的定义文件。
 
 **[修改 SFT 配方](docs/zh-CN/training-settings.md#修改配方)。** 把 `AdamWConfig` 对象传给 `train.optimizer`。用 `TrainConfig.model_validate(...)` 读取字典时，优化器和调度器各自都要填写 `name`。使用 Muon 时，矩阵组的学习率单独设置在 `train.optimizer.muon_lr`。预热参数 `warmup_steps` 和 `warmup_ratio` 二选一，无需预热就写 `warmup_steps=0`。全局梯度裁剪仍由 `train.max_grad_norm` 控制。
@@ -126,7 +128,7 @@ logging = LoggingConfig(
 | `ModelConfig` | `local_compile_regions=None`、`kernel_impls=[]` | 指定编译区域需要 `compile=True`。显式选择内核时，模型和设备都必须支持该实现。 |
 | `TrainConfig` | `accelerator_graph="auto"`、`preprocess_microbatch_groups_lazily=False` | 延迟预处理会逐组构建掩码。此时 `"auto"` 和 `"off"` 均关闭图捕获，强制捕获会报错。 |
 | `AdamWConfig` | `adamw_moment_cpu_offload_fraction=0.0` | 使用 CUDA 上的 Grain 融合 AdamW 时，按字节指定放在主机内存的一阶、二阶矩比例，范围为 0 到 1。按完整参数向上取整，需预留内存和传输时间。 |
-| `DistMuonConfig` | `dist_muon_compile_ns=None`、`dist_muon_ns_backend=None` | Mini [纯文本 SFT](docs/zh-CN/config.md#mini-distmuon) 或 [实验性 GRPO](docs/zh-CN/rl-settings.md#mini-distmuon) 可在 `DistMuonConfig` 中设置 `dist_muon_compile_ns=False` 即时执行。恢复时保持布局和后端一致。 |
+| `DistMuonConfig` | `dist_muon_compile_ns=None`、`dist_muon_ns_backend=None` | Mini [纯文本 SFT](docs/zh-CN/config.md#mini-distmuon) 或 [纯文本 GRPO](docs/zh-CN/rl-settings.md#mini-distmuon) 可在 `DistMuonConfig` 中设置 `dist_muon_compile_ns=False` 即时执行。恢复时保持布局和后端一致。 |
 | `DistMuonConfig` | `max_nccl_ctas_for_comms=None` | 限制 DistMuon 矩阵传输的 NCCL 线程块数。Kimi K3 要求 `data_loading="full_preload"` 和 `tp=1`，默认上限为 8。Mini 默认为 0（不设上限）。设置正数时，参数须驻留在 GPU。 |
 
 按训练阶段选择 `from titaninfra import Trainer` 或 `from titaninfra.rl import RLTrainer`。

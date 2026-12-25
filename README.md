@@ -81,6 +81,8 @@ Choose a schedule explicitly in each RL recipe. Start synchronously to check tas
 
 </details>
 
+**Choose an optimizer.** Set `train.optimizer` to `AdamWConfig` for general training. It defaults to `implementation="fused"`. Keep `MuonAdamWConfig` for existing hybrid recipes. For new distributed Muon runs on supported Kimi K3 and [Inkling 2 Mini layouts](docs/en/config.md#mini-distmuon), prefer **`DistMuonConfig`**. It applies Newton–Schulz to whole logical matrices. Resume with the optimizer that wrote the checkpoint.
+
 **Find a field in PyCharm.** Open the [Mini SFT recipe](recipes/inkling2_mini/sft.py) in the checkout you run. If Go to Declaration on `lr=` opens nothing, follow `AdamWConfig` to its base class or use `train.optimizer.lr` on a typed config. The field definitions show the defaults and constraints for [`train.data_loading`](titaninfra/config/train.py), [`train.optimizer.lr`](titaninfra/config/optimizer.py) and [`train.scheduler.warmup_steps`](titaninfra/config/scheduler.py).
 
 **[Edit the SFT recipe](docs/en/training-settings.md#edit-a-recipe).** Pass an `AdamWConfig` object as `train.optimizer`. When calling `TrainConfig.model_validate(...)` with dictionaries, include `name` in both `optimizer` and `scheduler`. For Muon matrix groups, set `train.optimizer.muon_lr` separately. Choose either `warmup_steps` or `warmup_ratio`. Set `warmup_steps=0` to skip warmup. Global gradient clipping stays on `train.max_grad_norm`.
@@ -130,7 +132,7 @@ then change one setting at a time on the same batch.
 | `ModelConfig` | `local_compile_regions=None`, `kernel_impls=[]` | Region selection requires `compile=True`. Explicit kernel requests must pass the device and model checks. |
 | `TrainConfig` | `accelerator_graph="auto"`, `preprocess_microbatch_groups_lazily=False` | Lazy preprocessing builds masks one group at a time. Both `"auto"` and `"off"` run eagerly in this mode. Forcing graph capture raises an error. |
 | `AdamWConfig` | `adamw_moment_cpu_offload_fraction=0.0` | For fused Grain AdamW on CUDA, choose a fraction from 0 to 1 of moment bytes to hold on the host. Budget for whole parameters and transfer time. |
-| `DistMuonConfig` | `dist_muon_compile_ns=None`, `dist_muon_ns_backend=None` | For Mini [text SFT](docs/en/config.md#mini-distmuon) or [experimental GRPO](docs/en/rl-settings.md#mini-distmuon), set `dist_muon_compile_ns=False` for eager execution. Keep the layout and backend fixed on resume. |
+| `DistMuonConfig` | `dist_muon_compile_ns=None`, `dist_muon_ns_backend=None` | For Mini [text SFT](docs/en/config.md#mini-distmuon) or [text GRPO](docs/en/rl-settings.md#mini-distmuon), set `dist_muon_compile_ns=False` for eager execution. Keep the layout and backend fixed on resume. |
 | `DistMuonConfig` | `max_nccl_ctas_for_comms=None` | Limit NCCL blocks for DistMuon transfers. Kimi K3 requires `data_loading="full_preload"` and `tp=1`. Its default is 8. Mini defaults to 0 (uncapped). A positive cap requires GPU-resident parameters. |
 
 Launch training with `from titaninfra import Trainer` or `from titaninfra.rl import RLTrainer`.

@@ -53,8 +53,8 @@ order in the environment dataset, using its seed option if available.
 With `train.optimizer=MuonAdamWConfig(...)`, leave `algorithm.critic.lr_multiplier`
 unset. Use AdamW for a separate value-head learning rate.
 For `train.optimizer=DistMuonConfig(...)`, Kimi K3 requires `model.tp=1`.
-Omit `train.optimizer.dist_muon_compile_ns` for K3. [Mini text GRPO](#mini-distmuon)
-uses a separate experimental profile.
+Omit `train.optimizer.dist_muon_compile_ns` for K3. For [Mini text GRPO](#mini-distmuon),
+set it explicitly to select eager or compiled Newton–Schulz for the chosen layout.
 
 ### Mini GRPO
 
@@ -89,8 +89,9 @@ different kernel when the first width changes.
 
 ### Mini DistMuon
 
-The Mini GRPO recipe defaults to `MuonAdamW`. To inspect the experimental
-DistMuon settings in a source checkout, use the [OpenMath example](../../examples/rl/inkling2_mini_grpo.py).
+The [Mini GRPO recipe](../../recipes/inkling2_mini/grpo.py) defaults to `MuonAdamW`.
+For new distributed Muon runs on the layouts below, prefer **DistMuon**.
+The [OpenMath example](../../examples/rl/inkling2_mini_grpo.py) shows how to enable whole-matrix updates.
 Choose a positive `muon_lr` explicitly. The value below illustrates the scaling.
 
 ```python

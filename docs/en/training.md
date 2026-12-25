@@ -785,9 +785,11 @@ global total by elapsed wall time in seconds and GPU count.
 Mini DeepEP is experimental. End-to-end training, recovery and speedups
 remain unverified.
 
-### Experimental DistMuon for text SFT
+### DistMuon for text SFT
 
-Keep AdamW as the baseline. A separate two-update EP8 comparison on eight GPUs
+For new distributed Muon runs on the Mini layouts below, prefer **DistMuon**.
+The supplied SFT recipe uses AdamW. Keep it as the baseline when comparing optimizers.
+A separate two-update EP8 comparison on eight GPUs
 measured negative log-likelihood on 20 answer tokens from general questions.
 It increased by 0.132 nats per token with TitanInfra and 0.120 with TorchTitan.
 Both exceeded the 0.02 limit for this small sample. Longer-run stability,

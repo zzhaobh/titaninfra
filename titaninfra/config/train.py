@@ -224,7 +224,9 @@ class TrainConfig(ConfigModel):
     optimizer: AdamWConfig | MuonAdamWConfig | DistMuonConfig = Field(
         discriminator="name",
         description=(
-            "Choose AdamWConfig, MuonAdamWConfig or DistMuonConfig. The optimizer owns base learning rates, "
+            "AdamWConfig uses fused updates by default. MuonAdamWConfig selects matrices by size. "
+            "Prefer DistMuonConfig for new distributed Muon runs on supported Kimi K3 and Mini layouts. "
+            "The optimizer owns base learning rates, "
             "moment precision, implementation, matrix settings and ordered layer rate overrides."
         ),
     )

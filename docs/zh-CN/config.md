@@ -714,6 +714,13 @@ TorchTitan 会导入列表中的模块，并对匹配的组件应用替换函数
 
 ### 优化器与 LR 调度
 
+`train.optimizer` 提供三种正式选项。通用训练可选 `AdamWConfig`，默认使用融合实现（`implementation="fused"`）。
+`MuonAdamWConfig` 适合按张量大小选择 Muon 参数的混合配方。新建分布式 Muon 任务时，
+在支持的 Kimi K3 和 [Mini 布局](#mini-distmuon)上优先选 **`DistMuonConfig`**，让 FlexShard 按完整逻辑矩阵分配计算。
+
+从 MuonAdamW 切换到 DistMuon 时，用模型权重启动新任务，重新初始化优化器和调度器。
+核对参数分组、`muon_lr` 和 `muon_scale_factor`。从 DistMuon 完整断点续训时，沿用原优化器、布局和后端。
+
 从 `titaninfra.config` 导入以下具体类型。`TrainConfig` 要求各选一个优化器和调度器，
 普通训练与 RL 使用相同的入口。Python 构造器自动填入 `name`。传字典给 `model_validate` 时，
 `optimizer` 与 `scheduler` 的字典各自必须包含 `name`。完整对象的例子见[必填字段](#必填字段)。
@@ -818,7 +825,7 @@ Kimi K3 DistMuon 要求 `data_loading="full_preload"` 和 `tp=1`。布局由 Fle
 
 Inkling 2 Mini 使用 Grain 时，AdamW 和 DistMuon 都要求在 `ModelConfig` 中设置
 `dtype="bf16"`、`param_dtype="fp32"`，在优化器上设置
-`state_dtype="bf16"`。[Mini DistMuon 完整配方](training.md#纯文本-sft-的实验性-distmuon-配置)
+`state_dtype="bf16"`。[Mini DistMuon 完整配方](training.md#纯文本-sft-的-distmuon-配置)
 使用共享学习率，并列出了配套的并行布局和检查点设置。
 
 ### Mini DistMuon
@@ -834,7 +841,7 @@ Inkling 2 Mini 使用 Grain 时，AdamW 和 DistMuon 都要求在 `ModelConfig` 
   `local_batch_size=1`、`global_batch_size=8`，`seq_len=512` 或 `1024`。
   建议先使用 `ep_backend="standard"`。切换[专家通信后端](#moe-模型选项)后，
   仍须保留完整的逻辑矩阵。
-- **[实验性纯文本 GRPO](rl-settings.md#mini-distmuon)** 直接接收 rollout 批次。
+- **[纯文本 GRPO](rl-settings.md#mini-distmuon)** 直接接收 rollout 批次。
   省略 `train.data_loading`，设置 `ep_backend="standard"`。保持 `train.chunked_loss=False` 和 `train.loss_num_chunks=1`，
   通过 `algorithm.num_loss_chunks` 配置策略损失分块。
 

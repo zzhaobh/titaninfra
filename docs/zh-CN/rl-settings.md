@@ -51,7 +51,7 @@ RL 即使显式设置辅助损失权重为零也会报错。模型家族限制�
 使用 `train.optimizer=MuonAdamWConfig(...)` 时，请省略 `algorithm.critic.lr_multiplier`。
 若需为价值头单独设置学习率，请用 AdamW。Kimi K3 使用 `train.optimizer=DistMuonConfig(...)`
 时要求 `model.tp=1`，并省略 `train.optimizer.dist_muon_compile_ns`。
-[Mini 纯文本 GRPO](#mini-distmuon) 使用单独的实验配置。
+[Mini 纯文本 GRPO](#mini-distmuon) 需要显式指定 `train.optimizer.dist_muon_compile_ns`。
 
 ### Mini GRPO
 
@@ -82,8 +82,9 @@ RL 即使显式设置辅助损失权重为零也会报错。模型家族限制�
 
 ### Mini DistMuon
 
-Mini GRPO 配方默认使用 `MuonAdamW`。在源码目录中，可以用
-[OpenMath 示例](../../examples/rl/inkling2_mini_grpo.py) 查看实验性 DistMuon 配置。
+[Mini GRPO 配方](../../recipes/inkling2_mini/grpo.py) 默认使用 `MuonAdamW`。
+新建分布式 Muon 任务时，在以下布局上优先选择 **DistMuon**。
+[OpenMath 示例](../../examples/rl/inkling2_mini_grpo.py) 展示了如何启用完整矩阵更新。
 须显式指定正数 `muon_lr`。下例的数值仅用于演示缩放计算。
 
 ```python

@@ -796,6 +796,14 @@ components. Enabling the plugin alone does not select a RoPE override.
 
 ### Optimizer and LR scheduling
 
+`train.optimizer` supports three optimizers. For general training, `AdamWConfig` uses the fused implementation by default (`implementation="fused"`).
+Use `MuonAdamWConfig` for hybrid recipes that select Muon parameters by tensor size.
+For new distributed Muon runs on supported Kimi K3 and [Mini layouts](#mini-distmuon), prefer **`DistMuonConfig`**.
+FlexShard assigns computation by whole logical matrix.
+
+To switch from MuonAdamW to DistMuon, start a new run from model weights and initialize fresh optimizer and scheduler state.
+Review parameter groups, `muon_lr` and `muon_scale_factor`. For a full DistMuon restart, keep the saved optimizer, layout and backend.
+
 Import the concrete types below from `titaninfra.config`. Supply one optimizer and one
 scheduler to `TrainConfig` for both ordinary training and RL. Python constructors supply
 their own `name`. When passing dictionaries to `model_validate`, include `name` in
@@ -874,7 +882,7 @@ All fields below belong to `train.optimizer`. The first ten require explicit inp
 | `muon_scale_factor` | `1.0`, K3 DistMuon `0.2` | Scale the update. Both DistMuon paths require `0.2`. |
 | `muon_gather_mode` | `False` | For MuonAdamW, `False` applies the BlockMuon approximation to each 2D shard and requires the same DP and shard degrees on a full Grain resume. `True` gathers 2D weights for full-matrix Newton–Schulz and permits resizing if the other checks pass. Mini DistMuon requires `True`. |
 | `dist_muon_compile_ns` | `None` | For Mini DistMuon in text SFT or GRPO, set `False` for eager Newton–Schulz. Only EP4 with the TitanInfra optimizer supports `True` for compiled execution. Omit for Kimi K3. |
-| `dist_muon_ns_backend` | `None` | The Mini candidate defaults to TitanInfra quintic NS (`titaninfra`). The `torchtitan` reference requires eager BF16. Keep backend fixed across restarts. |
+| `dist_muon_ns_backend` | `None` | Mini defaults to TitanInfra quintic NS (`titaninfra`). The `torchtitan` reference requires eager BF16. Keep backend fixed across restarts. |
 | `max_nccl_ctas_for_comms` | `None` | DistMuon only. Cap NCCL thread blocks for matrix transfers. Omit to keep Kimi K3 at 8 and Mini uncapped. Use `0` to remove the cap. Positive integers up to `2147483647` require CUDA/NCCL and GPU-resident parameters. Lower caps may leave more room for compute. |
 | `muon_ns_inductor_deterministic` | `None` | Pin Inductor determinism to true or false for MuonAdamW or compiled Mini DistMuon. Omit for native reference and eager Mini. Match replay. |
 | `muon_qk_clip_tau` | `None` | MuonAdamW only. A finite positive threshold enables an extra post-step [QK-Clip hook](research.md#qk-clip-thresholds). |
@@ -911,7 +919,7 @@ and `param_dtype="fp32"` unless the model profile requires another precision.
 For Inkling 2 Mini with Grain, both AdamW and DistMuon require `dtype="bf16"`
 and `param_dtype="fp32"` in `ModelConfig` and `state_dtype="bf16"`
 on the optimizer.
-The [complete Mini DistMuon recipe](training.md#experimental-distmuon-for-text-sft)
+The [complete Mini DistMuon recipe](training.md#distmuon-for-text-sft)
 uses a shared rate and shows the matching mesh and checkpoint settings.
 
 ### Mini DistMuon
@@ -929,7 +937,7 @@ trainable routers. Set `freeze_params=["vision_encoder"]`. Omit
   `local_batch_size=1`, `global_batch_size=8` and `seq_len=512` or `1024`.
   Start with `ep_backend="standard"`. Changing the [expert backend](#moe-model-options)
   preserves the full-matrix requirement.
-- **[Experimental text GRPO](rl-settings.md#mini-distmuon)** receives rollout
+- **[Text GRPO](rl-settings.md#mini-distmuon)** receives rollout
   batches. Omit `train.data_loading` and use `ep_backend="standard"`. Keep
   `train.chunked_loss=False` and `train.loss_num_chunks=1`. Configure
   policy loss chunks with `algorithm.num_loss_chunks`.

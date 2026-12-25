@@ -123,7 +123,7 @@ class _AdamGroups(ConfigModel):
 
 
 class AdamWConfig(_AdamGroups):
-    """Use AdamW for every trainable parameter."""
+    """Use AdamW for every trainable parameter with fused updates by default."""
 
     name: Literal["AdamW"] = Field(default="AdamW", description="Optimizer tag for AdamW.")
     adamw_moment_cpu_offload_fraction: float = Field(
@@ -205,7 +205,11 @@ class MuonAdamWConfig(_MuonGroups):
 
 
 class DistMuonConfig(_MuonGroups):
-    """Use FlexShard to apply Newton-Schulz to complete K3 or Mini matrices."""
+    """Prefer this optimizer for new distributed Muon runs on supported Kimi K3 and Mini layouts.
+
+    FlexShard assigns whole logical matrices to Newton-Schulz updates.
+    Resume an existing run with the optimizer and layout saved in its checkpoint.
+    """
 
     name: Literal["DistMuon"] = Field(default="DistMuon", description="Optimizer tag for distributed Muon.")
     dist_muon_compile_ns: bool | None = Field(
