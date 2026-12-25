@@ -3957,7 +3957,8 @@ def test_bound_resume_allows_only_accounted_empty_steps(monkeypatch, tmp_path, b
             _initialize(fakes)
     else:
         _initialize(fakes)
-        assert _run(fakes.service.resume_state())["data_cursor"] == 4
+        resumed = _run(fakes.service.resume_state())
+        assert resumed["data_cursor"] == 4 and resumed["consecutive_empty"] == 1
 
 
 def _bound_publication():
@@ -3990,7 +3991,7 @@ def test_plain_empty_draws_keep_publication_across_resume_and_replace_it_on_upda
         later = _read_sidecar(fakes.ckpt_root, 1)
         assert later == {**empty, **publication}
         fakes = _initialize(_resumed_service(monkeypatch, tmp_path, step=1, sidecar=later, restored_resume=mirror))
-        assert _run(fakes.service.resume_state()) == later
+        assert _run(fakes.service.resume_state()) == {**later, "consecutive_empty": serial - 1}
 
     _run(fakes.service.train(_admitted_groups(fakes), expected_version=1))
     updated = {key: dict(value, policy_version=2, weight_version="2") for key, value in publication.items()}
@@ -4034,14 +4035,14 @@ def test_plain_missing_both_records_only_tolerated_after_legacy_refresh(monkeypa
         _initialize(_resumed_service(monkeypatch, tmp_path, step=1, sidecar=sidecar, restored_resume=mirror))
     sidecar["totals"] = {"accepted": 4, "excluded": 4, "pending": 0}
     fakes = _initialize(_resumed_service(monkeypatch, tmp_path, step=1, sidecar=sidecar, restored_resume=mirror))
-    assert _run(fakes.service.resume_state()) == sidecar
+    assert _run(fakes.service.resume_state()) == {**sidecar, "consecutive_empty": 1}
     next_empty = dict(_barrier_state(1, 6, 3), totals={"accepted": 4, "excluded": 8, "pending": 0})
     _run(fakes.service.save_checkpoint(next_empty, optimizer_updated=False))
     later = _read_sidecar(fakes.ckpt_root, 1)
     assert later["weight_receipt"] is later["weight_verification"] is None
     assert _run(_initialize(_resumed_service(
         monkeypatch, tmp_path, step=1, sidecar=later, restored_resume=mirror
-    )).service.resume_state()) == later
+    )).service.resume_state()) == {**later, "consecutive_empty": 2}
 
 
 @pytest.mark.parametrize("key", ["weight_receipt", "weight_verification"])
@@ -4166,6 +4167,9 @@ def test_unbound_mini_draft_commit_and_empty_cursor_keep_the_same_dcp(monkeypatc
     for field in ("weight_receipt", "weight_verification", "checkpoint_integrity", "inkling2_mtp"):
         assert later[field] == saved[field]
     assert later["data_cursor"] == 4
+    fakes.service._resume_state.loaded = fakes.engine.saved_resume_values[-1]
+    fakes.service._restore_joint_state(fakes.engine)
+    assert _run(fakes.service.resume_state())["consecutive_empty"] == 1
     fakes.service._mtp = SimpleNamespace(receipt=lambda step: dict(draft, draft_version=0))
     with pytest.raises(_service_module().TrainerStateError, match="draft changed"):
         _run(fakes.service.save_checkpoint(empty, optimizer_updated=False))

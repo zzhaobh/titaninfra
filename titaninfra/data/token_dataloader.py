@@ -255,6 +255,8 @@ class TokenTextDataLoader(BaseDataLoader):
             BaseDataLoader.Config.__post_init__(self)
             if type(self.num_workers) is not int or self.num_workers != 0:
                 raise ValueError("TokenTextDataLoader packs in the current process. Set num_workers=0.")
+            if type(self.gas) is not int or self.gas < 1:
+                raise ValueError("full_preload requires a positive microbatch count per step")
             if not self.streams:
                 raise ValueError("TokenTextDataLoader requires at least one stream")
 
@@ -275,6 +277,8 @@ class TokenTextDataLoader(BaseDataLoader):
         super().__init__()
         self.config = config
         self.dp_world_size = max(1, int(dp_world_size))
+        self._source_dp = self.dp_world_size
+        self._resized = False
         self.dp_rank = int(dp_rank)
         self.size = int(max_context_length)
         self._num_tokens = int(num_tokens_per_microbatch)
@@ -361,7 +365,7 @@ class TokenTextDataLoader(BaseDataLoader):
             if label_vocab is not None and label_vocab > 0
             else selector
         )
-        self._generator = self._microbatch_loop()
+        self._generator = self._microbatch_loop(self._draw_rows())
 
     def _tok_for(self, stream: StreamConfig):
         return self._text_tok if stream.data_type == "text" else self._msg_tok
@@ -392,7 +396,7 @@ class TokenTextDataLoader(BaseDataLoader):
             self._pools[key] = pool
         return pool
 
-    def _microbatch_loop(self):
+    def _draw_rows(self):
         rng = random.Random(self.config.shuffle_seed)
         cursors = [0] * len(self.streams_eff)
         epochs = [0] * len(self.streams_eff)
@@ -418,9 +422,13 @@ class TokenTextDataLoader(BaseDataLoader):
             local_items = global_items[start:end]
             while len(local_items) < self.local_bs:
                 local_items.append(next_chunk(0))
+            produced += 1
+            yield local_items
+
+    def _microbatch_loop(self, draws):
+        for local_items in draws:
             batch = self._collate(local_items)
             self._yielded += 1
-            produced += 1
             yield batch
 
     def __iter__(self):
@@ -430,23 +438,79 @@ class TokenTextDataLoader(BaseDataLoader):
         return next(self._generator)
 
     def state_dict(self) -> dict:
+        # Keep the three v1 DCP paths. The tuple is one bytes leaf, so a v1
+        # reader calling int(yielded) fails instead of replaying the wrong count.
         return {
-            "token_loader_version": 1,
-            "yielded": int(self._yielded),
+            "token_loader_version": 2,
+            "yielded": (self._yielded, self.local_bs, self.config.gas, self.size),
             "world_size": self.dp_world_size,
         }
+
+    def _restore_position(self, state: dict) -> tuple[int, int, bool]:
+        """Translate the global packed-row cursor to the destination DP mesh."""
+        version = state.get("token_loader_version")
+        source_dp = state.get("world_size")
+        if type(version) is not int or version not in (1, 2):
+            raise ValueError("Unsupported full_preload token_loader_version")
+        if type(source_dp) is not int or source_dp < 1:
+            raise ValueError("Invalid full_preload world_size")
+        cursor = state.get("yielded")
+        width = self.dp_world_size * self.local_bs
+        rows_per_step = width * self.config.gas
+        if version == 1:
+            # Historical saves require the original local batch and sequence length.
+            count, local_bs = cursor, self.local_bs
+            if rows_per_step % (local_bs * source_dp):
+                raise ValueError("Incompatible full_preload v1 batch size")
+        else:
+            if not isinstance(cursor, tuple) or len(cursor) != 4 or any(type(x) is not int for x in cursor):
+                raise ValueError("Invalid full_preload v2 cursor")
+            count, local_bs, gas, length = cursor
+            if local_bs < 1 or gas < 1 or length != self.size or source_dp * local_bs * gas != rows_per_step:
+                raise ValueError("full_preload requires the same sequence length and global batch size")
+        if type(count) is not int or count < 0:
+            raise ValueError("Invalid full_preload yielded count")
+        target, remainder = divmod(count * source_dp * local_bs, width)
+        resized = (source_dp, local_bs) != (self.dp_world_size, self.local_bs)
+        if resized and (not self.config.repeat or remainder or target % self.config.gas):
+            raise ValueError("Resize full_preload only at a complete optimizer step")
+        if self._max_microbatches is not None and target > self._max_microbatches:
+            raise ValueError("full_preload cursor exceeds the finite input budget")
+        if self.config.training_steps is not None and target > self.config.training_steps * self.config.gas:
+            raise ValueError("full_preload cursor exceeds the training horizon")
+        return target, source_dp, resized
 
     def load_state_dict(self, state: dict) -> None:
         if not state:
             return
-        target = int(state.get("yielded", 0))
-        self._generator = self._microbatch_loop()
-        self._yielded = 0
+        target, source_dp, resized = self._restore_position(state)
+        # Advance only sampling and packing. Already consumed rows never need
+        # token collation or multimodal tensor assembly during replay.
+        draws = self._draw_rows()
         for _ in range(target):
-            try:
-                next(self._generator)
-            except StopIteration:
-                break
+            next(draws)
+        self._generator = self._microbatch_loop(draws)
+        self._yielded = target
+        self._source_dp = source_dp
+        self._resized = resized
+
+    def reconcile_train_state(self, engine) -> None:
+        """Check both restored counters before training and rebase the per-rank token count."""
+        if engine is None:
+            if self._resized:
+                raise ValueError("Resizing full_preload requires the saved train_state")
+            return
+        step, seen = engine.num_completed_steps, engine.ntokens_seen
+        if type(step) is not int or step < 0 or step * self.config.gas != self._yielded:
+            raise ValueError("full_preload cursor and train_state.step disagree")
+        # TorchTitan counts padded input slots once per physical microbatch,
+        # divided by CP. TP and PP copies do not multiply the loss mesh.
+        cp = engine.parallelism_context.cp
+        per_rank, remainder = divmod(self._num_tokens, cp)
+        expected = self._yielded * per_rank
+        if remainder or type(seen) is not int or seen * self._source_dp != expected * self.dp_world_size:
+            raise ValueError("full_preload cursor and train_state.ntokens_seen disagree")
+        engine.ntokens_seen = expected
 
     def close(self) -> None:
         self.closed = True

@@ -37,6 +37,7 @@ def migrate_gpu_manifest(fields: Mapping[str, Any]) -> dict[str, Any]:
     resources, generator, schedule = dict(original), dict(data["generator"]), dict(data["schedule"])
     if resources.keys() & {
         "gpus",
+        "environment_gpus",
         "shared_gpu_memory_utilization",
         "dedicated_gpu_memory_utilization",
         "sleep_level",

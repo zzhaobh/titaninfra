@@ -48,20 +48,24 @@ def assert_joint_checksum_launch(enabled, raw, converted):
     command, _, env = monarch._default_generator_server_spec(profiled, str(converted), 1, factory_draft=(raw, {}))
     assert dict(env)["TITANINFRA_FULL_CHECKSUM_MODE"] == "profile"
     assert command[command.index("--worker-extension-cls") + 1].endswith(".DSparkDigestWorker")
-    for size in (None, 1, 16, 64):
-        payload["weights"].update(full_checksum_mode="pinned", full_checksum_buffer_mib=size)
-        pinned = RLConfig.model_validate(payload)
-        command, _, env = monarch._default_generator_server_spec(pinned, str(converted), 1, factory_draft=(raw, {}))
-        assert dict(env)["TITANINFRA_FULL_CHECKSUM_MODE"] == "pinned"
-        assert dict(env)["TITANINFRA_FULL_CHECKSUM_BUFFER_MIB"] == str(16 if size is None else size)
-        assert command[command.index("--worker-extension-cls") + 1].endswith(".DSparkDigestWorker")
-    for bad in (True, "16", 0, 65):
-        payload["weights"]["full_checksum_buffer_mib"] = bad
-        with pytest.raises(ValidationError, match="full_checksum_buffer_mib"):
+    for mode in ("pinned", "paired"):
+        for size in (None, 1, 16, 64):
+            payload["weights"].update(full_checksum_mode=mode, full_checksum_buffer_mib=size)
+            staged = RLConfig.model_validate(payload)
+            command, _, env = monarch._default_generator_server_spec(staged, str(converted), 1, factory_draft=(raw, {}))
+            assert dict(env)["TITANINFRA_FULL_CHECKSUM_MODE"] == mode
+            assert dict(env)["TITANINFRA_FULL_CHECKSUM_BUFFER_MIB"] == str(16 if size is None else size)
+            assert dict(env)["TITANINFRA_FULL_CHECKSUM_REPLICA"] == "1"
+            assert command[command.index("--worker-extension-cls") + 1].endswith(".DSparkDigestWorker")
+            assert command[command.index("--middleware") + 1].endswith(".full_digest_middleware")
+        for bad in (True, "16", 0, 65):
+            payload["weights"]["full_checksum_buffer_mib"] = bad
+            with pytest.raises(ValidationError, match="full_checksum_buffer_mib"):
+                RLConfig.model_validate(payload)
+        payload["weights"].update(full_checksum_buffer_mib=16, verification_mode="sampled")
+        with pytest.raises(ValidationError, match="requires verification_mode='full'"):
             RLConfig.model_validate(payload)
-    payload["weights"].update(full_checksum_buffer_mib=16, verification_mode="sampled")
-    with pytest.raises(ValidationError, match="requires verification_mode='full'"):
-        RLConfig.model_validate(payload)
+        payload["weights"]["verification_mode"] = "full"
     payload = enabled.model_dump()
     payload["generator"]["inkling2_joint_verification"] = 1
     with pytest.raises(ValidationError, match="inkling2_joint_verification"):

@@ -18,9 +18,10 @@
 | [`LoggingConfig`](training-settings.md) | 标量上报、探针、[性能分析](#profilingconfig)、RL 记录和检查点写入 |
 | [`RLConfig`](rl-settings.md#1-配方) | 任务、采样、算法、调度和策略发布 |
 | [`ColocatedGPUConfig` 或 `DisjointGPUConfig`](rl-settings.md#5-资源) | 训练卡分配、生成副本、每卡显存预算和休眠 |
+| [`VectorEnvironmentConfig`](rl-settings.md#vectorenvironmentconfig) | 同步 GRPO 的仿真器工厂、每卡并发会话数和组批等待时间 |
 | [`RLGeneratorConfig`](rl-settings.md#rlgeneratorconfig) | 生成服务、上下文、前缀缓存和超时 |
 
-在 CPU 上运行下面的代码，可以列出 `titaninfra.config` 的 103 个公开名称。
+在 CPU 上运行下面的代码，可以列出 `titaninfra.config` 的 104 个公开名称。
 `preflight` 和 [`inkling2_loop_settings`](training.md#inkling-2-mini) 两个函数会显示调用签名。
 每个 Pydantic 字段依次显示类型、必填标记或默认值、约束元数据。
 `PackStrategy` 和 `ScheduleMode` 会列出所有可选值。
@@ -271,6 +272,8 @@ candidate = report.require_valid()
 
 训练网格按两张训练卡计算，第三张卡运行一个 vLLM 副本。
 [共享布局](rl-settings.md#5-资源)中，重叠的卡只计一次。RL 控制器当前仅支持单机。
+换用[向量环境模板](rl-settings.md#vectorenvironmentconfig)时，设 `gpus_per_node=4`，
+把一张专用环境卡计入申请量。训练网格仍然只用两张训练卡。规划通过后，仍需另行验证仿真器及其显存占用。
 
 <a id="选择数据后端"></a>
 
@@ -423,7 +426,7 @@ accumulation_groups = global_batch_size / rows_per_group
 input_positions_per_step = global_batch_size × seq_len
 ```
 
-`world_size` 只计算分配给训练的进程。RL 使用 `resources.trainer_gpus`，与控制进程和生成卡数无关。
+`world_size` 只计算分配给训练的进程。RL 使用 `resources.trainer_gpus`，与控制进程、生成卡和环境卡数量无关。
 设为 `dp_shard=-1` 时，训练进程数除以 `dp_replicate × cp × tp × pp` 的结果必须是正整数。
 显式填写 `dp_shard` 时必须等于这个商。有路由专家时，`ep` 必须同时整除
 `dp_shard × cp × tp` 和路由专家数。例如 8 张训练卡、2 个副本且 CP=TP=PP=1 时，
@@ -767,7 +770,9 @@ MuonAdamW 跳过冻结参数。可训练张量的元素总数达到 `muon_min_nd
   `routed_experts.w13.weight` 结尾。
 
 其余可训练参数由 AdamW 更新。Muon 对本地专家矩阵批量执行 Newton–Schulz，
-每个专家的 W13 门控投影和上投影分别计算。`muon_gather_mode` 仅作用于分片的二维矩阵。
+每个专家的 W13 门控投影和上投影分别计算。`muon_gather_mode=True` 只聚合二维矩阵。
+三维和四维专家张量可以沿专家轴分片。若沿末两维中的任一维实际拆分了单个矩阵的行或列，
+Muon 构造器会在此模式下拒绝该布局。
 
 下表字段均属于 `train.optimizer`。前十项是 MuonAdamW 和 Mini DistMuon 必填的显式选择。表内数字是字段声明值，Mini 的固定要求见右栏。
 
@@ -782,7 +787,7 @@ MuonAdamW 跳过冻结参数。可训练张量的元素总数达到 `muon_min_nd
 | `muon_include_router` | `False`，K3 DistMuon 为 `True` | MuonAdamW 设为 `True` 时仅取消对二维参数名中 `gate` 的排除，元素数阈值仍然有效。Mini DistMuon 必须为 `False`。 |
 | `muon_ns_dtype` | `"bf16"` | Newton–Schulz 计算精度。K3 DistMuon 固定为 BF16。Mini 支持 FP32 的布局见下表。 |
 | `muon_scale_factor` | `1.0`，K3 DistMuon 为 `0.2` | 更新缩放系数。两种 DistMuon 都要求 `0.2`。 |
-| `muon_gather_mode` | `False` | MuonAdamW 设为 `False` 时对二维权重的各个分片做近似计算，全量恢复 Grain 检查点时须保持 DP 总度数和每个副本的分片数不变。设为 `True` 时聚合完整二维矩阵执行 Newton–Schulz，其余检查通过后可扩缩容。Mini DistMuon 必须设为 `True`。 |
+| `muon_gather_mode` | `False` | MuonAdamW 设为 `False` 时对二维权重的各个分片做 BlockMuon 近似计算，全量恢复 Grain 检查点时须保持 DP 总度数和每个副本的分片数不变。设为 `True` 时聚合完整二维矩阵执行 Newton–Schulz，其余检查通过后可扩缩容。Mini DistMuon 必须设为 `True`。 |
 | `dist_muon_compile_ns` | `None` | Mini 纯文本 SFT 或 GRPO 使用 DistMuon 时，设为 `False` 即时执行 Newton–Schulz。只有 EP4 布局下的 TitanInfra 优化器可设为 `True` 来编译执行。Kimi K3 省略此项。 |
 | `dist_muon_ns_backend` | `None` | Mini 默认用 TitanInfra 后端的五次多项式 Newton–Schulz 迭代（`titaninfra`）。`torchtitan` 参照实现要求即时执行 BF16，重启时保持后端一致。 |
 | `max_nccl_ctas_for_comms` | `None` | 仅 DistMuon 可限制矩阵传输的 NCCL 线程块数。省略时 Kimi K3 保持 8，Mini 不设上限。`0` 取消限制。正整数最大为 `2147483647`，要求 CUDA/NCCL 且参数驻留 GPU。减小上限可能为计算留出更多资源。 |
@@ -870,19 +875,32 @@ Inkling 2 Mini 使用 Grain 时，AdamW 和 DistMuon 都要求在 `ModelConfig` 
 不同模型家族的内置视觉模块名可互为备选。旧版 RL 配方若用了 `|`，
 恢复优化器状态前请核对实际冻结的参数。
 
-**标准 Grain 路径**不接受 `layer_lr_overrides`。冻结配置仅支持 `freeze_params=["vision_encoder"]`，要求使用 AdamW、`pp=tp=cp=ep=1`、纯 `text` 流（无媒体、无验证流），且模型仅声明 `vision_encoder` 为多模态编码器。创建优化器前冻结整个模块，并将其排除在优化器参数组之外。FULL 断点保留其权重，恢复时须使用相同的冻结布局。训练仍须满足[模型与并行布局限制](training.md#grain-dcp)。
+**标准 Grain 路径**下，Qwen3、Qwen2.5 和 GPT-OSS 纯文本解码器应省略
+`freeze_params` 或传入 `[]`。这些解码器没有视觉编码器，预检会拒绝非空的冻结规则。
+标准 Grain 路径还需省略 `layer_lr_overrides`。
+
+对支持冻结且仅声明 `vision_encoder` 这一个多模态编码器的模型，使用
+`freeze_params=["vision_encoder"]`、AdamW、`pp=tp=cp=ep=1` 和纯 `text` 流，
+省略媒体数据和验证流。Grain 会在创建优化器前冻结整个模块，并将其排除在优化器
+参数组之外。FULL 断点保留其权重，恢复时须使用相同的冻结布局。请核对
+[模型与并行布局限制](training.md#grain-dcp)。Mini 消息 SFT 遵循
+[独立的分组规则](training.md#inkling-2-mini)。
 
 | 字段 | 默认值 | 如何选择 |
 |---|---|---|
 | `layer_lr_overrides` | `None` | 正则按顺序匹配，取首个命中的组，倍率为有限非负数。 |
 | `freeze_params` | `None` | 冻结语义见上文，模块更名后重新检查分组。 |
-| `vision_training` | `None` | 适用于声明了视觉分组的模型。Grain 要求 AdamW 且不能同时配置 `freeze_params`。 |
+| `vision_training` | `None` | 普通训练用于 Mini 消息 SFT，使用 `data_loading="streaming"` 和 AdamW。请先清空 `freeze_params`。 |
 
 `VisionTrainingConfig` 的 `backbone`（不含连接器的视觉塔）和 `connector`
 （合并层或投影层）默认均为 `None`，沿用当前阶段设置，至少指定一组。
 每个 `VisionGroupTrainingConfig` 至少填写 `freeze` 和 `lr_multiplier` 之一，
 两者默认均为 `None`。`freeze=True` 使整组退出更新。可训练组的有限正倍率
 乘到调度后的基础学习率上。冻结组没有学习率。
+
+使用 `full_preload` 或 Qwen3 等文本解码器时，请省略此字段。
+要更新视觉组，消息数据流必须启用图像。RL 省略 `data_loading`，
+受支持的视觉模型只接受显式冻结（`freeze=True`），且要求 `pp=1`。
 
 ### MoE bias 调度
 

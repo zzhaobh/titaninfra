@@ -23,7 +23,7 @@ from pydantic import (
 )
 
 from titaninfra.config._base import ConfigModel
-from titaninfra.config._callable import GroupRewardReference, RewardReference
+from titaninfra.config._callable import GroupRewardReference, RewardReference, VectorFactoryReference
 from titaninfra.config.agent import BaseCompactionConfig, CompactionConfig, PartialRolloutConfig
 from titaninfra.config.environment import _TRUSTED_IMPORT_PATH, FunctionEnvConfig, validate_dataset_kwargs
 from titaninfra.config.expert_replay import ExpertReplayConfig
@@ -80,6 +80,7 @@ __all__ = [
     "RolloutConfig",
     "RolloutTestConfig",
     "MessageEnvironmentConfig",
+    "VectorEnvironmentConfig",
     "Inkling2MTPConfig",
     "AsyncConfig",
     "PipelinedConfig",
@@ -903,12 +904,13 @@ class VLLMWeightConfig(ConfigModel):
 
     backend: Literal["nccl", "sparse_nccl"] = "nccl"
     verification_mode: Literal["full", "sampled"] = "full"
-    full_checksum_mode: Literal["stock", "profile", "pinned"] = Field(
+    full_checksum_mode: Literal["stock", "profile", "pinned", "paired"] = Field(
         default="stock",
         exclude_if=lambda value: value == "stock",
         description=(
-            "Implementation of complete per-worker SHA-256 readback. Stock uses vLLM, profile times blocking "
-            "readback, and pinned pipelines the host copy and hash. Profile and pinned require full verification. "
+            "Complete per-worker SHA-256 readback. Stock uses vLLM. Profile times blocking copies. "
+            "Pinned overlaps copies with hashing. Paired uses the same buffers and one additional CPU thread "
+            "to hash two distinct keys concurrently when possible. All non-stock modes require full verification. "
             "Joint Mini DSpark uses this same mode during warm initialization and online publication."
         ),
     )
@@ -918,7 +920,7 @@ class VLLMWeightConfig(ConfigModel):
         ge=1,
         le=64,
         exclude_if=lambda value: value is None,
-        description="Size of each of two pinned host buffers per worker in MiB. Pinned mode defaults to 16 MiB each.",
+        description="Size of each of two host buffers per worker in pinned and paired modes. Defaults to 16 MiB each.",
     )
     full_verify_interval: int = Field(default=20, strict=True, ge=1)
     sparse_cpu_offload: bool = Field(default=True, strict=True)
@@ -943,8 +945,8 @@ class VLLMWeightConfig(ConfigModel):
             raise ValueError("weights.match_inkling2_hf_export_dtypes requires dense NCCL")
         if self.full_checksum_mode != "stock" and self.verification_mode != "full":
             raise ValueError("weights.full_checksum_mode requires verification_mode='full'")
-        if self.full_checksum_buffer_mib is not None and self.full_checksum_mode != "pinned":
-            raise ValueError("weights.full_checksum_buffer_mib requires full_checksum_mode='pinned'")
+        if self.full_checksum_buffer_mib is not None and self.full_checksum_mode not in ("pinned", "paired"):
+            raise ValueError("weights.full_checksum_buffer_mib requires full_checksum_mode='pinned' or 'paired'")
         return self
 
 
@@ -1149,6 +1151,51 @@ class ActorEnvironmentConfig(MessageEnvironmentConfig):
     """
 
     workers: int = Field(strict=True, ge=1)
+
+
+class VectorEnvironmentConfig(MessageEnvironmentConfig):
+    """A persistent simulator per dedicated GPU, shared by isolated message sessions.
+
+    The actor constructs the simulator after binding its device. Slot capacity
+    bounds active sessions independently of the number of siblings in a GRPO
+    update. Only a verified private session score supplies the training reward.
+    """
+
+    # The constructor also accepts an importable function. Validation stores a
+    # string on this frozen model, preserving MessageEnvironmentConfig.factory.
+    factory: VectorFactoryReference = Field(  # pyright: ignore[reportIncompatibleVariableOverride]
+        description="Importable factory or trusted module:attr path. The actor calls factory(device, capacity).",
+    )
+    num_envs_per_worker: int = Field(
+        strict=True, ge=1, description="Required positive number of independent simulator slots per environment GPU.",
+    )
+    batch_wait_seconds: float = Field(
+        default=0.002, strict=True, ge=0, allow_inf_nan=False,
+        description="Maximum wait for a ready batch in seconds. Zero dispatches immediately. Defaults to 0.002.",
+    )
+    # This frozen field narrows the parent bool to the only safe vector mode.
+    require_session_score: Literal[True] = Field(  # pyright: ignore[reportIncompatibleVariableOverride]
+        default=True, description="Always require a verified session score before admitting a trajectory.",
+    )
+
+    @field_validator("require_session_score", mode="before")
+    @classmethod
+    def _require_private_score(cls, value: object) -> Literal[True]:
+        if value is not True:
+            raise ValueError("VectorEnvironmentConfig requires require_session_score=True")
+        return True
+
+    @model_validator(mode="after")
+    def _validate_vector_session(self) -> VectorEnvironmentConfig:
+        if self.factory in (RL_GYM_FACTORY_PATH, IF_FACTORY_PATH):
+            raise ValueError("environment.factory must construct a VectorEnv, not a scalar gym environment")
+        if self.compaction is not None:
+            raise ValueError("VectorEnvironmentConfig does not support compaction")
+        if self.turn_ledger is not None:
+            raise ValueError("turn_ledger cannot restore a live simulator session or its private score")
+        if self.partial_rollout.mixed_version_policy != "reject":
+            raise ValueError("VectorEnvironmentConfig requires partial_rollout.mixed_version_policy='reject'")
+        return self
 
 
 def _gym_dataset_kwargs(data: dict[str, Any], gym: RLGymConfig | IFGymConfig) -> dict[str, Any]:
@@ -1387,13 +1434,14 @@ class RLConfig(ConfigModel):
     algorithm.num_prompts_per_step``; the same IF invariants are enforced at
     the root whenever the pinned IF dataset/factory paths appear, whichever
     union arm the payload resolved to, so a hand-written message/actor
-    payload cannot bypass them) or the CPU-actor
+    payload cannot bypass them), the CPU-actor
     :class:`ActorEnvironmentConfig` (a bounded multi-turn message environment
     with a required ``workers >= 1`` opt-in whose sessions run on a dedicated
     CPU actor mesh; the pinned RLGym paths are admitted here under the same
     root invariants, so the gym ``MessageEnv`` runs behind the environment
-    actor unchanged); the recipe validator applies each branch's
-    rollout-budget and compatibility rules.
+    actor unchanged), or :class:`VectorEnvironmentConfig` for synchronous
+    text GRPO with dedicated simulator GPUs. All message branches share
+    the same rollout budgets.
     Periodic evaluation is optional. Select diagnostic artifacts through
     ``train.logging.rl``. Raw rollout export is off by default.
     """
@@ -1473,6 +1521,7 @@ class RLConfig(ConfigModel):
         | IFEnvironmentConfig
         | MessageEnvironmentConfig
         | ActorEnvironmentConfig
+        | VectorEnvironmentConfig
     )
     rubric: FunctionRubricConfig | CompositeRubricConfig
     task_pair: ToolTaskPair | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -1515,6 +1564,10 @@ class RLConfig(ConfigModel):
         )
 
     def _validate_placement(self) -> None:
+        if isinstance(self.environment, VectorEnvironmentConfig):
+            self._validate_vector_environment()
+        elif isinstance(self.resources, DisjointGPUConfig) and self.resources.environment_gpus:
+            raise ValueError("resources.environment_gpus must be zero without a VectorEnvironmentConfig")
         if not isinstance(self.resources, ColocatedGPUConfig):
             return
         if isinstance(self.schedule, AsyncConfig):
@@ -1537,6 +1590,24 @@ class RLConfig(ConfigModel):
                 "resources.sleep_preserve_parameter_names=['visual.*', 'draft.*'] and "
                 "weights.verification_mode='full'. Use resources.sleep_level=1 to disable level-2 retention."
             )
+
+    def _validate_vector_environment(self) -> None:
+        if not isinstance(self.resources, DisjointGPUConfig) or self.resources.environment_gpus < 1:
+            raise ValueError("VectorEnvironmentConfig requires DisjointGPUConfig with environment_gpus > 0")
+        if not isinstance(self.schedule, SyncConfig) or not isinstance(self.algorithm, GRPOConfig):
+            raise ValueError("VectorEnvironmentConfig requires SyncConfig and GRPOConfig")
+        if self.generator.image_inputs:
+            raise ValueError("VectorEnvironmentConfig requires text observations with generator.image_inputs=False")
+        if self.task_pair is not None:
+            raise ValueError("VectorEnvironmentConfig does not support task_pair")
+        # Message rollouts take the verified score before invoking a fallback
+        # function. Group scoring and repetition stops can replace it.
+        if not isinstance(self.rubric, FunctionRubricConfig):
+            raise ValueError("VectorEnvironmentConfig requires a FunctionRubricConfig placeholder for session scoring")
+        if self.rollout.repetition_detection is not None:
+            raise ValueError("rollout.repetition_detection would bypass the required session score")
+        if self.algorithm.length_penalty is not None:
+            raise ValueError("algorithm.length_penalty would change the simulator's session score")
 
     @classmethod
     def from_manifest(

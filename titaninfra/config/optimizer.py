@@ -158,7 +158,8 @@ class _MuonGroups(_AdamGroups):
     muon_gather_mode: bool = Field(
         default=False,
         description=(
-            "Gather sharded 2D MuonAdamW matrices before Newton-Schulz. False uses BlockMuon. "
+            "Gather sharded 2D MuonAdamW matrices before Newton-Schulz. "
+            "When enabled, each local expert projection must be complete. False uses BlockMuon. "
             "Mini DistMuon requires True for whole logical matrices. Omit for K3."
         ),
     )

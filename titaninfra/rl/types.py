@@ -416,6 +416,9 @@ class SessionScore:
     turn_count: int
     score: float
     state_digest: str
+    # Simulation steps actually executed can differ from model decisions.
+    physical_steps: int | None = field(default=None, kw_only=True)
+    initial_state_digest: str | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)

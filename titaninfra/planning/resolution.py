@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 
 type InputMode = Literal["streaming", "full_preload", "rollout"]
 type BatchUnit = Literal["input_tokens", "rows", "rollout_slots"]
-type GroupRole = Literal["standard", "value_head", "freeze"]
+type GroupRole = Literal["standard", "value_head", "freeze", "vision_backbone", "vision_connector"]
 type Leaf = Literal["AdamW", "Muon", "DistMuon", "Inkling2DistMuon", "_ForeachInkling2DistMuon"]
 
 
@@ -29,7 +29,8 @@ class OptimizerGroupReceipt:
     Record ownership explicitly. Standard groups use their matched layer
     rule or None for the base rate. Use value_head with rule=None for the
     dedicated PPO critic group, and freeze with the original freeze_params
-    regex for a zero-rate in-memory group. The pre-step audit derives
+    regex for a zero-rate in-memory group. Vision SFT groups use the
+    declared backbone or connector role with rule=None. The pre-step audit derives
     lr/initial_lr from the group itself. Supply scheduler_lr only from a
     separate scheduler reading.
     """
@@ -170,6 +171,11 @@ def _rates(
         ):
             if value_head_multiplier is not None:
                 rules["value_head", None] = value_head_multiplier, f"{source} * rl.algorithm.critic.lr_multiplier"
+            if optimizer.name == "AdamW" and train.uses_grain and train.vision_training is not None:
+                for role, name in (("vision_backbone", "backbone"), ("vision_connector", "connector")):
+                    scale = train.vision_training.lr_multiplier_for(name, frozen_by_default=False)
+                    if scale is not None:
+                        rules[role, None] = scale, f"{source} * train.vision_training.{name}.lr_multiplier"
             # Grain and RL disable gradients before constructing optimizers.
             if not train.receives_rollouts and train.data_loading == "full_preload":
                 for pattern in train.freeze_params or ():

@@ -53,10 +53,11 @@ def test_length_penalty_checkpoint_save_refresh_and_resume(monkeypatch, tmp_path
         _make_service(monkeypatch, tmp_path, config=config, num_completed_steps=1, restored_resume=mirror)
     )
     observed = _run(restarted.service.resume_state())
-    assert observed == updated
+    runtime_state = {**updated, "consecutive_empty": 1}
+    assert observed == runtime_state
     if penalty is not None:
         observed["length_penalty"]["free_tokens"] = 999
-        assert _run(restarted.service.resume_state()) == updated
+        assert _run(restarted.service.resume_state()) == runtime_state
 
 
 @pytest.mark.parametrize("penalty", [None, _POLICY])

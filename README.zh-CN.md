@@ -11,7 +11,7 @@
 TitanInfra 基于 TorchTitan，支持用原始文本、对话和模型采样结果训练语言模型。
 下方示例直接展示如何设置数据比例、决定哪些 token 参与损失计算、分配训练与推理 GPU，以及何时保存检查点。
 
-**从[配置参考](docs/zh-CN/config.md)开始。** 所有配置类型都从 `titaninfra.config` 导入。在 IDE 中输入 `from titaninfra.config import` 可查看补全列表并跳转到字段定义。启动训练进程前，可在 CPU 上检查[配方](docs/zh-CN/recipes.md)。
+**从[配置参考](docs/zh-CN/config.md)开始。** 所有配置类型都从 `titaninfra.config` 导入。在 IDE 中输入 `from titaninfra.config import`，通过自动补全浏览[全部公开名称](titaninfra/config/__init__.py)。启动训练进程前，可在 CPU 上检查[配方](docs/zh-CN/recipes.md)。
 
 | 任务 | 类型、字段和函数 |
 |---|---|
@@ -25,11 +25,12 @@ TitanInfra 基于 TorchTitan，支持用原始文本、对话和模型采样结�
 | 数据来源、打包和参与监督的 token | `StreamConfig`、`PackStrategy`、`MessageMaskConfig` |
 | [优化器与学习率](docs/zh-CN/config.md#优化器与-lr-调度) | `TrainConfig` 必填 `optimizer` 和 `scheduler`。用 `train.optimizer.lr` 设置 AdamW 学习率，在 `train.scheduler` 中选择一种预热方式。 |
 | [日志和断点恢复](docs/zh-CN/training-settings.md) | `LoggingConfig` 控制监控，`CheckpointSchedule` 独立控制保存。 |
-| 采样、奖励和策略更新 | `RLConfig`、`RolloutConfig`、`GRPOConfig`、`PPOConfig` |
+| [采样、奖励和策略更新](docs/zh-CN/rl-settings.md) | `RLConfig`、`RolloutConfig`、`GRPOConfig`、`PPOConfig` |
+| [同步 RL 在空轮后恢复](docs/zh-CN/rl-settings.md#syncconfig) | `SyncConfig.max_consecutive_empty_steps=8`。请把 `rl_state.json` 与检查点一起保留。即使策略没有更新，已提交的采样轮也会消耗题目。 |
 | [RL 训练卡、生成卡与显存](docs/zh-CN/rl-settings.md#5-资源) | `ColocatedGPUConfig`、`DisjointGPUConfig`、`RLGeneratorConfig` |
 
 <details open>
-<summary><code>titaninfra.config</code> 全部 103 个公开名称，按用途分组</summary>
+<summary><code>titaninfra.config</code> 全部 104 个公开名称，按用途分组</summary>
 
 点击用途查看设置方法和限制。启动前可以在 CPU 上[查看必填字段、默认值和约束](docs/zh-CN/config.md#查看全部配置字段)。
 
@@ -58,6 +59,7 @@ RL 配方须显式选择调度方式。先用同步调度验证任务和奖励�
 | [组装控制器配方](docs/zh-CN/rl-settings.md#1-配方) | `RLConfig` |
 | [构建数学和阅读理解数据集](docs/zh-CN/rl-settings.md#数据集工厂) | `ArithmeticDatasetConfig`、`GSM8KDatasetConfig`、`GSM8KToolDatasetConfig`、`OpenMathDatasetConfig`、`SQuADDatasetConfig`、`SQuADSearchDatasetConfig` |
 | [连接任务环境、执行进程和工具](docs/zh-CN/rl-settings.md#2-任务) | `FunctionEnvConfig`、`MessageEnvironmentConfig`、`ActorEnvironmentConfig`、`ToolTaskPair` |
+| [为同步 GRPO 接入批量仿真器](docs/zh-CN/rl-settings.md#vectorenvironmentconfig) | `VectorEnvironmentConfig` |
 | [管理多轮上下文和策略版本变化](docs/zh-CN/rl-settings.md#messageenvironmentconfig) | `MessageRolloutConfig`、`BaseCompactionConfig`、`CompactionConfig`、`PolicyCompactionConfig`、`PartialRolloutConfig` |
 | [选择任务组合和课程难度](docs/zh-CN/rl-settings.md#rlgymconfig) | `RLGymEnvironmentConfig`、`RLGymConfig`、`CurriculumConfig` |
 | [定义练习题和搜索用例](docs/zh-CN/rl-settings.md#rlgymconfig) | `ArithmeticConfig`、`DecimalArithmeticConfig`、`LegCountingConfig`、`WordSortingConfig`、`SearchConfig`、`SearchTaskConfig` |
@@ -77,6 +79,8 @@ RL 配方须显式选择调度方式。先用同步调度验证任务和奖励�
 | [配置 Mini 多 token 预测](docs/zh-CN/rl-settings.md#inkling2mtpconfig) | `Inkling2MTPConfig` |
 
 </details>
+
+**在 PyCharm 中查字段。** 在实际运行训练的工作树中打开 [Mini SFT 配方](recipes/inkling2_mini/sft.py)。如果从 `lr=` 跳不到声明，可以从 `AdamWConfig` 进入基类，或在有类型标注的配置对象上从 `train.optimizer.lr` 跳转。查看默认值和约束时，也可直接打开 [`train.data_loading`](titaninfra/config/train.py)、[`train.optimizer.lr`](titaninfra/config/optimizer.py) 和 [`train.scheduler.warmup_steps`](titaninfra/config/scheduler.py) 所在的定义文件。
 
 **[修改 SFT 配方](docs/zh-CN/training-settings.md#修改配方)。** 把 `AdamWConfig` 对象传给 `train.optimizer`。用 `TrainConfig.model_validate(...)` 读取字典时，优化器和调度器各自都要填写 `name`。使用 Muon 时，矩阵组的学习率单独设置在 `train.optimizer.muon_lr`。预热参数 `warmup_steps` 和 `warmup_ratio` 二选一，无需预热就写 `warmup_steps=0`。全局梯度裁剪仍由 `train.max_grad_norm` 控制。
 
@@ -177,6 +181,9 @@ RL 先选 `RLConfig.resources`。在 8 张卡上，`ColocatedGPUConfig(gpus=8)`
 让训练和生成共用全部 8 张卡。加上 `trainer_gpus=4` 后，训练只用前 4 张，生成仍用 8 张。
 `DisjointGPUConfig(trainer_gpus=4, generator_gpus=4)` 则给训练和生成各分 4 张卡。
 [五维并行计算](docs/zh-CN/rl-settings.md#5-资源)只计训练卡。两种布局都能用 `SyncConfig()`，采样设置放在 `RLGeneratorConfig`。
+使用实验性的[向量环境接口](docs/zh-CN/rl-settings.md#vectorenvironmentconfig)时，选同步 GRPO，
+在 `DisjointGPUConfig` 中用 `environment_gpus` 预留生成卡之后的独立设备。
+每张环境卡运行一个 actor，每个 actor 有 `num_envs_per_worker` 个独立槽位。
 
 **四个精度字段分别管什么？** 假设某个权重等于 1，本次要加 `0.0001`。BF16 在 1 上方相邻值的间距为 `0.0078125`。如果每次直接写回 BF16，这次更新就会舍入到 1。下面把小更新先积累在 FP32 权重中。
 

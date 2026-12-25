@@ -5,22 +5,28 @@ from __future__ import annotations
 import hashlib
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, TypeGuard, cast, get_args
 
 import torch
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
+    from concurrent.futures import ThreadPoolExecutor
 
 DEFAULT_BUFFER_BYTES = 16 << 20
 MAX_BUFFER_BYTES = 64 << 20
+_ReadbackMode = Literal["profile", "pinned", "paired"]
+
+
+def _is_readback_mode(mode: str | None) -> TypeGuard[_ReadbackMode]:
+    return mode in get_args(_ReadbackMode)
 
 
 def full_checksum(
     model: torch.nn.Module,
     *,
     prefix: str = "",
-    mode: Literal["profile", "pinned"] = "profile",
+    mode: _ReadbackMode = "profile",
     buffer_bytes: int = DEFAULT_BUFFER_BYTES,
 ) -> tuple[dict[str, str], dict[str, int | float | str]]:
     """Return stock vLLM per-key digests and local worker timings.
@@ -28,8 +34,9 @@ def full_checksum(
     The caller must keep the finished publication immutable until readback
     completes. The worker uses vLLM 0.35's own leaf enumeration, including
     wrapped and partitioned weights. Profile mode uses its blocking copy and
-    byte layout. Pinned mode uses at most two host slabs and one copy stream.
-    Its CUDA span covers events around each slab's copies and may include
+    byte layout. Pinned and paired use two host slabs and one copy stream.
+    Paired can hash distinct keys concurrently, preserving each key's byte
+    order. The CUDA span covers events around each slab's copies and may include
     submission gaps. The CPU wait is the portion exposed to the caller.
     These quantities overlap and should not be added as physical D2H time.
     """
@@ -42,18 +49,37 @@ def _checksum_items(
     weights: Iterable[tuple[str, torch.Tensor]],
     *,
     prefix: str = "",
-    mode: Literal["profile", "pinned"] = "profile",
+    mode: _ReadbackMode = "profile",
     buffer_bytes: int = DEFAULT_BUFFER_BYTES,
 ) -> tuple[dict[str, str], dict[str, int | float | str]]:
-    if mode not in ("profile", "pinned"):
+    if not _is_readback_mode(mode):
         raise ValueError(f"unknown full checksum mode: {mode!r}")
     if type(buffer_bytes) is not int or not 1 <= buffer_bytes <= MAX_BUFFER_BYTES:
         raise ValueError(f"full checksum buffer_bytes must be an integer in [1, {MAX_BUFFER_BYTES}]")
+    if mode != "paired":
+        return _read_items(weights, prefix, mode, buffer_bytes, None)
 
-    stats = _Timings()
-    results = {}
-    seen = set()
-    staging = None
+    from concurrent.futures import ThreadPoolExecutor
+
+    start = time.perf_counter()
+    # The executor starts its thread on first submit, never for CPU-only input.
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="second-key") as helper:
+        result, stats = _read_items(weights, prefix, mode, buffer_bytes, helper)
+    stats["wall_seconds"] = time.perf_counter() - start
+    return result, stats
+
+
+def _read_items(
+    weights: Iterable[tuple[str, torch.Tensor]],
+    prefix: str,
+    mode: _ReadbackMode,
+    buffer_bytes: int,
+    helper: ThreadPoolExecutor | None,
+) -> tuple[dict[str, str], dict[str, int | float | str]]:
+    stats = _Timings() if helper is None else _PairTimings()
+    results: dict[str, str | None] = {}
+    seen: set[str] = set()
+    staging: _PinnedReadback | None = None
     begin = time.perf_counter()
     try:
         for name, weight in weights:
@@ -63,7 +89,7 @@ def _checksum_items(
             seen.add(key)
             size = weight.numel() * weight.element_size()
             stats.tensor_bytes += size
-            if mode == "pinned" and weight.is_cuda and weight.is_contiguous() and size:
+            if mode in ("pinned", "paired") and weight.is_cuda and weight.is_contiguous() and size:
                 # Layout change only. No floating point conversion or CUDA packing kernel.
                 try:
                     source = weight.detach().view(-1).view(torch.uint8)
@@ -72,7 +98,11 @@ def _checksum_items(
                     source = None
                 if source is not None:
                     if staging is None:
-                        staging = _PinnedReadback(weight.device, buffer_bytes, results, stats)
+                        if helper is None:
+                            staging = _PinnedReadback(weight.device, buffer_bytes, results, stats)
+                        else:
+                            assert isinstance(stats, _PairTimings)
+                            staging = _PairedReadback(weight.device, buffer_bytes, results, stats, helper)
                     if weight.device == staging.device:
                         staging.add(key, source)
                         stats.pinned_tensors += 1
@@ -86,7 +116,10 @@ def _checksum_items(
         if staging is not None:
             staging.abort()
         raise
-    return results, {
+    if helper is not None and any(value is None for value in results.values()):
+        raise RuntimeError("incomplete paired checksum")
+    # The paired path reserves keys in leaf order and has resolved every placeholder.
+    return cast(dict[str, str], results), {
         **vars(stats),
         "mode": mode,
         "tensors": len(results),
@@ -191,6 +224,13 @@ class _PinnedReadback:
         self.stats.copy_batches += 1
         view = slab.data.numpy()
         start = time.perf_counter()
+        self._hash_slab(slab, view)
+        self.stats.cpu_hash_seconds += time.perf_counter() - start
+        slab.pieces.clear()
+        slab.sources.clear()
+        slab.used = 0
+
+    def _hash_slab(self, slab, view):
         for key, begin, end, final in slab.pieces:
             digest = self.hashes.get(key)
             if digest is None:
@@ -198,10 +238,6 @@ class _PinnedReadback:
             digest.update(view[begin:end])
             if final:
                 self.results[key] = self.hashes.pop(key).hexdigest()
-        self.stats.cpu_hash_seconds += time.perf_counter() - start
-        slab.pieces.clear()
-        slab.sources.clear()
-        slab.used = 0
 
     def finish(self):
         if self.slabs[self.active].used:
@@ -219,3 +255,100 @@ class _PinnedReadback:
             self.stream.synchronize()
         except Exception:
             pass
+
+
+@dataclass
+class _PairTimings(_Timings):
+    paired_bytes: int = 0
+    paired_batches: int = 0
+
+
+class _PairedReadback(_PinnedReadback):
+    """Pair consecutive large leaves, carrying at most one unfinished source view."""
+
+    def __init__(
+        self,
+        device: torch.device,
+        size: int,
+        results: dict[str, str | None],
+        stats: _PairTimings,
+        helper: ThreadPoolExecutor,
+    ) -> None:
+        super().__init__(device, size, results, stats)
+        self.helper = helper
+        self.held: tuple[str, torch.Tensor] | None = None
+
+    def add(self, key: str, source: torch.Tensor) -> None:
+        # Capture each producer stream before a lazy iterator advances. Reserve
+        # key order before the shorter member of a pair can finish first.
+        self.stream.wait_stream(torch.cuda.current_stream(self.device))
+        self.results[key] = None
+        half = self.size // 2
+        if half < 2048 or source.numel() < half:
+            # A small CUDA leaf can use the serial slab while the larger tail
+            # waits for a partner. Only finish() must drain both paths.
+            super().add(key, source)
+            return
+        if self.held is None:
+            self.held = (key, source)
+            return
+        if self.slabs[self.active].used:
+            self._submit()
+        other, first = self.held
+        self.held = None
+        i = j = 0
+        while i < first.numel() and j < source.numel():
+            left = min(half, first.numel() - i)
+            right = min(self.size - half, source.numel() - j)
+            slab = self.slabs[self.active]
+            slab.sources.extend((first, source))
+            start = time.perf_counter()
+            slab.start.record(self.stream)
+            with torch.cuda.stream(self.stream):
+                slab.data[:left].copy_(first[i : i + left], non_blocking=True)
+                slab.data[left : left + right].copy_(source[j : j + right], non_blocking=True)
+            self.stats.copy_enqueue_seconds += time.perf_counter() - start
+            i += left
+            j += right
+            slab.used = left + right
+            slab.pieces.extend(((other, 0, left, i == first.numel()), (key, left, slab.used, j == source.numel())))
+            self._submit()
+        if i < first.numel():
+            self.held = (other, first[i:])
+        elif j < source.numel():
+            self.held = (key, source[j:])
+
+    def _hash_slab(self, slab, view):
+        if len(slab.pieces) != 2:
+            return super()._hash_slab(slab, view)
+        (a, x, y, last_a), (b, u, v, last_b) = slab.pieces
+        if a == b or min(y - x, v - u) < 2048:
+            return super()._hash_slab(slab, view)
+
+        self.stats.paired_batches += 1
+        self.stats.paired_bytes += slab.used
+        for key in (a, b):
+            if key not in self.hashes:
+                self.hashes[key] = hashlib.sha256()
+        future = self.helper.submit(self.hashes[b].update, view[u:v])
+        try:
+            self.hashes[a].update(view[x:y])
+        except BaseException:
+            # Join before releasing a slab. Preserve the first local failure if
+            # both digest updates failed. The outer loop drains queued copies.
+            future.exception()
+            raise
+        future.result()
+        for key, final in ((a, last_a), (b, last_b)):
+            if final:
+                self.results[key] = self.hashes.pop(key).hexdigest()
+
+    def _flush_tail(self) -> None:
+        if self.held is not None:
+            key, tail = self.held
+            self.held = None
+            super().add(key, tail)
+
+    def finish(self) -> None:
+        self._flush_tail()
+        super().finish()

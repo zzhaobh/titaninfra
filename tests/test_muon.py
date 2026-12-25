@@ -1591,9 +1591,60 @@ class TestShouldGather:
         assert _should_gather(FakeDT()) is True
 
 
+def _placed_muon_parameter(shape, placements, mesh_shape):
+    """Expose real placement metadata without initializing a process group."""
+    from types import SimpleNamespace
+
+    param = nn.Parameter(torch.empty(shape))
+    param.placements = placements
+    param.device_mesh = SimpleNamespace(size=lambda mesh_dim: mesh_shape[mesh_dim])
+    return param
+
 
 class TestGatherMode:
     """Test gather_mode flag on Muon (CPU / single-card)."""
+
+    @pytest.mark.parametrize(
+        "shape, dim, strided",
+        [
+            ((8, 4, 8), 1, False),
+            ((8, 4, 8), 2, True),
+            ((8, 4, 8), -1, False),
+            ((8, 2, 4, 8), 2, False),
+            ((8, 2, 4, 8), 3, True),
+            ((8, 2, 4, 8), -2, False),
+        ],
+    )
+    def test_constructor_rejects_split_expert_matrices_in_later_group(self, shape, dim, strided):
+        from torch.distributed.tensor.placement_types import Replicate, Shard, _StridedShard
+
+        from titaninfra.optimizers.muon import Muon
+
+        split = _StridedShard(dim, split_factor=2) if strided else Shard(dim)
+        expert = _placed_muon_parameter(shape, (Replicate(), split), (1, 2))
+        groups = [{"params": [nn.Parameter(torch.empty(4, 8))]}, {"params": [expert]}]
+        with pytest.raises(ValueError, match="complete expert matrices"):
+            Muon(groups, gather_mode=True)
+        assert Muon([expert], gather_mode=False)._gather_mode is False
+
+    def test_constructor_accepts_complete_expert_matrices_and_sharded_dense(self):
+        from torch.distributed.tensor.placement_types import Replicate, Shard, _StridedShard
+
+        from titaninfra.optimizers.muon import Muon
+
+        w13 = (8, 2, 4, 8)
+        params = [
+            nn.Parameter(torch.empty(w13)),
+            _placed_muon_parameter((8, 4, 8), (Replicate(),), (2,)),
+            _placed_muon_parameter((8, 4, 8), (Replicate(), Shard(0)), (2, 4)),
+            _placed_muon_parameter(w13, (_StridedShard(0, split_factor=2), Shard(0)), (2, 2)),
+            _placed_muon_parameter(w13, (Shard(1),), (2,)),
+            _placed_muon_parameter(w13, (Shard(-3),), (2,)),
+            _placed_muon_parameter(w13, (Shard(0), Shard(2)), (2, 1)),
+            _placed_muon_parameter((4, 8), (Replicate(), Shard(0)), (2, 4)),
+        ]
+        opt = Muon(params, gather_mode=True)
+        assert len(opt.param_groups[0]["params"]) == len(params)
 
     def test_gather_mode_accepts_flag(self):
         """Muon constructor accepts gather_mode kwarg."""

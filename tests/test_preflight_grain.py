@@ -33,6 +33,56 @@ def test_grain_moe_dp2_rejects_larger_meshes_before_setup(monkeypatch, name, ep)
     assert model.dp_shard == -1
 
 
+def test_grain_rejects_vision_groups_without_a_decoder_adapter():
+    from titaninfra.config._grain import validate_grain_decoder
+
+    model = make_test_model_config(name="qwen3/0.6B")
+    cluster = ClusterConfig(gpus_per_node=2)
+    train = make_test_train_config(global_batch_size=2)
+    preflight(model=model, train=train, cluster=cluster).require_valid()
+    edited = train.model_copy(update={"vision_training": {"connector": {"lr_multiplier": 0.5}}})
+    report = preflight(model=model, train=edited, cluster=cluster)
+    with pytest.raises(ValueError, match="vision_training.*qwen3"):
+        report.require_valid()
+    assert "train.vision_training" in report.candidates[0].checks[-1].fields
+    with pytest.raises(ValueError, match="vision_training.*qwen3"):
+        validate_grain_decoder(model, edited, world_size=2)
+
+
+@pytest.mark.parametrize(
+    "name,optimizer,pattern",
+    [
+        ("qwen3/0.6B", "AdamW", "vision_encoder"),
+        ("qwen2_5/debugmodel", "AdamW", "tok_embeddings"),
+        (_QWEN_MOE, "MuonAdamW", "vision_encoder"),
+        ("gpt_oss/20b_titaninfra", "MuonAdamW", "vision_encoder"),
+    ],
+)
+def test_grain_freeze_requires_an_encoder_in_preflight_and_at_binding(name, optimizer, pattern):
+    from titaninfra.config import StreamConfig
+    from titaninfra.config._grain import validate_grain_decoder
+    from titaninfra.engine._pretrain_helpers import _build_optimizer_config
+    from titaninfra.engine.pretrain import build_model_spec
+
+    model = make_test_model_config(name=name, ac_mode="full", param_dtype="bf16", attn_mask_type="block_causal")
+    train = _cycle(optimizer={"name": optimizer}, global_batch_size=2, freeze_params=[])
+    cluster = ClusterConfig(gpus_per_node=2)
+    preflight(model=model, train=train, cluster=cluster).require_valid()
+    streams = [StreamConfig(local="text.jsonl", tokenizer_name=model.family, data_type="text", proportion=1.0)]
+    spec = build_model_spec(model, train)
+    _build_optimizer_config(train, [], model, spec, streams=streams)
+
+    edited = train.model_copy(update={"freeze_params": [pattern]})
+    with pytest.raises(ValueError, match="unsupported Grain vision freeze layout"):
+        _build_optimizer_config(edited, [], model, spec, streams=streams)
+    report = preflight(model=model, train=edited, cluster=cluster)
+    with pytest.raises(ValueError, match=r"train\.freeze_params.*Grain vision encoder"):
+        report.require_valid()
+    assert "train.freeze_params" in report.candidates[0].checks[-1].fields
+    with pytest.raises(ValueError, match=r"train\.freeze_params.*Grain vision encoder"):
+        validate_grain_decoder(model, edited, world_size=2)
+
+
 @pytest.mark.parametrize("ep,backend,mask", [(1, "standard", "causal"), (8, "deepep", "block_causal")])
 def test_grain_dp8_text_requires_exact_rows_and_one_replica(ep, backend, mask):
     model = make_test_model_config(name=_QWEN_MOE, ep=ep, ep_backend=backend, ac_mode="selective", attn_mask_type=mask)

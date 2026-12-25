@@ -6,7 +6,7 @@ import argparse
 import json
 import os
 import re
-from dataclasses import asdict, fields
+from dataclasses import fields
 from pathlib import Path
 from typing import Any
 
@@ -49,7 +49,10 @@ def _check_allocation(candidate: dict[str, Any], gpus: int, controller: bool) ->
     allocation = candidate["allocation"]
     trainers = allocation["trainer_device_ids"]
     generators = allocation["generator_device_ids"]
-    if any(type(i) is not int or i < 0 or i >= gpus for i in trainers + generators):
+    environments = allocation.get("environment_device_ids", [])
+    if not all(isinstance(ids, list) for ids in (trainers, generators, environments)):
+        raise ValueError("Planned device IDs must be lists")
+    if any(type(i) is not int or i < 0 or i >= gpus for i in trainers + generators + environments):
         raise ValueError("Planned device lies outside the allocation")
     if (
         len(set(trainers)) != len(trainers)
@@ -57,6 +60,20 @@ def _check_allocation(candidate: dict[str, Any], gpus: int, controller: bool) ->
         or len(trainers) != mesh.world_size
     ):
         raise ValueError("Invalid trainer or generator device assignment")
+    if allocation.keys() & {"environment_device_ids", "num_envs_per_worker", "environment_slots"}:
+        slots = allocation.get("num_envs_per_worker")
+        if (
+            not controller
+            or allocation["placement"] != "disjoint"
+            or not environments
+            or len(set(environments)) != len(environments)
+            or set(environments).intersection(trainers + generators)
+            or type(slots) is not int
+            or slots <= 0
+            or type(allocation.get("environment_slots")) is not int
+            or allocation["environment_slots"] != len(environments) * slots
+        ):
+            raise ValueError("Invalid dedicated environment device assignment or slot capacity")
     if controller:
         if candidate["nodes"] != 1 or not generators or candidate["inputs"]["kind"] != "rl":
             raise ValueError("RL needs one host and at least one generator")
@@ -207,7 +224,7 @@ def bind_report(
     candidate = report.require_valid(nodes)
     # Preserve the type of every admission fact. Python equality alone
     # accepts integer zero in place of a false backlog flag.
-    actual = asdict(candidate)
+    actual = candidate._report()
     for key in ("allocation", "mesh", "execution", "inputs", "shapes", "costs"):
         if canonical(actual[key]) != canonical(expected[key]):
             raise ValueError(f"Worker {key} disagrees with the approved candidate. Regenerate the plan.")

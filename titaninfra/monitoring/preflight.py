@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import TYPE_CHECKING
 
 from titaninfra.planning.verification import GROUP_AXES
@@ -39,6 +40,19 @@ def plan_record(candidate: Candidate, model: ModelConfig, train: TrainConfig, *,
     for key in ("token_target", "rollout_slots", "rows_per_step", "gradient_accumulation_steps"):
         if (value := getattr(inputs, key)) is not None:
             resolved[key] = value
+    if rl is not None and allocation.environment_device_ids:
+        from titaninfra.config import DisjointGPUConfig, VectorEnvironmentConfig
+
+        if not isinstance(rl.resources, DisjointGPUConfig) or not isinstance(rl.environment, VectorEnvironmentConfig):
+            raise ValueError("Unexpected GPU environment in the selected plan")
+        requested.update(
+            environment_gpus=rl.resources.environment_gpus,
+            num_envs_per_worker=rl.environment.num_envs_per_worker,
+        )
+        resolved.update(
+            environment_gpus=len(allocation.environment_device_ids),
+            environment_slots=allocation.environment_slots,
+        )
     return {"requested": requested, "resolved": resolved, "observed": None}
 
 
@@ -52,7 +66,7 @@ def observed_mesh(groups: dict, *, verified_ranks: int) -> dict:
 
 def _worker_records(identity: RunIdentity, role: str):
     """Read only this single-host attempt's initialized actors, after all startup calls returned."""
-    label = "trainer" if role == "trainer" else "generator-*"
+    label = "generator-*" if role == "generator" else role
     for path in identity.paths.workers.glob(f"*/{label}/*/run.json"):
         try:
             row = json.loads(path.read_text(encoding="utf-8"))
@@ -73,6 +87,51 @@ def _worker_records(identity: RunIdentity, role: str):
         yield row
 
 
+def _verify_environment_workers(
+    identity: RunIdentity, topology: dict, assigned: list[str], capacity: int | None
+) -> int:
+    """Join device observations returned over RPC with this attempt's worker records."""
+    workers = topology.get("environment_workers")
+    if (
+        type(capacity) is not int or capacity < 1
+        or type(topology.get("environment_gpus")) is not int
+        or topology["environment_gpus"] != len(assigned)
+        or not isinstance(workers, list) or len(workers) != len(assigned)
+    ):
+        raise ValueError("Incomplete environment worker topology")
+    ranks: set[int] = set()
+    pids: set[int] = set()
+    uuids: set[str] = set()
+    for row in _worker_records(identity, "environment"):
+        rank, pid, binding = row["rank"], row.get("pid"), row.get("environment_binding")
+        if (
+            rank in ranks or not 0 <= rank < len(assigned)
+            or type(pid) is not int or pid <= 0 or pid in pids
+            or not isinstance(binding, dict)
+            or not isinstance(workers[rank], dict)
+        ):
+            raise ValueError("Invalid or duplicate environment worker receipt")
+        device = assigned[rank]
+        expected = {"rank": rank, "pid": pid, "capacity": capacity, "device_id": device, "device": "cuda:0"}
+        for record in (binding, workers[rank]):
+            uuid = record.get("gpu_uuid")
+            if (
+                any(type(record.get(key)) is not type(value) or record[key] != value for key, value in expected.items())
+                or not isinstance(uuid, str) or uuid in uuids
+                or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", uuid)
+                or (device.startswith("GPU-") and device[4:].lower() != uuid)
+            ):
+                raise ValueError("Environment device or capacity disagrees with the plan")
+        if binding != workers[rank]:
+            raise ValueError("Environment binding differs from the actor reply")
+        ranks.add(rank)
+        pids.add(pid)
+        uuids.add(binding["gpu_uuid"])
+    if len(ranks) != len(assigned):
+        raise ValueError("Missing environment worker receipts")
+    return len(ranks)
+
+
 def verify_rl_workers(candidate: Candidate, identity: RunIdentity, topology: dict, devices: dict[int, str]) -> dict:
     """Join Monarch's ordered role assignments with per-actor evidence before any update.
 
@@ -87,10 +146,12 @@ def verify_rl_workers(candidate: Candidate, identity: RunIdentity, topology: dic
         raise ValueError("Missing RL allocation or runtime topology")
     trainers = [devices[i] for i in allocation.trainer_device_ids]
     generators = [devices[i] for i in allocation.generator_device_ids]
+    environments = [devices[i] for i in allocation.environment_device_ids]
     if (
         topology.get("trainer_device_ids") != trainers
         or topology.get("generator_device_ids") != generators
-        or len(set(trainers + generators)) != allocation.allocated_gpu_count
+        or topology.get("environment_device_ids", []) != environments
+        or len(set(trainers + generators + environments)) != allocation.allocated_gpu_count
     ):
         raise ValueError("Monarch device order disagrees with the admitted role mapping")
 
@@ -153,6 +214,12 @@ def verify_rl_workers(candidate: Candidate, identity: RunIdentity, topology: dic
         raise ValueError("Missing generator startup receipts")
     observed = observed_mesh(groups, verified_ranks=len(ranks))
     observed["started_generator_replicas"] = len(replicas)
+    if environments:
+        observed["started_environment_workers"] = _verify_environment_workers(
+            identity, topology, environments, allocation.num_envs_per_worker
+        )
+    elif topology.get("environment_workers") or topology.get("environment_gpus"):
+        raise ValueError("Unexpected GPU environment workers")
     if layouts:
         observed["parameter_layout"] = "pending" if "pending" in layouts else "pass"
     return observed

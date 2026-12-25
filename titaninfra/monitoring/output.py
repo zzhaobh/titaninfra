@@ -12,33 +12,8 @@ from pathlib import Path
 
 from titaninfra.config.schedule import resolve_schedule
 from titaninfra.monitoring.lifecycle import resolve_lifecycle
+from titaninfra.monitoring.lifecycle import resolved_layer_lr_digest as resolved_layer_lr_digest
 from titaninfra.monitoring.logging import LocalLoggingSink
-
-
-def resolved_layer_lr_digest(
-    payload: dict, config_sha256: str, *, expected_rules: dict[str, float] | None = None
-) -> str | None:
-    """Bind first-match rule order to the unchanged, key-sorted configuration digest."""
-    train = payload.get("train", payload)
-    if not isinstance(train, dict):
-        raise ValueError("expected a training configuration object")
-    if "optimizer" in train and "layer_lr_overrides" in train:
-        raise ValueError("mixed flat and nested layer_lr_overrides")
-    owner = train.get("optimizer", train)
-    if not isinstance(owner, dict):
-        raise ValueError("expected an optimizer configuration object")
-    rules = owner.get("layer_lr_overrides")
-    if rules is None:
-        rules = {}
-    if not isinstance(rules, dict):
-        raise ValueError("expected a layer_lr_overrides mapping")
-    if expected_rules is not None and list(rules.items()) != list(expected_rules.items()):
-        raise ValueError("resolved layer_lr_overrides differ from training rule order")
-    if len(rules) < 2:
-        return None
-    # Keep unrelated JSON object order immaterial. Only this list is ordered.
-    evidence = json.dumps([config_sha256, list(rules.items())], allow_nan=False, separators=(",", ":"))
-    return hashlib.sha256(evidence.encode()).hexdigest()
 
 
 class RunOutput:

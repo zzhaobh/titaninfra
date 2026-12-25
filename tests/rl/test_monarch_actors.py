@@ -617,6 +617,8 @@ _GENERATOR_ENDPOINTS = frozenset(
 _ROLLOUT_ENDPOINTS = frozenset({"run_group", "close"})
 _ENVIRONMENT_ENDPOINTS = frozenset(
     {
+        "device_binding",
+        "score_session",
         "start_session",
         "step_session",
         "close_session",
@@ -1007,6 +1009,136 @@ class _FakeEnvironmentHandle:
         return self.ranks[0].close_session
 
 
+def test_vector_actor_caches_device_evidence_and_forwards_only_lease_calls():
+    from unittest.mock import AsyncMock
+
+    binding = {"rank": 1, "device_id": "5", "device": "cuda:0", "gpu_uuid": "abc", "capacity": 4, "pid": 123}
+    service = SimpleNamespace(
+        start_session=AsyncMock(), step_session=AsyncMock(), score_session=AsyncMock(),
+        close_session=AsyncMock(), close_all_sessions=AsyncMock(return_value=0),
+    )
+
+    class Factory:
+        def build(self):
+            self.device_binding = binding
+            return service
+
+    actor = EnvironmentActor(Factory())
+    assert _run(_call(actor, "device_binding")) == binding
+    assert _run(_call(EnvironmentActor(_FakeEnvironmentService()), "device_binding")) is None
+    for method, args in (
+        ("start_session", ("s", _sample(), 7, "a")),
+        ("step_session", ("s", {"role": "assistant", "content": "[1]"}, "a", 1)),
+        ("score_session", ("s", 7, "a", 1)),
+        ("close_session", ("s", "a")),
+    ):
+        rpc = getattr(service, method)
+        assert _run(_call(actor, method, *args)) is rpc.return_value
+        rpc.assert_awaited_once_with(*args)
+    _run(_call(actor, "close"))
+    _run(_call(actor, "close"))
+    service.close_all_sessions.assert_awaited_once_with()
+
+
+def test_vector_client_pins_score_and_rejects_stale_closes_and_late_replies():
+    async def exercise():
+        handle = _FakeEnvironmentHandle(ranks=2)
+        client = _EnvironmentClient(handle, 2)
+        old, new = handle.ranks
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def delayed(*args):
+            started.set()
+            await release.wait()
+            return "stale"
+
+        old.step_session = SimpleNamespace(call_one=delayed)
+        new.score_session = _EnvironmentEndpoint("score")
+        sample = _sample()
+        await client.start_session("s", sample, 4, "a")
+        assert isinstance(await client.start_session("s", sample, 4, "b"), EnvRemoteError)
+        pending = asyncio.create_task(client.step_session("s", {}, "a", 1))
+        await started.wait()
+        await client.close_session("s", "a")
+        await client.start_session("s", sample, 5, "b")
+        release.set()
+        assert isinstance(await pending, EnvRemoteError)
+        assert isinstance(await client.step_session("s", {}, "a", 2), EnvRemoteError)
+        assert isinstance(await client.score_session("s", 4, "a", 1), EnvRemoteError)
+        await client.close_session("s", "a")
+        await client.close_session("s")
+        assert new.close_session.calls == []
+        await client.step_session("s", {}, "b", 1)
+        assert await client.score_session("s", 5, "b", 1) == "score"
+        await client.close_session("s", "b")
+        assert old.start_session.calls == [(("s", sample, 4, "a"), {})]
+        assert new.start_session.calls == [(("s", sample, 5, "b"), {})]
+        assert new.score_session.calls == [(("s", 5, "b", 1), {})]
+        assert old.close_session.calls == [(("s", "a"), {})]
+        assert new.close_session.calls == [(("s", "b"), {})]
+
+    _run(exercise())
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_vector_start_registered_after_close_is_drained_on_its_original_rank(cancel):
+    async def exercise():
+        handle = _FakeEnvironmentHandle(ranks=2)
+        client = _EnvironmentClient(handle, 2)
+        old, new = handle.ranks
+        entered, register, first_close = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        draining, release, drained = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        slots = set()
+        closes = []
+
+        async def delayed_start(sid, sample, version, lease):
+            entered.set()
+            await register.wait()
+            slots.add((sid, lease))
+            return EnvInit(sample.messages)
+
+        async def close(sid, lease):
+            closes.append((sid, lease))
+            if (sid, lease) not in slots:
+                first_close.set()
+                return
+            draining.set()
+            await release.wait()
+            slots.remove((sid, lease))
+            drained.set()
+
+        old.start_session = SimpleNamespace(call_one=delayed_start)
+        old.close_session = SimpleNamespace(call_one=close)
+        pending = asyncio.create_task(client.start_session("s", _sample(), 1, "old"))
+        await entered.wait()
+        if cancel:
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+        else:
+            await client.close_session("s", "old")
+        # A queued reset may not return until close: waiting for start first deadlocks.
+        await first_close.wait()
+        await client.start_session("s", _sample(), 2, "new")
+        register.set()
+        await draining.wait()
+        assert slots == {("s", "old")} and new.close_session.calls == []
+        if not cancel:
+            assert not pending.done()
+        release.set()
+        await drained.wait()
+        if not cancel:
+            assert isinstance(await pending, EnvRemoteError)
+        assert closes == [("s", "old"), ("s", "old")] and not slots
+        await client.step_session("s", {}, "new", 1)
+        assert new.step_session.calls == [(("s", {}, "new", 1), {})]
+        await client.close_session("s", "new")
+        assert new.close_session.calls == [(("s", "new"), {})]
+
+    _run(asyncio.wait_for(exercise(), timeout=5))
+
+
 def test_environment_client_pins_each_session_to_one_worker():
     handle = _FakeEnvironmentHandle(ranks=2)
     client = _EnvironmentClient(handle, 2)
@@ -1346,6 +1478,35 @@ def test_generator_actor_start_spawns_once_and_waits_for_readiness(process_group
     assert _run(_call(actor, "health")) == {
         "actor_pid": os.getpid(), "server_pid": process.pid, "server_exit": None,
     }
+
+
+@pytest.mark.parametrize("mode", ["stock", "paired"])
+def test_managed_server_uses_only_its_configured_checksum_environment(process_groups, monkeypatch, mode):
+    inherited = {
+        "TITANINFRA_FULL_CHECKSUM_MODE": "paired",
+        "TITANINFRA_FULL_CHECKSUM_BUFFER_MIB": "63",
+        "TITANINFRA_FULL_CHECKSUM_REPLICA": "7",
+    }
+    for key, value in inherited.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2")
+    configured = (
+        {}
+        if mode == "stock"
+        else {
+            "TITANINFRA_FULL_CHECKSUM_MODE": mode,
+            "TITANINFRA_FULL_CHECKSUM_BUFFER_MIB": "16",
+            "TITANINFRA_FULL_CHECKSUM_REPLICA": "0",
+        }
+    )
+    spawn, calls = _fake_spawn(_FakeProcess(), process_groups)
+    server = VLLMServerProcess(("vllm-server",), port=18090, env=configured, spawn=spawn, probe=_FakeProbe([True]))
+    _run(server.start())
+    _run(server.close())
+    child = calls[0][1]
+    assert {key: child[key] for key in inherited if key in child} == configured
+    assert child["CUDA_VISIBLE_DEVICES"] == "2"
+    assert {key: os.environ[key] for key in inherited} == inherited
 
 
 def test_generator_actor_start_raises_when_server_never_becomes_ready(process_groups):

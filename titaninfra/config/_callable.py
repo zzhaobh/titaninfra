@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import sys
-from inspect import CO_VARARGS, getattr_static
+from inspect import CO_ASYNC_GENERATOR, CO_COROUTINE, CO_GENERATOR, CO_VARARGS, getattr_static
 from types import FunctionType, ModuleType
 from typing import TYPE_CHECKING, Annotated
 
@@ -71,18 +71,31 @@ def _function_path(value: object) -> str:
     return f"{module_name}:{qualname}"
 
 
+def _vector_factory_path(value: object) -> str:
+    """The bound actor constructs one engine synchronously from (device, capacity)."""
+    path = _function_path(value)
+    if path.partition(":")[0] in {"__main__", "__mp_main__"}:
+        raise ValueError("environment.factory needs an importable module outside the launching process")
+    if type(value) is FunctionType and value.__code__.co_flags & (CO_COROUTINE | CO_GENERATOR | CO_ASYNC_GENERATOR):
+        raise ValueError("environment.factory must return a VectorEnv synchronously")
+    return path
+
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
     from typing import Any
 
     from titaninfra.rl.environments.function import RewardFn, RolloutFn
     from titaninfra.rl.environments.message import RewardFn as MessageRewardFn
+    from titaninfra.rl.environments.vector import VectorEnv
     from titaninfra.rl.types import Rollout, RubricOutput
 
     RolloutReference = str | RolloutFn
     RewardReference = str | RewardFn | MessageRewardFn
     GroupRewardReference = str | Callable[[Any, Sequence[Rollout]], Sequence[float | RubricOutput | None]]
+    VectorFactoryReference = str | Callable[[str, int], VectorEnv]
 else:
     # Pydantic stores a string even in memory. JSON schema, copies, checkpoint
     # identities and worker payloads never depend on Python callable objects.
     RolloutReference = RewardReference = GroupRewardReference = Annotated[str, BeforeValidator(_function_path)]
+    VectorFactoryReference = Annotated[str, BeforeValidator(_vector_factory_path)]

@@ -255,7 +255,7 @@ def test_repeat_delivers_complete_steps_and_replays_tail(monkeypatch, slots, dp,
                 assert next(loader).input.item() == expected[consumed]
                 consumed += 1
             state = loader.state_dict()
-            assert state == {"token_loader_version": 1, "yielded": cursor, "world_size": dp}
+            assert state == {"token_loader_version": 2, "yielded": (cursor, 1, gas, 1), "world_size": dp}
             restored = TokenTextDataLoader(cfg, **options)
             restored.load_state_dict(state)
             assert [batch.input.item() for batch in restored] == expected[cursor:]

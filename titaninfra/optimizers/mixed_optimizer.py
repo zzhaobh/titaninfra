@@ -276,8 +276,7 @@ class MixedOptimizersContainer(OptimizersContainer):
         """Route the MoE gate to Muon (default False = AdamW). See Moonlight 2502.16982."""
 
         muon_gather_mode: bool = False
-        """Gather full matrix for exact NS (router/attn/dense); experts stay per-shard.
-        See docs/superpowers/specs/2026-06-16-muon-gather-mode-design.md."""
+        """Gather sharded 2D weights for NS. Local expert projections must remain complete in this mode."""
 
     _muon_optimizers: list[Muon | None]
     _adamw_optimizers: list[torch.optim.AdamW | None]

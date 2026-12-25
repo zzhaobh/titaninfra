@@ -195,18 +195,28 @@ class TitanInfraCheckpointManager(CheckpointManager):
 
     def _load_checkpoint(self, states, checkpoint_id, *, from_hf, from_quantized):
         if from_hf or not isinstance(states, _TrainingRestore):
-            return super()._load_checkpoint(
+            super()._load_checkpoint(
                 states, checkpoint_id, from_hf=from_hf, from_quantized=from_quantized
             )
-        import torch.distributed.checkpoint as dcp
+        else:
+            import torch.distributed.checkpoint as dcp
 
-        from .execution import execution_reader
+            from .execution import execution_reader
 
-        # Mirror TorchTitan 0.5's native DCP branch with a checked storage reader.
-        # DCP propagates metadata errors through its existing plan collective.
-        data = self._flattened_model_states_sd(states)
-        dcp.load(data, storage_reader=execution_reader(checkpoint_id, self._execution_tag))
-        states["model"].load_state_dict(data)
+            # Mirror TorchTitan 0.5's native DCP branch with a checked storage reader.
+            # DCP propagates metadata errors through its existing plan collective.
+            data = self._flattened_model_states_sd(states)
+            dcp.load(data, storage_reader=execution_reader(checkpoint_id, self._execution_tag))
+            states["model"].load_state_dict(data)
+
+        # DCP restores Stateful leaves in key order. Only now are the loader
+        # and optional train_state both authoritative, on either reader.
+        if not from_hf and "dataloader" in states:
+            from titaninfra.data.token_dataloader import TokenTextDataLoader
+
+            loader = states["dataloader"]
+            if isinstance(loader, TokenTextDataLoader):
+                loader.reconcile_train_state(states.get("train_state"))
 
     def maybe_wait_for_staging(self):
         if not getattr(self, "load_only", False):

@@ -121,19 +121,15 @@ def resolve_vision_training(
         if group != "language":
             names_by_group[group].append(name)
 
-    def plan(group):
-        options = getattr(config, group)
-        frozen = group in defaults if options is None or options.freeze is None else options.freeze
-        multiplier = None if options is None else options.lr_multiplier
-        if stage == "rl" and group not in published and not frozen:
+    def plan(group: VisionGroup) -> VisionGroupTrainingPlan:
+        multiplier = config.lr_multiplier_for(group, frozen_by_default=group in defaults)
+        if stage == "rl" and group not in published and multiplier is not None:
             raise ValueError(f"RL {group} training requires verified weight publication")
-        if frozen and options is not None and options.freeze is None and multiplier is not None:
-            raise ValueError(f"{group} LR multiplier requires an active group or explicit freeze")
         return VisionGroupTrainingPlan(
             name=group,
             parameter_names=tuple(names_by_group[group]),
-            frozen=frozen,
-            lr_multiplier=None if frozen else multiplier if multiplier is not None else 1.0,
+            frozen=multiplier is None,
+            lr_multiplier=multiplier,
         )
 
     return VisionTrainingPlan(backbone=plan("backbone"), connector=plan("connector"))

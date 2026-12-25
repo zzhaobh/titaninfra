@@ -211,7 +211,7 @@ def test_fresh_update_and_empty_refresh_share_a_physical_optimizer(monkeypatch, 
     assert sidecar["checkpoint_integrity"] == integrity
     assert mirror["step_serial"] == 1 and len(job.engine.saved_resume_values) == 1
     restored = _initialize(_service(monkeypatch, tmp_path, config, mirror))
-    assert _run(restored.service.resume_state()) == sidecar | ({"consecutive_empty": 1} if refill else {})
+    assert _run(restored.service.resume_state()) == {**sidecar, "consecutive_empty": 1}
 
     switched = config.model_copy(update={"train": {"optimizer": {"dist_muon_ns_backend": "torchtitan"}}})
     incompatible = _service(monkeypatch, tmp_path, switched, mirror)

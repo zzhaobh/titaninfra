@@ -16,6 +16,18 @@ def validate_stream_cursor(state: Mapping[str, object]) -> None:
         )
 
 
+def restored_empty_steps(state: Mapping[str, object], limit: int) -> int:
+    """Read the transient retry count derived by the synchronous trainer service."""
+    if "consecutive_empty" not in state:
+        return 0
+    count, serial = state["consecutive_empty"], state.get("step_serial")
+    if type(count) is not int or type(serial) is not int or not 0 <= count <= serial:
+        raise ValueError("Invalid consecutive_empty in the resumed synchronous stream")
+    if count > limit:
+        raise RuntimeError("Restored stream already exceeded schedule.max_consecutive_empty_steps")
+    return count
+
+
 def validate_logging_lineage(lineage):
     if not isinstance(lineage, Mapping):
         raise ValueError("logging_lineage must be a mapping")

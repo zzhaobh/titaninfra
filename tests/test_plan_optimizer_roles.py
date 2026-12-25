@@ -68,6 +68,15 @@ def test_ppo_shared_rate_has_no_dedicated_group():
         plan.explain(rl=rl, observed=_observed(replace(base, role="value_head")))
 
 
+def test_rollout_vision_freeze_does_not_create_optimizer_groups():
+    rl = _make_config(train=_train(vision_training={"connector": {"freeze": True, "lr_multiplier": 0.5}}))
+    plan = preflight(rl=rl, cluster=ClusterConfig(gpus_per_node=8))
+    assert [entry.role for entry in plan.explain(rl=rl).learning_rates] == ["standard"]
+    for role in ("vision_backbone", "vision_connector"):
+        with pytest.raises(ValueError, match="role"):
+            plan.explain(rl=rl, observed=_observed(_adamw(1, rl.train.optimizer.lr, role=role)))
+
+
 def test_preload_freeze_requires_explicit_role_and_exact_recipe_pattern():
     model = make_test_model_config(name="qwen3/8B")
     train = make_test_train_config(
@@ -78,6 +87,8 @@ def test_preload_freeze_requires_explicit_role_and_exact_recipe_pattern():
     base = _adamw(0, lr)
     layer = _adamw(1, lr / 2, rule="layers")
     frozen = _adamw(2, 0.0, role="freeze", rule="tok_embeddings", actual_step_lr=0.0)
+    with pytest.raises(ValueError, match="role"):
+        plan.explain(model=model, train=train, observed=_observed(replace(base, role="vision_connector")))
     report = plan.explain(model=model, train=train, observed=_observed(frozen, base, layer))
     rate = next(rate for rate in report.learning_rates if rate.role == "freeze")
     assert rate.receipt == frozen and rate.initial_lr.status == "verified"

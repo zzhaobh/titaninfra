@@ -5,8 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from titaninfra.config import VectorEnvironmentConfig
 from titaninfra.config._pipeline import training_mesh, validate_rl_mesh
-from titaninfra.config.gpu import plan_role_device_ids
+from titaninfra.config.gpu import plan_device_partition
 
 if TYPE_CHECKING:
     from titaninfra.config import ClusterConfig, ModelConfig, RLConfig
@@ -72,10 +73,19 @@ class Allocation:
     physical_schedule: str | None = None
     sleep_level: int | None = None
     max_policy_age: int = 0
+    environment_device_ids: tuple[int, ...] = ()
+    num_envs_per_worker: int | None = None
 
     @property
     def allocated_gpu_count(self) -> int:
-        return len(set(self.trainer_device_ids).union(self.generator_device_ids))
+        return len(set(self.trainer_device_ids).union(self.generator_device_ids, self.environment_device_ids))
+
+    @property
+    def environment_slots(self) -> int | None:
+        """Bound simulator sessions independently of the number of requested rollouts."""
+        if self.num_envs_per_worker is None:
+            return None
+        return len(self.environment_device_ids) * self.num_envs_per_worker
 
 
 def allocate(cluster: ClusterConfig, rl: RLConfig | None) -> Allocation:
@@ -91,7 +101,11 @@ def allocate(cluster: ClusterConfig, rl: RLConfig | None) -> Allocation:
             f"resources.device_ids={ids} must fit cluster.gpus_per_node={cluster.gpus_per_node}. "
             f"Use zero-based indices or allocate at least {max(map(int, ids)) + 1} GPUs."
         )
-    trainers, generators = plan_role_device_ids(ids, resources)
+    trainers, generators, environments = plan_device_partition(ids, resources)
+    environment = rl.environment
+    slots = environment.num_envs_per_worker if isinstance(environment, VectorEnvironmentConfig) else None
+    if bool(environments) != (slots is not None):
+        raise ValueError("resources.environment_gpus must be positive for VectorEnvironmentConfig only")
     return Allocation(
         resources.placement,
         tuple(map(int, trainers)),
@@ -100,6 +114,8 @@ def allocate(cluster: ClusterConfig, rl: RLConfig | None) -> Allocation:
         rl.physical_schedule.value,
         getattr(resources, "sleep_level", None),
         getattr(rl.schedule, "max_policy_age", 0),
+        environment_device_ids=tuple(map(int, environments)),
+        num_envs_per_worker=slots,
     )
 
 

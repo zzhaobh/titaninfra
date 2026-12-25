@@ -13,16 +13,14 @@ Topology (single node, one host):
 
 * rollout worker mesh — CPU procs on the controller host (upstream
   ``spawn_cpu_procs``), sized by ``resources.rollout_workers``;
-* environment mesh — only for an ``ActorEnvironmentConfig`` recipe: the
-  config's ``workers`` CPU procs hosting the environment actor, spawned
-  before the rollout actor that holds its handle; inline recipes spawn no
-  env mesh at all;
+* environment mesh — one process per CPU worker for actor environments,
+  or per dedicated GPU for vector environments. Inline recipes skip it;
 * trainer mesh — ``resources.trainer_gpus`` GPU procs;
 * generator meshes — one GPU proc per TP1 generator replica.
 
 The recipe selects logical ordinals in the controller's visible allocation.
 :func:`resolve_device_ids` maps them once to host IDs for the upstream
-:class:`PerHostProvisioner`. The GPU meshes get
+:class:`PerHostProvisioner`. The trainer and generator meshes get
 the torch-elastic rendezvous env from upstream ``setup_torch_elastic_env``.
 The real spawn helpers live in ``torchtitan.rl.actors.monarch.provisioning``
 (Config-free parts only) and ``...torch_elastic``; nothing from the TitanRL
@@ -37,10 +35,9 @@ All actors are spawned with picklable factories (see
 ``(GeneratorService, VLLMServerProcess)`` pair on the generator rank (the
 server process owns locks and is never shipped across the boundary), the
 rollout factory receives the generator actor handle as a spawn keyword, and
-— for an ``ActorEnvironmentConfig`` recipe only — the environment factory
-builds the ``EnvironmentSessionService`` on the env rank (resolving the
-trusted ``environment.factory`` there) while the rollout factory receives
-the environment actor handle and the configured ``workers`` count as spawn
+for actor and vector environments the environment service resolves its
+trusted factory on the environment rank. The rollout factory receives
+the environment actor handle and the allocated worker count as spawn
 keywords, so a rollout-side client can pin each session to one environment
 worker without guessing the mesh shape. After
 the spawns the runtime brings the services up explicitly — trainer
@@ -77,12 +74,11 @@ import importlib
 import json
 import logging
 import os
-import re
 import sys
 import threading
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypedDict
 from urllib.parse import urlsplit, urlunsplit
 
 from titaninfra.config import (
@@ -98,10 +94,19 @@ from titaninfra.config import (
     RLConfig,
     ScheduleMode,
     SyncConfig,
+    VectorEnvironmentConfig,
     VLLMConfig,
 )
 from titaninfra.config._pipeline import validate_rl_mesh
-from titaninfra.config.gpu import plan_role_device_ids, resolve_generator_slots, validate_device_ids
+from titaninfra.config.gpu import (
+    is_gpu_uuid,
+    plan_device_partition,
+    resolve_generator_slots,
+    validate_device_ids,
+)
+from titaninfra.config.gpu import (
+    plan_role_device_ids as plan_role_device_ids,
+)
 from titaninfra.config.gym import normalize_trusted_path
 from titaninfra.config.rl import _reject_unverified_rl_image_budget
 from titaninfra.config.schedule import resolve_schedule
@@ -109,6 +114,7 @@ from titaninfra.config.task_pair import uses_bound_checkpoint
 from titaninfra.config.vllm import DEFAULT_SERVER_MAX_MODEL_LEN
 from titaninfra.monitoring.lifecycle import RunIdentity
 from titaninfra.rl.diagnostics.train_metrics import combine_rank_metrics
+from titaninfra.rl.lineage import restored_empty_steps
 from titaninfra.rl.rubrics.composed import (
     ComposedRewardFn,
     GroupRewardFn,
@@ -209,7 +215,7 @@ def _cuda_device_count() -> int:
 def _visible_devices(mask: str) -> list[str]:
     """Accept complete GPU UUIDs or numeric ordinals, never ambiguous aliases."""
     ids = mask.split(",")
-    if all(re.fullmatch(r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", item) for item in ids):
+    if all(is_gpu_uuid(item) for item in ids):
         if len({item.lower() for item in ids}) != len(ids):
             raise ValueError("CUDA_VISIBLE_DEVICES contains duplicate GPU UUIDs")
     else:
@@ -517,6 +523,11 @@ async def _record_restored_policy(
         (root / "restored_policy.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
 
 
+class _ActorIdentity(TypedDict, total=False):
+    run_identity: RunIdentity
+    task_binding: TaskPairBinding
+
+
 @dataclasses.dataclass(frozen=True, slots=True)
 class TrainerServiceFactory:
     """Picklable spawn argument of the multi-rank ``TrainerActor``.
@@ -671,6 +682,8 @@ def _gpu_topology(
     trainer_ids: list[str],
     generator_ids: list[str],
     servers: tuple[VLLMConfig, ...],
+    *,
+    environment_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     """Describe the exact masks and per-replica settings passed to Monarch."""
     result: dict[str, Any] = {
@@ -681,6 +694,12 @@ def _gpu_topology(
         "gpu_memory_utilization": [server.gpu_memory_utilization for server in servers],
         "enable_sleep_mode": [server.enable_sleep_mode for server in servers],
     }
+    if environment_ids:
+        result.update(
+            environment_device_ids=environment_ids,
+            environment_gpus=len(environment_ids),
+            allocated_gpu_count=len(set(trainer_ids + generator_ids + environment_ids)),
+        )
     if trainer_ids:
         result.update(
             placement=config.resources.placement,
@@ -742,12 +761,12 @@ class RolloutServiceFactory:
     ``ComposedRewardFn`` / ``GroupRewardFn`` — identically for the function
     and message environment branches.
 
-    Environment actor mode (``ActorEnvironmentConfig``) requires the
+    Both CPU and GPU environment actors require the
     ``environment`` keyword — the shared rollout-side session client the
     actor wrapped from the env actor handle — and builds one fresh
-    ``ActorMessageEnv`` adapter per sibling over it; the trusted
-    ``environment.factory`` is NOT resolved here (it resolves on the env
-    worker inside ``EnvironmentActorFactory.build``). Inline modes reject a
+    message adapter per sibling. Only the environment worker resolves the
+    trusted simulator factory. Vector rollouts use the private session
+    score and skip rubric resolution. Inline modes reject a
     non-``None`` ``environment`` as a wiring error.
     """
 
@@ -780,12 +799,15 @@ class RolloutServiceFactory:
             and not isinstance(environment_config, MessageEnvironmentConfig)
             and environment_config.max_turns == 1
         )
+        # A vector sibling's root ID is both its session key and the prefix
+        # for per-turn sampling seeds. Recreate it even on a fresh worker.
+        vector = isinstance(environment_config, VectorEnvironmentConfig)
         request_topology: tuple[int | None, int] | None = None
         if getattr(self.config.algorithm, "max_candidate_groups", None) is not None:
             request_topology = (None, resources.rollout_workers)
-        elif self.task_binding or stable_training_requests:
+        elif self.task_binding or vector or stable_training_requests:
             request_topology = (self.config.algorithm.num_prompts_per_step, resources.rollout_workers)
-        actor_mode = isinstance(environment_config, ActorEnvironmentConfig)
+        actor_mode = vector or isinstance(environment_config, ActorEnvironmentConfig)
         if actor_mode and environment is None:
             raise ValueError(
                 "actor environment mode requires the environment actor handle "
@@ -794,8 +816,10 @@ class RolloutServiceFactory:
         if not actor_mode and environment is not None:
             raise ValueError(
                 "an inline environment does not accept the environment actor "
-                "handle; only ActorEnvironmentConfig spawns an environment actor"
+                "handle; use ActorEnvironmentConfig or VectorEnvironmentConfig"
             )
+        if vector and os.environ.get("CUDA_VISIBLE_DEVICES") != "":
+            raise RuntimeError("vector rollout workers require an empty CUDA_VISIBLE_DEVICES mask")
         renderer = _build_renderer(
             self.hf_ckpt_path,
             model_family=self.config.model.family,
@@ -807,15 +831,21 @@ class RolloutServiceFactory:
                 self.config.train.seq_len, self.config.generator.max_model_len or DEFAULT_SERVER_MAX_MODEL_LEN
             ),
         )
-        if actor_mode:
-            from titaninfra.rl.environments.actor import ActorMessageEnv
+        if environment is not None:
+            from titaninfra.rl.environments.actor import ActorMessageEnv, VectorActorMessageEnv
 
             def environment_factory() -> Any:
-                # One fresh adapter per sibling over the one shared client;
-                # the rollout service binds the sibling root request id.
+                # One adapter per sibling. The client pins each session to its worker.
+                if vector:
+                    return VectorActorMessageEnv(
+                        environment, shutdown_timeout_seconds=resources.shutdown_timeout_seconds
+                    )
                 return ActorMessageEnv(environment)
 
-            reward_fn, group_reward_fn = _resolve_rubric_callables(self.config)
+            if vector:
+                reward_fn = group_reward_fn = None
+            else:
+                reward_fn, group_reward_fn = _resolve_rubric_callables(self.config)
             return RolloutService(
                 renderer,
                 generator,
@@ -909,6 +939,138 @@ class EnvironmentActorFactory:
             )
         factory = _resolve_trusted_path(environment.factory, what="environment.factory")
         return EnvironmentSessionService(factory, log_sessions=resolve_schedule(self.config.train, rl=True).enabled)
+
+
+def _cuda_device_uuid(index: int) -> str:
+    """Normalize CUDA UUIDs from the controller and its worker processes."""
+    import uuid
+
+    import torch
+
+    value = getattr(torch.cuda.get_device_properties(index), "uuid", None)
+    try:
+        identifier = uuid.UUID(str(value).removeprefix("GPU-"))
+    except ValueError as error:
+        raise RuntimeError(f"CUDA device {index} has no verifiable GPU UUID") from error
+    if not identifier.int:
+        raise RuntimeError(f"CUDA device {index} has a null GPU UUID")
+    return str(identifier)
+
+
+def _allocation_uuids(device_ids: Sequence[str]) -> dict[str, str]:
+    """Capture physical identities before any role is spawned, in the controller's ordinal space."""
+    mask = os.environ.get("CUDA_VISIBLE_DEVICES")
+    visible = _visible_devices(mask) if mask is not None else None
+    result = {}
+    for device_id in device_ids:
+        index = visible.index(device_id) if visible is not None else int(device_id)
+        observed = _cuda_device_uuid(index)
+        if device_id.startswith("GPU-") and device_id[4:].lower() != observed:
+            raise RuntimeError(f"CUDA_VISIBLE_DEVICES disagrees with the UUID at visible index {index}")
+        if observed in result.values():
+            raise RuntimeError("RL device allocation contains duplicate physical GPU UUIDs")
+        result[device_id] = observed
+    return result
+
+
+@dataclasses.dataclass(slots=True)
+class _VectorEnvironmentActorFactory:
+    """Build the simulator only after checking this rank's dedicated device."""
+
+    config: RLConfig
+    device_ids: tuple[str, ...]
+    device_uuids: tuple[str, ...]
+    run_identity: RunIdentity | None = None
+    device_binding: dict[str, Any] | None = dataclasses.field(init=False, default=None)
+
+    def build(self) -> Any:
+        from monarch.actor import current_rank
+
+        environment = self.config.environment
+        resources = self.config.resources
+        rank = current_rank().rank
+        if (
+            not isinstance(environment, VectorEnvironmentConfig)
+            or not isinstance(resources, DisjointGPUConfig)
+            or resources.environment_gpus != len(self.device_ids)
+            or len(self.device_uuids) != len(self.device_ids)
+            or type(rank) is not int
+            or not 0 <= rank < len(self.device_ids)
+        ):
+            raise ValueError("vector environment rank does not match the dedicated GPU allocation")
+        if os.environ.get("CUDA_VISIBLE_DEVICES") != ",".join(self.device_ids):
+            raise RuntimeError("vector environment process inherited a different GPU mask")
+
+        # Each process exclusively hosts one environment actor. Narrow the
+        # mesh mask before CUDA initialization so the engine thread and any
+        # SDK it imports also see just the assigned GPU as cuda:0.
+        device_id = self.device_ids[rank]
+        os.environ["CUDA_VISIBLE_DEVICES"] = device_id
+        import torch
+
+        if torch.cuda.is_initialized() and len(self.device_ids) > 1:
+            raise RuntimeError("vector environment initialized CUDA before binding its assigned GPU")
+        if torch.cuda.device_count() != 1:
+            raise RuntimeError("vector environment worker must see exactly one GPU")
+        torch.cuda.set_device(0)
+        observed = _cuda_device_uuid(0)
+        if torch.cuda.current_device() != 0 or observed != self.device_uuids[rank]:
+            raise RuntimeError(f"vector environment rank {rank} did not bind the assigned GPU UUID")
+
+        from titaninfra.rl.services.vector import VectorEnvironmentService
+
+        if not isinstance(environment.factory, str):
+            raise ValueError("vector environment.factory must be a serialized trusted path")
+        factory = _resolve_trusted_path(environment.factory, what="environment.factory")
+        capacity = environment.num_envs_per_worker
+        service = VectorEnvironmentService.from_factory(
+            factory,
+            device="cuda:0",
+            capacity=capacity,
+            batch_wait_seconds=environment.batch_wait_seconds,
+            # Ready siblings can outnumber the active simulator slots. Bound
+            # waiting starts by rollout fan-out, independent of slot count.
+            max_waiting=resources.max_concurrent_rollout_groups * resources.max_concurrent_rollouts,
+        )
+        self.device_binding = {
+            "rank": rank,
+            "pid": os.getpid(),
+            "device_id": device_id,
+            "device": "cuda:0",
+            "gpu_uuid": observed,
+            "capacity": capacity,
+        }
+        return service
+
+    async def verify_workers(self, actor: Any) -> list[dict[str, Any]]:
+        """Await every actor constructor before allowing the first rollout."""
+        environment = self.config.environment
+        if not isinstance(environment, VectorEnvironmentConfig):
+            raise ValueError("only vector environments report GPU bindings")
+        replies = await actor.device_binding.call()
+        if len(list(replies.values())) != len(self.device_ids):
+            raise RuntimeError("vector environment worker count differs from the GPU allocation")
+        workers = []
+        pids = set()
+        for rank, device_id in enumerate(self.device_ids):
+            row = replies.get(rank)
+            if (
+                not isinstance(row, dict)
+                or type(row.get("rank")) is not int
+                or row["rank"] != rank
+                or row.get("device_id") != device_id
+                or row.get("device") != "cuda:0"
+                or row.get("gpu_uuid") != self.device_uuids[rank]
+                or type(row.get("capacity")) is not int
+                or row["capacity"] != environment.num_envs_per_worker
+                or type(row.get("pid")) is not int
+                or row["pid"] <= 0
+                or row["pid"] in pids
+            ):
+                raise RuntimeError(f"vector environment rank {rank} returned an invalid device binding")
+            pids.add(row["pid"])
+            workers.append(row)
+        return workers
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -1298,23 +1460,41 @@ def _default_spawn_rollout_mesh(num_workers: int) -> Any:
     return spawn_cpu_procs(num_workers)
 
 
-def _spawn_trainer_mesh(device_ids: Sequence[str], *, is_colocated: bool) -> Any:
-    """Use the whole ordered trainer mask for torch-elastic local ranks."""
+def _spawn_vector_rollout_mesh(num_workers: int) -> Any:
+    """Keep vector rollout clients off all three dedicated GPU pools."""
+    from monarch.actor import default_bootstrap_cmd, this_host
+
+    return this_host().spawn_procs(
+        per_host={"cpus": num_workers},
+        bootstrap_command=default_bootstrap_cmd().with_env({"CUDA_VISIBLE_DEVICES": ""}),
+    )
+
+
+def _spawn_rank_mesh(
+    device_ids: Sequence[str], *, is_colocated: bool = False, extra_env: Mapping[str, str] | None = None,
+) -> Any:
+    """Give one rank per GPU a shared ordered role mask, before importing torch."""
     from monarch.actor import default_bootstrap_cmd, this_host
     from torchtitan.rl.actors.monarch.provisioning import PerHostProvisioner, _preimport_torch
 
-    from titaninfra.rl.weights.inkling_readback import OPT_IN
-
-    trainer_env = _merge_role_bootstrap_env(
+    launch_env = _merge_role_bootstrap_env(
         PerHostProvisioner(device_ids).allocate(len(device_ids)), is_colocated=is_colocated
     )
-    if os.environ.get(OPT_IN) == "1":
-        trainer_env[OPT_IN] = "1"
+    if extra_env:
+        launch_env.update(extra_env)
     return this_host().spawn_procs(
         per_host={"gpus": len(device_ids)},
         bootstrap=_preimport_torch,
-        bootstrap_command=default_bootstrap_cmd().with_env(trainer_env),
+        bootstrap_command=default_bootstrap_cmd().with_env(launch_env),
     )
+
+
+def _spawn_trainer_mesh(device_ids: Sequence[str], *, is_colocated: bool) -> Any:
+    """Use the whole ordered trainer mask for torch-elastic local ranks."""
+    from titaninfra.rl.weights.inkling_readback import OPT_IN
+
+    readback = {OPT_IN: "1"} if os.environ.get(OPT_IN) == "1" else None
+    return _spawn_rank_mesh(device_ids, is_colocated=is_colocated, extra_env=readback)
 
 
 def _spawn_generator_meshes(device_ids: Sequence[str], *, is_colocated: bool = False) -> Iterable[Any]:
@@ -1628,8 +1808,9 @@ class MonarchRuntime:
     For an :class:`~titaninfra.config.ActorEnvironmentConfig` recipe: the
     environment actor runs on its own CPU mesh sized by the config's
     ``workers``, spawned before the rollout actor that holds its handle; the
-    same count is passed to that actor as ``environment_workers``. An inline
-    recipe spawns no env mesh and passes neither the handle nor a count.
+    same count is passed to that actor as ``environment_workers``. A vector
+    recipe instead allocates one process per dedicated environment GPU,
+    with no training process group. An inline recipe skips the mesh.
     """
 
     def __init__(
@@ -1951,9 +2132,21 @@ class MonarchRuntime:
             check_available=self._spawn_gpu_meshes is None,
             device_ids=self._explicit_device_ids,
         )
-        trainer_ids, generator_ids = plan_role_device_ids(planned_ids, resources)
+        trainer_ids, generator_ids, environment_ids = plan_device_partition(planned_ids, resources)
+        vector_factory = None
+        if isinstance(config.environment, VectorEnvironmentConfig):
+            if not isinstance(resources, DisjointGPUConfig) or not environment_ids:
+                raise ValueError("vector environments require dedicated resources.environment_gpus")
+            uuids = _allocation_uuids(planned_ids)
+            vector_factory = _VectorEnvironmentActorFactory(
+                config, tuple(environment_ids), tuple(uuids[item] for item in environment_ids), self._run_identity,
+            )
+        elif environment_ids:
+            raise ValueError("resources.environment_gpus requires VectorEnvironmentConfig")
         servers = _generator_configs(config)
-        self.gpu_topology = _gpu_topology(config, trainer_ids, generator_ids, servers)
+        self.gpu_topology = _gpu_topology(
+            config, trainer_ids, generator_ids, servers, environment_ids=environment_ids,
+        )
         if self._plan.enabled:
             logger.info("RL GPU topology %s", json.dumps(self.gpu_topology, sort_keys=True))
 
@@ -1990,18 +2183,23 @@ class MonarchRuntime:
                 )
                 root.mkdir(mode=0o700, exist_ok=False)
                 dspark_kwargs["draft_binding"] = draft_binding
-        spawn_rollout = self._spawn_rollout_mesh or _default_spawn_rollout_mesh
+        spawn_rollout = self._spawn_rollout_mesh or (
+            _spawn_vector_rollout_mesh if vector_factory else _default_spawn_rollout_mesh
+        )
         self._phase = "spawning meshes"
         # One rollout ActorMesh with N procs: the router routes each group to
         # exactly one rank, so the mesh stays a single owned/closed object.
         self._rollout_mesh = spawn_rollout(resources.rollout_workers)
-        actor_environment = isinstance(config.environment, ActorEnvironmentConfig)
-        if actor_environment:
-            # The environment actor runs on its own CPU mesh (sized by the
-            # config's ``workers``), spawned before the rollout actor that
-            # will hold its handle. Inline mode spawns nothing here.
+        environment_workers = 0
+        if vector_factory:
+            environment_workers = len(environment_ids)
+            # Reuse the ordered GPU mask provisioner, without torch-elastic
+            # setup. These ranks own independent simulators.
+            self._environment_mesh = _spawn_rank_mesh(environment_ids)
+        elif isinstance(config.environment, ActorEnvironmentConfig):
+            environment_workers = config.environment.workers
             spawn_env = self._spawn_env_mesh or _default_spawn_rollout_mesh
-            self._environment_mesh = spawn_env(config.environment.workers)
+            self._environment_mesh = spawn_env(environment_workers)
 
         if self._spawn_gpu_meshes is None:
             # Retain every handle immediately so a later spawn failure closes
@@ -2011,9 +2209,12 @@ class MonarchRuntime:
                 _spawn_generator_meshes(generator_ids, is_colocated=resources.is_colocated)
             )
         else:
-            self._trainer_mesh, self._generator_meshes = self._spawn_gpu_meshes(planned_ids)
+            service_ids = trainer_ids + generator_ids if vector_factory else planned_ids
+            self._trainer_mesh, self._generator_meshes = self._spawn_gpu_meshes(service_ids)
 
         meshes = [self._trainer_mesh, *self._generator_meshes]
+        if vector_factory:
+            meshes.extend((self._environment_mesh, self._rollout_mesh))
         if (
             len(self._generator_meshes) != len(generator_ids)
             or any(mesh is None for mesh in meshes)
@@ -2036,7 +2237,9 @@ class MonarchRuntime:
 
         self._phase = "spawning actors"
         ckpt_path = _require_ckpt_path(self._hf_ckpt_path)
-        identity_kwargs = {"run_identity": self._run_identity} if self._run_identity is not None else {}
+        identity_kwargs: _ActorIdentity = {}
+        if self._run_identity is not None:
+            identity_kwargs["run_identity"] = self._run_identity
         if task_binding is not None:
             identity_kwargs["task_binding"] = task_binding
         self._trainer_actor = self._trainer_mesh.spawn(
@@ -2072,10 +2275,17 @@ class MonarchRuntime:
                 **({**identity_kwargs, "monitor_config": self._plan.diagnostics.resources} if identity_kwargs else {}),
             )
             self._generator_actors.append(mesh.spawn(name, GeneratorActor, factory))
-        if actor_environment:
+        if environment_workers:
             self._environment_actor = self._environment_mesh.spawn(
-                "environment", EnvironmentActor, EnvironmentActorFactory(config, **identity_kwargs)
+                "environment", EnvironmentActor, vector_factory or EnvironmentActorFactory(config, **identity_kwargs)
             )
+            if vector_factory:
+                self._phase = "checking vector environment GPU bindings"
+                workers = await vector_factory.verify_workers(self._environment_actor)
+                self.gpu_topology["environment_workers"] = workers
+                if self._plan.enabled:
+                    logger.info("RL environment GPU bindings %s", json.dumps(workers, sort_keys=True))
+                self._phase = "spawning rollout actors"
         rollout_spawn_kwargs: dict[str, Any] = {
             "generator": (
                 self._generator_actors[0]
@@ -2089,13 +2299,13 @@ class MonarchRuntime:
             self._plan.rl.needs_rollout_groups or self._plan.diagnostics.resources.vllm_scrape
         ):
             rollout_spawn_kwargs["trace_credits"] = True
-        if actor_environment:
+        if environment_workers:
             # Monarch ships the handle out-of-band as a remote reference,
             # exactly like the generator handle above. The configured mesh
             # size travels next to it as the explicit lease count; nothing
             # downstream infers it from the handle's shape.
             rollout_spawn_kwargs["environment"] = self._environment_actor
-            rollout_spawn_kwargs["environment_workers"] = config.environment.workers
+            rollout_spawn_kwargs["environment_workers"] = environment_workers
         self._rollout_actors.append(
             self._rollout_mesh.spawn(
                 "rollout_worker",
@@ -2118,6 +2328,9 @@ class MonarchRuntime:
         if not isinstance(resumed, Mapping):
             raise TypeError(f"trainer resume_state must be a mapping, got {type(resumed).__name__}")
         self._initial_state = dict(resumed)
+        if isinstance(config.schedule, SyncConfig):
+            # Reject an exhausted restore before starting the pool or replaying weights.
+            restored_empty_steps(resumed, config.schedule.max_consecutive_empty_steps)
         ledger_path = getattr(config.environment, 'turn_ledger', None)
         if ledger_path or 'turn_ledger' in resumed:
             from titaninfra.rl.agent.ledger import TurnLedger

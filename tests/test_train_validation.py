@@ -304,6 +304,16 @@ def test_parent_rechecks_mutated_optimizer_constraints_and_rule_values():
         rules.model_copy(update={"steps": 4})
 
 
+def test_ordinary_vision_groups_require_streaming():
+    controls = {"backbone": {"freeze": True}}
+    with pytest.raises(ValidationError, match="vision_training.*streaming"):
+        train(data_loading="full_preload", vision_training=controls)
+    recipe = train(vision_training=controls)
+    with pytest.raises(ValidationError, match="vision_training.*streaming"):
+        recipe.data_loading = "full_preload"
+    assert recipe.uses_grain and recipe.vision_training.backbone.freeze
+
+
 def test_nested_edits_keep_explicit_defaults_and_validate_the_parent():
     recipe = train(
         scheduler={"warmup_ratio": 0.1},

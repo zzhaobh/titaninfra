@@ -67,12 +67,18 @@ RL 即使显式设置辅助损失权重为零也会报错。模型家族限制�
 |---|---|
 | `model.ep_backend="deepep"` | `model.ep>1`，且要同时整除 128 个专家和解析后的 `model.dp_shard`。`dp_shard=-1` 时，用 `resources.trainer_gpus` 除以 `model.dp_replicate`，只计训练卡。例如 8 张训练卡分成两个副本后，每组 4 卡，可以用 EP4。Mini GRPO 拒绝 `"hybridep"`。 |
 | 有序 R3 | DeepEP 要求 `algorithm.expert_replay.enabled=True`。让配方自动解析[回放拓扑](#expertreplayconfig)，省略 `model.moe_top_k` 或设为 `8`。关闭回放做对照时请选择标准 EP，同时关闭已启用的 `generator.inkling2_r3_cache_isolation`。 |
-| `deterministic_training=True` | 两种后端都要求显式设置 `train.seed` 和 `model.compile=False`。仅在确定性训练和 FlexAttention 同时启用时设置 `deterministic_flex_dynamic=True`。这里的种子控制训练端。 |
+| `RLConfig.deterministic_training=True` | Mini 同步 GRPO 要显式设置 `train.seed` 和 `model.compile=False`。保留 `train.deterministic_training=False`，该嵌套选项用于普通 Grain 训练。 |
+| `RLConfig.deterministic_flex_dynamic=False` | 默认由编译器推断动态形状。设为 `True` 后，投影后的 FlexAttention 从首次调用起按动态形状编译。要求启用确定性训练、`model.attn_backend="flex"` 且 `cp=pp=1`。恢复时保持该值不变。 |
 | `packed_trim_alignment=128` | 标准 EP 和 Mini DeepEP 都可裁剪公共右填充。使用块因果 FlexAttention、TP=CP=PP=1、`train.local_batch_size=1` 和同步、按 token 取均值的 GRPO。关闭 TIS、MTP 和 Muon QK-Clip。对齐量必须整除 `train.seq_len`，并且是 `algorithm.num_loss_chunks` 的倍数。裁剪保留训练和推理窗口预算。 |
 | `mtp=Inkling2MTPConfig(...)` | [独立草稿训练](#inkling2mtpconfig) 可以单独选择，保持 `packed_trim_alignment=None`。DeepEP 仍要求有序回放。 |
 | `inkling2_pre_w2=True` | 该独立配置依赖标准 all-to-all 的路由元数据交换分数。使用单组 8 卡、标准 EP8、单轮确定性训练、AdamW、BF16 计算和 FP32 参数、全量激活重计算及 FlexAttention。冻结专家偏置，保留路由器训练。关闭 R3、TIS 和 MTP，保存完整检查点状态。 |
 
 以上是配置约束。对比运行前还需要在训练节点上核对 DeepEP v2 安装和设备支持。
+
+训练种子无法固定 vLLM 的请求调度。重新生成的回答可能触及长度上限，
+从而改变参与损失计算的样本。单独核对训练恢复时，请使用保存的同一批动作、
+行为策略对数概率、掩码和有序专家路由。还要记录每轮打包后的序列宽度。
+新进程首次遇到的宽度不同，编译器可能选择不同的内核。
 
 ### Mini DistMuon
 
@@ -167,7 +173,7 @@ print(source.model_dump(mode="json"))
 | `dataset_mode='stream'` | 流模式每轮取新题，空步也消耗题目。`fixed_batch` 重用首批题目并重新生成回答。 |
 | `rollout_fn=None` · `max_turns=1` · `timeout_seconds=None` | 单轮任务传入可导入的协程，如 `math_env.rollout`。时限独立于 token 预算，慢调用可能提前终止。 |
 
-消息环境沿用上面的数据源、读取模式、参数和超时设置。保留 `rollout_fn=None`。Actor 和 gym 变体继承下列全部消息参数，另列出的字段会覆盖继承值。
+消息环境沿用上面的数据源、读取模式、参数和超时设置。保留 `rollout_fn=None`。Actor、向量环境和 gym 变体继承下列消息参数，差异见各自说明。
 
 ### `MessageEnvironmentConfig`
 
@@ -188,6 +194,70 @@ print(source.model_dump(mode="json"))
 | 参数与默认值 | 如何选择 |
 |---|---|
 | `workers!` | 会话计算挤占采样进程时，设置正整数个独立 CPU actor。 |
+
+### `VectorEnvironmentConfig`
+
+这个实验性配置继承 `MessageEnvironmentConfig`，仅用于 `GRPOConfig`、
+`SyncConfig()` 和专用环境卡。参照[配方模板](../../recipes/vector_environment/grpo.py)
+和[适配器示例](../../recipes/vector_environment/simulation.py)接入自己的仿真器。
+模板按单机四卡规划。默认设备顺序下，0、1 号卡训练，2 号卡生成，3 号卡运行
+一个 Monarch actor。同一提示的四条回答分别占用一个独立槽位。
+
+例如，模型读到 `{"x": 2.0, "steps": 0}` 后，可以回答 `[-1]`，向零移动一个单位。
+下段沿用模板中的 `train` 和 `rollout`。总长 2,048 个 token，预留 64 个给回答，
+上下文可用 1,984 个 token。`MAX_STEPS` 为 8。
+
+```python
+from recipes.vector_environment.simulation import MAX_STEPS, build
+from titaninfra.config import DisjointGPUConfig, VectorEnvironmentConfig
+
+environment = VectorEnvironmentConfig(
+    factory=build,
+    dataset="recipes.vector_environment.simulation:scenes",
+    dataset_mode="stream",
+    num_envs_per_worker=4,
+    max_turns=MAX_STEPS,
+    max_context_tokens=train.seq_len - rollout.max_response_tokens,
+    timeout_seconds=120.0,
+    require_session_score=True,
+)
+resources = DisjointGPUConfig(
+    trainer_gpus=2,
+    generator_gpus=1,
+    environment_gpus=1,
+    max_concurrent_rollouts=train.global_batch_size,
+    startup_timeout_seconds=1800.0,
+    sleep_preserve_parameter_names=DisjointGPUConfig.serving_preserve_parameter_globs("kimi_vl"),
+)
+```
+
+| 参数与默认值 | 如何选择 |
+|---|---|
+| `factory!` | 传入可导入的同步函数 `build(device: str, capacity: int)` 或其可信路径。actor 绑定 GPU 后按顺序传入两个位置参数，即本地设备 `cuda:0` 和槽位数。请在工厂内初始化仿真器。 |
+| `num_envs_per_worker!` | 必填正整数。总槽位数为 `environment_gpus × num_envs_per_worker`，限制同时活跃的会话数。GRPO 批大小和 rollout 并发上限单独设置。省略 `workers`。 |
+| `batch_wait_seconds=0.002` | 等待时间须有限且非负，设为零时不等待。队列满或首个请求到期时，将兼容的请求组批。 |
+| `require_session_score=True` | 必须保持开启。`RLConfig.rubric` 仍需传入 `FunctionRubricConfig`。奖励取自校验通过的会话分数。评分缺失或无效按基础设施错误处理。 |
+
+**适配器约定。** 实现 [`VectorEnv`](../../titaninfra/rl/environments/vector.py)，
+设置 `supports_partial_steps=True`，按请求中的槽位顺序返回结果。
+未列出的槽位须保持原状，包括时钟和随机数状态。
+
+- `reset(ResetBatch)` 按 `sample.sample_id` 和 `sample.metadata` 中的非负整数
+  `scene_seed`（默认 0）独立初始化各槽位。用 `ObservationBatch` 分别返回非空白的文本观察和私有状态摘要。
+  每个摘要须为 64 位小写十六进制字符串。
+- `step(ActionBatch)` 每条回答执行一个动作。提示模型只输出由有限数值组成的非空一维 JSON 数组。
+  适配器接收的形状为 `[batch, 1, action_dim]`。用 `TransitionBatch` 返回各槽位的执行步数 1、
+  观察、摘要、有限的单步奖励及独立的 `terminated` 和 `truncated` 标记。
+  服务端累加所有已执行动作的奖励，包括触发截断的那一步。观察只作为上下文。
+  固定动作维度的适配器请声明正整数 `action_dim`。格式错误或维度不匹配时，
+  服务在投递前结束会话，整组不参与训练。仿真器内部故障按基础设施错误处理。
+- `close()` 等待在途工作结束后释放资源，重复调用须安全。
+
+`max_turns` 限 1–8 轮，默认 2 轮。保持 `generator.image_inputs=False`
+和 `partial_rollout.mixed_version_policy="reject"`。省略 `compaction`、
+`turn_ledger`、`task_pair`、`rollout.repetition_detection` 和 `algorithm.length_penalty`。
+GPU 实机执行、策略更新与发布、
+从已提交组边界恢复均未验证。请勿依赖检查点还原进行中的仿真会话。
 
 ### `RLGymEnvironmentConfig`
 
@@ -235,7 +305,7 @@ print(source.model_dump(mode="json"))
 
 在 Python 配方中用 `from examples.rl import math_env` 导入[示例函数](../../examples/rl/math_env.py)。`rollout_fn`、`FunctionRubricConfig.fn`、`RewardTermConfig.fn` 和 `GroupTermConfig.fn` 可接收模块级函数或静态方法。函数须能接收两个位置参数。单条评分接收样本和回答，组评分接收样本和整组轨迹。请勿传入 lambda、闭包、绑定方法或启动脚本 `__main__` 中的函数。
 
-配置校验只检查已加载的定义，不调用函数。保存和分发时使用 `module:qualname`。已有的可信路径也可直接使用，由工作进程导入。确保各节点能导入同一版本的模块。`dataset` 和消息环境的 `factory` 仍使用可信路径，保留原有数据集身份。
+配置校验只检查已加载的定义，不调用函数。保存和分发时使用 `module:qualname`。已有的可信路径也可直接使用，由工作进程导入。确保各节点能导入同一版本的模块。`dataset` 和普通消息环境的 `factory` 仍使用可信路径。[向量环境工厂](#vectorenvironmentconfig)也可直接传入可导入的函数。
 
 ### `LLMJudgeConfig`
 
@@ -510,6 +580,7 @@ assert restored.resources.trainer_gpus == 2 and restored.resources.is_colocated
 | 参数与默认值 | 如何选择 |
 |---|---|
 | `placement="disjoint"` · `trainer_gpus=4` · `generator_gpus=4` | 两个数量都必须是正整数。训练卡之后的设备分给生成端。生成副本常驻，省略休眠级别和图卸载参数。 |
+| `environment_gpus=0` | 使用 [`VectorEnvironmentConfig`](#vectorenvironmentconfig) 时须设为正整数。生成卡之后的专用环境卡各运行一个 actor。指定 `device_ids` 时须包含三类设备。其他环境须为零，导出时省略该字段。 |
 | `dedicated_gpu_memory_utilization=0.85` · `trainer_post_step_cache_release_free_fraction=None` | 所有副本使用专用卡预算。输入策略版本大于零时，更新后可按可用显存阈值释放未使用的缓存块，再发布权重。 |
 
 ### 两种布局共用的参数和检查
@@ -570,7 +641,25 @@ worker 会根据批次序号、输入位置和组内序号确定逻辑请求 ID�
 |---|---|
 | `backend='nccl'` · `transfer_dtype='bfloat16'` · `nccl_base_port=29500` · `sparse_cpu_offload=True` | 稠密 NCCL 传输 BF16 张量。每个副本预留一个连续端口。`sparse_nccl` 要求 PP=CP=1，稀疏快照可占用主机锁页内存。 |
 | `verification_mode='full'` · `full_verify_interval=20` | 间隔取正整数。`full` 每次完整读回。`sampled` 在启动、恢复、周期边界和最后一次更新完整校验，其余更新轮换抽样。每次更新仍发布权重。 |
-| `full_checksum_mode='stock'` · `full_checksum_buffer_mib=None` · `match_inkling2_hf_export_dtypes=False` | `profile` 对阻塞读回计时。`pinned` 用两个缓冲区重叠复制与哈希，每个 worker 每块默认 16 MiB，可选 1–64 MiB。两种模式都要求完整校验。混合导出精度仅适用 Mini 稠密传输。 |
+| `full_checksum_mode='stock'` | `stock` 使用 vLLM 原生校验。`profile` 对阻塞读回计时。`pinned` 让 GPU 到主机的复制和哈希计算重叠。`paired` 还允许每个 worker 多用一个 CPU 线程，并行计算两个不同权重键的摘要。后三种模式均要求 `verification_mode="full"`。 |
+| `full_checksum_buffer_mib=None` | 仅 `pinned` 和 `paired` 可设置**单块**缓冲区大小，单位为 MiB，取 1–64 的整数。两种模式下每个 worker 使用一条 CUDA 复制流和两块主机锁页缓冲区，每块默认 16 MiB，合计 32 MiB。 |
+| `match_inkling2_hf_export_dtypes=False` | 混合导出精度仅适用 Mini 稠密传输。 |
+
+如需启用 `paired`，在启动控制器前修改现有配方。使用抽样校验时保留 `stock`。
+
+```python
+weights = config.weights.model_copy(update={
+    "verification_mode": "full",
+    "full_checksum_mode": "paired",
+    "full_checksum_buffer_mib": 16,
+})
+config = config.model_copy(update={"weights": weights})
+```
+
+全量校验按原始字节顺序为目标模型的每个权重键计算 SHA-256。`paired` 串行处理未配对的片段。
+两种缓冲模式遇到 CPU 张量、空张量、非连续张量或其他不满足条件的张量时，逐个阻塞读回。
+扫描失败会报错，不会改用 `stock` 重试。可在 `full_checksum_worker` 日志中查看
+`paired_batches` 和 `paired_bytes`，确认实际配对的批次数和字节数。
 
 ## 6. 调度
 
@@ -596,6 +685,15 @@ RL 中采样和训练的重叠方式与模型流水线并行度 `model.pp` 独�
 使用流式数据时，已提交的空轮仍会消耗题目，推进 `step_serial` 和 `data_cursor`，
 策略版本保持不变。如果该版本已有检查点，后续空轮可能使 `rl_state.json`
 中的游标领先于模型检查点内的游标。恢复时请同时保留这两份记录。
+同步训练恢复时，系统核对两份记录，用 `step_serial` 的差值还原上次更新后的连续空轮数。
+关闭补采时同样适用。重启会保留计数。例如，上限为 8 时，第 9 个连续空轮会停止训练。
+一旦成功更新，计数就归零。
+
+例如，关闭补采，每轮抽取 4 道题。第 1 轮在游标 4 保存策略 v1。
+若第 2 至 4 轮均为空轮，最新提交的游标为 16，连续空轮数为 3。
+恢复后第 5 轮从第 17 道题开始，仍使用 v1。清单中的 `index=4`，
+首个组的 ID 为 `g5-0`。查找记录时用抽次索引，用 `policy_version`
+核对生成回答的权重版本。
 
 调高连续空轮上限前，先检查采样状态统计。若多次出现 `error_infra`，请查看生成服务日志。
 生成器在处理请求时一旦确认自己管理的 vLLM 进程已退出，即使退出码为 0，
@@ -657,6 +755,9 @@ RL 中采样和训练的重叠方式与模型流水线并行度 `model.pp` 独�
 
 RL 使用 `ResourceMonitorConfig` 观测资源，`RLConfig.resources` 单独分配 GPU。MoE 负载、奇异值、权重范数、Grain 分块指标及 [ProfilingConfig](config.md#profilingconfig) 中的性能采集仅适用于普通训练。
 
+如果保存耗时较长，先[核对检查点各阶段用时](training-settings.md#排查-rl-检查点保存耗时)，
+再决定是否调整 `resources.checkpoint_hash_workers` 或保存间隔。
+
 ### `RolloutParityConfig`
 
 | 参数与默认值 | 如何选择 |
@@ -685,6 +786,12 @@ Kimi 保留 `mtp=None`。独立 Mini 草稿训练可选标准 EP 或开启有序
 两种 DSpark 模式都要求 Mini、TP=1、同步 GRPO、专家回放（R3）、共卡休眠和 NCCL 权重传输。
 在线模式还需设置 `mtp` 和 `weights.verification_mode="full"`。在线模式从 SFT 热启动时，
 将 `generator.inkling2_warm_target_pair_sha256` 设为配套目标模型的配对摘要。冷启动时省略。
+
+在线 DSpark 的常规目标模型全量扫描使用 [`weights.full_checksum_mode`](#vllmweightconfig)。
+默认情况下，即使选择了 `paired`，安装或复查草稿时仍会用 `stock` 单独复核目标模型。
+若显式设置 `generator.inkling2_joint_verification=True`，从 SFT 热启动或在线发布时，
+每个暂停的 worker 会在安装草稿前按所选模式扫描一次目标模型。扫描失败就停止写入草稿。
+两条路径都会校验已加载的草稿权重和每个副本的回执。
 
 测量接受率时，保持日志开启，将 `train.logging.diagnostics.resources` 设为
 `ResourceMonitorConfig(enabled=True, vllm_scrape=True)`。在同一策略版本内，

@@ -155,8 +155,8 @@ def check_grain(plan, model, train, run, *, nodes, rank):
 
 **核对学习率。** 若有完整参数组记录，在同一个 `RuntimeReceipt` 中填写从 1 开始的
 `update_step` 及 `optimizer_groups` 元组。每个 `OptimizerGroupReceipt`（同模块）
-需包含 `optimizer_type`、`optimizer_index` 和 `group_index`。用实际匹配的正则表达式填写
-`rule`，基础组用 `None`。`initial_lr` 对照分组峰值，`lr` 是更新前读数，
+需包含 `optimizer_type`、`optimizer_index` 和 `group_index`。分层学习率组的 `rule`
+填写实际匹配的正则表达式，基础组用 `None`。`initial_lr` 对照分组峰值，`lr` 是更新前读数，
 `actual_step_lr` 是实际更新值。仅在有同组同一步的独立调度读数时填写 `scheduler_lr`。
 由 `lr / initial_lr` 反算的比例不能验证调度，缺少独立读数时 `step_lr` 保持 `pending`。
 从已知检查点恢复时对照下一次更新。Muon 的矩阵形状缩放在组学习率之外计算。
@@ -165,7 +165,18 @@ def check_grain(plan, model, train, run, *, nodes, rank):
 `role="value_head"` 和 `rule=None`，其 AdamW 初始学习率要乘以
 `rl.algorithm.critic.lr_multiplier`。`full_preload` 中学习率为零的冻结组使用
 `role="freeze"`，`rule` 填写 `train.freeze_params` 中的原始正则表达式。
-流式训练和 RL 在创建优化器前排除冻结参数。不要用组序号推断参数归属。
+流式训练和 RL 在创建优化器前排除冻结参数。
+
+普通流式视觉 SFT 配置了 `train.vision_training` 时，向 `plan.explain` 提供的每个
+活跃 AdamW 视觉组都要按实际参数归属填写 `role="vision_backbone"` 或
+`role="vision_connector"`，并设置 `rule=None`。未指定 `lr_multiplier` 的活跃组使用倍率 1。
+冻结参数不生成组，无需填写回执。不要根据自动生成的正则表达式、学习率数值或组序号推断归属。
+
+当 `train.optimizer.layer_lr_overrides` 的多条正则命中同一个参数时，
+第一条命中的规则决定倍率。各 rank 和重启后的配方都要保留声明顺序。
+升级含多条规则的旧任务时，按原顺序配置规则，从核验过的检查点重新启动，
+由启动器生成新的运行标识。旧版 `TITANINFRA_RUN_IDENTITY` 缺少顺序校验，
+会被拒绝。保留原清单和检查点，无需改写。
 
 ### 读取旧清单
 
@@ -378,6 +389,26 @@ W&B 摘要在 `final/` 下记录各项指标最后一次观测值，`elapsed_sec
 | `scrape_max_bytes` | `262144` | 单次响应上限，范围 1,024–1,048,576 字节。 |
 
 Grain 在 `logging.diagnostics.block_metrics` 使用 `BlockMetricsConfig`，默认 `enabled=False`、`loss=True`、`token_counts=True`，启用时至少选择一项测量。`accuracy` 和 `entropy` 只接受 `False`。RL 使用布尔值 `logging.rl.block_metrics`，默认关闭。性能分析窗口与轨迹路径见 [ProfilingConfig](config.md#profilingconfig)。
+
+### 排查 RL 检查点保存耗时
+
+保持 `train.logging.enabled=True`，将 `train.logging.diagnostics.resources`
+设为 `ResourceMonitorConfig(enabled=True)`。沿用原有的
+`train.logging.checkpoint` 保存计划即可。这个开关也会启动资源采样，
+无需开启 vLLM 指标抓取或 GPU 性能分析。
+
+在[本次运行的目录](#定位实验)内，打开 `resources/<host>/trainer-*.jsonl`，
+查找 `checkpoint_timing` 事件。按 `policy_version` 和 `step_serial`
+一起分组。没有有效更新的轮次也可能推进数据游标，策略版本则保持不变。
+
+| 字段 | 读法 |
+|---|---|
+| `phases.dcp_save.seconds` | 比较最慢训练进程与其余进程的保存时间。各进程并行执行，耗时不可相加。 |
+| `phases.integrity_scan.seconds` | 需要完整校验时，在 rank 0 的 `integrity_readback.shards` 中查看各分片大小、开始时间偏移和耗时。`RLConfig.resources.checkpoint_hash_workers` 控制并发读取数。 |
+| `phases.sidecar_commit.seconds` | rank 0 提交恢复记录的耗时。出现 `integrity_reuse` 表示空轮复用了已验证的分片。 |
+
+保存总开销以驱动进程记录的实际用时为准。某个阶段缺少记录时，
+不要按零耗时统计。关闭监控后不再记录这些计时，计划内的保存和必要校验仍会执行。
 
 ## RL 记录与比对
 

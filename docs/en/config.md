@@ -19,9 +19,10 @@ Import all configuration types from `titaninfra.config`. Browse the
 | [`LoggingConfig`](training-settings.md) | Scalar reporting, probes, [profiling](#profilingconfig), RL records and checkpoint writes |
 | [`RLConfig`](rl-settings.md#1-recipe) | Tasks, sampling, algorithm, scheduling and policy publication |
 | [`ColocatedGPUConfig` or `DisjointGPUConfig`](rl-settings.md#5-placement) | Trainer assignments, generator replicas, per-GPU memory and sleep |
+| [`VectorEnvironmentConfig`](rl-settings.md#vectorenvironmentconfig) | Simulator factory, per-GPU session capacity and batch wait for synchronous GRPO |
 | [`RLGeneratorConfig`](rl-settings.md#rlgeneratorconfig) | Sampling server, context, prefix caching and deadlines |
 
-Run this on CPU to list all 103 public names in `titaninfra.config`. The example prints the
+Run this on CPU to list all 104 public names in `titaninfra.config`. The example prints the
 signatures of `preflight` and [`inkling2_loop_settings`](training.md#inkling-2-mini).
 For each Pydantic field, it prints the
 type, required status or default, and constraint metadata.
@@ -303,6 +304,9 @@ candidate = report.require_valid()
 The two trainers determine the training mesh. The third GPU serves one
 vLLM replica. [Shared placement](rl-settings.md#5-placement) counts
 overlapping GPUs once. The RL controller currently runs on one host.
+For the [vector environment template](rl-settings.md#vectorenvironmentconfig),
+set `gpus_per_node=4` to include the dedicated environment GPU. Only the two
+trainer GPUs enter the mesh. A valid plan cannot verify the simulator or its memory use.
 
 <a id="choose-an-input-backend"></a>
 
@@ -469,7 +473,7 @@ input_positions_per_step = global_batch_size × seq_len
 ```
 
 Use the allocated training ranks as `world_size`. For RL this is
-`resources.trainer_gpus`, independent of the driver and generator counts.
+`resources.trainer_gpus`, independent of the driver, generators and environment actors.
 When `dp_shard=-1`, the engine divides this count by `dp_replicate × cp × tp × pp`.
 The result must be a positive integer. An explicit `dp_shard` must match
 it exactly. For routed experts, `ep` must divide both `dp_shard × cp × tp`
@@ -851,7 +855,9 @@ MuonAdamW skips frozen parameters. For a trainable tensor with at least
 
 AdamW updates all other trainable parameters. Muon runs batched Newton–Schulz
 on local expert matrices, treating each expert's W13 gate and up projections
-separately. `muon_gather_mode` applies only to sharded 2D matrices.
+separately. With `muon_gather_mode=True`, Muon gathers only 2D matrices.
+In this mode the Muon constructor allows sharding 3D and 4D tensors across
+experts but rejects splitting a matrix along either of its last two axes.
 
 All fields below belong to `train.optimizer`. The first ten require explicit inputs for MuonAdamW and Mini DistMuon. The values shown are field declarations. Check the Mini constraints in the last column.
 
@@ -866,7 +872,7 @@ All fields below belong to `train.optimizer`. The first ten require explicit inp
 | `muon_include_router` | `False`, K3 DistMuon `True` | For MuonAdamW, `True` removes only the 2D `gate` name exclusion. The size threshold still applies. Mini DistMuon requires `False`. |
 | `muon_ns_dtype` | `"bf16"` | Newton–Schulz precision. K3 DistMuon requires BF16. See the Mini layouts below for FP32 support. |
 | `muon_scale_factor` | `1.0`, K3 DistMuon `0.2` | Scale the update. Both DistMuon paths require `0.2`. |
-| `muon_gather_mode` | `False` | For MuonAdamW, `False` applies an approximation to each 2D shard and requires the same DP and shard degrees on a full Grain resume. `True` gathers 2D weights for full-matrix Newton–Schulz and permits resizing if the other checks pass. Mini DistMuon requires `True`. |
+| `muon_gather_mode` | `False` | For MuonAdamW, `False` applies the BlockMuon approximation to each 2D shard and requires the same DP and shard degrees on a full Grain resume. `True` gathers 2D weights for full-matrix Newton–Schulz and permits resizing if the other checks pass. Mini DistMuon requires `True`. |
 | `dist_muon_compile_ns` | `None` | For Mini DistMuon in text SFT or GRPO, set `False` for eager Newton–Schulz. Only EP4 with the TitanInfra optimizer supports `True` for compiled execution. Omit for Kimi K3. |
 | `dist_muon_ns_backend` | `None` | The Mini candidate defaults to TitanInfra quintic NS (`titaninfra`). The `torchtitan` reference requires eager BF16. Keep backend fixed across restarts. |
 | `max_nccl_ctas_for_comms` | `None` | DistMuon only. Cap NCCL thread blocks for matrix transfers. Omit to keep Kimi K3 at 8 and Mini uncapped. Use `0` to remove the cap. Positive integers up to `2147483647` require CUDA/NCCL and GPU-resident parameters. Lower caps may leave more room for compute. |
@@ -971,13 +977,24 @@ The built-in vision module names are alternatives across model families.
 If you used alternation in an older RL run, verify which parameters were
 frozen before reusing its optimizer state.
 
-**Standard Grain.** This path rejects `layer_lr_overrides`. Its supported freeze setting is `freeze_params=["vision_encoder"]`. It requires AdamW, `pp=tp=cp=ep=1`, text streams only (no media or validation streams), and a model that declares only `vision_encoder` as a multimodal encoder. The entire module is frozen before optimizer construction and excluded from optimizer groups. FULL checkpoints retain its weights; resume with the same freeze layout. [Model and layout restrictions](training.md#grain-dcp) still apply.
+**Standard Grain.** For Qwen3, Qwen2.5 and GPT-OSS text decoders, omit
+`freeze_params` or pass `[]`. Preflight rejects nonempty freeze rules
+because these decoders have no vision encoder. Omit `layer_lr_overrides`
+on the standard Grain path.
+
+For a supported model whose only multimodal encoder is `vision_encoder`,
+use `freeze_params=["vision_encoder"]` with AdamW, `pp=tp=cp=ep=1`
+and text streams without media or validation data. Grain freezes the
+whole module before constructing the optimizer and excludes its parameters
+from the groups. FULL checkpoints retain its weights. Keep the same freeze
+layout on resume and check the [model and layout restrictions](training.md#grain-dcp).
+Mini message SFT has [separate rules](training.md#inkling-2-mini).
 
 | Field | Default | How to choose |
 |---|---|---|
 | `layer_lr_overrides` | `None` | Ordered regular expressions with finite, nonnegative LR multipliers. Use the first matching group. |
 | `freeze_params` | `None` | Freeze rules depend on the training path above. Recheck group membership after a rename. |
-| `vision_training` | `None` | Use a model with declared vision groups. Grain requires AdamW and disallows concurrent `freeze_params`. |
+| `vision_training` | `None` | For ordinary training use Mini message SFT with `data_loading="streaming"` and AdamW. Clear `freeze_params` first. |
 
 In `VisionTrainingConfig`, set at least one of `backbone` (vision tower
 excluding the connector) and `connector` (merger or projector). Both default
@@ -985,6 +1002,11 @@ to `None` and inherit the stage. In each `VisionGroupTrainingConfig` supply
 `freeze`, `lr_multiplier` or both. Each defaults to `None`. Set `freeze=True`
 to remove the group from updates. For a trainable group, a positive finite
 multiplier scales its scheduled base rate. A frozen group has no rate.
+
+Omit this field for `full_preload` and text decoders such as Qwen3.
+An active vision group needs an image-enabled message stream. With RL,
+omit `data_loading`. Supported vision models accept only explicit freezes
+(`freeze=True`) and require `pp=1`.
 
 ### MoE bias scheduling
 

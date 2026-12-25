@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Final, Literal, Self
 
@@ -301,7 +302,7 @@ class ColocatedGPUConfig(_GPUConfig):
 
 
 class DisjointGPUConfig(_GPUConfig):
-    """Independent trainer and generator GPUs, in trainer-first allocation order."""
+    """Dedicated trainer, generator and optional vector environment GPUs, in that order."""
 
     placement: Literal["disjoint"] = Field(
         default="disjoint", description="Serialized placement tag for separate trainer and generator GPUs."
@@ -311,6 +312,16 @@ class DisjointGPUConfig(_GPUConfig):
     )
     generator_gpus: int = Field(
         default=4, strict=True, ge=1, description="Positive number of generator-only GPUs. Defaults to 4."
+    )
+    environment_gpus: int = Field(
+        default=0,
+        strict=True,
+        ge=0,
+        exclude_if=lambda count: count == 0,
+        description=(
+            "Dedicated GPUs after the generator devices, one vector environment worker per GPU. "
+            "Set a positive integer for VectorEnvironmentConfig only. Defaults to 0."
+        ),
     )
     dedicated_gpu_memory_utilization: float = Field(
         default=_DEFAULT_DEDICATED_UTILIZATION,
@@ -343,7 +354,7 @@ class DisjointGPUConfig(_GPUConfig):
 
     @property
     def allocated_gpu_count(self) -> int:
-        return self.trainer_gpus + self.generator_gpus
+        return self.trainer_gpus + self.generator_gpus + self.environment_gpus
 
     def gpu_memory_for_replica(self, index: int) -> float:
         """Return the vLLM budget for a zero-based generator replica."""
@@ -379,15 +390,40 @@ def resolve_generator_slots(
     return slots
 
 
+def is_gpu_uuid(value: str) -> bool:
+    """Accept only a complete CUDA GPU UUID, never a prefix alias."""
+    return re.fullmatch(r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", value) is not None
+
+
+def plan_device_partition(
+    device_ids: Sequence[str], resources: ColocatedGPUConfig | DisjointGPUConfig
+) -> tuple[list[str], list[str], list[str]]:
+    """Partition an ordered grant of logical IDs or already resolved physical GPU UUIDs."""
+    ids = list(device_ids)
+    if (
+        isinstance(device_ids, str)
+        or len(ids) != resources.allocated_gpu_count
+        or any(not isinstance(device, str) or not device for device in ids)
+        or len({device.lower() for device in ids}) != len(ids)
+    ):
+        raise ValueError(f"resources require exactly {resources.allocated_gpu_count} unique device IDs")
+    # The launch mask is validated before mapping ordinals to physical UUIDs.
+    if not all(is_gpu_uuid(device) for device in ids):
+        validate_device_ids(ids)
+    trainer = ids[: resources.trainer_gpus]
+    start = 0 if resources.is_colocated else resources.trainer_gpus
+    end = start + resources.generator_gpus
+    generators = ids[start:end]
+    if len(trainer) != resources.trainer_gpus or len(generators) != resources.generator_gpus:
+        raise ValueError("device assignment disagrees with resources.trainer_gpus or resources.generator_gpus")
+    return trainer, generators, ids[end:]
+
+
 def plan_role_device_ids(
     device_ids: Sequence[str], resources: ColocatedGPUConfig | DisjointGPUConfig
 ) -> tuple[list[str], list[str]]:
-    """Assign the trainer prefix and one physical device per generator replica."""
-    ids = list(device_ids)
-    if len(ids) != resources.allocated_gpu_count or len(set(ids)) != len(ids):
-        raise ValueError(f"resources require exactly {resources.allocated_gpu_count} unique device IDs")
-    trainer = ids[: resources.trainer_gpus]
-    generators = ids if resources.is_colocated else ids[resources.trainer_gpus :]
-    if len(trainer) != resources.trainer_gpus or len(generators) != resources.generator_gpus:
-        raise ValueError("device assignment disagrees with resources.trainer_gpus or resources.generator_gpus")
+    """Return the two-role layout only when there are no environment devices."""
+    trainer, generators, environments = plan_device_partition(device_ids, resources)
+    if environments:
+        raise ValueError("resources.environment_gpus requires plan_device_partition to retain all three roles")
     return trainer, generators

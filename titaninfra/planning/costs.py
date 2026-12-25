@@ -47,6 +47,10 @@ class PhaseCost:
     estimated_bytes: int | None = field(init=False)
 
     def __post_init__(self):
+        if self.phase == "environment":
+            # Simulator state and rendering buffers are owned by the bound adapter.
+            object.__setattr__(self, "estimated_bytes", None)
+            return
         total = _sum(
             self.weights_bytes,
             self.gradients_bytes,
@@ -62,7 +66,7 @@ class PhaseCost:
 
 @dataclass(frozen=True, slots=True)
 class RankCost:
-    """One row per allocated GPU, including shared and generator-only devices."""
+    """One row per allocated GPU, including dedicated generators and vector environments."""
 
     device_id: int
     trainer_rank: int | None
@@ -164,9 +168,7 @@ def _inventory(model, train, shapes, mesh, rl, assumptions, pending):
         # Mini declares the nested merger as its connector. SFT trains both
         # groups by default while RL inherits the frozen vision policy.
         for group in ("backbone", "connector"):
-            option = getattr(train.vision_training, group)
-            freeze = rl is not None if option is None or option.freeze is None else option.freeze
-            if freeze:
+            if train.vision_training.lr_multiplier_for(group, frozen_by_default=rl is not None) is None:
                 frozen_vision.add(group)
     if not shapes.layouts:
         pending.append("Per-tensor layouts are needed for collective staging, export chunks and optimizer roles.")
@@ -463,8 +465,26 @@ def estimate_costs(
     gen_weights, cache, payload = _serving(rl, shapes, allocation, inventory, assumptions, pending)
     trainers = {device: rank for rank, device in enumerate(allocation.trainer_device_ids)}
     replicas = {device: i for i, device in enumerate(allocation.generator_device_ids)}
+    environments = set(allocation.environment_device_ids)
+    if environments:
+        pending.append(
+            "Measure resident simulator state, rendering buffers and host memory on each dedicated environment GPU."
+        )
     violations, ranks = [], []
-    for device in sorted(trainers.keys() | replicas.keys()):
+    for device in sorted(trainers.keys() | replicas.keys() | environments):
+        if device in environments:
+            ranks.append(
+                RankCost(
+                    device_id=device,
+                    trainer_rank=None,
+                    generator_replica=None,
+                    weight_lower_bound_bytes=None,
+                    generator_target_bytes=None,
+                    publication_payload_bytes=0,
+                    phases=(PhaseCost("environment", host_offload_bytes=None),),
+                )
+            )
+            continue
         rank, replica = trainers.get(device), replicas.get(device)
         weight = grad = state = host = host_grad = 0
         if rank is not None:

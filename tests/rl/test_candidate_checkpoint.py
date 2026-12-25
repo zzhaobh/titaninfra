@@ -247,12 +247,14 @@ def test_actual_empty_draw_span_after_physical_update(monkeypatch, tmp_path, bou
         assert _run(_initialize(resumed).service.resume_state()) == {**sidecar, "consecutive_empty": 2}
 
 
+@pytest.mark.parametrize("limit", [None, 4])
 @pytest.mark.parametrize("fault", [None, "mirror", "sidecar"])
-def test_empty_retry_count_comes_from_physical_step_not_a_persisted_counter(monkeypatch, tmp_path, fault):
-    recipe = _recipe(tmp_path)
+def test_empty_retry_count_comes_from_physical_step_not_a_persisted_counter(monkeypatch, tmp_path, limit, fault):
+    recipe = _recipe(tmp_path, limit=limit)
+    width = recipe.algorithm.num_prompts_per_step
     job = _initialize(_make_service(monkeypatch, tmp_path, config=recipe))
-    assert not _commit(job, 4)
-    assert _commit(job, 3, 2)
+    assert not _commit(job, limit or width)
+    assert _commit(job, 3 if limit else width, 2)
     mirror = deepcopy(job.engine.saved_resume_values[0])
     assert mirror["step_serial"] == 2 and mirror["policy_version"] == 1
     if fault:
@@ -265,8 +267,11 @@ def test_empty_retry_count_comes_from_physical_step_not_a_persisted_counter(monk
     else:
         restart = _restart(monkeypatch, tmp_path, recipe, mirror)
         runtime = _run(restart.service.resume_state())
-        assert runtime["consecutive_empty"] == 0
-        refresh = dict(_advance(runtime, 4), consecutive_empty=123)
+        if limit is None:
+            assert runtime == _read_sidecar(job.ckpt_root, 1)
+        else:
+            assert runtime["consecutive_empty"] == 0
+        refresh = dict(_advance(runtime, limit or width), consecutive_empty=123)
         assert _run(restart.service.save_checkpoint(refresh, optimizer_updated=False))
         assert "consecutive_empty" not in _read_sidecar(job.ckpt_root, 1)
         assert "consecutive_empty" not in restart.service._resume_state.value

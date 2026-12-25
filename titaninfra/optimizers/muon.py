@@ -1,13 +1,12 @@
 """
 Muon optimizer — MomentUm Orthogonalized by Newton-Schulz.
 
-Applies Newton-Schulz (NS) iteration to orthogonalize momentum for 2D parameters,
-producing spectral-norm-like updates. Non-2D parameters should use AdamW instead
-(see MixedOptimizersContainer for the combined approach).
+Applies Newton-Schulz (NS) iteration to dense matrices and batches of
+expert matrices. MixedOptimizersContainer routes other parameters to AdamW.
 
 Key design choices:
-- Per-shard NS: Each FSDP shard runs NS independently (zero extra communication).
-  Validated at 1T scale by Kimi K2.
+- BlockMuon works on local shards. Gather mode reconstructs 2D matrices
+  and requires each local expert projection to be complete.
 - @torch.compile on NS inner loop only (pure tensor ops, no Python control flow).
 - Per-step quintic coefficients from NVIDIA emerging_optimizers for faster convergence.
 
@@ -57,6 +56,26 @@ def _record_ns_runtime(observed, path, kernel):
     observed[path] = value if type(value) is bool else None
 
 
+def _validate_expert_matrices(param: torch.Tensor) -> None:
+    """Check global placements once, including ranks with no local experts."""
+    if param.ndim not in (3, 4) or not hasattr(param, "placements"):
+        return
+
+    from torch.distributed.tensor.placement_types import Shard, _StridedShard
+
+    # [E, m, n] and [E, 2, m, n] both run NS over the final two axes.
+    # Only batch axes may be split. Singleton mesh axes store the full extent.
+    for axis, placement in enumerate(param.placements):
+        if not isinstance(placement, (Shard, _StridedShard)):
+            continue
+        if placement.dim % param.ndim >= param.ndim - 2 and param.device_mesh.size(axis) > 1:
+            raise ValueError(
+                "muon_gather_mode=True requires complete expert matrices. "
+                f"Shape {tuple(param.shape)} has {placement!r} on mesh axis {axis}. "
+                "Choose a layout that keeps both matrix dimensions local."
+            )
+
+
 def _should_gather(update) -> bool:
     """Decide whether a Muon update tensor needs all-gather for exact NS.
 
@@ -64,11 +83,8 @@ def _should_gather(update) -> bool:
     False for:
     - plain tensors (single-card / non-distributed) — already a full matrix;
     - fully-replicated DTensors — every rank already holds the full matrix;
-    - 3D and packed 4D expert tensors — Shard(0) makes per-expert local NS exact, and
-      gathering Shard(1) experts across EP is prohibitive (~1GB+) and undoes
-      expert parallelism. Experts always stay on per-shard NS.
-
-    See docs/superpowers/specs/2026-06-16-muon-gather-mode-design.md §4.
+    - 3D and packed 4D expert tensors — gather mode checks complete
+      projections at construction and runs batched NS locally.
     """
     if not hasattr(update, "to_local"):
         return False
@@ -236,7 +252,7 @@ class Muon(Optimizer):
     embeddings, norms, and biases.
 
     Args:
-        params: Iterable of 2D parameters to optimize.
+        params: Dense matrices or batches of expert matrices to optimize.
         lr: Learning rate (default: 0.02).
         momentum: Momentum decay factor / EMA beta (default: 0.95).
         nesterov: Use Nesterov momentum (default: True).
@@ -248,7 +264,8 @@ class Muon(Optimizer):
         gather_mode: When True, 2D params needing gather (per _should_gather)
             are redistributed to the full matrix for exact Newton-Schulz, then
             re-sharded — replacing the default per-shard NS approximation.
-            3D experts always use per-shard NS. (default: False).
+            Batched expert projections must be complete on each rank.
+            Defaults to False.
         ns_inductor_deterministic: Per-function Inductor deterministic mode.
             None preserves the historical compiler behavior. Both explicit
             modes bind only Newton-Schulz, without setting global ATen flags.
@@ -286,6 +303,10 @@ class Muon(Optimizer):
             "scale_factor": scale_factor,
         }
         super().__init__(params, defaults)
+        if gather_mode:
+            for group in self.param_groups:
+                for param in group["params"]:
+                    _validate_expert_matrices(param)
         self._ns_dtype = ns_dtype
         self._gather_mode = gather_mode
         self._ns_inductor_deterministic = ns_inductor_deterministic
@@ -314,7 +335,7 @@ class Muon(Optimizer):
 
         if gather:
             # Gather mode: redistribute the full matrix, run exact NS, then
-            # restore the original sharding. 3D experts stay per-shard.
+            # restore the original sharding. Expert batches stay local.
             from torch.distributed.tensor import DTensor, Replicate
 
             orig_placements = update.placements

@@ -125,7 +125,7 @@ from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from titaninfra.config import AsyncConfig, PipelinedConfig, RLConfig
+from titaninfra.config import AsyncConfig, PipelinedConfig, RLConfig, SyncConfig
 from titaninfra.config._pipeline import validate_rl_mesh
 from titaninfra.config.datasets import _LEGACY_DATASET_CONFIGS
 from titaninfra.config.gym import normalize_trusted_path
@@ -135,7 +135,7 @@ from titaninfra.rl.diagnostics.rollouts import (
     rollout_json_records,
     summarize_rollout_groups,
 )
-from titaninfra.rl.lineage import validate_stream_cursor
+from titaninfra.rl.lineage import restored_empty_steps, validate_stream_cursor
 from titaninfra.rl.scheduling.controller import RunState, StepResult
 from titaninfra.rl.scheduling.pipelined import PipelineCommit
 from titaninfra.rl.types import Completion, RolloutGroup, RolloutStatus, Sample
@@ -1418,13 +1418,9 @@ class RLTrainer:
             target_groups = config.algorithm.num_prompts_per_step
             candidate_limit = getattr(config.algorithm, "max_candidate_groups", None)
             max_empty = config.schedule.max_consecutive_empty_steps
-            consecutive_empty = 0
-            if candidate_limit is not None:
-                consecutive_empty = (raw_state or {}).get("consecutive_empty", 0)
-                if type(consecutive_empty) is not int or not 0 <= consecutive_empty <= initial_state["step_serial"]:
-                    raise ValueError("Invalid consecutive_empty in the resumed candidate stream")
-                if consecutive_empty > max_empty:
-                    raise RuntimeError("Restored stream already exceeded schedule.max_consecutive_empty_steps")
+            consecutive_empty = (
+                restored_empty_steps(raw_state or {}, max_empty) if isinstance(config.schedule, SyncConfig) else 0
+            )
             totals = dict(initial_state["totals"])
             # Step indexes continue from the persisted serial: the first new
             # call lands at index step_serial.

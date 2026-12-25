@@ -263,17 +263,18 @@ def run_online_draft_update(
         raise ValueError("Unexpected Inkling Mini draft source tensor count")
     target_start = time.monotonic()
     # The normal checksum middleware is bypassed by the joint collective RPC.
-    # Invoke the configured worker scan exactly once. The pinned readback drains
-    # both slabs before returning, so no draft write races the target scan.
+    # Joint publication scans once. Both staged modes drain before any draft write.
+    # The independent draft path keeps its second, stock target check.
+    mode = "stock"
     if joint:
         from titaninfra.rl.backends.vllm.digest_extension import FULL_CHECKSUM_MODE_ENV
 
         mode = os.environ.get(FULL_CHECKSUM_MODE_ENV, "stock")
-        if mode not in ("stock", "profile", "pinned"):
+    if mode != "stock":
+        from titaninfra.rl.backends.vllm.full_checksum import _is_readback_mode
+
+        if not _is_readback_mode(mode):
             raise ValueError(f"Unknown joint Inkling target checksum mode: {mode!r}")
-    else:
-        mode = "stock"
-    if mode in ("profile", "pinned"):
         checksums = worker.titaninfra_full_checksum(f"joint-{request['basename']}")
     else:
         checksums = worker.compute_weight_checksums()

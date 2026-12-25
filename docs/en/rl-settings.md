@@ -71,13 +71,21 @@ vLLM sampling have their own settings.
 |---|---|
 | `model.ep_backend="deepep"` | Require `model.ep>1` dividing both the 128 experts and the resolved `model.dp_shard`. With `dp_shard=-1`, divide `resources.trainer_gpus` by `model.dp_replicate`. Count only trainer ranks. For eight trainers, two replicas give four ranks per shard group and permit EP4. Mini GRPO rejects `"hybridep"`. |
 | Ordered R3 | Keep `algorithm.expert_replay.enabled=True` for DeepEP. Let the recipe resolve the [replay topology](#expertreplayconfig). Leave `model.moe_top_k` unset or use `8`. For a run without R3 use standard EP and disable `generator.inkling2_r3_cache_isolation` if already enabled. |
-| `deterministic_training=True` | Both backends require an explicit `train.seed` and `model.compile=False`. Set `deterministic_flex_dynamic=True` only with deterministic training and FlexAttention. The seed here controls training. |
+| `RLConfig.deterministic_training=True` | For synchronous Mini GRPO, set `train.seed` and `model.compile=False`. Leave `train.deterministic_training` off. That nested switch controls ordinary Grain training. |
+| `RLConfig.deterministic_flex_dynamic=False` | The default lets the compiler infer dynamic shapes. Set `True` to compile projected FlexAttention with dynamic shapes from the first call. Requires deterministic training, `model.attn_backend="flex"` and `cp=pp=1`. Preserve the setting on resume. |
 | `packed_trim_alignment=128` | Standard EP and Mini DeepEP can trim shared right padding. Use block-causal FlexAttention, TP=CP=PP=1, `train.local_batch_size=1` and synchronous token-mean GRPO. Disable TIS, MTP and Muon QK-Clip. The alignment must divide `train.seq_len` and be a multiple of `algorithm.num_loss_chunks`. Training and serving budgets stay fixed. |
 | `mtp=Inkling2MTPConfig(...)` | Configure the [detached draft learner](#inkling2mtpconfig) independently of backend selection. Leave `packed_trim_alignment=None`. DeepEP still requires ordered replay. |
 | `inkling2_pre_w2=True` | This separate profile exchanges scores using standard all-to-all routing metadata. It requires standard EP8 on one eight-rank shard group, deterministic single-turn AdamW training, BF16 with FP32 parameters, full activation checkpointing, FlexAttention, frozen expert bias and a trainable router. Disable R3, TIS and MTP. Keep full checkpoint state. |
 
 These are configuration requirements. Check the DeepEP v2 installation and
 device support on the training workers before comparing runs.
+
+The training seed does not fix vLLM request scheduling. Regenerating a
+reply can change whether it hits the length limit and enters the loss.
+To isolate training after a restart, compare the same saved actions,
+behavior log probabilities, masks and ordered expert routes. Record
+the sequence of packed widths too. A fresh process can compile a
+different kernel when the first width changes.
 
 ### Mini DistMuon
 
@@ -180,7 +188,7 @@ directory when switching to the updated recipes.
 | `dataset_mode='stream'` | A stream advances on every draw, including empty ones. `fixed_batch` reuses the first prompt batch and samples new replies. |
 | `rollout_fn=None` · `max_turns=1` · `timeout_seconds=None` | Pass an importable single-turn coroutine such as `math_env.rollout`. A wall-clock limit can terminate a slow call independently of its token budget. |
 
-Message environments inherit the dataset, mode, arguments and timeout above. Leave `rollout_fn=None`. Actor and gym variants inherit all message controls below except the listed overrides.
+Message environments inherit the dataset, mode, arguments and timeout above. Leave `rollout_fn=None`. Actor, vector and gym variants inherit the message controls below with the listed overrides.
 
 ### `MessageEnvironmentConfig`
 
@@ -201,6 +209,78 @@ Message environments inherit the dataset, mode, arguments and timeout above. Lea
 | Settings and defaults | How to choose |
 |---|---|
 | `workers!` | Set a positive CPU actor count when session logic competes with sampling workers. |
+
+### `VectorEnvironmentConfig`
+
+Use this experimental `MessageEnvironmentConfig` subclass with `GRPOConfig`,
+`SyncConfig()` and dedicated GPUs. The [recipe template](../../recipes/vector_environment/grpo.py)
+and [example adapter](../../recipes/vector_environment/simulation.py) show where to
+connect your own simulator. The template specifies four GPUs on one host.
+With the default device order, GPUs 0–1 train, GPU 2 generates and GPU 3 hosts
+one Monarch actor. Each of four replies to the same prompt gets an independent slot.
+
+In the example, the model reads `{"x": 2.0, "steps": 0}` and can reply `[-1]`
+to move one unit toward zero. The excerpt uses the template’s `train` and `rollout`.
+Of 2,048 tokens, 64 are reserved for the next reply and 1,984 for context.
+`MAX_STEPS` is 8.
+
+```python
+from recipes.vector_environment.simulation import MAX_STEPS, build
+from titaninfra.config import DisjointGPUConfig, VectorEnvironmentConfig
+
+environment = VectorEnvironmentConfig(
+    factory=build,
+    dataset="recipes.vector_environment.simulation:scenes",
+    dataset_mode="stream",
+    num_envs_per_worker=4,
+    max_turns=MAX_STEPS,
+    max_context_tokens=train.seq_len - rollout.max_response_tokens,
+    timeout_seconds=120.0,
+    require_session_score=True,
+)
+resources = DisjointGPUConfig(
+    trainer_gpus=2,
+    generator_gpus=1,
+    environment_gpus=1,
+    max_concurrent_rollouts=train.global_batch_size,
+    startup_timeout_seconds=1800.0,
+    sleep_preserve_parameter_names=DisjointGPUConfig.serving_preserve_parameter_globs("kimi_vl"),
+)
+```
+
+| Settings and defaults | How to choose |
+|---|---|
+| `factory!` | Use an importable synchronous function `build(device: str, capacity: int)` or its trusted path. The actor passes two positional arguments after binding its GPU, local `cuda:0` and the slot count. Initialize the simulator inside the factory. |
+| `num_envs_per_worker!` | Set a positive integer. Total slots equal `environment_gpus × num_envs_per_worker`. This limits active sessions independently of the GRPO batch size and rollout request limit. Omit `workers`. |
+| `batch_wait_seconds=0.002` | Set a finite, nonnegative wait. Zero disables waiting. Dispatch compatible requests when the queue fills or the first request reaches its deadline. |
+| `require_session_score=True` | Keep this enabled. Provide `FunctionRubricConfig` in `RLConfig.rubric`. The validated session score supplies the reward. A missing or invalid score is an infrastructure error. |
+
+**Adapter contract.** Implement [`VectorEnv`](../../titaninfra/rl/environments/vector.py)
+with `supports_partial_steps=True`. Return rows in the requested slot order.
+Never advance an omitted slot, including its clock and random state.
+
+- `reset(ResetBatch)` initializes each slot from `sample.sample_id` and the
+  nonnegative integer `scene_seed` in `sample.metadata` (default 0). Return
+  nonblank text observations and separate private state digests in `ObservationBatch`.
+  Each digest must contain 64 lowercase hexadecimal characters.
+- `step(ActionBatch)` consumes one action per reply. Ask the model for a
+  nonempty, flat JSON array of finite numbers. The adapter receives
+  shape `[batch, 1, action_dim]`. Return `TransitionBatch` with one executed
+  step per slot, observations, digests, finite per-step rewards and separate
+  `terminated` and `truncated` flags. The service sums rewards through the last
+  executed step, including a step that triggers truncation. Observations provide
+  context only. For a fixed action width, declare a positive integer
+  `action_dim` on the adapter. A malformed response or a width mismatch
+  ends the session before dispatch and excludes the group from training.
+  Failures inside the simulator are infrastructure errors.
+- `close()` drains work and releases resources. Repeated calls must be safe.
+
+Keep `max_turns` between 1 and 8 (default 2), `generator.image_inputs=False`
+and `partial_rollout.mixed_version_policy="reject"`. Leave `compaction`,
+`turn_ledger`, `task_pair`, `rollout.repetition_detection` and
+`algorithm.length_penalty` unset. GPU execution, a published policy update
+and restart at a committed group boundary remain unverified.
+Do not rely on a checkpoint to restore a live simulator session.
 
 ### `RLGymEnvironmentConfig`
 
@@ -248,7 +328,7 @@ Inspect `RLGymConfig.enabled_tasks()` for active families and `IFGymConfig.max_t
 
 Import the [example functions](../../examples/rl/math_env.py) with `from examples.rl import math_env`. The `rollout_fn`, `FunctionRubricConfig.fn`, `RewardTermConfig.fn` and `GroupTermConfig.fn` fields accept module-level functions and static methods. Use two positional arguments. An individual reward receives a sample and a completion. A group reward receives a sample and the whole group of rollouts. Avoid lambdas, closures, bound methods and functions defined in `__main__`.
 
-Validation inspects loaded definitions without calling them. Records and workers use `module:qualname`. Existing trusted paths remain valid and resolve on the worker. Make the same module version importable on every node. Keep trusted paths for `dataset` and the message environment's `factory` to preserve the dataset identity.
+Validation inspects loaded definitions without calling them. Records and workers use `module:qualname`. Existing trusted paths remain valid and resolve on the worker. Make the same module version importable on every node. Keep trusted paths for `dataset` and ordinary message factories. The [vector factory](#vectorenvironmentconfig) also accepts an importable function.
 
 ### `LLMJudgeConfig`
 
@@ -527,6 +607,7 @@ assert restored.resources.trainer_gpus == 2 and restored.resources.is_colocated
 | Settings and defaults | How to choose |
 |---|---|
 | `placement="disjoint"` · `trainer_gpus=4` · `generator_gpus=4` | Both counts must be positive. Generators use the devices after the trainer subset. They stay resident. Omit all sleep-level and graph-offload settings. |
+| `environment_gpus=0` | For [`VectorEnvironmentConfig`](#vectorenvironmentconfig), set a positive integer. Each environment GPU follows the generators and hosts one actor. Include all three roles if you set `device_ids`. All other environments require zero, omitted on export. |
 | `dedicated_gpu_memory_utilization=0.85` · `trainer_post_step_cache_release_free_fraction=None` | All replicas use the dedicated fraction. After a warm update, trainers below the optional free-memory threshold release unused blocks before publication. |
 
 ### Shared fields and checks
@@ -597,7 +678,28 @@ last committed checkpoint after shutdown.
 |---|---|
 | `backend='nccl'` · `transfer_dtype='bfloat16'` · `nccl_base_port=29500` · `sparse_cpu_offload=True` | Dense NCCL sends BF16 tensors. Reserve one consecutive port per replica. `sparse_nccl` needs PP=CP=1. Its sparse snapshots can occupy pinned host memory. |
 | `verification_mode='full'` · `full_verify_interval=20` | Use a positive integer interval. `full` checks every update. `sampled` rotates samples between complete checks at startup, recovery, interval boundaries and the final update. Publication still runs every update. |
-| `full_checksum_mode='stock'` · `full_checksum_buffer_mib=None` · `match_inkling2_hf_export_dtypes=False` | `profile` times blocking reads. `pinned` overlaps copies and hashing with two buffers per worker, 16 MiB each by default, 1–64 MiB configurable. Both require full verification. Mixed export dtypes are Mini dense-only. |
+| `full_checksum_mode='stock'` | `stock` uses vLLM's own checksums. `profile` times blocking reads. `pinned` overlaps GPU-to-host copies and hashing. `paired` also lets each worker use one extra CPU thread to hash two distinct keys concurrently. All three alternatives require `verification_mode="full"`. |
+| `full_checksum_buffer_mib=None` | Only `pinned` and `paired` accept a size. Use an integer from 1 to 64 MiB **per buffer**. Both use one CUDA copy stream and two pinned host buffers per worker, 16 MiB each by default (32 MiB total). |
+| `match_inkling2_hf_export_dtypes=False` | Mixed export dtypes are Mini dense-only. |
+
+To opt in before starting the controller, update the existing recipe.
+Keep `stock` for sampled verification.
+
+```python
+weights = config.weights.model_copy(update={
+    "verification_mode": "full",
+    "full_checksum_mode": "paired",
+    "full_checksum_buffer_mib": 16,
+})
+config = config.model_copy(update={"weights": weights})
+```
+
+Each full scan checks every target key with SHA-256 in its original byte
+order. `paired` hashes unpaired pieces serially. In both buffered modes,
+CPU, empty, noncontiguous or otherwise ineligible tensors use blocking
+readback. A failed scan raises an error without retrying through `stock`.
+Check `paired_batches` and `paired_bytes` in `full_checksum_worker` logs to
+see how much work actually ran in pairs.
 
 ## 6. Scheduling
 
@@ -623,8 +725,18 @@ GRPO and dense NCCL. Other model and objective limits still apply.
 With streaming input, a committed empty draw consumes prompts and advances
 `step_serial` and `data_cursor`. The policy version stays fixed. If that
 version already has a checkpoint, later draws can advance `rl_state.json`
-beyond the cursor inside the model checkpoint. Keep both records together
-when resuming.
+beyond the cursor inside the model checkpoint. Keep both records together.
+On a synchronous restart, their validated `step_serial` difference counts
+the consecutive empty draws since the last update, including when refill
+is disabled. Restarting preserves this count. With a limit of 8, a ninth
+consecutive empty draw stops the run. A successful update resets the count.
+
+For example, draw four prompts per round with refill disabled. Draw 1
+saves policy v1 at cursor 4. If draws 2–4 are empty, the latest committed
+cursor is 16 and the empty count is 3. On restart the next draw uses v1,
+starts at prompt 17 and has manifest `index=4`. Its first group is
+`g5-0`. Use the draw index to find records and `policy_version` to check
+which weights generated them.
 
 Check the rollout status counts before increasing the empty-step limit.
 Repeated `error_infra` entries call for inspecting the generator logs.
@@ -690,6 +802,9 @@ and session routing.
 
 Use `ResourceMonitorConfig` for observation and `RLConfig.resources` for GPU allocation. Reserve MoE load, singular values, weight norms, Grain block metrics and [ProfilingConfig](config.md#profilingconfig) capture for ordinary training.
 
+For long saves, [compare checkpoint phases](training-settings.md#diagnose-slow-rl-checkpoint-saves)
+before changing `resources.checkpoint_hash_workers` or the save interval.
+
 ### `RolloutParityConfig`
 
 | Settings and defaults | How to choose |
@@ -722,6 +837,14 @@ Both DSpark modes require Mini, TP=1, synchronous GRPO, expert replay
 `mtp` and `weights.verification_mode="full"`. For an online SFT warm start,
 set `generator.inkling2_warm_target_pair_sha256` to the digest of the
 matching target pair. Omit it for a cold start.
+
+For online DSpark, [`weights.full_checksum_mode`](#vllmweightconfig) applies
+to ordinary full target scans. By default, draft installation and rechecks
+use a separate `stock` target scan even with `paired`. Set
+`generator.inkling2_joint_verification=True` to run one target scan in the
+selected mode on each paused worker before installing the draft at SFT warm
+start or online publication. A scan failure stops the draft write. Both paths
+still verify the resident draft and every replica's receipt.
 
 To measure acceptance, set `train.logging.diagnostics.resources` to
 `ResourceMonitorConfig(enabled=True, vllm_scrape=True)` with logging

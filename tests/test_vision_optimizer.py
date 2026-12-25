@@ -1,5 +1,6 @@
 """Verify the actual AdamW groups and Grain schedule for both supported vision layouts."""
 
+from dataclasses import replace
 from types import SimpleNamespace as NS
 
 import pytest
@@ -7,10 +8,14 @@ import torch
 import torch.distributed.checkpoint as dcp
 
 from tests.grain_train_support import recipe
+from tests.test_preflight_mini_grain import _model as mini_model
+from tests.test_preflight_mini_grain import _train as mini_train
 from titaninfra.checkpointing.grain import _check_frozen, _layer_schedule, _schedule_recipe, contract, phase
+from titaninfra.config import ClusterConfig, preflight
 from titaninfra.engine._pretrain_helpers import _adamw_shared_kwargs, _build_optimizer_config, _layer_lr_adamw_groups
 from titaninfra.engine.vision_optimizer import bind_trainable_clipping
 from titaninfra.models.vision_training import VisionParameterLayout
+from titaninfra.planning.resolution import GroupRole, OptimizerGroupReceipt, RuntimeReceipt
 
 
 def _parts(nested=True):
@@ -93,6 +98,65 @@ def _dcp_view(model, optim):
         "optimizer": optim.optimizers.state_dict(),
         "scheduler": optim.lr_schedulers.state_dict(),
     }
+
+
+@pytest.mark.parametrize(
+    "controls, active",
+    [
+        (
+            {"backbone": {"lr_multiplier": 0.25}, "connector": {"lr_multiplier": 0.75}},
+            {"vision_backbone": 0.25, "vision_connector": 0.75},
+        ),
+        ({"backbone": {"freeze": True, "lr_multiplier": 0.25}}, {"vision_connector": 1.0}),
+        ({"connector": {"freeze": True}}, {"vision_backbone": 1.0}),
+    ],
+)
+def test_plan_explains_actual_vision_groups(controls, active):
+    config, train = mini_model(), mini_train(vision_training=controls)
+    plan = preflight(model=config, train=train, cluster=ClusterConfig(nodes=2, gpus_per_node=8))
+    model, spec = _parts()
+    optim = _build(train, model, spec)
+    params = dict(model.named_parameters())
+    backbone, connector = model.vision_parameter_layout.partition(params)
+    owners: dict[torch.nn.Parameter, GroupRole] = {
+        p: "vision_backbone" if name in backbone else "vision_connector" if name in connector else "standard"
+        for name, p in params.items()
+    }
+    # Read the initial rates before attaching a scheduler. An inherited rate can equal the language rate.
+    groups = []
+    for i, leaf in enumerate(optim.optimizers.optimizers):
+        assert isinstance(leaf, torch.optim.AdamW)
+        for j, group in enumerate(leaf.param_groups):
+            (role,) = {owners[p] for p in group["params"]}
+            groups.append(
+                OptimizerGroupReceipt(
+                    optimizer_type="AdamW",
+                    optimizer_index=i,
+                    group_index=j,
+                    role=role,
+                    initial_lr=float(group["lr"]),
+                )
+            )
+
+    def explain(*rows):
+        observed = RuntimeReceipt(rank=0, update_step=1, optimizer_groups=rows)
+        return plan.explain(model=config, train=train, observed=observed)
+
+    expected = {"standard": 1.0, **active}
+    assert {group.role for group in groups} == expected.keys()
+    rates = explain(*groups).learning_rates
+    assert len(rates) == len(groups) == len(expected)
+    assert {rate.role: rate.multiplier for rate in rates} == expected
+    for rate in rates:
+        assert rate.rule is None and rate.initial_lr.status == "verified"
+        assert rate.initial_lr.observed == pytest.approx(train.optimizer.lr * expected[rate.role])
+        assert rate.step_lr.status == "pending"
+    if len(active) == 2:
+        backbone_group = next(group for group in groups if group.role == "vision_backbone")
+        with pytest.raises(ValueError, match="initial_lr"):
+            explain(replace(backbone_group, initial_lr=train.optimizer.lr))
+        with pytest.raises(ValueError, match="initial_lr"):
+            explain(replace(backbone_group, role="vision_connector"))
 
 
 @pytest.mark.parametrize("nested", [True, False])

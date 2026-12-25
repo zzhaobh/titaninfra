@@ -124,6 +124,60 @@ def _fixture(tmp_path, *, shared=False):
     return config, candidate, identity, topology, devices
 
 
+def _environment_evidence(root):
+    _, candidate, identity, topology, devices = _fixture(root)
+    allocation = replace(candidate.allocation, environment_device_ids=(4, 5), num_envs_per_worker=8)
+    assigned = [devices[i] for i in allocation.environment_device_ids]
+    records = []
+    for rank, device in enumerate(assigned):
+        pid = 400 + rank
+        binding = dict(rank=rank, pid=pid, device_id=device, gpu_uuid=device[4:], device="cuda:0", capacity=8)
+        directory = root / "host" / "environment" / f"{rank}-{pid}"
+        directory.mkdir(parents=True)
+        row = dict(
+            run_id=identity.run_id, task=identity.task, attempt=identity.attempt, config_digest=identity.config_digest,
+            rank=rank, pid=pid, role="environment", status="ready", environment_binding=binding,
+        )
+        (directory / "run.json").write_text(json.dumps(row))
+        records.append(binding)
+    topology.update(environment_device_ids=assigned, environment_gpus=2, environment_workers=records)
+    return replace(candidate, allocation=allocation), identity, topology, devices
+
+
+def test_environment_receipts_are_local_and_do_not_add_trainer_ranks(tmp_path):
+    observed = verify_rl_workers(*_environment_evidence(tmp_path))
+    assert observed["verified_trainer_ranks"] == 2
+    assert observed["started_environment_workers"] == 2
+    assert observed["started_generator_replicas"] == 1
+    assert not any(word in json.dumps(observed) for word in ("GPU-", "device_id", "pid", "uuid", "private"))
+
+
+@pytest.mark.parametrize("case", ["stale", "missing", "overlap", "swap", "capacity", "uuid", "pid", "bool"])
+def test_environment_bindings_must_match_the_current_attempt(tmp_path, case):
+    candidate, identity, topology, devices = _environment_evidence(tmp_path)
+    workers = topology["environment_workers"]
+    path = tmp_path / "host/environment/1-401/run.json"
+    if case == "missing":
+        path.unlink()
+    elif case == "stale":
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), attempt=0)))
+    elif case == "overlap":
+        devices[4] = devices[6]
+        topology["environment_device_ids"][0] = devices[6]
+    elif case == "swap":
+        workers.reverse()
+    elif case == "capacity":
+        workers[1]["capacity"] += 1
+    elif case == "uuid":
+        workers[1]["gpu_uuid"] = workers[0]["gpu_uuid"]
+    elif case == "pid":
+        workers[1]["pid"] = workers[0]["pid"]
+    else:
+        workers[1]["rank"] = True
+    with pytest.raises(ValueError, match="environment|Environment|device order"):
+        verify_rl_workers(candidate, identity, topology, devices)
+
+
 def test_planned_rl_shapes_need_rank_local_evidence(tmp_path):
     _, candidate, identity, topology, devices = _fixture(tmp_path)
     shapes = SimpleNamespace(layouts=("expected",), local_parameters=(112, 111))

@@ -484,22 +484,38 @@ bash scripts/tools/launch_multinode.sh train_mini.py
 可以从 `report.valid_node_counts` 中选定一个固定规模，或把候选值逐个列给支持离散取值的调度器。
 调整规模前还要检查 [Grain 恢复条件](#grain-dcp)。
 
-使用 `full_preload` 时，要检查所选范围内每种规模的 `rows_per_step`。
+使用 `full_preload` 时，用 `preflight` 比较所选范围内每种规模的 `rows_per_step`。
+只有 Grain 支持向预检传入 `checkpoint=`。全量预加载在[恢复时](#6-checkpoint-恢复)核对已保存的游标。
 例如，纯数据并行且每卡每次读一行时，31 台和 32 台八卡机器都可以单独启动。
 自动批量（`global_batch_size=-1`）会让每步读取量从 248 行变成 256 行，
-所以启动器会拒绝 `31:32`。可固定节点数，或显式设置两种规模都能整分的全局批量。
+所以启动器会拒绝 `31:32`。新任务可固定节点数，或选择两种规模都能整分的全局批量。
+例如，设置 `global_batch_size=7936` 后，DP 为 248 时每步累积 32 组，DP 为 256 时每步累积 31 组。
 
 RL 请[单独生成单机计划](config.md#单机-rl)，在一台主机上用启动脚本的
 `--controller` 选项运行。控制器会自行启动训练和生成进程。
 
 ## 6. Checkpoint 恢复
 
-Grain 请按 [Grain DCP](#grain-dcp) 恢复。使用 token 加载器时，
-用同一脚本和输出目录重启，从 `dump_folder/checkpoints` 下最近的完整 DCP
-继续训练。保留模型、优化器、调度器和加载器的完整状态。该加载器通过重放
-之前的微批恢复游标。请保持源数据内容及顺序、分词器、流权重、打乱种子、
-批量和并行布局一致。训练后期恢复时，重放耗时可能增加。
-切换训练阶段时，使用导出的权重和新的输出目录。
+Grain 请按 [Grain DCP](#grain-dcp) 恢复。使用 `full_preload` 时，用同一脚本和输出目录重启，
+从 `dump_folder/checkpoints` 下最近的完整 DCP 同时恢复模型、优化器、调度器、
+`dataloader` 和 `train_state`。切换训练阶段时，使用导出的权重和新的输出目录。
+
+保持源数据内容及顺序、分词器、流权重、打乱设置和种子、`seq_len`、模型并行布局
+（TP、PP、CP、EP）及每步全局打包行数不变。加载器重新构造打包行并重放已完成的抽样。
+训练后期恢复时，重放耗时可能增加。
+
+只在一次优化器更新完成后调整规模。原来的每步全局行数必须能被新布局下的
+`DP × local_batch_size × num_pp_microbatches` 整除，商就是新的梯度累积步数（GAS）。
+若自动批量会改变行数，请显式设置 `global_batch_size`。修改配方后，已有启动计划须重新生成。
+
+- **加载器 v2。** 可以同时调整 DP 规模和 `local_batch_size`。
+  加载器把已消费的全局行数换算为新布局下的微批数。
+- **加载器 v1。** 即使调整 DP 规模，也必须沿用原 `local_batch_size`。
+  旧检查点未记录原始本地批量和序列长度，恢复前请对照原配方核实这两项。
+
+加载器和训练状态都读入后，系统用已完成的更新步数和累计输入 token 数核对游标，
+再按新 DP 规模换算每个 rank 的累计 token 数。计数不一致时恢复会中止。
+多机扩缩容恢复仍待实测。
 
 ## 7. 导出 Hugging Face 权重
 

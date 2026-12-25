@@ -310,7 +310,9 @@ def test_joint_receipt_must_bind_returned_digests(corrupt):
 
 
 @pytest.mark.parametrize("bootstrap", [False, True])
-@pytest.mark.parametrize("mode", ["profile", "broken-profile", "pinned", "broken-pinned", "invalid"])
+@pytest.mark.parametrize(
+    "mode", ["profile", "broken-profile", "pinned", "broken-pinned", "paired", "broken-paired", "invalid"]
+)
 def test_joint_worker_replaces_stock_scan_and_fails_closed(tmp_path, monkeypatch, bootstrap, mode):
     version = int(not bootstrap)
     worker, _, draft, request = _setup(tmp_path, monkeypatch, policy=version, draft_version=version)
@@ -330,22 +332,24 @@ def test_joint_worker_replaces_stock_scan_and_fails_closed(tmp_path, monkeypatch
     def forbidden_stock_scan():
         pytest.fail("joint worker must not perform a stock scan or fall back after failure")
 
-    def profile_scan(request_id):
-        assert not draft.loads
+    def configured_scan(request_id):
+        assert not draft.loads and not worker._incomplete_weight_updates
         scans.append(request_id)
         if mode.startswith("broken-"):
             raise ValueError("injected checksum failure")
         return inventory.copy()
 
     worker.compute_weight_checksums = forbidden_stock_scan
-    worker.titaninfra_full_checksum = profile_scan
+    worker.titaninfra_full_checksum = configured_scan
     wire = {key: value for key, value in request.items() if key != "target_inventory_sha256"}
 
     def install():
         return update.run_online_draft_update(worker, json.dumps(wire), install=True, joint=True, bootstrap=bootstrap)
 
-    if mode in ("profile", "pinned"):
+    if mode in ("profile", "pinned", "paired"):
         result = install()
+        assert result["installed_weights"] and result["verified_tensors"] == 4
+        assert (draft.loads, draft.refreshes) == (1, 1)
         assert result["target_checksums"] == inventory
         assert result["target_inventory_sha256"] == request["target_inventory_sha256"]
         assert worker._titaninfra_online_draft["request"] == request
@@ -353,13 +357,42 @@ def test_joint_worker_replaces_stock_scan_and_fails_closed(tmp_path, monkeypatch
         match = "injected checksum failure" if mode.startswith("broken-") else "Unknown joint"
         with pytest.raises(ValueError, match=match):
             install()
-        assert not draft.loads
+        assert (draft.loads, draft.refreshes) == (0, 0)
         assert not hasattr(worker, "_titaninfra_online_draft")
+    assert not worker._incomplete_weight_updates
     assert scans == ([] if mode == "invalid" else [f"joint-{request['basename']}"])
 
 
+def test_paired_independent_install_and_recheck_still_use_stock(tmp_path, monkeypatch):
+    from titaninfra.rl.backends.vllm.digest_extension import FULL_CHECKSUM_MODE_ENV
+
+    worker, _, draft, request = _setup(tmp_path, monkeypatch)
+    monkeypatch.setenv(FULL_CHECKSUM_MODE_ENV, "paired")
+    worker.titaninfra_full_checksum = lambda *_: pytest.fail("the independent target recheck must remain stock")
+    scans = []
+    inventory = {"target": "d" * 64}
+
+    def stock():
+        scans.append(draft.loads)
+        return inventory.copy()
+
+    worker.compute_weight_checksums = stock
+    installed = _install(worker, request)
+    reread = update.run_online_draft_update(worker, json.dumps(request), install=False)
+    assert installed["installed_weights"] and not reread["installed_weights"]
+    assert reread["resident_draft_sha256"] == installed["resident_draft_sha256"]
+    inventory["target"] = "e" * 64
+    with pytest.raises(ValueError, match="target checksum"):
+        update.run_online_draft_update(worker, json.dumps(request), install=False)
+    assert scans == [0, 1, 1] and (draft.loads, draft.refreshes) == (1, 1)
+
+
+@pytest.mark.parametrize("mode", ["stock", "paired"])
 @pytest.mark.parametrize("valid_pair", [True, False])
-def test_joint_warm_bootstrap_scans_once_and_checks_calibration_before_write(tmp_path, monkeypatch, valid_pair):
+def test_joint_warm_bootstrap_scans_once_and_checks_calibration_before_write(tmp_path, monkeypatch, valid_pair, mode):
+    from titaninfra.rl.backends.vllm.digest_extension import FULL_CHECKSUM_MODE_ENV
+
+    monkeypatch.setenv(FULL_CHECKSUM_MODE_ENV, mode)
     worker, _, draft, request = _setup(tmp_path, monkeypatch, policy=0, draft_version=0)
     inventory = {"target": "d" * 64}
     scans = []
@@ -374,7 +407,11 @@ def test_joint_warm_bootstrap_scans_once_and_checks_calibration_before_write(tmp
         scans.append("scan")
         return inventory.copy()
 
-    worker.compute_weight_checksums = scan
+    if mode == "paired":
+        worker.compute_weight_checksums = lambda: pytest.fail("unexpected stock scan during paired bootstrap")
+        worker.titaninfra_full_checksum = lambda _request_id: scan()
+    else:
+        worker.compute_weight_checksums = scan
     if valid_pair:
         result = update.run_online_draft_update(worker, json.dumps(wire), install=True, joint=True, bootstrap=True)
         assert result["target_checksums"] == inventory

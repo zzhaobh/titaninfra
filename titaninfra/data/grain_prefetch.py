@@ -100,22 +100,23 @@ class GrainStepPipeline:
             self.producer_gate_wait_seconds += opened - started
         return self._produce(True)
 
-    def _reserve(self, gas):
+    def _reserve(self, gas, *, background):
         # Full-width storage survives trimming via views. Per token there
         # are three int64 fields, one bool and one float32. Each wave owns
         # two int64 counts. Raw reads and decode scratch have separate limits.
         self._reserved = gas * (self._loader.size * (3 * 8 + 1 + 4) + 2 * 8)
         if self._reserved > self._budget:
             raise ValueError("CPU update exceeds prefetch tensor budget")
+        # Count accepted reservations even if local materialization or a peer later fails.
+        if background:
+            self.peak_bytes = max(self.peak_bytes, self._reserved)
 
     def _produce(self, background=False):
         begin = perf_counter()
         loader = self._loader
-        update = loader.prepare_step(reserve_batch=self._reserve)
+        update = loader.prepare_step(reserve_batch=lambda gas: self._reserve(gas, background=background))
         if update is None:
             raise ValueError("input ended before the scheduled horizon")
-        if background:
-            self.peak_bytes = max(self.peak_bytes, self._reserved)
         full = tuple(next(self._batches) for _ in range(update.gas))
         trimmed, trimmed_seals = [], []
 

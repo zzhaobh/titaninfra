@@ -231,3 +231,73 @@ def test_refill_source_error_preserves_barrier_and_replays_until_real_eof(monkey
     assert (final["step_serial"], final["data_cursor"]) == (3, 10)
     assert final["totals"] == after.manifest["totals"] == direct.manifest["totals"]
     assert final["totals"] == {"accepted": 6, "excluded": 14, "pending": 0}
+
+
+def _fixed_gap_reward(sample, completion):
+    # Two prompts per draw. Updates at draws 2 and 4 reset the empty budget.
+    trainable = sample.sample_id in {"arith-0-2", "arith-0-3", "arith-0-6", "arith-0-7"}
+    return RubricOutput(reward=float(trainable and completion.request_id.split("-")[2] == "0"))
+
+
+def test_fixed_sync_restore_counts_only_empties_since_last_update(monkeypatch, tmp_path):
+    """An empty before v1, another before v2, then two consecutive failures."""
+    snapshots = {}
+
+    def run(name, version=0, serial=0):
+        root = tmp_path / name
+        root.mkdir()
+        ckpt = str(root / "rl-ckpt")
+        recipe = trainer._config(
+            train=trainer._train(steps=3, ckpt_interval=1, dump_folder=str(root / "outputs"), ckpt_subdir=ckpt),
+            environment=facade._environment(f"{facade.__name__}:_RecordingDataset.Config"),
+            rubric=FunctionRubricConfig(fn=f"{__name__}:_fixed_gap_reward"),
+            schedule=SyncConfig(max_consecutive_empty_steps=1),
+        )
+        mirror = None
+        if version:
+            mirror, sidecar = snapshots[serial]
+            trainer._write_sidecar(ckpt, version, sidecar)
+        job = trainer._initialize(trainer._make_service(
+            monkeypatch, root, config=recipe, num_completed_steps=version, restored_resume=deepcopy(mirror)
+        ))
+        runtime = _LocalRuntime(job, monkeypatch, interrupt=False)
+        if version:
+            assert runtime.initial_state == {**sidecar, "consecutive_empty": serial - mirror["step_serial"]}
+            assert "consecutive_empty" not in job.service._resume_state.value
+        else:
+            step = runtime.run_step
+
+            def record(samples, **kwargs):
+                result = step(samples, **kwargs)
+                v = result.committed_version
+                if v and not result.optimizer_updated:
+                    side = trainer._read_sidecar(ckpt, v)
+                    physical = job.engine.saved_resume_values[-1]
+                    assert "consecutive_empty" not in side and "consecutive_empty" not in physical
+                    snapshots[side["step_serial"]] = deepcopy(physical), side
+                return result
+
+            monkeypatch.setattr(runtime, "run_step", record)
+        pulls = []
+        monkeypatch.setattr(facade, "_RECORDED_PULLS", pulls)
+        message = "already exceeded" if serial == 6 else "2 consecutive empty steps exceeded"
+        with pytest.raises(RuntimeError, match=message):
+            facade._run_trainer(recipe, runtime)
+        assert job.engine.closed == 1
+        if serial == 6:
+            assert not pulls and not runtime.generator.seeds and not job.transfer.send_calls
+            return
+        assert pulls == [f"arith-0-{i}" for i in range(12)]
+        assert job.transfer.send_calls == 2 - version
+        final = trainer._read_sidecar(ckpt, 2)
+        assert (final["step_serial"], final["data_cursor"]) == (6, 12)
+        assert final["totals"] == {"accepted": 8, "excluded": 16, "pending": 0}
+        assert "consecutive_empty" not in final
+        return runtime.generator.seeds
+
+    seeds = run("continuous")
+    assert {s: p["step_serial"] for s, (p, _) in snapshots.items()} == {3: 2, 5: 4, 6: 4}
+    for version, serial in ((1, 3), (2, 5)):
+        expected = {k: v for k, v in seeds.items() if int(k.split("-")[0][1:]) > serial}
+        assert run(f"restored-{version}", version, serial) == expected
+    run("exhausted", 2, 6)

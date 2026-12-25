@@ -741,8 +741,22 @@ Inspect `train/logprob_over_0_1_fraction`, `train/logprob_abs_diff_max` and
 `train/logprob_abs_diff_p99_max` (largest rank p99). Diagnose isolated tails
 on identical inputs. Compare loss, gradients and updates before changing
 thresholds. Simulated TIS metrics use `train/tis_shadow_*`. Applied correction
-uses `train/tis_clip_fraction` and `train/tis_mean_weight`. An initial ratio
-excursion is distinct from clipping that changes the signed objective.
+uses `train/tis_clip_fraction` and `train/tis_mean_weight`.
+
+For token-level GRPO and DAPO, `train/ratio_clipped_frac` counts valid
+actions where the ratio differs from its clamped value by more than
+`1e-6`, divided by the global loss-token count. To tell whether clipping
+changed the objective, also check the sign of the advantage `A`. The
+surrogate uses `min(r * A, clamp(r) * A)`. With `r = 1.3` and an upper
+limit of `1.2`, both actions below count toward the metric.
+
+| Advantage | Original term | Term used for training | Did clipping change it? |
+|---|---:|---:|---|
+| +1 | 1.3 | 1.2 | Yes |
+| −1 | −1.3 | −1.3 | No |
+
+Below the lower limit, clipping changes the term for negative advantages.
+Check gradient-norm clipping separately.
 
 ### Pre-optimizer parity
 

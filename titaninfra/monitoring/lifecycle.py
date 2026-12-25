@@ -90,6 +90,32 @@ def _next_slot(lineage: str | None, role: str, restart: int, *, expected: int | 
         return slot
 
 
+def resolved_layer_lr_digest(
+    payload: dict, config_sha256: str, *, expected_rules: dict[str, float] | None = None
+) -> str | None:
+    """Bind first-match rule order to the unchanged, key-sorted configuration digest."""
+    train = payload.get("train", payload)
+    if not isinstance(train, dict):
+        raise ValueError("expected a training configuration object")
+    if "optimizer" in train and "layer_lr_overrides" in train:
+        raise ValueError("mixed flat and nested layer_lr_overrides")
+    owner = train.get("optimizer", train)
+    if not isinstance(owner, dict):
+        raise ValueError("expected an optimizer configuration object")
+    rules = owner.get("layer_lr_overrides")
+    if rules is None:
+        rules = {}
+    if not isinstance(rules, dict):
+        raise ValueError("expected a layer_lr_overrides mapping")
+    if expected_rules is not None and list(rules.items()) != list(expected_rules.items()):
+        raise ValueError("resolved layer_lr_overrides differ from training rule order")
+    if len(rules) < 2:
+        return None
+    # Keep unrelated JSON object order immaterial. Only this list is ordered.
+    evidence = json.dumps([config_sha256, list(rules.items())], allow_nan=False, separators=(",", ":"))
+    return hashlib.sha256(evidence.encode()).hexdigest()
+
+
 def _configuration(
     train_config: Any, inferred_task: str, *, launcher_root: Path | None = None,
 ) -> tuple[LoggingConfig, str, str]:
@@ -105,7 +131,9 @@ def _configuration(
     payload = {**payload, "logging": {**policy, "log_root": root},
                "configured_log_root": config.log_root, "inferred_task": inferred_task}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, allow_nan=False).encode()).hexdigest()
-    return config, root, digest
+    # The launcher, all ranks and a restarting agent must agree on first-match
+    # optimizer rules. Keep the existing identity when order cannot matter.
+    return config, root, resolved_layer_lr_digest(payload, digest) or digest
 
 
 def _resume_config(config: LoggingConfig, train: Any, task: str) -> LoggingConfig:

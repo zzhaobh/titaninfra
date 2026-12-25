@@ -12,7 +12,7 @@ TitanInfra uses TorchTitan to train language models on text, conversations and
 rollouts. The examples below show where to set the data mix, which tokens
 contribute to loss, how many GPUs train or generate, and what gets saved.
 
-**Start with the [configuration reference](docs/en/config.md).** Import every configuration type from `titaninfra.config`. Type `from titaninfra.config import` in your IDE to browse the names and jump to a field definition. You can inspect the [recipes](recipes/README.md) on CPU before launching workers.
+**Start with the [configuration reference](docs/en/config.md).** Import every configuration type from `titaninfra.config`. Use completion after `from titaninfra.config import` to browse [all public names](titaninfra/config/__init__.py). You can inspect the [recipes](recipes/README.md) on CPU before launching workers.
 
 | Task | Types, fields and functions |
 |---|---|
@@ -26,11 +26,12 @@ contribute to loss, how many GPUs train or generate, and what gets saved.
 | Sources, packing and supervised tokens | `StreamConfig`, `PackStrategy`, `MessageMaskConfig` |
 | [Optimizer and learning rate](docs/en/config.md#optimizer-and-lr-scheduling) | Every `TrainConfig` needs both `optimizer` and `scheduler`. Set the AdamW rate in `train.optimizer.lr`. Choose one warmup input in `train.scheduler`. |
 | [Logging and recovery](docs/en/training-settings.md) | `LoggingConfig` controls monitoring. `CheckpointSchedule` controls saving independently. |
-| Sampling, rewards and policy updates | `RLConfig`, `RolloutConfig`, `GRPOConfig`, `PPOConfig` |
+| [Sampling, rewards and policy updates](docs/en/rl-settings.md) | `RLConfig`, `RolloutConfig`, `GRPOConfig`, `PPOConfig` |
+| [Resume synchronous RL after empty draws](docs/en/rl-settings.md#syncconfig) | `SyncConfig.max_consecutive_empty_steps=8`. Keep `rl_state.json` with the checkpoint. Each draw consumes prompts even if the policy stays unchanged. |
 | [RL device ownership and memory](docs/en/rl-settings.md#5-placement) | `ColocatedGPUConfig`, `DisjointGPUConfig`, `RLGeneratorConfig` |
 
 <details open>
-<summary>Browse all 103 public names in <code>titaninfra.config</code> by task</summary>
+<summary>Browse all 104 public names in <code>titaninfra.config</code> by task</summary>
 
 Select a task for setup instructions and limits. You can [inspect required fields, defaults and constraints](docs/en/config.md#config-inspection) on CPU before launch.
 
@@ -59,6 +60,7 @@ Choose a schedule explicitly in each RL recipe. Start synchronously to check tas
 | [Assemble the controller recipe](docs/en/rl-settings.md#1-recipe) | `RLConfig` |
 | [Build math and reading datasets](docs/en/rl-settings.md#dataset-builders) | `ArithmeticDatasetConfig`, `GSM8KDatasetConfig`, `GSM8KToolDatasetConfig`, `OpenMathDatasetConfig`, `SQuADDatasetConfig`, `SQuADSearchDatasetConfig` |
 | [Connect environments, actors and tools](docs/en/rl-settings.md#2-tasks) | `FunctionEnvConfig`, `MessageEnvironmentConfig`, `ActorEnvironmentConfig`, `ToolTaskPair` |
+| [Connect a batched simulator to synchronous GRPO](docs/en/rl-settings.md#vectorenvironmentconfig) | `VectorEnvironmentConfig` |
 | [Manage multi-turn context and policy changes](docs/en/rl-settings.md#messageenvironmentconfig) | `MessageRolloutConfig`, `BaseCompactionConfig`, `CompactionConfig`, `PolicyCompactionConfig`, `PartialRolloutConfig` |
 | [Choose a task mix and curriculum](docs/en/rl-settings.md#rlgymconfig) | `RLGymEnvironmentConfig`, `RLGymConfig`, `CurriculumConfig` |
 | [Define practice problems and search cases](docs/en/rl-settings.md#rlgymconfig) | `ArithmeticConfig`, `DecimalArithmeticConfig`, `LegCountingConfig`, `WordSortingConfig`, `SearchConfig`, `SearchTaskConfig` |
@@ -78,6 +80,8 @@ Choose a schedule explicitly in each RL recipe. Start synchronously to check tas
 | [Configure Mini multi-token prediction](docs/en/rl-settings.md#inkling2mtpconfig) | `Inkling2MTPConfig` |
 
 </details>
+
+**Find a field in PyCharm.** Open the [Mini SFT recipe](recipes/inkling2_mini/sft.py) in the checkout you run. If Go to Declaration on `lr=` opens nothing, follow `AdamWConfig` to its base class or use `train.optimizer.lr` on a typed config. The field definitions show the defaults and constraints for [`train.data_loading`](titaninfra/config/train.py), [`train.optimizer.lr`](titaninfra/config/optimizer.py) and [`train.scheduler.warmup_steps`](titaninfra/config/scheduler.py).
 
 **[Edit the SFT recipe](docs/en/training-settings.md#edit-a-recipe).** Pass an `AdamWConfig` object as `train.optimizer`. When calling `TrainConfig.model_validate(...)` with dictionaries, include `name` in both `optimizer` and `scheduler`. For Muon matrix groups, set `train.optimizer.muon_lr` separately. Choose either `warmup_steps` or `warmup_ratio`. Set `warmup_steps=0` to skip warmup. Global gradient clipping stays on `train.max_grad_norm`.
 
@@ -182,6 +186,9 @@ gives training and generation all eight. With `trainer_gpus=4`, training uses
 the first four and generation still uses all eight. `DisjointGPUConfig(trainer_gpus=4, generator_gpus=4)`
 assigns separate sets of four. Only the training ranks enter the [5D calculation](docs/en/rl-settings.md#5-placement).
 Use `SyncConfig()` with either layout. Put sampling settings in `RLGeneratorConfig`.
+For the experimental [vector environment interface](docs/en/rl-settings.md#vectorenvironmentconfig),
+use synchronous GRPO and reserve dedicated `environment_gpus` after the generators in
+`DisjointGPUConfig`. Each GPU hosts one actor with `num_envs_per_worker` independent slots.
 
 **Why four precision fields?** Suppose an update adds `0.0001` to a weight of 1. The next larger BF16 value is `0.0078125` away, so writing the result directly to BF16 would round it back to 1. Keeping persistent weights in FP32 lets small updates accumulate.
 

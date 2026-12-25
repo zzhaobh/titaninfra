@@ -43,6 +43,9 @@ if mode == 'archive':
     config.logging = LoggingConfig(experiment_name='test-run')
 if mode == 'mismatch' and rank == 1:
     config.logging.task = 'sft'
+if mode == 'lr_restart':
+    rules = {"^layers[.](5|6)[.]": 0.25, "^layers[.](6|17)[.]": 0.5}
+    config.model_dump = lambda **kw: {"dump_folder": config.dump_folder, "optimizer": {"layer_lr_overrides": rules}}
 if mode == 'owner_failure':
     config.logging.run_id = 'collision'
     config.logging.attempt = 1
@@ -54,6 +57,11 @@ try:
     first = resolve_lifecycle(config, inferred_task='pretrain', timeout_seconds=2)
     assert pickle.loads(pickle.dumps(first)) == first
     result['first'] = first.to_json()
+    if mode == 'lr_restart':
+        # Both ranks agree on the new order, but it differs from their first attempt.
+        rules = dict(reversed(list(rules.items())))
+        os.environ['TORCHELASTIC_RESTART_COUNT'] = '1'
+        resolve_lifecycle(config, inferred_task='pretrain', timeout_seconds=2)
     if mode in ('success', 'archive'):
         second = resolve_lifecycle(config, inferred_task='pretrain', timeout_seconds=2)
         result['second'] = second.to_json()
@@ -145,6 +153,48 @@ def test_launcher_digest_survives_full_recipe_reload(tmp_path, monkeypatch, poli
             resolve_lifecycle(changed, inferred_task="sft")
 
 
+@pytest.mark.parametrize("task", ["sft", "rl"])
+def test_launcher_identity_preserves_layer_lr_rule_order_after_reload(tmp_path, monkeypatch, task):
+    from tests.conftest import make_test_train_config
+    from tests.rl.public_config_fixtures import _make_config
+    from tests.rl.public_config_fixtures import _train as rl_train
+    from titaninfra.monitoring.lifecycle import resolve_lifecycle
+
+    for key in ("TITANINFRA_RUN_IDENTITY", "WORLD_SIZE", "RANK", "TORCHELASTIC_RUN_ID", "TORCHELASTIC_RESTART_COUNT"):
+        monkeypatch.delenv(key, raising=False)
+    # Layer 6 matches both patterns. Layers 5 and 17 keep both groups populated in either order.
+    rules = {"^layers[.](5|6)[.]": 0.25, "^layers[.](6|17)[.]": 0.5}
+    args = {"dump_folder": str(tmp_path), "optimizer": {"layer_lr_overrides": rules}}
+    if task == "rl":
+        train = _make_config(train=rl_train(**args)).train
+    else:
+        train = make_test_train_config(data_loading="full_preload", **args)
+    identity = resolve_lifecycle(train, inferred_task=task)
+    monkeypatch.setenv("TITANINFRA_RUN_IDENTITY", identity.to_json())
+    fields = json.loads(train.model_dump_json())
+    restored = type(train).model_validate(dict(reversed(list(fields.items()))))
+    assert resolve_lifecycle(restored, inferred_task=task) == identity
+    fields["optimizer"]["layer_lr_overrides"] = dict(reversed(list(rules.items())))
+    changed = type(train).model_validate(fields)
+    assert changed.model_dump(mode="json") == train.model_dump(mode="json")
+    with pytest.raises(ValueError, match="launcher identity conflicts"):
+        resolve_lifecycle(changed, inferred_task=task)
+
+
+@pytest.mark.parametrize("rules", [None, {}, {"^layers[.]6[.]": 0.5}])
+def test_launcher_keeps_legacy_digest_when_layer_order_cannot_matter(tmp_path, rules):
+    import hashlib
+
+    from tests.conftest import make_test_train_config
+    from titaninfra.monitoring.lifecycle import _configuration
+
+    train = make_test_train_config(logging={"log_root": str(tmp_path)}, optimizer={"layer_lr_overrides": rules})
+    payload = train.model_dump(mode="json")
+    payload.update(configured_log_root=str(tmp_path), inferred_task="sft")
+    legacy = hashlib.sha256(json.dumps(payload, sort_keys=True, allow_nan=False).encode()).hexdigest()
+    assert _configuration(train, "sft")[2] == legacy
+
+
 def test_launcher_digest_falls_back_to_logging_on_partial_train_objects(tmp_path):
     from titaninfra.monitoring.lifecycle import _configuration
 
@@ -168,7 +218,7 @@ def test_missing_agent_store_fails_without_infrastructure(tmp_path, monkeypatch)
     assert not (tmp_path / "outputs").exists()
 
 
-@pytest.mark.parametrize("mode", ["success", "archive", "mismatch", "owner_failure", "missing"])
+@pytest.mark.parametrize("mode", ["success", "archive", "mismatch", "owner_failure", "missing", "lr_restart"])
 def test_real_static_torchrun_clients_and_failures(tmp_path, mode):
     worker = tmp_path / "worker.py"
     worker.write_text(_WORKER)
@@ -206,7 +256,15 @@ def test_real_static_torchrun_clients_and_failures(tmp_path, mode):
         assert len(list((root / "pretrain").glob("*/attempt-*"))) == 3
     else:
         assert all("error" in record for record in records), records
-        expected = {"mismatch": "configuration", "owner_failure": "FileExistsError", "missing": "bootstrap"}[mode]
+        expected = {
+            "mismatch": "configuration",
+            "owner_failure": "FileExistsError",
+            "missing": "bootstrap",
+            "lr_restart": "restart configuration differs",
+        }[mode]
+        if mode == "lr_restart":
+            assert records[0]["first"] == records[1]["first"]
+            assert len(list((tmp_path / "outputs/logs/pretrain").glob("*/attempt-*"))) == 1
         assert all(expected in record["error"] for record in records), records
         if mode == "owner_failure":
             assert retained.read_text() == "history"

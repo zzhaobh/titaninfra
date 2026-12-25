@@ -64,6 +64,18 @@ class Candidate:
     def pending(self) -> tuple[Check, ...]:
         return tuple(check for check in self.checks if check.status == "pending")
 
+    def _report(self) -> dict:
+        """Use the same version-2 projection for both export and launch binding."""
+        result = asdict(self)
+        if self.allocation is not None:
+            allocation = result["allocation"]
+            if self.allocation.environment_device_ids:
+                allocation["environment_slots"] = self.allocation.environment_slots
+            else:
+                # Preserve the original bytes of ordinary and two-role plans.
+                del allocation["environment_device_ids"], allocation["num_envs_per_worker"]
+        return result
+
 
 @dataclass(frozen=True, slots=True)
 class PreflightPlan:
@@ -124,6 +136,12 @@ class PreflightPlan:
             state = "pass" if c.valid else "fail"
             axes = f" DP={c.mesh.dp} shard={c.mesh.dp_shard} EP={c.mesh.ep}" if c.mesh else ""
             lines.append(f"nodes={c.nodes} {state}{axes} pending={len(c.pending)}")
+            if c.allocation and c.allocation.environment_device_ids:
+                lines.append(
+                    f"  environment_workers={len(c.allocation.environment_device_ids)} "
+                    f"num_envs_per_worker={c.allocation.num_envs_per_worker} "
+                    f"environment_slots={c.allocation.environment_slots}"
+                )
             if isinstance(c.inputs, RLInputPlan):
                 cap = c.inputs.rollout_capacity
                 backlog = {None: "independent", False: "none", True: "possible"}[cap.credit_backlog_possible]
@@ -155,7 +173,7 @@ class PreflightPlan:
             "workload": self.workload,
             "recipe_sha256": self.recipe_sha256,
             "cluster": self.cluster.model_dump(mode="json"),
-            "candidates": [asdict(candidate) for candidate in self.candidates],
+            "candidates": [candidate._report() for candidate in self.candidates],
             "valid_node_counts": self.valid_node_counts,
             "invalid_node_counts": self.invalid_node_counts,
         }
@@ -180,6 +198,14 @@ def _candidate(
         allocation = allocate(cluster, rl)
         trainers = len(allocation.trainer_device_ids)
         checks.append(Check("pass", fields, f"{trainers} trainers on {allocation.allocated_gpu_count} unique GPUs."))
+        if allocation.environment_device_ids:
+            checks.append(
+                Check(
+                    "pending",
+                    ("resources.environment_gpus", "environment.num_envs_per_worker"),
+                    "Verify each vector environment worker's device, slot capacity and simulator memory at startup.",
+                )
+            )
         fields = ("model.dp_replicate", "model.dp_shard", "model.tp", "model.cp", "model.pp", "model.ep")
         mesh = resolve_mesh(model, rl, trainers)
         checks.append(Check("pass", fields, f"{mesh.dp_replicate} replicas with {mesh.dp_shard} shards per replica."))
@@ -210,6 +236,7 @@ def _candidate(
                 "train.data_loading",
                 "train.freeze_params",
                 "train.optimizer.layer_lr_overrides",
+                "train.vision_training",
                 "train.grain_trim_alignment",
             )
             validate_grain_decoder(model, train, dp_shard=mesh.dp_shard)

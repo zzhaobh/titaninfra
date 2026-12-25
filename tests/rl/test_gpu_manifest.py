@@ -60,8 +60,18 @@ def test_archive_preserves_physical_assignment(shared, replicas, ids, budgets):
         s.enable_sleep_mode is shared and s.sleep_preserve_parameter_names == ["vision_tower.*"] for s in servers
     )
     modern = restored.model_dump(mode="json")
+    assert "environment_gpus" not in modern["resources"]
     assert migrate_gpu_manifest(modern) == modern
     assert RLConfig.from_manifest(modern).model_dump(mode="json") == modern
+
+
+def test_modern_zero_environment_count_does_not_change_the_verified_recipe():
+    archived = _make_config().model_dump(mode="json")
+    assert "environment_gpus" not in archived["resources"]
+    explicit = {**archived, "resources": {**archived["resources"], "environment_gpus": 0}}
+    before = json.dumps(explicit, sort_keys=True)
+    assert RLConfig.from_manifest(explicit).model_dump(mode="json") == archived
+    assert json.dumps(explicit, sort_keys=True) == before
 
 
 def test_pipeline_keeps_its_own_mode_and_does_not_enable_resident_shared_sync():
@@ -87,6 +97,8 @@ def test_pipeline_keeps_its_own_mode_and_does_not_enable_resident_shared_sync():
         (True, "resources", "device_ids", ["2"], "device_ids"),
         (False, "resources", "colocated_gpu_memory_utilization", True, "colocated_gpu_memory_utilization"),
         (True, "resources", "dedicated_gpu_memory_utilization", 0.85, "mix"),
+        (True, "resources", "environment_gpus", 0, "mix"),
+        (False, "resources", "environment_gpus", 1, "mix"),
         (True, "generator", "gpu_memory_utilization", 1.0, "gpu_memory_utilization"),
         (False, "generator", "sleep_mode_offload_cudagraph", True, "offload"),
     ],

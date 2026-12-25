@@ -157,11 +157,11 @@ class DigestWorker:
         }
 
     def titaninfra_full_checksum(self, request_id: str) -> dict[str, str]:
-        from titaninfra.rl.backends.vllm.full_checksum import full_checksum
+        from titaninfra.rl.backends.vllm.full_checksum import _is_readback_mode, full_checksum
 
         mode = os.environ.get(FULL_CHECKSUM_MODE_ENV)
-        if mode not in ("profile", "pinned"):
-            raise RuntimeError("full checksum worker requires the local profile or pinned mode")
+        if not _is_readback_mode(mode):
+            raise RuntimeError("full checksum worker requires the local profile, pinned or paired mode")
         mib = int(os.environ.get(FULL_CHECKSUM_BUFFER_ENV, "16"))
         if not 1 <= mib <= 64 or (mode == "profile" and mib != 16):
             raise ValueError("invalid full checksum worker buffer")

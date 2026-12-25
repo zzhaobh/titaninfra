@@ -93,8 +93,10 @@ from titaninfra.config import (
     MessageMaskConfig,
     MessageRolloutConfig,
     RepetitionDetectionConfig,
+    VectorEnvironmentConfig,
 )
 from titaninfra.monitoring.resources import observed
+from titaninfra.rl.environments.actor import VectorActorMessageEnv
 from titaninfra.rl.environments.function import run_function_rollout
 from titaninfra.rl.environments.message import run_message_rollout
 from titaninfra.rl.errors import RolloutPolicyError
@@ -326,11 +328,14 @@ class RolloutService:
             raise RuntimeError(f"{scope} request id already in-flight")
         intervals: list[tuple[float, float]] = []
         rollouts: list[Rollout] = []
+        # Keep reset evidence local to this group. Waiting for all resets while
+        # holding simulator slots would deadlock groups larger than capacity.
+        initial_states: set[str] | None = set() if isinstance(self._config, VectorEnvironmentConfig) else None
         if self._max_concurrent_rollouts == 1:
             for request_id in request_ids:
                 rollouts.append(
                     await self._rollout_sibling(
-                        sample, request_id, prompt_ids, policy_version, intervals, images
+                        sample, request_id, prompt_ids, policy_version, intervals, images, initial_states
                     )
                 )
         else:
@@ -339,7 +344,7 @@ class RolloutService:
             async def bounded_sibling(request_id: str) -> Rollout:
                 async with semaphore:
                     return await self._rollout_sibling(
-                        sample, request_id, prompt_ids, policy_version, intervals, images
+                        sample, request_id, prompt_ids, policy_version, intervals, images, initial_states
                     )
 
             tasks = [asyncio.create_task(bounded_sibling(request_id)) for request_id in request_ids]
@@ -354,7 +359,30 @@ class RolloutService:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
                 raise
-        if self._group_reward_fn is not None:
+        if initial_states is not None:
+            prompts = {r.turns[0].prompt_token_ids for r in rollouts if r.turns}
+            inconsistent = len(initial_states) > 1 or len(prompts) > 1
+            incomplete = any(
+                r.status not in (RolloutStatus.COMPLETED, RolloutStatus.TRUNCATED_MAX_TURNS)
+                or r.has_length_finish or r.environment_score is None or r.reward is None
+                for r in rollouts
+            )
+            if inconsistent or incomplete:
+                # Remove *all* rewards so even a length-filtered subset cannot
+                # enter GRPO. A rejected action or budget is model data, not a
+                # worker outage. For real outages preserve the first concrete
+                # cause instead of inventing an earlier failure on a peer.
+                failed = any(r.status is RolloutStatus.ERROR_INFRA for r in rollouts)
+                reason = "vector sibling reset mismatch" if inconsistent and not failed else None
+                rollouts = [
+                    dataclasses.replace(
+                        r, environment_score=None, reward=None,
+                        status=RolloutStatus.ERROR_INFRA if inconsistent or failed else r.status,
+                        infra_error=r.infra_error or reason,
+                    )
+                    for r in rollouts
+                ]
+        if self._group_reward_fn is not None and initial_states is None:
             # Preserve infrastructure slots but never rank partial responses
             # or replace a detector's fixed reward.
             indices = [
@@ -414,6 +442,7 @@ class RolloutService:
         policy_version: int,
         intervals: list[tuple[float, float]],
         images: tuple = (),
+        initial_states: set[str] | None = None,
     ) -> Rollout:
         # Both environment branches share one release path: every sibling
         # that actually started releases its session lease exactly once, on
@@ -445,7 +474,7 @@ class RolloutService:
         try:
             if self._environment_factory is not None:
                 rollout = await self._run_message_sibling(
-                    sample, request_id, prompt_ids, policy_version, generate, images
+                    sample, request_id, prompt_ids, policy_version, generate, images, initial_states
                 )
             else:
                 if images:
@@ -502,6 +531,7 @@ class RolloutService:
         policy_version: int,
         generate: Any,
         images: tuple = (),
+        initial_states: set[str] | None = None,
     ) -> Rollout:
         # The message branch is selected only for a validated
         # MessageEnvironmentConfig (see __init__), so the turn bound, context
@@ -510,7 +540,11 @@ class RolloutService:
         assert isinstance(config, MessageEnvironmentConfig)
         environment = self._environment_factory()
         bind = getattr(environment, "bind_session", None)
-        if bind is not None:
+        if initial_states is not None:
+            if not isinstance(environment, VectorActorMessageEnv):
+                raise TypeError("a vector recipe requires a VectorActorMessageEnv")
+            environment.bind_session(request_id, policy_version, timeout_seconds=config.timeout_seconds)
+        elif bind is not None:
             # Actor-backed environments pin the sibling root request id (the
             # remote session key) before init; inline envs have no hook and
             # are used exactly as before.
@@ -549,9 +583,17 @@ class RolloutService:
                 partial_rollout=config.partial_rollout,
                 turn_ledger=config.turn_ledger if request_id.startswith('g') else None,
             ),
-            prompt_token_ids=prompt_ids,
+            # Vector reset adds the first observation after the group prompt was rendered.
+            prompt_token_ids=None if initial_states is not None else prompt_ids,
             images=images,
+            max_prompt_tokens=self._max_prompt_tokens if initial_states is not None else None,
         )
+        if (
+            initial_states is not None
+            and isinstance(environment, VectorActorMessageEnv)
+            and environment.initial_state_digest is not None
+        ):
+            initial_states.add(environment.initial_state_digest)
 
         if self._block_metrics and isinstance(environment, LocalToolEnv):
             return dataclasses.replace(result, tool_events=tuple(environment.tool_events))

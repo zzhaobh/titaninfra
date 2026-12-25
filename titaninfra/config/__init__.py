@@ -84,6 +84,7 @@ from .rl import (
     StabilityConfig,
     SyncConfig,
     TISConfig,
+    VectorEnvironmentConfig,
     VLLMWeightConfig,
 )
 from .schedule import Schedule
@@ -192,6 +193,7 @@ __all__ = [
     "TrainConfig",
     "VLLMConfig",
     "VLLMWeightConfig",
+    "VectorEnvironmentConfig",
     "VisionGroupTrainingConfig",
     "VisionTrainingConfig",
     "WandbConfig",

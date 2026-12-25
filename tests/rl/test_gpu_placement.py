@@ -7,6 +7,7 @@ import pytest
 from pydantic import Field, TypeAdapter, ValidationError
 
 from titaninfra.config import ColocatedGPUConfig, DisjointGPUConfig
+from titaninfra.config.gpu import plan_device_partition, plan_role_device_ids
 
 _PLACEMENTS = (ColocatedGPUConfig, DisjointGPUConfig)
 _RESOURCE = TypeAdapter(Annotated[ColocatedGPUConfig | DisjointGPUConfig, Field(discriminator="placement")])
@@ -108,6 +109,57 @@ def test_disjoint_reserves_both_roles_without_sleep():
     assert tuned.allocated_gpu_count == 8
     assert [tuned.gpu_memory_for_replica(i) for i in range(6)] == [0.75] * 6
     assert _RESOURCE.validate_json(tuned.model_dump_json()) == tuned
+
+
+def test_environment_devices_are_a_dedicated_ordered_suffix():
+    ids = ["7", "0", "6", "1", "5", "2", "4", "3"]
+    config = DisjointGPUConfig(trainer_gpus=4, generator_gpus=2, environment_gpus=2, device_ids=ids)
+    assert config.allocated_gpu_count == 8
+    assert plan_device_partition(ids, config) == (ids[:4], ids[4:6], ids[6:])
+    assert config.model_dump(exclude_unset=True)["environment_gpus"] == 2
+    assert _RESOURCE.validate_json(config.model_dump_json()) == config
+    with pytest.raises(ValueError, match="plan_device_partition"):
+        plan_role_device_ids(ids, config)
+    with pytest.raises(ValueError, match="replica index"):
+        config.gpu_memory_for_replica(2)
+    with pytest.raises(ValidationError, match="exactly 7"):
+        config.model_copy(update={"environment_gpus": 1})
+    for invalid in (ids[:-1], [*ids, "8"], [*ids[:-1], ids[4]], [*ids[:-1], ids[1]]):
+        with pytest.raises(ValueError, match="unique device IDs"):
+            plan_device_partition(invalid, config)
+
+
+def test_partition_preserves_a_bound_uuid_mask_and_rejects_aliases():
+    config = DisjointGPUConfig(trainer_gpus=1, generator_gpus=1, environment_gpus=1)
+    uuids = [f"GPU-aaaaaaaa-0000-0000-0000-{i:012x}" for i in (5, 7, 4)]
+    assert plan_device_partition(uuids, config) == ([uuids[0]], [uuids[1]], [uuids[2]])
+    for ids in ([*uuids[:2], uuids[0].upper()], ["GPU-a", "GPU-b", "GPU-c"], ["3", "5", "03"], ["0", "1", True], "012"):
+        with pytest.raises(ValueError):
+            plan_device_partition(ids, config)
+
+
+@pytest.mark.parametrize("resources", [ColocatedGPUConfig(gpus=3, trainer_gpus=2), DisjointGPUConfig()])
+def test_ordinary_role_plans_keep_their_two_outputs(resources):
+    ids = list(map(str, range(resources.allocated_gpu_count)))
+    trainers, generators = plan_role_device_ids(ids, resources)
+    assert plan_device_partition(ids, resources) == (trainers, generators, [])
+    assert trainers == ids[: resources.trainer_gpus]
+    assert generators == (ids if resources.is_colocated else ids[resources.trainer_gpus :])
+
+
+def test_environment_count_is_strict_and_zero_retains_the_two_role_identity():
+    original = DisjointGPUConfig()
+    assert original.environment_gpus == 0
+    explicit = original.model_copy(update={"environment_gpus": 0})
+    for compact in (False, True):
+        assert explicit.model_dump_json(exclude_unset=compact) == original.model_dump_json(exclude_unset=compact)
+        assert "environment_gpus" not in explicit.model_dump(exclude_unset=compact)
+    for invalid in (None, True, False, -1, 1.0, "2"):
+        with pytest.raises(ValidationError, match="environment_gpus"):
+            original.model_copy(update={"environment_gpus": invalid})
+    for count in (0, 1):
+        with pytest.raises(ValidationError, match="environment_gpus"):
+            ColocatedGPUConfig(environment_gpus=count)
 
 
 @pytest.mark.parametrize("cls", _PLACEMENTS)

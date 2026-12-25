@@ -42,6 +42,8 @@ def validate_grain_decoder(
         )
     if train.grain_trim_alignment is not None:
         raise ValueError("train.grain_trim_alignment requires Mini Grain SFT. Omit it for this model.")
+    if train.vision_training is not None:
+        raise ValueError(f"train.vision_training has no Grain vision SFT adapter for model.name={model.name!r}.")
     if model.family == "kimi_k2_7" or train.torchtitan_overrides:
         if model.name != "kimi_k2_7/debugmodel" or not train.ascend_smoke:
             raise ValueError(
@@ -51,6 +53,11 @@ def validate_grain_decoder(
         raise ValueError(f"Grain does not support model.name={model.name!r}. Use train.data_loading='full_preload'.")
     elif model.attn_backend != "flex":
         raise ValueError("Grain requires model.attn_backend='flex' for this decoder.")
+    elif train.freeze_params:
+        raise ValueError(
+            "train.freeze_params requires a Grain vision encoder. "
+            f"model.name={model.name!r} has no such encoder. Omit train.freeze_params."
+        )
     elif model.cp == model.ep == 1 and not train.grain_phased and not model.is_moe_model():
         return "dense"
 

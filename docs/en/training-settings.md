@@ -165,10 +165,11 @@ monitoring, reads no files and leaves the saved plan intact.
 
 **Check group rates.** For a group audit, include the one-based `update_step` and a tuple
 of `optimizer_groups` in the same `RuntimeReceipt`. Each `OptimizerGroupReceipt` from the
-same module identifies `optimizer_type`, `optimizer_index` and `group_index`. Use the actual
-matched regex for `rule` or `None` for the base group. Compare `initial_lr` with the group
-peak, `lr` with the pre-step reading and `actual_step_lr` with the rate applied during the
-update. Supply `scheduler_lr` only from an independent reading for that group and update.
+same module identifies `optimizer_type`, `optimizer_index` and `group_index`. For layer
+overrides, set `rule` to the matched regex. Use `None` for the base group.
+Compare `initial_lr` with the group peak, `lr` with the pre-step reading and `actual_step_lr`
+with the rate applied during the update. Supply `scheduler_lr` only from an independent
+reading for that group and update.
 A ratio derived from `lr / initial_lr` cannot verify scheduling. Without independent evidence
 `step_lr` remains `pending`. On a known restore, compare the first update after the checkpoint.
 Muon applies matrix shape scaling separately.
@@ -178,7 +179,20 @@ For a separate PPO value head, use `role="value_head"` with `rule=None`.
 Its initial AdamW rate includes `rl.algorithm.critic.lr_multiplier`.
 For a zero-rate group in `full_preload`, use `role="freeze"` and the original
 `train.freeze_params` pattern. Streaming and RL exclude frozen parameters
-before building the optimizer. Do not infer ownership from a group index.
+before building the optimizer.
+
+For ordinary streaming vision SFT with `train.vision_training` configured,
+report each active AdamW vision group to `plan.explain` by the parameters it owns.
+Use `role="vision_backbone"` or `role="vision_connector"` with `rule=None`.
+An active group without an explicit `lr_multiplier` uses 1. Frozen parameters
+form no group. Never infer ownership from generated regexes, rates or group order.
+
+When two `train.optimizer.layer_lr_overrides` patterns match a parameter,
+the first one sets its multiplier. Keep the same declaration order on
+every rank and on restart. If you upgrade a run that has multiple rules,
+start a fresh launcher from the verified checkpoint with the original
+rule order. An older `TITANINFRA_RUN_IDENTITY` lacks the order check
+and will be rejected. Leave the saved manifest and checkpoint unchanged.
 
 ### Read an old manifest
 
@@ -416,6 +430,28 @@ Set `ResourceMonitorConfig` on `logging.diagnostics.resources`. It uses wall tim
 | `scrape_max_bytes` | `262144` | Bound each response to 1,024–1,048,576 bytes. |
 
 For Grain, set `BlockMetricsConfig` on `logging.diagnostics.block_metrics`. It starts with `enabled=False`, `loss=True` and `token_counts=True`. Enable at least one of those measurements. `accuracy` and `entropy` accept only `False`. RL uses the boolean `logging.rl.block_metrics`, off by default. For trace windows and paths see [ProfilingConfig](config.md#profilingconfig).
+
+### Diagnose slow RL checkpoint saves
+
+Keep `train.logging.enabled=True`. To time an existing save, set
+`train.logging.diagnostics.resources` to `ResourceMonitorConfig(enabled=True)`
+and leave `train.logging.checkpoint` unchanged. This starts resource
+sampling too. Neither vLLM scraping nor a GPU profiler is required.
+
+In the [attempt directory](#locate-an-experiment), open
+`resources/<host>/trainer-*.jsonl` and find `checkpoint_timing` events.
+Group them by `policy_version` and `step_serial`. A draw without an
+update can advance the cursor at the same policy version.
+
+| Field | How to read it |
+|---|---|
+| `phases.dcp_save.seconds` | Compare the slowest trainer with its peers. Rank times overlap. |
+| `phases.integrity_scan.seconds` | On rank 0, when full verification applies, inspect `integrity_readback.shards` for sizes, start offsets and elapsed times. `RLConfig.resources.checkpoint_hash_workers` controls reader concurrency. |
+| `phases.sidecar_commit.seconds` | Rank 0 publishes the recovery record. `integrity_reuse` indicates that an empty draw reused verified shards. |
+
+Use the driver's elapsed save time for the overall cost. A missing phase
+does not imply zero cost. Disabling monitoring removes the timing events
+while scheduled checkpoints and required integrity checks remain active.
 
 ## RL recording and comparison
 

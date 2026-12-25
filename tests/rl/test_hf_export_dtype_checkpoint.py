@@ -49,7 +49,9 @@ def test_export_dtype_checkpoint_save_refresh_and_resume(monkeypatch, tmp_path, 
     restarted = _initialize(
         _make_mini_service(monkeypatch, tmp_path, config=config, num_completed_steps=1, restored_resume=mirror)
     )
-    assert _run(restarted.service.resume_state()) == _empty_barrier_after(expected, config.algorithm)
+    updated = _empty_barrier_after(expected, config.algorithm)
+    assert _read_sidecar(fakes.ckpt_root, 1) == updated
+    assert _run(restarted.service.resume_state()) == {**updated, "consecutive_empty": 1}
 
 
 @pytest.mark.parametrize(

@@ -240,7 +240,8 @@ class TrainConfig(ConfigModel):
         exclude_if=lambda value: value is None,
         description=(
             "Per-stage backbone and connector controls for a model with declared vision parameters. "
-            "Grain message SFT defaults to training both groups. RL requires both groups frozen until "
+            "Ordinary training requires streaming message SFT with a supported vision adapter and AdamW. "
+            "SFT trains both groups by default. RL requires both groups frozen until "
             "weight publication is verified. A positive finite multiplier scales the scheduled AdamW LR. "
             "Omit this option to preserve the original optimizer and checkpoint layout."
         ),
@@ -881,6 +882,8 @@ class TrainConfig(ConfigModel):
         if self.vision_training is not None:
             if self.vision_training.backbone is None and self.vision_training.connector is None:
                 raise ValueError("vision_training requires a backbone or connector rule")
+            if not self.receives_rollouts and not self.uses_grain:
+                raise ValueError("Ordinary train.vision_training requires train.data_loading='streaming'.")
             if self.uses_grain and (self.freeze_params or self.optimizer.name != "AdamW"):
                 raise ValueError("Grain vision_training requires AdamW and cannot combine with freeze_params")
         if self.deterministic_training and self.seed is None:

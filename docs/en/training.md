@@ -519,11 +519,15 @@ which cannot form EP8 groups. Request a fixed size from
 `report.valid_node_counts` or submit the discrete choices to a scheduler
 that supports them. Check [Grain recovery](#grain-dcp) before resizing.
 
-With `full_preload`, check `rows_per_step` at every requested size.
+For `full_preload`, use `preflight` to compare `rows_per_step` across the
+requested sizes. Only Grain accepts `checkpoint=` in preflight. The token
+loader checks the saved cursor at [resume](#6-checkpoint-resume).
 For example, with one row per rank and pure data parallelism, 31 and
 32 eight-GPU nodes each pass separately. Automatic batching (`global_batch_size=-1`)
 would change the step from 248 to 256 rows, so the launcher rejects `31:32`.
-Use a fixed size or an explicit global batch compatible with both sizes.
+For a new run, fix the size or choose a global batch compatible with both
+sizes. For example, `global_batch_size=7936` gives 32 accumulation groups
+at DP 248 and 31 at DP 256.
 
 For RL, generate a [separate single-host plan](config.md#single-host-rl)
 and use the launcher's `--controller` option on one host. The controller
@@ -531,14 +535,33 @@ starts the trainer and generator workers itself.
 
 ## 6. Checkpoint resume
 
-For Grain, follow [Grain DCP](#grain-dcp). For the token loader,
-restart the same script with the same output directory to resume from the
-latest complete DCP under `dump_folder/checkpoints`. Keep the full model,
-optimizer, scheduler and data loader states. The token loader restores its
-cursor by replaying previous microbatches. Keep the source contents, order,
-tokenizer, stream weights, shuffle seed, batch sizes and parallel layout
-fixed. Replay can take longer late in a run. For a new stage, use the exported
+For Grain, follow [Grain DCP](#grain-dcp). For `full_preload`, restart the
+same script in the same output directory to load the latest complete DCP
+under `dump_folder/checkpoints`. Restore the model, optimizer, scheduler,
+`dataloader` and `train_state` together. For a new stage, use the exported
 weights and a fresh output directory.
+
+Keep source contents and order, tokenizer, stream weights, shuffle settings
+and seed, `seq_len`, model parallelism (TP, PP, CP, EP) and global packed rows
+per update fixed. The loader rebuilds packed rows and replays prior draws.
+Replay can take longer late in a run.
+
+Resize only at a completed optimizer step. The original rows per update must
+be divisible by `DP × local_batch_size × num_pp_microbatches` on the new mesh.
+The quotient gives the new gradient accumulation steps (GAS). If automatic
+batching would change the row count, set `global_batch_size` explicitly.
+Regenerate any launch plan after changing the recipe.
+
+- **Loader v2.** You can change DP and `local_batch_size` together. The loader
+  converts the consumed global rows to the new microbatch count.
+- **Loader v1.** Use the original `local_batch_size` even when changing DP.
+  The checkpoint omits the original local batch size and sequence length.
+  Verify both against the original recipe before resuming.
+
+After loading both states, the runtime checks the cursor against completed
+updates and cumulative input tokens, then adjusts the per-rank token count
+for the new DP degree. A mismatch stops recovery. Multi-node resizing still
+needs validation.
 
 ## 7. Export Hugging Face weights
 

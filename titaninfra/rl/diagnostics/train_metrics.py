@@ -161,17 +161,17 @@ def combine_microbatch_scalars(
             sums[key] = sums.get(key, 0.0) + number
         else:
             unknown.setdefault(key, []).append(number)
-    aggregated: dict[str, Any] = {}
-    nonfinite: set[str] = set(contaminated)
-    for key, total in sums.items():
-        aggregated[key] = None if key in contaminated else total
-    for key, peak in maxima.items():
-        aggregated[key] = None if key in contaminated else peak
-    for key, values in unknown.items():
-        aggregated[key] = None if key in contaminated else values
-        if key in contaminated:
-            nonfinite.add(key)
-    return aggregated, sorted(nonfinite), sorted(unknown)
+    # A rank that observed only NaN/Inf still reported the key. Dropping
+    # it here would make the cross-rank reducer report missing coverage.
+    contaminated.update(key for key, total in sums.items() if not math.isfinite(total))
+    aggregated: dict[str, Any] = {**sums, **maxima, **unknown}
+    per_microbatch = set(unknown)
+    nonfinite = sorted(contaminated)
+    for key in nonfinite:
+        aggregated[key] = None
+        if not key.endswith(("/max", *_SUM_SUFFIXES)):
+            per_microbatch.add(key)
+    return aggregated, nonfinite, sorted(per_microbatch)
 
 
 def combine_rank_metrics(rank_metrics: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
@@ -224,14 +224,18 @@ def combine_rank_metrics(rank_metrics: Iterable[Mapping[str, Any]]) -> dict[str,
             if len(observed) != len(records):
                 combined[key] = observed
                 continue
-            values = [None if value is None else coerce_scalar(value) for value in observed]
-            if any(value is None for value in values):
+            scalars = [coerce_scalar(value) for value in observed if value is not None]
+            finite = [value for value in scalars if value is not None]
+            if len(finite) != len(records):
                 combined[key] = None
                 nonfinite.add(key)
             elif key.endswith("/max"):
-                combined[key] = max(values)
+                combined[key] = max(finite)
             else:
-                combined[key] = sum(values)
+                total = sum(finite)
+                combined[key] = total if math.isfinite(total) else None
+                if combined[key] is None:
+                    nonfinite.add(key)
         else:
             combined[key] = observed
     combined[NONFINITE_KEYS_METRIC] = sorted(nonfinite)

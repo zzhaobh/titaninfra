@@ -30,11 +30,16 @@ For streaming, use an indexable source on a [supported layout](training.md#grain
 Grain can index local files or read a complete RecordV1 bundle. The tools below can
 also check Kimi-VL inputs independently of full-model training.
 
-**Resume with the same input path.** Streaming restores the committed Grain
-plan and cursor. Full preload reconstructs packed pools and replays draws.
-Keep sources, tokenizer and seeds fixed. With full preload, also keep the batch
-and mesh fixed. RL resumes from the committed task cursor. For older exports,
+**Resume with the same input path.** Keep sources, tokenizer and seeds fixed.
+Streaming restores the committed Grain plan and cursor. RL resumes from the
+committed task cursor. For older exports,
 [verify the archive before migration](training-settings.md#read-an-old-manifest).
+
+`full_preload` rebuilds packed rows and replays draws. Keep source order,
+stream weights, `seq_len`, global rows per update and model parallelism fixed.
+At a completed update, a v2 loader checkpoint lets you change the DP degree
+and `local_batch_size`. For v1, keep the original `local_batch_size`.
+Restore the [loader and training state together](training.md#6-checkpoint-resume).
 
 ## End-to-end flow
 

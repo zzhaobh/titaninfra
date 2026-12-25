@@ -387,7 +387,10 @@ def _records(groups, *, record_artifacts, include_prompts, record_cache=False):
             if rollout.environment_score is not None:
                 from dataclasses import asdict
 
-                base['environment_score'] = asdict(rollout.environment_score)
+                # Keep the original score schema for non-vector environments.
+                base["environment_score"] = {
+                    key: value for key, value in asdict(rollout.environment_score).items() if value is not None
+                }
             base["reward"] = reward
             base["reward_breakdown"] = reward_breakdown
             if not rollout.turns:

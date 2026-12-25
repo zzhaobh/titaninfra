@@ -335,7 +335,7 @@ def test_native_rl_without_legacy_rl_api() -> None:
         "ModelConfig", "TrainConfig", "StreamConfig", "RLConfig", "GRPOConfig", "PPOConfig",
         "AdamWConfig", "DistMuonConfig", "MuonAdamWConfig", "ConstantSchedulerConfig",
         "CosineSchedulerConfig", "LinearSchedulerConfig", "SqrtSchedulerConfig",
-        "PipelinedConfig", "MessageEnvironmentConfig", "ActorEnvironmentConfig",
+        "PipelinedConfig", "MessageEnvironmentConfig", "ActorEnvironmentConfig", "VectorEnvironmentConfig",
         "IFEnvironmentConfig", "RLGymConfig", "RLGymEnvironmentConfig",
         "CompositeRubricConfig", "GroupTermConfig", "RewardTermConfig",
         "LoggingConfig", "MetricsConfig", "PeriodicDiagnosticsConfig", "ProfilingConfig",
@@ -760,6 +760,9 @@ def _python_comment_findings(files: list[str]) -> list[str]:
         except (tokenize.TokenError, SyntaxError) as exc:
             findings.append(f"{relative}: cannot check Python documentation: {exc}")
             continue
+        # Always parse for syntax errors. CJK in strings may be written as Unicode escapes.
+        if not _CJK.search(text) and not re.search(r"\\[uUN]", text):
+            continue
         for token in tokens:
             if token.type == tokenize.COMMENT and _CJK.search(token.string):
                 findings.append(f"{relative}:{token.start[0]}: {token.string.strip()[:100]}")
@@ -881,6 +884,18 @@ def test_english_source_documentation_scope(tmp_path: Path) -> None:
         f"{source}:1: Field description contains CJK",
         f"{source}:2: Field description contains CJK",
     ]
+    for text, expected in (
+        ("# 中文", "# 中文"),
+        (r'"\u4e2d"', "documentation string contains CJK"),
+        (r'limit = Field(description="\U00004e2d")', "Field description contains CJK"),
+        (r'mode = pd.Field(description="\N{CJK UNIFIED IDEOGRAPH-4E2D}")', "Field description contains CJK"),
+    ):
+        source.write_text(text, encoding="utf-8")
+        assert _python_comment_findings([str(source)]) == [f"{source}:1: {expected}"]
+    for invalid in ("if :\n", "x = (\n"):
+        source.write_text(invalid, encoding="utf-8")
+        (finding,) = _python_comment_findings([str(source)])
+        assert finding.startswith(f"{source}: cannot check Python documentation:")
     for name in (".gitignore", ".gitattributes", ".dockerignore", "train.Dockerfile"):
         path = tmp_path / name
         path.write_text("# 中文\n", encoding="utf-8")

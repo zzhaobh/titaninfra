@@ -195,7 +195,7 @@ frozen sections for the algorithm (`GRPOConfig` with optional
 with a shared value head and token-level GAE),
 the environment (single-turn function, bounded N-turn message with optional
 `CompactionConfig` / `PartialRolloutConfig` on synchronous GRPO, RLGym, IF gym,
-or the opt-in CPU environment actor), the rubric (function or composed), the
+a CPU actor or a simulator adapter on a dedicated GPU), the rubric (function or composed), the
 optional decoupled `tis=TISConfig(...)` on GRPO/DAPO and critic-free PPO
 (with optional paired IcePop `mask_low` / `mask_high` bounds),
 schedule (`SyncConfig`, `PipelinedConfig` with age-0 DCP-save / age-1
@@ -208,6 +208,11 @@ and stability gates. `RLTrainer(config, hf_ckpt_path=...)`
 constructs side-effect free; `run()` executes the configured schedule and
 returns `RLResult` (`stage`, `ckpt_dir`, `steps`, `model_name`, `run_dir`,
 `manifest_path`, `final_policy_version`).
+
+For synchronous GRPO, set `RLConfig.environment` to a
+[`VectorEnvironmentConfig`](rl-settings.md#vectorenvironmentconfig) from `titaninfra.config`
+to batch simulator requests. Use `DisjointGPUConfig.environment_gpus` to reserve one
+device per actor. The `workers` field belongs to `ActorEnvironmentConfig` for CPU sessions.
 
 `EvaluationConfig.seed` defaults to `None` (unpaired sampling) or accepts a
 strict nonnegative integer. Setting it requires a non-null `generator.seed` and

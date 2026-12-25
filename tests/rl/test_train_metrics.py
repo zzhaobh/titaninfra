@@ -168,6 +168,46 @@ def test_combine_unknown_key_with_nonfinite_becomes_null_and_is_listed_in_both()
     assert per_microbatch == ["some/local_stat"]
 
 
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf")])
+def test_all_nonfinite_observations_remain_present_when_combining_ranks(bad):
+    from titaninfra.rl.diagnostics.metrics_projection import train_scalars
+
+    def rank(value):
+        row = {"loss/mean": value, "bit_wise/logprob_diff/max": value, "local": value}
+        values, nonfinite, local = combine_microbatch_scalars([[row, row]])
+        return {
+            **values,
+            NONFINITE_KEYS_METRIC: nonfinite,
+            PER_MICROBATCH_KEYS_METRIC: local,
+            PRENORMALIZED_KEYS_METRIC: sorted(values),
+        }
+
+    rejected, other = rank(bad), rank(0.25)
+    keys = ["bit_wise/logprob_diff/max", "local", "loss/mean"]
+    assert [rejected[key] for key in keys] == [None, None, None]
+    assert rejected[NONFINITE_KEYS_METRIC] == keys
+    assert rejected[PER_MICROBATCH_KEYS_METRIC] == ["local"]
+    merged = combine_rank_metrics([rejected, other])
+    assert merged["rank_local_keys"] == []
+    assert merged["loss/mean"] is None and merged["bit_wise/logprob_diff/max"] is None
+    assert merged["local"] == [None, [0.25, 0.25]]
+    assert train_scalars(merged) == {"train/missing_count": 0, "train/nonfinite_count": 2}
+    json.dumps(merged, allow_nan=False)
+    missing = combine_rank_metrics([{}, other])
+    assert missing["rank_local_keys"] == keys
+    assert train_scalars(missing) == {"train/missing_count": 2, "train/nonfinite_count": 0}
+
+
+def test_nonfinite_reduction_of_finite_shares_is_never_exported_as_infinity():
+    row = {"loss/mean": 1e308}
+    assert combine_microbatch_scalars([[row, row]]) == ({"loss/mean": None}, ["loss/mean"], [])
+    rank = {**row, PRENORMALIZED_KEYS_METRIC: ["loss/mean"]}
+    combined = combine_rank_metrics([rank, rank])
+    assert combined["loss/mean"] is None
+    assert combined[NONFINITE_KEYS_METRIC] == ["loss/mean"]
+    json.dumps(combined, allow_nan=False)
+
+
 def test_combine_empty_input():
     assert combine_microbatch_scalars([]) == ({}, [], [])
     assert combine_microbatch_scalars([[], []]) == ({}, [], [])

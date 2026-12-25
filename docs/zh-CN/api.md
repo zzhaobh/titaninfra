@@ -191,8 +191,8 @@ from titaninfra.rl import RLResult, RLTrainer
 Clip-Higher、critic-free `PPOConfig`，或带共享 value head 与 token
 级 GAE 的 actor-critic `PPOConfig(advantage_estimator="gae",
 critic=CriticConfig(...))`）、环境（单轮函数环境、同步 GRPO 下可选
-`CompactionConfig` / `PartialRolloutConfig` 的有界 N 轮消息环境、RLGym、IF gym
-或可选 CPU 环境 actor）、rubric（函数或组合）、
+`CompactionConfig` / `PartialRolloutConfig` 的有界 N 轮消息环境、RLGym、IF gym、
+CPU 环境 actor 或使用专用 GPU 的仿真器适配器）、rubric（函数或组合）、
 GRPO/DAPO 与 critic-free PPO 可选解耦 `tis=TISConfig(...)`（支持成对 IcePop
 `mask_low` / `mask_high` 双侧掩码）、
 调度（`SyncConfig`、带 age-0 DCP-save / age-1 lookahead 重叠的
@@ -203,6 +203,11 @@ vLLM 服务（`RLGeneratorConfig`）、权重传输
 （`nccl` 全量 BF16 或 `sparse_nccl` 分片本地 BF16 delta）与稳定性门等 section。`RLTrainer(config, hf_ckpt_path=...)` 构造时无副作用；
 `run()` 执行配置的调度并返回 `RLResult`（`stage`、`ckpt_dir`、`steps`、
 `model_name`、`run_dir`、`manifest_path`、`final_policy_version`）。
+
+在同步 GRPO 中，把从 `titaninfra.config` 导入的
+[`VectorEnvironmentConfig`](rl-settings.md#vectorenvironmentconfig) 传给 `RLConfig.environment`，
+即可将仿真请求组批。用 `DisjointGPUConfig.environment_gpus` 为每个 actor 分配一张专用卡。
+`workers` 只用于配置 `ActorEnvironmentConfig` 的 CPU 进程数。
 
 `EvaluationConfig.seed` 默认为 `None`（非配对采样），也可显式传入非负整数（严格类型）。
 此时须设置 `generator.seed`，各策略版本对同一提示、同组样本索引和轮次共享随机数。

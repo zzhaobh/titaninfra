@@ -12,6 +12,7 @@ Import all configuration types from `titaninfra.config`. Your IDE can show the a
 | Continued pretraining | [pretrain.py](inkling2_mini/pretrain.py) | Text streams, exact budgets and AdamW |
 | Text and image SFT | [sft.py](inkling2_mini/sft.py) | Complete conversations, cumulative budgets and frozen vision encoder |
 | Math GRPO | [grpo.py](inkling2_mini/grpo.py) | Policy, sampling, reward, colocated vLLM and diagnostics |
+| Vector GRPO template | [grpo.py](vector_environment/grpo.py) | [Position control](vector_environment/README.md), synchronous text actions and dedicated environment devices |
 
 ```python
 from recipes.inkling2_mini.sft import model, streams, train

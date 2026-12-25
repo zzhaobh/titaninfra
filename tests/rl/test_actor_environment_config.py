@@ -1,4 +1,4 @@
-"""Contracts for the explicit CPU environment-actor config arm.
+"""Contracts for CPU actors and GPU vector environment recipes.
 
 ``ActorEnvironmentConfig`` is the only environment arm that moves message
 sessions onto independently scheduled CPU actors. ``workers`` is a required
@@ -12,11 +12,32 @@ R3 composition opened in Task 5) are inherited unchanged through the root
 
 from __future__ import annotations
 
+import subprocess
+import sys
+from pathlib import Path
+from typing import TYPE_CHECKING
+
 import pytest
 from pydantic import ValidationError
 
 from examples.rl.kimi_tool_math import make_kimi_tool_math_config
-from titaninfra.config import ActorEnvironmentConfig, MessageEnvironmentConfig, RLConfig, RLGymConfig
+from titaninfra.config import (
+    ActorEnvironmentConfig,
+    AsyncConfig,
+    ColocatedGPUConfig,
+    CompositeRubricConfig,
+    DisjointGPUConfig,
+    GroupTermConfig,
+    GSPOConfig,
+    MessageEnvironmentConfig,
+    PipelinedConfig,
+    RLConfig,
+    RLGymConfig,
+    VectorEnvironmentConfig,
+)
+
+if TYPE_CHECKING:
+    from titaninfra.rl.environments.vector import VectorEnv
 
 _RECIPE_KWARGS = {"dump_folder": "/tmp/runs", "ckpt_subdir": "ckpt"}
 _FACTORY_PATH = "examples.rl.kimi_tool_math:make_environment"
@@ -218,3 +239,180 @@ def test_actor_environment_accepts_r3_expert_replay_on_the_sync_schedule():
     function_payload["generator"]["enable_prefix_caching"] = True
     config = RLConfig(**function_payload)
     assert config.algorithm.expert_replay.enabled is True
+
+
+def _vector_factory(device: str, capacity: int, /) -> VectorEnv:
+    raise AssertionError("Only the bound environment actor may initialize the simulator")
+
+
+def _keyword_capacity(device: str, *, capacity: int) -> VectorEnv:
+    raise AssertionError("The worker passes both arguments by position")
+
+
+async def _async_factory(device: str, capacity: int) -> VectorEnv:
+    raise AssertionError("The vector engine constructor is synchronous")
+
+
+def _vector_recipe() -> RLConfig:
+    base = make_kimi_tool_math_config(**_RECIPE_KWARGS)
+    return base.model_copy(
+        update={
+            "environment": VectorEnvironmentConfig(
+                factory=_vector_factory,
+                dataset="simulation.scenes:training",
+                dataset_kwargs={"seed": 4},
+                timeout_seconds=30,
+                max_turns=8,
+                max_context_tokens=1024,
+                num_envs_per_worker=128,
+            ),
+            "resources": base.resources.model_copy(update={"device_ids": None, "environment_gpus": 2}),
+        }
+    )
+
+
+def test_vector_recipe_keeps_subclass_fields_and_stores_only_the_factory_path():
+    import titaninfra.config
+
+    assert "VectorEnvironmentConfig" in titaninfra.config.__all__
+    recipe = _vector_recipe()
+    env = recipe.environment
+    assert type(env) is VectorEnvironmentConfig and isinstance(env, MessageEnvironmentConfig)
+    assert env.factory == f"{__name__}:_vector_factory"
+    assert env.require_session_score is True and env.batch_wait_seconds == 0.002
+    assert env.timeout_seconds == 30 and env.max_turns == 8
+    assert recipe.algorithm.expert_replay.enabled
+    assert recipe.resources.environment_gpus == 2
+    dumped = recipe.model_dump(mode="json")
+    assert dumped["environment"] == env.model_dump(mode="json")
+    assert dumped["environment"]["num_envs_per_worker"] == 128
+    assert "workers" not in dumped["environment"]
+    for restored in (
+        RLConfig.model_validate(recipe.model_dump()),
+        RLConfig.model_validate_json(recipe.model_dump_json()),
+        RLConfig.from_manifest(dumped),
+    ):
+        assert type(restored.environment) is VectorEnvironmentConfig
+        assert restored.model_dump(mode="json") == dumped
+    edited = recipe.model_copy(update={"environment": {"num_envs_per_worker": 1, "batch_wait_seconds": 0}})
+    assert edited.environment.batch_wait_seconds == 0.0
+    assert edited.environment.dataset_kwargs == {"seed": 4} and env.num_envs_per_worker == 128
+
+
+def test_vector_path_is_validated_in_a_fresh_cpu_process_without_the_sdk():
+    worker = """
+import sys
+from titaninfra.config import VectorEnvironmentConfig
+
+env = VectorEnvironmentConfig.model_validate_json(sys.stdin.read())
+assert env.factory == "uninstalled_simulator:build"
+assert "uninstalled_simulator" not in sys.modules
+assert "titaninfra.rl.environments.vector" not in sys.modules
+assert not {"vllm", "monarch", "torchtitan"} & sys.modules.keys()
+"""
+    env = VectorEnvironmentConfig(factory="uninstalled_simulator:build", num_envs_per_worker=1, max_context_tokens=512)
+    subprocess.run(
+        [sys.executable, "-c", worker],
+        cwd=Path(__file__).resolve().parents[2],
+        input=env.model_dump_json(),
+        text=True,
+        check=True,
+        timeout=60,
+    )
+
+
+def test_vector_factory_and_capacity_cannot_be_confused_with_scalar_actors():
+    fields = {"factory": _vector_factory, "max_context_tokens": 512}
+    with pytest.raises(ValidationError, match="num_envs_per_worker"):
+        VectorEnvironmentConfig(**fields)
+    env = VectorEnvironmentConfig(**fields, num_envs_per_worker=1)
+    for module in ("__main__", "__mp_main__"):
+        payload = env.model_dump_json().replace(env.factory, f"{module}:make_engine")
+        with pytest.raises(ValidationError, match="factory"):
+            VectorEnvironmentConfig.model_validate_json(payload)
+    for factory in (
+        _keyword_capacity,
+        _async_factory,
+        lambda device, capacity: None,
+        "not a trusted path",
+        "titaninfra.rl.rl_gym:make_environment",
+    ):
+        with pytest.raises(ValidationError, match="factory"):
+            env.model_copy(update={"factory": factory})
+    with pytest.raises(ValidationError, match="workers"):
+        env.model_copy(update={"workers": 1})
+    with pytest.raises(ValidationError, match="factory"):
+        MessageEnvironmentConfig(**fields)
+    for scalar in (MessageEnvironmentConfig, ActorEnvironmentConfig):
+        with pytest.raises(ValidationError, match="num_envs_per_worker"):
+            scalar.model_validate(env.model_dump())
+
+
+@pytest.mark.parametrize(
+    "key,invalid",
+    [
+        ("num_envs_per_worker", [False, True, -1, 0, 1.0, "1", None]),
+        ("batch_wait_seconds", [True, -0.01, "0", float("inf"), float("nan"), None]),
+        ("require_session_score", [False, 1, "true", None]),
+        ("max_turns", [0, 9, True]),
+        ("timeout_seconds", [0, -1, float("inf")]),
+        ("rollout_fn", ["simulation:rollout"]),
+        ("turn_ledger", ["/tmp/ledger"]),
+        ("compaction", [{"trigger_tokens": 256}]),
+        ("partial_rollout", [{"mixed_version_policy": "latest_only"}]),
+    ],
+)
+def test_vector_environment_bounds_and_session_contract(key, invalid):
+    env = VectorEnvironmentConfig(factory="simulation:build", num_envs_per_worker=2, max_context_tokens=512, max_turns=4)
+    for value in invalid:
+        with pytest.raises(ValidationError, match=key):
+            env.model_copy(update={key: value})
+
+
+def test_vector_environment_needs_dedicated_gpus_and_synchronous_text_grpo():
+    recipe = _vector_recipe()
+    original = recipe.model_dump(mode="json")
+    for key, value, message in (
+        ("resources", ColocatedGPUConfig(gpus=2), "DisjointGPUConfig"),
+        ("resources", DisjointGPUConfig(trainer_gpus=2, generator_gpus=2), "environment_gpus"),
+        ("schedule", AsyncConfig(), "SyncConfig"),
+        ("schedule", PipelinedConfig(), "SyncConfig"),
+        ("algorithm", GSPOConfig(group_size=8, num_prompts_per_step=2), "GRPOConfig"),
+        ("generator", {"image_inputs": True}, "image_inputs"),
+        ("environment", {"max_context_tokens": 767}, "max_context_tokens"),
+        ("environment", {"max_context_tokens": 1793}, "generator.max_model_len"),
+        ("environment", {"timeout_seconds": 121}, "generator.request_timeout_seconds"),
+    ):
+        with pytest.raises(ValidationError, match=message):
+            recipe.model_copy(update={key: value})
+    assert recipe.model_dump(mode="json") == original
+
+
+def test_vector_environment_rejects_other_reward_sources():
+    recipe = _vector_recipe()
+    group = CompositeRubricConfig(group=GroupTermConfig(fn="simulation:group", weight=1), normalize="weight_sum")
+    pair = dict(
+        dataset="simulation:dataset", factory="simulation:build", rubric="simulation:score", tool="search", dataset_seed=0
+    )
+    detector = dict(min_pattern_size=1, max_pattern_size=4, min_count=3, reward=-1.0)
+    for key, value, message in (
+        ("rubric", group, "FunctionRubricConfig"),
+        ("task_pair", pair, "task_pair"),
+        ("rollout", {"repetition_detection": detector}, "repetition_detection"),
+        ("algorithm", {"length_penalty": {}}, "length_penalty"),
+    ):
+        with pytest.raises(ValidationError, match=message):
+            recipe.model_copy(update={key: value})
+
+
+def test_scalar_environment_manifests_keep_their_paths_and_never_reserve_gpu_actors():
+    for config in (make_kimi_tool_math_config(**_RECIPE_KWARGS), make_actor_config(workers=2)):
+        saved = config.model_dump(mode="json")
+        assert "environment_gpus" not in saved["resources"]
+        assert "num_envs_per_worker" not in saved["environment"]
+        assert saved["environment"]["factory"] == _FACTORY_PATH
+        restored = RLConfig.from_manifest(saved)
+        assert type(restored.environment) is type(config.environment)
+        assert restored.model_dump(mode="json") == saved
+        with pytest.raises(ValidationError, match="environment_gpus"):
+            restored.model_copy(update={"resources": {"environment_gpus": 1, "device_ids": None}})

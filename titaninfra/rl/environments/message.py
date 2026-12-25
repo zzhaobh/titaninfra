@@ -80,6 +80,8 @@ class ToolCallError(Exception):
 @dataclass(frozen=True, slots=True)
 class EnvInit:
     messages: tuple[Message, ...]
+    # Private reset evidence. Render only messages, never the simulator state.
+    initial_state_digest: str | None = dataclasses.field(default=None, kw_only=True, repr=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "messages", tuple(self.messages))
@@ -318,6 +320,7 @@ async def run_message_rollout(
     policy_version: int,
     config: env_config.MessageRolloutConfig,
     prompt_token_ids: tuple[int, ...] | None = None,
+    max_prompt_tokens: int | None = None,
     images: tuple = (),
     summarize: Summarizer | None = None,
 ) -> Rollout:
@@ -330,6 +333,9 @@ async def run_message_rollout(
     Infrastructure, unknown and prompt-budget failures carry no reward.
     """
 
+    from titaninfra.rl.environments.actor import VectorActorMessageEnv
+
+    vector_session = isinstance(environment, VectorActorMessageEnv)
     ledger = None
     boundary = None
     previous = ()
@@ -402,6 +408,8 @@ async def run_message_rollout(
                 raise ValueError(
                     f"prompt_token_ids must contain integers, got {token_id!r}"
                 )
+        if not previous and max_prompt_tokens is not None and len(prompt_ids) > max_prompt_tokens:
+            return _terminal_rollout(sample, policy_version, RolloutStatus.FIRST_PROMPT_TOO_LONG, ())
         prefix_len: int | None = None
         bridge_action: BridgeAction | None = None
         turns: list[Turn] = []
@@ -608,14 +616,23 @@ async def run_message_rollout(
                 return dataclasses.replace(result, reward=_repetition_reward(config.repetition_detection))
             if not result.status.is_trainable:
                 return result
+            if vector_session and result.status not in (RolloutStatus.COMPLETED, RolloutStatus.TRUNCATED_MAX_TURNS):
+                # An unexecuted action (including a length finish) cannot
+                # validate against the simulator's count of physical steps.
+                return result
             hook = getattr(environment, 'score_session', None)
             receipt = await hook(request_id_prefix, policy_version) if hook else None
             if receipt is None and not config.require_session_score:
                 return result
-            if (not isinstance(receipt, SessionScore) or receipt.session_id != request_id_prefix
-                    or receipt.sample_id != sample.sample_id or receipt.policy_version != policy_version
-                    or receipt.turn_count != len(result.turns) or not receipt.state_digest
-                    or not math.isfinite(receipt.score)):
+            if (
+                not isinstance(receipt, SessionScore)
+                or receipt.session_id != request_id_prefix
+                or receipt.sample_id != sample.sample_id
+                or type(receipt.policy_version) is not int or receipt.policy_version != policy_version
+                or type(receipt.turn_count) is not int or receipt.turn_count != len(result.turns)
+                or not isinstance(receipt.state_digest, str) or not receipt.state_digest.strip()
+                or type(receipt.score) not in (int, float) or not math.isfinite(receipt.score)
+            ):
                 logger.error('invalid session score for %s', request_id_prefix)
                 return dataclasses.replace(
                     result, status=RolloutStatus.ERROR_INFRA, infra_error="invalid session score receipt",
@@ -663,6 +680,9 @@ async def run_message_rollout(
             ledger.exclude(request_id_prefix, reason)
         return _infra_failure(sample, policy_version, reason)
 
+    if vector_session and rollout.environment_score is None:
+        # Never fall back to a rubric for a rejected, unexecuted action.
+        return rollout
     if ledger and not rollout.status.is_trainable:
         ledger.exclude(request_id_prefix, rollout.status.value, rollout.status)
         return rollout

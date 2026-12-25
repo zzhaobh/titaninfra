@@ -234,7 +234,9 @@ of Newton–Schulz (NS) steps in `bf16` or `fp32`. For sharded 2D matrices,
 `muon_gather_mode=True` gathers the full matrix before NS. For 3D and 4D
 experts, NS operates on a batch of local matrices. Each expert's packed W13
 contributes two matrices, one for the gate projection and one for the up
-projection. Sharding only across experts keeps each matrix intact.
+projection. Sharding across experts keeps each matrix intact. With gathering
+enabled, the Muon constructor rejects a row or column split of any such matrix.
+BlockMuon (`muon_gather_mode=False`) and DistMuon retain their own layout rules.
 
 Open questions remain for per-shard versus full-matrix NS at very large scale,
 bf16 versus fp32 NS stability, and model-specific LR multipliers. Recipes should

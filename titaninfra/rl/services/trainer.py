@@ -619,10 +619,10 @@ def _candidate_sampling(config: RLConfig) -> _CandidateSampling | None:
 
 
 def _check_candidate_binding(expected: _CandidateSampling | None, state: Mapping[str, Any]) -> None:
-    if expected is None and _CANDIDATE_KEY not in state:
-        return
     if "consecutive_empty" in state:
         raise TrainerStateError("consecutive_empty is derived at restore and cannot be checkpointed")
+    if expected is None and _CANDIDATE_KEY not in state:
+        return
     saved = state.get(_CANDIDATE_KEY)
     if (
         expected is None or not isinstance(saved, dict) or saved != expected
@@ -3524,8 +3524,8 @@ class TrainerService:
             }
         _validate_joint_state_shape(payload)
         sampling = _candidate_sampling(self._config)
+        payload.pop("consecutive_empty", None)
         if sampling is not None:
-            payload.pop("consecutive_empty", None)
             payload.setdefault(_CANDIDATE_KEY, sampling)
             _check_candidate_binding(sampling, payload)
             payload[_CANDIDATE_KEY] = sampling
@@ -3888,18 +3888,15 @@ class TrainerService:
             if sampling is not None or type(serial) is not int or sidecar["step_serial"] <= serial:
                 raise TrainerStateError("publication missing from the committed checkpoint sidecar")
             _check_publication(mirrored, mirrored, step)
-        if sampling is not None or (
-            draft is None
-            and all(value is None for value in digests)
-            and isinstance(getattr(self._config, "schedule", None), SyncConfig)
-        ):
+        synchronous = isinstance(getattr(self._config, "schedule", None), SyncConfig)
+        if sampling is not None or (synchronous and draft is None and all(value is None for value in digests)):
             _check_plain_sync_cursor(self._config, sidecar, mirrored, physical_step=step)
             self._plain_sync_durable_state = _sync_cursor_snapshot(mirrored)
-            if sampling is not None:
-                # Only empty draws can advance the sidecar at this version.
-                # Derive the retry count from the loaded physical checkpoint,
-                # never from a counter supplied by a previous controller.
-                self._restored_consecutive_empty = sidecar["step_serial"] - mirrored["step_serial"]
+        if synchronous or sampling is not None:
+            # Only empty draws can advance this validated sidecar past the
+            # physical save. Earlier gaps ended at a successful update.
+            gap = sidecar["step_serial"] - mirrored["step_serial"]
+            self._restored_consecutive_empty = gap if gap or sampling is not None else None
         return sidecar
 
     async def resume_state(self) -> dict[str, Any]:
@@ -3909,8 +3906,8 @@ class TrainerService:
         if _CANDIDATE_KEY in state:
             state[_CANDIDATE_KEY] = dict(state[_CANDIDATE_KEY])
             state["totals"] = dict(state["totals"])
-            if self._restored_consecutive_empty is not None:
-                state["consecutive_empty"] = self._restored_consecutive_empty
+        if self._restored_consecutive_empty is not None:
+            state["consecutive_empty"] = self._restored_consecutive_empty
         if _LENGTH_PENALTY_KEY in state:
             state[_LENGTH_PENALTY_KEY] = dict(state[_LENGTH_PENALTY_KEY])
         if _RENDERER_EFFORT_KEY in state:

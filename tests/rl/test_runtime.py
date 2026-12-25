@@ -2272,6 +2272,17 @@ def test_startup_cache_release_cannot_run_before_resume_version_validation():
     assert all(actor.start.calls == [] for actor in seams.generator_actors)
 
 
+@pytest.mark.parametrize("gap,error", [(True, ValueError), (13, ValueError), (9, RuntimeError)])
+def test_invalid_empty_resume_precedes_pool_start_and_publication(gap, error):
+    state = dict(_RESUME_STATE_N3, step_serial=12, consecutive_empty=gap)
+    config, seams = _startup_cache_release_case(True, state)
+    with pytest.raises(error, match="consecutive_empty"):
+        _make_runtime(config, seams)
+    assert seams.trainer_actor.publish_weights.calls == []
+    assert seams.trainer_actor.release_unused_memory.calls == []
+    assert all(actor.start.calls == [] for actor in seams.generator_actors)
+
+
 def test_resume_replays_weights_without_training_and_passes_initial_state():
     config = _make_config()
     evidence = _verification(3, restore=True)

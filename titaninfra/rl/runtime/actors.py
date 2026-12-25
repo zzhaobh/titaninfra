@@ -34,7 +34,7 @@ The actor surfaces mirror the landed services exactly:
   ``finish_update``.
 * ``EnvironmentActor`` follows
   ``titaninfra.rl.services.environment.EnvironmentSessionService``
-  (``start_session`` / ``step_session`` / ``close_session`` /
+  (``device_binding`` / ``start_session`` / ``step_session`` / ``score_session`` / ``close_session`` /
   ``close_all_sessions`` / ``close``). Environment failures cross the
   boundary as ``EnvRemoteError`` values, never as raised remote exception
   types; ``close`` is idempotent and delegates to the ``close_all_sessions``
@@ -95,7 +95,7 @@ from typing import Any
 
 from monarch.actor import Actor, concurrent_endpoint
 
-from titaninfra.rl.environments.actor import EnvRemoteError
+from titaninfra.rl.environments.actor import EnvRemoteError, _retain_vector_cleanup
 from titaninfra.rl.errors import RolloutPolicyError, RolloutPolicyFailure
 from titaninfra.rl.types import Completion
 
@@ -198,9 +198,10 @@ class _EnvironmentClient:
     next worker in round-robin order, and every later ``start_session``,
     ``step_session`` and ``close_session`` of that session goes to the same
     worker. The check-and-assign section of ``start_session`` runs with no
-    intervening ``await``, so concurrent duplicate starts of one id both land
-    on the leased worker and the remote duplicate-start error is preserved
-    instead of being rerouted. Unknown steps fail locally with the exact
+    intervening ``await``. Duplicate CPU starts reach the same remote service.
+    Vector starts reject a second lease locally. Only the current lease
+    can step, score or close a session, including after a request ID is reused.
+    Unknown steps fail locally with the exact
     ``value_error`` envelope the remote service returns for an unknown session,
     and unknown closes are a local no-op — neither crosses the actor boundary.
 
@@ -208,7 +209,9 @@ class _EnvironmentClient:
     propagates unchanged, the session stays pinned, and no other worker is
     ever assigned in its place. ``close_session`` pops the lease before the
     remote close, so a step racing the close already sees the local unknown
-    answer, and the adapter's at-most-once close stays at-most-once.
+    answer. A cancelled or detached vector start is drained independently:
+    its first close might reach the worker before session registration, so
+    the original worker also receives a lease-guarded close after the RPC.
     """
 
     def __init__(self, actor: Any, workers: int) -> None:
@@ -217,39 +220,84 @@ class _EnvironmentClient:
         self._ranks = tuple(
             actor.flatten("rank").slice(rank=rank) for rank in range(workers)
         )
-        self._session_workers: dict[str, int] = {}
+        self._session_workers: dict[str, tuple[int, str | None]] = {}
         self._next_index = 0
 
-    def _worker_for_start(self, session_id: str) -> int:
-        if session_id in self._session_workers:
-            return self._session_workers[session_id]
-        index = self._next_index
-        self._next_index = (index + 1) % len(self._ranks)
-        self._session_workers[session_id] = index
-        return index
+    @staticmethod
+    def _unknown(session_id: str) -> EnvRemoteError:
+        return EnvRemoteError("value_error", "ValueError", f"unknown environment session {session_id!r}")
 
-    async def start_session(self, session_id: str, env_input: Any) -> Any:
-        index = self._worker_for_start(session_id)
-        return await self._ranks[index].start_session.call_one(session_id, env_input)
-
-    async def step_session(self, session_id: str, assistant_message: Any) -> Any:
-        index = self._session_workers.get(session_id)
-        if index is None:
-            # Byte-identical to the remote service's unknown-session answer:
-            # the lease registry is the only routing truth, and a session
-            # without a lease was never started (or was already closed).
-            return EnvRemoteError(
-                kind="value_error",
-                type_name="ValueError",
-                message=f"unknown environment session {session_id!r}",
-            )
-        return await self._ranks[index].step_session.call_one(session_id, assistant_message)
-
-    async def close_session(self, session_id: str) -> Any:
-        index = self._session_workers.pop(session_id, None)
-        if index is None:
+    def _worker(self, session_id: str, lease_id: str | None) -> Any:
+        pinned = self._session_workers.get(session_id)
+        if pinned is None or pinned[1] != lease_id:
             return None
-        return await self._ranks[index].close_session.call_one(session_id)
+        return self._ranks[pinned[0]]
+
+    async def start_session(
+        self, session_id: str, env_input: Any, policy_version: int | None = None, lease_id: str | None = None
+    ) -> Any:
+        if (policy_version is None) != (lease_id is None):
+            return EnvRemoteError("value_error", "ValueError", "vector start requires a policy and lease")
+        pinned = self._session_workers.get(session_id)
+        if pinned is None:
+            pinned = (self._next_index, lease_id)
+            self._next_index = (self._next_index + 1) % len(self._ranks)
+            self._session_workers[session_id] = pinned
+        elif lease_id is not None or pinned[1] is not None:
+            return EnvRemoteError("value_error", "ValueError", "duplicate vector session")
+        worker = self._ranks[pinned[0]]
+        if lease_id is None:
+            return await worker.start_session.call_one(session_id, env_input)
+
+        async def start_and_reconcile() -> Any:
+            try:
+                return await worker.start_session.call_one(session_id, env_input, policy_version, lease_id)
+            finally:
+                # Close may have arrived before registration. Never consult the
+                # current pin for routing this compensation: it may be a new job.
+                if self._worker(session_id, lease_id) is not worker:
+                    result = await worker.close_session.call_one(session_id, lease_id)
+                    if isinstance(result, EnvRemoteError):
+                        logging.getLogger(__name__).warning("Late vector start close rejected")
+
+        starting = asyncio.create_task(start_and_reconcile())
+        try:
+            reply = await asyncio.shield(starting)
+        except asyncio.CancelledError:
+            # A queued reset might only unblock on close. Dispatch it now and
+            # keep the shielded RPC alive for the second, post-registration close.
+            _retain_vector_cleanup(starting)
+            if self._worker(session_id, lease_id) is worker:
+                _retain_vector_cleanup(asyncio.create_task(self.close_session(session_id, lease_id)))
+            raise
+        return reply if self._worker(session_id, lease_id) is worker else self._unknown(session_id)
+
+    async def step_session(
+        self, session_id: str, assistant_message: Any, lease_id: str | None = None, turn: int | None = None
+    ) -> Any:
+        worker = self._worker(session_id, lease_id)
+        if worker is None or (turn is None) != (lease_id is None):
+            return self._unknown(session_id)
+        if lease_id is None:
+            return await worker.step_session.call_one(session_id, assistant_message)
+        reply = await worker.step_session.call_one(session_id, assistant_message, lease_id, turn)
+        return reply if self._worker(session_id, lease_id) is worker else self._unknown(session_id)
+
+    async def score_session(self, session_id: str, policy_version: int, lease_id: str, turn: int) -> Any:
+        worker = self._worker(session_id, lease_id)
+        if worker is None or not lease_id:
+            return self._unknown(session_id)
+        reply = await worker.score_session.call_one(session_id, policy_version, lease_id, turn)
+        return reply if self._worker(session_id, lease_id) is worker else self._unknown(session_id)
+
+    async def close_session(self, session_id: str, lease_id: str | None = None) -> Any:
+        worker = self._worker(session_id, lease_id)
+        if worker is None:
+            return None
+        del self._session_workers[session_id]
+        if lease_id is None:
+            return await worker.close_session.call_one(session_id)
+        return await worker.close_session.call_one(session_id, lease_id)
 
 
 class VLLMServerProcessError(RuntimeError):
@@ -442,7 +490,10 @@ class VLLMServerProcess:
         leadership cannot be proven, only the direct child is torn down —
         never the group, which may still be shared with the caller.
         """
-        env = {**os.environ, **self._env}
+        # Joint publication reads these worker settings directly, even when
+        # the default HTTP path has no checksum middleware or explicit env.
+        env = {key: value for key, value in os.environ.items() if not key.startswith("TITANINFRA_FULL_CHECKSUM_")}
+        env.update(self._env)
         if self._spawn_factory is not None:
             process = await self._spawn_factory(self._command, env=env, start_new_session=True)
         else:
@@ -1114,25 +1165,51 @@ class EnvironmentActor(Actor):
     """
 
     def __init__(self, service: Any) -> None:
+        self._device_binding = None
         if _is_service_factory(service, live_method="start_session"):
-            service = service.build()
+            factory = service
+            service = factory.build()
+            self._device_binding = getattr(factory, "device_binding", None)
+            if self._device_binding is not None and self._worker_output is not None:
+                self._worker_output.state["environment_binding"] = self._device_binding
+                self._worker_output.persist()
         self._service = service
         self._closed = False
 
     @concurrent_endpoint
     @_worker_call
-    async def start_session(self, session_id: str, env_input: Any) -> Any:
-        return await self._service.start_session(session_id, env_input)
+    async def device_binding(self) -> dict[str, Any] | None:
+        return self._device_binding
 
     @concurrent_endpoint
     @_worker_call
-    async def step_session(self, session_id: str, assistant_message: Any) -> Any:
-        return await self._service.step_session(session_id, assistant_message)
+    async def start_session(
+        self, session_id: str, env_input: Any, policy_version: int | None = None, lease_id: str | None = None
+    ) -> Any:
+        if policy_version is None and lease_id is None:
+            return await self._service.start_session(session_id, env_input)
+        return await self._service.start_session(session_id, env_input, policy_version, lease_id)
 
     @concurrent_endpoint
     @_worker_call
-    async def close_session(self, session_id: str) -> Any:
-        return await self._service.close_session(session_id)
+    async def step_session(
+        self, session_id: str, assistant_message: Any, lease_id: str | None = None, turn: int | None = None
+    ) -> Any:
+        if lease_id is None and turn is None:
+            return await self._service.step_session(session_id, assistant_message)
+        return await self._service.step_session(session_id, assistant_message, lease_id, turn)
+
+    @concurrent_endpoint
+    @_worker_call
+    async def score_session(self, session_id: str, policy_version: int, lease_id: str, turn: int) -> Any:
+        return await self._service.score_session(session_id, policy_version, lease_id, turn)
+
+    @concurrent_endpoint
+    @_worker_call
+    async def close_session(self, session_id: str, lease_id: str | None = None) -> Any:
+        if lease_id is None:
+            return await self._service.close_session(session_id)
+        return await self._service.close_session(session_id, lease_id)
 
     @concurrent_endpoint
     @_worker_call

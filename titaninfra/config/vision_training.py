@@ -1,5 +1,7 @@
 """Stage-local vision controls kept independent of the training model registry."""
 
+from typing import Literal
+
 from pydantic import ConfigDict, Field, model_validator
 
 from titaninfra.config._base import ConfigModel
@@ -39,3 +41,21 @@ class VisionTrainingConfig(ConfigModel):
     connector: VisionGroupTrainingConfig | None = Field(
         default=None, description="Controls the model-declared vision merger or independent projector."
     )
+
+    def lr_multiplier_for(self, group: Literal["backbone", "connector"], *, frozen_by_default: bool) -> float | None:
+        """Return the active group's multiplier, or None when it has no optimizer state."""
+        if group == "backbone":
+            option = self.backbone
+        elif group == "connector":
+            option = self.connector
+        else:
+            raise ValueError(f"Unknown vision group {group!r}")
+        if option is None:
+            return None if frozen_by_default else 1.0
+        if option.freeze is True:
+            return None
+        if option.freeze is None and frozen_by_default:
+            if option.lr_multiplier is not None:
+                raise ValueError(f"{group} LR multiplier requires an active group or explicit freeze")
+            return None
+        return option.lr_multiplier if option.lr_multiplier is not None else 1.0
