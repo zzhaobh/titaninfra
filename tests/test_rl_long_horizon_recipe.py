@@ -14,6 +14,10 @@ def test_recipe(tmp_path):
     assert isinstance(cfg.schedule, SyncConfig) and isinstance(cfg.algorithm, GRPOConfig)
     assert cfg.algorithm.num_loss_chunks == 8 and cfg.algorithm.tis is None
     assert not cfg.algorithm.expert_replay.enabled and cfg.generator.enable_prefix_caching
+    assert cfg.environment.compaction is not None
+    assert cfg.environment.compaction.trigger_tokens == 320
+    assert cfg.environment.compaction.max_compactions == 2
+    assert cfg.environment.history_policy is None
     assert cfg.train.keep_latest_k == 3 and cfg.train.ckpt_interval == 1
     assert cfg.environment.max_turns == 4 and cfg.evaluation.seed == 0
     train = list(dataset())
@@ -21,6 +25,27 @@ def test_recipe(tmp_path):
     assert len(held) == cfg.evaluation.sample_count
     assert {s.sample_id for s in train}.isdisjoint(s.sample_id for s in held)
     assert all(s.messages != t.messages for s in train for t in held)
+
+
+def test_recipe_history_policy_roundtrips_and_enables_r3_without_compaction(tmp_path):
+    from examples.rl.kimi_long_horizon_agent import make_kimi_long_horizon_agent_config
+    from titaninfra.config import MessageEnvironmentConfig
+    from titaninfra.data.schema import HistoryAction, HistoryPolicy
+
+    policy = HistoryPolicy(per_type={"thinking": HistoryAction(action="drop")}, keep_last_n=1)
+    config = make_kimi_long_horizon_agent_config(
+        dump_folder=str(tmp_path), ckpt_subdir="checkpoints", history_policy=policy,
+    )
+    restored = type(config).model_validate_json(config.model_dump_json())
+
+    assert isinstance(config.environment, MessageEnvironmentConfig)
+    assert config.environment.history_policy == policy
+    assert config.environment.compaction is None
+    assert config.algorithm.expert_replay.enabled
+    assert not config.algorithm.expert_replay.record_artifacts
+    assert restored.environment.history_policy == policy
+    assert restored.environment.compaction is None
+    assert restored.algorithm.expert_replay.enabled
 
 
 def test_chain_compacts():

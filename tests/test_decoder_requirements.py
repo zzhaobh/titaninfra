@@ -17,7 +17,7 @@ from titaninfra.planning.shapes import inspect_shapes
         ("qwen3/debugmodel_moe", 64, None, None),
         ("qwen3/30B-A3B_titaninfra", 128, None, None),
         ("qwen3_5/35B-A3B", 256, None, None),
-        ("kimi_k2_7/Kimi-VL-A3B", 64, None, None),
+        ("kimi_k2_7/Kimi-VL-A3B", 64, None, "kimi_vl"),
         ("inkling2_loop/Mini", 128, "loop", "loop"),
     ],
 )

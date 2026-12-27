@@ -449,6 +449,32 @@ def _build_optimizer_config(
     )
     _optimizers = list(param_groups) + [_catch_all] if param_groups else [_catch_all]
     dist_muon = None
+    if (
+        optimizer.name == "DistMuon"
+        and optimizer.dist_muon_compile_ns is not None
+        and getattr(model_config, "name", None) == "kimi_k2_7/Kimi-VL-A3B"
+    ):
+        from titaninfra.config._dist_muon import resolve_dist_muon_ctas, validate_kimi_vl_dist_muon
+        from titaninfra.optimizers.kimi_vl_dist_muon_container import KimiVLDistMuonContainer
+
+        if (
+            stage != "rl" or streams or param_groups or tuple(train_config.freeze_params or ()) != ("vision_encoder",)
+        ):
+            raise ValueError("Kimi-VL DistMuon requires text-only GRPO with frozen vision")
+        # RL preflight resolves automatic DP sharding from the trainer allocation.
+        # The optimizer checks the resolved rank mesh again before allocating state.
+        shard = 2 if model_config.dp_shard == -1 else model_config.dp_shard
+        validate_kimi_vl_dist_muon(train_config, model_config, shard)
+        return KimiVLDistMuonContainer.Config(
+            adamw=_catch_all,
+            layer_lr_overrides=optimizer.layer_lr_overrides,
+            muon_lr=optimizer.muon_lr,
+            muon_weight_decay=optimizer.muon_weight_decay,
+            muon_momentum=optimizer.muon_momentum,
+            muon_nesterov=optimizer.muon_nesterov,
+            muon_ns_steps=optimizer.muon_ns_steps,
+            max_nccl_ctas_for_comms=resolve_dist_muon_ctas(train_config, model_config),
+        )
     if optimizer.name == "DistMuon" and optimizer.dist_muon_compile_ns is not None:
         rl_policy = stage == "rl" and train_config.receives_rollouts and not streams
         grain_sft = (

@@ -103,7 +103,6 @@ train = TrainConfig(
     steps=2,
     seq_len=8192,
     local_batch_size=1,
-    global_batch_size=prompts * algorithm.group_size,
     freeze_params=["vision_tower", "vision_encoder", "projector"],
     optimizer=MuonAdamWConfig(
         state_dtype="fp32",
@@ -162,7 +161,7 @@ resources = ColocatedGPUConfig(
     startup_timeout_seconds=1800.0,
     rollout_workers=prompts,
     max_concurrent_rollout_groups=prompts,
-    max_concurrent_rollouts=train.global_batch_size,
+    max_concurrent_rollouts=prompts * algorithm.group_size,
 )
 
 generator = RLGeneratorConfig(

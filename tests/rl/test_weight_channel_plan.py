@@ -1,5 +1,6 @@
 """Dense transfer agreement tests without a live process group."""
 
+import asyncio
 import hashlib
 import json
 from dataclasses import replace
@@ -235,7 +236,6 @@ def test_channel_plan_worker_readback(monkeypatch):
 
 
 def test_channel_plan_colocation_keeps_stable_identity_without_requiring_exclusive_devices():
-    import asyncio
     from unittest.mock import AsyncMock
 
     from titaninfra.rl.weights.channel_plan import ChannelPlan, read_channel_workers
@@ -259,3 +259,51 @@ def test_channel_plan_colocation_keeps_stable_identity_without_requiring_exclusi
     before = asyncio.run(read_channel_workers(plans, clients, disjoint=False))
     live = asyncio.run(read_channel_workers(plans, clients, disjoint=False, previous=before))
     assert [(row["pid"], row["gpu_uuid"]) for row in live] == [(200, "GPU-shared"), (201, "GPU-shared")]
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_channel_worker_inventory_reads_overlap_and_drain(failed):
+    from titaninfra.rl.weights.channel_plan import ChannelPlan, read_channel_workers
+
+    async def exercise():
+        started = [asyncio.Event(), asyncio.Event()]
+        release = asyncio.Event()
+        error = RuntimeError("inventory unavailable")
+
+        async def read(index):
+            started[index].set()
+            if index == 0:
+                await release.wait()
+            elif failed:
+                raise error
+            return [{
+                "host": "gpu-host", "device": f"cuda:{index}", "gpu_uuid": f"GPU-{index}", "pid": 200 + index,
+                "dp_index": 0, "model_world_size": 1, "rank": 0,
+                "channel_rank": None, "rank_offset": None, "world_size": None,
+            }]
+
+        async def first():
+            return await read(0)
+
+        async def second():
+            return await read(1)
+
+        plans = [ChannelPlan(f"http://replica-{i}", 29500 + i, 1, (0,)) for i in range(2)]
+        clients = [SimpleNamespace(weight_channel=first), SimpleNamespace(weight_channel=second)]
+        inventory = asyncio.create_task(read_channel_workers(plans, clients, disjoint=True))
+        try:
+            await asyncio.wait_for(asyncio.gather(*(event.wait() for event in started)), timeout=2)
+            assert not inventory.done()
+            release.set()
+            if failed:
+                with pytest.raises(RuntimeError, match="replica 1") as caught:
+                    await inventory
+                assert caught.value.__cause__ is error
+            else:
+                assert [row["gpu_uuid"] for row in await inventory] == ["GPU-0", "GPU-1"]
+        finally:
+            if not inventory.done():
+                inventory.cancel()
+                await asyncio.gather(inventory, return_exceptions=True)
+
+    asyncio.run(exercise())

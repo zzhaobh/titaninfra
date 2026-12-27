@@ -211,7 +211,6 @@ def make_kimi_math_config(
         ),
         max_grad_norm=1.0,
         local_batch_size=1,
-        global_batch_size=_GROUP_SIZE * _NUM_PROMPTS_PER_STEP,
         seq_len=8192,
         steps=2,
         dump_folder=dump_folder,

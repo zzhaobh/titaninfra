@@ -62,6 +62,7 @@ from uuid import uuid4
 from titaninfra.config import ExpertReplayConfig, VLLMConfig
 from titaninfra.rl.expert_replay import decode_routed_experts
 from titaninfra.rl.repetition import valid_finish
+from titaninfra.rl.spec_decode import SpecDecodeMetrics
 from titaninfra.rl.types import Completion
 
 from .errors import (
@@ -103,6 +104,23 @@ def _derive_request_seed(seed: int, request_id: str) -> int:
 
 def _accepted_request_id_echoes(request_id: str) -> tuple[str, str]:
     return (request_id, f"{_REQUEST_ID_ECHO_PREFIX}{request_id}")
+
+
+def _spec_decode_metrics(request_id: str, metrics: object) -> SpecDecodeMetrics | None:
+    """Read the optional n=1 summary only after validating the response identity."""
+    if metrics is None:
+        return None
+    if not isinstance(metrics, Mapping):
+        raise VLLMResponseError(f"request {request_id!r}: expected a metrics object")
+    summary = metrics.get("speculative_decoding")
+    if summary is None:
+        return None
+    try:
+        if not isinstance(summary, Mapping):
+            raise ValueError("expected an object")
+        return SpecDecodeMetrics.from_payload(summary)
+    except ValueError as exc:
+        raise VLLMResponseError(f"request {request_id!r}: invalid metrics.speculative_decoding: {exc}") from exc
 
 
 def _normalized_placeholders(placeholders: Any) -> Any:
@@ -187,6 +205,7 @@ class VLLMGenerateClient:
         expert_replay: ExpertReplayConfig | None = None,
         *,
         request_namespace: str | None = None,
+        generate_transport: Transport | None = None,
     ):
         if config.inkling2_r3_cache_isolation and (expert_replay is None or not expert_replay.enabled):
             raise ValueError("generator.inkling2_r3_cache_isolation requires expert replay")
@@ -194,14 +213,14 @@ class VLLMGenerateClient:
         if request_namespace is not None and (not isinstance(request_namespace, str) or not request_namespace.strip()):
             raise ValueError("request_namespace must be a nonempty string when set")
         self._request_namespace = request_namespace
-        self._transport = (
-            transport
-            if transport is not None
-            else UrllibTransport(config.base_url, config.request_timeout_seconds)
-        )
+        # Injected test transports handle both endpoints. Keep aborts off
+        # the replica's generation pool so long reads cannot block them.
+        self._transport = transport if transport is not None else generate_transport
+        if self._transport is None:
+            self._transport = UrllibTransport(config.base_url, config.request_timeout_seconds)
         self._abort_transport = (
             self._transport
-            if transport is not None or config.request_timeout_seconds is not None
+            if transport is not None or (generate_transport is None and config.request_timeout_seconds is not None)
             else UrllibTransport(config.base_url, config.abort_timeout_seconds)
         )
         self._detokenize = detokenize
@@ -357,6 +376,7 @@ class VLLMGenerateClient:
             cache_salt=payload.get("cache_salt") if cache_salt is not None else None,
             cached_tokens=cached_tokens,
             sampling_seed=payload["sampling_params"].get("seed"),
+            spec_decode_metrics=_spec_decode_metrics(request_id, body.get("metrics")),
         )
 
         if images and completion.policy_version == 0 and _TRAINING_IMAGE_REQUEST.fullmatch(request_id):

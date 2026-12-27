@@ -321,6 +321,37 @@ def test_latest_only_retains_stale_context_and_trains_current_tokens(explicit_sp
             rollout_to_training_sample(rollout, 2.0, partial_rollout=PartialRolloutConfig(mixed_version_policy=mode))
 
 
+def test_latest_only_age_zero_to_one_multiturn_masks_old_query():
+    """An age-0 first turn remains context while the age-1 turn alone trains."""
+    from dataclasses import replace
+
+    from titaninfra.config import PartialRolloutConfig
+    turn0 = replace(
+        _rollout().turns[0],
+        completion=_completion(policy_version=0),
+    )
+    turn1 = _extend_turn(policy_version=1)
+    rollout = _rollout(turns=(turn0, turn1), policy_version=1)
+
+    sample = rollout_to_training_sample(
+        rollout,
+        1.5,
+        group_index=4,
+        rollout_index=9,
+        partial_rollout=PartialRolloutConfig(mixed_version_policy="latest_only"),
+    )
+
+    assert type(sample) is TrainingSample
+    assert sample.token_ids.tolist() == list(range(10, 18))
+    # The age-0 completion is historical context. The intervening user delta
+    # is also masked. Only the age-1 completion's query positions are trained.
+    assert sample.loss_mask.tolist() == [False, False, False, False, False, False, True, True]
+    np.testing.assert_allclose(sample.logprobs, [0.0] * 6 + [-0.4, -0.5])
+    np.testing.assert_allclose(sample.advantage, [0.0] * 6 + [1.5, 1.5])
+    assert sample.min_policy_version == sample.max_policy_version == 1
+    assert sample.rollout_id == RolloutTurnID(group_id=4, rollout_id=9, turn_id=0)
+
+
 def test_multi_turn_extend_rollout_builds_one_continuous_sample():
     """Replaces the old blanket multi-turn rejection: a valid EXTEND chain is
     accepted and flattens into a single continuous TrainingSample."""
@@ -533,6 +564,195 @@ def test_multi_turn_extend_chain_with_artifacts_on_every_turn_stitches_one_sampl
     np.testing.assert_array_equal(sample.routed_experts, expected)
     assert sample.routed_experts.flags.c_contiguous
     assert not sample.routed_experts.flags.writeable
+
+
+def test_r3_extend_response_origins_keep_request_ids_and_sample_relative_label_ranges():
+    from titaninfra.rl.expert_replay.sample import ExpertReplayTrainingSample, ResponseOriginRange
+    from titaninfra.rl.training import rollout_to_training_documents
+
+    turn0_payload = np.zeros((3, 27, 6), dtype=np.uint8)
+    turn1_payload = np.ones((7, 27, 6), dtype=np.uint8)
+    turn0 = Turn(
+        completion=_completion(
+            request_id="request-turn-0", routed_experts=_artifact(turn0_payload)
+        ),
+        prompt_token_ids=(10, 11),
+    )
+    turn1 = _extend_turn(
+        request_id="request-turn-1", routed_experts=_artifact(turn1_payload)
+    )
+
+    (sample,) = rollout_to_training_documents(
+        _rollout(turns=(turn0, turn1)),
+        1.0,
+        group_index=0,
+        rollout_index=0,
+        record_response_origins=True,
+    )
+
+    assert isinstance(sample, ExpertReplayTrainingSample)
+    assert sample.response_origins == (
+        ResponseOriginRange("request-turn-0", 1, 3, 0, 0, 3),
+        ResponseOriginRange("request-turn-1", 5, 7, 1, 0, 3),
+    )
+    assert sample.response_origin is None  # Legacy single-range field is ambiguous for multi-turn.
+    assert sample.loss_mask.tolist() == [False, False, True, True, False, False, True, True]
+
+
+def test_rendered_query_rewrite_packs_only_the_actions_sampled_in_each_segment():
+    import asyncio
+    from dataclasses import replace
+
+    from tests.rl.test_message_env import TrackingEnv, _make_renderer, _run, _sample, _ScriptedGenerateIds
+    from titaninfra.config import MessageRolloutConfig
+    from titaninfra.data.schema import HistoryAction, HistoryPolicy
+    from titaninfra.rl.environments import EnvStep
+    from titaninfra.rl.training import rollout_to_training_documents
+
+    renderer, tokenizer = _make_renderer()
+    policy = HistoryPolicy(per_type={"text": HistoryAction(action="drop")})
+    steps = iter((
+        EnvStep(({"role": "user", "content": "Calculate 5+7."},), user_query=True),
+        EnvStep(done=True),
+    ))
+    generate = _ScriptedGenerateIds(tokenizer, [("4", "stop"), ("12", "stop")])
+
+    async def with_routes(request_id, prompt):
+        answer = await generate(request_id, prompt)
+        rows = len(prompt) + len(answer.token_ids) - 1
+        routes = _artifact(np.full((rows, 27, 6), len(generate.calls), dtype=np.uint8))
+        return replace(answer, routed_experts=routes)
+
+    rollout = asyncio.run(_run(
+        _sample(), environment=TrackingEnv(on_step=lambda _: next(steps)), renderer=renderer,
+        generate_ids_fn=with_routes, config=MessageRolloutConfig(history_policy=policy),
+    ))
+    documents = rollout_to_training_documents(
+        rollout, 1.0, group_index=0, rollout_index=0, record_response_origins=True,
+    )
+    assert len(documents) == len(rollout.turns) == 2
+    for index, (document, turn) in enumerate(zip(documents, rollout.turns, strict=True)):
+        assert document.rollout_id.turn_id == index
+        assert document.response_origins[0].segment_index == index
+        assert document.response_origins[0].request_id == turn.completion.request_id
+        assert not document.loss_mask[:len(turn.prompt_token_ids)].any()
+        assert tuple(document.token_ids[document.loss_mask]) == turn.completion.token_ids
+        np.testing.assert_allclose(document.logprobs[document.loss_mask], turn.completion.behavior_logprobs)
+
+
+def test_r3_history_rewrite_segments_keep_response_origins_and_mask_rewritten_history():
+    import torch
+
+    from tests.rl.test_loss_observer import _FakeInnerLoss
+    from titaninfra.config import ExpertReplayConfig, GRPOConfig, RolloutParityConfig
+    from titaninfra.data.schema import HistoryPolicy
+    from titaninfra.rl.agent.trajectory import HistoryRewriteProof
+    from titaninfra.rl.diagnostics.loss_observer import LogprobULPObserver
+    from titaninfra.rl.expert_replay.sample import ExpertReplayTrainingSample, ResponseOriginRange
+    from titaninfra.rl.services.trainer import _build_training_sample_group, _default_batcher_factory
+    from titaninfra.rl.types import BridgeAction, RolloutGroup
+
+    parent_completion = _completion(
+        request_id="request-parent",
+        routed_experts=_artifact(np.zeros((2, 27, 6), dtype=np.uint8)),
+    )
+    parent = Turn(completion=parent_completion, prompt_token_ids=(10,), query_start=0)
+    child_prompt = (20, 10, 11, 12)
+    proof = HistoryRewriteProof.create(
+        before_tokens=parent.prompt_token_ids + parent.completion.token_ids,
+        after_tokens=child_prompt,
+        policy=HistoryPolicy(keep_last_n=1),
+    )
+    child = Turn(
+        completion=_completion(
+            request_id="request-child",
+            routed_experts=_artifact(np.ones((5, 27, 6), dtype=np.uint8)),
+        ),
+        prompt_token_ids=child_prompt,
+        prompt_prefix_len=0,
+        bridge_action=BridgeAction.FULL_RENDER,
+        history_rewrite=proof,
+        query_start=1,
+    )
+    rollout = _rollout(turns=(parent, child))
+
+    replay = ExpertReplayConfig(enabled=True)
+    algorithm = GRPOConfig(
+        group_size=2,
+        num_prompts_per_step=1,
+        clip_epsilon=0.2,
+        kl_coef=0.0,
+        normalize_advantage=True,
+        advantage_epsilon=1e-6,
+        expert_replay=replay,
+        loss_reduction="token_mean",
+    )
+    group = RolloutGroup("g0", rollout.sample_id, (rollout,), advantages=(1.0,))
+    converted = _build_training_sample_group(group, algorithm, 0, record_response_origins=True)
+    first, rewritten = converted.training_samples
+
+    assert isinstance(first, ExpertReplayTrainingSample)
+    assert isinstance(rewritten, ExpertReplayTrainingSample)
+    assert first.response_origins == (
+        ResponseOriginRange("request-parent", 0, 2, 0, 0, 3),
+    )
+    assert rewritten.response_origins == (
+        ResponseOriginRange("request-child", 3, 5, 1, 1, 3),
+    )
+    assert rewritten.token_ids.tolist() == [20, 10, 11, 12, 12, 13]
+    assert rewritten.loss_mask.tolist() == [False, False, False, False, True, True]
+    np.testing.assert_allclose(rewritten.logprobs, [0, 0, 0, 0, -0.2, -0.3])
+
+    batcher = _default_batcher_factory(
+        expert_replay=replay,
+        rdma_min_tensor_bytes=None,
+        hf_assets_path=None,
+        pad_id=0,
+        num_tokens_per_microbatch_per_dp_rank=16,
+        max_context_length=16,
+        num_prompts_per_train_step=1,
+        dp_degree=1,
+        temperature=1.0,
+    )
+    batch, trainable = batcher.add_training_samples(training_sample_group=converted)
+    assert trainable and batch.global_loss_token_counts.tolist() == [4]
+    leaves = [[row[0] for row in rows] for rows in batch.microbatch_groups]
+    observer = LogprobULPObserver(
+        _FakeInnerLoss(global_vocab_size=32),
+        parity=RolloutParityConfig(mode="native", max_mean_abs_diff=4.0, max_exceed_fraction=1.0),
+    )
+    observer.reset(microbatch_groups=leaves)
+    for rows in leaves:
+        for leaf in rows:
+            for span in leaf.response_spans:
+                route_id = 0 if span.request_id == "request-parent" else 1
+                routes = leaf.model_kwargs["routed_experts"].tensor[span.start:span.stop]
+                assert torch.all(routes == route_id)
+            logits = torch.zeros((leaf.labels.numel(), 32))
+            # Match ordinary action scores exactly enough for the reporting tolerance.
+            for index in leaf.loss_mask.nonzero().flatten().tolist():
+                logprob = leaf.generator_logprobs[index]
+                logits[index, leaf.labels[index]] = (31 / torch.expm1(-logprob)).log()
+            # Inject a single mismatch into the last token owned by the rewritten request.
+            for span in leaf.response_spans:
+                if span.request_id == "request-child":
+                    logits[span.stop - 1].zero_()
+            observer(
+                logits,
+                leaf.labels,
+                generator_logprobs=leaf.generator_logprobs,
+                loss_mask=leaf.loss_mask,
+                advantages=leaf.advantages,
+                temperature=leaf.temperature,
+            )
+
+    report = observer.drain()
+    assert report["count"] == 4
+    origin = report["parity"]["first_above_tolerance"]
+    assert (origin["request_id"], origin["turn_index"], origin["segment_index"], origin["token_offset"]) == (
+        "request-child", 1, 1, 1,
+    )
+    assert origin["behavior_version"] == 3
 
 
 def test_multi_turn_extend_chain_three_turn_artifacts_cover_every_position_once():

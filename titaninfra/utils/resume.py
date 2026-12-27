@@ -1,4 +1,4 @@
-"""Unified checkpoint setup and resume helpers for Pretrain and SFT.
+"""Unified checkpoint setup and resume helpers for Pretrain, SFT and RL.
 
 When the checkpoint folder exists, TorchTitan loads its latest DCP state;
 otherwise initial_load_path supplies HF or DCP weights. This module resolves
@@ -9,6 +9,7 @@ import logging
 import os
 import shutil
 from dataclasses import dataclass
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -17,14 +18,14 @@ logger = logging.getLogger(__name__)
 class CheckpointSetup:
     """Immutable checkpoint setup returned by resolve_checkpoint_config.
 
-    Fields are ckpt_subdir, dump_folder, initial_load_path, and
-    initial_load_in_hf (whether initial weights use safetensors).
+    load_step selects a specific DCP step for an explicit RL resume.
     """
 
     ckpt_subdir: str
     dump_folder: str
     initial_load_path: str | None
     initial_load_in_hf: bool
+    load_step: int = -1
 
     @classmethod
     def for_output(cls, *, ckpt_subdir: str, dump_folder: str, task_name: str | None) -> "CheckpointSetup":
@@ -51,24 +52,34 @@ def resolve_checkpoint_config(
 ) -> CheckpointSetup:
     """Resolve checkpoint setup and return an immutable CheckpointSetup.
 
-    resume_from may name a step directory or its parent. Validation raises
-    ValueError for missing checkpoints and FileNotFoundError for missing HF
-    assets. stage controls initialization logging only.
+    resume_from may name a step directory or its parent. In RL, a canonical
+    step directory pins the DCP load step. Validation raises ValueError for
+    missing checkpoints and FileNotFoundError for missing HF assets.
     """
     output = CheckpointSetup.for_output(ckpt_subdir=ckpt_subdir, dump_folder=dump_folder, task_name=task_name)
     effective_ckpt_subdir = output.ckpt_subdir
     effective_dump_folder = output.dump_folder
 
+    load_step = -1
+    if resume_from and stage == "rl":
+        explicit_step = prepare_explicit_rl_resume(
+            Path(resume_from), Path(effective_dump_folder) / effective_ckpt_subdir, save_weights=save_weights
+        )
+        if explicit_step is not None:
+            load_step = explicit_step
+
     # Handle resume or fresh initialization.
     if resume_from and not save_weights:
         effective_ckpt_subdir = read_only_checkpoint_root(resume_from)
-        _validate_has_checkpoints(effective_ckpt_subdir)
+        if load_step == -1:
+            _validate_has_checkpoints(effective_ckpt_subdir)
     elif resume_from:
-        _handle_resume(
-            resume_from=resume_from,
-            ckpt_subdir=effective_ckpt_subdir,
-            dump_folder=effective_dump_folder,
-        )
+        if load_step == -1:
+            _handle_resume(
+                resume_from=resume_from,
+                ckpt_subdir=effective_ckpt_subdir,
+                dump_folder=effective_dump_folder,
+            )
     else:
         _handle_no_resume(
             ckpt_subdir=effective_ckpt_subdir,
@@ -159,7 +170,40 @@ def resolve_checkpoint_config(
         dump_folder=effective_dump_folder,
         initial_load_path=initial_load_path,
         initial_load_in_hf=initial_load_in_hf,
+        load_step=load_step,
     )
+
+
+def prepare_explicit_rl_resume(request: Path, target: Path, *, save_weights: bool) -> int | None:
+    """Check an explicit ordinary RL checkpoint and stage a private writable fork."""
+    from tempfile import TemporaryDirectory
+
+    from titaninfra.rl.checkpoint_integrity import _publish_copy, bound_resume_location, latest_checkpoint_step
+
+    source, step = bound_resume_location(request)
+    if step is None:
+        return None
+    if not (request / ".metadata").is_file():
+        raise ValueError(f"explicit RL checkpoint {request} is missing DCP metadata")
+    if not save_weights:
+        return step
+    if source.resolve() == target.resolve():
+        if latest_checkpoint_step(source) != step:
+            raise ValueError(f"resuming {request} with a newer checkpoint requires a fresh checkpoint root")
+        return step
+    if target.resolve().is_relative_to(request.resolve()):
+        raise ValueError(f"resume destination {target} is inside the requested checkpoint {request}")
+    if latest_checkpoint_step(target) is not None:
+        raise ValueError(f"resume destination {target} already contains a checkpoint history")
+
+    new_root = not target.exists()
+    parent = target.parent if new_root else target
+    parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=parent, prefix=".resume-") as scratch:
+        stage = Path(scratch) / "history" / request.name
+        shutil.copytree(request, stage)
+        _publish_copy(stage, target, new_root=new_root)
+    return step
 
 
 # Internal helpers.

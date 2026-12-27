@@ -10,7 +10,9 @@ This document is the complete public specification for the current Message IR,
 native encoding path, and RecordV1 integration. Exact signatures are also listed in
 the [API reference](api.md#message-format-conversion-apis).
 
-**Kimi-VL-A3B (16B MoE).** For plain-text conversations set `data_type="messages"`, `family="kimi_vl"`, `sft_mask_mode="manual"` and `pack_strategy="full_sample"`. Use binary message weights for `full_preload` training. Keep complete turns and disable segment truncation. Avoid `hard_truncate` and `sentence_boundary` for messages. An oversized untruncated `no_pack` trajectory fails. Grain can check the data independently. See [Kimi-VL training and parallelism](kimi-vl-5d.md) for model execution.
+**Kimi-VL-A3B (16B MoE).** For plain-text conversations set `data_type="messages"`, `family="kimi_vl"`, `sft_mask_mode="manual"` and `pack_strategy="full_sample"`. Use binary message weights for `full_preload` training. See [Kimi-VL training and parallelism](kimi-vl-5d.md) for model execution.
+
+For SFT, Grain and `full_preload` check the entire encoded conversation before packing. With either `full_sample` or `no_pack`, up to `seq_len + 1` tokens fit because the final token is a target only. Both loaders skip longer conversations in full. Message streams reject `hard_truncate` and `sentence_boundary`.
 
 ## 1. Scope and design principles
 
@@ -61,8 +63,9 @@ SFTSample(
 `titaninfra.data.schema.LossConfig` is a `msgspec.Struct` stored with a sample.
 For supervision rules across a stream, import `MessageMaskConfig` from `titaninfra.config`.
 
-`history_policy` is intentionally configured on **`StreamConfig`**, not stored
-on each sample. This keeps the on-disk sample reusable with different recipes.
+Set `history_policy` on `StreamConfig` for SFT and on
+`MessageEnvironmentConfig` for RL. This keeps the on-disk sample reusable
+across recipes.
 
 ### `Message`
 
@@ -492,8 +495,8 @@ silently treated as learnable content.
 
 The Assembler merges compatible adjacent text segments before tokenization to
 preserve BPE boundaries, then emits aligned IDs, labels, positions, and optional
-weights. Segment truncation fails loudly unless the caller explicitly enables
-segment-aligned truncation.
+weights. Direct callers can set `max_length` to end at a segment boundary.
+The SFT loaders check the full conversation before packing.
 
 ### RL prompt and document boundaries
 
@@ -533,11 +536,24 @@ remain distinct: only Kimi has real vLLM 0.33 stop-retention evidence; DeepSeek 
 
 `EXTEND` requires a sampled stop and an exact prompt-plus-completion prefix.
 Keep original sampled IDs and behavior logprobs; mask environment additions.
-Opt-in message compaction removes oldest complete interactions within a token
-budget. `HistoryWindow` freezes the interaction range selected by `HistoryPolicy`. RL checks summary capabilities. A `CompactionEvent` records the replacement range and retained suffix.
-`FULL_RENDER` starts a new trajectory `Segment` with a separate training
-document and `cache_salt` for KV isolation. Documents share the sibling's
-advantage. Compaction requires synchronous GRPO without R3, TIS or MTP.
+
+Choose one history mechanism per message environment.
+
+- With `history_policy`, mark tool observations and correction prompts
+  `user_query=False` so they preserve the current query boundary. RL can
+  use the last real query when `keep_last_n` is omitted. Only a new query
+  can trigger a policy rewrite. A changed prefix requires a
+  `HistoryRewriteProof` matching the sampled parent, child prompt and policy.
+  Re-rendering the observation as a continuation must reproduce the parent.
+- With `compaction`, the token budget removes oldest complete interactions.
+  `HistoryWindow` fixes the selected range. A `CompactionEvent` records the
+  replacement and retained suffix. Compaction changes `cache_salt` for KV
+  isolation and requires synchronous GRPO without R3, TIS or MTP.
+
+Each verified `FULL_RENDER` starts a separate training document. All
+documents from one response share its advantage. The SQLite turn ledger
+retains the query boundary, pending rewrite proof and pending tool
+correction when resuming a committed turn.
 `weight_version_spans` trace sampled tokens; mixed versions default to rejection.
 Audit counts do not authorize training on interrupted async rollouts.
 
@@ -545,7 +561,7 @@ Audit counts do not authorize training on interrupted async rollouts.
 
 - Kimi-VL renders a nonempty `HistorySummaryBlock(style="system_prefix")` as a separate zero-loss system turn before the first user. SFT and RL share `require_normalized_history` after normalization and require both the summary block and its family-specific style.
 - Set `policy=PolicyCompactionConfig(enabled=True)` inside `MessageEnvironmentConfig.compaction` to summarize replaced interactions and prior memory with the current policy (128 tokens by default, enforced as a hard per-request `max_tokens` cap). Generation is opt-in. A nonempty plain-text summary stopped at the cap (`finish_reason="length"`) trains all capped content tokens; `stop` excludes the EOS token. Only `train_summary_tokens=True` projects the sampled summary and its behavior logprobs into a separate auxiliary document with the episode’s GRPO advantage. The summary in subsequent prompts always has zero loss. Version or weight-span mismatches always fail loudly; empty or over-cap policy summaries follow `on_invalid_summary` (`"drop_oldest"` by default prunes oldest interactions or carries forward prior memory without training a new summary, while `"fail"` raises).
-- Set `turn_ledger` to a run-scoped shared SQLite path. On resume, `TurnLedger` checks checkpoint identity and reuses completed results. Continuing from a committed boundary requires the environment’s `resume_turn`; unsupported continuations are excluded. Interrupted `in_flight` turns are excluded as infrastructure errors to avoid repeating tool side effects.
+- Set `turn_ledger` to a run-scoped shared SQLite path. Disable expert replay for this mode. The ledger cannot persist routed experts. On resume, `TurnLedger` checks checkpoint identity and reuses completed results. Continuing from a committed boundary requires the environment’s `resume_turn`; unsupported continuations are excluded. Interrupted `in_flight` turns are excluded as infrastructure errors to avoid repeating tool side effects.
 - `TrajectoryTree` appends within a branch (`CLEAN`), branches from a parent segment (`FORK`), or replaces a suffix of the parent’s last response within an explicit `max_realign_tokens` budget (`REALIGN`). Training documents supervise shared prefixes once by default and preserve independent draws with identical IDs.
 - Single-turn Kimi-VL message GRPO requires `generator.image_inputs=True` (default `False`), `max_turns=1`, `cp=1` and expert replay off. Before text encoding, RL converts user `ImageBlock` inputs to RGB PNGs with SHA-256 digests and grid placeholders. vLLM expands one placeholder per image using `content_parts`. `KimiImageBatcher` checks the processor grid against expanded positions for training with frozen vision encoder and projector. This adapter is separate from native SFT encoder image support.
 
@@ -593,8 +609,7 @@ zero-loss samples:
 - unsupported blocks are warned and pruned according to capability rules;
 - if pruning removes all assistant content, `EmptyAssistantError` is raised;
 - invalid tool ID pairing fails;
-- overlong segments fail unless segment-aligned truncation is explicitly enabled;
-- a first segment exceeding `max_length` raises `TruncatedToEmptyError`.
+- When calling `tokenize_sample` directly, a `max_length` inside a segment raises `ValueError` by default. For SFT, passing `truncate_at_last_segment=True` keeps only complete segments and raises `TruncatedToEmptyError` if the first segment cannot fit. This argument belongs to the direct API. Omit it from `StreamConfig`.
 
 Do not bypass these checks by rendering a string outside the native pipeline.
 

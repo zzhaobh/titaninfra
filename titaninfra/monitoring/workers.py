@@ -6,6 +6,7 @@ import os
 import socket
 import traceback
 
+from titaninfra.monitoring.compiler import CompilerReceipt
 from titaninfra.monitoring.lifecycle import RunIdentity, _validate_claimed_path
 
 
@@ -51,6 +52,7 @@ class WorkerLoggingOutput:
                       "role": role, "rank": rank, "pid": os.getpid(), "host": socket.gethostname(),
                       "replica_index": replica_index, "status": "starting", "config_digest": identity.config_digest,
                       "console_coverage": "worker Python logging; native vLLM/EngineCore fds not captured"}
+        self._compiler_receipt = CompilerReceipt(self.state)
         self.handler = None
         try:
             # Keep ownership, failures, placement and checkpoint receipts in
@@ -200,6 +202,7 @@ class WorkerLoggingOutput:
             self.checkpoint_evidence.deactivate()
         if self.closed:
             return
+        self._compiler_receipt.finish()
         first_error = None
         if self.monitor is not None:
             try:

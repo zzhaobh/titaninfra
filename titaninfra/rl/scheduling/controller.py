@@ -57,16 +57,19 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, is_dataclass, replace
 from enum import Enum
 from typing import Any
 
-from titaninfra.config import GRPOConfig, PPOConfig, ScheduleMode
+from titaninfra.config import GRPOConfig, PPOConfig, ScheduleMode, StreamTrainingConfig
 from titaninfra.rl.algorithms import advantages_for_groups
 from titaninfra.rl.diagnostics.rollouts import summarize_rollout_groups
 from titaninfra.rl.errors import RolloutPolicyError
 from titaninfra.rl.lineage import validate_stream_cursor
+from titaninfra.rl.scheduling.adaptive_dispatch import AdaptiveDispatch, DispatchCost
+from titaninfra.rl.scheduling.early_dispatch import EarlyDispatch
 from titaninfra.rl.types import (
     Completion,
     RolloutGroup,
@@ -214,6 +217,20 @@ def _describe(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
+@contextmanager
+def _preserve_step_failure(failure: BaseException | str | None, operation: str) -> Iterator[None]:
+    """Keep cleanup failures visible without replacing the step's failure."""
+    try:
+        yield
+    except Exception as cleanup_error:
+        if failure is None:
+            raise
+        note = f"{operation} also failed: {_describe(cleanup_error)}"
+        if isinstance(failure, BaseException):
+            failure.add_note(note)
+        logger.exception("%s", note)
+
+
 def _is_gae_arm(algorithm: Any) -> bool:
     """Whether the algorithm is the actor-critic (gae) PPO arm."""
     return (
@@ -307,7 +324,7 @@ def _attach_rollout_evidence(
     every other field — version, counts, rewards, verification, probe —
     untouched.
     """
-    metrics = summarize_rollout_groups(groups)
+    metrics = summarize_rollout_groups(groups, accepted_trajectories=result.accepted)
     metrics["excluded_by_reason"] = excluded_by_reason
     if length_metrics:
         metrics["length_penalty"] = length_metrics
@@ -425,6 +442,8 @@ class SyncController:
         initial_state: Mapping[str, Any] | None = None,
         max_concurrent_rollout_groups: int = 1,
         schedule: ScheduleMode = ScheduleMode.STATIC_DISJOINT,
+        stream_training: StreamTrainingConfig | None = None,
+        publication_check: Callable[[int, int, Any, Any, Any], None] | None = None,
     ) -> None:
         if initial_state is not None and not isinstance(initial_state, Mapping):
             raise TypeError("initial_state must be a mapping")
@@ -464,7 +483,11 @@ class SyncController:
         self._trainer_service = trainer_service
         self._generator_service = generator_service
         self._algorithm = algorithm
+        self._stream_training = stream_training
+        self._publication_check = publication_check
         self._version = _initial_int(state, "policy_version")
+        self._dispatch_cost: DispatchCost | None = None
+        self._early_dispatch = self._new_early_dispatch()
         self._data_cursor = _initial_int(state, "data_cursor")
         self._step_serial = _initial_int(state, "step_serial")
         self._diagnostic_serial = 0
@@ -483,6 +506,34 @@ class SyncController:
         # committing batch's durable barrier.
         self._committing_batch_serial: int | None = None
 
+    def _new_early_dispatch(self) -> EarlyDispatch | None:
+        config = self._stream_training
+        if config is None or config.dispatch == "serial":
+            return None
+        if config.dispatch == "adaptive":
+            return AdaptiveDispatch(
+                self._trainer_service, self._version, config.groups_per_batch, config.ready_window,
+                target=self._algorithm.num_prompts_per_step, cost=self._dispatch_cost,
+            )
+        return EarlyDispatch(self._trainer_service, self._version, config.groups_per_batch, config.ready_window)
+
+    async def _abort_early_dispatch(self) -> None:
+        dispatch = self._early_dispatch
+        if dispatch is None or dispatch.task is None:
+            self._early_dispatch = self._new_early_dispatch()
+            return
+        self._failed = True
+        try:
+            await dispatch.abort()
+        except asyncio.CancelledError:
+            # The shielded cleanup can still be running. Retain the dispatch
+            # so the owner can join that same cleanup during shutdown.
+            raise
+        except BaseException:
+            self._early_dispatch = None
+            raise
+        self._early_dispatch = None
+
     async def run_step(
         self, samples: Sequence[Sample], *, include_groups: bool = False, force_checkpoint: bool = False,
         refill: Callable[[int], Sequence[Sample]] | None = None,
@@ -499,10 +550,22 @@ class SyncController:
             raise ValueError("max_candidate_groups and a callable refill must be supplied together")
         sample_list = self._validate_draw_samples(samples)
         self._sync_step_active = True
+        failure: BaseException | str | None = None
         try:
-            return await self._run_sync_draw(sample_list, include_groups, force_checkpoint, refill)
+            result = await self._run_sync_draw(sample_list, include_groups, force_checkpoint, refill)
+            if result.state is RunState.FAILED:
+                failure = result.error
+            return result
+        except BaseException as exc:
+            failure = exc
+            raise
         finally:
-            self._sync_step_active = False
+            try:
+                if self._early_dispatch is not None:
+                    with _preserve_step_failure(failure, "Early stream abort"):
+                        await self._abort_early_dispatch()
+            finally:
+                self._sync_step_active = False
 
     async def _run_sync_draw(
         self, sample_list: list[Sample], include_groups: bool, force_checkpoint: bool,
@@ -809,11 +872,44 @@ class SyncController:
         group_size = self._algorithm.group_size
         version = self._version
 
+        early = self._early_dispatch if owns_serial else None
+        completed: set[int] = set()
+        ready: dict[int, RolloutGroup] = {}
+        offered: list[RolloutGroup] = []
+        next_index = 0
+
+        def offer_ready(index: int, group: RolloutGroup) -> None:
+            nonlocal next_index
+            if early is None:
+                return
+            completed.add(index)
+            while next_index in completed:
+                next_index += 1
+            if next_index == len(sample_list):
+                if isinstance(early, AdaptiveDispatch):
+                    early.offer(offered, progress=len(completed))
+                return  # The final selection flushes all remaining groups in source order.
+            for admitted in self._classify((group,)).admitted:
+                ready[index] = admitted
+            limit = next_index + (early.ready_window or 1)
+            eligible = sorted(i for i in ready if i < limit)
+            if isinstance(early, AdaptiveDispatch):
+                offered.extend(ready.pop(i) for i in eligible)
+                early.offer(offered, progress=len(completed))
+                return
+            count = len(eligible) - len(eligible) % early.groups_per_batch
+            if count:
+                offered.extend(ready.pop(i) for i in eligible[:count])
+                early.offer(offered)
+
         async def rollout(index: int) -> RolloutGroup:
             group_id = f"{group_prefix}{serial}-{start_index + index}"
-            return await self._rollout_one_group(
+            group = await self._rollout_one_group(
                 sample_list[index], group_id, group_size, version, request_seed=request_seed,
             )
+            if early is not None:
+                offer_ready(index, group)
+            return group
 
         tasks = []
         try:
@@ -915,6 +1011,7 @@ class SyncController:
         # A single failed sibling can disqualify its remaining candidates.
         reasons = {
             "length": 0,
+            "budget_cutoff": 0,
             "group_status": 0,
             "group_missing_reward": 0,
             "group_missing_behavior": 0,
@@ -925,8 +1022,24 @@ class SyncController:
         views: list[RolloutGroup] = []
         for group in groups:
             indices = group.candidate_indices
-            reasons["length"] += len(group.rollouts) - len(indices)
-            if not indices or not all(r.status.is_trainable for r in group.rollouts):
+            candidate_set = set(indices)
+            for index, rollout in enumerate(group.rollouts):
+                if rollout.has_length_finish:
+                    reasons["length"] += 1
+                elif rollout.status.is_truncated or rollout.status is RolloutStatus.FIRST_PROMPT_TOO_LONG:
+                    reasons["budget_cutoff"] += 1
+                elif index not in candidate_set:
+                    reasons["group_status"] += 1
+            has_group_fault = any(
+                not rollout.status.is_trainable
+                and rollout.status
+                not in {
+                    RolloutStatus.TRUNCATED_PROMPT_TOO_LONG,
+                    RolloutStatus.FIRST_PROMPT_TOO_LONG,
+                }
+                for rollout in group.rollouts
+            )
+            if not indices or has_group_fault:
                 reasons["group_status"] += len(indices)
                 continue
             candidates = tuple(group.rollouts[i] for i in indices)
@@ -1041,17 +1154,43 @@ class SyncController:
         invalid metrics-bearing record is a loud contract violation, not a
         silently dropped manifest.
         """
-        train_with_metrics = getattr(self._trainer_service, "train_with_metrics", None)
-        if callable(train_with_metrics):
-            result = await train_with_metrics(admitted, self._version)
-            policy_version = getattr(result, "policy_version", None)
-            manifest = getattr(result, "metrics", None)
+        batches: Sequence[Any] = admitted
+        dispatch = self._early_dispatch
+        if dispatch is not None and dispatch.task is not None:
+            try:
+                result = await dispatch.finish(admitted, self._version)
+            except BaseException as exc:
+                with _preserve_step_failure(exc, "Early stream abort"):
+                    await self._abort_early_dispatch()
+                raise
+            self._early_dispatch = None
+            return self._training_receipt(result, "finalize_stream")
+        if isinstance(dispatch, AdaptiveDispatch):
+            dispatch.whole(admitted)
+        if self._stream_training is None or dispatch is not None:
+            train_with_metrics = getattr(self._trainer_service, "train_with_metrics", None)
         else:
-            policy_version = await self._trainer_service.train(admitted, self._version)
-            manifest = None
+            # Preserve sibling and source order across dispatches. Only the
+            # optimizer boundary produces a version and publication receipt.
+            size = self._stream_training.groups_per_batch
+            batches = tuple(tuple(admitted[i:i + size]) for i in range(0, len(admitted), size))
+            train_with_metrics = self._trainer_service.train_stream_with_metrics
+            if not callable(train_with_metrics):
+                raise RuntimeError("stream_training requires train_stream_with_metrics")
+        if callable(train_with_metrics):
+            result = await train_with_metrics(batches, self._version)
+            return self._training_receipt(result, "train_with_metrics")
+        policy_version = await self._trainer_service.train(admitted, self._version)
         expected = self._version + 1
         if type(policy_version) is not int or policy_version != expected:
-            method = "train_with_metrics" if callable(train_with_metrics) else "train"
+            raise RuntimeError(f"trainer train expected policy_version {expected}, got {policy_version!r}")
+        return policy_version, None
+
+    def _training_receipt(self, result: Any, method: str) -> tuple[int, dict[str, Any] | None]:
+        policy_version = getattr(result, "policy_version", None)
+        manifest = getattr(result, "metrics", None)
+        expected = self._version + 1
+        if type(policy_version) is not int or policy_version != expected:
             raise RuntimeError(f"trainer {method} expected policy_version {expected}, got {policy_version!r}")
         if manifest is not None and not isinstance(manifest, Mapping):
             raise TypeError(
@@ -1129,6 +1268,9 @@ class SyncController:
                 )
             self._data_cursor = candidate_cursor
             self._totals = candidate_totals
+            if isinstance(self._early_dispatch, AdaptiveDispatch) and not self._early_dispatch.task:
+                # Empty draws have no timing sample. Clear their readiness progress.
+                self._early_dispatch = self._new_early_dispatch()
             return _attach_rollout_evidence(
                 StepResult(
                     RunState.COMMITTED,
@@ -1172,7 +1314,25 @@ class SyncController:
             for phase in weight_swap_phases(self._schedule):
                 phase_start = time.monotonic()
                 if phase == "train":
+                    dispatch = self._early_dispatch
                     new_version, training_metrics = await self._train_admitted(selection.admitted)
+                    if isinstance(dispatch, AdaptiveDispatch):
+                        training_metrics = {
+                            **(training_metrics or {}),
+                            "stream/adaptive_decisions": dispatch.decisions,
+                            "stream/progress_interval_s": dispatch.progress_interval,
+                        }
+                    if dispatch is not None and dispatch.task is not None:
+                        intervals = dispatch.backward_intervals
+                        phases["early_backward"] = sum(end - start for start, end in intervals)
+                        phases["early_overlap"] = sum(
+                            max(0.0, min(rollout_end, end) - max(started, start)) for start, end in intervals
+                        )
+                        training_metrics = {
+                            **(training_metrics or {}),
+                            "stream/early_backward_intervals": [list(interval) for interval in intervals],
+                            "stream/early_group_ids": dispatch.batch_ids,
+                        }
                 elif phase == "pause":
                     await self._generator_service.pause(mode="wait", clear_cache=True)
                 elif phase == "hibernate":
@@ -1216,6 +1376,8 @@ class SyncController:
             probe = await self._generator_service.probe(new_version)
             if probe is None:
                 raise RuntimeError("missing born-fresh probe")
+            if self._publication_check is not None:
+                self._publication_check(self._version, new_version, receipt, verification, probe)
             save_start = time.monotonic()
             saved = await self._save_barrier(
                 version=new_version,
@@ -1261,6 +1423,11 @@ class SyncController:
                 length_metrics=selection.length_metrics,
             )
         self._version = new_version
+        if self._stream_training is not None and self._stream_training.dispatch == "adaptive":
+            # Timers are scheduling hints. A failed publication or save never trains the predictor.
+            self._dispatch_cost = DispatchCost.from_metrics(training_metrics) or self._dispatch_cost
+        if self._stream_training is not None:
+            self._early_dispatch = self._new_early_dispatch()
         self._data_cursor = candidate_cursor
         self._totals = candidate_totals
         return _attach_rollout_evidence(

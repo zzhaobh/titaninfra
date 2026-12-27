@@ -309,6 +309,14 @@ class ExpertReplayEngineMixin:
             global_routing_token_counts=global_routing_token_counts,
         )
 
+    def begin_update(self, provisional_denominator: int) -> None:
+        super().begin_update(provisional_denominator)
+        self._expert_replay_accumulator = self._new_replay_accumulator()
+
+    def abort_update(self) -> None:
+        super().abort_update()
+        self._expert_replay_accumulator = self._new_replay_accumulator()
+
     def drain_expert_replay_metrics(self) -> dict[str, Any]:
         """Return this step's replay counters and reset them (bounded drain).
 

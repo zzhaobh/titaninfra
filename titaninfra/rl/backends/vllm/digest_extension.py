@@ -7,6 +7,7 @@ import os
 import socket
 import time
 from pathlib import Path
+from threading import Lock
 from uuid import uuid4
 
 from starlette.responses import JSONResponse
@@ -17,6 +18,86 @@ logger = logging.getLogger("vllm.titaninfra.digest")
 FULL_CHECKSUM_MODE_ENV = "TITANINFRA_FULL_CHECKSUM_MODE"
 FULL_CHECKSUM_BUFFER_ENV = "TITANINFRA_FULL_CHECKSUM_BUFFER_MIB"
 FULL_CHECKSUM_REPLICA_ENV = "TITANINFRA_FULL_CHECKSUM_REPLICA"
+
+_compiler_log_lock = Lock()
+_compiler_log_pid: int | None = None
+
+
+def _configured_inductor_layout(worker: object, inventory: dict, environment: dict[str, str]) -> str | None:
+    """Bind vLLM's process-wide Inductor redirect to its active model before teardown."""
+    from titaninfra.compile_cache.observations import vllm_inductor_layout
+
+    layout = vllm_inductor_layout(environment, inventory)
+    if layout is None:
+        return None
+    config = getattr(getattr(worker, "vllm_config", None), "compilation_config", None)
+    local = getattr(config, "local_cache_dir", None)
+    if not isinstance(local, str) or not local:
+        return None
+    cache = Path(environment["TORCHINDUCTOR_CACHE_DIR"])
+    model = Path(local)
+    # The rank adaptor removes an optional model prefix before assigning Inductor.
+    if model != cache.parent and not (layout == "rank" and model.parent == cache.parent and model.name != ".."):
+        return None
+    try:
+        if all(p.is_dir() and p.resolve(strict=True) == p for p in (cache, model)):
+            return layout
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return None
+
+
+def _configured_numerics(worker: object) -> dict[str, str] | None:
+    """Observe resolved vLLM model settings. Individual casts and sampler arithmetic remain unobserved."""
+    try:
+        config = getattr(worker, "model_config", None)
+        dtype = str(getattr(config, "dtype", None)).removeprefix("torch.")
+        mode = getattr(config, "logprobs_mode", None)
+    except Exception:
+        # An unavailable optional field must not suppress the existing compiler record.
+        return None
+    if dtype not in ("bfloat16", "float16", "float32"):
+        return None
+    if type(mode) is not str or mode not in ("processed_logprobs", "raw_logprobs", "processed_logits", "raw_logits"):
+        return None
+    return {"dtype": dtype, "logprobs_mode": mode}
+
+
+def _log_worker_compiler_cache(worker: object, inventory: dict) -> None:
+    """Observe the first pre-NCCL inventory once per worker process, including after fork."""
+    global _compiler_log_pid
+    try:
+        mode = os.environ.get("TITANINFRA_COMPILE_CACHE_MODE")
+        if mode not in ("auto", "cold", "warm", "off"):
+            return
+        with _compiler_log_lock:
+            if _compiler_log_pid == inventory["pid"]:
+                return
+            _compiler_log_pid = inventory["pid"]
+        from titaninfra.compile_cache.observations import observed_environment, process_compiler_totals
+
+        environment = observed_environment()
+        report = {
+            "scope": "vllm_gpu_worker_process_totals",
+            "phase": "first_uninitialized_weight_channel",
+            "mode": mode,
+            "host": inventory["host"],
+            "pid": inventory["pid"],
+            "device": inventory["device"],
+            "gpu_uuid": inventory["gpu_uuid"],
+            "environment": environment,
+            "events": process_compiler_totals(),
+        }
+        layout = _configured_inductor_layout(worker, inventory, environment)
+        if layout is not None:
+            report["inductor_layout"] = layout
+        numerics = _configured_numerics(worker)
+        if numerics is not None:
+            report["numerics"] = numerics
+        logger.info("vllm_compiler_cache %s", json.dumps(report, allow_nan=False))
+    except Exception:
+        # Even a broken log sink must leave the existing collective RPC reply intact.
+        return
 
 
 def action_tokenizer_assets(source: Path) -> dict[str, str]:
@@ -143,7 +224,7 @@ class DigestWorker:
         # vLLM resolves local_rank through the platform's visibility mapping.
         # A server process may see just one card even on a multi-GPU host.
         uuid = getattr(torch.cuda.get_device_properties(self.device), "uuid", None)
-        return {
+        inventory = {
             "host": socket.gethostname(),
             "pid": os.getpid(),
             "device": str(self.device),
@@ -155,6 +236,9 @@ class DigestWorker:
             "world_size": group.world_size if group is not None else None,
             "rank_offset": engine.rank_offset if group is not None else None,
         }
+        if group is None:
+            _log_worker_compiler_cache(self, inventory)
+        return inventory
 
     def titaninfra_full_checksum(self, request_id: str) -> dict[str, str]:
         from titaninfra.rl.backends.vllm.full_checksum import _is_readback_mode, full_checksum

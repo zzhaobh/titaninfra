@@ -404,8 +404,15 @@ Grain 在 `logging.diagnostics.block_metrics` 使用 `BlockMetricsConfig`，默�
 | 字段 | 读法 |
 |---|---|
 | `phases.dcp_save.seconds` | 比较最慢训练进程与其余进程的保存时间。各进程并行执行，耗时不可相加。 |
-| `phases.integrity_scan.seconds` | 需要完整校验时，在 rank 0 的 `integrity_readback.shards` 中查看各分片大小、开始时间偏移和耗时。`RLConfig.resources.checkpoint_hash_workers` 控制并发读取数。 |
+| `phases.integrity_scan.seconds` | 需要完整校验时，在 rank 0 的 `integrity_readback.shards` 中查看各分片大小、开始时间偏移和耗时。`integrity_workers` 记录正在校验的分片并发数，`integrity_prefetch_depth` 记录本次扫描配置的预取深度。 |
 | `phases.sidecar_commit.seconds` | rank 0 提交恢复记录的耗时。出现 `integrity_reuse` 表示空轮复用了已验证的分片。 |
+
+执行 RL 检查点完整校验时，`resources.checkpoint_hash_workers` 控制同时读取的分片数。
+将 `resources.checkpoint_prefetch_depth` 设置为 1–4，可在每个活动的 `.distcp` 分片内
+预读 8 MiB 块。这适用于保存时的完整性扫描、恢复点校验和恢复副本的校验复制。
+默认值 0 表示分片内顺序读取。若有 4 个活动读取线程且深度为 3，预取数据的预算最多为
+96 MiB，进程和文件系统的其他内存另计。SHA-256 校验范围和提交屏障保持不变。
+调高任一选项前，先在实际使用的存储上对比扫描耗时和保存总耗时。
 
 保存总开销以驱动进程记录的实际用时为准。某个阶段缺少记录时，
 不要按零耗时统计。关闭监控后不再记录这些计时，计划内的保存和必要校验仍会执行。
@@ -415,8 +422,11 @@ Grain 在 `logging.diagnostics.block_metrics` 使用 `BlockMetricsConfig`，默�
 [RL 诊断](rl.md#诊断边界)使用 `logging.rl` 下的 `RLDiagnosticsConfig`。下列开关默认均为 `False`。建议限步开启，并估算主机复制、驻留数据和输出大小。
 
 - `record_rollouts` 写原始 JSONL，`rollout_parquet` 写列式样本。`rollout_parquet_prompt_mode="full"` 保留完整提示词，`"delta"` 使用增量。`rollout_parquet_queue_size=8` 限制待写队列。请按训练数据保护这些文件。
+- `spec_decode_metrics` 为返回统计的每条 DSpark 生成请求记录摘要。保持日志开启，将 `generator.inkling2_dspark` 设为 `"factory"` 或 `"online"`，并至少开启一种轨迹导出。JSONL 中的 `spec_decode_metrics` 为 JSON 对象，Parquet 中为 JSON 字符串。字段、列或值缺失表示摘要不可用。显式记录的 `num_spec_steps=0` 表示零次投机步骤。`num_verified_draft_tokens` 可单独为未知。计算草稿接受率时先汇总计数，再用接受的草稿 token 数除以提出的草稿 token 数，分母为零时保留为未定义。接受直方图按每步接受的草稿 token 数计数，不含额外生成的 token。
 - `metric_queue=None` 不显式配置可选的 RL 标量队列。`MetricQueueConfig` 对每个写入端（含正在写的任务）限制 `max_items=64` 批和 `max_bytes=1048576` 编码字节。`timeout_seconds=10.0` 限制入队或关闭等待。本地日志仍同步记录。
-- `weight_ulp_sample_size=1024` 控制每个服务权重张量的采样预算。关闭可选监控后仍保留这项校验预算。`logprob_ulp` 从 logits 重算逐 token 对数概率。`parity` 使用 `RolloutParityConfig`，默认 `mode="off"`。`"native"` 对各 rank 的打包步检查 `max_ulp=1073741824.0`、`max_mean_abs_diff=0.05`，且超过 `abs_tolerance=0.1` 的比例不能高于 `max_exceed_fraction=0.1`。`"bitwise"` 忽略这些数值容差。
+- `weight_ulp_sample_size=1024` 控制每个服务权重张量的采样预算。关闭可选监控后仍保留这项校验预算。
+- 开启 `logprob_ulp` 后，从 logits 重算动作 token 的对数概率。[日常比对](rl.md#训练与采样精度)时，对同策略、同输入的有效动作跨 rank 汇总，以 MAE ≤ 0.1 为参考，同时报告绝对差超过 0.1 的频率和超出幅度。
+- `parity` 使用 `RolloutParityConfig`，默认 `mode="off"`。`"native"` 对各 rank 的打包步检查 `max_ulp=1073741824.0`、`max_mean_abs_diff=0.05`，且超过 `abs_tolerance=0.1` 的比例不能高于 `max_exceed_fraction=0.1`。`"bitwise"` 忽略这些数值容差。
 - `record_gae_evidence` 按 rank 保存每个已提交的 GAE 更新证据。`packed_extent_shadow` 在 TP=CP=PP=1 且不用 TIS 的 GRPO 上由主机观测填充，可能保留一个批次，训练宽度不变。
 - 对确定性 Mini GRPO 加 MTP，`inkling2_forward_probe` 采集首个微批摘要。再加 `inkling2_router_probe` 获取首层完整路由输入，之后可加 `inkling2_mix_probe` 排查块混合。后两项依次依赖前一项。`inkling2_mtp_loss_probe` 需要 Mini MTP。抽样摘要不能证明张量整体相等。
 - 两项 Muon 探针都要求确定性 Mini GRPO、MTP、专家回放，以及使用 BF16 NS 且关闭 gather 的 MuonAdamW。`inkling2_muon_expert_probe` 还依赖前向探针，采集本地专家更新摘要。`inkling2_muon_runtime_probe` 记录编译器选项，要求单 DP 副本、DP 分片与 EP 均为八、TP=CP=PP=1、`muon_ns_inductor_deterministic=False`。

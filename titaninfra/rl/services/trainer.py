@@ -132,11 +132,12 @@ import dataclasses
 import inspect
 import json
 import logging
+import math
 import os
 import pickle
 import tempfile
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, TypedDict
@@ -151,6 +152,7 @@ from titaninfra.config import (
     SyncConfig,
     TrainConfig,
 )
+from titaninfra.config._kernels import validate_rl_kernel_overrides
 from titaninfra.config._pipeline import validate_pipeline_batch, validate_pipeline_stages, validate_rl_mesh
 from titaninfra.config.rl import _validate_rl_vision_training
 from titaninfra.config.schedule import resolve_schedule
@@ -165,13 +167,21 @@ from titaninfra.rl.diagnostics.train_metrics import (
     sum_token_count,
 )
 from titaninfra.rl.lineage import validate_stream_cursor
-from titaninfra.rl.task_pair import mini_dist_muon_digest
+from titaninfra.rl.services.policy_age import (
+    LOSS_TOKENS_BY_POLICY_AGE,
+    policy_age_loss_tokens,
+    sample_loss_tokens,
+)
+from titaninfra.rl.services.stream_training import StreamTrainingUpdate
+from titaninfra.rl.task_pair import DIST_MUON_KEYS, dist_muon_binding
 from titaninfra.rl.token_counts import single_objective_count
 from titaninfra.rl.types import RolloutGroup
 from titaninfra.utils.distributed import worker_world_size
 
 if TYPE_CHECKING:
     from titaninfra.planning.shapes import ShapeReport
+    from titaninfra.rl.services.group_packing import PackedRankBatch
+    from titaninfra.rl.weights.hf_source import ExportScope as HFExportScope
 
 __all__ = [
     "StaleVersionError",
@@ -730,7 +740,6 @@ def _matches_empty_draws(config: RLConfig, sidecar: Mapping[str, Any], mirrored:
 
 _FLEX_DYNAMIC_KEY = "deterministic_flex_dynamic"
 _PRE_W2_KEY = "inkling2_pre_w2"
-_MINI_DIST_MUON_KEY = "mini_dist_muon_sha256"
 
 
 def _check_checkpoint_opt_in(config: RLConfig, state: Mapping[str, Any], key: str) -> None:
@@ -744,17 +753,18 @@ def _check_flex_dynamic(config: RLConfig, state: Mapping[str, Any]) -> None:
     _check_checkpoint_opt_in(config, state, _FLEX_DYNAMIC_KEY)
 
 
-def _check_mini_optimizer(expected: str | None, state: Mapping[str, Any]) -> None:
-    if (_MINI_DIST_MUON_KEY in state) != (expected is not None) or state.get(_MINI_DIST_MUON_KEY) != expected:
-        raise TrainerStateError(f"{_MINI_DIST_MUON_KEY} differs from the checkpoint")
+def _check_bound_optimizer(expected: Mapping[str, Any], state: Mapping[str, Any]) -> None:
+    for key in DIST_MUON_KEYS:
+        if (key in state) != (key in expected) or state.get(key) != expected.get(key):
+            raise TrainerStateError(f"{key} differs from the checkpoint")
 
 
 def _check_opt_in_on_disk(config: RLConfig, sidecar: Path, key: str, *, bind_optimizer: bool = False) -> None:
     # Verify the optimizer in the same read as the existing opt-in flag.
-    optimizer = mini_dist_muon_digest(config) if bind_optimizer else None
+    optimizer = dist_muon_binding(config) if bind_optimizer else {}
     required = key if getattr(config, key, False) is True else None
-    if optimizer is not None and required is None:
-        required = _MINI_DIST_MUON_KEY
+    if optimizer and required is None:
+        required = next(iter(optimizer))
     if not sidecar.is_file():
         if required and (sidecar.parent / ".metadata").is_file():
             raise TrainerStateError(f"cannot verify {required} without its sidecar")
@@ -768,7 +778,7 @@ def _check_opt_in_on_disk(config: RLConfig, sidecar: Path, key: str, *, bind_opt
     if isinstance(state, dict):
         _check_checkpoint_opt_in(config, state, key)
         if bind_optimizer:
-            _check_mini_optimizer(optimizer, state)
+            _check_bound_optimizer(optimizer, state)
     elif required:
         raise TrainerStateError(f"cannot verify {required} from the checkpoint")
 
@@ -797,10 +807,7 @@ def _optimizer_bindings(config: RLConfig) -> dict[str, Any]:
     train = getattr(config, "train", None)
     optimizer = getattr(train, "optimizer", None)
     vision = getattr(train, "vision_training", None)
-    bindings = {}
-    digest = mini_dist_muon_digest(config)
-    if digest is not None:
-        bindings[_MINI_DIST_MUON_KEY] = digest
+    bindings = dist_muon_binding(config)
     if isinstance(optimizer, (MuonAdamWConfig, DistMuonConfig)):
         mode = optimizer.muon_ns_inductor_deterministic
         if mode is not None:
@@ -817,7 +824,7 @@ def _check_training_determinism(config: RLConfig, *records: Mapping[str, Any]) -
     for state in records:
         _check_flex_dynamic(config, state)
         _check_checkpoint_opt_in(config, state, _PRE_W2_KEY)
-        _check_mini_optimizer(expected.get(_MINI_DIST_MUON_KEY), state)
+        _check_bound_optimizer(expected, state)
         for option in ("muon_ns_inductor_deterministic", "vision_training"):
             if (option in state) != (option in expected) or (
                 option in expected
@@ -957,6 +964,13 @@ def _check_sampling_rewrite(
         raise TrainerStateError(f"cannot verify existing checkpoint {field}")
 
 
+def _engine_load_step(selected: int | None, resume_from: str | None, fallback: int) -> int:
+    """Keep explicit step zero distinct from the bound fresh-start sentinel."""
+    if selected is None or (selected == 0 and not resume_from):
+        return fallback
+    return selected
+
+
 def _checkpoint_root(config: RLConfig) -> Path:
     """Resolve the checkpoint root the committed sidecar lives under.
 
@@ -1027,6 +1041,23 @@ def _qk_clip_hook() -> Any:
 
         register_qk_clip_hook = _register
     return register_qk_clip_hook
+
+
+async def _checkpoint_io(operation: Callable[[], Any]) -> Any:
+    """Keep the actor responsive without letting teardown race a checkpoint worker."""
+    task = asyncio.create_task(asyncio.to_thread(operation))
+    cancelled = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as error:
+            # Cancellation cannot stop a running writer. Drain it before the
+            # caller restores the interval, commits a sidecar or closes the PG.
+            cancelled = error
+    result = task.result()
+    if cancelled is not None:
+        raise cancelled
+    return result
 
 
 def _trainer_rank() -> int:
@@ -1673,6 +1704,10 @@ def _default_engine_factory(
     """Construct the uninitialized ``TitanInfraTrainingEngine`` on the pretrain
     model-spec path (no root Trainer, no dataloader, no external RL
     framework/TorchStore)."""
+    from titaninfra.rl.numerics import verify_qwen3_worker
+
+    validate_rl_kernel_overrides(config)
+    verify_qwen3_worker(config)
     if isinstance(config, RLConfig):
         validate_rl_mesh(config, worker_world_size=worker_world_size())
     _validate_rl_vision_training(config.model, config.train)
@@ -1772,6 +1807,16 @@ def _default_engine_factory(
         model_spec = _apply_lora_transform(model_spec, model_config)
 
     apply_model_regions(model_config, model_spec, stage="rl")
+    if model_config.attn_backend == "flex" and not (config.deterministic_training or deterministic):
+        if not config.flex_attention_autotune:
+            from titaninfra.rl.services.flex_attention import RLFlexCompileConfig
+
+            model_spec.local_compile = RLFlexCompileConfig(regions=list(model_spec.local_compile.regions))
+        logger.info("RL FlexAttention autotune=%s", config.flex_attention_autotune)
+    if model_config.kernels.overrides:
+        from titaninfra.rl.services.kernel_binding import bind_trainer_kernels
+
+        model_spec = bind_trainer_kernels(config, model_spec)
     ckpt_setup = resolve_checkpoint_config(
         resume_from=train_config.resume_from if checkpoint_step is None else None,
         save_weights=checkpoint.enabled,
@@ -1802,22 +1847,17 @@ def _default_engine_factory(
     _adamw_shared = _adamw_shared_kwargs(train_config)
     critic = _gae_critic(config.algorithm)
     param_groups = _rl_param_groups(train_config, critic, _adamw_shared)
-    tt_dtype = model_config.torchtitan_dtype()
-    master_dtype = model_config.torchtitan_param_dtype()
+    from titaninfra.rl.numerics import trainer_precision
+
     # Upstream split: TrainingEngine.Config has NO precision field (a real
     # TypeError otherwise); the constructor takes precision independently.
-    precision_config = PrecisionConfig(
-        dtype=master_dtype, param_dtype=tt_dtype, reduce_dtype=model_config.torchtitan_reduce_dtype()
-    )
+    precision_config = PrecisionConfig(**trainer_precision(config))
     execution = _resolve_training_execution(model_config, train_config, model_spec, rl=config)
     engine_config = TrainingEngine.Config(
         training=TrainingConfig(
             num_tokens_per_microbatch_per_dp_rank=train_config.local_batch_size * train_config.seq_len,
-            num_tokens_per_train_step=(
-                train_config.global_batch_size * train_config.seq_len
-                if train_config.global_batch_size > 0
-                else -1
-            ),
+            # The controller closes the update. Packing supplies the actual loss token counts.
+            num_tokens_per_train_step=-1,
             steps=train_config.steps,
             disable_accelerator_graphs=execution.disable_accelerator_graphs,
             accelerator_graph_per_microbatch_group=execution.accelerator_graph_per_microbatch_group,
@@ -1848,7 +1888,7 @@ def _default_engine_factory(
                 if train_config.initial_load_model_only is None
                 else train_config.initial_load_model_only
             ),
-            load_step=checkpoint_step or -1,
+            load_step=_engine_load_step(checkpoint_step, train_config.resume_from, ckpt_setup.load_step),
             exclude_from_loading=train_config.exclude_from_loading,
             async_mode=train_config.async_checkpoint,
             last_save_model_only=train_config.last_save_model_only,
@@ -2157,6 +2197,22 @@ def _verify_trainer_placement(
     return dict(rank=rank, device_id=device_ids[rank], trainer_device_ids=list(device_ids), groups=groups, **expected)
 
 
+def _stream_behavior_version(group: RolloutGroup, expected_version: int, max_age: int) -> int:
+    siblings = {rollout.policy_version for rollout in group.rollouts}
+    if len(siblings) != 1:
+        raise TrainerStateError(f"stream group {group.group_id!r} has mixed behavior versions")
+    (version,) = siblings
+    _check_stream_behavior_version(group.group_id, version, expected_version, max_age)
+    return version
+
+
+def _check_stream_behavior_version(group_id: str, version: int, expected_version: int, max_age: int) -> None:
+    if type(version) is not int or not 0 <= version <= expected_version:
+        raise TrainerStateError(f"stream group {group_id!r} has invalid behavior version")
+    if expected_version - version > max_age:
+        raise TrainerStateError(f"stream group {group_id!r} exceeds maximum policy age")
+
+
 class TrainerService:
     """Owns the RL trainer engine lifecycle for the synchronous controller.
 
@@ -2225,9 +2281,14 @@ class TrainerService:
         self._checkpoint_step = checkpoint_step
         self._trainer_device_ids = trainer_device_ids
         self._planned_shapes = planned_shapes
-        self._generator_configs = (
-            (config.generator_for_replica(),) if generator_configs is None else tuple(generator_configs)
-        )
+        if generator_configs is None:
+            if config.renderer.family == "qwen3":
+                from titaninfra.rl.numerics import resolve_generator_replica
+
+                generator_configs = (resolve_generator_replica(config, 0),)
+            else:
+                generator_configs = (config.generator_for_replica(),)
+        self._generator_configs = tuple(generator_configs)
         if not self._generator_configs:
             raise ValueError("TrainerService requires at least one generator config")
 
@@ -2240,6 +2301,7 @@ class TrainerService:
         self._publish_incomplete = False
         self._transfer_clients: list[Any] = []
         self._transfer_source: Any = None
+        self._text_export: tuple[HFExportScope, tuple[str, ...]] | None = None
         self._transfer_rank: int | None = None
         self._resume_state = _MirroredState()
         self._plain_sync_durable_state = None
@@ -2250,7 +2312,12 @@ class TrainerService:
         self._version = 0
         self._initialized = False
         self._closed = False
+        # DCP runs in a worker thread that cannot be stopped by asyncio
+        # cancellation. Serialize save and close so teardown cannot race it.
+        self._checkpoint_lifecycle_lock = asyncio.Lock()
         self._logprob_observer: Any = None
+        self._stream_update: StreamTrainingUpdate | None = None
+        self._stream_failed = False
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -2260,6 +2327,19 @@ class TrainerService:
             raise TrainerStateError("trainer service is closed")
         if self._initialized:
             raise TrainerStateError("trainer service is already initialized")
+        # Validate before mesh setup, checkpoint reads or invoking a custom engine factory.
+        from titaninfra.rl.numerics import verify_qwen3_worker
+
+        validate_rl_kernel_overrides(self._config)
+        verify_qwen3_worker(self._config)
+        if self._config.renderer.family == "qwen3":
+            from titaninfra.rl.numerics import resolve_generator_replica, verify_replica_fields
+
+            if len(self._generator_configs) != 1:
+                raise ValueError("Qwen3 requires a single generator for publication")
+            target = resolve_generator_replica(self._config, 0)
+            verify_replica_fields(target, self._generator_configs[0])
+            self._generator_configs = (target,)
         validate_pipeline_batch(self._config.model, self._config.train, stage="rl")
         validate_rl_mesh(self._config, worker_world_size=worker_world_size())
         device_ids = self._trainer_device_ids
@@ -2361,6 +2441,12 @@ class TrainerService:
             logger.info("RL trainer placement %s", json.dumps(placement, sort_keys=True))
             if output is not None:
                 output.state["trainer_placement"] = placement
+        kernel_receipt = None
+        if self._config.model.kernels.overrides:
+            from titaninfra.rl.services.kernel_binding import verify_trainer_kernels
+
+            kernel_rank = _trainer_rank()
+            kernel_receipt = verify_trainer_kernels(self._config, engine, rank=kernel_rank)
         if deepep_worker is not None:
             from titaninfra.engine._deepep import verify_deepep_engine
 
@@ -2390,11 +2476,22 @@ class TrainerService:
                 record_model_execution(receipt, self._config.model, getattr(engine, "model_config", None))
                 output.state["trainer_performance"] = validate_trainer_performance(self._config, receipt)
             bind_engine_evidence(output, engine)
-        if self._checkpoint_step:
+            if self._config.model.name == "kimi_k2_7/Kimi-VL-A3B" and isinstance(
+                self._config.train.optimizer, DistMuonConfig
+            ):
+                from titaninfra.rl.services.kimi_execution import optimizer_receipt
+
+                output.state["kimi_optimizer"] = optimizer_receipt(engine.optim.optimizers)
+        if self._checkpoint_step is not None and (self._checkpoint_step or self._config.train.resume_from):
             engine.config.checkpointer.load_step = self._checkpoint_step
         if self._mtp is not None:
             self._mtp.initialize(_get_local_device())
         loaded = engine.load_checkpoint()
+        if kernel_receipt is not None:
+            verified = verify_trainer_kernels(self._config, engine, rank=kernel_rank, before_restore=kernel_receipt)
+            if output is not None:
+                output.state["kernel_overrides"] = verified
+                output.persist()
         if self._planned_shapes is not None:
             from titaninfra.planning.layouts import verify_parameter_layouts
             from titaninfra.planning.mesh import Mesh
@@ -2408,7 +2505,7 @@ class TrainerService:
                 # The controller admits workers from disk before the first publication.
                 output.persist()
         if self._checkpoint_step is not None and self._checkpoint_step != engine.num_completed_steps:
-            raise TrainerStateError("engine restored a different step from the verified task pair checkpoint")
+            raise TrainerStateError("engine restored a different step from the selected RL checkpoint")
         if self._mtp is not None and self._config.mtp.warm_start_path is not None:
             self._mtp.maybe_warm_start(
                 engine, loaded=loaded, hf_path=self._hf_ckpt_path, checkpoint_step=self._checkpoint_step,
@@ -2441,7 +2538,21 @@ class TrainerService:
             write_fresh_readback(engine, output, self._hf_ckpt_path, self._vocab_override, loaded=loaded)
         if freeze_patterns:
             _assert_freeze_params_applied(engine, freeze_patterns)
-        _assert_frozen_vision_parameters(engine)
+        if self._config.model.name == "qwen3/0.6B":
+            from titaninfra.rl.backends.qwen3_weights import qwen3_export_scope
+
+            if loaded is not True:
+                raise TrainerStateError("Qwen3 requires a loaded checkpoint")
+            if self._config.model.kernels.overrides and kernel_receipt is None:
+                raise TrainerStateError("Missing Qwen3 trainer kernel receipt")
+            weights = self._config.weights
+            if self._config.generator.image_inputs or (weights.backend, weights.transfer_dtype) != ("nccl", "bfloat16"):
+                raise TrainerStateError("Qwen3 text publication requires BF16 dense NCCL")
+            # A tied, text-only model needs a complete parameter and HF inventory
+            # before training. Keep only names and scope so publication reads live weights.
+            self._text_export = qwen3_export_scope(self._config.model, engine.model_parts, self._hf_ckpt_path)
+        else:
+            _assert_frozen_vision_parameters(engine)
         if vision_options is not None:
             _assert_rl_vision_freeze(engine, vision_options, freeze_patterns)
         self._logprob_observer = self._maybe_wrap_logprob_ulp(engine)
@@ -2560,8 +2671,15 @@ class TrainerService:
 
     async def close(self) -> None:
         """Close service-local resources idempotently; ``TrainerActor`` tears down the PG."""
+        async with self._checkpoint_lifecycle_lock:
+            await self._close_locked()
+
+    async def _close_locked(self) -> None:
+        """Close resources while no checkpoint save is using the engine."""
         if self._closed:
             return
+        if self._stream_update is not None and not self._stream_failed:
+            await self.abort_stream(self._version)
         self._closed = True
         start = time.monotonic() if self._plan.enabled else None
         transfer_done = engine_done = None
@@ -2660,6 +2778,7 @@ class TrainerService:
         committed version — the commit is recorded, never ambiguous.
         """
         self._ensure_initialized()
+        self._require_no_open_stream()
         if expected_version != self._version:
             raise StaleVersionError(
                 f"train expected_version={expected_version} but the committed policy "
@@ -2674,164 +2793,13 @@ class TrainerService:
                 f"train accepts at most num_prompts_per_step={num_prompts} groups, "
                 f"got {len(groups)}; a surplus would be silently dropped"
             )
-        batcher = self._batcher
-        if len(groups) < num_prompts:
-            if self._batcher_kwargs is None:
-                raise TrainerStateError("trainer batcher configuration is unavailable")
-            batcher = self._batcher_factory(
-                **{
-                    **self._batcher_kwargs,
-                    "num_prompts_per_train_step": len(groups),
-                }
-            )
+        batcher = self._batcher_for_group_count(len(groups))
         batch = None
         metrics: dict[str, Any] = {}
         nonfinite: list[str] = []
         try:
-            for group in groups:
-                converted = self._group_bridge(group, self._config.algorithm)
-                batch, _trainable = batcher.add_training_samples(
-                    training_sample_group=converted
-                )
-            if batch is None:
-                raise TrainerStateError(
-                    f"{len(groups)} group(s) did not complete one training batch: "
-                    "the in-process batcher was configured for exactly the "
-                    "number of admitted non-degenerate groups"
-                )
-            # Check the replicated batch before reporting counters, old-policy
-            # scoring or any training collective. Keep the original shapes.
-            for name in ("global_loss_token_counts", "global_routing_token_counts"):
-                receipt = getattr(batch, name)
-                if hasattr(receipt, "shape"):
-                    single_objective_count(receipt, name)
-            # The packed grid is [group][microbatch][dp_rank]
-            # (upstream TrainerStepBatch.microbatch_groups). Each engine rank
-            # consumes only its own dp column — the upstream controller slices
-            # per rank before forward/backward — and only the selected leaves
-            # are preprocessed; the batch token counts pass through verbatim.
-            dp_rank = _dp_rank(self._engine)
-            spread = (
-                self._config.max_num_documents == 1
-                and self._config.model.dp_replicate == 2
-                and self._config.algorithm.name == "grpo"
-                and self._config.algorithm.tis is None
-            )
-            grid = batch.microbatch_groups
-            if self._batcher_kwargs is not None:
-                _validate_packed_grid(grid, self._engine, self._batcher_kwargs)
-            if spread:
-                grid = [
-                    [_spread_sparse_row(row, dp_shard=self._config.model.dp_shard) for row in group]
-                    for group in grid
-                ]
-            if self._config.balance_packed_rows:
-                from titaninfra.rl.diagnostics.packing_balance import balance_rows
-
-                # Every rank already has the same grid. Only move whole leaves
-                # before selecting the local column, including any R3 payload.
-                if any(len(group) != 1 for group in grid):
-                    raise TrainerStateError("packed balancing requires one PP microbatch per group")
-                rows, report = balance_rows((group[0] for group in grid), dp_shard=self._config.model.dp_shard)
-                grid = [[row] for row in rows]
-                metrics["packing/changed"] = int(report["changed"])
-                for side in ("before", "after"):
-                    for axis, values in report[side].items():
-                        for key in ("rank_total_tail", "replica_total_tail", "rank_microbatch_peak"):
-                            metrics[f"packing/{side}/{axis}/{key}"] = values[key]
-            alignment = getattr(self._config, "packed_trim_alignment", None)
-            shadow_enabled = self._plan.rl.packed_extent_shadow and dp_rank == 0 and _trainer_rank() == 0
-            trim_plans = [] if alignment is not None and shadow_enabled else None
-            if alignment is not None or shadow_enabled:
-                dp_degree = _dp_degree(self._engine)
-                # VisionBatcher keys scatter metadata by renderer family.
-                vision_family = (
-                    self._config.renderer.family if self._config.generator.image_inputs else self._config.model.family
-                )
-            if alignment is None:
-                column_groups = [[row[dp_rank] for row in group] for group in grid]
-            else:
-                from titaninfra.rl.services.packed_trim import trim_rank_column
-
-                trim_start = time.monotonic()
-                column_groups, trim_metrics = trim_rank_column(
-                    grid, dp_rank=dp_rank, dp_degree=dp_degree,
-                    alignment=alignment, width=self._config.train.seq_len,
-                    expect_r3=self._config.algorithm.expert_replay.enabled,
-                    model_family=vision_family,
-                    global_loss_token_counts=batch.global_loss_token_counts,
-                    global_routing_token_counts=batch.global_routing_token_counts,
-                    shadow_plans=trim_plans,
-                )
-                metrics.update(trim_metrics)
-                metrics["packing/trim_seconds"] = time.monotonic() - trim_start
-            if shadow_enabled:
-                model = self._config.model
-                algorithm = self._config.algorithm
-                logging_config = self._config.train.logging
-                context = {
-                    "event": "packed_extent_shadow",
-                    "stage": "pre_forward",
-                    "schema_version": 1,
-                    "policy_version": expected_version,
-                    "run_id": logging_config.run_id,
-                    "attempt": logging_config.attempt,
-                    "model_family": model.family,
-                    "attention_backend": model.attn_backend,
-                    "algorithm": algorithm.name,
-                }
-                pending = getattr(self, "_packed_extent_shadow_future", None)
-                if pending is not None and not pending.done():
-                    logger.info("%s", json.dumps({**context, "status": "skipped", "reason": "previous scan in flight"}))
-                else:
-                    # When trimming is active, the background task holds receipts
-                    # only. The standalone shadow still reads the host grid.
-                    shadow_grid = grid if trim_plans is None else None
-
-                    def observe_extent() -> None:
-                        try:
-                            if (
-                                algorithm.name != "grpo" or algorithm.tis is not None
-                                or (model.tp, model.cp, model.pp) != (1, 1, 1)
-                            ):
-                                report = {"status": "unsupported", "reason": "requires GRPO without TIS and TP/CP/PP=1"}
-                            elif trim_plans is not None:
-                                from titaninfra.rl.diagnostics.packed_extent_adapter import (
-                                    summarize_validated_trim_plans,
-                                )
-
-                                report = summarize_validated_trim_plans(
-                                    trim_plans,
-                                    dp_degree=dp_degree,
-                                    ep_degree=model.ep,
-                                    alignment=algorithm.num_loss_chunks,
-                                )
-                                report["status"] = "planned"
-                            else:
-                                from titaninfra.rl.diagnostics.packed_extent_adapter import summarize_packed_grid
-
-                                varlen = model.attn_backend == "varlen"
-                                report = summarize_packed_grid(
-                                    shadow_grid,
-                                    dp_degree=dp_degree,
-                                    ep_degree=model.ep,
-                                    alignment=algorithm.num_loss_chunks,
-                                    max_context_length=seq_len if varlen else None,
-                                    max_num_documents=max_documents if varlen else None,
-                                    expect_r3=algorithm.expert_replay.enabled,
-                                    model_family=vision_family,
-                                )
-                                if not report["planned_rows"]:
-                                    report["status"] = "unsupported"
-                                else:
-                                    report["status"] = "partial" if report["unsupported_rows"] else "planned"
-                        except Exception as error:
-                            report = {"status": "unsupported", "reason": f"host scan failed ({type(error).__name__})"}
-                        logger.info("%s", json.dumps({**context, **report}, allow_nan=False))
-
-                    seq_len = self._config.train.seq_len
-                    max_documents = self._config.max_num_documents
-                    self._packed_extent_shadow_future = asyncio.get_running_loop().run_in_executor(None, observe_extent)
+            batch, loss_by_version = self._pack_training_groups(batcher, groups)
+            dp_rank, column_groups = self._packed_rank_column(batch, expected_version, metrics)
             threshold = self._config.resources.trainer_cache_release_free_fraction
             if expected_version > 0 and threshold is not None:
                 metrics.update(_check_trainer_cache(threshold))
@@ -2947,6 +2915,14 @@ class TrainerService:
                 if per_microbatch_keys:
                     metrics[PER_MICROBATCH_KEYS_METRIC] = per_microbatch_keys
             self._extract_batch_metrics(batch, metrics, nonfinite)
+            age_tokens = policy_age_loss_tokens(
+                loss_by_version,
+                trainer_version=expected_version,
+                denominator=metrics.get("batch/num_loss_tokens"),
+                mask_changed=self._config.algorithm.tis is not None,
+            )
+            if age_tokens is not None:
+                metrics[LOSS_TOKENS_BY_POLICY_AGE] = age_tokens
             # The actor-critic write-back metrics were computed from the real
             # packed arrays before forward_backward; they join the manifest in
             # the same pre-commit extraction window. An undefined value (e.g.
@@ -2969,61 +2945,627 @@ class TrainerService:
                         self._engine.model_parts[0], microbatch_groups, draft_taps, expected_version
                     ))
                 metrics["compute/mtp_s"] = time.monotonic() - draft_start
-            optimizer_start = time.monotonic()
-            probe = self._muon_expert_probe
-            runtime_scope = contextlib.nullcontext()
-            if self._plan.rl.inkling2_muon_runtime_probe:
-                from titaninfra.optimizers.muon import observe_muon_ns_runtime
-
-                runtime_scope = observe_muon_ns_runtime()
-            with (
-                phase("trainer.optimizer", policy_version=expected_version),
-                probe.observe() if probe is not None else contextlib.nullcontext(),
-                runtime_scope as ns_runtime,
-            ):
-                grad_norm_raw = self._engine.optim_step()
-            metrics["compute/optimizer_s"] = time.monotonic() - optimizer_start
-            compute_seconds = (
-                metrics["compute/forward_backward_s"] + metrics["compute/optimizer_s"] + metrics.get("compute/mtp_s", 0)
-            )
-            if compute_seconds and metrics.get("batch/num_routing_tokens"):
-                metrics["compute/tokens_per_second"] = metrics["batch/num_routing_tokens"] / compute_seconds
-            if self._engine.num_completed_steps != expected_version + 1:
-                raise TrainerStateError(
-                    f"engine completed {self._engine.num_completed_steps} steps, expected "
-                    f"{expected_version + 1}; the optimizer-step contract is violated"
-                )
-            if self._mtp is not None:
-                metrics["mtp/version"] = self._mtp.commit(self._engine.num_completed_steps)
-            try:
-                grad_norm = coerce_scalar(grad_norm_raw)
-            except TypeError as exc:
-                # The optimizer step DID commit: record the commit before
-                # raising so the transaction state stays knowable (a retry at
-                # the old version would otherwise double-step).
-                self._version = self._engine.num_completed_steps
-                raise TrainerStateError(
-                    f"optimizer step committed policy_version {self._version} but the "
-                    f"grad norm could not be converted to a JSON-safe scalar: {exc}"
-                ) from exc
-            metrics["grad_norm"] = grad_norm
-            if grad_norm is None:
-                nonfinite.append("grad_norm")
+            ns_runtime = self._optim_step(expected_version, metrics, nonfinite)
             metrics[NONFINITE_KEYS_METRIC] = sorted(set(nonfinite))
         finally:
             if batch is not None:
                 await batcher.maybe_release_oldest_batch()
         self._version = self._engine.num_completed_steps
+        self._extract_post_optimizer_metrics(ns_runtime, metrics)
+        if self._logprob_observer is not None and self._plan.enabled:
+            output = getattr(self, "monitoring_output", None)
+            if output is not None:
+                # The behavior policy may be older. Label the forward pass by
+                # its trainer version, independently of the following export.
+                output.state.setdefault("trainer_numerics", {})["loss"] = {
+                    "trainer_version": expected_version,
+                    "dtypes": self._logprob_observer.observed_dtypes,
+                }
+        if gae_evidence is not None:
+            # Post-commit: only a committed update leaves an evidence record,
+            # so a step-{N} record always belongs to a real optimizer update.
+            self._persist_gae_evidence(self._version, gae_evidence)
+        self._release_post_optimizer_cache(expected_version, metrics)
+        return TrainStepResult(policy_version=self._version, metrics=metrics)
+
+    async def train_stream_with_metrics(
+        self,
+        batches: Sequence[Sequence[RolloutGroup]],
+        expected_version: int,
+    ) -> TrainStepResult:
+        """Accumulate ordered groups and run exactly one optimizer update."""
+        if not batches or not all(batches):
+            raise ValueError("stream training requires one or more nonempty dispatches")
+        await self.begin_stream(expected_version)
+        try:
+            for groups in batches:
+                await self.accumulate_stream(groups, expected_version)
+            return await self.finalize_stream(expected_version)
+        except BaseException:
+            if self._stream_update is not None and not self._stream_failed:
+                await self.abort_stream(expected_version)
+            raise
+
+    def _require_no_open_stream(self) -> None:
+        if self._stream_failed:
+            raise TrainerStateError("stream training failed; restore a committed barrier")
+        if self._stream_update is not None:
+            raise TrainerStateError("finish or abort the open stream training update first")
+
+    def _check_stream_version(self, expected_version: int) -> None:
+        self._ensure_initialized()
+        if self._stream_failed:
+            raise TrainerStateError("stream training failed; restore a committed barrier")
+        if expected_version != self._version:
+            raise StaleVersionError(
+                f"stream expected_version={expected_version} but the committed policy version is {self._version}"
+            )
+
+    def _active_stream(self, expected_version: int) -> StreamTrainingUpdate:
+        self._check_stream_version(expected_version)
+        update = self._stream_update
+        if update is None or update.busy:
+            raise TrainerStateError("stream training requires an open update with no active dispatch")
+        return update
+
+    def _agree_stream_dispatch(
+        self, receipt: tuple[Any, ...], error: Exception | None = None,
+    ) -> None:
+        """Fail all ranks before backward or optimizer if a receipt disagrees."""
+        import torch.distributed as dist
+
+        error_text = None if error is None else f"{type(error).__name__}: {error}"
+        if dist.is_initialized() and dist.get_world_size() > 1:
+            received = [None] * dist.get_world_size()
+            dist.all_gather_object(received, (receipt, error_text))
+            failures = [f"rank {rank}: {item[1]}" for rank, item in enumerate(received) if item[1]]
+            if failures:
+                raise TrainerStateError(f"stream receipt failed: {'; '.join(failures)}") from error
+            if any(item[0] != receipt for item in received):
+                raise TrainerStateError("trainer ranks disagree on the stream receipt")
+        if error is not None:
+            raise error
+
+    async def begin_stream(self, expected_version: int) -> None:
+        """Freeze the version and prepare one trainer gradient transaction."""
+        self._check_stream_version(expected_version)
+        self._require_no_open_stream()
+        algorithm = self._config.algorithm
+        if (
+            algorithm.name != "grpo"
+            or algorithm.loss_reduction != "token_mean"
+            or algorithm.tis is not None
+            or self._mtp is not None
+            or self._config.generator.image_inputs
+            or self._logprob_observer is not None
+            or self._plan.rl.block_metrics
+        ):
+            raise TrainerStateError("stream training requires a single text GRPO token-mean objective")
+        denominator = self._config.train.seq_len
+        error = None
+        try:
+            self._engine.begin_update(denominator)
+        except Exception as exc:
+            error = exc
+        try:
+            self._agree_stream_dispatch(("begin", expected_version, denominator), error)
+        except BaseException:
+            self._discard_stream()
+            raise
+        self._stream_update = StreamTrainingUpdate(denominator)
+
+    def get_dp_rank(self) -> int:
+        self._ensure_initialized()
+        return _dp_rank(self._engine)
+
+    def packed_stream_options(self) -> dict[str, Any]:
+        """Report the initialized rank layout and packer options to the driver."""
+        self._ensure_initialized()
+        if self._config.generator.image_inputs:
+            raise TrainerStateError("global stream packing requires text inputs")
+        if (
+            self._config.balance_packed_rows
+            or self._config.packed_trim_alignment is not None
+            or self._plan.rl.packed_extent_shadow
+        ):
+            raise TrainerStateError("global stream packing requires balancing, trimming and extent shadow off")
+        if self._batcher_kwargs is None:
+            raise TrainerStateError("trainer batcher configuration is unavailable")
+        return {
+            "batcher_kwargs": {
+                **self._batcher_kwargs,
+                "pad_id": self._batcher.pad_id,
+                "hf_assets_path": None,
+            },
+            "pp_degree": self._config.model.pp,
+            "dp_shard": self._config.model.dp_shard,
+            "spread_sparse": (
+                self._config.max_num_documents == 1 and self._config.model.dp_replicate == 2
+            ),
+        }
+
+    async def accumulate_stream(
+        self, groups: Sequence[RolloutGroup], expected_version: int,
+    ) -> dict[str, Any]:
+        """Pack and consume a broadcast rollout dispatch on the local rank."""
+        return await self._accumulate_stream(expected_version, groups=groups)
+
+    async def accumulate_packed_stream(
+        self, packed: PackedRankBatch, expected_version: int,
+    ) -> dict[str, Any]:
+        """Consume this rank's remotely packed DP column in the same update."""
+        return await self._accumulate_stream(expected_version, packed=packed)
+
+    def _validate_packed_stream_column(
+        self, packed: PackedRankBatch, expected_version: int, batch_index: int,
+    ) -> None:
+        from titaninfra.rl.services.group_packing import validate_packed_rank_batch
+
+        options = self.packed_stream_options()["batcher_kwargs"]
+        manifest = packed.manifest
+        if (
+            type(manifest.update_key) is not int
+            or manifest.update_key != expected_version
+            or type(manifest.batch_index) is not int
+            or manifest.batch_index != batch_index
+        ):
+            raise TrainerStateError("packed dispatch does not belong to the open stream update")
+        if (
+            len(manifest.packed_group_ids) != len(manifest.group_ids)
+            or set(manifest.packed_group_ids) != set(manifest.group_ids)
+        ):
+            raise TrainerStateError("packed dispatch does not contain the admitted groups")
+        if (
+            getattr(self._engine, "_forward_backward_accelerator_graph_enabled", False)
+            and not getattr(self._engine, "_accelerator_graph_per_microbatch_group_enabled", False)
+            and len(packed.microbatch_groups) != 1
+        ):
+            raise TrainerStateError("RL all_groups graph replay requires one packed group. Use per_group or off.")
+        validate_packed_rank_batch(
+            packed,
+            dp_rank=self.get_dp_rank(),
+            dp_degree=options["dp_degree"],
+            num_pp_microbatches=options["num_pp_microbatches"],
+            slots_per_rank=options["num_tokens_per_microbatch_per_dp_rank"],
+            expert_replay=options.get("expert_replay"),
+        )
+
+    async def _accumulate_stream(
+        self, expected_version: int, *,
+        groups: Sequence[RolloutGroup] = (),
+        packed: PackedRankBatch | None = None,
+    ) -> dict[str, Any]:
+        update = self._active_stream(expected_version)
+        update.busy = True
+        batcher = batch = None
+        try:
+            group_ids: tuple[str, ...] = ()
+            behavior_versions: tuple[int, ...] = ()
+            packed_manifest = None
+            metrics: dict[str, Any] = {}
+            error = None
+            try:
+                group_ids = (
+                    tuple(group.group_id for group in groups) if packed is None else packed.manifest.group_ids
+                )
+                if len(set(group_ids)) != len(group_ids) or set(group_ids).intersection(update.group_ids):
+                    raise TrainerStateError("duplicate rollout group in the open training update")
+                if len(update.group_ids) + len(group_ids) > self._config.algorithm.num_prompts_per_step:
+                    raise TrainerStateError("stream update exceeds num_prompts_per_step")
+                if not group_ids:
+                    raise TrainerStateError("stream dispatch requires at least one admitted group")
+                max_age = getattr(self._config.schedule, "max_policy_age", 0)
+                if packed is None:
+                    behavior_versions = tuple(
+                        _stream_behavior_version(group, expected_version, max_age) for group in groups
+                    )
+                    batcher = self._batcher_for_group_count(len(groups), fresh=True)
+                    batch, loss_by_version = self._pack_training_groups(batcher, groups)
+                    _, column = self._packed_rank_column(batch, expected_version, metrics)
+                else:
+                    behavior_versions = packed.manifest.behavior_versions
+                    for group_id, version in zip(group_ids, behavior_versions, strict=True):
+                        _check_stream_behavior_version(group_id, version, expected_version, max_age)
+                    self._validate_packed_stream_column(packed, expected_version, len(update.batch_metrics))
+                    packed_manifest = packed.manifest
+                    loss_by_version = dict(packed_manifest.loss_tokens_by_behavior_version)
+                    batch, column = packed, packed.microbatch_groups
+                self._extract_batch_metrics(batch, metrics, [])
+                age_tokens = policy_age_loss_tokens(
+                    loss_by_version,
+                    trainer_version=expected_version,
+                    denominator=metrics.get("batch/num_loss_tokens"),
+                )
+                if age_tokens is not None:
+                    metrics[LOSS_TOKENS_BY_POLICY_AGE] = age_tokens
+                samples = self._training_sample_count(batch)
+                if metrics.get("batch/num_loss_tokens", 0) <= 0:
+                    raise TrainerStateError("stream dispatch has zero supervised tokens")
+                if metrics.get("batch/num_routing_tokens", 0) <= 0:
+                    raise TrainerStateError("stream dispatch has zero routing tokens")
+                microbatch_groups = [
+                    [microbatch.preprocess_images() for microbatch in group] for group in column
+                ]
+                threshold = self._config.resources.trainer_cache_release_free_fraction
+                if expected_version > 0 and threshold is not None and not update.batch_metrics:
+                    metrics.update(_check_trainer_cache(threshold))
+            except Exception as exc:
+                error = exc
+            receipt = (
+                "accumulate", expected_version, len(update.batch_metrics), group_ids, behavior_versions,
+                metrics.get("batch/num_loss_tokens"), metrics.get("batch/num_routing_tokens"),
+                metrics.get("batch/num_groups"),
+                metrics.get(LOSS_TOKENS_BY_POLICY_AGE),
+                packed_manifest,
+            )
+            self._agree_stream_dispatch(receipt, error)
+            started = time.monotonic()
+            microbatch_count = sum(map(len, microbatch_groups))
+            try:
+                with (
+                    phase(
+                        "trainer.forward_backward",
+                        policy_version=expected_version,
+                        microbatch_count=microbatch_count,
+                    ),
+                    _tail_cache_guard(
+                        self._engine,
+                        self._config.resources.trainer_tail_cache_release_free_fraction,
+                        expected_version,
+                        microbatch_count,
+                        metrics,
+                    ),
+                ):
+                    result = self._engine.accumulate(
+                        microbatch_groups=microbatch_groups,
+                        global_routing_token_counts=batch.global_routing_token_counts,
+                    )
+            except BaseException:
+                self._stream_failed = True
+                raise
+            metrics["compute/forward_backward_s"] = time.monotonic() - started
+            error = None
+            try:
+                loss = coerce_scalar(result.loss)
+                if loss is None:
+                    raise TrainerStateError("stream dispatch has a nonfinite loss")
+                flops = getattr(result, "num_flops", None)
+                if isinstance(flops, (int, float)) and math.isfinite(flops):
+                    metrics["compute/local_num_flops"] = float(flops)
+                aggregated, nonfinite, _ = combine_microbatch_scalars(result.loss_metrics or ())
+            except Exception as exc:
+                error = exc
+            finally:
+                release_batcher, batcher = batcher, None
+                try:
+                    if release_batcher is not None:
+                        await release_batcher.maybe_release_oldest_batch()
+                except Exception as exc:
+                    if error is None:
+                        error = exc
+            self._agree_stream_dispatch(("backward", *receipt), error)
+            metrics["stream/group_ids"] = group_ids
+            metrics["stream/behavior_versions"] = behavior_versions
+            update.group_ids.extend(group_ids)
+            update.batch_metrics.append(metrics)
+            update.samples.append(samples)
+            update.loss_sums.append(float(loss))
+            update.loss_metrics.append(aggregated)
+            update.nonfinite_keys.update(nonfinite)
+            return {
+                "group_ids": group_ids,
+                "batch_index": len(update.batch_metrics) - 1,
+                "loss_tokens": metrics["batch/num_loss_tokens"],
+                "routing_tokens": metrics["batch/num_routing_tokens"],
+            }
+        except BaseException:
+            if not self._stream_failed:
+                self._discard_stream()
+            raise
+        finally:
+            try:
+                if batch is not None and batcher is not None:
+                    await batcher.maybe_release_oldest_batch()
+            finally:
+                update.busy = False
+
+    async def finalize_stream(self, expected_version: int) -> TrainStepResult:
+        """Check every rank, normalize gradients and commit the open update."""
+        update = self._active_stream(expected_version)
+        error = None
+        nonfinite = list(update.nonfinite_keys)
+        try:
+            if not update.group_ids or update.loss_token_count <= 0:
+                raise TrainerStateError("cannot commit an empty stream update")
+            metrics = update.merge_metrics()
+            replay_drain = getattr(self._engine, "drain_expert_replay_metrics", None)
+            if callable(replay_drain):
+                replay = replay_drain()
+                if not replay:
+                    raise TrainerStateError("stream expert replay did not report consumed routes")
+                metrics.update(replay)
+                if "train_batch/num_training_samples" in metrics:
+                    metrics["expert_replay/num_samples"] = metrics["train_batch/num_training_samples"]
+            for key, value in self._current_lr_metrics().items():
+                metrics[key] = coerce_scalar(value)
+                if metrics[key] is None:
+                    nonfinite.append(key)
+            self._engine.finalize_gradients(update.loss_token_count)
+        except Exception as exc:
+            error = exc
+        try:
+            self._agree_stream_dispatch(
+                ("finalize", expected_version, tuple(update.group_ids), update.loss_token_count), error,
+            )
+        except BaseException:
+            self._discard_stream()
+            raise
+        try:
+            ns_runtime = self._optim_step(expected_version, metrics, nonfinite)
+        except BaseException:
+            if self._version != expected_version:
+                self._engine.finish_update()
+                self._stream_update = None
+            else:
+                self._stream_failed = True
+            raise
+        self._engine.finish_update()
+        self._stream_update = None
+        self._extract_post_optimizer_metrics(ns_runtime, metrics)
+        self._release_post_optimizer_cache(expected_version, metrics)
+        metrics[NONFINITE_KEYS_METRIC] = sorted(set(nonfinite))
+        return TrainStepResult(policy_version=self._version, metrics=metrics)
+
+    def _discard_stream(self) -> None:
+        try:
+            self._engine.abort_update()
+        except BaseException:
+            self._stream_failed = True
+            raise
+        else:
+            self._stream_update = None
+
+    async def abort_stream(self, expected_version: int) -> None:
+        """Discard an uncommitted update after its last dispatch has joined."""
+        self._check_stream_version(expected_version)
+        if self._stream_update is not None:
+            self._active_stream(expected_version)
+            self._discard_stream()
+
+    def _batcher_for_group_count(self, group_count: int, *, fresh: bool = False) -> Any:
+        num_prompts = self._config.algorithm.num_prompts_per_step
+        if not 1 <= group_count <= num_prompts:
+            raise ValueError(
+                f"train accepts 1 to num_prompts_per_step={num_prompts} groups, got {group_count}"
+            )
+        batcher = self._batcher
+        if fresh or group_count < num_prompts:
+            if self._batcher_kwargs is None:
+                raise TrainerStateError("trainer batcher configuration is unavailable")
+            batcher = self._batcher_factory(
+                **{
+                    **self._batcher_kwargs,
+                    "num_prompts_per_train_step": group_count,
+                }
+            )
+        return batcher
+
+    def _pack_training_groups(
+        self, batcher: Any, groups: Sequence[RolloutGroup]
+    ) -> tuple[Any, dict[int, int] | None]:
+        batch = None
+        loss_by_version: dict[int, int] | None = {} if hasattr(batcher, "num_tokens_to_pack") else None
+        for group in groups:
+            converted = self._group_bridge(group, self._config.algorithm)
+            if loss_by_version is not None:
+                for sample in converted.training_samples:
+                    if batcher.num_tokens_to_pack(sample) > batcher.seq_len:
+                        continue  # The pinned Batcher drops these before constructing its denominator.
+                    version = sample.min_policy_version
+                    if type(version) is not int or version != sample.max_policy_version:
+                        loss_by_version = None
+                        break
+                    loss_by_version[version] = loss_by_version.get(version, 0) + sample_loss_tokens(sample)
+            batch, _trainable = batcher.add_training_samples(
+                training_sample_group=converted
+            )
+        if batch is None:
+            raise TrainerStateError(
+                f"{len(groups)} group(s) did not complete one training batch: "
+                "the in-process batcher was configured for exactly the "
+                "number of admitted non-degenerate groups"
+            )
+        return batch, loss_by_version
+
+    def _packed_rank_column(self, batch: Any, expected_version: int, metrics: dict[str, Any]) -> tuple[int, Any]:
+        """Validate the shared grid and read this rank's ordered DP column."""
+        # Check the replicated batch before reporting counters, old-policy
+        # scoring or any training collective. Keep the original shapes.
+        for name in ("global_loss_token_counts", "global_routing_token_counts"):
+            receipt = getattr(batch, name)
+            if hasattr(receipt, "shape"):
+                single_objective_count(receipt, name)
+        # The packed grid is [group][microbatch][dp_rank]
+        # (upstream TrainerStepBatch.microbatch_groups). Each engine rank
+        # consumes only its own dp column — the upstream controller slices
+        # per rank before forward/backward — and only the selected leaves
+        # are preprocessed; the batch token counts pass through verbatim.
+        dp_rank = _dp_rank(self._engine)
+        spread = (
+            self._config.max_num_documents == 1
+            and self._config.model.dp_replicate == 2
+            and self._config.algorithm.name == "grpo"
+            and self._config.algorithm.tis is None
+        )
+        grid = batch.microbatch_groups
+        if self._batcher_kwargs is not None:
+            _validate_packed_grid(grid, self._engine, self._batcher_kwargs)
+        if spread:
+            grid = [
+                [_spread_sparse_row(row, dp_shard=self._config.model.dp_shard) for row in group]
+                for group in grid
+            ]
+        if self._config.balance_packed_rows:
+            from titaninfra.rl.diagnostics.packing_balance import balance_rows
+
+            # Every rank already has the same grid. Only move whole leaves
+            # before selecting the local column, including any R3 payload.
+            if any(len(group) != 1 for group in grid):
+                raise TrainerStateError("packed balancing requires one PP microbatch per group")
+            rows, report = balance_rows((group[0] for group in grid), dp_shard=self._config.model.dp_shard)
+            grid = [[row] for row in rows]
+            metrics["packing/changed"] = int(report["changed"])
+            for side in ("before", "after"):
+                for axis, values in report[side].items():
+                    for key in ("rank_total_tail", "replica_total_tail", "rank_microbatch_peak"):
+                        metrics[f"packing/{side}/{axis}/{key}"] = values[key]
+        alignment = getattr(self._config, "packed_trim_alignment", None)
+        shadow_enabled = self._plan.rl.packed_extent_shadow and dp_rank == 0 and _trainer_rank() == 0
+        trim_plans = [] if alignment is not None and shadow_enabled else None
+        if alignment is not None or shadow_enabled:
+            dp_degree = _dp_degree(self._engine)
+            # VisionBatcher keys scatter metadata by renderer family.
+            vision_family = (
+                self._config.renderer.family if self._config.generator.image_inputs else self._config.model.family
+            )
+        if alignment is None:
+            column_groups = [[row[dp_rank] for row in group] for group in grid]
+        else:
+            from titaninfra.rl.services.packed_trim import trim_rank_column
+
+            trim_start = time.monotonic()
+            column_groups, trim_metrics = trim_rank_column(
+                grid, dp_rank=dp_rank, dp_degree=dp_degree,
+                alignment=alignment, width=self._config.train.seq_len,
+                expect_r3=self._config.algorithm.expert_replay.enabled,
+                model_family=vision_family,
+                global_loss_token_counts=batch.global_loss_token_counts,
+                global_routing_token_counts=batch.global_routing_token_counts,
+                shadow_plans=trim_plans,
+            )
+            metrics.update(trim_metrics)
+            metrics["packing/trim_seconds"] = time.monotonic() - trim_start
+        if shadow_enabled:
+            model = self._config.model
+            algorithm = self._config.algorithm
+            logging_config = self._config.train.logging
+            context = {
+                "event": "packed_extent_shadow",
+                "stage": "pre_forward",
+                "schema_version": 1,
+                "policy_version": expected_version,
+                "run_id": logging_config.run_id,
+                "attempt": logging_config.attempt,
+                "model_family": model.family,
+                "attention_backend": model.attn_backend,
+                "algorithm": algorithm.name,
+            }
+            pending = getattr(self, "_packed_extent_shadow_future", None)
+            if pending is not None and not pending.done():
+                logger.info("%s", json.dumps({**context, "status": "skipped", "reason": "previous scan in flight"}))
+            else:
+                # When trimming is active, the background task holds receipts
+                # only. The standalone shadow still reads the host grid.
+                shadow_grid = grid if trim_plans is None else None
+
+                def observe_extent() -> None:
+                    try:
+                        if (
+                            algorithm.name != "grpo" or algorithm.tis is not None
+                            or (model.tp, model.cp, model.pp) != (1, 1, 1)
+                        ):
+                            report = {"status": "unsupported", "reason": "requires GRPO without TIS and TP/CP/PP=1"}
+                        elif trim_plans is not None:
+                            from titaninfra.rl.diagnostics.packed_extent_adapter import (
+                                summarize_validated_trim_plans,
+                            )
+
+                            report = summarize_validated_trim_plans(
+                                trim_plans,
+                                dp_degree=dp_degree,
+                                ep_degree=model.ep,
+                                alignment=algorithm.num_loss_chunks,
+                            )
+                            report["status"] = "planned"
+                        else:
+                            from titaninfra.rl.diagnostics.packed_extent_adapter import summarize_packed_grid
+
+                            varlen = model.attn_backend == "varlen"
+                            report = summarize_packed_grid(
+                                shadow_grid,
+                                dp_degree=dp_degree,
+                                ep_degree=model.ep,
+                                alignment=algorithm.num_loss_chunks,
+                                max_context_length=seq_len if varlen else None,
+                                max_num_documents=max_documents if varlen else None,
+                                expect_r3=algorithm.expert_replay.enabled,
+                                model_family=vision_family,
+                            )
+                            if not report["planned_rows"]:
+                                report["status"] = "unsupported"
+                            else:
+                                report["status"] = "partial" if report["unsupported_rows"] else "planned"
+                    except Exception as error:
+                        report = {"status": "unsupported", "reason": f"host scan failed ({type(error).__name__})"}
+                    logger.info("%s", json.dumps({**context, **report}, allow_nan=False))
+
+                seq_len = self._config.train.seq_len
+                max_documents = self._config.max_num_documents
+                self._packed_extent_shadow_future = asyncio.get_running_loop().run_in_executor(None, observe_extent)
+        return dp_rank, column_groups
+
+    def _optim_step(
+        self, expected_version: int, metrics: dict[str, Any], nonfinite: list[str],
+    ) -> Any:
+        """Run the single optimizer update for either training path."""
+        optimizer_start = time.monotonic()
+        probe = self._muon_expert_probe
+        runtime_scope = contextlib.nullcontext()
+        if self._plan.rl.inkling2_muon_runtime_probe:
+            from titaninfra.optimizers.muon import observe_muon_ns_runtime
+
+            runtime_scope = observe_muon_ns_runtime()
+        with (
+            phase("trainer.optimizer", policy_version=expected_version),
+            probe.observe() if probe is not None else contextlib.nullcontext(),
+            runtime_scope as ns_runtime,
+        ):
+            grad_norm_raw = self._engine.optim_step()
+        metrics["compute/optimizer_s"] = time.monotonic() - optimizer_start
+        compute_seconds = (
+            metrics["compute/forward_backward_s"] + metrics["compute/optimizer_s"] + metrics.get("compute/mtp_s", 0)
+        )
+        if compute_seconds and metrics.get("batch/num_routing_tokens"):
+            metrics["compute/tokens_per_second"] = metrics["batch/num_routing_tokens"] / compute_seconds
+        if self._engine.num_completed_steps != expected_version + 1:
+            raise TrainerStateError(
+                f"engine completed {self._engine.num_completed_steps} steps, expected "
+                f"{expected_version + 1}; the optimizer-step contract is violated"
+            )
+        self._version = self._engine.num_completed_steps
+        if self._mtp is not None:
+            metrics["mtp/version"] = self._mtp.commit(self._version)
+        try:
+            grad_norm = coerce_scalar(grad_norm_raw)
+        except TypeError as exc:
+            raise TrainerStateError(
+                f"optimizer step committed policy_version {self._engine.num_completed_steps} but the "
+                f"grad norm could not be converted to a JSON-safe scalar: {exc}"
+            ) from exc
+        metrics["grad_norm"] = grad_norm
+        if grad_norm is None:
+            nonfinite.append("grad_norm")
+        return ns_runtime
+
+    def _extract_post_optimizer_metrics(self, ns_runtime: Any, metrics: dict[str, Any]) -> None:
         if ns_runtime is not None:
             metrics["diagnostics/muon_ns_runtime"] = json.dumps(
                 {"rank": _trainer_rank(), "version": self._version, **ns_runtime}, sort_keys=True
             )
         if self._muon_expert_probe is not None:
             metrics.update(self._muon_expert_probe.require_complete())
-        if gae_evidence is not None:
-            # Post-commit: only a committed update leaves an evidence record,
-            # so a step-{N} record always belongs to a real optimizer update.
-            self._persist_gae_evidence(self._version, gae_evidence)
+
+    def _release_post_optimizer_cache(self, expected_version: int, metrics: dict[str, Any]) -> None:
         # Disjoint trainers can still need fresh segments for the publisher's
         # collectives. A pre-forward check cannot see this step's cached blocks.
         resources = self._config.resources
@@ -3038,7 +3580,6 @@ class TrainerService:
                 key.replace("memory/cache_", "memory/post_step_cache_"): value
                 for key, value in values.items()
             })
-        return TrainStepResult(policy_version=self._version, metrics=metrics)
 
     def _current_lr_metrics(self) -> Mapping[str, Any]:
         """The learning rates the upcoming optimizer update will actually use.
@@ -3441,6 +3982,15 @@ class TrainerService:
     async def save_checkpoint(
         self, state: Mapping[str, Any], *, optimizer_updated: bool = True, force: bool = False
     ) -> bool:
+        """Serialize checkpoint work against close and other save requests."""
+        async with self._checkpoint_lifecycle_lock:
+            return await self._save_checkpoint_locked(
+                state, optimizer_updated=optimizer_updated, force=force
+            )
+
+    async def _save_checkpoint_locked(
+        self, state: Mapping[str, Any], *, optimizer_updated: bool = True, force: bool = False
+    ) -> bool:
         """Mirror every commit and return whether this version has a durable barrier.
 
         All ranks save full training state on due updates. Rank zero writes
@@ -3448,6 +3998,7 @@ class TrainerService:
         checkpoints, so an unsaved version remains entirely in memory.
         """
         self._ensure_initialized()
+        self._require_no_open_stream()
         if not isinstance(state, Mapping):
             raise TypeError(
                 f"save_checkpoint state must be a Mapping, got {type(state).__name__}"
@@ -3471,7 +4022,7 @@ class TrainerService:
             payload[_LENGTH_PENALTY_KEY] = length_penalty
         previous_state = self._joint_state
         if previous_state is not None:
-            _check_mini_optimizer(payload.get(_MINI_DIST_MUON_KEY), previous_state)
+            _check_bound_optimizer(payload, previous_state)
         if previous_state is not None and (
             previous_state.get("policy_version", 0) > 0 or _FLEX_DYNAMIC_KEY in previous_state
         ):
@@ -3549,7 +4100,7 @@ class TrainerService:
                 f"{self._engine.num_completed_steps})"
             )
         bound = self._task_pair_digest is not None or self._mtp is not None
-        verify_files = bound or _MINI_DIST_MUON_KEY in payload
+        verify_files = bound or any(key in payload for key in DIST_MUON_KEYS)
         if policy_version > 0 and not optimizer_updated:
             # A draw without an update has no new publish in its journal.
             # Retain the policy's evidence while advancing the controller
@@ -3623,11 +4174,12 @@ class TrainerService:
                     and on_disk_bound != (_RENDERER_EFFORT_KEY in previous_state)
                 ):
                     raise TrainerStateError("renderer_effort presence changed before an empty checkpoint refresh")
-        # An empty update may refresh a legacy sidecar but cannot upgrade
-        # its mirror, which only changes when DCP is written.
-        if renderer_effort is not None and (optimizer_updated or on_disk_bound or (
-            not save_weights and previous_state and _RENDERER_EFFORT_KEY in previous_state
-        )):
+        # Empty draws preserve the binding of the current policy, including
+        # between DCP writes. A legacy sidecar must still match its unbound mirror.
+        keep_effort = on_disk_bound if durable else (
+            previous_state is not None and _RENDERER_EFFORT_KEY in previous_state
+        )
+        if renderer_effort is not None and (optimizer_updated or keep_effort):
             payload[_RENDERER_EFFORT_KEY] = renderer_effort
         else:
             payload.pop(_RENDERER_EFFORT_KEY, None)
@@ -3641,9 +4193,11 @@ class TrainerService:
 
         worker = getattr(self, "monitoring_output", None)
         monitor = getattr(worker, "monitor", None)
-        started_ns = time.monotonic_ns() if monitor is not None else None
+        worker_dir = getattr(worker, "directory", None) if monitor is None else None
+        record_timing = monitor is not None or worker_dir is not None
+        started_ns = time.monotonic_ns() if record_timing else None
         phases = {}
-        scan_stats = {} if monitor is not None else None
+        scan_stats = {} if record_timing else None
         failed_stage = None
         error_type = None
         receipt = None
@@ -3651,7 +4205,7 @@ class TrainerService:
         @contextmanager
         def measure(stage):
             nonlocal failed_stage
-            if monitor is None:
+            if not record_timing:
                 yield
                 return
             begin_ns = time.monotonic_ns()
@@ -3668,6 +4222,28 @@ class TrainerService:
                     "seconds": (end_ns - begin_ns) / 1_000_000_000,
                 }
 
+        def emit_checkpoint_stage(stage, *, flush=False):
+            if monitor is None:
+                return
+            try:
+                monitor.safe_emit(
+                    {
+                        "event": "checkpoint_stage",
+                        "policy_version": policy_version,
+                        "step_serial": payload["step_serial"],
+                        "rank": _trainer_rank(),
+                        "stage": stage,
+                        "monotonic_ns": time.monotonic_ns(),
+                    }
+                )
+                if flush:
+                    flush_events = getattr(monitor, "flush", None)
+                    if callable(flush_events):
+                        flush_events()
+            except Exception:
+                # Checkpoint diagnostics must never prevent the actual save.
+                pass
+
         try:
             if optimizer_updated:
                 # TorchTitan checks its interval again. Its last-step path can
@@ -3679,12 +4255,32 @@ class TrainerService:
                 try:
                     if self._muon_expert_probe is not None:
                         self._muon_expert_probe.readback("before_save", self._version, _trainer_rank())
+                    import torch
+
+                    # Both the device used for object collectives and the
+                    # stream ordering the model reads are thread-local.
+                    stream = torch.cuda.current_stream() if torch.cuda.is_initialized() else None
+
+                    def save_engine():
+                        with contextlib.ExitStack() as stack:
+                            if stream is not None:
+                                stack.enter_context(torch.cuda.device(stream.device))
+                                stack.enter_context(torch.cuda.stream(stream))
+                            return self._engine.save_checkpoint(last_step=False)
+
+                    emit_checkpoint_stage("dcp_save_started", flush=True)
                     with measure("dcp_save"):
-                        if self._engine.save_checkpoint(last_step=False) is not True:
+                        if await _checkpoint_io(save_engine) is not True:
                             raise TrainerStateError("engine did not confirm the requested checkpoint")
                 finally:
                     if override:
                         manager.interval = interval
+                metadata = step_dir / ".metadata"
+                emit_checkpoint_stage(
+                    "dcp_save_returned"
+                    if metadata.is_file()
+                    else "dcp_save_returned_without_metadata"
+                )
             if _trainer_rank() == 0:
                 if self._vocab_override:
                     from titaninfra.recipes.action.assets import copy_override, read_override
@@ -3702,11 +4298,14 @@ class TrainerService:
 
                         writers = dist.get_world_size() if dist.is_initialized() else 1
                         with measure("integrity_scan"):
-                            receipt = build_checkpoint_integrity(
-                                step_dir,
-                                expected_rank_count=writers,
-                                hash_workers=self._config.resources.checkpoint_hash_workers,
-                                scan_stats=scan_stats,
+                            receipt = await _checkpoint_io(
+                                lambda: build_checkpoint_integrity(
+                                    step_dir,
+                                    expected_rank_count=writers,
+                                    hash_workers=self._config.resources.checkpoint_hash_workers,
+                                    prefetch_depth=getattr(self._config.resources, "checkpoint_prefetch_depth", 0),
+                                    scan_stats=scan_stats,
+                                )
                             )
                     else:
                         # Empty steps reuse the immutable DCP receipt and only advance the durable cursor.
@@ -3714,7 +4313,7 @@ class TrainerService:
                             previous = json.loads(sidecar.read_text(encoding="utf-8"))
                             if previous.get("task_pair_digest") != self._task_pair_digest:
                                 raise TrainerStateError("task pair changed on an empty checkpoint refresh")
-                            _check_mini_optimizer(payload.get(_MINI_DIST_MUON_KEY), previous)
+                            _check_bound_optimizer(payload, previous)
                             if previous.get("inkling2_mtp") != payload.get("inkling2_mtp"):
                                 raise TrainerStateError("draft changed on an empty checkpoint refresh")
                             receipt = previous[CHECKPOINT_INTEGRITY_KEY]
@@ -3725,7 +4324,7 @@ class TrainerService:
             error_type = type(error).__name__
             raise
         finally:
-            if monitor is not None:
+            if record_timing:
                 try:
                     finished_ns = time.monotonic_ns()
                     report = {
@@ -3756,13 +4355,24 @@ class TrainerService:
                                 min(self._config.resources.checkpoint_hash_workers, len(shards))
                                 if "integrity_scan" in phases else 0
                             ),
+                            integrity_prefetch_depth=(
+                                getattr(self._config.resources, "checkpoint_prefetch_depth", 0)
+                                if "integrity_scan" in phases else 0
+                            ),
                             dcp_shard_bytes=sum(shards),
                             dcp_metadata_bytes=files[".metadata"]["size_bytes"],
                         )
-                    # ResourceJournal stamps this event with host, rank, run and attempt.
-                    monitor.safe_emit(report)
-                    if error_type is not None:
-                        monitor.flush()
+                    if monitor is not None:
+                        monitor.safe_emit(report)
+                        if error_type is not None:
+                            monitor.flush()
+                    else:
+                        # Each worker owns its directory. Keep timings separate from
+                        # checkpoint-events.jsonl, which counts engine callbacks only.
+                        identity = ("task", "run_id", "attempt", "config_digest", "host", "pid", "role", "rank")
+                        report.update({key: worker.state.get(key) for key in identity})
+                        with (worker_dir / "checkpoint-timing.jsonl").open("a", encoding="utf-8") as stream:
+                            stream.write(json.dumps(report, allow_nan=False) + "\n")
                 except BaseException:
                     # A telemetry failure cannot change the checkpoint result or conceal the primary exception.
                     pass
@@ -3791,9 +4401,7 @@ class TrainerService:
             if mirrored is not None:
                 raise TrainerStateError("engine at step 0 unexpectedly restored an RL checkpoint mirror")
             state = _zero_joint_state()
-            optimizer = mini_dist_muon_digest(self._config)
-            if optimizer is not None:
-                state[_MINI_DIST_MUON_KEY] = optimizer
+            state.update(dist_muon_binding(self._config))
             if sampling is not None:
                 state[_CANDIDATE_KEY] = sampling
             return state
@@ -3878,7 +4486,9 @@ class TrainerService:
             # An empty synchronous step may refresh the sidecar without writing another DCP.
             if sampling is None and not _matches_empty_draws(self._config, sidecar, mirrored):
                 raise TrainerStateError("task pair cursor or totals disagree with the committed checkpoint")
-        elif _MINI_DIST_MUON_KEY in sidecar or any(sidecar.get(field) is not None for field in _PUBLICATION_FIELDS):
+        elif any(key in sidecar for key in DIST_MUON_KEYS) or any(
+            sidecar.get(field) is not None for field in _PUBLICATION_FIELDS
+        ):
             _check_publication(sidecar, mirrored, step)
         elif any(mirrored.get(field) is not None for field in _PUBLICATION_FIELDS):
             # Older unbound controllers erased both fields on empty refresh.
@@ -3928,6 +4538,7 @@ class TrainerService:
         ``initialize()``; raises :class:`TrainerStateError` after ``close()`.
         """
         self._ensure_initialized()
+        self._require_no_open_stream()
         if self._config.resources.is_colocated:
             for part in self._engine.model_parts:
                 part.zero_grad(set_to_none=True)
@@ -3954,6 +4565,7 @@ class TrainerService:
         from titaninfra.rl.weights.nccl_fanout import can_fanout, send_weights_fanout
 
         self._ensure_initialized()
+        self._require_no_open_stream()
         if version != self._version:
             raise StaleVersionError(
                 f"publish version={version} but the committed policy version is "
@@ -3984,6 +4596,16 @@ class TrainerService:
         timings = {"build_source_s": 0.0}
         if not self._transfer_engines:
             build_start = time.perf_counter()
+            phase_start = build_start
+
+            def finish_setup_phase(name: str) -> None:
+                # Partition the legacy build_source_s interval on this rank.
+                # Charge each collective wait once, to the phase it closes.
+                nonlocal phase_start
+                now = time.perf_counter()
+                timings[f"setup/{name}_s"] = now - phase_start
+                phase_start = now
+
             self._transfer_rank = _trainer_rank()
             plans = ()
             if native:
@@ -3996,6 +4618,7 @@ class TrainerService:
                     build_error = exc
                 output = getattr(self, "monitoring_output", None)
                 directory = getattr(output, "directory", None)
+                finish_setup_phase("source")
                 plans = preflight_channels(
                     self._transfer_source,
                     rank=self._transfer_rank,
@@ -4007,14 +4630,17 @@ class TrainerService:
                     policy_version=version,
                 )
                 self._channel_plans = plans
+                finish_setup_phase("plan")
             else:
                 self._transfer_source = self._build_weight_source()
+                finish_setup_phase("source")
             with channel_agreement("worker inventory") if native else nullcontext():
                 for generator_config in self._generator_configs:
                     client = self._weight_client_factory(generator_config)
                     self._transfer_clients.append(client)
                 if native and self._transfer_rank == 0:
                     initial_workers = await read_workers()
+            finish_setup_phase("inventory")
             journal = None
             if native and self._plan.diagnostics.resources.training_memory:
                 journal = getattr(getattr(self, "monitoring_output", None), "monitor", None)
@@ -4052,20 +4678,25 @@ class TrainerService:
                     self._transfer_engines.append(engine)
                     if native:
                         plans[index].check_engine(engine, self._transfer_rank)
+                finish_setup_phase("rendezvous")
                 if native and self._transfer_rank == 0:
                     self._channel_workers = await read_workers(initial_workers)
                 if native and len(plans) > 1 and not can_fanout(self._transfer_engines):
                     raise ValueError("Incompatible native NCCL channels cannot share the trainer gather")
-            timings["build_source_s"] = time.perf_counter() - build_start
+            finish_setup_phase("ready")
+            timings["build_source_s"] = phase_start - build_start
         # Stage the server-side label for this round (consumed by the adapter's
         # no-arg finish); the receipt below only exists after send_weights
         # returns without raising, so a failed round never reports a version.
         start = time.perf_counter()
         transaction = getattr(self._transfer_source, "publish_transaction", nullcontext)
         with transaction(), channel_agreement("publish") if native else nullcontext():
+            dense_fanout = self._config.weights.backend != "sparse_nccl" and (
+                native or can_fanout(self._transfer_engines)
+            )
             if self._config.weights.backend == "sparse_nccl":
                 await asyncio.to_thread(self._publish_sparse, version, timings)
-            elif native or can_fanout(self._transfer_engines):
+            elif dense_fanout:
                 import torch
 
                 for client in self._transfer_clients:
@@ -4090,12 +4721,19 @@ class TrainerService:
                     await asyncio.to_thread(engine.send_weights)
                     timings[f"per_channel_s.{index}"] = time.perf_counter() - channel_start
             if native and self._transfer_rank == 0:
-                for index, client in enumerate(self._transfer_clients):
-                    actual = await client._inner.current_version()
-                    if actual != str(version):
-                        raise RuntimeError(f"Replica {index} has stale version {actual!r}, expected {version}")
-                    logger.info("Dense weight replica=%d acknowledged version=%s", index, actual)
+                if not dense_fanout:
+                    # Sparse publication does not use send_weights_fanout, so
+                    # retain its existing per-replica version acknowledgement.
+                    for index, client in enumerate(self._transfer_clients):
+                        actual = await client._inner.current_version()
+                        if actual != str(version):
+                            raise RuntimeError(
+                                f"Replica {index} has stale version {actual!r}, expected {version}"
+                            )
+                        logger.info("Weight replica=%d acknowledged version=%s", index, actual)
+                readback_start = time.perf_counter()
                 channel_workers = await read_workers(self._channel_workers)
+                timings["worker_readback_s"] = time.perf_counter() - readback_start
                 output = getattr(self, "monitoring_output", None)
                 if output is not None:
                     output.state["weight_publish"] = {
@@ -4128,6 +4766,14 @@ class TrainerService:
             receipt = DraftPublishReceipt(**dataclasses.asdict(receipt), draft_export=exported)
         if self._muon_expert_probe is not None:
             self._muon_expert_probe.readback("after_publish", version, _trainer_rank())
+        if self._plan.enabled and (output := getattr(self, "monitoring_output", None)) is not None:
+            # Read only after publish_transaction exits. This rank can report
+            # its completed source pass, independently of receiver checksums.
+            dtypes = getattr(self._transfer_source, "observed_transfer_dtypes", None)
+            output.state.setdefault("trainer_numerics", {})["export"] = {
+                "policy_version": version,
+                "owner_dtypes": sorted(str(d).removeprefix("torch.") for d in dtypes) if dtypes else None,
+            }
         self._publish_incomplete = False
         return receipt
 
@@ -4182,20 +4828,23 @@ class TrainerService:
             for name, tensor in model_part.state_dict().items()
             if not name.startswith(VALUE_HEAD_STATE_DICT_PREFIX)
         }
-        trainable, frozen = _export_prefixes(self._config.model.family)
-        expected = _expected_hf_keys(self._hf_ckpt_path)
         adapter = engine.state_dict_adapter
-        if self._config.model.family == 'inkling2_loop':
-            from titaninfra.rl.weights.inkling import ServingAdapter, serving_names
+        if self._text_export is not None:
+            scope, expected = self._text_export
+        else:
+            trainable, frozen = _export_prefixes(self._config.model.family)
+            expected = _expected_hf_keys(self._hf_ckpt_path)
+            if self._config.model.family == "inkling2_loop":
+                from titaninfra.rl.weights.inkling import ServingAdapter, serving_names
 
-            expected = {name for key in expected for name in serving_names(key)}
-            trainable = ('model.llm.',)
-            adapter = ServingAdapter(adapter)
-        scope = export_scope_cls(
-            trainable_prefixes=trainable,
-            frozen_prefixes=frozen,
-            revision=self._hf_ckpt_path,
-        )
+                expected = {name for key in expected for name in serving_names(key)}
+                trainable = ("model.llm.",)
+                adapter = ServingAdapter(adapter)
+            scope = export_scope_cls(
+                trainable_prefixes=trainable,
+                frozen_prefixes=frozen,
+                revision=self._hf_ckpt_path,
+            )
         options = {}
         if self._config.weights.backend == "sparse_nccl":
             from vllm.distributed.weight_transfer.sparse_nccl_engine import SparseWeightPatch

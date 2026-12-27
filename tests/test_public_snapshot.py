@@ -210,6 +210,7 @@ def test_no_forbidden_release_content() -> None:
 # and their tests, CUDA arch build targets). Everything else must use neutral
 # wording such as "GPU dev node".
 _H20_HARDWARE_ALLOWLIST = frozenset({
+    "titaninfra/compile_cache/flashinfer.py",  # Qualified native build target.
     "titaninfra/profiling/op_efficiency.py",
     "tests/test_op_efficiency.py",
     "docker/titaninfra-full.Dockerfile",

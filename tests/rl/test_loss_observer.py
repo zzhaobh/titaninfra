@@ -408,3 +408,60 @@ def test_response_origin_uses_final_coordinates_after_empty_unequal_microbatch()
     maximum = result["max_abs_difference"]
     assert (first["packed_index"], first["request_id"], first["response_offset"]) == (4, "request-a", 0)
     assert (maximum["packed_index"], maximum["request_id"], maximum["response_offset"]) == (8, "request-b", 1)
+
+
+def test_observed_dtypes_cover_actual_chunks_without_changing_metrics():
+    observer = LogprobULPObserver(_FakeInnerLoss())
+    assert observer.observed_dtypes is None
+    logits, labels = _logits_labels(6, seed=42)
+    behavior = _expected_trainer_logprobs(logits, labels)
+    mb = SimpleNamespace(generator_logprobs=behavior, positions=torch.arange(6))
+    observer.reset(microbatch_groups=[[mb]])
+    # The live denominator can differ from the saved FP32 behavior under TIS.
+    mb.generator_logprobs = behavior.bfloat16()
+    for part, dtype in ((slice(0, 3), torch.float32), (slice(3, 6), torch.bfloat16)):
+        inputs = _loss_inputs(3, behavior=mb.generator_logprobs[part])
+        inputs["temperature"] = inputs["temperature"].to(dtype)
+        observer(logits[part].to(dtype), labels[part], **inputs)
+        assert observer.observed_dtypes is None
+    result = observer.drain()
+    assert result["count"] == 6 and "observed_dtypes" not in result
+    snapshot = observer.observed_dtypes
+    assert snapshot == {
+        "logits": ("bfloat16", "float32"),
+        "temperature": ("bfloat16", "float32"),
+        "generator_logprobs": ("bfloat16",),
+        "trainer_logprobs": ("float32",),
+    }
+    snapshot.clear()
+    assert observer.observed_dtypes["logits"] == ("bfloat16", "float32")
+    observer.reset()
+    assert observer.observed_dtypes is None
+    observer(logits, labels, **_loss_inputs(6))
+    observer.drain()
+    assert set(observer.observed_dtypes.values()) == {("float32",)}
+
+
+def test_observed_dtypes_need_a_successful_nonempty_drain():
+    from titaninfra.config import RolloutParityConfig
+
+    observer = LogprobULPObserver(_FakeInnerLoss(), parity=RolloutParityConfig(mode="native"))
+    logits, labels = _logits_labels(3, seed=27)
+    behavior = _expected_trainer_logprobs(logits, labels)
+    observer(logits, labels, **_loss_inputs(3, behavior=behavior))
+    observer.drain()
+    assert observer.observed_dtypes is not None
+    observer(logits, labels, **_loss_inputs(3, behavior=behavior + 1))
+    assert observer.observed_dtypes is None
+    with pytest.raises(ValueError, match="parity failed"):
+        observer.drain()
+    assert observer.observed_dtypes is None
+    observer = LogprobULPObserver(_FakeInnerLoss())
+    inputs = _loss_inputs(3)
+    inputs["loss_mask"].zero_()
+    observer(logits, labels, **inputs)
+    assert observer.drain()["count"] == 0
+    assert observer.observed_dtypes is None
+    observer._pending.append((behavior, behavior, torch.ones(3, dtype=torch.bool)))
+    assert observer.drain()["count"] == 3
+    assert observer.observed_dtypes is None

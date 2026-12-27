@@ -51,7 +51,6 @@ streams = [
         proportion=0.3,  # Sampling weight per packed row.
         pack_strategy=PackStrategy.FULL_SAMPLE,
         add_bos_eos=False,
-        truncate_at_last_segment=True,  # Prefer a complete segment when truncating.
     ),
 ]
 logging = LoggingConfig(

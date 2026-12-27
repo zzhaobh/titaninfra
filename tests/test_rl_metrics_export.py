@@ -313,6 +313,74 @@ def test_reward_scalars_report_scored_missing_and_zero_variance():
     }
 
 
+def test_reward_scalars_use_eligible_population_but_keep_attempt_counts():
+    from titaninfra.rl.diagnostics.metrics_projection import reward_scalars, rollout_scalars
+
+    summary = {
+        "num_groups": 3,
+        "num_rollouts": 6,
+        "eligible_groups": 2,
+        "eligible_rollouts": 3,
+        "truncated": {"count": 3, "ratio": 0.5},
+        "rewards": {
+            "per_group": [
+                {"num_rewards": 1, "rewards": [0.0], "mean": 0.0, "std": 0.0},
+                {"num_rewards": 1, "rewards": [1.0], "mean": 1.0, "std": 0.0},
+            ],
+            "zero_variance_groups": 2,
+        },
+    }
+    reward = reward_scalars(summary)
+    assert reward["reward/scored"] == 2
+    assert reward["reward/missing"] == 1
+    assert reward["reward/missing_ratio"] == 1 / 3
+    assert reward["reward/zero_variance_ratio"] == 1
+    assert reward["reward/zero_reward_group_ratio"] == reward["reward/pass_rate"] == 0.5
+    rollout = rollout_scalars(summary, status_counts={"completed": 3, "truncated_max_length": 3})
+    assert rollout["rollout/num_rollouts"] == 6
+    assert rollout["rollout/eligible_rollouts"] == 3
+    assert rollout["rollout/eligible_groups"] == 2
+    assert rollout["rollout/status_completed_ratio"] == rollout["rollout/truncated_ratio"] == 0.5
+
+
+def test_truncation_projection_preserves_explicit_zero_without_fabricating_rates():
+    from titaninfra.rl.diagnostics.metrics_projection import eval_scalars, reward_scalars, rollout_scalars
+
+    summary = {
+        "num_groups": 1,
+        "num_rollouts": 2,
+        "eligible_groups": 0,
+        "eligible_rollouts": 0,
+        "truncated": {"count": 2, "ratio": 1.0},
+        "rewards": {"per_group": [], "mean": None, "std": None, "zero_variance_groups": 0},
+    }
+    assert reward_scalars(summary) == {
+        "reward/scored": 0,
+        "reward/missing": 0,
+        "reward/zero_variance_groups": 0,
+    }
+    assert rollout_scalars(summary, status_counts=None)["rollout/eligible_rollouts"] == 0
+    assert eval_scalars({"summary": summary, "mean_reward": None, "comparison": {"num_reward_samples": 0}}) == {
+        "eval/eligible_rollouts": 0,
+        "eval/eligible_groups": 0,
+        "eval/truncated_count": 2,
+        "eval/truncated_ratio": 1.0,
+        "eval/zero_variance_groups": 0,
+        "eval/num_reward_samples": 0,
+    }
+
+
+def test_legacy_evaluation_replays_only_the_original_panel_keys():
+    from titaninfra.rl.diagnostics.metrics_projection import eval_scalars
+
+    record = {
+        "mean_reward": 0.0,
+        "summary": {"truncated": {"count": 1, "ratio": 0.5}},
+        "comparison": {"num_reward_samples": 1, "reward_mean": {"mean_delta": 0.0}},
+    }
+    assert eval_scalars(record) == {"eval/mean_reward": 0.0, "eval/delta_mean": 0.0}
+
+
 def test_reward_scalars_omit_counts_when_group_evidence_is_unavailable():
     from titaninfra.rl.diagnostics.metrics_projection import reward_scalars
 

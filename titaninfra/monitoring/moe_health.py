@@ -10,7 +10,7 @@ from __future__ import annotations
 import collections
 import logging
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 import torch
 import torch.distributed as dist
@@ -149,6 +149,28 @@ class _CountWindow:
         }
 
 
+class LocalRouteHealth(Protocol):
+    """Model-owned hooks with additive, rank-local counts for each update."""
+
+    enabled: bool
+
+    def take_counts(self) -> torch.Tensor | None:
+        """Drain device counters, transferring ownership to the update window."""
+        ...
+
+    def summarize(self, counts: torch.Tensor) -> dict[str, int | float]: ...
+    def valid_assignments(self, counts: torch.Tensor) -> int: ...
+    def collect(self) -> dict[str, int | float]: ...
+    def remove_hooks(self) -> None: ...
+
+
+@runtime_checkable
+class SupportsLocalRouteHealth(Protocol):
+    """Provide a local collector when the standard block router layout does not apply."""
+
+    def build_local_route_health(self, *, parallel_dims: Any, loop_drift: bool) -> LocalRouteHealth: ...
+
+
 class MoEHealthPlugin:
     """Monitor MoE load through router forward hooks.
 
@@ -173,19 +195,14 @@ class MoEHealthPlugin:
         self._candidate = None
         self._active = False
         self._windows: dict[str, _CountWindow] = {}
-        self._inkling = None
-        if len(model_parts) == 1 and hasattr(model_parts[0], "loop"):
-            from titaninfra.models.inkling2_loop.model import Inkling2Mini
-            from titaninfra.monitoring.inkling_route_health import InklingRouteHealth
-
-            if isinstance(model_parts[0], Inkling2Mini):
-                if any(getattr(parallel_dims, f"{axis}_enabled", False) for axis in ("tp", "cp", "pp")):
-                    raise ValueError("Inkling route health requires TP1, CP1 and PP1")
-                if ep_reduce_interval > 0:
-                    logger.warning("Inkling per-pass route health is rank-local; ep_reduce_interval is not applied")
-                self._inkling = InklingRouteHealth(model_parts[0], loop_drift=loop_drift)
-                self._inkling.enabled = mode is None
-        self._moe_layers = [] if self._inkling is not None else _find_moe_layers(model_parts)
+        self._local_routes: LocalRouteHealth | None = None
+        if len(model_parts) == 1 and isinstance(model_parts[0], SupportsLocalRouteHealth):
+            model = model_parts[0]
+            self._local_routes = model.build_local_route_health(parallel_dims=parallel_dims, loop_drift=loop_drift)
+            self._local_routes.enabled = mode is None
+            if ep_reduce_interval > 0:
+                logger.warning("%s route health is rank-local, ignoring ep_reduce_interval", type(model).__name__)
+        self._moe_layers = [] if self._local_routes is not None else _find_moe_layers(model_parts)
         self._has_ac = has_ac
         self._counters: list[torch.Tensor] = []
         self._hooks: list[torch.utils.hooks.RemovableHook] = []
@@ -198,7 +215,7 @@ class MoEHealthPlugin:
         self._ep_reduce_interval = ep_reduce_interval
         self._loss_pg = None
         self._rank = 0
-        if self._inkling is None and ep_reduce_interval > 0 and parallel_dims is not None:
+        if self._local_routes is None and ep_reduce_interval > 0 and parallel_dims is not None:
             loss_mesh = parallel_dims.get_optional_mesh("loss")
             if loss_mesh is not None:
                 self._loss_pg = loss_mesh.get_group()
@@ -246,7 +263,7 @@ class MoEHealthPlugin:
 
     @property
     def has_moe(self) -> bool:
-        return self._inkling is not None or bool(self._moe_layers)
+        return self._local_routes is not None or bool(self._moe_layers)
 
     def _scheduled_hook(self, counter):
         import torch_remat as remat
@@ -286,8 +303,8 @@ class MoEHealthPlugin:
         global_due = ep_reduce and self._loss_pg is not None
         self._candidate = step, moe_health, global_due
         self._active = self.has_moe and (self.mode == "window" or moe_health or global_due)
-        if self._inkling is not None:
-            self._inkling.enabled = self._active
+        if self._local_routes is not None:
+            self._local_routes.enabled = self._active
         elif self._active:
             for counter in self._counters:
                 counter.zero_()
@@ -299,16 +316,16 @@ class MoEHealthPlugin:
         step, local_due, global_due = self._candidate
         self._candidate = None
         active, self._active = self._active, False
-        if self._inkling is not None:
-            self._inkling.enabled = False
-            counts = self._inkling.take_counts()
+        if self._local_routes is not None:
+            self._local_routes.enabled = False
+            counts = self._local_routes.take_counts() if active else None
         else:
             counts = torch.stack(self._counters) if active and committed else None
         if not committed or counts is None:
             return {}
 
         metrics = {}
-        destinations = [("moe_local" if self._inkling is not None else "moe", local_due)]
+        destinations = [("moe_local" if self._local_routes is not None else "moe", local_due)]
         if self._loss_pg is not None:
             destinations.append(("moe_global", global_due))
         for prefix, due in destinations:
@@ -328,9 +345,9 @@ class MoEHealthPlugin:
             if prefix == "moe_global" and not self._reduce_to_loss_owner(window.counts):
                 continue
             snapshot = window.counts.cpu()
-            if self._inkling is not None:
-                metrics.update(self._inkling.summarize(snapshot))
-                assignments = self._inkling.valid_assignments(snapshot)
+            if self._local_routes is not None:
+                metrics.update(self._local_routes.summarize(snapshot))
+                assignments = self._local_routes.valid_assignments(snapshot)
             else:
                 assignments = int(snapshot.sum())
                 values = snapshot.double()
@@ -413,8 +430,8 @@ class MoEHealthPlugin:
     def collect(self, step: int, trainer: Any) -> dict[str, Any]:  # noqa: ARG002
         if self.mode is not None:
             raise RuntimeError("scheduled MoE health uses finish_update")
-        if self._inkling is not None:
-            return self._inkling.collect()
+        if self._local_routes is not None:
+            return self._local_routes.collect()
         if not self._moe_layers:
             return {}
 
@@ -448,8 +465,8 @@ class MoEHealthPlugin:
 
     def remove_hooks(self) -> None:
         """Remove all registered forward hooks."""
-        if self._inkling is not None:
-            self._inkling.remove_hooks()
+        if self._local_routes is not None:
+            self._local_routes.remove_hooks()
         for hook in self._hooks:
             hook.remove()
         self._hooks.clear()

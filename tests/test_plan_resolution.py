@@ -9,7 +9,7 @@ from tests.conftest import make_test_model_config, make_test_train_config
 from tests.rl.public_config_fixtures import _make_config
 from tests.test_preflight_mini_grain import _dist_muon_config
 from tests.test_preflight_recovery import _digest, _selection
-from titaninfra.config import ClusterConfig, inkling2_loop_settings, preflight
+from titaninfra.config import AsyncConfig, ClusterConfig, StreamTrainingConfig, inkling2_loop_settings, preflight
 from titaninfra.planning.admission import admit
 from titaninfra.planning.plan import digest
 from titaninfra.planning.resolution import OptimizerGroupReceipt, RuntimeReceipt
@@ -30,6 +30,9 @@ def test_resize_reuses_planned_budget_and_worker_manifest_without_replanning(tmp
     monkeypatch.setattr("titaninfra.planning.plan._candidate", no_replan)
     before = plan.explain(model=model, train=train, nodes=2)
     assert before.rank is None and before.batch_unit == "input_tokens"
+    assert before.rl_batch is None
+    with pytest.raises(ValueError, match="effective_loss_tokens"):
+        plan.explain(model=model, train=train, nodes=2, observed=RuntimeReceipt(rank=0, effective_loss_tokens=1))
     batch = before.global_batch_size
     assert (batch.requested, batch.resolved, batch.observed, batch.status) == (-1, 16, None, "pending")
     assert "elastic" in batch.source
@@ -109,6 +112,41 @@ def test_preload_rows_include_pipeline_microbatches():
     assert report.num_workers.requested is None and report.num_workers.status == "verified"
     with pytest.raises(ValueError, match="rows"):
         plan.explain(model=model, train=train, observed=replace(actual, token_target=32))
+
+
+@pytest.mark.parametrize(
+    "mode,cap", [("fixed_draw", 2), ("bounded_refill", 3), ("eligible_groups", None)]
+)
+def test_rl_batch_explains_sampling_capacity_update_and_runtime_tokens(mode, cap):
+    rl = _make_config().model_copy(update={"train": {"global_batch_size": -1, "local_batch_size": 3}})
+    if mode == "bounded_refill":
+        rl = rl.model_copy(update={"algorithm": {"max_candidate_groups": cap}})
+    if mode == "eligible_groups":
+        rl = rl.model_copy(update={
+            "schedule": AsyncConfig(group_mode=True, stale_policy="drop"),
+            "algorithm": {"off_policy_correction": "ppo_clip"},
+        })
+    cluster = ClusterConfig(gpus_per_node=3)
+    plan = preflight(rl=rl, cluster=cluster)
+    report = plan.explain(rl=rl)
+    assert report.global_batch_size.requested is None
+    batch = report.rl_batch
+    assert (batch.prompt_groups, batch.group_size, batch.rollout_slots) == (2, 2, 4)
+    assert (batch.local_batch_size, batch.tokens_per_microbatch_per_dp_rank) == (3, 6144)
+    assert (batch.update_target, batch.max_candidate_groups, batch.optimizer_steps) == (mode, cap, 2)
+    assert batch.effective_loss_tokens is None
+    receipt = RuntimeReceipt(rank=0, update_step=1, rollout_slots=4, effective_loss_tokens=117)
+    assert plan.explain(rl=rl, observed=receipt).rl_batch == replace(batch, effective_loss_tokens=117)
+    for invalid in (-1, True, 1.5):
+        with pytest.raises(ValueError, match="effective_loss_tokens"):
+            plan.explain(rl=rl, observed=replace(receipt, effective_loss_tokens=invalid))
+    changes = {"resources": {"max_concurrent_rollouts": 4}}
+    if mode == "eligible_groups":
+        changes["schedule"] = {"window_size": 3, "max_lookahead_groups": 0}
+    if mode != "bounded_refill":
+        changes["stream_training"] = StreamTrainingConfig(groups_per_batch=2)
+    tuned = rl.model_copy(update=changes)
+    assert preflight(rl=tuned, cluster=cluster).explain(rl=tuned).rl_batch == batch
 
 
 def test_rollout_slots_and_trainer_ranks_are_independent_of_generator_capacity():

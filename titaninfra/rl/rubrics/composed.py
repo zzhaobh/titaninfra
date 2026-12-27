@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from titaninfra.rl.environments.function import RewardFn, _coerce_reward
-from titaninfra.rl.types import Rollout, RubricOutput
+from titaninfra.rl.types import Rollout, RolloutStatus, RubricOutput
 
 __all__ = [
     "COMPOSITE_VERIFIER_VERSION",
@@ -27,6 +27,7 @@ __all__ = [
     "GroupRewardFn",
     "ResolvedGroupTerm",
     "ResolvedRewardTerm",
+    "is_group_candidate",
     "is_scoreable",
 ]
 
@@ -124,6 +125,17 @@ def is_scoreable(rollout: Rollout) -> bool:
     verifier all reuse it.
     """
     return rollout.status.is_trainable and bool(rollout.turns)
+
+
+def is_group_candidate(rollout: Rollout) -> bool:
+    """Whether a sibling belongs in group ranking and GRPO estimation.
+
+    Task-defined failures with a completed response remain candidates because
+    their status is trainable and they retain turns. Budget-cut trajectories,
+    infrastructure failures, detector-owned repetition rewards and prompt
+    rejections do not participate in group-relative ranking.
+    """
+    return is_scoreable(rollout) and not rollout.is_truncated and rollout.status is not RolloutStatus.REPETITION
 
 
 def _require_composite_evidence(rollout: Rollout) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
@@ -322,4 +334,7 @@ class GroupRewardFn:
             "reward": group_output.reward,
             "breakdown": dict(group_output.breakdown or {}),
         }
-        return RubricOutput(reward=reward, breakdown=breakdown)
+        # A sole group scorer owns the task outcome. Mixed reward terms
+        # have no implicit rule for combining their success flags.
+        success = group_output.success if self._term_weight_sum == 0 else None
+        return RubricOutput(reward=reward, breakdown=breakdown, success=success)

@@ -354,6 +354,27 @@ def qwen():
     return PreTrainedTokenizerFast.from_pretrained("tests/fixtures/tokenizers/qwen3", local_files_only=True)
 
 
+def test_no_pack_validation_skips_overlength_messages(tmp_path, caplog):
+    import json
+
+    from titaninfra.data.grain_loader import _evaluation
+
+    turn = [dict(role=role, blocks=[dict(type="text", text="hello world")]) for role in ("user", "assistant")]
+    path = tmp_path / "validation.parquet"
+    pq.write_table(pa.table({"messages": [json.dumps(turn * 10), json.dumps(turn)]}), path)
+    cfg = StreamConfig(
+        local=str(path), stream_id="val", data_type="messages", tokenizer_name="qwen3", pack_strategy="no_pack"
+    )
+    stream = Stream(cfg, IndexedSource.from_stream(cfg), qwen(), "qwen")
+    (row,) = _evaluation([stream], size=64, repeat=False, window=2)
+    assert row.spans[0].occurrence.index == 1 and row.row.row_id == 0
+    assert any(
+        r.levelname == "WARNING" and "overlength" in r.message and "index=0" in r.message for r in caplog.records
+    )
+    with pytest.raises(ValueError, match="empty validation pass"):
+        next(_evaluation([stream], size=2, repeat=True, window=1))
+
+
 def test_weighted_eval(tmp_path):
     import json
 

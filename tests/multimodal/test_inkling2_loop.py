@@ -80,9 +80,9 @@ def test_record_vision_chat(hf, tmp_path):
     assert rank.model_kwargs == {"special_tokens": {"image_id": 200054}}
     with pytest.raises(ValueError, match="order"):
         collate([({"input": batch.input, "grid_thw": mm.images[1][::-1], "pixel_values": mm.images[0]}, batch.labels)])
-    cfg.max_turns = 4
+    cfg.max_turns = 1
     (short,) = _make_messages_doc_iter(rows[:1], hf, cfg, 512, image_decode_workers=1)
-    assert short.images[1] == [(1, 2, 2)]
+    assert short == oracle(hf, [messages[0], *QA], tools=TOOLS, reasoning_effort=0.345)
 
 
 def test_missing_and_truncated(hf):
@@ -127,7 +127,7 @@ def test_kept_tool_name(hf):
     messages = HISTORY.copy()
     messages[3] = {"role": "tool", "tool_call_id": "a", "content": ["晴", image(41, 43)]}
     policy = ResolutionPolicy()
-    row = {"messages": messages}
+    row = {"messages": [messages[0], *QA, *messages[1:]]}
     cfg = StreamConfig(
         local="test",
         family=FAMILY,
@@ -135,10 +135,10 @@ def test_kept_tool_name(hf):
         data_type="messages",
         pack_strategy="full_sample",
         resolution_policy=policy,
-        max_turns=4,
+        max_turns=2,
     )
     (short,) = _make_messages_doc_iter([row], hf, cfg, 512, image_decode_workers=1)
-    ref = oracle(hf, [messages[0], {**messages[3], "name": "查"}, *messages[4:]])
+    ref = oracle(hf, messages)
     assert short.tokens == [p for p in ref for _ in range(4 if p[0] == 200054 else 1)]
     with pytest.raises(ValueError, match="200054"):
         tokenize_sample(

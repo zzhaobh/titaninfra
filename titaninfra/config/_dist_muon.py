@@ -26,6 +26,9 @@ def validate_muon_layout(train: TrainConfig, model: ModelConfig, *, rl_dp_shard:
         return
     layout = dist_muon_layout(model)
     if train.optimizer.dist_muon_compile_ns is not None:
+        if layout == "kimi_vl":
+            validate_kimi_vl_dist_muon(train, model, rl_dp_shard)
+            return
         if layout != "loop":
             raise ValueError(
                 "train.optimizer.dist_muon_compile_ns requires model.name='inkling2_loop/Mini' "
@@ -37,6 +40,7 @@ def validate_muon_layout(train: TrainConfig, model: ModelConfig, *, rl_dp_shard:
                 raise ValueError(
                     "Mini DistMuon requires streaming for ordinary text SFT. Omit train.data_loading for GRPO."
                 )
+            _validate_mini_muon_storage(model)
         else:
             if not train.receives_rollouts or model.ep_backend != "standard":
                 raise ValueError("Mini DistMuon GRPO requires rollout batches and ep_backend='standard'")
@@ -54,6 +58,27 @@ def validate_muon_layout(train: TrainConfig, model: ModelConfig, *, rl_dp_shard:
             "kimi_k3 DistMuon requires model.tp=1 (tensor_parallel_degree=1). "
             "Set model.tp=1 or use train.optimizer.name='AdamW' to keep tensor parallelism."
         )
+
+
+def validate_kimi_vl_dist_muon(train: TrainConfig, model: ModelConfig, shard: int | None) -> str:
+    """Return the checkpoint layout only for meshes supported by the Kimi-VL adapter."""
+    optimizer = train.optimizer
+    if optimizer.name != "DistMuon" or not train.receives_rollouts or shard is None:
+        raise ValueError("Kimi-VL DistMuon requires RL rollout batches")
+    if (model.dp_replicate, shard, model.ep) != (2, 2, 2) or (model.tp, model.pp, model.cp) != (1, 1, 1):
+        raise ValueError("Kimi-VL DistMuon needs HSDP 2x2 EP2 with TP, PP and CP disabled")
+    if model.ep_backend not in ("standard", "deepep") or model.lora_rank is not None or model.cpu_offload:
+        raise ValueError("Kimi-VL DistMuon requires standard EP or DeepEP and GPU-resident full parameters")
+    if (
+        optimizer.dist_muon_compile_ns is not False
+        or optimizer.dist_muon_ns_backend not in (None, "titaninfra")
+        or optimizer.muon_ns_dtype != "bf16"
+        or model.dtype != "bf16"
+        or model.param_dtype != "fp32"
+        or optimizer.state_dtype != "fp32"
+    ):
+        raise ValueError("Kimi-VL DistMuon requires TitanInfra eager BF16 NS with FP32 master weights and state")
+    return "kimi-vl-a3b-hsdp2x2-ep2-full-matrix-v1"
 
 
 def resolve_dist_muon_ctas(train: TrainConfig, model: ModelConfig | None = None) -> int:
@@ -126,12 +151,18 @@ def mini_dist_muon_layout(dp_replicate: int, dp_shard: int, ep: int) -> str | No
     return None
 
 
+def _validate_mini_muon_storage(model: ModelConfig) -> None:
+    if getattr(model, "cpu_offload", False):
+        raise ValueError("Mini DistMuon requires GPU-resident parameters. Set model.cpu_offload=False.")
+
+
 def validate_mini_muon_shard(model: ModelConfig, train: TrainConfig, shard: int) -> int:
     """Require complete logical matrices at the proposed Mini trainer allocation."""
     if mini_dist_muon_layout(model.dp_replicate, shard, model.ep) is None:
         raise ValueError("Mini DistMuon Grain SFT or GRPO needs EP4 on 2x4 or EP8 on 1x8 for complete logical matrices")
     if train.optimizer.name != "DistMuon":
         raise ValueError("Mini DistMuon shard validation requires train.optimizer.name='DistMuon'")
+    _validate_mini_muon_storage(model)
     if model.ep == 8 and (
         train.optimizer.dist_muon_compile_ns is not False
         or train.optimizer.muon_ns_dtype != "bf16"

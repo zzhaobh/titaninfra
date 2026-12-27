@@ -196,11 +196,14 @@ def test_replay_length(tok, tmp_path, thought):
     size = len(sample.token_ids) - 1
     saved = verified_sft_record(complete, candidate, cfg, tok, seq_len=128)
 
-    def read(n):
-        return process_window([RawRow("r", 0, saved)], cfg, tok, seq_len=n, epoch=0, start_ordinal=0)[0]
+    def read(n, stream):
+        return process_window([RawRow("r", 0, saved)], stream, tok, seq_len=n, epoch=0, start_ordinal=0)[0]
 
-    assert read(size).reason is None
-    assert read(size - 1).reason == "overlength"
+    fallback = cfg.model_copy(update={"family": None, "tokenizer_name": "qwen3", "pack_strategy": "no_pack"})
+    exact = read(size, cfg)
+    assert exact.reason is None and read(size, fallback).document == exact.document
+    for stream in (cfg, fallback):
+        assert read(size - 1, stream).reason == "overlength"
 
 
 def observation_case(tok, tmp_path, thought):

@@ -79,8 +79,10 @@ import threading
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlsplit
 
+from titaninfra.compile_cache.artifacts import COMPILER_CACHE_OPTIONS, COMPILER_CACHE_PATHS
+from titaninfra.compile_cache.observations import LAUNCH_ID_ENV, valid_launch_id
 from titaninfra.config import (
     ActorEnvironmentConfig,
     AsyncConfig,
@@ -101,7 +103,6 @@ from titaninfra.config._pipeline import validate_rl_mesh
 from titaninfra.config.gpu import (
     is_gpu_uuid,
     plan_device_partition,
-    resolve_generator_slots,
     validate_device_ids,
 )
 from titaninfra.config.gpu import (
@@ -128,12 +129,16 @@ from titaninfra.rl.scheduling.controller import (
     _validate_evaluation_samples,
 )
 from titaninfra.rl.scheduling.pipelined import PipelinedController
-from titaninfra.rl.task_pair import TaskPairBinding, bind_task_pair, mini_dist_muon_digest
+from titaninfra.rl.task_pair import TaskPairBinding, bind_task_pair, dist_muon_binding
 from titaninfra.rl.types import Sample
 
 if TYPE_CHECKING:
     from titaninfra.planning.shapes import ShapeReport
     from titaninfra.rl.inkling2_draft_publication import DraftBinding
+    from titaninfra.rl.services.generator_kernels import GeneratorKernelBinding
+    from titaninfra.rl.services.group_distribution import PackedGroupDistributor
+    from titaninfra.rl.services.group_packing import LocalGroupBatchBuilder
+    from titaninfra.rl.types import RolloutGroup
 
 __all__ = [
     "EnvironmentActorFactory",
@@ -416,9 +421,12 @@ def _bound_checkpoint_step(config: RLConfig, digest: str | None) -> int:
     target = Path(train.dump_folder) / train.ckpt_subdir
     source, explicit_step = bound_resume_location(Path(train.resume_from)) if train.resume_from else (target, None)
     in_place = source.resolve() == target.resolve()
-    binding = {"task_pair_digest": digest, "hash_workers": config.resources.checkpoint_hash_workers}
-    if (optimizer_digest := mini_dist_muon_digest(config)) is not None:
-        binding["mini_dist_muon_sha256"] = optimizer_digest
+    binding = {
+        "task_pair_digest": digest,
+        "hash_workers": config.resources.checkpoint_hash_workers,
+        "prefetch_depth": getattr(config.resources, "checkpoint_prefetch_depth", 0),
+    }
+    binding.update(dist_muon_binding(config))
     if getattr(config, "mtp", None) is not None:
         from titaninfra.rl.inkling2_draft import draft_recipe_sha256
 
@@ -583,6 +591,7 @@ def _resolve_trusted_path(path: str, *, what: str) -> Any:
 
 
 _MODEL_TEMPLATE_FAMILIES = {
+    "qwen3": "qwen3",
     "kimi_k2_7": "kimi_vl",
     "inkling2_loop": "inkling2_loop",
     "kimi_vl": "kimi_vl",
@@ -605,7 +614,10 @@ def _validate_renderer_family(model_family: str, selected: str) -> str:
 
 def _resolve_renderer_family(config: RLConfig) -> str:
     _reject_unverified_rl_image_budget(config.renderer)
-    return _validate_renderer_family(config.model.family, config.renderer.family)
+    family = _validate_renderer_family(config.model.family, config.renderer.family)
+    if family == "qwen3" and (config.model.name != "qwen3/0.6B" or config.generator.image_inputs):
+        raise ValueError("Qwen3 chat requires text-only qwen3/0.6B")
+    return family
 
 
 def _with_renderer_stop_policy(
@@ -620,6 +632,33 @@ def _with_renderer_stop_policy(
             )
         return config
     return config.model_copy(update={"stop_token_ids": family_stops})
+
+
+def _qwen3_chat_renderer(hf_ckpt_path: str) -> Any:
+    """Bind both actors to the same local Qwen/Qwen3-0.6B chat assets."""
+    from titaninfra.data.sft_utils import load_tokenizer
+    from titaninfra.rl.backends.qwen3_weights import validate_qwen3_checkpoint
+    from titaninfra.rl.environments.renderer import renderer_for_family
+
+    root = Path(hf_ckpt_path)
+    config = validate_qwen3_checkpoint(root)
+    tokenizer = load_tokenizer(hf_ckpt_path, local_files_only=True, trust_remote_code=False)
+    # Pin the actual selected template, including any external chat_template.jinja.
+    template = tokenizer.chat_template
+    if not isinstance(template, str) or hashlib.sha256(template.encode()).hexdigest() != (
+        "a55ee1b1660128b7098723e0abcd92caa0788061051c62d51cbe87d9cf1974d8"
+    ):
+        raise ValueError("Expected the Qwen3-0.6B chat template")
+    renderer = renderer_for_family(tokenizer, "qwen3")
+    generation = json.loads((root / "generation_config.json").read_bytes())
+    if (
+        renderer.stop_token_ids != (151645, 151643)
+        or tokenizer.eos_token_id != config.get("eos_token_id")
+        or tokenizer.eos_token_id != renderer.stop_token_ids[0]
+        or generation.get("eos_token_id") != list(renderer.stop_token_ids)
+    ):
+        raise ValueError("Qwen3 renderer and snapshot disagree on stop tokens")
+    return renderer
 
 
 def _build_renderer(
@@ -639,6 +678,10 @@ def _build_renderer(
     selected = _validate_renderer_family(model_family, renderer_family)
     if renderer_config is not None and renderer_config.family != selected:
         raise ValueError("configured renderer family differs from the pinned model mapping")
+    if selected == "qwen3":
+        if renderer_config is not None:
+            RendererConfig.model_validate(renderer_config)
+        return _qwen3_chat_renderer(hf_ckpt_path)
     tokenizer = load_tokenizer(hf_ckpt_path, trust_remote_code=True)
     if renderer_config is None:
         return renderer_for_family(tokenizer, selected)
@@ -652,29 +695,19 @@ def _build_renderer(
 
 
 def _replica_generator_config(config: RLConfig, index: int) -> VLLMConfig:
-    """Derive one replica's client config from the recipe's base URL."""
-    generator = config.generator_for_replica(index)
-    parts = urlsplit(generator.base_url)
-    if parts.port is None:
-        raise ValueError(
-            "generator.base_url must carry an explicit port for the runtime's "
-            f"default server spec, got {generator.base_url!r}"
-        )
-    port = parts.port + index
-    if port > 65535:
-        raise ValueError(f"generator replica port {port} exceeds 65535")
-    netloc = f"{parts.netloc.rsplit(':', 1)[0]}:{port}"
-    base_url = urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
-    resources = config.resources
-    max_num_seqs = resolve_generator_slots(resources, generator, replicas=resources.generator_gpus)
-    return generator.model_copy(update={"base_url": base_url, "max_num_seqs": max_num_seqs})
+    from titaninfra.rl.numerics import resolve_generator_replica
+
+    return resolve_generator_replica(config, index)
 
 
 def _generator_configs(config: RLConfig) -> tuple[VLLMConfig, ...]:
-    return tuple(
-        _replica_generator_config(config, index)
-        for index in range(config.resources.generator_gpus)
-    )
+    from titaninfra.rl.numerics import resolve_numerics, verify_generator_sampling
+
+    replicas = tuple(_replica_generator_config(config, index) for index in range(config.resources.generator_gpus))
+    settings = resolve_numerics(config)
+    for replica in replicas:
+        verify_generator_sampling(settings, replica)
+    return replicas
 
 
 def _gpu_topology(
@@ -803,7 +836,9 @@ class RolloutServiceFactory:
         # for per-turn sampling seeds. Recreate it even on a fresh worker.
         vector = isinstance(environment_config, VectorEnvironmentConfig)
         request_topology: tuple[int | None, int] | None = None
-        if getattr(self.config.algorithm, "max_candidate_groups", None) is not None:
+        if getattr(self.config.algorithm, "max_candidate_groups", None) is not None or (
+            isinstance(self.config.schedule, AsyncConfig) and self.config.schedule.group_mode
+        ):
             request_topology = (None, resources.rollout_workers)
         elif self.task_binding or vector or stable_training_requests:
             request_topology = (self.config.algorithm.num_prompts_per_step, resources.rollout_workers)
@@ -1074,17 +1109,26 @@ class _VectorEnvironmentActorFactory:
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
+class _Qwen3GeneratorRequest:
+    """Carry only the resolved client and immutable launch expectations across actor spawn."""
+
+    replica: VLLMConfig
+    command: tuple[str, ...]
+    port: int
+    env: tuple[tuple[str, str], ...]
+    binding: GeneratorKernelBinding | None
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
 class GeneratorServiceFactory:
     """Picklable spawn argument of the ``GeneratorActor``.
 
     ``build()`` constructs the ``(GeneratorService, VLLMServerProcess)`` pair
     on the generator rank: the native parser and its stop policy are built from
     the pinned HF snapshot there, and the server process — which owns locks and subprocess
-    state — is created here, never shipped across the boundary. The factory
-    itself carries only the client config, the snapshot path, the plain
-    launch spec (command/port/env strings) and the optional expert-replay
-    spec, which is forwarded verbatim to the service (and from there to the
-    generate client, including across production re-aliasing).
+    state — is created here, never shipped across the boundary. The optional
+    kernel binding carries the expected decoder depth independently of the
+    worker command. The service verifies what the worker actually loaded.
     """
 
     vllm_config: VLLMConfig
@@ -1117,6 +1161,8 @@ class GeneratorServiceFactory:
     dspark_source: dict[str, Any] | None = None
     draft_binding: Any = None
     logging_enabled: bool = True
+    kernel_binding: GeneratorKernelBinding | None = None
+    qwen3_request: _Qwen3GeneratorRequest | None = None
 
     def __post_init__(self) -> None:
         _require_ckpt_path(self.hf_ckpt_path)
@@ -1133,8 +1179,49 @@ class GeneratorServiceFactory:
             raise ValueError(
                 f"expert_replay must be an ExpertReplayConfig or None, got {self.expert_replay!r}"
             )
+        self._check_kernel_worker()
+
+    def _check_kernel_worker(self) -> None:
+        command = self.server_command
+        worker_flags = [s for s in command if s.partition("=")[0] in ("--worker-cls", "--worker_cls")]
+        if self.kernel_binding is None and not worker_flags:
+            return
+        from titaninfra.rl.backends.vllm.qwen3_swiglu import WORKER_CLS
+        from titaninfra.rl.services.generator_kernels import GeneratorKernelBinding
+
+        if self.kernel_binding is None:
+            if WORKER_CLS in command or any(s.partition("=")[2] == WORKER_CLS for s in worker_flags):
+                raise ValueError("Qwen3 kernel worker requires a verifier")
+            return
+        if (
+            type(self.kernel_binding) is not GeneratorKernelBinding
+            or self.model_family != "qwen3"
+            or worker_flags != ["--worker-cls"]
+            or command[-2:] != ("--worker-cls", WORKER_CLS)
+        ):
+            raise ValueError("Generator kernel verifier requires the managed Qwen3 worker")
 
     def build(self) -> tuple[Any, Any]:
+        self._check_kernel_worker()
+        if self.model_family == "qwen3" or self.qwen3_request is not None:
+            from titaninfra.rl.numerics import verify_replica_fields
+
+            request = self.qwen3_request
+            if (
+                type(request) is not _Qwen3GeneratorRequest
+                or self.model_family != "qwen3"
+                or self.renderer_family != "qwen3"
+                or type(self.replica_index) is not int
+                or self.replica_index != 0
+                or len(request.command) < 3
+                or self.hf_ckpt_path != request.command[2]
+                or self.server_command != request.command
+                or self.server_port != request.port
+                or self.server_env != request.env
+                or self.kernel_binding != request.binding
+            ):
+                raise ValueError("Qwen3 generator launch does not match its RL request")
+            verify_replica_fields(request.replica, self.vllm_config)
         server_env = dict(self.server_env)
         if self.device_id is not None:
             actual = os.environ.get("CUDA_VISIBLE_DEVICES")
@@ -1199,6 +1286,7 @@ class GeneratorServiceFactory:
             expert_replay=self.expert_replay,
             weights=self.weights,
             final_version=self.final_version,
+            **({"kernel_binding": self.kernel_binding} if self.kernel_binding is not None else {}),
             **transport_kwargs,
             **dspark_kwargs,
         )
@@ -1248,7 +1336,10 @@ def _default_generator_server_spec(
     would also inherit it. Static disjoint specs keep only
     ``VLLM_SERVER_DEV_MODE=1``.
     """
+    from titaninfra.rl.numerics import verify_qwen3_worker
+
     generator_config = _replica_generator_config(config, replica_index)
+    verify_qwen3_worker(config)
     port = urlsplit(generator_config.base_url).port
     if port is None:  # The replica helper already enforces this contract.
         raise ValueError("generator replica requires an explicit HTTP port")
@@ -1361,6 +1452,8 @@ def _default_generator_server_spec(
         if config.algorithm.expert_replay.enabled
         else ()
     )
+    if dspark_mode is not None and resolve_schedule(config.train, rl=True).rl.spec_decode_metrics:
+        command += ("--per-request-spec-decode-metrics", "summary")
     autotune = generator_config.enable_flashinfer_autotune
     if autotune is not None:
         command += ("--enable-flashinfer-autotune" if autotune else "--disable-flashinfer-autotune",)
@@ -1402,6 +1495,10 @@ def _default_generator_server_spec(
             ("TITANINFRA_INKLING2_RL", "1"),
             ("PYTHONPATH", _inkling2_plugin_pythonpath()),
         )
+    if config.model.kernels.overrides:
+        from titaninfra.rl.services.generator_kernels import bind_generator_kernels
+
+        command = bind_generator_kernels(config, command, replica_index=replica_index)
     return command, port, env + startup_env
 
 
@@ -1470,22 +1567,52 @@ def _spawn_vector_rollout_mesh(num_workers: int) -> Any:
     )
 
 
+_COMPILER_CACHE_ENV_KEYS = (
+    "TITANINFRA_COMPILE_CACHE_MODE",
+    LAUNCH_ID_ENV,
+    *COMPILER_CACHE_PATHS,
+    *COMPILER_CACHE_OPTIONS,
+)
+_FLASHINFER_LAUNCHERS = ("FLASHINFER_NVCC_LAUNCHER", "FLASHINFER_CXX_LAUNCHER")
+
+
+def _gpu_bootstrap_command(
+    device_ids: Sequence[str], *, is_colocated: bool, extra_env: Mapping[str, str] | None = None,
+) -> Any:
+    """Forward explicit cache paths and compiler controls before interpreter startup."""
+    from monarch.actor import default_bootstrap_cmd
+    from torchtitan.rl.actors.monarch.provisioning import PerHostProvisioner
+
+    # Monarch inherits the spawning host's environment. It may predate the
+    # driver's cache selection. Leave unset keys to the host and backend.
+    env = {key: os.environ[key] for key in _COMPILER_CACHE_ENV_KEYS if key in os.environ}
+    # Launcher commands are bootstrap-only and must stay out of compiler receipts.
+    if env.get("TITANINFRA_COMPILE_CACHE_MODE") == "auto":
+        launchers = {key: value for key in _FLASHINFER_LAUNCHERS if (value := os.environ.get(key, "")).strip()}
+        if launchers:
+            env.update(launchers)
+            controls = ("CCACHE_DIR", "CCACHE_NAMESPACE", "CCACHE_READONLY", "CCACHE_DISABLE")
+            env.update({key: os.environ[key] for key in controls if key in os.environ})
+    mask = PerHostProvisioner(device_ids).allocate(len(device_ids))
+    env.update(_merge_role_bootstrap_env(mask, is_colocated=is_colocated))
+    if extra_env:
+        env.update(extra_env)
+    if not valid_launch_id(env.get(LAUNCH_ID_ENV)):
+        env.pop(LAUNCH_ID_ENV, None)
+    return default_bootstrap_cmd().with_env(env)
+
+
 def _spawn_rank_mesh(
     device_ids: Sequence[str], *, is_colocated: bool = False, extra_env: Mapping[str, str] | None = None,
 ) -> Any:
     """Give one rank per GPU a shared ordered role mask, before importing torch."""
-    from monarch.actor import default_bootstrap_cmd, this_host
-    from torchtitan.rl.actors.monarch.provisioning import PerHostProvisioner, _preimport_torch
+    from monarch.actor import this_host
+    from torchtitan.rl.actors.monarch.provisioning import _preimport_torch
 
-    launch_env = _merge_role_bootstrap_env(
-        PerHostProvisioner(device_ids).allocate(len(device_ids)), is_colocated=is_colocated
-    )
-    if extra_env:
-        launch_env.update(extra_env)
     return this_host().spawn_procs(
         per_host={"gpus": len(device_ids)},
         bootstrap=_preimport_torch,
-        bootstrap_command=default_bootstrap_cmd().with_env(launch_env),
+        bootstrap_command=_gpu_bootstrap_command(device_ids, is_colocated=is_colocated, extra_env=extra_env),
     )
 
 
@@ -1498,19 +1625,15 @@ def _spawn_trainer_mesh(device_ids: Sequence[str], *, is_colocated: bool) -> Any
 
 
 def _spawn_generator_meshes(device_ids: Sequence[str], *, is_colocated: bool = False) -> Iterable[Any]:
-    from monarch.actor import default_bootstrap_cmd, this_host
-    from torchtitan.rl.actors.monarch.provisioning import PerHostProvisioner, _bootstrap_generator
+    from monarch.actor import this_host
+    from torchtitan.rl.actors.monarch.provisioning import _bootstrap_generator
 
     host_mesh = this_host()
     for device_id in device_ids:
         yield host_mesh.spawn_procs(
             per_host={"gpus": 1},
             bootstrap=_bootstrap_generator,
-            bootstrap_command=default_bootstrap_cmd().with_env(
-                _merge_role_bootstrap_env(
-                    PerHostProvisioner([device_id]).allocate(1), is_colocated=is_colocated
-                )
-            ),
+            bootstrap_command=_gpu_bootstrap_command([device_id], is_colocated=is_colocated),
         )
 
 
@@ -1539,6 +1662,42 @@ async def _default_setup_elastic_env(mesh: Any) -> None:
 # ValueMesh on the data plane.
 
 
+@dataclasses.dataclass(slots=True)
+class _PackedStream:
+    builder: LocalGroupBatchBuilder
+    distributor: PackedGroupDistributor
+    config: RLConfig
+    version: int | None = None
+    batch_index: int = 0
+    group_count: int = 0
+    group_indices: dict[str, int] = dataclasses.field(default_factory=dict)
+
+    async def accumulate(self, groups: Sequence[RolloutGroup], expected_version: int) -> None:
+        from titaninfra.rl.services.group_packing import GroupPackingInput
+        from titaninfra.rl.services.trainer import _build_training_sample_group, _stream_behavior_version
+
+        if self.version is None or self.version != expected_version:
+            raise RuntimeError("global stream packing requires an open update at the expected policy version")
+        max_age = getattr(self.config.schedule, "max_policy_age", 0)
+        inputs = []
+        for group in groups:
+            index = self.group_indices.get(group.group_id)
+            if index is None:
+                index = len(self.group_indices)
+                self.group_indices[group.group_id] = index
+            inputs.append(
+                GroupPackingInput(
+                    group.group_id,
+                    _stream_behavior_version(group, expected_version, max_age),
+                    _build_training_sample_group(group, self.config.algorithm, index, collect_block_ids=False),
+                )
+            )
+        batch = self.builder.build(update_key=expected_version, batch_index=self.batch_index, groups=inputs)
+        await self.distributor.dispatch(batch, expected_version=expected_version)
+        self.batch_index += 1
+        self.group_count += len(inputs)
+
+
 class _TrainerServiceAdapter:
     """``SyncController`` trainer seam over the TrainerActor endpoints.
 
@@ -1552,6 +1711,7 @@ class _TrainerServiceAdapter:
             raise ValueError("trainer_ranks must be a positive integer")
         self._trainer_ranks = trainer_ranks
         self._actor = actor
+        self._packed_stream: _PackedStream | None = None
         if not hasattr(actor, "train_with_metrics"):
             # Preserve old injected controller fakes; the production actor
             # always exposes the structured endpoint.
@@ -1580,6 +1740,32 @@ class _TrainerServiceAdapter:
             raise RuntimeError("trainer ranks returned inconsistent performance receipts")
         return receipts[0]
 
+    async def bind_global_stream_packing(self, config: RLConfig) -> None:
+        if config.stream_training is None:
+            raise ValueError("global stream packing requires stream_training to be configured")
+        from titaninfra.rl.services.group_distribution import PackedGroupDistributor
+        from titaninfra.rl.services.group_packing import LocalGroupBatchBuilder
+        from titaninfra.rl.services.trainer import _default_batcher_factory
+
+        options = self._rank_results("packed_stream_options", await self._actor.packed_stream_options.call())
+        first = options[0]
+        if not isinstance(first, Mapping) or any(value != first for value in options[1:]):
+            raise RuntimeError("trainer ranks returned inconsistent packer options")
+        kwargs = first["batcher_kwargs"]
+        builder = LocalGroupBatchBuilder(
+            batcher_factory=_default_batcher_factory,
+            batcher_kwargs=kwargs,
+            dp_shard=first["dp_shard"],
+            spread_sparse=first["spread_sparse"],
+        )
+        distributor = await PackedGroupDistributor.bind(
+            self._actor,
+            dp_degree=kwargs["dp_degree"],
+            pp_degree=first["pp_degree"],
+            num_pp_microbatches=kwargs["num_pp_microbatches"],
+        )
+        self._packed_stream = _PackedStream(builder, distributor, config)
+
     @staticmethod
     def _agreed_version(versions: list[Any]) -> int:
         if any(isinstance(version, bool) or not isinstance(version, int) for version in versions):
@@ -1596,7 +1782,63 @@ class _TrainerServiceAdapter:
 
     async def train_with_metrics(self, groups: Any, expected_version: int) -> Any:
         result_mesh = await self._actor.train_with_metrics.call(groups, expected_version)
-        results = self._rank_results("train_with_metrics", result_mesh)
+        return self._training_result("train_with_metrics", result_mesh)
+
+    async def train_stream_with_metrics(self, batches: Any, expected_version: int) -> Any:
+        if self._packed_stream is None:
+            result_mesh = await self._actor.train_stream_with_metrics.call(batches, expected_version)
+            return self._training_result("train_stream_with_metrics", result_mesh)
+        if not batches or not all(batches):
+            raise ValueError("stream training requires one or more nonempty dispatches")
+        await self.begin_stream(expected_version)
+        try:
+            for groups in batches:
+                await self.accumulate_stream(groups, expected_version)
+            return await self.finalize_stream(expected_version)
+        except BaseException as error:
+            try:
+                await self.abort_stream(expected_version)
+            except Exception as abort_error:
+                error.add_note(f"failed to abort global stream packing: {abort_error}")
+            raise
+
+    async def begin_stream(self, expected_version: int) -> None:
+        self._rank_results("begin_stream", await self._actor.begin_stream.call(expected_version))
+        if self._packed_stream is not None:
+            self._packed_stream.version = expected_version
+            self._packed_stream.batch_index = 0
+            self._packed_stream.group_count = 0
+
+    async def accumulate_stream(self, groups: Any, expected_version: int) -> None:
+        if self._packed_stream is not None:
+            await self._packed_stream.accumulate(groups, expected_version)
+            return
+        mesh = await self._actor.accumulate_stream.call(groups, expected_version)
+        receipts = self._rank_results("accumulate_stream", mesh)
+        expected = tuple(group.group_id for group in groups)
+        first = receipts[0]
+        if (
+            not isinstance(first, Mapping) or first.get("group_ids") != expected
+            or any(value != first for value in receipts[1:])
+            or type(first.get("batch_index")) is not int or first["batch_index"] < 0
+            or type(first.get("loss_tokens")) is not int or first["loss_tokens"] <= 0
+            or type(first.get("routing_tokens")) is not int or first["routing_tokens"] < 0
+        ):
+            raise RuntimeError("missing or inconsistent stream batch receipts across trainer ranks")
+
+    async def finalize_stream(self, expected_version: int) -> Any:
+        result = self._training_result("finalize_stream", await self._actor.finalize_stream.call(expected_version))
+        if self._packed_stream is not None:
+            self._packed_stream.version = None
+        return result
+
+    async def abort_stream(self, expected_version: int) -> None:
+        self._rank_results("abort_stream", await self._actor.abort_stream.call(expected_version))
+        if self._packed_stream is not None:
+            self._packed_stream.version = None
+
+    def _training_result(self, operation: str, result_mesh: Any) -> Any:
+        results = self._rank_results(operation, result_mesh)
         version = self._agreed_version([getattr(result, "policy_version", None) for result in results])
         rank_metrics = [getattr(result, "metrics", None) for result in results]
         if any(not isinstance(metrics, Mapping) for metrics in rank_metrics):
@@ -1765,9 +2007,10 @@ class _LoopThread:
     def submit(self, coro: Awaitable[Any]) -> Any:
         return asyncio.run_coroutine_threadsafe(coro, self.loop)
 
-    def stop(self) -> None:
+    def stop(self) -> bool:
         self.loop.call_soon_threadsafe(self.loop.stop)
         self._thread.join(timeout=30)
+        return not self._thread.is_alive()
 
 
 # ---------------------------------------------------------------------------
@@ -1827,9 +2070,12 @@ class MonarchRuntime:
         loop: Any | None = None,
         run_identity: RunIdentity | None = None,
         planned_shapes: ShapeReport | None = None,
+        global_stream_packing: bool = False,
     ) -> None:
         if not isinstance(config, RLConfig):
             raise TypeError(f"MonarchRuntime expects an RLConfig recipe, got {type(config).__name__}")
+        if type(global_stream_packing) is not bool:
+            raise TypeError("global_stream_packing must be a bool")
         _reject_unverified_rl_image_budget(config.renderer)
         if hf_ckpt_path is not None and not isinstance(hf_ckpt_path, str):
             raise TypeError(f"hf_ckpt_path must be a string or None, got {hf_ckpt_path!r}")
@@ -1838,6 +2084,9 @@ class MonarchRuntime:
         # Direct callers can bypass the RLTrainer launch validation.
         config = RLConfig.model_validate(config)
         validate_rl_mesh(config)
+        if config.model.name == "qwen3/0.6B":
+            _resolve_renderer_family(config)
+            _qwen3_chat_renderer(_require_ckpt_path(hf_ckpt_path))
         self._planned_shapes = planned_shapes
         self._run_identity = run_identity
         self._config = config
@@ -1849,8 +2098,10 @@ class MonarchRuntime:
         self._spawn_gpu_meshes = spawn_gpu_meshes
         self._setup_elastic_env = setup_elastic_env
         self._controller_factory = controller_factory
+        self._global_stream_packing = global_stream_packing
 
         self._closed = False
+        self._teardown_confirmed = False
         self._step_lock = asyncio.Lock()
         self._initial_state: dict[str, Any] | None = None
         self.trainer_performance: dict[str, Any] | None = None
@@ -1902,6 +2153,11 @@ class MonarchRuntime:
         return self._run_identity
 
     @property
+    def teardown_confirmed(self) -> bool:
+        """True only after close has confirmed all drains, mesh stops and owned loop exit."""
+        return self._teardown_confirmed
+
+    @property
     def initial_state(self) -> dict[str, Any]:
         if self._initial_state is None:
             raise RuntimeError("MonarchRuntime has not restored its initial state")
@@ -1934,8 +2190,31 @@ class MonarchRuntime:
             controller.submit_step(samples, include_groups=self._plan.rl.needs_rollout_groups)
         ).result()
 
-    def commit_next(self, *, force_checkpoint: bool = False, timeout: float | None = None) -> Any:
+    @property
+    def available_group_slots(self) -> int:
+        return self._async_controller().available_group_slots
+
+    def submit_group(
+        self, sample: Sample, *, include_groups: bool = False, reserve_for_checkpoint: bool = False,
+    ) -> int:
+        controller = self._async_controller()
+        options = {"reserve_for_checkpoint": True} if reserve_for_checkpoint else {}
+        return self._submit(
+            controller.submit_group(
+                sample, include_groups=include_groups or self._plan.rl.needs_rollout_groups, **options,
+            )
+        ).result()
+
+    def seal_group_input(self) -> None:
+        self._submit(self._async_controller().seal_group_input()).result()
+
+    def commit_next(
+        self, *, force_checkpoint: bool = False, timeout: float | None = None,
+        wait_for_group_progress: bool = False,
+    ) -> Any:
         options = {"force_checkpoint": True} if force_checkpoint else {}
+        if wait_for_group_progress:
+            options["wait_for_group_progress"] = True
         return self._submit(self._async_controller().commit_next(timeout=timeout, **options)).result()
 
     @property
@@ -2101,10 +2380,11 @@ class MonarchRuntime:
             return
         self._closed = True
         budget = self._config.resources.shutdown_timeout_seconds
+        confirmed = False
         try:
             future = self._submit(self._close_async())
             try:
-                future.result(timeout=budget + _TEARDOWN_GRACE_SECONDS)
+                confirmed = future.result(timeout=budget + _TEARDOWN_GRACE_SECONDS) is True
             except concurrent.futures.TimeoutError:
                 future.cancel()
                 logger.error(
@@ -2112,8 +2392,10 @@ class MonarchRuntime:
                     budget,
                 )
         finally:
-            if self._loop_thread is not None:
-                self._loop_thread.stop()
+            if self._loop_thread is not None and not self._loop_thread.stop():
+                confirmed = False
+        # A late coroutine completion after a timeout must never publish success.
+        self._teardown_confirmed = confirmed
 
     # -- provisioning ---------------------------------------------------------
 
@@ -2144,6 +2426,11 @@ class MonarchRuntime:
         elif environment_ids:
             raise ValueError("resources.environment_gpus requires VectorEnvironmentConfig")
         servers = _generator_configs(config)
+        kernel_binding = None
+        if config.model.kernels.overrides:
+            from titaninfra.rl.services.generator_kernels import GeneratorKernelBinding
+
+            kernel_binding = GeneratorKernelBinding.from_config(config)
         self.gpu_topology = _gpu_topology(
             config, trainer_ids, generator_ids, servers, environment_ids=environment_ids,
         )
@@ -2158,6 +2445,16 @@ class MonarchRuntime:
         bound_checkpoint = uses_bound_checkpoint(config)
         if bound_checkpoint:
             checkpoint_step = _bound_checkpoint_step(config, task_binding.digest if task_binding else None)
+        elif config.train.resume_from:
+            from titaninfra.utils.resume import prepare_explicit_rl_resume
+
+            train = config.train
+            checkpoint_step = await asyncio.to_thread(
+                prepare_explicit_rl_resume,
+                Path(train.resume_from),
+                Path(train.dump_folder) / train.ckpt_subdir,
+                save_weights=self._plan.checkpoint.enabled,
+            )
         factory_draft = None
         draft_binding = None
         dspark_kwargs = {}
@@ -2271,6 +2568,11 @@ class MonarchRuntime:
                 ),
                 expert_replay=config.algorithm.expert_replay,
                 logging_enabled=self._plan.enabled,
+                kernel_binding=kernel_binding,
+                qwen3_request=(
+                    _Qwen3GeneratorRequest(_replica_generator_config(config, index), command, port, env, kernel_binding)
+                    if config.model.family == "qwen3" else None
+                ),
                 **dspark_kwargs,
                 **({**identity_kwargs, "monitor_config": self._plan.diagnostics.resources} if identity_kwargs else {}),
             )
@@ -2323,6 +2625,9 @@ class MonarchRuntime:
         self._phase = "initializing trainer"
         trainer_service = _TrainerServiceAdapter(self._trainer_actor, trainer_ranks=resources.trainer_gpus)
         self.trainer_performance = await trainer_service.initialize(config)
+        if self._global_stream_packing:
+            self._phase = "binding global stream packing"
+            await trainer_service.bind_global_stream_packing(config)
         self._phase = "reading trainer resume state"
         resumed = await trainer_service.resume_state()
         if not isinstance(resumed, Mapping):
@@ -2390,6 +2695,8 @@ class MonarchRuntime:
             else SyncController
         )
         controller_kwargs: dict[str, Any] = {"initial_state": dict(self._initial_state)}
+        if config.stream_training is not None:
+            controller_kwargs["stream_training"] = config.stream_training
         if resources.max_concurrent_rollout_groups > 1:
             controller_kwargs["max_concurrent_rollout_groups"] = (
                 resources.max_concurrent_rollout_groups
@@ -2397,6 +2704,21 @@ class MonarchRuntime:
         if isinstance(config.schedule, AsyncConfig):
             controller_kwargs["config"] = config.schedule
             controller_kwargs["rollout_timeout"] = config.environment.timeout_seconds
+            if controller_factory is AsyncController:
+                controller_kwargs["monitor_event_loop_lag"] = (
+                    self._plan.enabled and self._plan.diagnostics.resources.enabled
+                )
+            if config.schedule.group_mode and self._run_identity is not None:
+                identity = self._run_identity
+                controller_kwargs["group_run_attempt"] = (
+                    f"{identity.run_id}/{identity.attempt}/{identity.restart_count}"
+                )
+        if config.stream_training is not None or (
+            isinstance(config.schedule, AsyncConfig) and config.schedule.group_mode
+        ):
+            from titaninfra.rl.scheduling.stream_commit import verify_stream_publication
+
+            controller_kwargs["publication_check"] = verify_stream_publication
         if pipelined:
             controller_kwargs["max_policy_age"] = config.schedule.max_policy_age
             if controller_factory is PipelinedController:
@@ -2458,7 +2780,7 @@ class MonarchRuntime:
         if self._loop_thread is not None:
             self._loop_thread.stop()
 
-    async def _teardown_async(self, budget: float) -> None:
+    async def _teardown_async(self, budget: float) -> bool:
         """Bounded teardown shared by ``close()`` and abort.
 
         ``budget`` is one overall shutdown budget shared by every actor close
@@ -2492,10 +2814,10 @@ class MonarchRuntime:
                 self._serving_health = None
             health_seconds = now() - started
             controller_started = now()
-            await self._close_controller(deadline)
+            controller_closed = await self._close_controller(deadline)
             controller_seconds = now() - controller_started
             actors_started = now()
-            await self._close_actors(deadline)
+            actors_closed = await self._close_actors(deadline)
             actor_seconds = now() - actors_started
         finally:
             proc_idle = _proc_stop_idle_seconds()
@@ -2529,8 +2851,9 @@ class MonarchRuntime:
             # Let cancellations of abandoned close/stop tasks settle before
             # the loop is stopped behind us.
             await asyncio.sleep(0)
+        return controller_closed and actors_closed and not failures and now() <= deadline
 
-    async def _close_controller(self, deadline: float) -> None:
+    async def _close_controller(self, deadline: float) -> bool:
         """Bounded controller close before any actor teardown.
 
         The pipelined controller's ``aclose`` gets the remaining share of the
@@ -2544,17 +2867,19 @@ class MonarchRuntime:
         """
         controller = self._controller
         if controller is None:
-            return
+            return True
         aclose = getattr(controller, "aclose", None)
         if not callable(aclose):
-            return
+            return True
         remaining = deadline - asyncio.get_running_loop().time()
         try:
             await aclose(max(remaining, _CONTROLLER_CLOSE_FLOOR_SECONDS))
         except Exception:
             logger.exception("RL controller close failed (isolated; continuing teardown)")
+            return False
+        return True
 
-    async def _close_actors(self, deadline: float) -> None:
+    async def _close_actors(self, deadline: float) -> bool:
         """Close every spawned actor, including partially started replicas.
 
         Consumers first: rollout workers, then the environment actor (so no
@@ -2564,7 +2889,10 @@ class MonarchRuntime:
         still attempted.
         """
 
-        async def close_one(role, actor):
+        all_closed = True
+
+        async def close_one(role: str, actor: Any) -> None:
+            nonlocal all_closed
             if actor is None:
                 return
             now = asyncio.get_running_loop().time
@@ -2572,12 +2900,14 @@ class MonarchRuntime:
             try:
                 await _await_with_deadline(actor.close.call(), deadline)
             except TimeoutError:
+                all_closed = False
                 logger.error(
                     "RL actor close timed out (isolated; continuing teardown): role=%s actor=%r",
                     role,
                     actor,
                 )
             except Exception:
+                all_closed = False
                 logger.exception("RL actor close failed (isolated; continuing teardown): role=%s", role)
             finally:
                 if self._plan.enabled:
@@ -2590,16 +2920,18 @@ class MonarchRuntime:
         # phase before starting trainer close, but let servers drain together.
         await asyncio.gather(*(close_one(f"generator[{i}]", actor) for i, actor in enumerate(self._generator_actors)))
         await close_one("trainer", self._trainer_actor)
+        return all_closed
 
-    async def _close_async(self) -> None:
+    async def _close_async(self) -> bool:
         # Consumers first: rollout workers, then the environment actor, then
         # the generator, then the trainer. A failing or wedged actor close is
         # isolated so the remaining teardown always runs.
-        await self._teardown_async(self._config.resources.shutdown_timeout_seconds)
+        confirmed = await self._teardown_async(self._config.resources.shutdown_timeout_seconds)
         self._controller = None
         self._rollout_actors, self._generator_actors = [], []
         self._environment_actor = None
         self._trainer_actor = None
+        return confirmed
 
 
 def build_runtime(config: RLConfig, hf_ckpt_path: str | None = None, **seams: Any) -> MonarchRuntime:

@@ -151,18 +151,21 @@ def apply_rollout_variant(
     concurrent group is backed by one prompt and group_size trajectories.
     Frozen tuning leaves the existing prompt/global batch untouched.
     """
-    data = config.model_dump(mode="python")
+    # A full manifest would turn derived defaults into explicit constraints.
+    changes = {
+        "resources": {
+            "max_concurrent_rollout_groups": spec.max_concurrent_rollout_groups,
+            "max_concurrent_rollouts": spec.max_concurrent_rollouts,
+        },
+        "generator": {
+            "enforce_eager": spec.enforce_eager,
+            "async_scheduling": spec.async_scheduling,
+            "enable_prefix_caching": spec.enable_prefix_caching,
+            "max_num_seqs": spec.max_num_seqs,
+            "max_num_batched_tokens": spec.max_num_batched_tokens,
+        },
+    }
     if align_prompt_batch:
-        data["algorithm"]["num_prompts_per_step"] = spec.max_concurrent_rollout_groups
-        data["train"]["global_batch_size"] = (
-            spec.max_concurrent_rollout_groups * data["algorithm"]["group_size"]
-        )
-    data["resources"]["max_concurrent_rollout_groups"] = spec.max_concurrent_rollout_groups
-    data["resources"]["max_concurrent_rollouts"] = spec.max_concurrent_rollouts
-    generator = data["generator"]
-    generator["enforce_eager"] = spec.enforce_eager
-    generator["async_scheduling"] = spec.async_scheduling
-    generator["enable_prefix_caching"] = spec.enable_prefix_caching
-    generator["max_num_seqs"] = spec.max_num_seqs
-    generator["max_num_batched_tokens"] = spec.max_num_batched_tokens
-    return type(config)(**data)
+        changes["algorithm"] = {"num_prompts_per_step": spec.max_concurrent_rollout_groups}
+        changes["train"] = {"global_batch_size": -1}
+    return config.model_copy(update=changes)

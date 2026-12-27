@@ -446,8 +446,18 @@ update can advance the cursor at the same policy version.
 | Field | How to read it |
 |---|---|
 | `phases.dcp_save.seconds` | Compare the slowest trainer with its peers. Rank times overlap. |
-| `phases.integrity_scan.seconds` | On rank 0, when full verification applies, inspect `integrity_readback.shards` for sizes, start offsets and elapsed times. `RLConfig.resources.checkpoint_hash_workers` controls reader concurrency. |
+| `phases.integrity_scan.seconds` | On rank 0, when full verification applies, inspect `integrity_readback.shards` for sizes, start offsets and elapsed times. `integrity_workers` reports the active shard reader count and `integrity_prefetch_depth` reports the configured depth during the scan. |
 | `phases.sidecar_commit.seconds` | Rank 0 publishes the recovery record. `integrity_reuse` indicates that an empty draw reused verified shards. |
+
+With full RL checkpoint verification, `resources.checkpoint_hash_workers`
+controls how many shards can be read at once. Set `resources.checkpoint_prefetch_depth`
+to 1–4 to prefetch 8 MiB blocks within each active `.distcp` shard. This
+applies to integrity scans when saving, verifying a restore point or copying
+a verified restore point. Zero (the default) keeps sequential reads within
+each shard. Four active readers at depth 3 budget up to 96 MiB for prefetch
+payloads, apart from other process and filesystem memory. SHA-256 coverage
+and the commit barrier stay the same. Compare the scan and overall save
+time on the intended storage before raising either setting.
 
 Use the driver's elapsed save time for the overall cost. A missing phase
 does not imply zero cost. Disabling monitoring removes the timing events
@@ -458,8 +468,11 @@ while scheduled checkpoints and required integrity checks remain active.
 Set `RLDiagnosticsConfig` on `logging.rl` for [RL diagnostics](rl.md#diagnostics-boundaries). The switches below default to `False`. Turn them on for a bounded run and account for host copies, retained data and output size.
 
 - `record_rollouts` writes raw JSONL. `rollout_parquet` writes columnar samples. `rollout_parquet_prompt_mode="full"` retains complete prompts, `"delta"` uses increments. `rollout_parquet_queue_size=8` bounds pending work. Protect these files as training data.
+- `spec_decode_metrics` records a DSpark summary for each completion that returns one. Enable logging, select `generator.inkling2_dspark="factory"` or `"online"`, and enable at least one rollout export. The summary appears as the `spec_decode_metrics` JSON object in JSONL or as a JSON string in Parquet. A missing field, missing column or null means the summary is unavailable. A present `num_spec_steps=0` records zero speculative steps. `num_verified_draft_tokens` can be unknown independently. Sum counts before dividing, use accepted over drafted tokens for the draft acceptance rate and leave zero denominators undefined. The acceptance histogram counts accepted draft tokens per step and excludes the bonus token.
 - `metric_queue=None` leaves the optional RL scalar queue unset. `MetricQueueConfig` bounds each sink including active work with `max_items=64` batches and `max_bytes=1048576` encoded bytes. `timeout_seconds=10.0` bounds admission or close waits. The local journal remains synchronous.
-- `weight_ulp_sample_size=1024` sets the sample budget per served tensor. Disabling optional monitoring preserves this verification budget. `logprob_ulp` recomputes token log probabilities from logits. `parity` uses `RolloutParityConfig` with `mode="off"`. `"native"` checks each rank's packed step against `max_ulp=1073741824.0`, `max_mean_abs_diff=0.05` and an allowed fraction `max_exceed_fraction=0.1` above `abs_tolerance=0.1`. `"bitwise"` ignores these numeric tolerances.
+- `weight_ulp_sample_size=1024` sets the sample budget per served tensor. Disabling optional monitoring preserves this verification budget.
+- Enable `logprob_ulp` to recompute action log probabilities from logits. For [routine comparisons](rl.md#train-and-rollout-precision), pool valid actions across ranks under the same policy and inputs. Use MAE ≤ 0.1 as a guide and report how often and by how much the gap exceeds 0.1.
+- `parity` uses `RolloutParityConfig` with `mode="off"`. `"native"` checks each rank's packed step against `max_ulp=1073741824.0`, `max_mean_abs_diff=0.05` and an allowed fraction `max_exceed_fraction=0.1` above `abs_tolerance=0.1`. `"bitwise"` ignores these numeric tolerances.
 - `record_gae_evidence` writes per-rank evidence for each committed GAE update. `packed_extent_shadow` observes padding on the host for GRPO without TIS at TP=CP=PP=1. It can retain one batch and leaves training widths unchanged.
 - For deterministic Mini GRPO with MTP, `inkling2_forward_probe` samples first-microbatch digests. Add `inkling2_router_probe` for complete first-layer router inputs, then `inkling2_mix_probe` for block mixing. Each requires its predecessor. `inkling2_mtp_loss_probe` requires Mini MTP. Sampled digests do not prove whole-tensor equality.
 - Both Muon probes require deterministic Mini GRPO with MTP, expert replay and MuonAdamW with BF16 NS and gather disabled. `inkling2_muon_expert_probe` also requires the forward probe and copies local expert update digests. `inkling2_muon_runtime_probe` reports compiler options and requires one DP replica, DP shards and EP both eight, TP=CP=PP=1 and `muon_ns_inductor_deterministic=False`.

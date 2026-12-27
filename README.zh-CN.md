@@ -30,13 +30,15 @@ TitanInfra 基于 TorchTitan，支持用原始文本、对话和模型采样结�
 | [RL 训练卡、生成卡与显存](docs/zh-CN/rl-settings.md#5-资源) | `ColocatedGPUConfig`、`DisjointGPUConfig`、`RLGeneratorConfig` |
 
 <details open>
-<summary><code>titaninfra.config</code> 全部 104 个公开名称，按用途分组</summary>
+<summary><code>titaninfra.config</code> 全部 114 个公开名称，按用途分组</summary>
 
 点击用途查看设置方法和限制。启动前可以在 CPU 上[查看必填字段、默认值和约束](docs/zh-CN/config.md#查看全部配置字段)。
 
 | 训练、数据和监控 | 从 `titaninfra.config` 导入 |
 |---|---|
 | [描述集群并逐个检查候选节点数](docs/zh-CN/config.md#在-cpu-上检查-gpu-分配) | `ClusterConfig`、`preflight`（函数） |
+| [替换稠密 Qwen3 的激活函数](docs/zh-CN/config.md#kernelconfig) | `KernelConfig`、`FusedSwiGLU` |
+| [跨作业复用编译缓存](docs/zh-CN/config.md#compilecacheconfig) | `CompileCacheConfig` |
 | [选择精度和 GPU 布局](docs/zh-CN/config.md#modelconfig) | `ModelConfig` |
 | [读取 Mini 专家数并设置共享层学习率](docs/zh-CN/training.md#inkling-2-mini) | `inkling2_loop_settings`（函数） |
 | [设置批量和 MoE 偏置更新](docs/zh-CN/config.md#trainconfig) | `TrainConfig`、`MoEBiasSchedule` |
@@ -71,8 +73,11 @@ RL 配方须显式选择调度方式。先用同步调度验证任务和奖励�
 | [设置长度惩罚、重要性采样和专家路由回放](docs/zh-CN/rl-settings.md#3-目标函数) | `LengthPenaltyConfig`、`TISConfig`、`ExpertReplayConfig` |
 | [渲染提示词并控制生成](docs/zh-CN/rl-settings.md#4-采样) | `RendererConfig`、`RolloutConfig`、`RLGeneratorConfig`、`VLLMConfig`、`RepetitionDetectionConfig` |
 | [为独立评估设置输出约束，训练时禁用](docs/zh-CN/rl-settings.md#structuredoutputconfig) | `StructuredOutputConfig` |
+| [按角色选择 GPU 卡位](docs/zh-CN/config.md#检查-rl-的-gpu-归属) | `GPUSet`、`PlacementConfig` |
+| [转换已有资源配置并查看分配结果](docs/zh-CN/config.md#检查-rl-的-gpu-归属) | `normalize_legacy_placement`、`resolve_placement`、`PlacementResolution`、`ResolvedPlacement` |
 | [分配 GPU 并发布权重](docs/zh-CN/rl-settings.md#5-资源) | `ColocatedGPUConfig`、`DisjointGPUConfig`、`VLLMWeightConfig` |
 | [调度采样和训练更新](docs/zh-CN/rl-settings.md#6-调度) | `ScheduleMode`、`SyncConfig`、`PipelinedConfig`、`AsyncConfig` |
+| [按采样组的到达时机累积梯度](docs/zh-CN/rl-settings.md#streamtrainingconfig) | `StreamTrainingConfig` |
 | [训练前试采样](docs/zh-CN/rl-settings.md#7-核验) | `RolloutTestConfig` |
 | [检查稳定性并在留出集上评估](docs/zh-CN/rl-settings.md#7-核验) | `StabilityConfig`、`EvaluationConfig` |
 | [限制指标队列，核对采样和训练打分](docs/zh-CN/training-settings.md#rl-记录与比对) | `RLDiagnosticsConfig`、`MetricQueueConfig`、`RolloutParityConfig` |
@@ -115,6 +120,7 @@ logging = LoggingConfig(
 
 | 配置类 | 字段默认值 | 用法和注意事项 |
 |---|---|---|
+| [`CompileCacheConfig`](docs/zh-CN/config.md#compilecacheconfig) | `mode="auto"` | 重启时沿用同一节点本地的 `LOCAL_CACHE_ROOT`。启用托管缓存时，在启动日志中查找 `source=local`。启动器默认保留自定义后端路径。只测一次冷启动时，在命令前加 `TITANINFRA_COMPILE_CACHE='{"mode":"cold"}'`。 |
 | `ModelConfig` | `fsdp_defer_gradient_reduction=False`、`reduce_dtype="fp32"` | 延迟归约能减少通信次数，但完整梯度驻留更久。改用 BF16 会改变舍入误差。 |
 | `ModelConfig` | `fsdp_symm_mem_scope=None`、`fsdp_unshard_in_current_stream=False` | 启用对称内存前先确认 GPU 支持。在计算流上聚合参数需要按执行顺序预取。 |
 | `ModelConfig` | `enable_sequence_parallel=True` | Grain 和 RL 均要求 `tp=1`。开启序列并行时，每个微批的位置数（含填充）须能被 `cp × tp` 整除。 |
@@ -126,6 +132,7 @@ logging = LoggingConfig(
 | `ModelConfig` | `pipeline_parallel_max_outstanding_sends=None`、`pp_max_unsharded_active_stages=None`、`pp_num_unshard_lookahead_factor="auto"` | 仅当每个进程负责多个阶段时，才调整发送队列、常驻阶段数和预取距离。 |
 | `ModelConfig` | `ac_save_regions=None`、`ac_recompute_regions=None`、`ac_offload_regions=None` | 选择性重算时，保存名单和重算名单二选一。卸载会使用主机锁页内存。 |
 | `ModelConfig` | `local_compile_regions=None`、`kernel_impls=[]` | 指定编译区域需要 `compile=True`。显式选择内核时，模型和设备都必须支持该实现。 |
+| [`ModelConfig.kernels`](docs/zh-CN/config.md#kernelconfig) | `KernelConfig(overrides=())` | 默认保留原有组件。稠密 Qwen3 的 CUDA 训练使用 `full_preload` 时可选 `FusedSwiGLU()`。[Qwen3-0.6B 对话 GRPO](docs/zh-CN/rl-settings.md#qwen3-对话-grpo) 可在训练和生成两端同时启用。Grain 不支持此选项。 |
 | `TrainConfig` | `accelerator_graph="auto"`、`preprocess_microbatch_groups_lazily=False` | 延迟预处理会逐组构建掩码。此时 `"auto"` 和 `"off"` 均关闭图捕获，强制捕获会报错。 |
 | `AdamWConfig` | `adamw_moment_cpu_offload_fraction=0.0` | 使用 CUDA 上的 Grain 融合 AdamW 时，按字节指定放在主机内存的一阶、二阶矩比例，范围为 0 到 1。按完整参数向上取整，需预留内存和传输时间。 |
 | `DistMuonConfig` | `dist_muon_compile_ns=None`、`dist_muon_ns_backend=None` | Mini [纯文本 SFT](docs/zh-CN/config.md#mini-distmuon) 或 [纯文本 GRPO](docs/zh-CN/rl-settings.md#mini-distmuon) 可在 `DistMuonConfig` 中设置 `dist_muon_compile_ns=False` 即时执行。恢复时保持布局和后端一致。 |
@@ -325,7 +332,7 @@ torchrun --standalone --nproc-per-node=4 docs/assets/kimi_vl/train_pretrain.py
 
 ### SFT
 
-[微调脚本](docs/assets/kimi_vl/train_sft.py)读取 `messages`。把一行 `{"messages":[{"role":"user","content":"2+2?"},{"role":"assistant","content":"4"}]}` 写入 `/data/sft.jsonl` 即可检查编码。训练时使用足量对话。`FULL_SAMPLE` 将一段对话作为打包单位，过长样本可能被截断。原生编码器插入角色和结束标记，普通训练使用二值监督掩码。
+[微调脚本](docs/assets/kimi_vl/train_sft.py)读取 `messages`。把一行 `{"messages":[{"role":"user","content":"2+2?"},{"role":"assistant","content":"4"}]}` 写入 `/data/sft.jsonl` 即可检查编码。训练时使用足量对话。`FULL_SAMPLE` 按完整对话打包。编码并对齐输入和目标后，若对话超过训练上下文，就整条跳过。原生编码器插入角色和结束标记，普通训练使用二值监督掩码。
 
 ```python
 from titaninfra import Trainer
@@ -369,7 +376,6 @@ streams = [
         proportion=1.0,  # Sampling weight per packed row.
         pack_strategy=PackStrategy.FULL_SAMPLE,
         add_bos_eos=False,
-        truncate_at_last_segment=True,  # Prefer a complete segment when truncating.
     ),
 ]
 logging = LoggingConfig(
@@ -492,7 +498,6 @@ streams = [
         proportion=0.3,  # Sampling weight per packed row.
         pack_strategy=PackStrategy.FULL_SAMPLE,
         add_bos_eos=False,
-        truncate_at_last_segment=True,  # Prefer a complete segment when truncating.
     ),
 ]
 logging = LoggingConfig(
@@ -549,6 +554,13 @@ torchrun --standalone --nproc-per-node=4 docs/assets/kimi_vl/train_cpt.py
 ### GRPO
 
 GRPO 和 PPO 都须在 `TrainConfig` 中省略 `data_loading`，显式填写普通训练的默认值也会报错。`environment.dataset_mode` 决定如何抽取题目，训练器直接接收筛选后的 rollout 轨迹。
+
+两个示例都给[独立漂移检查器](docs/zh-CN/rl-settings.md#stabilityconfig)提供了阈值。
+要[比较采样和训练打分](docs/zh-CN/rl.md#训练与采样精度)，请设置 `train.logging.rl.logprob_ulp=True`。
+同策略版本、同输入时，跨 rank 汇总有效动作 token，以 logprob MAE ≤ 0.1 为日常参考。
+报告绝对差超过 0.1 的数量、有效动作总数和超标百分比，再对超标动作报告超出 0.1
+部分的均值与最大值。可选的 [`parity.mode="native"` 检查](docs/zh-CN/rl.md#优化器更新前的一致性检查)
+默认要求每个 rank 的 MAE ≤ 0.05，还会检查超标比例和 ULP。
 
 [Kimi 数学示例](examples/rl/kimi_math.py)每次从 GSM8K 训练集取一道题，生成两个答案。
 [采样和奖励函数](examples/rl/math_env.py)负责生成回复并对答案打分。GRPO 在同一题的组内比较奖励。
@@ -711,7 +723,7 @@ config = RLConfig(
     schedule=SyncConfig(),
     stability=StabilityConfig(
         mode="strict_native",
-        max_abs_logprob_diff=0.1,  # Limit the largest token log-probability gap.
+        max_abs_logprob_diff=0.1,  # Used when calling check_drift explicitly.
         max_k3_kl=0.01,
     ),
 )
@@ -885,7 +897,7 @@ config = RLConfig(
     schedule=SyncConfig(max_consecutive_empty_steps=32),
     stability=StabilityConfig(
         mode="strict_native",
-        max_abs_logprob_diff=0.1,  # Limit the largest token log-probability gap.
+        max_abs_logprob_diff=0.1,  # Used when calling check_drift explicitly.
         max_k3_kl=0.01,
     ),
 )
@@ -988,6 +1000,9 @@ algorithm = PPOConfig(
 | **TorchTitan fallback** | 通过上游 registry 接入 Llama4、Kimi K2.7/Kimi-VL 等其他家族。 |
 
 ## 自研 GPU kernels
+
+省略 `model.kernels` 即可保留模型原有组件。稠密 Qwen3 在 CUDA 上使用 `full_preload` 训练时，
+可以复制配方试用[融合激活函数](docs/zh-CN/config.md#kernelconfig)，用原配方作对照。
 
 使用原生算子时保持 `ModelConfig.kernel_impls=[]`。所有 RL 训练和本页的 `kimi_k2_7` 示例都应保留空列表。
 普通 CUDA 训练中，DeepSeek V4 可选 `hc_pre`、`hc_post` 和 `hc_head`，

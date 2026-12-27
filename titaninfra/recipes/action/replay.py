@@ -12,7 +12,6 @@ def check_action_turn(rollout, data, config, tokenizer, *, check_turn):
     if (
         len(rollout.turns) != 1
         or config.sft_mask_mode != "manual"
-        or config.truncate_at_last_segment
         or config.max_turns is not None
         or config.history_policy is not None
         or "loss_config" in data

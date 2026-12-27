@@ -25,6 +25,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
+from titaninfra.data.schema import HistoryPolicy
 from titaninfra.data.sft.encoders.kimi_vl import kimi_stop_policy
 from titaninfra.data.sft.history import HistoryWindow
 from titaninfra.data.sft.renderer import parse_completion, render_prompt, stop_policy_for
@@ -33,6 +34,7 @@ from titaninfra.rl.types import BridgeAction
 
 if TYPE_CHECKING:
     from titaninfra.config import RendererConfig
+    from titaninfra.rl.agent.trajectory import HistoryRewriteProof
 
 __all__ = [
     "BridgeResult",
@@ -77,6 +79,7 @@ class BridgeResult:
     prefix_len: int
     reason: str | None = None
     diagnostics: tuple[str, ...] = ()
+    history_rewrite: HistoryRewriteProof | None = None
 
     def __post_init__(self) -> None:
         action = self.action
@@ -103,6 +106,11 @@ class BridgeResult:
         if self.prompt is not None and self.prefix_len > len(self.prompt.token_ids):
             raise ValueError("prefix_len must not exceed the rendered prompt length")
         object.__setattr__(self, "diagnostics", tuple(self.diagnostics))
+        if self.history_rewrite is not None:
+            if action is not BridgeAction.FULL_RENDER or self.prefix_len != 0:
+                raise ValueError("history rewrite proof requires a zero-prefix FULL_RENDER")
+            if self.history_rewrite.after_tokens != self.prompt.token_ids:
+                raise ValueError("history rewrite proof after_tokens differ from rendered prompt")
 
 
 class FamilyMessageRenderer:
@@ -129,11 +137,23 @@ class FamilyMessageRenderer:
     def stop_policy(self) -> StopPolicy:
         return self._stop_policy
 
-    def render(self, messages: Sequence[Mapping[str, Any]], *, history: HistoryWindow | None = None) -> RenderedPrompt:
+    def render(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        history: HistoryWindow | None = None,
+        history_policy: HistoryPolicy | None = None,
+    ) -> RenderedPrompt:
+        if history is not None and history_policy is not None:
+            raise ValueError("history and history_policy are mutually exclusive")
+        if history_policy is not None and not isinstance(history_policy, HistoryPolicy):
+            raise TypeError("history_policy must be a HistoryPolicy")
         if self.family == 'inkling2_loop':
             from titaninfra.data.native_encoder import render_native_prompt
 
             sample = {"messages": [dict(m) for m in messages]}
+            if history_policy is not None:
+                sample["history_policy"] = history_policy
             if self.reasoning_effort is not None:
                 sample["thinking_intent"] = {"effort": self.reasoning_effort}
             if self.system_instruction:
@@ -148,20 +168,26 @@ class FamilyMessageRenderer:
                 isinstance(block, Mapping) and block.get('type') == 'image' for block in blocks
             ):
                 raise ValueError('RL image inputs require the Kimi-VL renderer')
-        return render_prompt({"messages": [dict(m) for m in messages]}, self._tokenizer,
+        sample = {"messages": [dict(m) for m in messages]}
+        if history_policy is not None:
+            sample["history_policy"] = history_policy
+        return render_prompt(sample, self._tokenizer,
                              family=self.family, history=history)
 
-    def render_prompt(self, messages: Sequence[Mapping[str, Any]]) -> tuple[int, ...]:
-        return tuple(self.render(messages).token_ids)
+    def render_prompt(
+        self, messages: Sequence[Mapping[str, Any]], *, history_policy: HistoryPolicy | None = None,
+    ) -> tuple[int, ...]:
+        return tuple(self.render(messages, history_policy=history_policy).token_ids)
 
     def bridge(self, previous_prompt_ids, previous_completion_ids, messages, *,
-               allow_full_render: bool = False, history: HistoryWindow | None = None) -> BridgeResult:
+               allow_full_render: bool = False, history: HistoryWindow | None = None,
+               history_policy: HistoryPolicy | None = None) -> BridgeResult:
         if self.image_budget is not None:
             return BridgeResult(BridgeAction.REJECT, None, 0, "image budgeting requires a fresh single-turn render")
         previous_prompt, previous_completion = tuple(previous_prompt_ids), tuple(previous_completion_ids)
         if not previous_prompt or not previous_completion:
             raise ValueError("previous prompt and completion ids must be nonempty")
-        rendered = self.render(messages, history=history)
+        rendered = self.render(messages, history=history, history_policy=history_policy)
         previous = (*previous_prompt, *previous_completion)
         prefix = 0
         for a, b in zip(previous, rendered.token_ids, strict=False):
@@ -176,9 +202,20 @@ class FamilyMessageRenderer:
         if prefix == len(previous):
             return BridgeResult(BridgeAction.EXTEND, rendered, prefix)
         if allow_full_render:
+            rewrite = None
+            if history_policy is not None:
+                from titaninfra.rl.agent.trajectory import HistoryRewriteProof
+
+                rewrite = HistoryRewriteProof.create(
+                    before_tokens=previous,
+                    after_tokens=tuple(rendered.token_ids),
+                    policy=history_policy,
+                )
             return BridgeResult(
                 BridgeAction.FULL_RENDER, rendered, 0,
-                f"token prefix diverged at offset {prefix}; starting a new branch",
+                f"history_policy rewrite after token prefix divergence at offset {prefix}"
+                if rewrite is not None else f"token prefix diverged at offset {prefix}; starting a new branch",
+                history_rewrite=rewrite,
             )
         return BridgeResult(BridgeAction.REJECT, None, prefix, f"token prefix diverged at offset {prefix}")
 
@@ -268,22 +305,35 @@ class KimiVLRenderer(FamilyMessageRenderer):
     family = "kimi_vl"
 
     def render(
-        self, messages: Sequence[Mapping[str, Any]], *, history: HistoryWindow | None = None,
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        history: HistoryWindow | None = None,
+        history_policy: HistoryPolicy | None = None,
     ) -> RenderedPrompt:
         """Full prompt view: ids, stop policy, spans and receipt."""
         from titaninfra.rl.vision import placeholder_ranges, prepare_images
 
         sample_json = {"messages": [dict(message) for message in messages]}
         images = prepare_images(sample_json["messages"])
-        prompt = render_prompt(sample_json, self._tokenizer, family=self.family, history=history)
+        if history is not None and history_policy is not None:
+            raise ValueError("history and history_policy are mutually exclusive")
+        if history_policy is not None and not isinstance(history_policy, HistoryPolicy):
+            raise TypeError("history_policy must be a HistoryPolicy")
+        prompt = render_prompt(
+            {**sample_json, **({"history_policy": history_policy} if history_policy is not None else {})},
+            self._tokenizer, family=self.family, history=history,
+        )
         if not images:
             return prompt
         placeholder_ranges(prompt.token_ids, images)
         return replace(prompt, multimodal=images)
 
-    def render_prompt(self, messages: Sequence[Mapping[str, Any]]) -> tuple[int, ...]:
+    def render_prompt(
+        self, messages: Sequence[Mapping[str, Any]], *, history_policy: HistoryPolicy | None = None,
+    ) -> tuple[int, ...]:
         """Return the prompt token ids for ``messages`` as a tuple."""
-        return tuple(self.render(messages).token_ids)
+        return tuple(self.render(messages, history_policy=history_policy).token_ids)
 
     def bridge(
         self,
@@ -294,6 +344,7 @@ class KimiVLRenderer(FamilyMessageRenderer):
         allow_full_render: bool = False,
         previous_images: tuple = (),
         history: HistoryWindow | None = None,
+        history_policy: HistoryPolicy | None = None,
     ) -> BridgeResult:
         """Prove that a new prompt extends the original sampled token history.
 
@@ -311,7 +362,7 @@ class KimiVLRenderer(FamilyMessageRenderer):
             raise ValueError("previous_prompt_ids must be nonempty")
         if not previous_completion:
             raise ValueError("previous_completion_ids must be nonempty")
-        rendered = self.render(messages, history=history)
+        rendered = self.render(messages, history=history, history_policy=history_policy)
         previous = (*previous_prompt, *previous_completion)
         candidate = rendered.token_ids
         prefix_len = 0
@@ -344,11 +395,23 @@ class KimiVLRenderer(FamilyMessageRenderer):
                 prefix_len=prefix_len,
             )
         if allow_full_render:
+            rewrite = None
+            if history_policy is not None:
+                from titaninfra.rl.agent.trajectory import HistoryRewriteProof
+
+                rewrite = HistoryRewriteProof.create(
+                    before_tokens=previous,
+                    after_tokens=tuple(candidate),
+                    policy=history_policy,
+                )
             return BridgeResult(
                 action=BridgeAction.FULL_RENDER,
                 prompt=rendered,
                 prefix_len=0,
-                reason=f"token prefix diverged at offset {prefix_len}; starting a new branch",
+                reason=(f"history_policy rewrite after token prefix divergence at offset {prefix_len}"
+                        if rewrite is not None else
+                        f"token prefix diverged at offset {prefix_len}; starting a new branch"),
+                history_rewrite=rewrite,
             )
         return BridgeResult(
             action=BridgeAction.REJECT,

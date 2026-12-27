@@ -6,6 +6,7 @@ import re
 
 import pytest
 
+from titaninfra.data.schema import HistoryAction, HistoryPolicy
 from titaninfra.rl.environments.renderer import BridgeResult, KimiVLRenderer
 from titaninfra.rl.types import BridgeAction, Completion, Turn
 
@@ -107,6 +108,41 @@ def test_bridge_full_render_is_explicit_and_starts_a_new_prefix():
     assert result.prefix_len == 0
     assert result.prompt is not None
     assert result.prompt.token_ids == renderer.render(_messages()).token_ids
+
+
+def test_history_policy_render_can_issue_a_verified_rewrite_receipt():
+    renderer = _renderer()
+    initial = ({"role": "user", "content": "first question"},)
+    previous_prompt = renderer.render_prompt(initial)
+    completion = _completion_ids(renderer, "first answer")
+    messages = (
+        *initial,
+        {"role": "assistant", "content": "first answer"},
+        {"role": "user", "content": "second question"},
+        {"role": "assistant", "content": "second answer"},
+        {"role": "user", "content": "third question"},
+    )
+    policy = HistoryPolicy(per_type={"text": HistoryAction(action="drop")})
+
+    result = renderer.bridge(
+        previous_prompt,
+        completion,
+        messages,
+        allow_full_render=True,
+        history_policy=policy,
+    )
+
+    assert result.action is BridgeAction.FULL_RENDER
+    assert result.prompt is not None
+    assert result.prompt.token_ids == renderer.render(messages, history_policy=policy).token_ids
+    visible = renderer.detokenize(result.prompt.token_ids)
+    assert "first question" not in visible and "second answer" not in visible
+    assert "third question" in visible
+    assert result.history_rewrite is not None
+    assert result.history_rewrite.reason == "history_policy"
+    assert result.history_rewrite.before_tokens == (*previous_prompt, *completion)
+    assert result.history_rewrite.after_tokens == result.prompt.token_ids
+    assert result.history_rewrite.policy == policy
 
 
 def test_bridge_never_fabricates_a_missing_stop_to_force_extend():

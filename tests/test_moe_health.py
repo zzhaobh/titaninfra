@@ -155,6 +155,20 @@ class TestMoEHealthPlugin:
         plugin, _ = self._make_plugin(n_moe_layers=2)
         assert plugin.has_moe is True
 
+    def test_loop_metadata_does_not_load_a_model_adapter(self, monkeypatch):
+        import sys
+
+        model = MockModelPart(n_moe_layers=1, num_experts=4)
+        model.loop = object()
+        # Standard routers must also work when the model package is unavailable.
+        monkeypatch.setitem(sys.modules, "titaninfra.models.inkling2_loop.model", None)
+        plugin = MoEHealthPlugin([model])
+        try:
+            _run_router_with_counts(_get_moes(model)[0], torch.tensor([2.0, 2.0, 2.0, 2.0]))
+            assert plugin.collect(step=1, trainer=None)["moe/expert_load_cv"] == 0
+        finally:
+            plugin.remove_hooks()
+
     def test_has_moe_false(self):
         model = MockModelPart(n_moe_layers=0, n_dense_layers=4)
         plugin = MoEHealthPlugin(model_parts=[model])

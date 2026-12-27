@@ -3,10 +3,9 @@
 The environment owns message interaction; the runner owns rendering, generation,
 budgets and token-prefix bridging. This module deliberately has no backend or
 actor-framework imports. It produces canonical ``Rollout`` records only; the
-training-sample bridge packs a continuous multi-turn ``EXTEND`` rollout into
-ONE ``TrainingSample`` (every intermediate turn bridges with
-``BridgeAction.EXTEND``), so the whole sampled trajectory — not just the final
-assistant turn — is the training fact.
+training-sample bridge packs exact extensions into one document. Verified
+history rewrites start a separate document at a new user query. Original
+sampled actions in both documents remain eligible for the training loss.
 """
 
 from __future__ import annotations
@@ -23,6 +22,8 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Protocol
+
+import msgspec
 
 import titaninfra.config.agent as agent_config
 import titaninfra.config.environment as env_config
@@ -105,6 +106,27 @@ class EnvStep:
         object.__setattr__(self, "status", status)
 
 
+def _step_messages(step: EnvStep) -> tuple[tuple[Message, ...], bool]:
+    """Keep the rendered user-query boundary in sync with the trajectory cursor."""
+    messages = []
+    new_query = False
+    for message in step.messages:
+        if message.get("role") == "user":
+            tool_result = any(
+                isinstance(block, ToolResultBlock)
+                or isinstance(block, Mapping) and block.get("type") == "tool_result"
+                for block in message.get("blocks", ())
+            )
+            query = step.user_query if step.user_query is not None else message.get("user_query", not tool_result)
+            if type(query) is not bool:
+                raise ValueError("user_query must be a boolean")
+            if not query or "user_query" in message:
+                message = {**message, "user_query": query}
+            new_query |= query
+        messages.append(message)
+    return tuple(messages), new_query
+
+
 class MessageEnv(Protocol):
     """Message-only interaction contract.
 
@@ -131,9 +153,10 @@ class LocalToolEnv:
     def __init__(
         self,
         tool_name: str,
-        tool_fn: Callable[[Mapping[str, Any]], str | Awaitable[str]],
+        tool_fn: Callable[[Mapping[str, Any]], str | Awaitable[str]] | None = None,
         observation_prefix: str = "Observation:",
         *,
+        tool_factory: Callable[[], Callable[[Mapping[str, Any]], str | Awaitable[str]]] | None = None,
         max_parallel_tools: int = 4,
         tool_timeout_seconds: float = 30.0,
     ) -> None:
@@ -147,27 +170,49 @@ class LocalToolEnv:
         self._pool = ThreadPoolExecutor(max_workers=max_parallel_tools)
         if not isinstance(tool_name, str) or not tool_name:
             raise ValueError("tool_name must be a nonempty string")
-        if not callable(tool_fn):
+        if tool_fn is not None and not callable(tool_fn):
             raise TypeError("tool_fn must be callable")
+        if tool_factory is not None and not callable(tool_factory):
+            raise TypeError("tool_factory must be callable")
+        if tool_fn is None and tool_factory is None:
+            raise TypeError("tool_fn or tool_factory is required")
         if not isinstance(observation_prefix, str):
             raise TypeError("observation_prefix must be a string")
         self._tool_name = tool_name
         self._tool_fn = tool_fn
+        self._tool_factory = tool_factory
         self._observation_prefix = observation_prefix
         self._messages: tuple[Message, ...] = ()
         self._step_count = 0
+        self._recovery_pending = False
         self._closed = False
+
+    def _create_tool(self) -> None:
+        if self._tool_factory is None:
+            return
+        self._tool_fn = self._tool_factory()
+        if not callable(self._tool_fn):
+            raise TypeError("tool_factory must return a callable")
 
     async def init(self, env_input: Sample) -> EnvInit:
         if self._closed:
             raise ValueError("environment is closed")
         self._messages = tuple(env_input.messages)
         self._step_count = 0
+        self._recovery_pending = False
+        self._create_tool()
         return EnvInit(messages=self._messages)
 
     async def resume_turn(self, sample: Sample, messages: tuple[Message, ...], index: int) -> None:
         self._messages = messages
         self._step_count = index
+        self._recovery_pending = False
+        self._create_tool()
+
+    def _restore_tool_correction(self, pending: bool) -> None:
+        if type(pending) is not bool or (pending and self._tool_factory is None):
+            raise ValueError("invalid saved tool correction state")
+        self._recovery_pending = pending
 
     tool_events: list[str] | None = None
 
@@ -181,7 +226,8 @@ class LocalToolEnv:
         if not self._messages:
             raise RuntimeError("environment.init must run before step")
         self._step_count += 1
-        if self._step_count > 1:
+        max_tool_steps = 2 if self._recovery_pending else 1
+        if self._step_count > max_tool_steps:
             return EnvStep(done=True)
 
         calls = [b for b in assistant_message.get('blocks', ()) if isinstance(b, ToolUseBlock)]
@@ -233,15 +279,23 @@ class LocalToolEnv:
                 result = self._tool_fn(arguments)
                 if inspect.isawaitable(result):
                     result = await asyncio.wait_for(result, self._timeout)
-        except ToolCallError:
+        except ToolCallError as exc:
             self._event("failure")
             # The model's arguments were rejected by the tool: a model-negative
             # parse signal, not an infrastructure failure.
+            if self._tool_factory is not None:
+                self._recovery_pending = True
+                observation = {
+                    "role": "user",
+                    "content": f"{self._observation_prefix} {exc}",
+                }
+                return EnvStep(messages=(observation,), user_query=False)
             return EnvStep(done=True, status=RolloutStatus.ERROR_PARSE)
         except Exception:
             self._event("failure")
             raise
         self._event("success")
+        self._recovery_pending = False
         observation = {
             "role": "user",
             "content": f"{self._observation_prefix} {result}",
@@ -263,7 +317,7 @@ class LocalToolEnv:
                     text = await asyncio.wait_for(invoke(), self._timeout)
                 except ToolCallError as exc:
                     return ToolResultBlock(call.id, str(exc), is_error=True)
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     return ToolResultBlock(call.id, 'tool timed out', is_error=True)
                 if not isinstance(text, str):
                     raise TypeError('tool must return text')
@@ -279,6 +333,48 @@ class MessageRollout(Rollout):
     """Carry explicit version admission across the rollout-to-trainer boundary."""
 
     partial_rollout: agent_config.PartialRolloutConfig = agent_config.PartialRolloutConfig()
+
+
+def _continuation_policy(
+    policy: HistoryPolicy | None, messages: tuple[Message, ...], sampled_turns: int,
+) -> HistoryPolicy | None:
+    """Freeze the SFT history boundary until a real user query arrives."""
+    if policy is None or policy.keep_last_n is None:
+        return policy
+    # The renderer counts assistant messages backwards. Within this query
+    # each tool call adds one assistant without advancing the history cutoff.
+    if sum(m.get("role") == "assistant" for m in messages) <= policy.keep_last_n:
+        return policy
+    return msgspec.structs.replace(policy, keep_last_n=policy.keep_last_n + sampled_turns)
+
+
+def _verify_query_rewrite(
+    renderer: Any,
+    bridge: Any,
+    messages: tuple[Message, ...],
+    observations: tuple[Message, ...],
+    parent: tuple[int, ...],
+    policy: HistoryPolicy | None,
+    sampled_turns: int,
+) -> None:
+    """Reject prefix drift that also occurs without a change of query."""
+    proof = getattr(bridge, "history_rewrite", None)
+    if (
+        policy is None or proof is None or proof.policy != policy
+        or bridge.prompt is None or bridge.prefix_len != 0
+    ):
+        raise ValueError("unverified history rewrite")
+    # Only the divergent path needs this extra render. Treating the new inputs
+    # as observations must keep the original sampled tokens byte-for-byte.
+    continued = (
+        *messages[:-len(observations)],
+        *({**m, "user_query": False} if m.get("role") == "user" else m for m in observations),
+    )
+    pinned = _continuation_policy(policy, continued, sampled_turns)
+    check_ids = renderer.render(continued, history_policy=pinned).token_ids
+    if tuple(check_ids[:len(parent)]) != parent:
+        raise ValueError("history rewrite does not reproduce the sampled parent")
+    proof.validate_for(parent, bridge.prompt.token_ids)
 
 
 def _has_image_blocks(messages: Sequence[Mapping[str, Any]]) -> bool:
@@ -380,6 +476,8 @@ async def run_message_rollout(
                 return _infra_failure(sample, policy_version, "environment cannot restore without replay")
             messages = tuple(boundary['messages'])
             await resume(sample, messages, len(previous))
+            if isinstance(environment, LocalToolEnv):
+                environment._restore_tool_correction(boundary.get('tool_correction_pending', False))
             prompt_ids = tuple(boundary['prompt_ids'])
             prompt_images = boundary.get('images', ())
         else:
@@ -394,13 +492,19 @@ async def run_message_rollout(
                 and getattr(renderer, 'family', None) == 'kimi_vl'
                 and hasattr(renderer, 'render')
             ):
-                rendered = renderer.render(messages, history=None)
+                rendered = renderer.render(
+                    messages, history=None,
+                    **({"history_policy": config.history_policy} if config.history_policy is not None else {}),
+                )
                 prompt_ids = rendered.token_ids
                 prompt_images = getattr(rendered, 'multimodal', None) or ()
             elif prompt_token_ids is not None:
                 prompt_ids = tuple(prompt_token_ids)
             else:
-                prompt_ids = renderer.render_prompt(messages)
+                prompt_ids = renderer.render_prompt(
+                    messages,
+                    **({"history_policy": config.history_policy} if config.history_policy is not None else {}),
+                )
             if prompt_images and config.compaction:
                 raise ValueError('image inputs conflict with compaction')
         for token_id in prompt_ids:
@@ -416,6 +520,7 @@ async def run_message_rollout(
         starts: list[int] = []
         history = None
         event = None
+        history_rewrite = None
         epoch = 0
         salt = None
         budget = config.compaction
@@ -435,8 +540,12 @@ async def run_message_rollout(
         if boundary:
             turns.extend(previous)
             starts = boundary['starts']
+            # New ledgers persist this cursor explicitly. Older sidecars can
+            # recover it from the last completed turn without a schema change.
+            user_start = boundary.get('query_start', previous[-1].query_start if previous else 0) or 0
             prefix_len, bridge_action = boundary['prefix_len'], BridgeAction(boundary['bridge_action'])
             history, event = boundary['history'], boundary['event']
+            history_rewrite = boundary.get('history_rewrite')
             epoch, salt = boundary['epoch'], boundary['salt']
         for turn_index in range(len(previous), config.max_turns):
             if (
@@ -488,6 +597,7 @@ async def run_message_rollout(
                     prompt_prefix_len=prefix_len,
                     bridge_action=bridge_action,
                     compaction_event=event,
+                    history_rewrite=history_rewrite,
                     images=prompt_images,
                 )
             )
@@ -524,13 +634,11 @@ async def run_message_rollout(
                 raise TypeError("environment.step must return EnvStep")
             if budget is not None:
                 starts.append(len(messages))
-            if step.user_query is True or (step.user_query is None and any(
-                m.get("role") == "user" and not any(isinstance(b, ToolResultBlock) or
-                isinstance(b, Mapping) and b.get("type") == "tool_result" for b in m.get("blocks", ()))
-                for m in step.messages
-            )):
+            observations, new_query = _step_messages(step)
+            sampled_turns = len(turns) - user_start
+            if new_query:
                 user_start = len(turns)
-            messages = (*messages, assistant_message, *step.messages)
+            messages = (*messages, assistant_message, *observations)
             if step.done:
                 return _terminal_rollout(
                     sample,
@@ -548,27 +656,38 @@ async def run_message_rollout(
                 )
 
             try:
+                bridge_policy = config.history_policy if history is None else None
+                rewrite_allowed = new_query and bridge_policy is not None
+                if not new_query:
+                    bridge_policy = _continuation_policy(bridge_policy, messages, sampled_turns)
                 bridged = renderer.bridge(
                     prompt_ids,
                     completion.token_ids,
                     messages,
-                    allow_full_render=False,
+                    allow_full_render=rewrite_allowed,
                     **({"previous_images": prompt_images} if prompt_images else {}),
                     **({"history": history} if history else {}),
+                    **({"history_policy": bridge_policy} if bridge_policy is not None else {}),
                 )
+                if bridged.action is BridgeAction.FULL_RENDER:
+                    _verify_query_rewrite(
+                        renderer, bridged, messages, observations,
+                        (*prompt_ids, *completion.token_ids), bridge_policy if rewrite_allowed else None,
+                        sampled_turns,
+                    )
             except ValueError as exc:
                 reason = f"invalid next-turn prompt ({_infra_error(exc)})"
                 logger.error("%s for sample %s", reason, sample.sample_id)
                 return _terminal_rollout(
                     sample, policy_version, RolloutStatus.ERROR_INFRA, turns, infra_error=reason,
                 )
-            if bridged.action is not BridgeAction.EXTEND:
+            if bridged.action not in (BridgeAction.EXTEND, BridgeAction.FULL_RENDER):
                 return _terminal_rollout(
                     sample, policy_version, RolloutStatus.ERROR_INFRA, turns,
                     infra_error="next-turn prompt did not extend the previous prompt",
                 )
             if bridged.prompt is None:
-                raise RuntimeError("EXTEND bridge returned no prompt")
+                raise RuntimeError("accepted bridge returned no prompt")
             prompt_images = getattr(bridged.prompt, 'multimodal', None) or ()
             if prompt_images and budget:
                 raise ValueError('image inputs conflict with compaction')
@@ -576,6 +695,7 @@ async def run_message_rollout(
             prefix_len = bridged.prefix_len
             bridge_action = bridged.action
             event = None
+            history_rewrite = getattr(bridged, 'history_rewrite', None)
             if budget is not None and len(prompt_ids) > budget.trigger_tokens:
                 result = None
                 if epoch < budget.max_compactions and policy:
@@ -594,17 +714,23 @@ async def run_message_rollout(
                         sample, policy_version, RolloutStatus.TRUNCATED_PROMPT_TOO_LONG, turns
                     )
                 history, event = result
+                history_rewrite = None
                 prompt_ids = event.after_tokens
                 prefix_len = 0
                 bridge_action = BridgeAction.FULL_RENDER
                 epoch += 1
                 salt = f"rl:{request_id_prefix}:v{policy_version}:seg-{epoch}"
             if ledger:
-                ledger.commit(request_id_prefix, turns[-1], boundary=dict(
+                next_boundary = dict(
                     messages=messages, starts=starts, prompt_ids=prompt_ids, images=prompt_images,
+                    query_start=user_start,
                     prefix_len=prefix_len,
-                    bridge_action=bridge_action, history=history, event=event, epoch=epoch, salt=salt,
-                ))
+                    bridge_action=bridge_action, history=history, event=event,
+                    history_rewrite=history_rewrite, epoch=epoch, salt=salt,
+                )
+                if isinstance(environment, LocalToolEnv):
+                    next_boundary['tool_correction_pending'] = environment._recovery_pending
+                ledger.commit(request_id_prefix, turns[-1], boundary=next_boundary)
 
         raise AssertionError("message rollout exhausted without a terminal state")
 
@@ -648,7 +774,7 @@ async def run_message_rollout(
         nonlocal inner_timeout
         try:
             return await execute()
-        except asyncio.TimeoutError:
+        except TimeoutError:
             inner_timeout = True
             raise
 
@@ -661,7 +787,7 @@ async def run_message_rollout(
                 execute_identified(),
                 timeout=config.timeout_seconds,
             )
-    except asyncio.TimeoutError:
+    except TimeoutError:
         observe_event(event="environment", timeout_count=1,
                       timeout_scope="inner_operation" if inner_timeout else "message_rollout_budget",
                       elapsed_seconds=time.monotonic() - started, status="timeout", unsynchronized=True)

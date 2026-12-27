@@ -1,6 +1,8 @@
 """Explicit custom kernel requests must be supported and installed before training."""
 
+import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -162,3 +164,162 @@ def test_moonvit_only_requires_targets_on_first_pipeline_stage(monkeypatch):
     monkeypatch.setattr(registry, "_has_cuda_capability", lambda *args: True)
     wiring.wire_custom_kernels([layer], model, pp_has_first_stage=True)
     assert layer._rope_impl is max
+
+
+def _fused():
+    from titaninfra.config import FusedSwiGLU, KernelConfig
+
+    return KernelConfig(overrides=(FusedSwiGLU(),))
+
+
+def test_kernel_override_omission_preserves_manifest_and_preflight_identity():
+    from titaninfra.config import ClusterConfig, KernelConfig, preflight
+
+    model = make_test_model_config(name="qwen3/debugmodel")
+    train = make_test_train_config(data_loading="full_preload", steps=200)
+    cluster = ClusterConfig(gpus_per_node=1)
+    empty = model.model_copy(update={"kernels": KernelConfig(overrides=())})
+    assert model.kernels.overrides == ()
+    assert "kernels" not in model.model_dump()
+    assert empty.model_dump_json() == model.model_dump_json()
+    assert empty.model_dump(exclude_unset=True) == model.model_dump(exclude_unset=True)
+    baseline = preflight(cluster=cluster, model=model, train=train)
+    assert preflight(cluster=cluster, model=empty, train=train).recipe_sha256 == baseline.recipe_sha256
+    enabled = model.model_copy(update={"kernels": _fused()})
+    plan = preflight(cluster=cluster, model=enabled, train=train)
+    plan.require_valid()
+    assert plan.recipe_sha256 != baseline.recipe_sha256
+
+
+def test_kernel_override_nested_edits_and_round_trips():
+    from titaninfra.config import FusedSwiGLU, KernelConfig
+    from titaninfra.config._kernels import fused_swiglu_targets
+
+    model = make_test_model_config(name="qwen3/debugmodel")
+    assert fused_swiglu_targets(model) == ()
+    selected = model.model_copy(update={"kernels": {"overrides": (FusedSwiGLU(),)}})
+    assert selected.kernels == _fused()
+    assert fused_swiglu_targets(selected) == tuple(f"layers.{i}.feed_forward.activation_fn" for i in range(8))
+    assert ModelConfig.from_manifest(selected.model_dump(mode="json")) == selected
+    for options in ({}, {"exclude_unset": True}, {"exclude_defaults": True}):
+        values = selected.model_dump(mode="json", **options)
+        assert values["kernels"] == {"overrides": [{"name": "fused_swiglu"}]}
+        assert ModelConfig.model_validate_json(selected.model_dump_json(**options)) == selected
+    before = selected.model_dump_json(), selected.model_fields_set.copy()
+    with pytest.raises(ValidationError, match="frozen"):
+        model.kernels.overrides = (FusedSwiGLU(),)
+    with pytest.raises(ValidationError, match="frozen"):
+        selected.kernels.overrides[0].name = "fused_swiglu"
+    with pytest.raises(ValidationError, match="model.kernels"):
+        selected.name = "inkling2_loop/Mini"
+    with pytest.raises(ValidationError, match="kernel_impls"):
+        selected.kernel_impls = ["hc_pre"]
+    with pytest.raises(ValidationError, match="cpu_offload"):
+        selected.cpu_offload = True
+    with pytest.raises(ValidationError, match="kernels.overrides"):
+        selected.model_copy(update={"kernels": {"overrides": [{"name": "unsupported"}]}})
+    assert (selected.model_dump_json(), selected.model_fields_set) == before
+    selected.kernels = KernelConfig()
+    assert selected == model
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [["fused_swiglu"], [{}], [{"name": "unknown"}], [{"name": "fused_swiglu", "backend": "x"}]],
+)
+def test_kernel_override_requires_explicit_typed_choices(overrides):
+    from titaninfra.config import KernelConfig
+
+    with pytest.raises(ValidationError, match="overrides"):
+        KernelConfig.model_validate({"overrides": overrides})
+
+
+def test_kernel_override_rejects_duplicate_selection_and_compile_conflict():
+    from titaninfra.config import FusedSwiGLU, KernelConfig
+
+    class CustomActivation(FusedSwiGLU):
+        scale: int = 2
+
+    with pytest.raises(ValidationError, match="overrides"):
+        KernelConfig(overrides=(CustomActivation(),))
+    with pytest.raises(ValidationError, match="overrides"):
+        KernelConfig(overrides=(FusedSwiGLU(), FusedSwiGLU()))
+    model = make_test_model_config(name="qwen3/8B", compile=True, local_compile_regions=["rope"], kernels=_fused())
+    with pytest.raises(ValidationError, match="fused_binary_activation"):
+        model.model_copy(update={"local_compile_regions": ["fused_binary_activation"]})
+    assert model.local_compile_regions == ("rope",)
+    original = make_test_model_config(name="inkling2_loop/Mini")
+    with pytest.raises(ValidationError, match="SiTUGLU"):
+        original.kernels = _fused()
+    assert "kernels" not in original.model_fields_set and not original.kernels.overrides
+
+
+@pytest.mark.parametrize("name", ["inkling2_loop/Mini", "qwen3/debugmodel_moe", "qwen3/unknown", "qwen2_5/debugmodel"])
+def test_kernel_override_requires_known_dense_qwen3(name):
+    with pytest.raises(ValidationError, match="model.kernels.*dense.*qwen3"):
+        make_test_model_config(name=name, kernels=_fused())
+
+
+@pytest.mark.parametrize(
+    ("options", "reason"),
+    [
+        ({"data_loading": "streaming"}, "full_preload"),
+        ({"use_torchtitan_npu": True}, "NPU"),
+        ({"torchtitan_overrides": ["pkg.replace"]}, "torchtitan_overrides"),
+    ],
+)
+def test_kernel_override_rejects_unsupported_training_routes(options, reason):
+    from titaninfra.config import ClusterConfig, preflight
+
+    model = make_test_model_config(name="qwen3/debugmodel", kernels=_fused())
+    train = make_test_train_config(**{"data_loading": "full_preload", "steps": 200, **options})
+    plan = preflight(cluster=ClusterConfig(gpus_per_node=1), model=model, train=train)
+    with pytest.raises(ValueError, match=reason):
+        plan.require_valid()
+
+
+def test_kernel_override_rejects_unpaired_rl():
+    from tests.rl.public_config_fixtures import _make_config
+
+    model = make_test_model_config(name="qwen3/debugmodel", kernels=_fused())
+    with pytest.raises(ValidationError, match=r"RL.*model\.kernels"):
+        _make_config(model=model)
+
+
+def test_empty_kernel_overrides_preserve_legacy_factories():
+    from titaninfra.config import ClusterConfig, KernelConfig, preflight
+
+    model = make_test_model_config(name=_DEEPSEEK, kernel_impls=["hc_pre"], kernels=KernelConfig())
+    assert ModelConfig.from_manifest(model.model_dump(mode="json")).kernel_impls == ["hc_pre"]
+    train = make_test_train_config(data_loading="full_preload", torchtitan_overrides=["pkg.replace"])
+    dense = make_test_model_config(name="qwen3/debugmodel", kernels=KernelConfig())
+    preflight(model=dense, train=train, cluster=ClusterConfig(gpus_per_node=1)).require_valid()
+    assert train.torchtitan_overrides == ["pkg.replace"]
+
+
+def test_kernel_override_preflight_needs_no_worker_imports_or_device_queries():
+    script = """
+import sys
+sys.path.insert(0, sys.argv[1])
+class Guard:
+    def find_spec(self, fullname, path, target=None):
+        if fullname in {"torch", "torchtitan", "torchtitan_recipes", "triton", "titaninfra.engine", "titaninfra.kernels"}:
+            raise AssertionError(fullname)
+sys.meta_path.insert(0, Guard())
+def audit(event, args):
+    if event in {"socket.connect", "subprocess.Popen"}:
+        raise AssertionError(event)
+sys.addaudithook(audit)
+
+from tests.conftest import make_test_model_config, make_test_train_config
+from titaninfra.config import ClusterConfig, FusedSwiGLU, KernelConfig, preflight
+
+model = make_test_model_config(name="qwen3/debugmodel", kernels=KernelConfig(overrides=(FusedSwiGLU(),)))
+train = make_test_train_config(data_loading="full_preload")
+preflight(model=model, train=train, cluster=ClusterConfig(gpus_per_node=1)).require_valid()
+"""
+    subprocess.run(
+        [sys.executable, "-I", "-B", "-c", script, str(Path(__file__).resolve().parents[1])],
+        check=True,
+        timeout=30,
+    )

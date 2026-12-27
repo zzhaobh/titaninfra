@@ -93,6 +93,7 @@ import urllib.request
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any
 
+import psutil
 from monarch.actor import Actor, concurrent_endpoint
 
 from titaninfra.rl.environments.actor import EnvRemoteError, _retain_vector_cleanup
@@ -109,6 +110,7 @@ __all__ = [
 ]
 
 _READINESS_PROBE_TIMEOUT_SECONDS = 2.0
+_SLEEP_PROCESS_POLL_SECONDS = 0.5
 
 
 def _is_service_factory(spec: Any, *, live_method: str) -> bool:
@@ -413,6 +415,7 @@ class VLLMServerProcess:
         self._probe = probe if probe is not None else _http_readiness_probe
         self._process: Any | None = None
         self._pgid: int | None = None
+        self._engine_processes: tuple[psutil.Process, ...] = ()
         self._direct_only = False
         self._start_lock = asyncio.Lock()
         self._close_lock = asyncio.Lock()
@@ -439,12 +442,74 @@ class VLLMServerProcess:
             self._pgid = pgid
             try:
                 await self._wait_until_ready()
+                self._capture_engine_processes()
             except BaseException:
                 try:
                     await self.close()
                 except BaseException:
                     pass
                 raise
+
+    def _capture_engine_processes(self) -> None:
+        """Record vLLM's direct EngineCore children once readiness is proven."""
+        process = self._process
+        if process is None or self._pgid != process.pid or process.returncode is not None:
+            return
+        try:
+            children = psutil.Process(process.pid).children()
+        except (psutil.Error, OSError):
+            return
+        engines = []
+        for child in children:
+            try:
+                command = child.cmdline()
+            except (psutil.Error, OSError):
+                continue
+            if command and command[0].split("::", 1)[-1].startswith("EngineCore"):
+                engines.append(child)
+        self._engine_processes = tuple(engines)
+
+    def _ensure_sleep_processes_alive(self) -> None:
+        process = self._process
+        if process is None or self._pgid != process.pid:
+            return
+        if process.returncode is not None:
+            raise VLLMServerProcessError(
+                f"owned vLLM server pid={process.pid} exited with code {process.returncode} during hibernate"
+            )
+        for engine in self._engine_processes:
+            try:
+                # is_running() checks process identity as well as existence.
+                exited = not engine.is_running() or engine.status() in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD)
+            except psutil.ZombieProcess:
+                exited = True
+            except psutil.NoSuchProcess:
+                exited = True
+            except (psutil.AccessDenied, OSError):
+                continue
+            if exited:
+                raise VLLMServerProcessError(
+                    f"owned vLLM EngineCore pid={engine.pid} exited during hibernate "
+                    f"(API server pid={process.pid})"
+                )
+
+    async def guard_hibernate(self, hibernate: Callable[[], Awaitable[None]]) -> None:
+        """Interrupt hibernate only on local evidence that its server cannot finish."""
+        self._ensure_sleep_processes_alive()
+        action = asyncio.create_task(hibernate())
+        try:
+            while True:
+                await asyncio.wait((action,), timeout=_SLEEP_PROCESS_POLL_SECONDS)
+                self._ensure_sleep_processes_alive()
+                if action.done():
+                    await action
+                    return
+        finally:
+            if not action.done():
+                action.cancel()
+            # Retrieve any simultaneous HTTP failure and finish cancellation
+            # before the actor reports that hibernation failed.
+            await asyncio.gather(action, return_exceptions=True)
 
     async def close(self) -> None:
         """Terminate the server's whole process group, escalating on timeout.
@@ -780,6 +845,47 @@ class TrainerActor(Actor):
 
     @concurrent_endpoint
     @_worker_call
+    async def train_stream_with_metrics(self, batches: Any, expected_version: int) -> Any:
+        """Run the ordered gradient batches under one version guard on each rank."""
+        return await self._service.train_stream_with_metrics(batches, expected_version)
+
+    @concurrent_endpoint
+    @_worker_call
+    async def begin_stream(self, expected_version: int) -> None:
+        await self._service.begin_stream(expected_version)
+
+    @concurrent_endpoint
+    @_worker_call
+    async def accumulate_stream(self, groups: Any, expected_version: int) -> Any:
+        return await self._service.accumulate_stream(groups, expected_version)
+
+    @concurrent_endpoint
+    @_worker_call
+    async def get_dp_rank(self) -> int:
+        return self._service.get_dp_rank()
+
+    @concurrent_endpoint
+    @_worker_call
+    async def packed_stream_options(self) -> Any:
+        return self._service.packed_stream_options()
+
+    @concurrent_endpoint
+    @_worker_call
+    async def accumulate_packed_stream(self, packed: Any, expected_version: int) -> Any:
+        return await self._service.accumulate_packed_stream(packed, expected_version)
+
+    @concurrent_endpoint
+    @_worker_call
+    async def finalize_stream(self, expected_version: int) -> Any:
+        return await self._service.finalize_stream(expected_version)
+
+    @concurrent_endpoint
+    @_worker_call
+    async def abort_stream(self, expected_version: int) -> None:
+        await self._service.abort_stream(expected_version)
+
+    @concurrent_endpoint
+    @_worker_call
     async def publish_weights(self, version: int) -> Any:
         return await self._service.publish_weights(version)
 
@@ -1093,7 +1199,10 @@ class GeneratorActor(Actor):
     @concurrent_endpoint
     @_worker_call
     async def hibernate(self) -> None:
-        await self._service.hibernate()
+        if isinstance(self._server, VLLMServerProcess):
+            await self._server.guard_hibernate(self._service.hibernate)
+        else:
+            await self._service.hibernate()
 
     @concurrent_endpoint
     @_worker_call

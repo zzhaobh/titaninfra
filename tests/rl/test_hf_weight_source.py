@@ -801,6 +801,88 @@ def test_real_pass_shape_divergence_fails_loud_naming_the_key():
         _drain(source)
 
 
+@pytest.mark.parametrize("wrong_shape", [False, True])
+def test_final_cast_must_match_metadata_before_yield(wrong_shape):
+    class BrokenCast(torch.Tensor):
+        def to(self, dtype):
+            return super().to(dtype)[:-1] if wrong_shape else self
+
+    adapter = FakeKimiAdapter()
+    adapter.real_pass_hooks["model.norm.weight"] = lambda t: t.as_subclass(BrokenCast)
+    source = _make_source(adapter=adapter, collect_ulp_metrics=False)
+    with pytest.raises(ValueError, match="model.norm.weight.*after cast"):
+        for name, _ in source.iter_full():
+            assert name != "model.norm.weight"
+    assert source.observed_transfer_dtypes is None
+
+
+def test_transfer_observation_requires_exhaustion_and_transaction_success():
+    source = _make_source(collect_ulp_metrics=False)
+    assert source.metadata and source.observed_transfer_dtypes is None
+    with source.publish_transaction():
+        _drain(source)
+        assert source.observed_transfer_dtypes is None
+    assert source.observed_transfer_dtypes == frozenset({torch.bfloat16})
+
+    iterator = source.iter_full()
+    for _ in source.metadata:
+        next(iterator)
+    assert source.observed_transfer_dtypes is None
+    iterator.close()
+    assert source.observed_transfer_dtypes is None
+
+    with pytest.raises(RuntimeError, match="send failed"), source.publish_transaction():
+        _drain(source)
+        raise RuntimeError("send failed")
+    assert source.observed_transfer_dtypes is None
+    with source.publish_transaction():
+        _drain(source)
+        replay = source.iter_full()
+        next(replay)
+    list(replay)
+    assert source.observed_transfer_dtypes is None
+
+
+@pytest.mark.parametrize("rank", [0, 2])
+def test_transfer_observation_only_counts_local_owners(monkeypatch, rank):
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: rank)
+    monkeypatch.setattr(torch.distributed, "_coalescing_manager", nullcontext)
+    source = KimiHFWeightSource(
+        state_dict={"tok_embeddings.weight": FakeDTensor(_fill((4, 2)), owners=(0, 1)), "norm.weight": _fill((2,))},
+        adapter=FakeKimiAdapter(),
+        scope=_SCOPE,
+        transfer_dtype=torch.bfloat16,
+        expected_hf_keys=("model.embed_tokens.weight", "model.norm.weight"),
+        export_input_dtypes={"tok_embeddings.weight": torch.float32, "norm.weight": torch.bfloat16},
+    )
+    assert {tensor.dtype for tensor in _drain(source).values()} == {torch.bfloat16, torch.float32}
+    expected = {torch.bfloat16, torch.float32} if rank == 0 else {torch.bfloat16}
+    assert source.observed_transfer_dtypes == expected
+
+
+@pytest.mark.parametrize("kind", ["empty", "zero_length", "frozen"])
+def test_no_transfer_evidence_without_nonempty_owned_payload(kind):
+    state, keys = {}, ()
+    if kind == "zero_length":
+        state, keys = {"norm.weight": torch.empty(0)}, ("model.norm.weight",)
+    if kind == "frozen":
+        state, keys = {"vision_encoder.patch_embed.weight": _fill((4, 12))}, ("vision_tower.patch_embed.proj.weight",)
+    source = _make_source(state_dict=state, expected_hf_keys=keys, collect_ulp_metrics=False)
+    if kind == "zero_length":
+        # Preserve the BF16 sampler's existing rejection of an empty tensor.
+        with pytest.raises(ValueError, match="numel must be positive"):
+            _drain(source)
+        assert source.observed_transfer_dtypes is None
+        source = _make_source(state_dict=state, expected_hf_keys=keys, transfer_dtype=torch.float32)
+        assert len(_drain(source)) == 1
+    else:
+        assert _drain(source) == {}
+    assert source.observed_transfer_dtypes is None
+
+
 def test_real_pass_extra_key_fails_loud_instead_of_desyncing_the_wire():
     adapter = FakeKimiAdapter()
     adapter.real_pass_hooks["model.norm.weight"] = lambda t: {
@@ -1135,11 +1217,13 @@ def test_replay_validates_wire_and_rolls_back_failed_publish():
             _drain(source)
             adapter.real_pass_hooks["model.norm.weight"] = lambda t: t[:-1]
             _drain(source)
+    assert source.observed_transfer_dtypes is None
     assert source.consume_last_ulp_metrics() is None
     adapter.real_pass_hooks.clear()
     with source.publish_transaction():
         _drain(source)
         _drain(source)
+    assert source.observed_transfer_dtypes == {torch.bfloat16}
     assert state["tok_embeddings.weight"].full_tensor_calls == 5
     metrics = source.consume_last_ulp_metrics()
     assert metrics["version"] == 2
@@ -1193,7 +1277,7 @@ REMOTE_PARITY_CASE_ID = "P0-WEIGHT-SOURCE-PARITY"
 @pytest.mark.skip(
     reason=(
         f"{REMOTE_PARITY_CASE_ID} is reserved for the real dev node "
-        "(4-GPU dev node, 2 trainer ranks EP=2+FSDP, native vLLM 0.33.1 on GPU0). "
+        "(4-GPU dev node, 2 trainer ranks EP=2+FSDP, native vLLM 0.35.0 on GPU0). "
         "The CPU suite must not pretend to verify the real 16B model."
     )
 )
@@ -1202,7 +1286,7 @@ def test_real_kimi_hf_weight_source_parity_remote_case():
 
     Preconditions (real GPU dev node, run by the external smoke harness in a
     later round): torchrun 2 trainer ranks building the upstream ``kimi_k2_7/Kimi-VL-A3B``
-    spec (EP=2, dp_shard=-1), a real native-vLLM 0.33.1 server holding
+    spec (EP=2, dp_shard=-1), a real native-vLLM 0.35.0 server holding
     ``moonshotai/Kimi-VL-A3B-Instruct`` at the recipe-pinned revision, and the
     HF checkpoint available on disk.
 

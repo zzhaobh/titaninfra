@@ -6,13 +6,10 @@ from functools import partial
 
 import torch
 import torch.distributed as dist
-from torch.distributed.tensor import DTensor
 
 from titaninfra.monitoring.moe_health import route_assignment_metrics
 
-
-def _local(tensor):
-    return tensor.to_local() if isinstance(tensor, DTensor) else tensor
+from .route_layout import RouterLayout, local_tensor
 
 
 @dataclass
@@ -38,21 +35,12 @@ def capture_inkling_routes(model, *, input_id: str):
         raise ValueError("Inkling route capture requires a stable, nonempty local input identity")
     if model.training:
         raise ValueError("Inkling route capture requires model.eval()")
-    loop = model.loop
-    layers = model.get_submodule("layers")
-    if not 0 < loop.start < loop.end <= len(layers) or loop.passes != 3:
-        raise ValueError("expected an Inkling model with a three-pass recurrent core")
-    routers = [layers[str(index)].feed_forward.router for index in range(len(layers))]
-    specs = {(router.num_experts, router.top_k) for router in routers}
-    if len({id(router) for router in routers}) != len(routers) or len(specs) != 1:
-        raise ValueError("Inkling route capture requires independent routers with matching dimensions")
-    num_experts, top_k = specs.pop()
-    if num_experts < 2 or not 0 < top_k <= num_experts or any(router.training for router in routers):
+    layout = RouterLayout.from_model(model)
+    if any(router.training for router in layout.routers):
         raise ValueError("invalid Inkling eval router configuration")
 
-    capture = InklingRouteCapture(input_id, num_experts, top_k)
-    expect = [loop.passes if loop.start <= index < loop.end else 1 for index in range(len(layers))]
-    visits = [0] * len(layers)
+    capture = InklingRouteCapture(input_id, layout.num_experts, layout.top_k)
+    visits = [0] * len(layout.routers)
     masks = {}
     root_mask = None
     active = False
@@ -63,7 +51,7 @@ def capture_inkling_routes(model, *, input_id: str):
             raise ValueError("Inkling route capture requires an eval-only forward under no_grad")
         if root_mask is not None:
             raise ValueError("Inkling route capture accepts one policy forward")
-        mask = _local(kwargs.get("padding_mask"))
+        mask = local_tensor(kwargs.get("padding_mask"))
         if not isinstance(mask, torch.Tensor) or mask.dtype != torch.bool or mask.ndim != 1:
             raise ValueError("Inkling route capture requires a flat Boolean padding_mask")
         root_mask = mask.detach().clone()
@@ -75,19 +63,20 @@ def capture_inkling_routes(model, *, input_id: str):
         active = False
 
     def observe(index, _router, _args, kwargs, output):
-        if not active:
+        if not active or root_mask is None:
             raise ValueError("Inkling router ran outside the captured forward")
         visit = visits[index]
-        if visit == expect[index]:
+        if visit == layout.visits[index]:
             raise ValueError(f"unexpected extra Inkling router execution at physical layer {index}")
-        ids = _local(output[1])
-        routed_mask = _local(kwargs.get("padding_mask_T"))
+        ids = local_tensor(output[1])
+        routed_mask = local_tensor(kwargs.get("padding_mask_T"))
         if (
             not isinstance(routed_mask, torch.Tensor)
             or routed_mask.dtype != torch.bool
             or routed_mask.shape != root_mask.shape
             or routed_mask.device != root_mask.device
-            or ids.shape != (root_mask.numel(), top_k)
+            or ids is None
+            or ids.shape != (root_mask.numel(), layout.top_k)
             or ids.device != root_mask.device
             or ids.dtype != torch.int64
         ):
@@ -101,12 +90,12 @@ def capture_inkling_routes(model, *, input_id: str):
     with ExitStack() as stack, torch.no_grad():
         stack.callback(model.register_forward_pre_hook(start, with_kwargs=True).remove)
         stack.callback(model.register_forward_hook(stop, always_call=True).remove)
-        for index, router in enumerate(routers):
+        for index, router in enumerate(layout.routers):
             stack.callback(router.register_forward_hook(partial(observe, index), with_kwargs=True).remove)
         yield capture
 
-    if visits != expect or root_mask is None or active:
-        raise ValueError(f"Incomplete Inkling router visit coverage: observed {visits}, expected {expect}")
+    if tuple(visits) != layout.visits or root_mask is None or active:
+        raise ValueError(f"Incomplete Inkling router visit coverage: observed {visits}, expected {layout.visits}")
     if any(not torch.equal(mask, root_mask) for mask in masks.values()):
         raise ValueError("Inkling router padding mask differs from the fixed probe mask")
     capture.padding_mask = root_mask.cpu()
@@ -166,13 +155,14 @@ def summarize_inkling_routes(capture, baseline=None, *, group=None):
             signature, valid, statistics = _local_statistics(capture, baseline)
             witness = (signature, capture.input_id if valid else None, None)
         except (ValueError, TypeError, RuntimeError, AttributeError) as error:
+            signature = statistics = None
             witness = (None, None, str(error))
         rank_count = dist.get_world_size(group)
-        witnesses = [None] * rank_count
+        witnesses: list[tuple[object, str | None, str | None]] = [(None, None, "missing rank evidence")] * rank_count
         dist.all_gather_object(witnesses, witness, group=group)
         if errors := [failure for _, _, failure in witnesses if failure is not None]:
             raise ValueError(f"Inkling route comparison has invalid local evidence: {errors[0]}")
-        if any(observed != signature for observed, _, _ in witnesses):
+        if statistics is None or signature is None or any(observed != signature for observed, _, _ in witnesses):
             raise ValueError("Inkling route ranks disagree on visit layout or baseline availability")
         identities = [identity for _, identity, _ in witnesses if identity is not None]
         if len(set(identities)) != len(identities):

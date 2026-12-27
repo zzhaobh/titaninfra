@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -94,11 +95,23 @@ async def read_channel_workers(
     disjoint: bool,
     previous: tuple[dict, ...] = (),
 ) -> tuple[dict, ...]:
-    """Bind each channel slot to a physical CUDA device and worker process."""
+    """Read one inventory per channel in parallel, then validate in channel order."""
+    channels = tuple(zip(plans, clients, strict=True))
+    # There is one read per configured channel. Wait for all of them before
+    # reporting failure so none can race the next phase or teardown.
+    reads = [asyncio.create_task(client.weight_channel()) for _, client in channels]
+    try:
+        replies = await asyncio.gather(*reads, return_exceptions=True)
+    except asyncio.CancelledError:
+        for read in reads:
+            read.cancel()
+        await asyncio.gather(*reads, return_exceptions=True)
+        raise
     workers = []
     devices = set()
-    for index, (plan, client) in enumerate(zip(plans, clients, strict=True)):
-        rows = await client.weight_channel()
+    for index, ((plan, _), rows) in enumerate(zip(channels, replies, strict=True)):
+        if isinstance(rows, BaseException):
+            raise RuntimeError(f"Failed to read weight channel replica {index} ({plan.replica})") from rows
         plan.check_workers(rows, initialized=bool(previous))
         for row in sorted(rows, key=lambda r: (r["dp_index"], r["rank"])):
             uuid = row["gpu_uuid"]

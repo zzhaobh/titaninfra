@@ -142,7 +142,6 @@ streams = [
         proportion=0.3,
         pack_strategy=PackStrategy.FULL_SAMPLE,
         add_bos_eos=False,
-        truncate_at_last_segment=False,
     ),
 ]
 ```
@@ -155,8 +154,8 @@ streams = [
 |---|---|
 | `HARD_TRUNCATE` | 连续文本切成窗口。消息流拒绝此策略。 |
 | `SENTENCE_BOUNDARY` | 文本优先沿句子边界切分。 |
-| `FULL_SAMPLE` | 尽量保留完整对话。为下一 token 错位预留一位，按 `seq_len + 1` 检查编码长度。 |
-| `NO_PACK` | 每行一个样本，需检查截断和填充成本。 |
+| `FULL_SAMPLE` | 打包完整对话，编码后超过 `seq_len + 1` 个 token 的对话整条丢弃。 |
+| `NO_PACK` | 每行一个样本。SFT 采用相同的长度上限，超长对话整条丢弃。 |
 
 ## Trainer 与 TrainResult
 
@@ -203,6 +202,10 @@ vLLM 服务（`RLGeneratorConfig`）、权重传输
 （`nccl` 全量 BF16 或 `sparse_nccl` 分片本地 BF16 delta）与稳定性门等 section。`RLTrainer(config, hf_ckpt_path=...)` 构造时无副作用；
 `run()` 执行配置的调度并返回 `RLResult`（`stage`、`ckpt_dir`、`steps`、
 `model_name`、`run_dir`、`manifest_path`、`final_policy_version`）。
+
+启动前，将 `normalize_legacy_placement(config.resources)` 和 `ClusterConfig` 实例
+传给 [`resolve_placement`](config.md#检查-rl-的-gpu-归属)，即可查看各角色的 GPU 归属。
+返回值的 `resolved.idle` 列出未分配的卡位。
 
 在同步 GRPO 中，把从 `titaninfra.config` 导入的
 [`VectorEnvironmentConfig`](rl-settings.md#vectorenvironmentconfig) 传给 `RLConfig.environment`，
@@ -426,7 +429,6 @@ encoded = tokenize_sample(
     sample, tokenizer,
     family="kimi_vl",
     sft_mask_mode="auto",  # Match the CPT message stream.
-    truncate_at_last_segment=False,
 )
 # Inspect the untruncated length before packing and shifting.
 seq_len = 4096

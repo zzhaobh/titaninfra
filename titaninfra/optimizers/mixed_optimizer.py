@@ -409,6 +409,7 @@ class MixedOptimizersContainer(OptimizersContainer):
             adamw_opt = self._adamw_optimizers[i]
 
             if muon_opt is not None:
+                muon_opt._prepare_checkpoint_state()
                 merged.update(func(model, muon_opt))
             if adamw_opt is not None:
                 merged.update(func(model, adamw_opt))
@@ -433,6 +434,7 @@ class MixedOptimizersContainer(OptimizersContainer):
                 adamw_opt = self._adamw_optimizers[i]
 
                 if muon_opt is not None:
+                    muon_opt._prepare_checkpoint_state()
                     func(model, muon_opt)
                 if adamw_opt is not None:
                     func(model, adamw_opt)

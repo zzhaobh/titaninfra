@@ -49,6 +49,10 @@ def test_block_metrics(tmp_path):
     from dataclasses import replace
 
     r = group.rollouts[0]
+    cut = replace(r, status="truncated_max_turns", reward=RubricOutput(0.0, {"task_success": False}))
+    mixed = replace(group, rollouts=(r, cut))
+    assert summarize_rollout_groups([mixed])["block_metrics"] == m
+    assert "block_metrics" not in summarize_rollout_groups([replace(group, rollouts=(cut,))])
     assert len(r.turns) == 2
     t = r.turns[-1]
     sample = rollout_to_training_sample(

@@ -6,7 +6,7 @@ import pytest
 import torch
 from torch import nn
 
-from titaninfra.monitoring import inkling_route_health
+from titaninfra.models.inkling2_loop import route_health
 from titaninfra.monitoring.moe_health import route_assignment_metrics
 
 
@@ -32,6 +32,9 @@ class _Loop(nn.Module):
         self.change_mask = False
         self.omit_visit = False
 
+    def build_local_route_health(self, *, parallel_dims, loop_drift):
+        return route_health.InklingRouteHealth(self, loop_drift=loop_drift)
+
     def forward(self, *, padding_mask, routes=None):
         for layer, visit in ((0, 0), (1, 0), (1, 1), (1, 2), (2, 0)):
             if self.omit_visit and (layer, visit) == (1, 1):
@@ -48,7 +51,7 @@ class _Loop(nn.Module):
 
 def test_per_pass_counts_padding_and_forward_only():
     model = _Loop()
-    monitor = inkling_route_health.InklingRouteHealth(model)
+    monitor = route_health.InklingRouteHealth(model)
     mask = torch.tensor([False, True, False])
     model(padding_mask=mask)
     # Simulate a router rematerialization during backward outside the actual forward.
@@ -75,7 +78,7 @@ def test_per_pass_counts_padding_and_forward_only():
 
 def test_loop_drift_ignores_order_and_weights_valid_tokens_across_forwards():
     model = _Loop()
-    monitor = inkling_route_health.InklingRouteHealth(model)
+    monitor = route_health.InklingRouteHealth(model)
     routes = torch.tensor(
         [
             [[0, 1], [0, 1], [0, 1]],
@@ -107,7 +110,7 @@ def test_loop_drift_pairs_interleaved_visits_by_physical_layer():
 
     model = TwoLayerLoop()
     model.loop.end = 3
-    monitor = inkling_route_health.InklingRouteHealth(model)
+    monitor = route_health.InklingRouteHealth(model)
     model(padding_mask=torch.tensor([False]))
     result = monitor.collect()
     assert result["moe_local/loop_sampled_tokens"] == 1
@@ -118,7 +121,7 @@ def test_loop_drift_pairs_interleaved_visits_by_physical_layer():
 
 def test_loop_sampling_is_bounded_without_subsampling_load_or_inventing_zero_drift():
     model = _Loop()
-    monitor = inkling_route_health.InklingRouteHealth(model)
+    monitor = route_health.InklingRouteHealth(model)
     mask = torch.zeros(128, dtype=torch.bool)
     routes = torch.tensor([[0, 1], [2, 3], [3, 2]])[:, None, :].expand(-1, 128, -1)
     model(padding_mask=mask, routes=routes)
@@ -139,7 +142,7 @@ def test_disabled_loop_drift_skips_sampling_but_counts_all_positions(monkeypatch
     mask = torch.arange(129) % 4 == 0
     routes = torch.tensor([[0, 1], [2, 3], [3, 2]])[:, None, :].expand(-1, len(mask), -1)
     model = _Loop()
-    baseline = inkling_route_health.InklingRouteHealth(model)
+    baseline = route_health.InklingRouteHealth(model)
     try:
         model(padding_mask=mask, routes=routes)
         full = baseline.collect()
@@ -148,8 +151,8 @@ def test_disabled_loop_drift_skips_sampling_but_counts_all_positions(monkeypatch
         baseline.remove_hooks()
 
     # Fail on even computing a sampling stride, before any allocation or comparison.
-    monkeypatch.setattr(inkling_route_health, "_MAX_LOOP_POSITIONS", 0)
-    monitor = inkling_route_health.InklingRouteHealth(model, loop_drift=False)
+    monkeypatch.setattr(route_health, "_MAX_LOOP_POSITIONS", 0)
+    monitor = route_health.InklingRouteHealth(model, loop_drift=False)
     try:
         model(padding_mask=mask, routes=routes)
         counts = monitor.take_counts()
@@ -162,7 +165,7 @@ def test_disabled_loop_drift_skips_sampling_but_counts_all_positions(monkeypatch
 
 def test_window_aggregates_counts_and_ignores_all_padding():
     model = _Loop()
-    monitor = inkling_route_health.InklingRouteHealth(model)
+    monitor = route_health.InklingRouteHealth(model)
     model(padding_mask=torch.ones(3, dtype=torch.bool))
     assert monitor.collect() == {}
     model(padding_mask=torch.tensor([False, True, False]))
@@ -179,7 +182,7 @@ def test_window_aggregates_counts_and_ignores_all_padding():
 @pytest.mark.parametrize("loop_drift", [True, False])
 def test_mask_agreement_checks_positions_and_incomplete_visits(loop_drift):
     model = _Loop()
-    monitor = inkling_route_health.InklingRouteHealth(model, loop_drift=loop_drift)
+    monitor = route_health.InklingRouteHealth(model, loop_drift=loop_drift)
     mask = torch.tensor([False, False, True])
     model.change_mask = True
     model(padding_mask=mask)
@@ -190,12 +193,31 @@ def test_mask_agreement_checks_positions_and_incomplete_visits(loop_drift):
     with pytest.raises(ValueError, match="incomplete Inkling native router"):
         model(padding_mask=mask)
     assert monitor._samples is None
-    assert monitor.collect() == {}
+    assert monitor.take_counts() is None
 
 
 def test_assignment_summary_denominator_is_exact():
     with pytest.raises(ValueError, match="valid_tokens"):
         route_assignment_metrics(torch.tensor([1, 1, 1, 0]), valid_tokens=2, top_k=2)
+
+
+@pytest.mark.parametrize("enabled,probe", [(False, True), (True, False)])
+def test_disabled_monitoring_skips_model_binding(monkeypatch, enabled, probe):
+    from tests.conftest import make_test_train_config
+    from titaninfra.engine._pretrain_helpers import build_and_inject_data_metrics
+
+    model = _Loop()
+    monkeypatch.setattr(model, "build_local_route_health", lambda **kw: pytest.fail("disabled probe was bound"))
+    train = make_test_train_config(
+        logging={
+            "enabled": enabled,
+            "metrics": {"enabled": False},
+            "diagnostics": {"moe_health": {"enabled": probe}},
+        },
+    )
+    trainer = SimpleNamespace(engine=SimpleNamespace(model_parts=[model]))
+    build_and_inject_data_metrics(trainer, train, model_config=SimpleNamespace(ac_mode="none"))
+    assert all(not m._forward_hooks and not m._forward_pre_hooks for m in model.modules())
 
 
 def test_native_inkling_model_selects_the_public_plugin_path():
@@ -205,13 +227,20 @@ def test_native_inkling_model_selects_the_public_plugin_path():
 
     with torch.device("meta"):
         model = model_registry("debugmodel").build()
+    for axis in ("tp", "cp", "pp"):
+        dims = SimpleNamespace(**{f"{axis}_enabled": True})
+        with pytest.raises(ValueError, match="TP1, CP1 and PP1"):
+            MoEHealthPlugin([model], parallel_dims=dims)
+    assert all(not m._forward_hooks and not m._forward_pre_hooks for m in model.modules())
+
     monitor = MoEHealthPlugin([model], has_ac=True)
     try:
         assert monitor.has_moe
-        assert isinstance(monitor._inkling, inkling_route_health.InklingRouteHealth)
+        assert isinstance(monitor._local_routes, route_health.InklingRouteHealth)
         assert monitor.collect(step=1, trainer=None) == {}
     finally:
         monitor.remove_hooks()
+    assert all(not m._forward_hooks and not m._forward_pre_hooks for m in model.modules())
 
 
 def _ordinary_moe(mode, dims=None):
@@ -286,19 +315,17 @@ def test_independent_router_intervals(mode, monkeypatch):
 def test_inkling_candidate_failure_preserves_previous_visits(monkeypatch, mode, loop_drift):
     from unittest.mock import Mock
 
-    from titaninfra.models.inkling2_loop import model as native
     from titaninfra.monitoring.moe_health import MoEHealthPlugin
 
-    monkeypatch.setattr(native, "Inkling2Mini", _Loop)
     model = _Loop()
     monitor = MoEHealthPlugin([model], mode=mode, ep_reduce_interval=3, loop_drift=loop_drift)
     mask = torch.tensor([False, True, False])
-    summarize = Mock(wraps=monitor._inkling.summarize)
-    monkeypatch.setattr(monitor._inkling, "summarize", summarize)
+    summarize = Mock(wraps=monitor._local_routes.summarize)
+    monkeypatch.setattr(monitor._local_routes, "summarize", summarize)
     try:
         monitor.begin_update(3, moe_health=False, ep_reduce=True)
         model(padding_mask=mask)
-        assert (monitor._inkling._committed is None) == (mode == "sample")
+        assert (monitor._local_routes._committed is None) == (mode == "sample")
         assert monitor.finish_update(True) == {}
         monitor.begin_update(4, moe_health=True, ep_reduce=False)
         model(padding_mask=mask)

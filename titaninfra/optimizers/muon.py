@@ -311,6 +311,22 @@ class Muon(Optimizer):
         self._gather_mode = gather_mode
         self._ns_inductor_deterministic = ns_inductor_deterministic
 
+    def _prepare_checkpoint_state(self) -> None:
+        """Match DCP's cold zero-LR step without compiling Newton-Schulz.
+
+        PyTorch skips initialization when any state or gradient exists.
+        Its synthetic first step leaves a zero momentum buffer and step 1.
+        Loading then replaces both fields with the checkpoint values.
+        """
+        if self.state:
+            return
+        params = [p for group in self.param_groups for p in group["params"]]
+        if any(p.grad is not None for p in params):
+            return
+        self.state.update({
+            p: {"step": 1, "momentum_buffer": torch.zeros_like(p)} for p in params if p.requires_grad
+        })
+
     def _compute_ns_update(self, p, buf, grad, group):
         """nesterov + Newton-Schulz (gather / per-shard 2D / batched 3D) + scale fold.
 

@@ -588,6 +588,14 @@ _TRAINER_ENDPOINTS = frozenset(
         "initialize",
         "train",
         "train_with_metrics",
+        "train_stream_with_metrics",
+        "begin_stream",
+        "accumulate_stream",
+        "get_dp_rank",
+        "packed_stream_options",
+        "accumulate_packed_stream",
+        "finalize_stream",
+        "abort_stream",
         "publish_weights",
         "save_checkpoint",
         "resume_state",
@@ -1490,6 +1498,18 @@ def test_managed_server_uses_only_its_configured_checksum_environment(process_gr
     for key, value in inherited.items():
         monkeypatch.setenv(key, value)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2")
+    cache = {
+        "FLASHINFER_WORKSPACE_BASE": "/cache/flashinfer",
+        "TRITON_CACHE_DIR": "/cache/triton",
+        "PYTHONHASHSEED": "0",
+        "TORCH_COMPILE_ON_ONE_RANK": "1",
+        "VLLM_COMPILE_ON_ONE_RANK": "0",
+        "TORCHINDUCTOR_AUTOGRAD_CACHE": "0",
+        "TORCHINDUCTOR_FX_GRAPH_CACHE": "1",
+        "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR": "/cache/autotune",
+    }
+    for key, value in cache.items():
+        monkeypatch.setenv(key, value)
     configured = (
         {}
         if mode == "stock"
@@ -1505,6 +1525,7 @@ def test_managed_server_uses_only_its_configured_checksum_environment(process_gr
     _run(server.close())
     child = calls[0][1]
     assert {key: child[key] for key in inherited if key in child} == configured
+    assert {key: child[key] for key in cache} == cache
     assert child["CUDA_VISIBLE_DEVICES"] == "2"
     assert {key: os.environ[key] for key in inherited} == inherited
 
@@ -2491,14 +2512,14 @@ def test_real_monarch_spawn_remote_case():
 @pytest.mark.skip(
     reason=(
         f"{REMOTE_SERVER_PROCESS_CASE_ID} is reserved for the real GPU dev node. "
-        "Starting a real vLLM 0.33.1 server binary is never done in the CPU suite."
+        "Starting a real vLLM 0.35.0 server binary is never done in the CPU suite."
     )
 )
 def test_real_vllm_server_process_remote_case():
     """Remote-only acceptance reservation for ``VLLMServerProcess``.
 
     Preconditions (real GPU dev node, run by the external smoke harness in a
-    later round): the locked native vLLM 0.33.1 environment with the Kimi-VL
+    later round): the locked native vLLM 0.35.0 environment with the Kimi-VL
     model at the recipe-pinned revision and free generator GPUs disjoint from
     the trainer mesh.
 

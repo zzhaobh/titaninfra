@@ -17,15 +17,28 @@ from pydantic import (
     Field,
     StrictBool,
     ValidationError,
+    field_serializer,
     field_validator,
     model_serializer,
     model_validator,
 )
 
 from titaninfra.config._base import ConfigModel
-from titaninfra.config._callable import GroupRewardReference, RewardReference, VectorFactoryReference
+from titaninfra.config._callable import (
+    GroupRewardReference,
+    RewardReference,
+    RewardTermReference,
+    VectorFactoryReference,
+)
+from titaninfra.config._history import parse_history_policy
+from titaninfra.config._kernels import validate_rl_kernel_overrides
 from titaninfra.config.agent import BaseCompactionConfig, CompactionConfig, PartialRolloutConfig
-from titaninfra.config.environment import _TRUSTED_IMPORT_PATH, FunctionEnvConfig, validate_dataset_kwargs
+from titaninfra.config.environment import (
+    _TRUSTED_IMPORT_PATH,
+    FunctionEnvConfig,
+    _HistoryPolicyConfig,
+    validate_dataset_kwargs,
+)
 from titaninfra.config.expert_replay import ExpertReplayConfig
 from titaninfra.config.gpu import ColocatedGPUConfig, DisjointGPUConfig, resolve_generator_slots
 from titaninfra.config.gym import (
@@ -41,6 +54,7 @@ from titaninfra.config.image_budget import ImageBudgetConfig
 from titaninfra.config.message_mask import MessageMaskConfig
 from titaninfra.config.model import ModelConfig
 from titaninfra.config.optimizer import DistMuonConfig, MuonAdamWConfig
+from titaninfra.config.placement import PlacementConfig, normalize_legacy_placement
 from titaninfra.config.repetition import RepetitionDetectionConfig
 from titaninfra.config.task_pair import ToolTaskPair, uses_bound_checkpoint, validate_task_pair
 from titaninfra.config.train import TrainConfig, _RolloutTrainConfig
@@ -53,6 +67,7 @@ from titaninfra.config.vllm import (
     VLLMConfig,
 )
 from titaninfra.data.inkling2_effort import INKLING_EFFORTS, InklingEffortName
+from titaninfra.data.schema import HistoryPolicy
 
 if TYPE_CHECKING:
     from titaninfra.config.diagnostics import RLDiagnosticsConfig
@@ -87,6 +102,7 @@ __all__ = [
     "PPOConfig",
     "TISConfig",
     "ScheduleMode",
+    "StreamTrainingConfig",
     "SyncConfig",
     "StabilityConfig",
     "VLLMWeightConfig",
@@ -185,8 +201,8 @@ class GRPOConfig(ConfigModel):
     num_prompts_per_step: int = Field(
         strict=True, ge=1,
         description=(
-            "Required prompt groups per draw, at least 1. Multiplied by group_size this must equal "
-            "train.global_batch_size. More groups supply a deeper queue and can increase accumulation."
+            "Prompt groups per draw, or eligible groups per update in async group mode. "
+            "Together with group_size this determines the nominal rollout slots."
         ),
     )
     max_candidate_groups: int | None = Field(
@@ -611,7 +627,7 @@ class RendererConfig(ConfigModel):
 
     model_config = ConfigDict(frozen=True, revalidate_instances="always")
 
-    family: Literal["kimi_vl", "inkling2_loop"] = "kimi_vl"
+    family: Literal["kimi_vl", "inkling2_loop", "qwen3"] = "kimi_vl"
     reasoning_effort: float | None = Field(
         default=None, strict=True, ge=0, le=0.99, allow_inf_nan=False, exclude_if=lambda value: value is None,
         description="Legacy numeric Inkling control. Prefer rollout.effort. If both are set they must agree.",
@@ -628,6 +644,8 @@ class RendererConfig(ConfigModel):
 
     @model_validator(mode="after")
     def _validate_image_budget(self) -> RendererConfig:
+        if self.family == "qwen3" and (self.reasoning_effort is not None or self.system_instruction is not None):
+            raise ValueError("Qwen3 chat requires native messages without Inkling renderer options")
         if self.image_budget is not None:
             if self.family != "inkling2_loop":
                 raise ValueError("renderer.image_budget requires the verified Inkling image budget adapter")
@@ -667,7 +685,8 @@ class RolloutTestConfig(ConfigModel):
 
     When configured, the facade rolls ``sample_count`` prompts through the
     runtime's frozen-policy rollout test (no optimizer update, no weight
-    publish) and scores the mean reward as ``accuracy``. An accuracy at or
+    publish) and scores explicitly identified task success as ``accuracy``
+    while retaining mean reward as a separate diagnostic. An accuracy at or
     above ``max_accuracy`` means the prompts cannot move the optimizer (too
     easy or already saturated): the run stops loud with manifest evidence
     before the first optimizer update. ``None`` (the default on
@@ -743,10 +762,7 @@ class EvaluationConfig(ConfigModel):
     def _validate_dataset_path(cls, value: str) -> str:
         value = normalize_trusted_path(value)
         if not _TRUSTED_IMPORT_PATH.fullmatch(value):
-            raise ValueError(
-                "evaluation.dataset must be a trusted 'module:attr' import "
-                f"path, got {value!r}"
-            )
+            raise ValueError(f"evaluation.dataset must be a trusted 'module:attr' import path, got {value!r}")
         return value
 
     @field_validator("dataset_kwargs", mode="before")
@@ -784,6 +800,36 @@ class SyncConfig(ConfigModel):
     """Consecutive zero-variance streak length that emits a warning."""
 
 
+class StreamTrainingConfig(ConfigModel):
+    """Accumulate ordered groups at one frozen version before a single optimizer update."""
+
+    model_config = ConfigDict(frozen=True)
+
+    groups_per_batch: int = Field(
+        default=1,
+        strict=True,
+        ge=1,
+        description="Groups per serial dispatch, or the ready-group threshold for early and adaptive dispatch.",
+    )
+    dispatch: Literal["serial", "early", "adaptive"] = Field(
+        default="serial",
+        description=(
+            "Split after selection, overlap fixed ready batches, or use committed timing and live "
+            "progress to decide when to accumulate a ready prefix."
+        ),
+    )
+    ready_window: int | None = Field(
+        default=None,
+        strict=True,
+        ge=1,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Early or adaptive sync only. Allow completed groups within this many positions starting at the first "
+            "unresolved prompt to run ahead of it. Omit for strict input order."
+        ),
+    )
+
+
 class AsyncConfig(ConfigModel):
     """Bounded FIFO generation with the disjoint synchronous weight transaction."""
 
@@ -793,12 +839,68 @@ class AsyncConfig(ConfigModel):
     max_policy_age: int = Field(default=1, strict=True, ge=0)
     stale_policy: Literal["wait", "drop", "correct"] = "wait"
     max_consecutive_empty_steps: int = Field(default=8, strict=True, ge=1)
+    group_mode: StrictBool = Field(
+        default=False,
+        exclude_if=lambda enabled: not enabled,
+        description="Count eligible GRPO groups per update instead of drawing FIFO batches.",
+    )
+    windowed_fifo_batches: int | None = Field(
+        default=1,
+        ge=1,
+        strict=True,
+        exclude_if=lambda span: span == 1,
+        description="Selection span in prompt batches from the oldest pending group. None allows any ready group.",
+    )
+    checkpoint_prefetch_groups: int = Field(
+        default=0,
+        ge=0,
+        strict=True,
+        exclude_if=lambda count: count == 0,
+        description=(
+            "Reserve up to this many next-update prompts at a non-final save. Start their rollouts "
+            "after verified publication while the save completes. Training still waits for durability."
+        ),
+    )
+    max_lookahead_groups: int | None = Field(
+        default=None,
+        ge=0,
+        strict=True,
+        exclude_if=lambda count: count is None,
+        description=(
+            "Extra groups allowed to start beyond one update's target before publication. Rejections release slots "
+            "immediately. Omit to allow the full buffer. After publication, checkpoint prefetch uses the next "
+            "update's budget."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _validate_group_window(self) -> AsyncConfig:
+        if not self.group_mode and self.windowed_fifo_batches != 1:
+            raise ValueError("windowed_fifo_batches requires group_mode=True")
+        if self.checkpoint_prefetch_groups and not self.group_mode:
+            raise ValueError("checkpoint_prefetch_groups requires group_mode=True")
+        if not self.group_mode and self.max_lookahead_groups is not None:
+            raise ValueError("max_lookahead_groups requires group_mode=True")
+        if self.group_mode and (self.stale_policy != "drop" or self.max_policy_age > 1):
+            raise ValueError("group_mode requires stale_policy='drop' and max_policy_age <= 1")
+        return self
 
     @property
     def effective_window(self) -> int:
         if self.stale_policy == "wait":
             return min(self.window_size, self.max_policy_age + 1)
         return self.window_size
+
+    def group_launch_limit(self, prompts: int) -> int:
+        capacity = prompts * self.effective_window
+        if self.checkpoint_prefetch_groups > min(prompts, capacity - prompts):
+            raise ValueError("checkpoint_prefetch_groups must fit one update and the spare group buffer")
+        if self.max_lookahead_groups is None:
+            return capacity
+        limit = prompts + self.max_lookahead_groups
+        if limit > capacity:
+            raise ValueError("max_lookahead_groups cannot exceed the group buffer capacity beyond one update")
+        return limit
 
     def validate_algorithm(
         self,
@@ -807,6 +909,8 @@ class AsyncConfig(ConfigModel):
             | CISPOConfig | IcePopConfig | DPPOConfig
         ),
     ) -> None:
+        if self.group_mode:
+            self.group_launch_limit(algorithm.num_prompts_per_step)
         if (
             self.stale_policy == "correct"
             and algorithm.off_policy_correction is None
@@ -938,7 +1042,6 @@ class VLLMWeightConfig(ConfigModel):
     nccl_base_port: int = Field(default=29500, ge=1, le=65535, strict=True)
     """Base rendezvous port; replica ``i`` uses ``nccl_base_port + i``."""
 
-
     @model_validator(mode="after")
     def _validate_full_checksum(self):
         if self.match_inkling2_hf_export_dtypes and self.backend != "nccl":
@@ -982,7 +1085,7 @@ class RewardTermConfig(ConfigModel):
 
     model_config = ConfigDict(frozen=True)
 
-    fn: RewardReference = Field(min_length=1)
+    fn: RewardTermReference = Field(min_length=1)
     weight: float = Field(..., gt=0, allow_inf_nan=False)
 
     @field_validator("fn")
@@ -1025,9 +1128,8 @@ class CompositeRubricConfig(ConfigModel):
 
     ``normalize="weight_sum"`` is a required explicit selection: every
     weight is divided by the total weight sum, and at least one per-sibling
-    term or the group term must be present. The group fn must differ from
-    every term fn: a shared path would silently overwrite the term's weight
-    in the merged evidence and leave the joint weights summing below 1.
+    term or the group term must be present. The merged evidence uses each
+    normalized path as a key, so all term and group paths must be unique.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -1043,11 +1145,15 @@ class CompositeRubricConfig(ConfigModel):
         return self
 
     @model_validator(mode="after")
-    def _validate_group_fn_distinct_from_terms(self) -> CompositeRubricConfig:
-        if self.group is not None and self.group.fn in {term.fn for term in self.terms}:
+    def _validate_unique_paths(self) -> CompositeRubricConfig:
+        paths = set()
+        for term in self.terms:
+            if term.fn in paths:
+                raise ValueError(f"composite rubric term paths must be unique, got duplicate {term.fn!r}")
+            paths.add(term.fn)
+        if self.group is not None and self.group.fn in paths:
             raise ValueError(
-                "composite rubric group fn must differ from every term fn, "
-                f"got duplicate {self.group.fn!r}"
+                f"composite rubric group fn must differ from every term fn, got duplicate {self.group.fn!r}"
             )
         return self
 
@@ -1069,17 +1175,29 @@ class MessageEnvironmentConfig(FunctionEnvConfig):
     the root :class:`RLConfig`.
     """
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True)
 
     factory: str
     require_session_score: bool = Field(default=False, strict=True)
     max_turns: int = Field(default=2, strict=True, ge=1, le=8)
     max_context_tokens: int = Field(..., ge=1, strict=True)
+    history_policy: _HistoryPolicyConfig = None
     compaction: CompactionConfig | None = None
     partial_rollout: PartialRolloutConfig = PartialRolloutConfig()
     turn_ledger: str | None = Field(
         default=None, min_length=1, pattern=r"\S", description="Run-scoped shared SQLite path",
     )
+
+    @field_validator("history_policy", mode="before")
+    @classmethod
+    def _validate_history_policy(cls, value: Any) -> HistoryPolicy | None:
+        return parse_history_policy(value)
+
+    @field_serializer("history_policy", when_used="json-unless-none")
+    def _serialize_history_policy(self, value: HistoryPolicy | None) -> dict[str, Any] | None:
+        import msgspec
+
+        return msgspec.to_builtins(value) if value is not None else None
 
     @field_validator("compaction", mode="before")
     @classmethod
@@ -1091,7 +1209,9 @@ class MessageEnvironmentConfig(FunctionEnvConfig):
     @model_validator(mode="after")
     def _check_compaction(self) -> MessageEnvironmentConfig:
         if self.compaction is not None:
-            self.compaction.check_budget(self.max_turns, self.max_context_tokens)
+            self.compaction.check_budget(
+                self.max_turns, self.max_context_tokens, has_history_policy=self.history_policy is not None,
+            )
         return self
 
     @field_validator("factory", mode="before")
@@ -1106,10 +1226,7 @@ class MessageEnvironmentConfig(FunctionEnvConfig):
     @classmethod
     def _validate_factory_path(cls, value: str) -> str:
         if not _TRUSTED_IMPORT_PATH.fullmatch(value):
-            raise ValueError(
-                "environment.factory must be a trusted 'module:attr' import "
-                f"path, got {value!r}"
-            )
+            raise ValueError(f"environment.factory must be a trusted 'module:attr' import path, got {value!r}")
         return value
 
     @field_validator("rollout_fn")
@@ -1452,6 +1569,14 @@ class RLConfig(ConfigModel):
 
     model: ModelConfig
     train: TrainConfig
+    flex_attention_autotune: bool = Field(
+        default=False, strict=True, exclude_if=lambda value: not value,
+        description=(
+            "Keep RL FlexAttention compiled and skip expensive per-shape kernel searches by default. "
+            "True uses TorchTitan's full autotuning for repeated shapes. Requires model.attn_backend='flex' "
+            "and deterministic_training=False. Independent of model.compile and vLLM."
+        ),
+    )
     deterministic_training: bool = Field(
         default=False, strict=True, exclude_if=lambda value: not value,
         description=(
@@ -1492,9 +1617,10 @@ class RLConfig(ConfigModel):
             "Optional execution width alignment in tokens. None keeps the original packed width. "
             "A positive multiple of algorithm.num_loss_chunks dividing train.seq_len trims only "
             "the common right padding of a complete DP row. Try 128 or 256 for block-causal FlexAttention. "
-            "Supports standard EP or Mini DeepEP with ordered replay. Incompatible with Muon QK-Clip. "
+            "Supports standard EP or Mini/Kimi-VL DeepEP with ordered replay. Incompatible with Muon QK-Clip. "
             "Disables fixed training graphs. "
-            "Requires synchronous token-mean GRPO without TIS or MTP, TP=CP=PP=1 and local_batch_size=1."
+            "Requires sync or Kimi-VL async group mode with ordered replay, token-mean GRPO without TIS or MTP, "
+            "TP=CP=PP=1 and local_batch_size=1."
         ),
     )
     balance_packed_rows: bool = Field(
@@ -1511,10 +1637,7 @@ class RLConfig(ConfigModel):
     improve a measured token or vision workload without regressing the others.
     """
     renderer: RendererConfig = Field(default_factory=RendererConfig)
-    algorithm: (
-        GRPOConfig | PPOConfig | DAPOConfig | DrGRPOConfig | GSPOConfig
-        | CISPOConfig | IcePopConfig | DPPOConfig
-    )
+    algorithm: GRPOConfig | PPOConfig | DAPOConfig | DrGRPOConfig | GSPOConfig | CISPOConfig | IcePopConfig | DPPOConfig
     environment: (
         FunctionEnvConfig
         | RLGymEnvironmentConfig
@@ -1527,13 +1650,27 @@ class RLConfig(ConfigModel):
     task_pair: ToolTaskPair | None = Field(default=None, exclude_if=lambda value: value is None)
     rollout: RolloutConfig
     resources: ColocatedGPUConfig | DisjointGPUConfig = Field(discriminator="placement")
-    mtp: Inkling2MTPConfig | None = Field(
+    placement: PlacementConfig | None = Field(
         default=None, exclude_if=lambda value: value is None,
+        description=(
+            "Optional explicit T/G/S/E placement request for CPU preflight. Until a runtime binding is verified, "
+            "it must describe the same single-host ownership as the legacy resources field. None keeps the "
+            "existing resources behavior."
+        ),
+    )
+    mtp: Inkling2MTPConfig | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
         description="Optional detached online Mini DSpark training. Independent of vLLM speculation. None disables it.",
     )
     generator: RLGeneratorConfig
     weights: VLLMWeightConfig
     schedule: SyncConfig | PipelinedConfig | AsyncConfig
+    stream_training: StreamTrainingConfig | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Split admitted groups into ordered gradient batches. Omit for one whole-batch call.",
+    )
     stability: StabilityConfig
     rollout_test: RolloutTestConfig | None = None
     """Optional preflight rollout test; ``None`` keeps the legacy no-preflight
@@ -1551,6 +1688,7 @@ class RLConfig(ConfigModel):
 
     def generator_for_replica(self, index: int = 0) -> VLLMConfig:
         """Bind one server's budget and sleep capability before assigning its endpoint."""
+        validate_rl_kernel_overrides(self)
         placement = self.resources
         return VLLMConfig(
             **self.generator.model_dump(),
@@ -1564,6 +1702,11 @@ class RLConfig(ConfigModel):
         )
 
     def _validate_placement(self) -> None:
+        if self.placement is not None and self.placement != normalize_legacy_placement(self.resources):
+            raise ValueError(
+                "placement must match the single-host ownership normalized from resources until explicit "
+                "placement is supported by runtime launch and recovery"
+            )
         if isinstance(self.environment, VectorEnvironmentConfig):
             self._validate_vector_environment()
         elif isinstance(self.resources, DisjointGPUConfig) and self.resources.environment_gpus:
@@ -1750,6 +1893,7 @@ class RLConfig(ConfigModel):
         self._validate_mtp()
         self._validate_packing(diagnostics)
         self._validate_importance_sampling()
+        self._validate_stream_training(diagnostics)
         self._validate_pipelined_schedule()
         self._validate_critic()
         self._validate_batch_geometry()
@@ -1785,11 +1929,15 @@ class RLConfig(ConfigModel):
         trainer_mesh = validate_rl_mesh(self)
         self._validate_training_inputs()
         validate_muon_layout(self.train, self.model, rl_dp_shard=trainer_mesh["dp_shard"])
+        if self.model.name == "kimi_k2_7/Kimi-VL-A3B" and self.model.ep_backend == "deepep":
+            if not isinstance(self.algorithm, GRPOConfig) or not self.algorithm.expert_replay.enabled:
+                raise ValueError("Kimi-VL DeepEP requires GRPO with ordered expert replay")
         if isinstance(self.train.optimizer, DistMuonConfig) and self.train.optimizer.dist_muon_compile_ns is not None:
+            family = "Kimi-VL" if self.model.name == "kimi_k2_7/Kimi-VL-A3B" else "Mini"
             if not isinstance(self.algorithm, GRPOConfig) or self.generator.image_inputs:
-                raise ValueError("Mini DistMuon RL requires text-only GRPO without image inputs")
+                raise ValueError(f"{family} DistMuon RL requires text-only GRPO without image inputs")
             if self.train.exclude_from_loading or self.train.last_save_model_only or self.train.last_save_in_hf:
-                raise ValueError("Mini DistMuon GRPO requires full optimizer and scheduler checkpoint state")
+                raise ValueError(f"{family} DistMuon GRPO requires full optimizer and scheduler checkpoint state")
         resolve_dist_muon_ctas(self.train, self.model)
         self.train.validate_qk_clip(self.model)
 
@@ -1824,16 +1972,7 @@ class RLConfig(ConfigModel):
                 "RL requires train.chunked_loss=False and train.loss_num_chunks=1. "
                 "Set algorithm.num_loss_chunks to control policy loss chunking."
             )
-        if self.train.use_torchtitan_npu or self.train.torchtitan_overrides:
-            raise ValueError(
-                "RL builds the training engine directly without TorchTitan-NPU or Trainer overrides. "
-                "Set train.use_torchtitan_npu=False and train.torchtitan_overrides=[]."
-            )
-        if self.model.kernel_impls:
-            raise ValueError(
-                "RL does not install custom model kernels. Set model.kernel_impls=[]. "
-                "Read historical runs with their original code."
-            )
+        validate_rl_kernel_overrides(self)
         if self.train.moe_bias_schedule is not None:
             raise ValueError(
                 "RL does not run the ordinary MoE calibration or freeze schedule. Set train.moe_bias_schedule=None."
@@ -1855,6 +1994,11 @@ class RLConfig(ConfigModel):
         from titaninfra.config.schedule import resolve_schedule
 
         policy = resolve_schedule(self.train, rl=True)
+        if policy.rl.spec_decode_metrics:
+            if self.generator.inkling2_dspark is None:
+                raise ValueError("train.logging.rl.spec_decode_metrics requires generator.inkling2_dspark")
+            if not policy.rl.needs_rollout_groups:
+                raise ValueError("train.logging.rl.spec_decode_metrics requires record_rollouts or rollout_parquet")
         periodic = policy.diagnostics
         for name in ("moe_health", "sv_entropy", "weight_norm"):
             if getattr(periodic, name).enabled:
@@ -1927,6 +2071,10 @@ class RLConfig(ConfigModel):
             self.schedule.validate_algorithm(self.algorithm)
 
     def _validate_determinism(self) -> None:
+        if self.flex_attention_autotune and self.model.attn_backend != "flex":
+            raise ValueError("flex_attention_autotune=True requires model.attn_backend='flex'. Omit it for varlen.")
+        if self.flex_attention_autotune and self.deterministic_training:
+            raise ValueError("Omit flex_attention_autotune or set it to False with deterministic_training=True.")
         if self.train.deterministic_training:
             raise ValueError("Use RLConfig.deterministic_training for RL. The nested train option controls Grain only.")
         if self.deterministic_training and (
@@ -2088,19 +2236,36 @@ class RLConfig(ConfigModel):
             # shorter input must not silently change its optimizer update.
             if isinstance(self.train.optimizer, MuonAdamWConfig) and self.train.optimizer.muon_qk_clip_tau is not None:
                 raise ValueError("packed_trim_alignment cannot be combined with Muon QK-Clip")
+            # Group admission freezes the actions and their behavior logprobs
+            # before packing. The same all-rank suffix check applies at age one.
+            kimi_groups = (
+                isinstance(self.schedule, AsyncConfig)
+                and self.schedule.group_mode
+                and self.model.name == "kimi_k2_7/Kimi-VL-A3B"
+                and self.algorithm.expert_replay.enabled
+            )
             if (
-                not isinstance(self.schedule, SyncConfig)
-                or self.algorithm.name != "grpo" or self.algorithm.tis is not None
+                not (isinstance(self.schedule, SyncConfig) or kimi_groups)
+                or self.algorithm.name != "grpo"
+                or self.algorithm.tis is not None
                 or self.algorithm.loss_reduction != "token_mean"
                 or (self.model.tp, self.model.cp, self.model.pp) != (1, 1, 1)
                 or self.model.attn_backend != "flex" or self.model.attn_mask_type != "block_causal"
                 or _has_mtp_layers(self.model)
                 or self.train.local_batch_size != 1
-                or (self.model.ep_backend != "standard" and self.model.name != "inkling2_loop/Mini")
+                or (
+                    self.model.ep_backend != "standard"
+                    and not (
+                        self.model.ep_backend == "deepep"
+                        and self.model.name in ("inkling2_loop/Mini", "kimi_k2_7/Kimi-VL-A3B")
+                        and self.algorithm.expert_replay.enabled
+                    )
+                )
             ):
                 raise ValueError(
-                    "packed_trim_alignment requires synchronous token-mean GRPO without TIS or MTP, "
-                    "block-causal FlexAttention, standard EP or Mini DeepEP with ordered replay, "
+                    "packed_trim_alignment requires sync or Kimi-VL async group mode with ordered replay, "
+                    "token-mean GRPO without TIS or MTP, "
+                    "block-causal FlexAttention, standard EP or Mini/Kimi-VL DeepEP with ordered replay, "
                     "TP=CP=PP=1 and train.local_batch_size=1"
                 )
             if self.train.seq_len % alignment or alignment % self.algorithm.num_loss_chunks:
@@ -2124,9 +2289,7 @@ class RLConfig(ConfigModel):
             for axis in ("pp", "cp", "tp"):
                 if getattr(self.model, axis) > 1:
                     raise ValueError(f"algorithm.tis requires model.{axis}=1")
-            async_correct = (
-                isinstance(self.schedule, AsyncConfig) and self.schedule.stale_policy == "correct"
-            )
+            async_correct = isinstance(self.schedule, AsyncConfig) and self.schedule.stale_policy == "correct"
             if not async_correct and getattr(self.schedule, "max_policy_age", 0) > 1:
                 raise ValueError(
                     "algorithm.tis requires schedule.max_policy_age <= 1 unless "
@@ -2135,15 +2298,63 @@ class RLConfig(ConfigModel):
             if getattr(self.generator, "structured_outputs", None):
                 raise ValueError("algorithm.tis conflicts with generator.structured_outputs during training")
 
+    def _validate_stream_training(self, diagnostics: RLDiagnosticsConfig) -> None:
+        schedule = self.schedule
+        group_mode = isinstance(schedule, AsyncConfig) and schedule.group_mode
+        if self.stream_training is None and not group_mode:
+            return
+        if self.resources.is_colocated or not (isinstance(schedule, SyncConfig) or group_mode):
+            raise ValueError("stream_training requires disjoint GPUs and SyncConfig or AsyncConfig(group_mode=True)")
+        algorithm = self.algorithm
+        message_multi_turn = (
+            isinstance(self.environment, MessageEnvironmentConfig)
+            and self.environment.max_turns > 1
+            and self.environment.compaction is None
+        )
+        if (
+            not isinstance(algorithm, GRPOConfig)
+            or algorithm.tis is not None
+            or algorithm.loss_reduction != "token_mean"
+            or algorithm.max_candidate_groups is not None
+            or self.generator.image_inputs
+            or self.mtp is not None
+            or self.rollout.message_mask is not None
+            or not isinstance(self.environment, FunctionEnvConfig)
+            or (self.environment.max_turns != 1 and not message_multi_turn)
+            or (self.model.tp, self.model.pp, self.model.cp) != (1, 1, 1)
+        ):
+            raise ValueError(
+                "stream_training and group_mode require text FunctionEnvConfig or non-compacting "
+                "multi-turn MessageEnvironmentConfig, token-mean GRPO, "
+                "TP=PP=CP=1 and no TIS, MTP, message masks or candidate refill"
+            )
+        if self.stream_training is not None and self.stream_training.ready_window is not None:
+            if self.stream_training.dispatch not in ("early", "adaptive") or not isinstance(schedule, SyncConfig):
+                raise ValueError("ready_window requires synchronous early dispatch or synchronous adaptive dispatch")
+            if self.stream_training.ready_window > algorithm.num_prompts_per_step:
+                raise ValueError("ready_window cannot exceed num_prompts_per_step")
+        if self.stream_training is not None and self.stream_training.groups_per_batch > algorithm.num_prompts_per_step:
+            raise ValueError("stream_training.groups_per_batch must not exceed algorithm.num_prompts_per_step")
+        if self.stream_training is not None and (
+            diagnostics.parity.mode != "off" or diagnostics.logprob_ulp or diagnostics.block_metrics
+        ):
+            raise ValueError(
+                "stream_training requires train.logging.rl.parity.mode='off', logprob_ulp=False and block_metrics=False"
+            )
+        if isinstance(schedule, AsyncConfig):
+            if schedule.checkpoint_prefetch_groups and not self.train.logging.save_weights:
+                raise ValueError("checkpoint_prefetch_groups requires train.logging.save_weights")
+            if schedule.max_policy_age and algorithm.off_policy_correction != "ppo_clip":
+                raise ValueError("group_mode with age one requires algorithm.off_policy_correction='ppo_clip'")
+            if self.environment.dataset_mode != "stream" or self.evaluation is not None:
+                raise ValueError("group_mode requires dataset_mode='stream' and no periodic evaluation")
+
     def _validate_pipelined_schedule(self) -> None:
         if isinstance(self.schedule, PipelinedConfig):
             # The age/overlap pairing itself (age 0 <-> dcp_save, age 1 <->
             # train) is pinned by PipelinedConfig's own model validator, so
             # an inconsistent schedule never reaches this point.
-            if (
-                self.schedule.max_policy_age == 1
-                and self.algorithm.off_policy_correction != "ppo_clip"
-            ):
+            if self.schedule.max_policy_age == 1 and self.algorithm.off_policy_correction != "ppo_clip":
                 raise ValueError(
                     "schedule.max_policy_age=1 trains one-version-old batches "
                     "and requires algorithm.off_policy_correction='ppo_clip' "
@@ -2240,10 +2451,7 @@ class RLConfig(ConfigModel):
         shared_pool = self.resources.global_rollout_pool
         replicas = self.resources.generator_gpus
         resolve_generator_slots(self.resources, self.generator, replicas=replicas)
-        if (
-            self.rollout_test is not None
-            and self.rollout_test.sample_count % self.algorithm.num_prompts_per_step != 0
-        ):
+        if self.rollout_test is not None and self.rollout_test.sample_count % self.algorithm.num_prompts_per_step != 0:
             raise ValueError(
                 "rollout_test.sample_count must be divisible by "
                 "algorithm.num_prompts_per_step so every frozen-policy batch "
@@ -2259,29 +2467,29 @@ class RLConfig(ConfigModel):
                 "algorithm.num_prompts_per_step so every frozen-policy "
                 "evaluation batch matches the freeze_step runtime contract"
             )
-        if self.train.global_batch_size != expected_batch:
+        if self.train.global_batch_size == -1 or "global_batch_size" not in self.train.model_fields_set:
+            # _bind_rollout_input isolates this copy. Keep the derived value out
+            # of explicit inputs so editing the algorithm can change the draw.
+            object.__setattr__(self.train, "global_batch_size", expected_batch)
+            self.train.model_fields_set.discard("global_batch_size")
+        elif self.train.global_batch_size != expected_batch:
             raise ValueError(
                 "train.global_batch_size must equal "
                 "algorithm.group_size * algorithm.num_prompts_per_step "
-                f"({self.train.global_batch_size} != "
-                f"{self.algorithm.group_size} * {self.algorithm.num_prompts_per_step})"
+                f"({self.algorithm.group_size} * {self.algorithm.num_prompts_per_step} = {expected_batch}), "
+                f"got {self.train.global_batch_size}. For automatic sizing, omit train.global_batch_size or use -1."
             )
         self._validate_rollout_concurrency(shared_pool)
         self._validate_publication_ports(replicas)
 
     def _validate_rollout_budget(self) -> None:
-        rollout_budget = (
-            self.rollout.max_prompt_tokens + self.rollout.max_response_tokens
-        )
+        rollout_budget = self.rollout.max_prompt_tokens + self.rollout.max_response_tokens
         if rollout_budget > self.train.seq_len:
             raise ValueError(
                 "rollout.max_prompt_tokens + rollout.max_response_tokens must "
                 f"fit train.seq_len ({rollout_budget} > {self.train.seq_len})"
             )
-        if (
-            self.environment.timeout_seconds is not None
-            and self.generator.request_timeout_seconds is not None
-        ):
+        if self.environment.timeout_seconds is not None and self.generator.request_timeout_seconds is not None:
             # The environment timeout wraps the whole rollout, and the HTTP
             # request timeout bounds the transport underneath it. A request
             # timeout below the environment timeout aborts the socket first,
@@ -2379,8 +2587,7 @@ class RLConfig(ConfigModel):
     def _validate_objective(self) -> None:
         if self.algorithm.kl_coef != 0:
             raise ValueError(
-                "P2 production GRPOLoss has no KL term and requires algorithm.kl_coef=0; "
-                f"got {self.algorithm.kl_coef}"
+                f"P2 production GRPOLoss has no KL term and requires algorithm.kl_coef=0; got {self.algorithm.kl_coef}"
             )
         if isinstance(self.algorithm, (DrGRPOConfig, GSPOConfig, CISPOConfig, IcePopConfig, DPPOConfig)):
             if not isinstance(self.schedule, SyncConfig):
@@ -2391,10 +2598,7 @@ class RLConfig(ConfigModel):
                 if _has_mtp_layers(self.model):
                     raise ValueError("GSPO does not support MTP")
         elif self.algorithm.loss_reduction != "token_mean":
-            raise ValueError(
-                "P2 only supports loss_reduction='token_mean'; "
-                f"got {self.algorithm.loss_reduction!r}"
-            )
+            raise ValueError(f"P2 only supports loss_reduction='token_mean'; got {self.algorithm.loss_reduction!r}")
 
     def _validate_sampling_support(self) -> None:
         if not (
@@ -2530,10 +2734,12 @@ class RLConfig(ConfigModel):
         if not self.environment.dataset:
             raise ValueError("environment.dataset must be a nonempty trusted import path")
         validate_task_pair(self)
-        if self.resources.checkpoint_hash_workers != 4 and not uses_bound_checkpoint(self):
-            raise ValueError(
-                "resources.checkpoint_hash_workers requires a bound task pair, independent MTP or Mini DistMuon"
-            )
+        if not uses_bound_checkpoint(self):
+            for option, default in (("checkpoint_hash_workers", 4), ("checkpoint_prefetch_depth", 0)):
+                if getattr(self.resources, option) != default:
+                    raise ValueError(
+                        f"resources.{option} requires a bound task pair, independent MTP or DistMuon checkpoint"
+                    )
         environment_factory = getattr(self.environment, "factory", None)
         self._validate_rl_gym(environment_factory)
         self._validate_if_gym(environment_factory)
@@ -2627,8 +2833,10 @@ class RLConfig(ConfigModel):
                     raise ValueError("latest_only cannot stitch mixed-version R3 captures")
                 if isinstance(self.algorithm, PPOConfig) and self.algorithm.advantage_estimator == "gae":
                     raise ValueError("latest_only does not support token-level GAE")
-            # R3 stitches per-turn captures into one continuous routing
-            # array over the EXTEND-bridged stream on every schedule.
+            if self.environment.turn_ledger is not None and self.algorithm.expert_replay.enabled:
+                raise ValueError("turn_ledger cannot store routed experts. Disable expert_replay or omit turn_ledger.")
+            # R3 stitches captures within each continuous segment. A policy
+            # rewrite must carry a proof before starting another segment.
             if self.environment.compaction is not None:
                 if self.algorithm.expert_replay.enabled:
                     raise ValueError("R3 with compaction requires verified independent segment route replay")
@@ -2667,6 +2875,5 @@ class RLConfig(ConfigModel):
                 raise ValueError("environment.rollout_fn must be a nonempty trusted import path")
             if self.environment.max_turns != 1:
                 raise ValueError(
-                    "P2 single-turn environment requires environment.max_turns=1; "
-                    f"got {self.environment.max_turns}"
+                    f"P2 single-turn environment requires environment.max_turns=1; got {self.environment.max_turns}"
                 )

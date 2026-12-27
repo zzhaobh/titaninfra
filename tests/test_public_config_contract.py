@@ -61,6 +61,42 @@ def test_readme_indexes_cover_every_public_type_in_both_languages():
     assert examples[0] == examples[1]
 
 
+@pytest.mark.parametrize("section", ["CompileCacheConfig", "KernelConfig"])
+def test_restart_and_kernel_examples_run_in_a_fresh_cpu_process(section):
+    examples = []
+    for locale in ("en", "zh-CN"):
+        text = (REPO_ROOT / "docs" / locale / "config.md").read_text(encoding="utf-8")
+        guide = text.split(f"\n## {section}\n", 1)[1].split("\n## ", 1)[0]
+        examples.append(guide.split("```python\n", 1)[1].split("\n```", 1)[0])
+    assert examples[0] == examples[1]
+    check = "import sys\nassert not {'torch', 'triton', 'vllm', 'torchtitan'} & sys.modules.keys()"
+    subprocess.run([sys.executable, "-c", examples[0] + "\n" + check], cwd=REPO_ROOT, check=True)
+
+
+@pytest.mark.parametrize(
+    ("readme", "locale", "heading"),
+    [("README.md", "en", "Rollout supervision"), ("README.zh-CN.md", "zh-CN", "Rollout 监督范围")],
+)
+def test_rollout_supervision_replaces_the_readme_grpo_sampling_settings(readme, locale, heading):
+    def example(path, section):
+        text = path.read_text(encoding="utf-8").split(f"\n{section}\n", 1)[1]
+        return text.split("```python\n", 1)[1].split("\n```", 1)[0]
+
+    recipe = example(REPO_ROOT / readme, "### GRPO").split('if __name__ == "__main__":', 1)[0]
+    supervision = example(REPO_ROOT / "docs" / locale / "rl.md", f"## {heading}")
+    recipe = recipe.replace("ExpertReplayConfig(enabled=True)", "ExpertReplayConfig(enabled=False)")
+    recipe, count = re.subn(r"(?ms)^rollout = RolloutConfig\(.*?^\)$", lambda _: supervision, recipe)
+    assert count == 1
+    namespace = {"__name__": "guide"}
+    exec(recipe, namespace)
+    config = namespace["config"]
+    assert not config.algorithm.expert_replay.enabled
+    assert config.rollout == namespace["rollout"] and config.rollout.message_mask is not None
+    generator = config.generator_for_replica(0)
+    assert (generator.temperature, generator.max_tokens, generator.seed) == (1.0, 512, 42)
+    assert config.rollout.max_prompt_tokens + config.rollout.max_response_tokens == 2560
+
+
 def test_monitoring_has_one_typed_owner_and_independent_checkpoints():
     from titaninfra.config import (
         CheckpointSchedule,
@@ -99,15 +135,24 @@ def test_monitoring_has_one_typed_owner_and_independent_checkpoints():
 
 
 def test_readme_performance_defaults_match_both_languages_and_the_public_schema():
-    from titaninfra.config import AdamWConfig, DistMuonConfig, ModelConfig, TrainConfig
+    from titaninfra.config import (
+        AdamWConfig,
+        CompileCacheConfig,
+        DistMuonConfig,
+        KernelConfig,
+        ModelConfig,
+        TrainConfig,
+    )
 
-    schemas = {model.__name__: model for model in (ModelConfig, TrainConfig, AdamWConfig, DistMuonConfig)}
+    configs = (CompileCacheConfig, ModelConfig, TrainConfig, AdamWConfig, DistMuonConfig)
+    schemas = {model.__name__: model for model in configs}
     tables = []
     for readme in ("README.md", "README.zh-CN.md"):
         intro = (REPO_ROOT / readme).read_text(encoding="utf-8").split("\n## ", 1)[0]
         fields = {}
+        rows = re.sub(r"^\| \[(`[^\n`]+`)\]\([^)]+\) \|", r"| \1 |", intro, flags=re.MULTILINE)
         owners = "|".join(schemas)
-        for owner, cell in re.findall(rf"^\| `({owners})` \| ([^|]+) \|", intro, re.MULTILINE):
+        for owner, cell in re.findall(rf"^\| `({owners})` \| ([^|]+) \|", rows, re.MULTILINE):
             for assignment in re.findall(r"`([^`]+)`", cell):
                 name, literal = assignment.split("=", 1)
                 field = schemas[owner].model_fields[name]
@@ -117,7 +162,14 @@ def test_readme_performance_defaults_match_both_languages_and_the_public_schema(
                 assert type(value) is type(default) and value == default, (readme, owner, name)
                 fields[owner, name] = literal
         assert {owner for owner, _ in fields} == schemas.keys()
+        kernels = ModelConfig.model_fields["kernels"].get_default(call_default_factory=True)
+        assert kernels == KernelConfig(overrides=())
+        assert re.findall(r"^\| `ModelConfig\.kernels` \| `([^`]+)` \|", rows, re.MULTILINE) == [repr(kernels)]
+        cold = re.findall(r"`TITANINFRA_COMPILE_CACHE='([^']+)'`", intro)
+        assert len(cold) == 1
+        assert CompileCacheConfig.from_env({"TITANINFRA_COMPILE_CACHE": cold[0]}) == CompileCacheConfig(mode="cold")
         assert {
+            ("CompileCacheConfig", "mode"),
             ("ModelConfig", "cpu_offload"),
             ("ModelConfig", "ac_offload_block_input"),
             ("AdamWConfig", "adamw_moment_cpu_offload_fraction"),

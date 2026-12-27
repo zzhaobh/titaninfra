@@ -143,7 +143,6 @@ streams = [
         proportion=0.3,
         pack_strategy=PackStrategy.FULL_SAMPLE,
         add_bos_eos=False,
-        truncate_at_last_segment=False,
     ),
 ]
 ```
@@ -156,8 +155,8 @@ Keep one mixing mode across all streams. For this loader `proportion` controls r
 |---|---|
 | `HARD_TRUNCATE` | Cut continuous text into windows. Message streams reject this mode. |
 | `SENTENCE_BOUNDARY` | Prefer sentence boundaries for text. |
-| `FULL_SAMPLE` | Keep complete conversations together. Check encoded lengths against `seq_len + 1` for next-token shifting. |
-| `NO_PACK` | Use one sample per row. Check truncation and padding costs. |
+| `FULL_SAMPLE` | Pack complete conversations. Drop any conversation longer than `seq_len + 1` encoded tokens. |
+| `NO_PACK` | Use one sample per row. SFT applies the same length limit and drops overlong conversations in full. |
 
 ## Trainer and TrainResult
 
@@ -208,6 +207,10 @@ and stability gates. `RLTrainer(config, hf_ckpt_path=...)`
 constructs side-effect free; `run()` executes the configured schedule and
 returns `RLResult` (`stage`, `ckpt_dir`, `steps`, `model_name`, `run_dir`,
 `manifest_path`, `final_policy_version`).
+
+To inspect GPU ownership before launch, pass `normalize_legacy_placement(config.resources)`
+and a `ClusterConfig` to [`resolve_placement`](config.md#check-rl-gpu-ownership).
+The result includes unassigned slots in `resolved.idle`.
 
 For synchronous GRPO, set `RLConfig.environment` to a
 [`VectorEnvironmentConfig`](rl-settings.md#vectorenvironmentconfig) from `titaninfra.config`
@@ -432,7 +435,6 @@ encoded = tokenize_sample(
     sample, tokenizer,
     family="kimi_vl",
     sft_mask_mode="auto",  # Match the CPT message stream.
-    truncate_at_last_segment=False,
 )
 # Inspect the untruncated length before packing and shifting.
 seq_len = 4096

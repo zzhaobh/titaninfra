@@ -10,7 +10,9 @@ independent of this override surface.
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -126,10 +128,24 @@ def _microbatch_to_legacy_2d(
 
 try:
     from torchtitan.trainer import Trainer as _TorchTitanTrainer
+    from torchtitan.training_engine import ForwardBackwardResult
     from torchtitan.training_engine import TrainingEngine as _TorchTitanTrainingEngine
 except ImportError:
     _TorchTitanTrainer = None
     _TorchTitanTrainingEngine = None
+
+
+@dataclass
+class _OpenTrainingUpdate:
+    provisional_denominator: int
+    ntokens_seen: int
+    num_accumulation_steps: int
+    loss: torch.Tensor | None
+    cpu_rng: torch.Tensor
+    device_rng: torch.Tensor | None
+    router_buffers: list[tuple[torch.Tensor, torch.Tensor]]
+    accumulated_loss: torch.Tensor | None = None
+    microbatch_groups: int = 0
 
 
 if _TorchTitanTrainingEngine is not None:
@@ -144,8 +160,22 @@ if _TorchTitanTrainingEngine is not None:
         """
 
         _moe_aux_plugin: Any = None
+        kernel_override_receipt: dict[str, object] | None = None
+
+        def load_checkpoint(self) -> bool:
+            loaded = super().load_checkpoint()
+            if loaded and self.kernel_override_receipt is not None:
+                from titaninfra.engine.kernel_binding import observe_kernel_overrides
+
+                observed = observe_kernel_overrides(self, rank=torch.distributed.get_rank())
+                if observed != self.kernel_override_receipt:
+                    raise ValueError("model.kernels binding changed after checkpoint restore")
+            return loaded
 
         def _initialize_distributed_runtime(self) -> None:
+            from titaninfra.compile_cache.observations import TorchTitanSeed
+
+            seed = TorchTitanSeed.start()
             super()._initialize_distributed_runtime()
             self.parallelism_context = _share_parallelism_context(
                 self.parallelism_context, self.config.parallelism
@@ -162,6 +192,7 @@ if _TorchTitanTrainingEngine is not None:
                 self.config.debug,
                 distinct_seed_mesh_axes=self.config.debug.distinct_seed_mesh_axes,
             )
+            self.compiler_seed_change = seed.observed(torch.initial_seed()) if seed is not None else None
 
         def _non_pp_forward_backward_microbatch(
             self,
@@ -180,6 +211,131 @@ if _TorchTitanTrainingEngine is not None:
 
         _apply_bias_schedule = None
 
+        _open_training_update: _OpenTrainingUpdate | None = None
+
+        def begin_update(self, provisional_denominator: int) -> None:
+            """Freeze update state and clear gradients for eager split backward."""
+            if self._open_training_update is not None:
+                raise RuntimeError("a training update is already open")
+            if (
+                provisional_denominator <= 0
+                or self.parallelism_context.pp_enabled
+                or self.parallelism_context.cp_enabled
+                or self._forward_backward_accelerator_graph_enabled
+                or self._accelerator_graph_per_microbatch_group_enabled
+                or self.sdc_replayer is not None
+                or self._moe_aux_plugin is not None
+                or self._apply_bias_schedule is not None
+            ):
+                raise ValueError("split backward requires one eager policy objective with PP=CP=1")
+            from torchtitan.models.common.moe import MoE
+
+            router_buffers = []
+            seen = set()
+            for part in self.model_parts:
+                for module in part.modules():
+                    router = module.router if isinstance(module, MoE) else None
+                    if router is None or id(router) in seen:
+                        continue
+                    if getattr(router, "aux_loss", None) is not None:
+                        raise ValueError("split backward does not support routing auxiliary losses")
+                    seen.add(id(router))
+                    value = getattr(router, "tokens_per_expert_E", None)
+                    if isinstance(value, torch.Tensor):
+                        router_buffers.append((value, value.detach().clone()))
+                    balance = getattr(router, "quantile_balancer", None)
+                    if balance is not None:
+                        for value in balance.buffers():
+                            router_buffers.append((value, value.detach().clone()))
+            device = torch.device(self.device)
+            device_rng = torch.cuda.get_rng_state(device) if device.type == "cuda" else None
+            self._open_training_update = _OpenTrainingUpdate(
+                provisional_denominator=provisional_denominator,
+                ntokens_seen=self.ntokens_seen,
+                num_accumulation_steps=self.num_accumulation_steps,
+                loss=getattr(self, "loss", None),
+                cpu_rng=torch.random.get_rng_state(),
+                device_rng=device_rng,
+                router_buffers=router_buffers,
+            )
+            try:
+                self.garbage_collector.run(self.num_completed_steps + 1)
+                self.optim.zero_grad(set_to_none=True)
+            except BaseException:
+                self.abort_update()
+                raise
+
+        def accumulate(
+            self,
+            *,
+            microbatch_groups: list[list[TrainingMicrobatch]],
+            global_routing_token_counts: torch.Tensor,
+        ) -> ForwardBackwardResult:
+            """Run the upstream eager loop below its per-step gradient reset."""
+            update = self._open_training_update
+            if update is None or not microbatch_groups:
+                raise ValueError("split backward requires an open update and at least one microbatch group")
+            denominator = torch.as_tensor(update.provisional_denominator, device=self.device)
+            routing_counts = global_routing_token_counts.to(self.device)
+            self._forward_backward_num_flops = 0
+            self.num_accumulation_steps = len(microbatch_groups)
+            if self.config.training.preprocess_microbatch_groups_lazily:
+                self._global_routing_token_counts = routing_counts
+                step_inputs = microbatch_groups
+            else:
+                step_inputs = self._preprocess_microbatch_groups(
+                    microbatch_groups, global_routing_token_counts=routing_counts,
+                )
+            # The last backward of each dispatch finishes FSDP and HSDP
+            # reductions. FSDP accumulates the newly reduced result into .grad.
+            loss, loss_metrics = self._run_forward_backward(step_inputs, denominator)
+            if update.accumulated_loss is None:
+                update.accumulated_loss = loss.detach().clone()
+            else:
+                update.accumulated_loss.add_(loss.detach())
+            update.microbatch_groups += len(microbatch_groups)
+            return ForwardBackwardResult(loss, loss_metrics, num_flops=self._forward_backward_num_flops)
+
+        def finalize_gradients(self, loss_token_count: int) -> None:
+            """Apply the global token denominator before optimizer clipping."""
+            update = self._open_training_update
+            if update is None or update.accumulated_loss is None or loss_token_count <= 0:
+                raise ValueError("cannot finalize an empty training update")
+            scale = update.provisional_denominator / loss_token_count
+            if not math.isfinite(scale):
+                raise ValueError("invalid split backward normalization")
+            seen = set()
+            with torch.no_grad():
+                for part in self.model_parts:
+                    for parameter in part.parameters():
+                        gradient = parameter.grad
+                        if gradient is not None and id(parameter) not in seen:
+                            seen.add(id(parameter))
+                            gradient.mul_(scale)
+            self.loss = update.accumulated_loss * scale
+            self.num_accumulation_steps = update.microbatch_groups
+
+        def finish_update(self) -> None:
+            """Release the rollback state after a confirmed optimizer commit."""
+            self._open_training_update = None
+
+        def abort_update(self) -> None:
+            """Discard provisional gradients and restore forward-mutated state."""
+            update = self._open_training_update
+            if update is None:
+                return
+            self.optim.zero_grad(set_to_none=True)
+            with torch.no_grad():
+                for value, saved in update.router_buffers:
+                    value.copy_(saved)
+            torch.random.set_rng_state(update.cpu_rng)
+            if update.device_rng is not None:
+                torch.cuda.set_rng_state(update.device_rng, device=self.device)
+            self.ntokens_seen = update.ntokens_seen
+            self.num_accumulation_steps = update.num_accumulation_steps
+            self.loss = update.loss
+            self._open_training_update = None
+
         def forward_backward(
             self,
             *,
@@ -187,6 +343,8 @@ if _TorchTitanTrainingEngine is not None:
             global_loss_token_counts: int | torch.Tensor,
             global_routing_token_counts: torch.Tensor,
         ):
+            if self._open_training_update is not None:
+                raise RuntimeError("single-call backward cannot run during a split update")
             # TorchTitan registers its bias pre-hook before trainer setup.
             if self._apply_bias_schedule is not None:
                 self._apply_bias_schedule(self.num_completed_steps + 1)

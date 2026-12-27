@@ -279,6 +279,38 @@ def _pooled_ess_fraction(active, total):
     return min(1.0, weight * weight / (total * squares))
 
 
+def _logprob_excess_scalars(active: list[Mapping[str, Any]], total: int) -> dict[str, float | int]:
+    """Pool valid action gaps over 0.1, keeping older manifests readable."""
+    if not total:
+        return {}
+    hits = 0
+    contributing_ranks = 0
+    sums: list[float] = []
+    maxima: list[float] = []
+    for rank in active:
+        diff = rank.get("abs_diff") or {}
+        count = diff.get("over_0_1_count")
+        if type(count) is not int or not 0 <= count <= rank["count"]:
+            return {}
+        if not count:
+            continue
+        hits += count
+        contributing_ranks += 1
+        excess = _finite_or_none(diff.get("over_0_1_excess_sum"))
+        maximum = _finite_or_none(diff.get("max"))
+        if excess is not None and excess > 0:
+            sums.append(excess)
+        if maximum is not None and maximum > 0.1:
+            maxima.append(maximum - 0.1)
+
+    result = {"train/logprob_over_0_1_count": hits, "train/logprob_over_0_1_fraction": hits / total}
+    if len(sums) == contributing_ranks:
+        result["train/logprob_over_0_1_excess_mean"] = math.fsum(value / hits for value in sums) if hits else 0.0
+    if len(maxima) == contributing_ranks:
+        result["train/logprob_over_0_1_excess_max"] = max(maxima, default=0.0)
+    return result
+
+
 def logprob_ulp_scalars(ulp_manifests: list[Mapping[str, Any]]) -> dict[str, Any]:
     """Project complete rank lists, ignoring empty ranks in means and tails.
 
@@ -327,10 +359,7 @@ def logprob_ulp_scalars(ulp_manifests: list[Mapping[str, Any]]) -> dict[str, Any
     project(active, "logprob_abs_diff_mean", "abs_diff", "mean", "mean")
     project(active, "logprob_abs_diff_max", "abs_diff", "max", "max")
     project(active, "logprob_abs_diff_p99_max", "abs_diff", "p99", "max")
-    if active:
-        project(active, "logprob_over_0_1_count", "abs_diff", "over_0_1_count", "sum")
-        if "train/logprob_over_0_1_count" in out:
-            out["train/logprob_over_0_1_fraction"] = out["train/logprob_over_0_1_count"] / total
+    out.update(_logprob_excess_scalars(active, total))
     pooled = _pooled_ess_fraction(active, total)
     if pooled is not None:
         out["train/logprob_ess_fraction"] = pooled
@@ -461,7 +490,9 @@ def reward_scalars(rollout_metrics: Mapping[str, Any]) -> dict[str, Any]:
 
     ``scored``/``missing`` are explicit counts (a real 0 is reported);
     ``mean``/``std`` are omitted when no rollout was scored (undefined, not
-    zero). Every float passes the finite exit gate.
+    zero). Eligible populations exclude truncated trajectories and groups
+    with no remaining siblings. Earlier summaries use their original counts.
+    Every float passes the finite exit gate.
     """
     rewards = rollout_metrics.get("rewards") or {}
     scalars: dict[str, Any] = {}
@@ -483,18 +514,16 @@ def reward_scalars(rollout_metrics: Mapping[str, Any]) -> dict[str, Any]:
     if group_evidence is not None:
         scored = sum(group.get("num_rewards", 0) for group in per_group)
         scalars["reward/scored"] = scored
-        num_rollouts = rollout_metrics.get("num_rollouts")
+        num_rollouts = rollout_metrics.get("eligible_rollouts", rollout_metrics.get("num_rollouts"))
         if num_rollouts is not None:
             scalars["reward/missing"] = num_rollouts - scored
             if num_rollouts:
                 scalars["reward/missing_ratio"] = (num_rollouts - scored) / num_rollouts
-    num_groups = rollout_metrics.get("num_groups")
+    num_groups = rollout_metrics.get("eligible_groups", rollout_metrics.get("num_groups"))
     zero_variance_groups = rewards.get("zero_variance_groups")
     if zero_variance_groups is not None and num_groups:
         scalars["reward/zero_variance_ratio"] = zero_variance_groups / num_groups
-    # Where the zero-variance groups sit: a group stuck at 0 is a reward that
-    # never fired (truncation, unclosed thinking, wrong answer), a group
-    # saturated at the top is a task that is already solved.
+    # Keep genuine zero rewards among the scored siblings.
     stuck = [
         group["mean"]
         for group in per_group
@@ -515,6 +544,15 @@ def reward_scalars(rollout_metrics: Mapping[str, Any]) -> dict[str, Any]:
     values = [value for group in per_group for value in (group.get("rewards") or [])]
     if values:
         scalars["reward/pass_rate"] = sum(1 for value in values if value > 0.0) / len(values)
+    success = rollout_metrics.get("success") or {}
+    if success.get("known") is not None:
+        scalars["reward/success_known"] = success["known"]
+    if success.get("unknown") is not None:
+        scalars["reward/success_unknown"] = success["unknown"]
+    if _finite_or_none(success.get("coverage")) is not None:
+        scalars["reward/success_coverage"] = success["coverage"]
+    if _finite_or_none(success.get("rate")) is not None:
+        scalars["reward/success_rate"] = success["rate"]
     signals = rollout_metrics.get("signals")
     if signals is not None:
         for field in (
@@ -522,6 +560,7 @@ def reward_scalars(rollout_metrics: Mapping[str, Any]) -> dict[str, Any]:
             "score_eligible",
             "scored_eligible",
             "positive_eligible",
+            "accepted_trajectories",
             "multi_scored_groups",
             "multi_scored_zero_variance_groups",
             "answer_extraction_observed",
@@ -583,10 +622,10 @@ def rollout_scalars(
     num_rollouts = rollout_metrics.get("num_rollouts")
     for reason, count in rollout_metrics.get("excluded_by_reason", {}).items():
         scalars[f"admission/excluded_{reason}"] = count
-    for source, exported in (("num_groups", "rollout/num_groups"), ("num_rollouts", "rollout/num_rollouts")):
-        value = rollout_metrics.get(source)
+    for field in ("num_groups", "num_rollouts", "eligible_groups", "eligible_rollouts"):
+        value = rollout_metrics.get(field)
         if value is not None:
-            scalars[exported] = value
+            scalars[f"rollout/{field}"] = value
     tokens = rollout_metrics.get("response_tokens") or {}
     for source, exported in (
         ("min", "rollout/response_tokens_min"),
@@ -698,6 +737,19 @@ def eval_scalars(record: Mapping[str, Any]) -> dict[str, Any]:
         if value is not None:
             scalars[exported] = value
     summary = record.get("summary") or {}
+    # Historical panels did not emit truncation or paired counts. Replaying
+    # their original summaries must not require extra scalar series.
+    if summary.get("eligible_rollouts") is not None:
+        truncated = summary.get("truncated") or {}
+        for name, value in (
+            ("eligible_rollouts", summary["eligible_rollouts"]),
+            ("eligible_groups", summary.get("eligible_groups")),
+            ("truncated_count", truncated.get("count")),
+            ("truncated_ratio", truncated.get("ratio")),
+            ("num_reward_samples", (record.get("comparison") or {}).get("num_reward_samples")),
+        ):
+            if _finite_or_none(value) is not None:
+                scalars[f"eval/{name}"] = value
     rewards = summary.get("rewards") or {}
     if _finite_or_none(rewards.get("std")) is not None:
         scalars["eval/reward_std"] = rewards["std"]

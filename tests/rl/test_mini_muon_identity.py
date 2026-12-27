@@ -46,7 +46,14 @@ def test_monarch_preflights_explicit_mini_step_without_task_pair_or_mtp(monkeypa
 
     config = _recipe(tmp_path) if optimizer == "DistMuon" else build_config(tmp_path, saturated=True)
     root = Path(config.train.dump_folder) / config.train.ckpt_subdir
-    config = config.model_copy(update={"train": {"resume_from": str(root / "step-1")}})
+    selected = root / "step-1"
+    if optimizer == "MuonAdamW":
+        root = tmp_path / "ordinary-target"
+        selected = tmp_path / "ordinary-source" / "step-1"
+        selected.mkdir(parents=True)
+        (selected / ".metadata").write_bytes(b"ordinary")
+        (selected.parent / "step-2").mkdir()
+    config = config.model_copy(update={"train": {"resume_from": str(selected), "ckpt_subdir": str(root)}})
     assert config.train.optimizer.name == optimizer
     assert config.train.optimizer.model_dump(exclude_unset=True)["implementation"] == "fused"
     assert config.task_pair is None and config.mtp is None
@@ -61,6 +68,8 @@ def test_monarch_preflights_explicit_mini_step_without_task_pair_or_mtp(monkeypa
         raise StopStartup("checkpoint")
 
     def stop_before_rollout(workers):
+        assert (root / "step-1" / ".metadata").read_bytes() == b"ordinary"
+        assert not (root / "step-2").exists()
         raise StopStartup("rollout")
 
     # Injecting the GPU factory skips CUDA discovery. Ignore a masked test runner's device count too.

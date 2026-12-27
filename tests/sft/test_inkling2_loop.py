@@ -262,13 +262,10 @@ def test_length_boundary(hf, caplog):
         local="test", family=FAMILY, tokenizer_name=FAMILY, data_type="messages", pack_strategy="full_sample"
     )
     row = {"messages": QA, "id": "qa"}
-    for truncate in (False, True):
-        cfg.truncate_at_last_segment = truncate
-        for length in (23, 24):
-            assert list(_make_messages_doc_iter([row], hf, cfg, length)) == [oracle(hf, QA)]
-        assert list(_make_messages_doc_iter([row, row], hf, cfg, 18)) == []
-        assert "id=qa" in caplog.text and "excluded=2" in caplog.text
-        caplog.clear()
+    for length in (23, 24):
+        assert list(_make_messages_doc_iter([row], hf, cfg, length)) == [oracle(hf, QA)]
+    assert list(_make_messages_doc_iter([row, row], hf, cfg, 22)) == []
+    assert "id=qa" in caplog.text and "excluded=2" in caplog.text
 
 
 def test_multi_result_names(hf):
@@ -282,11 +279,12 @@ def test_multi_result_names(hf):
         tokenizer_name=FAMILY,
         data_type="messages",
         pack_strategy="full_sample",
-        max_turns=2,
+        max_turns=1,
     )
-    (actual,) = _make_messages_doc_iter([{"messages": messages}], hf, cfg, 512)
+    (actual,) = _make_messages_doc_iter([{"messages": [*QA, *messages]}], hf, cfg, 512)
+    tool_calls = [{"id": k, "function": {"name": k, "arguments": {}}} for k in ["x", "y"]]
     expected = [{"role": "tool", "name": k, "content": k} for k in ["y", "x"]]
-    assert actual == oracle(hf, [*expected, QA[1]])
+    assert actual == oracle(hf, [QA[0], {"role": "assistant", "tool_calls": tool_calls}, *expected, QA[1]])
 
 
 def test_bad_tool_args_json(hf):

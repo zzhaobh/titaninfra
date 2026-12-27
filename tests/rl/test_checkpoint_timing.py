@@ -3,7 +3,8 @@
 import asyncio
 import hashlib
 import json
-from types import SimpleNamespace
+import threading
+from types import MethodType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -39,7 +40,9 @@ def _service(monkeypatch, root, monitor=None, *, omit=None, rank=0, interval=1):
         save_checkpoint=Mock(side_effect=save),
     )
     service = SimpleNamespace(
+        _checkpoint_lifecycle_lock=asyncio.Lock(),
         _ensure_initialized=lambda: None,
+        _require_no_open_stream=lambda: None,
         _vocab_override=None,
         _task_pair_digest=_PAIR,
         _mtp=None,
@@ -61,10 +64,13 @@ def _service(monkeypatch, root, monitor=None, *, omit=None, rank=0, interval=1):
         ),
         monitoring_output=SimpleNamespace(monitor=monitor),
     )
+    service._save_checkpoint_locked = MethodType(
+        trainer.TrainerService._save_checkpoint_locked, service
+    )
     return service, step
 
 
-def _save(service, *, optimizer_updated=True, serial=1):
+def _pending_save(service, *, optimizer_updated=True, serial=1):
     state = {
         "state": "committed",
         "schema_version": 1,
@@ -79,7 +85,75 @@ def _save(service, *, optimizer_updated=True, serial=1):
         "weight_verification": {"policy_version": 1, "weight_version": "1", "changed_keys": ["a"]}
         if optimizer_updated else None,
     }
-    return asyncio.run(trainer.TrainerService.save_checkpoint(service, state, optimizer_updated=optimizer_updated))
+    return trainer.TrainerService.save_checkpoint(service, state, optimizer_updated=optimizer_updated)
+
+
+def _save(service, **kwargs):
+    return asyncio.run(_pending_save(service, **kwargs))
+
+
+@pytest.mark.parametrize("stage", ["write", "scan"])
+def test_checkpoint_keeps_actor_responsive_until_durable(monkeypatch, tmp_path, stage):
+    from titaninfra.rl import checkpoint_integrity
+
+    service, step = _service(monkeypatch, tmp_path)
+    operation = (
+        service._engine.save_checkpoint.side_effect if stage == "write" else checkpoint_integrity.build_checkpoint_integrity
+    )
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        acknowledged = threading.Event()
+
+        def check_status():
+            assert not (step / "rl_state.json").exists()
+            acknowledged.set()
+
+        def slow_operation(*args, **kwargs):
+            loop.call_soon_threadsafe(check_status)
+            assert acknowledged.wait(2), f"trainer event loop blocked during {stage}"
+            return operation(*args, **kwargs)
+
+        if stage == "write":
+            service._engine.save_checkpoint.side_effect = slow_operation
+        else:
+            monkeypatch.setattr(checkpoint_integrity, "build_checkpoint_integrity", slow_operation)
+        assert await _pending_save(service)
+        assert preflight_checkpoint(step.parent, task_pair_digest=_PAIR) == 1
+
+    asyncio.run(exercise())
+
+
+def test_cancelled_checkpoint_waits_for_writer_and_skips_commit(monkeypatch, tmp_path):
+    service, step = _service(monkeypatch, tmp_path, interval=5)
+    service._engine.checkpointer.enable_first_step_checkpoint = True
+    save = service._engine.save_checkpoint.side_effect
+    release = threading.Event()
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+
+        def blocked_save(*, last_step):
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(3)
+            return save(last_step=last_step)
+
+        service._engine.save_checkpoint.side_effect = blocked_save
+        pending = asyncio.create_task(_pending_save(service))
+        await asyncio.wait_for(started.wait(), 4)
+        try:
+            pending.cancel()
+            await asyncio.sleep(0)
+            assert not pending.done()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+        assert (step / ".metadata").is_file()
+        assert not (step / "rl_state.json").exists()
+
+    asyncio.run(exercise())
 
 
 def test_checkpoint_timing_records_real_receipt_and_reuses_it_for_empty_step(monkeypatch, tmp_path):
@@ -87,6 +161,7 @@ def test_checkpoint_timing_records_real_receipt_and_reuses_it_for_empty_step(mon
     journal = ResourceJournal(tmp_path, role="trainer", rank=0, identity=identity)
     try:
         service, step = _service(monkeypatch, tmp_path, journal)
+        service.monitoring_output.directory = tmp_path
         assert _save(service) is True
         payload = json.loads((step / "rl_state.json").read_bytes())
         original = payload["checkpoint_integrity"]
@@ -104,9 +179,17 @@ def test_checkpoint_timing_records_real_receipt_and_reuses_it_for_empty_step(mon
     finally:
         journal.close()
 
+    assert not (tmp_path / "checkpoint-timing.jsonl").exists()
     # ResourceJournal also records its startup CPU baseline and sampler health.
     events = map(json.loads, journal.path.read_text().splitlines())
+    events = list(events)
     first, empty = (event for event in events if event["event"] == "checkpoint_timing")
+    stages = [event for event in events if event["event"] == "checkpoint_stage"]
+    assert [event["stage"] for event in stages] == [
+        "dcp_save_started",
+        "dcp_save_returned",
+    ]
+    assert all(event["rank"] == 0 and event["policy_version"] == 1 for event in stages)
     assert (first["event"], first["status"], first["policy_version"], first["step_serial"]) == (
         "checkpoint_timing",
         "returned",
@@ -149,14 +232,41 @@ def test_failed_integrity_scan_logs_failure_without_committing(monkeypatch, tmp_
     with pytest.raises(CheckpointIntegrityError, match="shard ranks"):
         _save(service)
     assert not (step / "rl_state.json").exists()
-    (failure,) = events
+    (failure,) = [event for event in events if event["event"] == "checkpoint_timing"]
+    stages = [event for event in events if event["event"] == "checkpoint_stage"]
+    assert [event["stage"] for event in stages] == ["dcp_save_started", "dcp_save_returned"]
     assert failure["status"] == "failed"
     assert failure["failed_stage"] == "integrity_scan"
     assert "integrity_readback" not in failure
     assert failure["error_type"] == "CheckpointIntegrityError"
-    monitor.flush.assert_called_once_with()
+    assert monitor.flush.call_count == 2
     assert list(failure["phases"]) == ["dcp_save", "integrity_scan"]
     assert "dcp_shard_bytes" not in failure
+
+
+def test_dcp_start_receipt_is_flushed_before_engine_save(monkeypatch, tmp_path):
+    events = []
+    monitor = SimpleNamespace(safe_emit=events.append, flush=Mock())
+    service, step = _service(monkeypatch, tmp_path, monitor)
+    error = RuntimeError("simulated DCP stall")
+
+    def fail_save(*, last_step):
+        assert last_step is False
+        assert events[0]["event"] == "checkpoint_stage"
+        assert events[0]["stage"] == "dcp_save_started"
+        assert monitor.flush.call_count == 1
+        raise error
+
+    service._engine.save_checkpoint.side_effect = fail_save
+    with pytest.raises(RuntimeError, match="simulated DCP stall") as raised:
+        _save(service)
+    assert raised.value is error
+    (failure,) = [event for event in events if event["event"] == "checkpoint_timing"]
+    assert failure["status"] == "failed"
+    assert failure["failed_stage"] == "dcp_save"
+    assert not (step / ".metadata").exists()
+    assert not (step / "rl_state.json").exists()
+    assert monitor.flush.call_count == 2
 
 
 def test_journal_failure_cannot_replace_sidecar_failure(monkeypatch, tmp_path):
@@ -176,7 +286,9 @@ def test_nonwriting_rank_reports_only_dcp_and_non_due_records_nothing(monkeypatc
     monitor = SimpleNamespace(safe_emit=events.append)
     service, step = _service(monkeypatch, tmp_path, monitor, rank=1)
     assert _save(service) is True
-    (event,) = events
+    (event,) = [event for event in events if event["event"] == "checkpoint_timing"]
+    stages = [event for event in events if event["event"] == "checkpoint_stage"]
+    assert [event["stage"] for event in stages] == ["dcp_save_started", "dcp_save_returned"]
     assert list(event["phases"]) == ["dcp_save"]
     assert "dcp_shards" not in event
     assert not (step / "rl_state.json").exists()
@@ -186,6 +298,70 @@ def test_nonwriting_rank_reports_only_dcp_and_non_due_records_nothing(monkeypatc
     assert _save(skipped) is False
     assert not events
     assert not step.exists()
+
+
+def test_worker_timing_without_resource_monitor_uses_one_scan(monkeypatch, tmp_path):
+    from titaninfra.rl import checkpoint_integrity
+
+    read = Mock(wraps=checkpoint_integrity.read_checkpoint_hash)
+    monkeypatch.setattr(checkpoint_integrity, "read_checkpoint_hash", read)
+    service, step = _service(monkeypatch, tmp_path)
+    worker = service.monitoring_output
+    worker.directory = tmp_path / "trainer" / "0-42"
+    worker.directory.mkdir(parents=True)
+    worker.state = dict(role="trainer", rank=0, pid=42, host="test", run_id="run", attempt=2)
+    assert _save(service)
+    assert _save(service, optimizer_updated=False, serial=2)
+    assert sorted(call.args[0].name for call in read.call_args_list) == sorted([".metadata", *_SHARDS])
+    first, empty = map(json.loads, (worker.directory / "checkpoint-timing.jsonl").read_text().splitlines())
+    assert (first["event"], first["run_id"], first["attempt"], first["rank"]) == ("checkpoint_timing", "run", 2, 0)
+    assert list(first["phases"]) == ["dcp_save", "integrity_scan", "sidecar_commit"]
+    assert list(empty["phases"]) == ["integrity_reuse", "sidecar_commit"]
+    assert "integrity_readback" not in empty
+    assert set(first["integrity_readback"]["shards"]) == set(_SHARDS)
+    for name, stats in first["integrity_readback"]["shards"].items():
+        assert stats["size_bytes"] == len(_SHARDS[name])
+        assert 0 <= stats["seconds"] <= first["phases"]["integrity_scan"]["seconds"]
+    assert not (worker.directory / "checkpoint-events.jsonl").exists()
+    payload = json.loads((step / "rl_state.json").read_bytes())
+    assert not {"phases", "integrity_readback"} & payload.keys()
+    assert preflight_checkpoint(step.parent, task_pair_digest=_PAIR) == 1
+
+
+def test_worker_timing_is_rank_local_and_preserves_failures(monkeypatch, tmp_path):
+    for rank in (1, 0):
+        service, step = _service(monkeypatch, tmp_path / str(rank), rank=rank, omit="__1_0.distcp")
+        worker = service.monitoring_output
+        worker.directory = tmp_path / "trainer" / f"{rank}-42"
+        worker.directory.mkdir(parents=True)
+        worker.state = dict(rank=rank)
+        if rank:
+            assert _save(service)
+        else:
+            with pytest.raises(CheckpointIntegrityError):
+                _save(service)
+        event = json.loads((worker.directory / "checkpoint-timing.jsonl").read_text())
+        assert event["rank"] == rank
+        if rank:
+            assert list(event["phases"]) == ["dcp_save"]
+        else:
+            assert event["failed_stage"] == "integrity_scan"
+        assert not (step / "rl_state.json").exists()
+
+
+@pytest.mark.parametrize("fail_save", [True, False])
+def test_missing_worker_directory_does_not_affect_save(monkeypatch, tmp_path, fail_save):
+    service, step = _service(monkeypatch, tmp_path, omit="__1_0.distcp" if fail_save else None)
+    service.monitoring_output.directory = tmp_path / "missing"
+    service.monitoring_output.state = dict(rank=0)
+    if fail_save:
+        with pytest.raises(CheckpointIntegrityError):
+            _save(service)
+        assert not (step / "rl_state.json").exists()
+    else:
+        assert _save(service)
+        assert preflight_checkpoint(step.parent, task_pair_digest=_PAIR) == 1
+    assert not service.monitoring_output.directory.exists()
 
 
 def test_checkpoint_is_verified_with_monitoring_disabled(monkeypatch, tmp_path):
@@ -211,19 +387,22 @@ def test_checkpoint_scan_respects_reader_budget_and_reports_actual_shard_cap(mon
     events = []
     service, _ = _service(monkeypatch, tmp_path, SimpleNamespace(safe_emit=events.append))
     service._config.resources.checkpoint_hash_workers = 8
+    service._config.resources.checkpoint_prefetch_depth = 3
     called = []
     original = checkpoint_integrity.build_checkpoint_integrity
 
     def observe(step, **kwargs):
-        called.append(kwargs["hash_workers"])
+        called.append((kwargs["hash_workers"], kwargs["prefetch_depth"]))
         return original(step, **kwargs)
 
     monkeypatch.setattr(checkpoint_integrity, "build_checkpoint_integrity", observe)
     assert _save(service)
     assert _save(service, optimizer_updated=False, serial=2)
-    assert called == [8]
-    assert events[0]["integrity_workers"] == len(_SHARDS)
-    assert events[1]["integrity_workers"] == 0
+    assert called == [(8, 3)]
+    timings = [event for event in events if event["event"] == "checkpoint_timing"]
+    assert timings[0]["integrity_workers"] == len(_SHARDS)
+    assert timings[0]["integrity_prefetch_depth"] == 3
+    assert timings[1]["integrity_workers"] == timings[1]["integrity_prefetch_depth"] == 0
 
 
 def test_checkpoint_binds_opt_in_dynamic_flex_and_refuses_an_empty_mode_change(monkeypatch, tmp_path):

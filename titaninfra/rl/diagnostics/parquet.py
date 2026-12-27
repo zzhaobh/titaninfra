@@ -16,6 +16,7 @@ from titaninfra.rl.types import BridgeAction, RolloutGroup
 
 logger = logging.getLogger(__name__)
 _JSON = ("message", "message_mask", "reward_breakdown", "environment_score", "stop_reason")
+_SPEC_DECODE_METRICS = "spec_decode_metrics"
 
 
 def _table(step, groups, artifacts, *, prompt_mode="full"):
@@ -55,6 +56,10 @@ def _table(step, groups, artifacts, *, prompt_mode="full"):
             pa.field("prompt_format", pa.string())
         )
     records = _records(groups, record_artifacts=artifacts, include_prompts=not delta)
+    json_fields = _JSON
+    if any(_SPEC_DECODE_METRICS in record for record in records):
+        schema = schema.append(pa.field(_SPEC_DECODE_METRICS, pa.string()))
+        json_fields = (*_JSON, _SPEC_DECODE_METRICS)
     sources = (
         (index, turn, rollout.turns[i - 1] if i else None)
         for group in groups
@@ -90,7 +95,7 @@ def _table(step, groups, artifacts, *, prompt_mode="full"):
                 completion_policy_version=c.policy_version,
                 weight_version_spans=c.weight_version_spans,
             )
-        for key in _JSON:
+        for key in json_fields:
             if record.get(key) is not None:
                 record[key] = json.dumps(record[key], ensure_ascii=False, allow_nan=False)
     return pa.Table.from_pylist(records, schema=schema)
@@ -310,6 +315,9 @@ def _restore(rows):
         for field in _JSON:
             if row.get(field) is not None:
                 row[field] = json.loads(row[field])
+        metrics = row.pop(_SPEC_DECODE_METRICS, None)
+        if metrics is not None:
+            row[_SPEC_DECODE_METRICS] = json.loads(metrics)
         yield row
 
 

@@ -51,7 +51,6 @@ chat = StreamConfig(
     pack_strategy=PackStrategy.FULL_SAMPLE,
     # Keep native role markers and check that complete samples fit.
     add_bos_eos=False,
-    truncate_at_last_segment=False,
     message_mask=MessageMaskConfig(
         # Leave earlier replies visible without training on them.
         history_scope="last_assistant",
@@ -141,7 +140,7 @@ assert count == len(rows)
 
 做[往返检查](api.md#grain-cli-and-recordv1-api)时，将完整视图传给 `write(records, dst, format=...)`，也可用 `convert(src, dst, src_format=..., dst_format=...)` 直接转换路径。选择新目标。`inspect(dst, baseline=rows, stats=True)` 会核对顺序与身份。若 `same_content` 成立但 `same_identity` 失败，先查 `ordinal` 和 `field`，再决定能否复用保存的游标。
 
-在 `StreamConfig` 中，连续文本用 `PackStrategy.HARD_TRUNCATE`，完整对话用 `PackStrategy.FULL_SAMPLE`。关闭截断时，检查每条 Kimi-VL 对话移位前的长度是否超过 `seq_len + 1`。`full_preload` 用 `proportion` 控制打包后的行采样权重。修改打包方法或序列长度后，重新核对实际监督词元比例。
+在 `StreamConfig` 中，连续文本用 `PackStrategy.HARD_TRUNCATE`，完整对话用 `PackStrategy.FULL_SAMPLE`。SFT 会整条丢弃移位前超过 `seq_len + 1` 个 token 的对话。`full_preload` 用 `proportion` 控制打包后的行采样权重。修改打包方法或序列长度后，重新核对实际监督词元比例。
 
 <a id="training"></a>
 

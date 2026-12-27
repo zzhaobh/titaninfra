@@ -228,6 +228,17 @@ def _verify_admitted_mesh(output, engine, candidate):
         output.state["preflight"]["observed"]["parameter_layout"] = layout["status"]
 
 
+def _verify_kernel_overrides(trainer, model_config, output):
+    """Record only the actual components owned by this pipeline rank."""
+    if getattr(model_config, "kernels", None) and model_config.kernels.overrides:
+        from titaninfra.engine.kernel_binding import observe_kernel_overrides
+
+        receipt = observe_kernel_overrides(trainer.engine, rank=output.rank)
+        trainer.engine.kernel_override_receipt = receipt
+        output.state["kernel_overrides"] = receipt
+        output.persist()
+
+
 def _wire_custom_kernels(trainer, model_config):
     """Verify actual rank-local targets before starting experiment loggers."""
     if not getattr(model_config, "kernel_impls", None):
@@ -706,9 +717,12 @@ def _run_torchtitan_token_backend(
     )
 
     from titaninfra.checkpointing.execution import bind_execution
+    from titaninfra.monitoring.compiler import bind_compiler_seed
 
     trainer = TitanInfraTrainer(trainer_cfg)
     _run_output.trainer = trainer
+    bind_compiler_seed(_run_output, trainer.engine)
+    _verify_kernel_overrides(trainer, model_config, _run_output)
     if _admitted is not None:
         _verify_admitted_mesh(_run_output, trainer.engine, _admitted)
     _wire_custom_kernels(trainer, model_config)
@@ -844,6 +858,12 @@ def build_model_spec(model_config, train_config):
     from titaninfra.config._regions import apply_model_regions
 
     apply_model_regions(model_config, model_spec)
+    if getattr(model_config, "kernels", None) and model_config.kernels.overrides:
+        from titaninfra.config._kernels import validate_kernel_selection
+        from titaninfra.kernels.overrides import apply_kernel_overrides
+
+        validate_kernel_selection(model_config, train_config)
+        model_spec = apply_kernel_overrides(model_config, model_spec)
     return model_spec
 
 

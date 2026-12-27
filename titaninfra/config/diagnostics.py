@@ -145,6 +145,12 @@ class RLDiagnosticsConfig(ConfigModel):
     )
     record_rollouts: bool = Field(default=False, strict=True)
     rollout_parquet: bool = Field(default=False, strict=True)
+    spec_decode_metrics: bool = Field(
+        default=False,
+        strict=True,
+        exclude_if=lambda enabled: not enabled,
+        description="Request DSpark acceptance counters for each recorded generation.",
+    )
     rollout_parquet_prompt_mode: Literal["full", "delta"] = "full"
     rollout_parquet_queue_size: int = Field(default=8, strict=True, ge=1)
 

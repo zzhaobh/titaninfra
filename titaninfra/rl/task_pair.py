@@ -236,20 +236,33 @@ def _optimization_identity(train: TrainConfig) -> dict:
     return optimization
 
 
+DIST_MUON_KEYS = ("mini_dist_muon_sha256", "kimi_vl_dist_muon_sha256")
+
+
 def mini_dist_muon_digest(config: RLConfig) -> str | None:
-    """Bind the Mini optimizer on RL checkpoints even without a task pair."""
+    """Preserve the existing Mini checkpoint interface."""
+    return dist_muon_binding(config).get("mini_dist_muon_sha256")
+
+
+def dist_muon_binding(config: RLConfig) -> dict[str, str]:
+    """Bind the layout, backend and optimization recipe before loading any shards."""
     train = getattr(config, "train", None)
     optimizer = getattr(train, "optimizer", None)
     if not isinstance(optimizer, DistMuonConfig) or optimizer.dist_muon_compile_ns is None:
-        return None
-    from titaninfra.config._dist_muon import mini_dist_muon_layout
+        return {}
+    from titaninfra.config._dist_muon import mini_dist_muon_layout, validate_kimi_vl_dist_muon
     from titaninfra.config._pipeline import validate_rl_mesh
 
     mesh = validate_rl_mesh(config)
-    layout = mini_dist_muon_layout(mesh["dp_replicate"], mesh["dp_shard"], mesh["ep"])
-    if layout is None or config.model.name != "inkling2_loop/Mini":
-        raise ValueError("Mini DistMuon checkpoint requires a supported full-matrix trainer layout")
-    return _digest(
+    if config.model.name == "kimi_k2_7/Kimi-VL-A3B":
+        key = "kimi_vl_dist_muon_sha256"
+        layout = validate_kimi_vl_dist_muon(train, config.model, mesh["dp_shard"])
+    else:
+        key = "mini_dist_muon_sha256"
+        layout = mini_dist_muon_layout(mesh["dp_replicate"], mesh["dp_shard"], mesh["ep"])
+        if layout is None or config.model.name != "inkling2_loop/Mini":
+            raise ValueError("Mini DistMuon checkpoint requires a supported full-matrix trainer layout")
+    digest = _digest(
         {
             "layout": layout,
             "trainer_gpus": config.resources.trainer_gpus,
@@ -261,6 +274,7 @@ def mini_dist_muon_digest(config: RLConfig) -> str | None:
             "optimization": _optimization_identity(train),
         }
     )
+    return {key: digest}
 
 
 def _runtime_identity(config: RLConfig, assets: tuple[_Asset, ...]) -> dict:

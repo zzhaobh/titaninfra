@@ -167,3 +167,85 @@ def test_mixed_scheduler_and_checkpoint_continue_at_the_scaled_rates(monkeypatch
     update(restored, restored_engine, restored_scheduler)
     for left, right in zip(model.parameters(), restored.parameters(), strict=True):
         torch.testing.assert_close(left, right, rtol=0, atol=0)
+
+
+def test_cold_muon_checkpoint_matches_pytorch_without_a_dummy_update(monkeypatch):
+    from torch.distributed.checkpoint.state_dict import StateDictOptions, get_optimizer_state_dict
+
+    reference = _model()
+    model = deepcopy(reference)
+    model.experts = nn.Module()
+    model.experts.w1 = nn.Parameter(torch.randn(2, 8, 4))
+    reference.experts = deepcopy(model.experts)
+    pattern = {_CORE: 0.5}
+    engine = _optimizer(model, pattern)
+    ref_muon = _optimizer(reference, pattern).optimizers[0]
+
+    # Mixed grouping normally excludes frozen parameters. Exercise Muon's own guards too.
+    active, other = model.layers["5"].weight, model.layers["6"].weight
+    frozen = nn.Parameter(torch.zeros_like(active), requires_grad=False)
+    probe = Muon([active, other, frozen])
+    other.grad = torch.ones_like(other)
+    probe._prepare_checkpoint_state()
+    assert not probe.state and torch.equal(other.grad, torch.ones_like(other))
+    other.grad = None
+    probe._prepare_checkpoint_state()
+    assert set(probe.state) == {active, other}
+    del probe.state[other]
+    probe.state[active]["step"] = 7
+    probe._prepare_checkpoint_state()
+    assert set(probe.state) == {active} and probe.state[active]["step"] == 7
+
+    monkeypatch.setattr(Muon, "_compute_ns_update", lambda self, p, *args: torch.zeros_like(p))
+    expected = get_optimizer_state_dict(
+        reference, ref_muon, options=StateDictOptions(flatten_optimizer_state_dict=True)
+    )
+    monkeypatch.setattr(Muon, "step", lambda *a, **kw: pytest.fail("dummy Muon update while materializing DCP"))
+    actual = engine.state_dict()
+    torch.testing.assert_close({key: actual[key] for key in expected}, expected, rtol=0, atol=0)
+    assert "state.experts.w1.momentum_buffer" in expected
+    assert sum(key.endswith(".momentum_buffer") for key in actual) == len(ref_muon.state)
+    assert all(param.grad is None for param in model.parameters())
+    torch.testing.assert_close(model.state_dict(), reference.state_dict(), rtol=0, atol=0)
+    torch.testing.assert_close(engine.state_dict(), actual, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("from_disk", [False, True])
+def test_mixed_muon_resume_only_runs_ns_on_the_next_real_update(tmp_path, monkeypatch, from_disk):
+    import torch.distributed.checkpoint as dcp
+
+    import titaninfra.optimizers.muon as kernels
+
+    monkeypatch.setattr(kernels, "_newton_schulz_compiled", kernels._newton_schulz_impl)
+    model = _model()
+    pattern = {_CORE: 0.5}
+    engine = _optimizer(model, pattern)
+
+    def update(net, optim):
+        for index, p in enumerate(net.parameters()):
+            if p.requires_grad:
+                p.grad = torch.full_like(p, (index + 1) / 100)
+        optim.step()
+        optim.zero_grad(set_to_none=True)
+
+    update(model, engine)
+    update(model, engine)
+    restored = deepcopy(model)
+    target = _optimizer(restored, pattern)
+    with monkeypatch.context() as patch:
+        patch.setattr(Muon, "step", lambda *a, **kw: pytest.fail("dummy Muon update during load"))
+        if from_disk:
+            with torch.no_grad():
+                for param in restored.parameters():
+                    param.add_(1)
+            assert not torch.equal(restored.layers["6"].weight, model.layers["6"].weight)
+            dcp.save({"model": model, "optimizer": engine}, checkpoint_id=tmp_path)
+            dcp.load({"model": restored, "optimizer": target}, checkpoint_id=tmp_path)
+            torch.testing.assert_close(restored.state_dict(), model.state_dict(), rtol=0, atol=0)
+        else:
+            target.load_state_dict(deepcopy(engine.state_dict()))
+    torch.testing.assert_close(target.state_dict(), engine.state_dict(), rtol=0, atol=0)
+    update(model, engine)
+    update(restored, target)
+    torch.testing.assert_close(restored.state_dict(), model.state_dict(), rtol=0, atol=0)
+    torch.testing.assert_close(target.state_dict(), engine.state_dict(), rtol=0, atol=0)

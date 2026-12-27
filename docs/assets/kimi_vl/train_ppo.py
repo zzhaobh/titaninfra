@@ -149,7 +149,7 @@ config = RLConfig(
     schedule=SyncConfig(max_consecutive_empty_steps=32),
     stability=StabilityConfig(
         mode="strict_native",
-        max_abs_logprob_diff=0.1,  # Limit the largest token log-probability gap.
+        max_abs_logprob_diff=0.1,  # Used when calling check_drift explicitly.
         max_k3_kl=0.01,
     ),
 )

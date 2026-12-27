@@ -20,7 +20,29 @@ from dataclasses import dataclass
 import numpy as np
 from torchtitan.rl.trainer.training_sample_builder import TrainingSample
 
-__all__ = ["ExpertReplayTrainingSample"]
+__all__ = ["ExpertReplayTrainingSample", "ResponseOriginRange"]
+
+
+@dataclass(frozen=True, slots=True)
+class ResponseOriginRange:
+    """One sampled response's half-open, sample-relative label coordinates."""
+
+    request_id: str
+    start: int
+    stop: int
+    turn_index: int
+    segment_index: int
+    behavior_version: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.request_id, str) or not self.request_id:
+            raise ValueError("response origin request_id must be a nonempty string")
+        for name in ("start", "stop", "turn_index", "segment_index", "behavior_version"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"response origin {name} must be a nonnegative integer")
+        if self.stop <= self.start:
+            raise ValueError("response origin stop must be greater than start")
 
 
 @dataclass(kw_only=True, slots=True)
@@ -36,3 +58,4 @@ class ExpertReplayTrainingSample(TrainingSample):
     routed_experts: np.ndarray | None = None
     response_origin: tuple[str, int] | None = None
     """Opt-in request ID and first sampled label index after the upstream shift."""
+    response_origins: tuple[ResponseOriginRange, ...] = ()

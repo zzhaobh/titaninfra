@@ -64,7 +64,7 @@ assert blocked.isdisjoint(sys.modules)
 
 
 def test_qwen_full_sample_budget(tmp_path):
-    """Check document admission separately from the packed next-token shift."""
+    """A 20-token conversation fits exactly into 19 next-token training positions."""
     import json
     from contextlib import closing
     from pathlib import Path
@@ -96,10 +96,10 @@ def test_qwen_full_sample_budget(tmp_path):
     raw = [RawRow("snapshot", i, x) for i, x in enumerate(rows)]
     gold = [tokenize_sample(x, tok, family="qwen3", sft_mask_mode="manual") for x in rows]
     assert [len(x.input_ids) for x in gold] == [20] * 4
-    for size in (19, 20, 21):
+    for size in (18, 19, 20, 21):
         result = process_window(raw, stream, tok, seq_len=size, epoch=0, start_ordinal=0)
-        assert [len(x.document or []) for x in result] == [0 if size == 19 else 20] * 4
-        assert all(x.reason == ("overlength" if size == 19 else None) for x in result)
+        assert [len(x.document or []) for x in result] == [0 if size == 18 else 20] * 4
+        assert all(x.reason == ("overlength" if size == 18 else None) for x in result)
     for row in rows:
         row["messages"][1]["weight"] = 0.5
     path.write_text("".join(json.dumps(x) + "\n" for x in rows))

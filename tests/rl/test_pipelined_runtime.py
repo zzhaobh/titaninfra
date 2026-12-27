@@ -56,6 +56,7 @@ import threading
 
 import pytest
 
+from tests.rl.test_pipelined_controller import _group
 from tests.rl.test_runtime import (
     _RESUME_STATE_N3,
     _committed_result,
@@ -87,10 +88,6 @@ from titaninfra.rl.scheduling.pipelined import (
     PreparedBatch,
 )
 from titaninfra.rl.types import (
-    Rollout,
-    RolloutGroup,
-    RolloutStatus,
-    RubricOutput,
     Sample,
     WeightVerification,
 )
@@ -155,20 +152,8 @@ class _RewardingRankRunGroupEndpoint:
     async def call_one(self, sample, group_id, group_size, policy_version):
         self.calls.append((sample, group_id, group_size, policy_version))
         self._events.append(f"rollout_worker[{self.rank}].run_group")
-        return RolloutGroup(
-            group_id=group_id,
-            sample_id=sample.sample_id,
-            rollouts=tuple(
-                Rollout(
-                    sample_id=sample.sample_id,
-                    policy_version=policy_version,
-                    status=RolloutStatus.COMPLETED,
-                    turns=(),
-                    reward=RubricOutput(reward=1.0 if index == 0 else 0.0),
-                )
-                for index in range(group_size)
-            ),
-        )
+        rewards = (1.0,) + (0.0,) * (group_size - 1)
+        return _group(sample.sample_id, group_id, rewards, policy_version)
 
     async def call(self, *args, **kwargs):
         raise AssertionError("data-plane run_group must never fan out with .call()")
@@ -244,6 +229,47 @@ def test_partial_colocation_sleeps_every_replica_and_resumes_on_published_policy
             ]
             assert [event for event in seams.events if event in phases] == phases
             assert replica.probe.calls == [((1,), {})]
+    finally:
+        runtime.close()
+
+
+@pytest.mark.parametrize(
+    ("logging", "custom", "expected"),
+    [
+        ({}, False, False),
+        ({"diagnostics": {"resources": {"enabled": True}}}, False, True),
+        ({"enabled": False, "diagnostics": {"resources": {"enabled": True}}}, False, False),
+        ({"diagnostics": {"resources": {"enabled": True}}}, True, None),
+    ],
+)
+def test_async_lag_monitor_follows_resources_and_preserves_custom_factories(monkeypatch, logging, custom, expected):
+    from titaninfra.rl.runtime import monarch
+
+    config = _make_config().model_copy(
+        update={
+            "schedule": AsyncConfig(),
+            "algorithm": {"off_policy_correction": "ppo_clip"},
+            "train": {"logging": logging},
+        }
+    )
+    captured = {}
+
+    def capture(*args, **kwargs):
+        captured.update(kwargs)
+        return _FakeController([], result=_committed_result(1))
+
+    seams = _make_seams(config)
+    if custom:
+        seams.kwargs["controller_factory"] = capture
+    else:
+        _drop_factory(seams)
+        monkeypatch.setattr(monarch, "AsyncController", capture)
+    runtime = _make_runtime(config, seams)
+    try:
+        if custom:
+            assert "monitor_event_loop_lag" not in captured
+        else:
+            assert captured["monitor_event_loop_lag"] is expected
     finally:
         runtime.close()
 

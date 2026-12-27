@@ -1,8 +1,8 @@
-"""Minimal async JSON-over-HTTP transport built on the stdlib ``urllib``.
+"""Minimal async JSON-over-HTTP transport built on the stdlib ``http.client``.
 
 The transport interface is a single ``request`` coroutine so tests can inject
 a fake and production code can swap the implementation without touching the
-clients. Blocking socket work runs in ``asyncio.to_thread``.
+clients. Blocking socket work runs off the event loop.
 """
 
 from __future__ import annotations
@@ -16,6 +16,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -47,13 +49,32 @@ class Transport(Protocol):
 
 
 class UrllibTransport:
-    """Default ``Transport``; one instance per client is sufficient."""
+    """Use the event loop's executor unless a replica supplies a generation budget."""
 
-    def __init__(self, base_url: str, timeout_seconds: float | None):
+    def __init__(self, base_url: str, timeout_seconds: float | None, *, max_workers: int | None = None):
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout_seconds
         self._active_sockets: dict[object, http.client.HTTPConnection] = {}
+        self._response_sockets: dict[object, socket.socket] = {}
         self._socket_lock = threading.Lock()
+        self._executor = (
+            ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="vllm-generate")
+            if max_workers is not None
+            else None
+        )
+        self._closed = False
+
+    def close(self) -> None:
+        """Stop queued submissions and interrupt pending reads without joining on the event loop."""
+        with self._socket_lock:
+            if self._closed:
+                return
+            self._closed = True
+            active = tuple(self._active_sockets)
+        if self._executor is not None:
+            self._executor.shutdown(wait=False, cancel_futures=True)
+        for token in active:
+            self.close_request(token)
 
     async def request(
         self,
@@ -63,21 +84,25 @@ class UrllibTransport:
         json_body: Mapping[str, Any] | None = None,
         query: Mapping[str, str] | None = None,
     ) -> HttpResponse:
-        token = object()
-        task = asyncio.create_task(asyncio.to_thread(self._request, method, path, json_body, query, token))
+        token = threading.Event()
+        task = asyncio.get_running_loop().run_in_executor(
+            self._executor, copy_context().run, self._request, method, path, json_body, query, token
+        )
         try:
             return await task
         except asyncio.CancelledError:
+            token.set()
             self.close_request(token)
             raise
 
     def close_request(self, token: object) -> None:
         with self._socket_lock:
             active = self._active_sockets.get(token)
+            response_socket = self._response_sockets.get(token)
         if active is None:
             return
         try:
-            sock = active.sock
+            sock = response_socket if response_socket is not None else active.sock
             if sock is not None:
                 sock.shutdown(socket.SHUT_RDWR)
         except (OSError, http.client.HTTPException):
@@ -94,7 +119,7 @@ class UrllibTransport:
         path: str,
         json_body: Mapping[str, Any] | None,
         query: Mapping[str, str] | None,
-        token: object,
+        token: threading.Event,
     ) -> HttpResponse:
         url = f"{self._base_url}{path}"
         if query:
@@ -108,12 +133,27 @@ class UrllibTransport:
         request_host = urllib.parse.urlsplit(url)
         active = connection(request_host.hostname, request_host.port, timeout=self._timeout)
         with self._socket_lock:
+            if self._closed or token.is_set():
+                raise VLLMTransportError("HTTP request closed")
             self._active_sockets[token] = active
         try:
             target = urllib.parse.urlunsplit(("", "", request_host.path or "/", request_host.query, ""))
+            # Closing a socket while connect() is blocked cannot reach the
+            # future socket. Recheck before POST and never implicitly reconnect.
+            active.auto_open = 0
+            active.connect()
+            with self._socket_lock:
+                if self._closed or token.is_set():
+                    raise VLLMTransportError("HTTP request closed")
             active.request(method, target, body=data, headers=headers)
-            response = active.getresponse()
-            return HttpResponse(status=response.status, headers=dict(response.headers), body=response.read())
+            # getresponse() can clear active.sock for Connection: close while the
+            # response still owns the socket and can block on its body.
+            with self._socket_lock:
+                response_socket = active.sock
+                if response_socket is not None:
+                    self._response_sockets[token] = response_socket
+            with active.getresponse() as response:
+                return HttpResponse(status=response.status, headers=dict(response.headers), body=response.read())
         except urllib.error.HTTPError as exc:
             # A completed HTTP error response is not a transport failure; the
             # clients turn it into a VLLMHTTPError with the parsed payload.
@@ -127,6 +167,7 @@ class UrllibTransport:
         finally:
             with self._socket_lock:
                 self._active_sockets.pop(token, None)
+                self._response_sockets.pop(token, None)
             active.close()
 
 

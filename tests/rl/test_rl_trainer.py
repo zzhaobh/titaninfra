@@ -1389,6 +1389,7 @@ def test_zero_variance_streak_warns_without_faking_optimizer_updates(tmp_path, c
     rewarded_empty = dataclasses.replace(
         _empty_step(0),
         rewards={"g1-0": (1.0, 1.0), "g1-1": (1.0, 1.0)},
+        rollout_metrics=_summarize_with_truncation(0, (1.0,) * 4),
     )
     runtime = _FakeRuntime([rewarded_empty, rewarded_empty, _committed(1), _committed(2)])
 
@@ -1422,9 +1423,8 @@ def test_rollout_test_high_accuracy_warns_and_stops_before_training(tmp_path, ca
         tmp_path,
         rollout_test=RolloutTestConfig(sample_count=2, max_accuracy=0.99),
     )
-    saturated = dataclasses.replace(
-        _empty_step(0),
-        rewards={"g-test-0": (1.0, 1.0), "g-test-1": (1.0, 1.0)},
+    saturated = _preflight_step(
+        {"g-test-0": (1.0, 1.0), "g-test-1": (1.0, 1.0)}, {}
     )
     runtime = _FakeRuntime([], rollout_test_results=[saturated, saturated])
 
@@ -1448,9 +1448,9 @@ def test_rollout_test_rejects_incomplete_reward_evidence(tmp_path):
         tmp_path,
         rollout_test=RolloutTestConfig(sample_count=2, max_accuracy=0.99),
     )
-    incomplete = dataclasses.replace(
-        _empty_step(0), rewards={"g-test-0": (0.0, 1.0)}
-    )
+    metrics = _summarize_with_truncation(0)
+    metrics["rewards"]["per_group"].pop()
+    incomplete = _preflight_step({"g-test-0": (0.0, 1.0)}, metrics)
     runtime = _FakeRuntime([], rollout_test_results=[incomplete])
 
     with pytest.raises(ValueError, match="2 rewards, expected 4"):
@@ -1468,10 +1468,7 @@ def test_rollout_test_passage_does_not_advance_training_data_cursor(tmp_path):
         tmp_path,
         rollout_test=RolloutTestConfig(sample_count=2, max_accuracy=0.99),
     )
-    mixed = dataclasses.replace(
-        _empty_step(0),
-        rewards={"g-test-0": (0.0, 1.0), "g-test-1": (0.0, 1.0)},
-    )
+    mixed = _preflight_step({"g-test-0": (0.0, 1.0), "g-test-1": (0.0, 1.0)}, {})
     runtime = _FakeRuntime(
         [_committed(1), _committed(2)],
         rollout_test_results=[mixed],
@@ -1490,15 +1487,38 @@ def test_rollout_test_passage_does_not_advance_training_data_cursor(tmp_path):
     assert manifest["initial_data_cursor"] == 0
 
 
+def test_rollout_test_uses_explicit_success_instead_of_shaped_reward(tmp_path):
+    from types import SimpleNamespace
+
+    from titaninfra.rl.trainer import _run_rollout_test_preflight
+
+    config = _make_config(
+        tmp_path,
+        rollout_test=RolloutTestConfig(sample_count=2, max_accuracy=0.99),
+    )
+    shaped = _preflight_step(
+        {"g-test-0": (0.25, 0.25), "g-test-1": (0.25, 0.25)},
+        {"success": {"known": 4, "unknown": 0, "coverage": 1.0, "rate": 0.0}},
+    )
+    runtime = SimpleNamespace(run_rollout_test=lambda _batch: shaped)
+    samples = tuple(
+        Sample(f"preflight-{index}", ({"role": "user", "content": "invoice"},))
+        for index in range(2)
+    )
+    record = _run_rollout_test_preflight(config, runtime, data_cursor=0, fixed_samples=samples)
+
+    assert record["status"] == "passed"
+    assert record["accuracy"] == 0.0
+    assert record["mean_reward"] == 0.25
+    assert record["steps"][0]["success"] == {"known": 4, "unknown": 0, "rate": 0.0}
+
+
 def test_rollout_test_resume_checks_the_next_training_window(tmp_path):
     config = _make_config(
         tmp_path,
         rollout_test=RolloutTestConfig(sample_count=2, max_accuracy=0.99),
     )
-    mixed = dataclasses.replace(
-        _empty_step(1),
-        rewards={"g-test-0": (0.0, 1.0), "g-test-1": (0.0, 1.0)},
-    )
+    mixed = _preflight_step({"g-test-0": (0.0, 1.0), "g-test-1": (0.0, 1.0)}, {})
     initial_state = {
         "policy_version": 1,
         "data_cursor": 2,
@@ -1525,21 +1545,23 @@ def test_rollout_test_resume_checks_the_next_training_window(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def _summarize_with_truncation(truncated_count: int) -> dict:
-    """Real summarize_rollout_groups output for one batch of 4 rollouts.
+def _summarize_with_truncation(truncated_count: int, values=(0.0, 1.0, 0.0, 1.0)) -> dict:
+    """Real summarize_rollout_groups output for a batch of complete groups.
 
     Exactly ``truncated_count`` siblings carry
     ``RolloutStatus.TRUNCATED_MAX_LENGTH`` (the remaining ones COMPLETED), so
     the canned ``rollout_metrics`` is the true summarize output -- counts and
     ratio included -- not a hand-rolled lookalike.
     """
-    total = _GROUP_SIZE * _NUM_PROMPTS
+    total = len(values)
+    assert total % _GROUP_SIZE == 0
     assert 0 <= truncated_count <= total
     groups = []
     remaining = truncated_count
     for group_index in range(total // _GROUP_SIZE):
         rollouts = []
-        for _ in range(_GROUP_SIZE):
+        for sibling in range(_GROUP_SIZE):
+            value = values[group_index * _GROUP_SIZE + sibling]
             status = (
                 RolloutStatus.TRUNCATED_MAX_LENGTH
                 if remaining > 0
@@ -1552,7 +1574,7 @@ def _summarize_with_truncation(truncated_count: int) -> dict:
                     policy_version=0,
                     status=status,
                     turns=(),
-                    reward=RubricOutput(reward=1.0),
+                    reward=RubricOutput(reward=value, success=value == 1),
                 )
             )
         groups.append(
@@ -1569,6 +1591,9 @@ def _preflight_step(
     rewards: Mapping[str, tuple[float, ...]], rollout_metrics: dict | None
 ) -> StepResult:
     """A canned preflight result carrying the reward and metrics evidence."""
+    if rollout_metrics is not None and "truncated" not in rollout_metrics:
+        values = [value for group in rewards.values() for value in group]
+        rollout_metrics = {**_summarize_with_truncation(0, values), **rollout_metrics}
     return dataclasses.replace(
         _empty_step(0),
         rewards=dict(rewards),
@@ -1596,7 +1621,9 @@ def test_rollout_test_high_truncation_rate_warns_and_stops_before_training(
 ):
     config = _truncation_config(tmp_path)
     # 3 of 4 frozen rollouts hit the length budget: 0.75 >= 0.5.
-    truncated = _preflight_step(_MIXED_REWARDS, _summarize_with_truncation(3))
+    truncated = _preflight_step(
+        {"g-test-0": (1.0, 1.0), "g-test-1": (1.0, 0.0)}, _summarize_with_truncation(3, (1.0, 1.0, 1.0, 0.0))
+    )
     runtime = _FakeRuntime([], rollout_test_results=[truncated])
 
     with caplog.at_level("WARNING"), pytest.raises(
@@ -1611,7 +1638,8 @@ def test_rollout_test_high_truncation_rate_warns_and_stops_before_training(
     manifest = json.loads((_only_run_dir(tmp_path) / "manifest.json").read_text())
     record = manifest["rollout_test"]
     assert record["status"] == "rejected"
-    assert record["accuracy"] == 0.5
+    assert record["accuracy"] == record["mean_reward"] == 0.0
+    assert record["eligible_rollouts"] == 1
     assert record["max_accuracy"] == 0.99
     assert record["truncation_rate"] == 0.75
     assert record["max_truncation_rate"] == 0.5
@@ -1653,7 +1681,8 @@ def test_rollout_test_truncation_rate_aggregates_counts_across_batches(tmp_path)
     manifest = json.loads(Path(result.manifest_path).read_text())
     record = manifest["rollout_test"]
     assert record["status"] == "passed"
-    assert record["accuracy"] == 0.5
+    assert record["accuracy"] == record["mean_reward"] == 3 / 5
+    assert record["eligible_rollouts"] == 5
     assert record["truncation_rate"] == 0.375
     assert record["max_truncation_rate"] == 0.5
     batch_evidence = [step["truncated"] for step in record["steps"]]
@@ -1682,7 +1711,7 @@ def test_rollout_test_truncation_below_threshold_passes(tmp_path):
     manifest = json.loads(Path(result.manifest_path).read_text())
     record = manifest["rollout_test"]
     assert record["status"] == "passed"
-    assert record["accuracy"] == 0.5
+    assert record["accuracy"] == record["mean_reward"] == 2 / 3
     assert record["truncation_rate"] == 0.25
     assert record["max_truncation_rate"] == 0.5
 
@@ -1695,13 +1724,13 @@ def test_rollout_test_missing_rollout_metrics_fails_loud(tmp_path):
         [], rollout_test_results=[_preflight_step(_MIXED_REWARDS, None)]
     )
 
-    with pytest.raises(ValueError, match="without rollout_metrics"):
+    with pytest.raises(ValueError, match="lacks rollout_metrics"):
         _run_trainer(config, runtime)
 
     assert runtime.received_sample_batches == []
     manifest = json.loads((_only_run_dir(tmp_path) / "manifest.json").read_text())
     assert manifest["rollout_test"]["status"] == "failed"
-    assert "without rollout_metrics" in manifest["rollout_test"]["error"]
+    assert "lacks rollout_metrics" in manifest["rollout_test"]["error"]
     assert manifest["rollout_test"]["max_truncation_rate"] == 0.5
     assert manifest["step_results"] == []
 
@@ -1764,7 +1793,7 @@ def test_rollout_test_accuracy_and_truncation_reject_with_one_record(tmp_path, c
     config = _truncation_config(tmp_path)
     saturated_and_truncated = _preflight_step(
         {"g-test-0": (1.0, 1.0), "g-test-1": (1.0, 1.0)},
-        _summarize_with_truncation(4),
+        _summarize_with_truncation(2, (1.0,) * 4),
     )
     runtime = _FakeRuntime([], rollout_test_results=[saturated_and_truncated])
 
@@ -1783,7 +1812,7 @@ def test_rollout_test_accuracy_and_truncation_reject_with_one_record(tmp_path, c
     record = manifest["rollout_test"]
     assert record["status"] == "rejected"
     assert record["accuracy"] == 1.0
-    assert record["truncation_rate"] == 1.0
+    assert record["truncation_rate"] == 0.5
     assert record["max_truncation_rate"] == 0.5
     assert manifest["step_results"] == []
 
@@ -1986,6 +2015,20 @@ def _eval_batch_ids(runtime):
         [sample.sample_id for sample in batch]
         for batch in runtime.rollout_test_batches
     ]
+
+
+def test_evaluation_uses_frozen_batch_admissions_once(tmp_path):
+    from titaninfra.rl.trainer import _FixedEvaluator
+
+    config = _make_config(tmp_path, evaluation=_evaluation(sample_count=4))
+    admitted = dataclasses.replace(_empty_step(), accepted=2, excluded=2)
+    runtime = _FakeRuntime([], rollout_test_results=[admitted, _empty_step()])
+    samples = tuple(Sample(f"s{i}", ({"role": "user", "content": "x"},)) for i in range(4))
+    evaluator = _FixedEvaluator(config, runtime, samples)
+    evaluator.run(0)
+    summary = evaluator.records[0]["summary"]
+    assert summary["num_rollouts"] == 8
+    assert summary["signals"]["accepted_trajectories"] == 2
 
 
 def test_evaluation_before_v1_v2_fixed_samples_and_totals_unpolluted(tmp_path):
@@ -2388,9 +2431,8 @@ def test_rollout_test_preflight_and_evaluation_coexist_with_independent_iterator
         rollout_test=RolloutTestConfig(sample_count=2, max_accuracy=0.99),
         evaluation=_evaluation(sample_count=2, interval=1, before_training=True),
     )
-    preflight_window = dataclasses.replace(
-        _empty_step(0),
-        rewards={"g-test-0": (0.0, 1.0), "g-test-1": (0.0, 1.0)},
+    preflight_window = _preflight_step(
+        {"g-test-0": (0.0, 1.0), "g-test-1": (0.0, 1.0)}, {}
     )
     runtime = _FakeRuntime(
         [_committed(1), _committed(2)],
@@ -3181,6 +3223,7 @@ def test_pipeline_zero_variance_warning_fires_at_the_threshold(tmp_path, caplog)
     zero_variance = dataclasses.replace(
         _empty_step(0),
         rewards={"g1-0": (1.0, 1.0), "g1-1": (0.5, 0.5)},
+        rollout_metrics=_summarize_with_truncation(0, (1.0, 1.0, 0.5, 0.5)),
     )
     runtime = _FakePipelineRuntime([zero_variance, zero_variance, _committed(1)])
 
@@ -3989,8 +4032,60 @@ def test_global_evaluation_is_one_ordered_frozen_snapshot(tmp_path, seed):
     assert runtime.rollout_test_batches == [snapshot]
     assert evaluator.records[0]["sample_ids"] == [sample.sample_id for sample in snapshot]
     assert evaluator.records[0]["expected_rewards"] == 14
+    assert "validation_slots" not in evaluator.records[0]
     if seed is not None:
         assert len(set(runtime.ids.values())) == 14
+
+
+def test_seeded_replay_evaluation_keeps_compact_single_turn_evidence(tmp_path):
+    from types import SimpleNamespace
+
+    from titaninfra.rl.trainer import _evaluation_snapshot, _FixedEvaluator
+
+    config = _make_config(tmp_path, evaluation=_evaluation(seed=7, sample_count=2))
+
+    class Runtime(_FakeRuntime):
+        def run_rollout_test(self, samples, *, include_groups, request_seed):
+            assert request_seed == self.seed
+            return super().run_rollout_test(samples, include_groups=include_groups)
+
+    runtime = Runtime([], rollout_test_results=[_empty_step(0), _empty_step(1)])
+    runtime.ids, runtime.seed = {}, 7
+    settings = SimpleNamespace(
+        evaluation=config.evaluation,
+        algorithm=SimpleNamespace(
+            group_size=_GROUP_SIZE,
+            num_prompts_per_step=_NUM_PROMPTS,
+            expert_replay=SimpleNamespace(record_artifacts=True),
+        ),
+    )
+    evaluator = _FixedEvaluator(settings, runtime, _evaluation_snapshot(config))
+    evaluator.run(0)
+    evaluator.run(1)
+    for record in evaluator.records:
+        slots = record["validation_slots"]
+        assert len(slots) == 4
+        assert [slot["request_id"] for slot in slots] == list(runtime.ids.values())
+        assert all(slot["completion_version"] == record["policy_version"] for slot in slots)
+        assert all(slot["generated_tokens"] == 3 and slot["finish_reason"] == "stop" for slot in slots)
+        assert "response " not in json.dumps(slots)
+    assert evaluator.records[1]["comparison"]["identical_token_sequences"]["count"] == 0
+    assert all(
+        set(item)
+        == {
+            "sample_id",
+            "rollout_id",
+            "request_id",
+            "turn_index",
+            "status",
+            "finish_reason",
+            "reward",
+            "success",
+            "reward_breakdown",
+            "completion_token_ids",
+        }
+        for item in evaluator._baseline
+    )
 
 
 @pytest.mark.parametrize("fault", ["version", "completion", "infra", "timeout", "pending"])
@@ -4027,3 +4122,73 @@ def test_global_evaluation_rejects_partial_or_stale_slots(tmp_path, fault):
     with pytest.raises((ValueError, RuntimeError), match="global evaluation"):
         evaluator.run(2)
     assert evaluator.failed and not evaluator.evaluated_versions
+
+
+@pytest.mark.parametrize("threshold", [None, 0.5])
+def test_rollout_test_all_truncated_keeps_evidence_without_an_accuracy(tmp_path, threshold):
+    config = _truncation_config(tmp_path, max_truncation_rate=threshold)
+    runtime = _FakeRuntime([], rollout_test_results=[_preflight_step(_MIXED_REWARDS, _summarize_with_truncation(4))])
+    with pytest.raises(RuntimeError, match="unavailable"):
+        _run_trainer(config, runtime)
+    record = json.loads((_only_run_dir(tmp_path) / "manifest.json").read_text())["rollout_test"]
+    assert record["accuracy"] is record["mean_reward"] is None
+    assert record["eligible_rollouts"] == 0
+    assert record["num_rollouts"] == record["truncated_count"] == 4
+    assert record["steps"][0]["rewards"] == {key: list(values) for key, values in _MIXED_REWARDS.items()}
+    assert record["truncation_rate"] == 1.0 and not runtime.received_sample_batches
+
+
+def test_rollout_test_skips_an_empty_batch_even_without_a_truncation_gate(tmp_path):
+    config = _truncation_config(tmp_path, sample_count=4, max_truncation_rate=None)
+    empty = _preflight_step({}, _summarize_with_truncation(4))
+    mixed = _preflight_step(_MIXED_REWARDS, _summarize_with_truncation(1))
+    runtime = _FakeRuntime([_committed(1), _committed(2)], rollout_test_results=[empty, mixed])
+    result, _ = _run_trainer(config, runtime)
+    record = json.loads(Path(result.manifest_path).read_text())["rollout_test"]
+    assert record["accuracy"] == record["mean_reward"] == 2 / 3
+    assert record["eligible_rollouts"] == 3
+    assert record["steps"][0]["success"]["rate"] is None
+    assert record["truncation_rate"] == 5 / 8
+
+
+def test_evaluation_excludes_an_entire_partial_trajectory_and_keeps_empty_comparison(tmp_path):
+    from titaninfra.rl.trainer import _evaluation_snapshot, _FixedEvaluator
+
+    config = _make_config(tmp_path, evaluation=_evaluation(sample_count=2))
+
+    class Runtime(_FakeRuntime):
+        def _build_groups(self, samples, version, prefix):
+            groups = super()._build_groups(samples, version, prefix)
+            output = []
+            for group in groups:
+                slots = []
+                for index, rollout in enumerate(group.rollouts):
+                    last = rollout.turns[0]
+                    early = dataclasses.replace(last, completion=dataclasses.replace(last.completion, finish_reason="length"))
+                    slots.append(dataclasses.replace(rollout, turns=(early, last)) if index or version else rollout)
+                output.append(dataclasses.replace(group, rollouts=tuple(slots)))
+            return tuple(output)
+
+    runtime = Runtime([], rollout_test_results=[_empty_step(0), _empty_step(1)],
+                      reward_pattern=lambda sample, version, index: float(index))
+    evaluator = _FixedEvaluator(config, runtime, _evaluation_snapshot(config))
+    evaluator.run(0)
+    evaluator.run(1)
+    before, after = evaluator.records
+    assert before["scored_rewards"] == before["eligible_rollouts"] == 2
+    assert before["mean_reward"] == 0.0 and set(before["rewards"].values()) == {0.0}
+    assert after["scored_rewards"] == after["eligible_rollouts"] == 0
+    assert after["mean_reward"] is None and after["rewards"] == {}
+    assert after["summary"]["truncated"] == {"count": 4, "ratio": 1.0}
+    assert after["comparison"]["num_reward_samples"] == 0
+    assert after["comparison"]["reward_mean"]["mean_delta"] is None
+
+
+def test_empty_step_warning_mean_skips_a_truncated_group_and_preserves_zero():
+    from titaninfra.rl.trainer import _zero_variance_reward_mean
+
+    metrics = _summarize_with_truncation(2, (1.0, 1.0, 0.0, 0.0))
+    result = _preflight_step({"a": (1.0, 1.0), "b": (0.0, 0.0)}, metrics)
+    assert _zero_variance_reward_mean(result, expected_groups=2, expected_slots=4) == 0.0
+    empty = dataclasses.replace(result, rollout_metrics=_summarize_with_truncation(4))
+    assert _zero_variance_reward_mean(empty, expected_groups=2, expected_slots=4) is None

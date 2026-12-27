@@ -234,6 +234,10 @@ python -m titaninfra.data.grain_cli inspect chat-bundle --stats --baseline /data
 1. **全局计划**：Grain 逐流独立打包，再按整行混合，生成有序的更新计划。含 `n` 个 token 的行移位后贡献 `n - 1` 个真实输入。
 2. **运行时 packing**：执行端按相同规则从源记录重建分配到的行。连续文本可用 `HARD_TRUNCATE`，完整对话用 `FULL_SAMPLE`。消息流拒绝 `HARD_TRUNCATE`。
 
+SFT 在打包前检查渲染并分词后的完整对话。Grain 和 `full_preload` 在 `full_sample` 和 `no_pack` 下都接受最多 `seq_len + 1` 个 token，最后一个仅作预测目标。设 `seq_len=4096` 时，4,097 个 token 刚好放下。更长的对话整条丢弃，即便多出的标签不计入损失。
+
+移位后至少要有一个标签参与监督。只要最终回答仍计入损失，就可以屏蔽较早的回复。指定样本配额前，请检查 `overlength` 和 `no_supervision` 等排除计数。请从旧配方删除已停用的 `truncate_at_last_segment`。如果保留的样本集合发生变化，请使用新的数据游标。
+
 ### 混合与调度
 
 所有训练流使用同一种模式。`proportion` 按打包行加权，须显式设置 `steps`，实际 token 占比可能不同。有限配额用 `choose`（记录数）或 `repeat`（遍数倍数），省略 `steps`。Grain 根据实际打包结果、输入预算和尾批策略推导更新步数。默认 `exact` 要求整行恰好命中每步预算，`strict` 拒绝不足预算的尾批。
@@ -279,8 +283,6 @@ Kimi 分词统计开启首尾标记时要求同时提供 BOS 和 EOS。上文的
 [Thinking-2506](https://huggingface.co/moonshotai/Kimi-VL-A3B-Thinking-2506/tree/aa1730989e7558695b44ee493623e03bd325a994) 单轮 Grain 消息显式设置 `family="kimi_vl_thinking_2506"`、`full_sample` 和 `manual`。助手 `thinking`（可选）与 `text` 分块提供。思考内容及 `◁think▷…◁/think▷` 使用 `thinking_scale`，正文与结束标记权重为 1。设为 0 时，思考内容和标记保留在输入中，标签设为 -100，不计入损失分母。纯文本省略 `resolution_policy`。
 
 以下 Thinking-2506 示例单独检查 Grain 数据处理，分数权重不适用于 `full_preload` 训练。单轮 `manual` 模式下，助手消息权重默认 1，乘以显式块权重；思考块与标记缺省取 `thinking_scale`，正文块缺省取 1。`<|im_end|>` 继承消息权重。权重须在 [0,1]，零权重、提示和图片不计入分母。不同权重之间须有稳定的 token 边界。
-
-仅在底层 Grain 的 Kimi-VL 纯文本对话流中，设置 `pack_strategy="full_sample"` 且 `truncate_at_last_segment=False` 时，完整对话编码后最多可有 `seq_len + 1` 个 token。最后一个只作预测目标。例如 `seq_len=4096` 时，4097 个 token 移位后得到 4096 个输入。
 
 使用 `messages` 中的 `user` 和 `assistant` 两条消息，均用 `blocks`。用户的 `text` 块可与二进制 `image` 块（`{"type":"image","source":{"type":"bytes","data":...}}`）交错；JSONL 仅承载纯文本，不能携带多模态行。助手使用一个 `text` 块，可在前面添加一个 `thinking` 块。底层配置示例：
 

@@ -136,7 +136,7 @@ class TestNoDefaultRequiredFields:
     @pytest.mark.parametrize(
         "missing",
         [
-            "local_batch_size", "global_batch_size", "seq_len", "optimizer", "scheduler", "max_grad_norm",
+            "local_batch_size", "seq_len", "optimizer", "scheduler", "max_grad_norm",
             "optimizer.name", "optimizer.lr", "optimizer.beta1", "optimizer.beta2", "optimizer.eps",
             "optimizer.weight_decay", "optimizer.state_dtype", "scheduler.min_lr_ratio", "scheduler.name",
         ],
@@ -151,6 +151,15 @@ class TestNoDefaultRequiredFields:
         del owner[field]
         with pytest.raises(ValidationError):
             TrainConfig(**kwargs)
+
+    def test_unbound_train_batch_defaults_to_automatic_sizing(self):
+        from titaninfra.config import TrainConfig
+
+        fields = make_test_train_config().model_dump(exclude_unset=True)
+        del fields["global_batch_size"]
+        train = TrainConfig(**fields)
+        assert train.global_batch_size == -1
+        assert "global_batch_size" not in train.model_fields_set
 
     def test_train_bare_raises(self):
         """Verify train bare raises."""

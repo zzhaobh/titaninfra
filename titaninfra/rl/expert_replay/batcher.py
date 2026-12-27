@@ -36,7 +36,7 @@ from torchtitan.tools.utils import round_up
 from titaninfra.config import ExpertReplayConfig
 from titaninfra.rl.diagnostics.response_origin import PackedResponseSpan
 from titaninfra.rl.expert_replay.container import RoutedExpertsReplayInput
-from titaninfra.rl.expert_replay.sample import ExpertReplayTrainingSample
+from titaninfra.rl.expert_replay.sample import ExpertReplayTrainingSample, ResponseOriginRange
 
 __all__ = ["ExpertReplayBatcher"]
 
@@ -120,6 +120,16 @@ class ExpertReplayBatcher(Batcher):
                     f"{array.shape[0]} routed expert rows for {rows} real tokens "
                     "(token_ids[:-1]): routing must align one row per input position"
                 )
+            if array.dtype.name not in ("uint8", "uint16"):
+                raise ValueError(
+                    f"training sample {index} ({sample.rollout_id.to_string()}) has routed "
+                    f"expert dtype {array.dtype!r}, expected uint8 or uint16"
+                )
+            if array.size and int(array.max()) >= spec.num_experts:
+                raise ValueError(
+                    f"training sample {index} ({sample.rollout_id.to_string()}) has routed "
+                    f"expert ID {int(array.max())} outside [0, {spec.num_experts})"
+                )
             routed.append(array)
 
         num_tokens = microbatch.input.numel()
@@ -129,7 +139,7 @@ class ExpertReplayBatcher(Batcher):
 
         # The wire contract pins uint8 for at most 256 experts and uint16
         # beyond, so the widest artifact dtype selects the packing dtype.
-        pack_dtype = torch.int32 if any(a.dtype == np.uint16 for a in routed) else torch.int16
+        pack_dtype = torch.int32 if any(a.dtype.name == "uint16" for a in routed) else torch.int16
         packed = torch.full(
             (num_tokens, num_route_layers, spec.top_k),
             -1,
@@ -138,13 +148,47 @@ class ExpertReplayBatcher(Batcher):
         offset = 0
         spans = []
         for sample, array, rows, padded in zip(training_samples, routed, real_rows, padded_rows, strict=True):
-            packed[offset : offset + rows] = torch.tensor(array, dtype=pack_dtype)
-            origin = getattr(sample, "response_origin", None)
-            if origin is not None:
-                request_id, first_label = origin
-                if not 0 <= first_label < rows or not request_id:
-                    raise ValueError("R3 response origin does not identify a packed label interval")
-                spans.append(PackedResponseSpan(offset + first_label, offset + rows, request_id))
+            native_dtype = np.uint16 if array.dtype.name == "uint16" else np.uint8
+            packed[offset : offset + rows] = torch.tensor(array.astype(native_dtype, copy=False), dtype=pack_dtype)
+            origins = getattr(sample, "response_origins", ())
+            if origins:
+                previous_stop = 0
+                for origin in origins:
+                    if not isinstance(origin, ResponseOriginRange) or not (
+                        previous_stop <= origin.start < origin.stop <= rows
+                    ):
+                        raise ValueError("R3 response origin does not identify a packed label interval")
+                    spans.append(
+                        PackedResponseSpan(
+                            offset + origin.start,
+                            offset + origin.stop,
+                            origin.request_id,
+                            turn_index=origin.turn_index,
+                            segment_index=origin.segment_index,
+                            behavior_version=origin.behavior_version,
+                        )
+                    )
+                    previous_stop = origin.stop
+            else:
+                # Keep compatibility with older callers that attach the first
+                # label offset only. New training documents use response_origins.
+                origin = getattr(sample, "response_origin", None)
+                if origin is not None:
+                    request_id, first_label = origin
+                    if not 0 <= first_label < rows or not request_id:
+                        raise ValueError("R3 response origin does not identify a packed label interval")
+                    version = getattr(sample, "max_policy_version", None)
+                    min_version = getattr(sample, "min_policy_version", None)
+                    spans.append(
+                        PackedResponseSpan(
+                            offset + first_label,
+                            offset + rows,
+                            request_id,
+                            turn_index=getattr(sample.rollout_id, "turn_id", None),
+                            segment_index=0,
+                            behavior_version=version if version == min_version else None,
+                        )
+                    )
             offset += padded
 
         model_kwargs = dict(microbatch.model_kwargs)

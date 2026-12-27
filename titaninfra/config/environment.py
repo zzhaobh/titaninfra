@@ -3,16 +3,24 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import ConfigDict, Field, field_validator, model_validator
+import msgspec
+from pydantic import ConfigDict, Field, WithJsonSchema, field_serializer, field_validator, model_validator
 
 from titaninfra.config._base import ConfigModel
 from titaninfra.config._callable import _TRUSTED_IMPORT_PATH, RolloutReference
+from titaninfra.config._history import history_policy_schema, parse_history_policy
 from titaninfra.config.agent import BaseCompactionConfig, CompactionConfig, PartialRolloutConfig
 from titaninfra.config.gym import normalize_trusted_path
 from titaninfra.config.message_mask import MessageMaskConfig
 from titaninfra.config.repetition import RepetitionDetectionConfig
+from titaninfra.data.schema import HistoryPolicy
+
+_HistoryPolicyConfig = Annotated[
+    HistoryPolicy | None,
+    WithJsonSchema({"anyOf": [history_policy_schema(stream=False), {"type": "null"}]}),
+]
 
 __all__ = ["FunctionEnvConfig", "MessageRolloutConfig"]
 
@@ -106,10 +114,11 @@ class MessageRolloutConfig(ConfigModel):
     actual integers inside the bound are admitted.
     """
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True)
 
     repetition_detection: RepetitionDetectionConfig | None = Field(default=None, exclude_if=lambda value: value is None)
     message_mask: MessageMaskConfig | None = None
+    history_policy: _HistoryPolicyConfig = None
     require_session_score: bool = Field(default=False, strict=True)
     max_turns: int = Field(default=2, strict=True, ge=1, le=8)
     timeout_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
@@ -118,10 +127,21 @@ class MessageRolloutConfig(ConfigModel):
     partial_rollout: PartialRolloutConfig = PartialRolloutConfig()
     turn_ledger: str | None = Field(default=None, min_length=1, pattern=r"\S")
 
+    @field_validator("history_policy", mode="before")
+    @classmethod
+    def _validate_history_policy(cls, value: Any) -> HistoryPolicy | None:
+        return parse_history_policy(value)
+
+    @field_serializer("history_policy", when_used="json-unless-none")
+    def _serialize_history_policy(self, value: HistoryPolicy | None) -> dict[str, Any] | None:
+        return msgspec.to_builtins(value) if value is not None else None
+
     @model_validator(mode="after")
     def _validate_budget(self) -> MessageRolloutConfig:
         if self.message_mask and (self.turn_ledger or self.compaction):
             raise ValueError("message_mask requires a complete episode with turn_ledger=None and compaction=None")
         if self.compaction is not None:
-            self.compaction.check_budget(self.max_turns, self.max_context_tokens)
+            self.compaction.check_budget(
+                self.max_turns, self.max_context_tokens, has_history_policy=self.history_policy is not None,
+            )
         return self

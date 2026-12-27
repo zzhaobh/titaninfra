@@ -7,8 +7,8 @@ import pytest
 import torch
 from torch import nn
 
-from titaninfra.monitoring import inkling_routes
-from titaninfra.monitoring.inkling_routes import capture_inkling_routes, summarize_inkling_routes
+from titaninfra.models.inkling2_loop import routes as inkling_routes
+from titaninfra.models.inkling2_loop.routes import capture_inkling_routes, summarize_inkling_routes
 
 
 class _Router(nn.Module):
@@ -131,6 +131,11 @@ def test_rank_aggregation_reduces_counts_before_metrics_and_rejects_duplicate_in
     assert row["valid_tokens"] == 10
     assert row["expert_assignments"] == [10, 9, 1, 0]
     assert row["topk_set_drift"] == 1 / 20
+    monkeypatch.setattr(inkling_routes.dist, "all_reduce", lambda *a, **kw: pytest.fail("reduced invalid evidence"))
     remote_id = baseline.input_id
     with pytest.raises(ValueError, match="duplicate nonempty"):
+        summarize_inkling_routes(candidate, baseline, group=object())
+
+    baseline.complete = False
+    with pytest.raises(ValueError, match="invalid local evidence.*completed captures"):
         summarize_inkling_routes(candidate, baseline, group=object())

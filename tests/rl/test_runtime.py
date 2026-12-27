@@ -1006,8 +1006,106 @@ def test_runtime_forwards_expert_replay_spec_to_generator_factory():
     _, _, args, _ = seams.generator_mesh.spawns[0]
     factory = args[0]
     assert factory.expert_replay is config.algorithm.expert_replay
+    assert factory.kernel_binding is None
 
     runtime.close()
+
+
+@pytest.mark.parametrize("fused", [False, True])
+def test_qwen3_generator_rechecks_recipe_after_spawn(monkeypatch, fused):
+    from tests.rl.test_qwen3_chat_renderer import _chat_config
+    from titaninfra.config import FusedSwiGLU, KernelConfig
+    from titaninfra.rl.runtime import monarch
+
+    config = _chat_config()
+    if fused:
+        config.model.kernels = KernelConfig(overrides=(FusedSwiGLU(),))
+    renderer = SimpleNamespace(stop_token_ids=config.generator.stop_token_ids, detokenize=str, parse_completion=str)
+    monkeypatch.setattr(monarch, "_qwen3_chat_renderer", lambda _: renderer)
+    seams = _make_seams(config, device_ids=("1", "2"))
+    runtime = _make_runtime(config, seams)
+    try:
+        _, _, args, _ = seams.generator_mesh.spawns[0]
+        factory = pickle.loads(pickle.dumps(args[0]))
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", factory.device_id)
+        monkeypatch.setattr(monarch, "_cuda_device_count", lambda: 1)
+        service, _ = factory.build()
+        payload = service._generate_client._build_payload("request", [1], 4)
+        assert payload["sampling_params"]["temperature"] == config.generator.temperature
+        assert (service._kernel_binding is not None) == fused
+
+        assert factory.qwen3_request.replica is not factory.vllm_config
+        with pytest.raises(ValueError, match="Qwen3"):
+            dataclasses.replace(factory, qwen3_request=None).build()
+        command = factory.server_command
+        for change in (
+            {"temperature": 0.75},
+            {"temperature": True},  # True == 1.0
+            {"base_url": "http://127.0.0.1:18093"},
+            {"stop_token_ids": ()},
+        ):
+            with pytest.raises(ValueError):
+                dataclasses.replace(factory, vllm_config=factory.vllm_config.model_copy(update=change)).build()
+        with pytest.raises(ValueError):
+            dataclasses.replace(factory, server_port=factory.server_port + 1).build()
+        with pytest.raises(ValueError):
+            dataclasses.replace(
+                factory, server_command=tuple("raw_logprobs" if x == "processed_logprobs" else x for x in command)
+            ).build()
+        if fused:
+            with pytest.raises(ValueError):
+                dataclasses.replace(factory, server_command=command[:-2], kernel_binding=None).build()
+    finally:
+        runtime.close()
+
+
+def test_runtime_delivers_the_requested_worker_and_verifier_together(monkeypatch):
+    from titaninfra.config import FusedSwiGLU, KernelConfig
+    from titaninfra.rl.backends.vllm.qwen3_swiglu import WORKER_CLS
+    from titaninfra.rl.runtime import actors, monarch
+    from titaninfra.rl.services import generator
+    from titaninfra.rl.services.generator_kernels import GeneratorKernelBinding
+
+    config = _make_config().model_copy(update={"model": make_test_model_config(name="qwen3/0.6B")})
+    config.model.kernels = KernelConfig(overrides=(FusedSwiGLU(),))
+    # Isolate private transport. Public recipe admission and renderer support
+    # remain separate gates and are not exercised by the fake actor mesh.
+    monkeypatch.setattr("titaninfra.config.rl.validate_rl_kernel_overrides", lambda *_: None)
+    monkeypatch.setitem(monarch._MODEL_TEMPLATE_FAMILIES, "qwen3", "qwen3")
+    monkeypatch.setattr(monarch, "_resolve_renderer_family", lambda _: "qwen3")
+    monkeypatch.setattr(monarch, "_qwen3_chat_renderer", lambda _: None)
+    monkeypatch.setattr("titaninfra.rl.numerics.verify_qwen3_worker", lambda *_: None)
+    seams = _make_seams(config)
+    runtime = _make_runtime(config, seams)
+    try:
+        _, _, args, _ = seams.generator_mesh.spawns[0]
+        factory = pickle.loads(pickle.dumps(args[0]))
+        assert factory.kernel_binding == GeneratorKernelBinding.from_config(config)
+        assert factory.server_command[-2:] == ("--worker-cls", WORKER_CLS)
+        with pytest.raises(ValueError, match="kernel"):
+            dataclasses.replace(factory, kernel_binding=None)
+        with pytest.raises(ValueError, match="kernel"):
+            dataclasses.replace(factory, server_command=factory.server_command[:-2])
+        with pytest.raises(ValueError, match="kernel"):
+            dataclasses.replace(factory, kernel_binding=object())
+        for option in ("--worker-cls", "--worker_cls"):
+            with pytest.raises(ValueError, match="kernel"):
+                dataclasses.replace(
+                    factory, kernel_binding=None, server_command=(*factory.server_command[:-2], f"{option}={WORKER_CLS}")
+                )
+            with pytest.raises(ValueError, match="kernel"):
+                dataclasses.replace(factory, server_command=(*factory.server_command[:-2], f"{option}=other",
+                                                               *factory.server_command[-2:]))
+        renderer = SimpleNamespace(stop_token_ids=(163586,), detokenize=str, parse_completion=str)
+        monkeypatch.setattr(monarch, "_build_renderer", lambda *args, **kwargs: renderer)
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", factory.device_id)
+        monkeypatch.setattr(monarch, "_cuda_device_count", lambda: 1)
+        monkeypatch.setattr(actors, "VLLMServerProcess", lambda *args, **kwargs: None)
+        monkeypatch.setattr(generator, "GeneratorService", lambda config, **kwargs: kwargs)
+        service, _ = factory.build()
+        assert service["kernel_binding"] is factory.kernel_binding
+    finally:
+        runtime.close()
 
 
 def test_runtime_forwards_the_startup_budget_to_the_generator_readiness_wait():
@@ -2919,6 +3017,7 @@ def test_injected_loop_is_used_and_not_stopped_by_close():
         assert runtime.run_step(("s1", "s2")) is not None
         assert seams.controller.observed_loops == [loop]
         runtime.close()
+        assert runtime.teardown_confirmed is True
         assert loop.is_running()  # caller-owned: close() must not stop it
         runtime.close()  # idempotent
     finally:
@@ -2957,10 +3056,13 @@ def test_close_drains_actors_consumers_first_then_stops_meshes_in_order():
     runtime = _make_runtime(config, seams)
     runtime.run_step(("s1", "s2"))
     baseline = len(seams.events)
+    assert runtime.teardown_confirmed is False
     runtime.close()
+    assert runtime.teardown_confirmed is True
     assert seams.events[baseline:] == _expected_teardown_events()
     # Idempotent: a second close changes nothing.
     runtime.close()
+    assert runtime.teardown_confirmed is True
     assert seams.events[baseline:] == _expected_teardown_events()
     assert seams.rollout_actor.close.calls and seams.trainer_actor.close.calls
     assert seams.generator_actor.close.calls
@@ -2973,6 +3075,7 @@ def test_close_isolates_a_failing_actor_close_and_still_tears_down_everything():
     runtime = _make_runtime(config, seams)
     baseline = len(seams.events)
     runtime.close()  # teardown errors are recorded/logged, not raised
+    assert runtime.teardown_confirmed is False
     assert seams.events[baseline:] == _expected_teardown_events()
     assert seams.rollout_actor.close.calls
     assert seams.trainer_actor.close.calls
@@ -2987,9 +3090,24 @@ def test_close_isolates_a_failing_mesh_stop_and_does_not_raise():
     runtime = _make_runtime(config, seams)
     baseline = len(seams.events)
     runtime.close()
+    assert runtime.teardown_confirmed is False
     actor_events = [e for e in seams.events[baseline:] if not str(e).startswith("stop:")]
     assert actor_events == _expected_teardown_events()[:3]
     assert [m.stop_calls for m in (seams.rollout_mesh, seams.generator_mesh, seams.trainer_mesh)] == [1, 1, 1]
+
+
+def test_close_does_not_confirm_after_controller_failure():
+    config = _make_config()
+    seams = _make_seams(config)
+
+    async def fail_close(budget):
+        raise RuntimeError("controller drain failed")
+
+    seams.controller.aclose = fail_close
+    runtime = _make_runtime(config, seams)
+    runtime.close()
+    assert runtime.teardown_confirmed is False
+    assert seams.trainer_mesh.stop_calls == 1
 
 
 def test_close_before_any_step_is_a_noop_safe_teardown():
@@ -3071,6 +3189,45 @@ def test_close_uses_one_overall_shutdown_budget_and_still_stops_every_mesh():
     # The wedged close tasks were cancelled, not leaked onto the loop.
     assert seams.trainer_actor.close.cancels >= 1
     runtime.close()  # idempotent after a bounded teardown
+    assert runtime.teardown_confirmed is False
+
+
+def test_close_does_not_confirm_when_one_generator_mesh_exceeds_deadline():
+    config = _with_budgets(_make_config(generator_gpus=2), shutdown=0.1)
+    seams = _make_seams(config, device_ids=None)
+    seams.generator_meshes[1].stop = asyncio.Event().wait
+    runtime = _make_runtime(config, seams)
+    runtime.close()
+    runtime.close()
+    assert runtime.teardown_confirmed is False
+    assert seams.trainer_mesh.stop_calls == seams.generator_meshes[0].stop_calls == 1
+
+
+def test_close_does_not_confirm_after_outer_wait_times_out(monkeypatch, caplog):
+    config = _with_budgets(_make_config(), shutdown=0.1)
+    loop, thread = _background_loop()
+    cancelled = threading.Event()
+    try:
+        runtime = _make_runtime(config, _make_seams(config), loop=loop)
+        close_async = runtime._close_async
+
+        async def late_result():
+            confirmed = await close_async()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+            return confirmed
+
+        monkeypatch.setattr(runtime, "_close_async", late_result)
+        monkeypatch.setattr("titaninfra.rl.runtime.monarch._TEARDOWN_GRACE_SECONDS", 0)
+        runtime.close()
+        assert cancelled.wait(timeout=2)
+        assert "close exceeded the shutdown budget" in caplog.text
+        assert runtime.teardown_confirmed is False
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=10)
 
 
 # ---------------------------------------------------------------------------

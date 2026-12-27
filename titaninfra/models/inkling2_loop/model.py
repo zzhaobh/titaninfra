@@ -7,7 +7,7 @@
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Self
+from typing import TYPE_CHECKING, Any, Self
 
 import torch
 import torch_remat as remat
@@ -44,6 +44,9 @@ from .draft_taps import DraftTapFrame, begin_draft_tap_frame
 from .sharding import validate_parallelism
 from .state_dict_adapter import Inkling2StateDictAdapter
 from .vision_encoder import InklingVisionEncoder
+
+if TYPE_CHECKING:
+    from .route_health import InklingRouteHealth
 
 # T = tokens, D = hidden width, B = residual blocks, Q = learned queries,
 # G = message gate rank, V = output vocabulary.
@@ -505,6 +508,16 @@ class Inkling2Mini(MultimodalModel):
     @classmethod
     def _register_optimizer_hooks(cls, optimizers, model_parts, parallelism_context) -> None:
         register_moe_load_balancing_hook(optimizers, model_parts, parallelism_context)
+
+    def build_local_route_health(
+        self, *, parallel_dims: ParallelismContext | None, loop_drift: bool
+    ) -> "InklingRouteHealth":
+        """Bind whole-model hooks only when route diagnostics are enabled."""
+        if any(getattr(parallel_dims, f"{axis}_enabled", False) for axis in ("tp", "cp", "pp")):
+            raise ValueError("Inkling route health requires TP1, CP1 and PP1")
+        from .route_health import InklingRouteHealth
+
+        return InklingRouteHealth(self, loop_drift=loop_drift)
 
     def preprocess_inputs(self, input_dict, *, parallelism_context, **kwargs):
         layout = multimodal_input_sharding()

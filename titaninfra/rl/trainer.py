@@ -33,7 +33,7 @@ Run artifacts (all local, no network):
 * ``run_dir`` — a fresh absolute attempt directory under the shared logging
   root (by default ``config.train.dump_folder/logs/rl``), distinct from ``ckpt_dir``
   (``config.train.ckpt_subdir``), holding:
-* ``resolved_config.json`` — the full ``RLConfig.model_dump()`` plus a
+* ``resolved_config.json`` — the full ``RLConfig.model_dump(mode="json")`` plus a
   ``"sha256"`` key: the hex digest of
   ``hashlib.sha256(json.dumps(model_dump, sort_keys=True).encode("utf-8"))``.
 * ``manifest.json`` — the run manifest the design requires: the resume
@@ -53,24 +53,17 @@ Run artifacts (all local, no network):
 Optional rollout-test preflight: when ``config.rollout_test`` is set, the
 facade rolls ``sample_count`` prompts in controller-compatible batches through
 the runtime's frozen-policy ``run_rollout_test`` (a dedicated dataset iterator —
-the training cursor is never advanced) and computes the mean reward as accuracy. An accuracy at or
+the training cursor is never advanced) and computes accuracy from explicit
+task-success evidence in rollout metrics. Mean reward remains a separate
+diagnostic. Missing success outcomes fail loudly, so shaped reward cannot
+masquerade as task accuracy. An accuracy at or
 above ``max_accuracy`` rejects the dataset: a warning is logged and the run
-stops with ``RuntimeError`` before the first optimizer update. When
-``rollout_test.max_truncation_rate`` is set, every batch must also carry its
-real :func:`~titaninfra.rl.diagnostics.rollouts.summarize_rollout_groups`
-``rollout_metrics`` evidence -- validated loudly per batch (mapping shape,
-``num_rollouts`` closing against the batch, finite count/ratio consistent
-within 1e-12; missing or forged evidence fails loud, never as zero) -- and the
-cross-batch truncation rate (total truncated count over total rollouts, never
-a mean of per-batch ratios) at or above the threshold rejects exactly like the
-accuracy gate; one rejected record may carry both reasons and the run raises
-once. The default ``None`` keeps every truncation requirement off, including
-for fakes that attach no ``rollout_metrics``. The preflight
-record lands in the manifest as ``rollout_test`` — never in ``step_results``
-or the totals. Passed/rejected records include per-batch counts (and real
-truncated count/rate when the gate is armed); other failures
-record their error. Without ``config.rollout_test`` the legacy no-preflight
-behavior is unchanged.
+stops with ``RuntimeError`` before the first optimizer update. Each batch reports
+truncation against all attempted trajectories. Only non-truncated trajectories
+contribute to accuracy or mean reward. A fully truncated window reports both
+as unavailable and cannot pass the preflight. Setting ``max_truncation_rate``
+also rejects a pooled truncation rate at or above the threshold. The manifest
+stores this evidence under ``rollout_test``, outside the training totals.
 
 Fixed evaluation: when ``config.evaluation`` is set, the facade snapshots
 exactly ``sample_count`` samples from the trusted ``evaluation.dataset`` into
@@ -88,8 +81,8 @@ evaluated version, count and reward closure, raw rollout-group identity
 matching the batch). Manifest ``evaluations`` records carry status /
 policy_version / sample_ids, the lightweight
 :func:`~titaninfra.rl.diagnostics.rollouts.summarize_rollout_groups` summary, the mean
-reward and per-sample rewards; the first evaluation keeps its raw records
-in memory as the pairing baseline and every later evaluation adds a
+reward and per-sample rewards. The first evaluation retains only pairing
+fields in memory as the baseline. Every later evaluation adds a
 ``comparison`` from
 :func:`~titaninfra.rl.diagnostics.rollouts.paired_prompt_metrics`
 (``resamples=config.evaluation.bootstrap_samples``) — raw records never
@@ -132,6 +125,7 @@ from titaninfra.config.gym import normalize_trusted_path
 from titaninfra.rl.diagnostics.metrics_projection import step_receipts
 from titaninfra.rl.diagnostics.rollouts import (
     paired_prompt_metrics,
+    pairing_records,
     rollout_json_records,
     summarize_rollout_groups,
 )
@@ -433,7 +427,7 @@ _TRUNCATION_RATIO_TOLERANCE = 1e-12
 
 def _rollout_test_truncation_evidence(
     result: StepResult, *, batch_index: int, expected_slots: int
-) -> tuple[int, float]:
+) -> tuple[Mapping[str, Any], int, float]:
     """Extract and validate one batch's truncated count/ratio evidence.
 
     ``result.rollout_metrics`` must be the real
@@ -449,10 +443,7 @@ def _rollout_test_truncation_evidence(
     metrics = getattr(result, "rollout_metrics", None)
     if metrics is None:
         raise ValueError(
-            f"{where} returned a StepResult without rollout_metrics while "
-            "rollout_test.max_truncation_rate is set; the "
-            "summarize_rollout_groups truncation evidence is required and "
-            "missing evidence can never be treated as zero truncation"
+            f"{where} lacks rollout_metrics; missing evidence cannot be treated as zero truncation"
         )
     if not isinstance(metrics, Mapping):
         raise TypeError(
@@ -509,7 +500,7 @@ def _rollout_test_truncation_evidence(
             f"inconsistent: count={count} of num_rollouts={num_rollouts} "
             f"implies ratio {expected_ratio!r}, got {ratio!r}"
         )
-    return count, ratio
+    return metrics, count, ratio
 
 
 def _run_rollout_test_preflight(
@@ -524,19 +515,15 @@ def _run_rollout_test_preflight(
     Pulls ``config.rollout_test.sample_count`` samples through a dedicated
     dataset iterator at the restored data cursor — never the training iterator,
     so a passed preflight leaves the training window unchanged. Batches match the
-    controller's ``num_prompts_per_step`` contract. The accuracy is the mean
-    over every real reward the frozen rollouts produced; missing rewards,
-    non-finite rewards and failed results are loud contract errors, never
-    silent zeros. An accuracy at or above ``max_accuracy`` means the prompts
+    controller's ``num_prompts_per_step`` contract. Accuracy is the mean of
+    explicit task-success outcomes from each batch's rollout metrics. Missing
+    rewards, unknown success outcomes, non-finite rewards and failed results
+    are loud contract errors, never silent zeros or shaped-reward substitutes.
+    Mean reward remains separate. An accuracy at or above ``max_accuracy`` means the prompts
     cannot move the optimizer: the record is stamped ``rejected`` and a
-    :class:`RuntimeError` stops the run before any optimizer update. When
-    ``max_truncation_rate`` is set, each batch must also carry its real
-    :func:`~titaninfra.rl.diagnostics.rollouts.summarize_rollout_groups`
-    ``rollout_metrics``; the gate compares the cross-batch truncation rate
-    (total truncated count over total rollouts) against the threshold, and a
-    rate at or above it rejects exactly like the accuracy gate. The default
-    ``None`` skips every truncation requirement and keeps the legacy
-    behavior, including fakes that attach no ``rollout_metrics``.
+    :class:`RuntimeError` stops the run before any optimizer update.
+    Pool eligible outcomes across batches. Count truncation against all attempts
+    even when the optional truncation threshold is disabled.
     """
     rollout_test = config.rollout_test
     if rollout_test is None:
@@ -550,6 +537,8 @@ def _run_rollout_test_preflight(
     else:
         iterator = iter(fixed_samples)
     rewards: list[float] = []
+    success_count = 0.0
+    success_known = 0
     step_records: list[dict[str, Any]] = []
     prompts_per_step = config.algorithm.num_prompts_per_step
     expected_rewards = config.algorithm.group_size * prompts_per_step
@@ -587,15 +576,27 @@ def _run_rollout_test_preflight(
                 f"RL rollout test batch {index + 1} violated count closure: "
                 f"{resolved} resolved rollouts, expected {expected_rewards}"
             )
+        rollout_metrics, truncated_count, truncated_ratio = _rollout_test_truncation_evidence(
+            result, batch_index=index, expected_slots=expected_rewards
+        )
+        eligible = rollout_metrics.get("eligible_rollouts")
+        if type(eligible) is not int or eligible != expected_rewards - truncated_count:
+            raise ValueError(f"RL rollout test batch {index + 1} has inconsistent eligible_rollouts")
+        total_truncated += truncated_count
+        total_rollouts += expected_rewards
+        step_records[-1]["rewards"] = {key: list(values) for key, values in result.rewards.items()}
+        step_records[-1]["eligible_rollouts"] = eligible
+        step_records[-1]["truncated"] = {"count": truncated_count, "ratio": truncated_ratio}
+        # StepResult.rewards retains raw scores for audit, including truncated trajectories.
         batch_rewards = [
-            (group_id, value)
-            for group_id, values in result.rewards.items()
-            for value in values
+            (group["group_id"], value)
+            for group in rollout_metrics["rewards"]["per_group"]
+            for value in group["rewards"]
         ]
-        if len(batch_rewards) != expected_rewards:
+        if len(batch_rewards) != eligible:
             raise ValueError(
                 f"RL rollout test batch {index + 1} carried "
-                f"{len(batch_rewards)} rewards, expected {expected_rewards}; "
+                f"{len(batch_rewards)} rewards, expected {eligible}; "
                 "missing rewards cannot be treated as accuracy evidence"
             )
         for group_id, value in batch_rewards:
@@ -609,39 +610,49 @@ def _run_rollout_test_preflight(
                     f"non-finite reward in group {group_id!r}: {value!r}"
                 )
             rewards.append(float(value))
-        if max_truncation_rate is not None:
-            truncated_count, truncated_ratio = _rollout_test_truncation_evidence(
-                result, batch_index=index, expected_slots=expected_rewards
+        success = rollout_metrics.get("success")
+        if not isinstance(success, Mapping):
+            raise ValueError(
+                f"RL rollout test batch {index + 1} lacks success metrics; "
+                "the rubric must provide RubricOutput.success or compatible binary success evidence"
             )
-            total_truncated += truncated_count
-            total_rollouts += expected_rewards
-            step_records[-1]["truncated"] = {
-                "count": truncated_count,
-                "ratio": truncated_ratio,
-            }
-    if not rewards:
-        raise RuntimeError(
-            "RL rollout test resolved no rewards across "
-            f"{rollout_test.sample_count} samples; accuracy is undefined — "
-            "check the rollout/rubric configuration"
+        known = success.get("known")
+        unknown = success.get("unknown")
+        rate = success.get("rate")
+        valid_rate = (
+            type(rate) in (int, float) and math.isfinite(rate) and 0.0 <= rate <= 1.0
+            if eligible else rate is None
         )
-    accuracy = math.fsum(rewards) / len(rewards)
+        if type(known) is not int or known != eligible or type(unknown) is not int or unknown != 0 or not valid_rate:
+            raise ValueError(
+                f"RL rollout test batch {index + 1} has incomplete or invalid task-success evidence: "
+                f"known={known!r}, unknown={unknown!r}, rate={rate!r}, expected={eligible} known outcomes"
+            )
+        if eligible:
+            success_count += float(rate) * known
+            success_known += known
+        step_records[-1]["success"] = {"known": known, "unknown": unknown, "rate": rate}
+    accuracy = success_count / success_known if success_known else None
+    truncation_rate = total_truncated / total_rollouts
     record: dict[str, Any] = {
         "status": "passed",
         "sample_count": rollout_test.sample_count,
+        "num_rollouts": total_rollouts,
+        "eligible_rollouts": success_known,
+        "truncated_count": total_truncated,
+        "truncation_rate": truncation_rate,
+        "max_truncation_rate": max_truncation_rate,
         "max_accuracy": rollout_test.max_accuracy,
         "accuracy": accuracy,
+        "mean_reward": math.fsum(rewards) / len(rewards) if rewards else None,
         "steps": step_records,
     }
-    truncation_rate: float | None = None
-    if max_truncation_rate is not None:
-        truncation_rate = total_truncated / total_rollouts
-        record["truncation_rate"] = truncation_rate
-        record["max_truncation_rate"] = max_truncation_rate
+    if accuracy is None:
+        record["status"] = "rejected"
+        record["error"] = "RL rollout test accuracy unavailable: all trajectories truncated"
+        raise _RolloutTestRejected(record["error"], record)
     accuracy_rejected = accuracy >= rollout_test.max_accuracy
-    truncation_rejected = (
-        truncation_rate is not None and truncation_rate >= max_truncation_rate
-    )
+    truncation_rejected = max_truncation_rate is not None and truncation_rate >= max_truncation_rate
     if accuracy_rejected and truncation_rejected:
         record["status"] = "rejected"
         logger.warning(
@@ -747,16 +758,17 @@ class _FixedEvaluator:
     ``runtime.run_rollout_test(samples, include_groups=True)`` and validates
     the result loudly (COMMITTED at exactly the evaluated version, count and
     group/rollout structure closure, raw rollout groups whose identities
-    match the batch, every present reward finite). Non-scoreable evaluation
-    rollouts — parse/infrastructure failures, legitimate model behavior —
-    carry no reward, exactly like training rollouts: the record reports the
+    match the batch, every present reward finite). Truncations never enter
+    reward statistics. A completed task failure can have a real zero reward.
+    Infrastructure failures carry no reward. The record reports the
     honest ``scored_rewards``/``expected_rewards`` counts, per-group means
     cover the scored subset (``None`` for a zero-scored group), and an
-    all-non-scoreable evaluation fails as no evidence. The first evaluation
-    keeps its raw :func:`rollout_json_records` in memory as the pairing
+    all-non-scoreable eligible set fails as no evidence. Fully truncated
+    evaluations retain the attempted counts with no mean. The first evaluation
+    keeps just the identities, tokens and rewards in memory as the pairing
     baseline; every later evaluation adds a ``comparison`` block from
-    :func:`paired_prompt_metrics` (samples without a scored reward at either
-    endpoint drop out of the pairing, per that function's contract).
+    :func:`paired_prompt_metrics`. Reward deltas require scored replies
+    on both sides. Token identity can include prompts without a score.
     Records land in ``self.records`` for the manifest; raw records never do.
     """
 
@@ -765,7 +777,6 @@ class _FixedEvaluator:
         self._algorithm = config.algorithm
         self._global_evaluation = getattr(getattr(config, "resources", None), "global_rollout_pool", False)
         self._record_artifacts = config.algorithm.expert_replay.record_artifacts
-        self._record_cache = config.generator.inkling2_r3_cache_isolation
         self._runtime = runtime
         self._snapshot = snapshot
         self._baseline: list[dict[str, Any]] | None = None
@@ -818,7 +829,7 @@ class _FixedEvaluator:
             options["request_seed"] = seed
         group_size = self._algorithm.group_size
         expected_slots = group_size * prompts_per_batch
-        scored_rewards = 0
+        accepted = 0
         groups: list[RolloutGroup] = []
         for start in range(0, len(self._snapshot), prompts_per_batch):
             batch = self._snapshot[start : start + prompts_per_batch]
@@ -923,18 +934,17 @@ class _FixedEvaluator:
                         f"RL evaluation at policy version {version} produced "
                         f"a non-finite reward: {value!r}"
                     )
-            scored_rewards += len(reward_values)
+            accepted += result.accepted
             groups.extend(batch_groups)
-        if scored_rewards == 0:
+        summary = summarize_rollout_groups(groups, accepted_trajectories=accepted)
+        scored_rewards = sum(group["num_rewards"] for group in summary["rewards"]["per_group"])
+        if scored_rewards == 0 and summary["eligible_rollouts"]:
             raise ValueError(
                 f"RL evaluation at policy version {version} carried no scored "
                 "rollout at all; an all-non-scoreable evaluation is not "
                 "evaluation evidence"
             )
-        summary = summarize_rollout_groups(groups)
-        raw_records = rollout_json_records(
-            groups, record_artifacts=self._record_artifacts, record_cache=self._record_cache
-        )
+        pairs = pairing_records(groups)
         record: dict[str, Any] = {
             "status": "ok",
             **self._manifest_fields(version),
@@ -943,11 +953,15 @@ class _FixedEvaluator:
                 group["sample_id"]: group["mean"]
                 for group in summary["rewards"]["per_group"]
             },
+            "eligible_rollouts": summary["eligible_rollouts"],
             "scored_rewards": scored_rewards,
             "expected_rewards": self._algorithm.group_size * len(self._snapshot),
             "summary": summary,
         }
-        if evaluation.seed is not None and evaluation.dataset == "titaninfra.rl.datasets.geometry3k:tasks":
+        geometry = evaluation.dataset == "titaninfra.rl.datasets.geometry3k:tasks"
+        if evaluation.seed is not None and (
+            geometry or (self._record_artifacts and all(len(r.turns) <= 1 for g in groups for r in g.rollouts))
+        ):
             # Preserve one compact receipt per original slot, including missing
             # generations. Keep text, token arrays and images out of the manifest.
             def digest(values):
@@ -970,23 +984,24 @@ class _FixedEvaluator:
                             "token_ids_sha256": digest(completion.token_ids) if completion else None,
                             "logprobs_sha256": digest(completion.behavior_logprobs) if completion else None,
                             "finish_reason": completion.finish_reason if completion else None,
+                            "generated_tokens": len(completion.token_ids) if completion else 0,
                             "reward": rollout.reward.reward if rollout.reward is not None else None,
                         }
                     )
             record["validation_slots"] = slots
         if self._baseline is None:
-            # The baseline raw records stay in memory only: they pair every
-            # later evaluation but never bloat the manifest.
-            self._baseline = raw_records
+            self._baseline = pairs
             self._baseline_version = version
         else:
             paired = paired_prompt_metrics(
                 self._baseline,
-                raw_records,
+                pairs,
                 resamples=evaluation.bootstrap_samples,
             )
             record["comparison"] = {
                 "baseline_policy_version": self._baseline_version,
+                "num_samples": paired["num_samples"],
+                "num_reward_samples": paired["num_reward_samples"],
                 "reward_mean": paired["reward_mean"],
                 "bootstrap_ci": paired["bootstrap_ci"],
                 "identical_token_sequences": paired["identical_token_sequences"],
@@ -998,19 +1013,16 @@ class _FixedEvaluator:
 def _zero_variance_reward_mean(
     result: StepResult, *, expected_groups: int, expected_slots: int
 ) -> float | None:
-    """Return a reward mean only when every rollout has the same group-local reward."""
-    if len(result.rewards) != expected_groups:
+    """Warn only about scored, eligible groups with enough siblings to compare."""
+    metrics = result.rollout_metrics
+    if not metrics or metrics.get("num_groups") != expected_groups or metrics.get("num_rollouts") != expected_slots:
         return None
-    observed: list[float] = []
-    for values in result.rewards.values():
-        if not values or any(value != values[0] for value in values):
-            return None
-        if any(not math.isfinite(value) for value in values):
-            return None
-        observed.extend(float(value) for value in values)
-    if len(observed) != expected_slots:
+    groups = metrics.get("rewards", {}).get("per_group")
+    if not groups or any(group["num_rewards"] < 2 or group["std"] != 0.0 for group in groups):
         return None
-    return math.fsum(observed) / len(observed)
+    if sum(group["num_rewards"] for group in groups) != metrics.get("eligible_rollouts"):
+        return None
+    return metrics["rewards"]["mean"]
 
 
 def _probe_record(probe: Completion | tuple[Completion, ...]) -> dict[str, Any] | list[dict[str, Any]]:
@@ -1210,6 +1222,7 @@ class RLTrainer:
         self._hf_ckpt_path = hf_ckpt_path
         self._runtime_factory: Callable[..., MonarchRuntime] = runtime_factory or _default_runtime_factory
         self._uses_default_runtime = runtime_factory is None
+        self._cache_workers_stopped = False
         self._admitted: Candidate | None = None
         self._plan_devices: dict[int, str] = {}
 
@@ -1221,7 +1234,18 @@ class RLTrainer:
         snapshot = invocation._validated_recipe()
         invocation._bind_allocation(snapshot)
         invocation._config = _resolve_run_effort(snapshot)
-        return invocation._run_with_output()
+        if not invocation._uses_default_runtime:
+            return invocation._run_with_output()
+
+        from titaninfra.compile_cache.launch import training_cache
+
+        config = invocation._config
+        # Keep the lease until the managed runtime and all its GPU workers close.
+        with training_cache(config.model, config.train, rl=config) as cache:
+            result = invocation._run_with_output()
+            if cache is not None:
+                cache.reusable = cache.reusable and invocation._cache_workers_stopped
+            return result
 
     def _validated_recipe(self) -> RLConfig:
         """Check edits before reading recovery state. A dict round trip loses omitted-field provenance."""
@@ -1299,10 +1323,20 @@ class RLTrainer:
         restore_logging_lineage(self._config.train, bound=uses_bound_checkpoint(self._config))
         exporter = None
         try:
-            with RunOutput(self._config.train, self._config.model_dump, inferred_task="rl", role="driver",
-                           hf_ckpt_path=self._hf_ckpt_path, rank=0) as output:
+            with RunOutput(
+                self._config.train,
+                lambda: self._config.model_dump(mode="json"),
+                inferred_task="rl",
+                role="driver",
+                hf_ckpt_path=self._hf_ckpt_path,
+                rank=0,
+            ) as output:
                 exporter = self._build_exporter(output)
-                return self._run(output, exporter)
+                result = self._run(output, exporter)
+            # A best-effort mesh shutdown can return while old writers remain alive.
+            if self._uses_default_runtime:
+                self._cache_workers_stopped = getattr(output.resource, "teardown_confirmed", False) is True
+            return result
         finally:
             # RunOutput.__exit__ has already closed the runtime (exactly
             # once) by the time this runs, so the exporter always closes
@@ -1395,6 +1429,7 @@ class RLTrainer:
         rollout_test_record: dict[str, Any] | None = None
         step_index = -1
         failure_recorded = False
+        group_mode = isinstance(config.schedule, AsyncConfig) and config.schedule.group_mode
         step_records: list[dict[str, Any]] = []
         failures: list[dict[str, Any]] = []
         totals = {"accepted": 0, "excluded": 0, "pending": 0}
@@ -1411,7 +1446,10 @@ class RLTrainer:
             self._verify_runtime(runtime, output, exporter)
             raw_state = getattr(runtime, "initial_state", None)
             initial_state = _validated_initial_state(raw_state, train.steps)
-            if isinstance(config.schedule, AsyncConfig):
+            group_state = (raw_state or {}).get("async_group_state", {}) if group_mode else {}
+            if group_mode:
+                interrupted = group_state.get("pending_groups", [])
+            elif isinstance(config.schedule, AsyncConfig):
                 interrupted = (raw_state or {}).get("async_state", {}).get("in_flight", [])
             initial_version = initial_state["policy_version"]
             initial_data_cursor = initial_state["data_cursor"]
@@ -1529,6 +1567,8 @@ class RLTrainer:
                 index: int,
                 batch: tuple[Sample, ...],
                 step_result: object,
+                *,
+                source_positions: tuple[int, ...] | None = None,
             ) -> StepResult:
                 """Validate one finished step and record its evidence.
 
@@ -1551,7 +1591,7 @@ class RLTrainer:
                     + step_result.excluded
                     + step_result.pending
                 )
-                expected_groups = target_groups if candidate_limit is None else len(batch)
+                expected_groups = len(batch) if group_mode or candidate_limit is not None else target_groups
                 expected_slots = config.algorithm.group_size * expected_groups
                 if resolved != expected_slots:
                     # Count closure is a hard contract: a malformed StepResult
@@ -1565,6 +1605,9 @@ class RLTrainer:
                         "the runtime returned a malformed StepResult"
                     )
                 record = _step_record(index, batch, step_result)
+                if source_positions is not None:
+                    record["source_positions"] = list(source_positions)
+                    record["attempted_groups"] = len(batch)
                 if candidate_limit is not None:
                     record.update(
                         candidate_groups=len(batch),
@@ -1619,7 +1662,7 @@ class RLTrainer:
                 nonlocal consecutive_empty, failure_recorded
                 consecutive_empty += 1
                 groups = target_groups
-                if candidate_limit is not None:
+                if group_mode or candidate_limit is not None:
                     groups = step_result.excluded // config.algorithm.group_size
                 expected_slots = config.algorithm.group_size * groups
                 reward_mean = _zero_variance_reward_mean(
@@ -1629,16 +1672,17 @@ class RLTrainer:
                 )
                 if (
                     reward_mean is not None
+                    and step_result.rollout_metrics is not None
                     and consecutive_empty == getattr(config.schedule, "zero_variance_warning_threshold", 4)
                 ):
                     logger.warning(
                         "RL dataset may be too easy or insufficiently varied: %d "
                         "consecutive zero-variance steps produced no policy update "
-                        "(mean reward %.6f, %d siblings per step). Consider harder "
+                        "(mean reward %.6f, %d eligible siblings in this step). Consider harder "
                         "or more diverse prompts; the empty-step budget remains %d",
                         consecutive_empty,
                         reward_mean,
-                        expected_slots,
+                        step_result.rollout_metrics["eligible_rollouts"],
                         max_empty,
                     )
                 if consecutive_empty > max_empty:
@@ -2026,6 +2070,126 @@ class RLTrainer:
                     if evaluator is not None and version % config.evaluation.interval == 0:
                         run_evaluation(version)
 
+            def run_async_groups() -> None:
+                from titaninfra.rl.scheduling.async_controller import AsyncDrainError, AsyncStepResult
+
+                nonlocal step_index, updates, samples, consecutive_empty
+                if initial_version + updates >= train.steps:
+                    return
+                assert iterator is not None
+                pending: dict[int, Sample] = {}
+                consumed = {int(key): value for key, value in group_state.get("consumed_positions", {}).items()}
+                next_position = initial_data_cursor
+                attempts = 0
+                attempt_limit = (max_empty + 1) * target_groups
+                sealed = False
+                stop_reason = ""
+
+                def record_group_result(result: StepResult) -> StepResult:
+                    nonlocal samples
+                    if not isinstance(result, AsyncStepResult):
+                        raise TypeError("group-mode runtime must return AsyncStepResult")
+                    positions = result.source_positions
+                    if len(set(positions)) != len(positions) or any(pos not in pending for pos in positions):
+                        raise ValueError(f"group-mode result returned invalid source positions: {positions!r}")
+                    samples = tuple(pending.pop(pos) for pos in positions)
+                    if result.rollout_groups is not None and (
+                        tuple(group.sample_id for group in result.rollout_groups)
+                        != tuple(sample.sample_id for sample in samples)
+                    ):
+                        raise ValueError("group-mode rollout sample identities do not match audited source positions")
+                    return record_step_result(step_index, samples, result, source_positions=positions)
+
+                while initial_version + updates < train.steps:
+                    step_index += 1
+                    samples = ()
+                    current_version = initial_version + updates
+                    remaining = train.steps - current_version
+                    if train.logging.save_weights:
+                        # The current publication replaces the serving weights.
+                        # Leave no live actions from the old policy at a saved barrier.
+                        remaining = min(remaining, train.ckpt_interval - current_version % train.ckpt_interval)
+                        if current_version == 0 and train.enable_first_step_checkpoint:
+                            remaining = 1
+                    # Only reserve a prefix for a real, non-final save. A rejection
+                    # can promote the oldest reservation to fill the current draw.
+                    prefetch = (
+                        config.schedule.checkpoint_prefetch_groups
+                        if remaining == 1 and current_version + 1 < train.steps else 0
+                    )
+                    available = min(
+                        runtime.available_group_slots,
+                        remaining * target_groups + prefetch - runtime.in_flight_count,
+                        attempt_limit - attempts,
+                    )
+                    while not sealed and available > 0:
+                        try:
+                            sample = next(iterator)
+                        except StopIteration:
+                            if consumed:
+                                raise RuntimeError(
+                                    "RL dataset exhausted before checking committed async source positions"
+                                ) from None
+                            stop_reason = f"RL dataset {config.environment.dataset!r} exhausted"
+                            runtime.seal_group_input()
+                            sealed = True
+                            break
+                        if not isinstance(sample, Sample):
+                            raise TypeError(f"RL dataset must yield Sample records, got {type(sample).__name__}")
+                        if next_position in consumed:
+                            if sample.sample_id != consumed.pop(next_position):
+                                raise ValueError(
+                                    f"RL dataset changed at committed async source position {next_position}"
+                                )
+                            next_position += 1
+                            continue
+                        if prefetch and runtime.in_flight_count >= target_groups:
+                            position = runtime.submit_group(sample, include_groups=True, reserve_for_checkpoint=True)
+                        else:
+                            position = runtime.submit_group(sample, include_groups=True)
+                        if position != next_position:
+                            raise ValueError(
+                                f"group-mode runtime expected source position {next_position}, got {position}"
+                            )
+                        pending[position] = sample
+                        next_position += 1
+                        attempts += 1
+                        available -= 1
+
+                    try:
+                        result = runtime.commit_next(
+                            wait_for_group_progress=True, **checkpoint_options(),
+                        )
+                    except AsyncDrainError as exc:
+                        try:
+                            record_group_result(exc.result)
+                        except Exception as record_error:
+                            exc.add_note(f"Recording the failed async update also failed: {record_error}")
+                        raise
+                    if result is None:
+                        if sealed:
+                            samples = tuple(pending.values())
+                            raise RuntimeError(f"{stop_reason} before completing RL update {step_index + 1}")
+                        if attempts >= attempt_limit:
+                            stop_reason = f"RL group attempt limit {attempt_limit} reached"
+                            runtime.seal_group_input()
+                            sealed = True
+                        step_index -= 1
+                        continue
+
+                    result = record_group_result(result)
+                    if result.state is not RunState.COMMITTED:
+                        detail = result.error or "async group update failed"
+                        if stop_reason:
+                            detail = f"{stop_reason}: {detail}"
+                        raise RuntimeError(detail)
+                    if not result.optimizer_updated:
+                        note_empty_step(step_index, result)
+                        continue
+                    updates += 1
+                    consecutive_empty = 0
+                    attempts = len(pending)
+
             def run_sync() -> None:
                 nonlocal step_index, samples, updates, consecutive_empty, failure_recorded
 
@@ -2076,7 +2240,9 @@ class RLTrainer:
                     else:
                         note_empty_step(step_index, step_result)
 
-            if isinstance(config.schedule, AsyncConfig):
+            if group_mode:
+                run_async_groups()
+            elif isinstance(config.schedule, AsyncConfig):
                 run_async()
             elif isinstance(config.schedule, PipelinedConfig):
                 if config.schedule.max_policy_age == 1:

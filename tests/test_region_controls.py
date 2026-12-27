@@ -119,6 +119,25 @@ def test_mini_keeps_default_expert_recomputation_and_binds_block_mix():
         validate_region_training(model, make_test_train_config(data_loading="streaming"))
 
 
+def test_mini_block_mix_requires_the_implementing_block_on_every_layer():
+    from torchtitan.models.common.decoder import TransformerBlock
+
+    spec = _spec(_model(name="inkling2_loop/Mini", compile=True))
+    model = _model(name="inkling2_loop/Mini", compile=True, local_compile_regions=["inkling2_block_mix"])
+    names = list(spec.local_compile.regions)
+    last = spec.layers[-1]
+    # Keep the registered callback and both child modules, but remove the forward that mixes blocks.
+    spec.layers[-1] = TransformerBlock.Config(
+        attention=last.attention,
+        feed_forward=last.feed_forward,
+        attention_norm=last.attention_norm,
+        ffn_norm=last.ffn_norm,
+    )
+    with pytest.raises(ValueError, match=rf"inkling2_block_mix.*layers\.{len(spec.layers) - 1}"):
+        apply_model_regions(model, spec)
+    assert spec.local_compile.regions == names
+
+
 def test_reject_unreachable_region_before_mutating_compiler():
     spec = _spec(_model(compile=True))
     names = list(spec.local_compile.regions)
@@ -274,9 +293,16 @@ def test_rl_engine_receives_model_compiler_and_custom_remat(tmp_path, monkeypatc
     monkeypatch.setattr(TitanInfraTrainingEngine, "_initialize_distributed_runtime", lambda self: None)
     recipe = _config(
         model=_model(compile=True, local_compile_regions=["fused_binary_activation"], ac_save_regions=[_ATTN]),
-        train=_train(dump_folder=str(tmp_path), ckpt_subdir=str(tmp_path / "ckpt"), freeze_params=None),
+        train=_train(
+            dump_folder=str(tmp_path), ckpt_subdir=str(tmp_path / "ckpt"), freeze_params=None,
+            global_batch_size=-1, local_batch_size=3,
+        ),
     )
     engine = _default_engine_factory(recipe, "")
+    assert recipe.train.global_batch_size == 4
+    assert engine.config.training.num_tokens_per_train_step == -1
+    assert engine.config.training.num_tokens_per_microbatch_per_dp_rank == 3 * recipe.train.seq_len
+    assert engine.config.training.steps == recipe.train.steps
     assert engine.model_config.local_compile.regions == ["fused_binary_activation"]
     assert engine.config.activation_remat.save_regions == [_ATTN]
     assert engine.config.activation_remat.recompute_regions == []

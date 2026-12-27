@@ -20,6 +20,10 @@ LOG_DIR = "debug logs --nnodes=99"
 _STUB = r"""#!/bin/bash
 case "${0##*/}" in
     python3)
+        if [[ $1 == -IS && $2 == */titaninfra/compile_cache/storage.py && -f $2 ]]; then
+            printf '%s\n' "$HOME/automatic"
+            exit "${STORAGE_RC:-0}"
+        fi
         if [[ $1 == -m && $2 == titaninfra.planning.admission ]]; then
             printf '%s\n' "$@" >> "$HOME/admission"
             if [[ -n ${ADMISSION_PYTHON:-} ]]; then
@@ -32,6 +36,8 @@ case "${0##*/}" in
     *) echo "${0##*/}" >> "$HOME/side-effects"; exit 1 ;;
 esac
 printf '%s\n' "${TITANINFRA_ADMITTED_PLAN-unset}" > "$HOME/digest"
+printf '%s\n' "${TORCHINDUCTOR_FX_GRAPH_CACHE-unset}" "${PYTHONHASHSEED-unset}" \
+    "$TORCHINDUCTOR_CACHE_DIR" "$TRITON_CACHE_DIR" > "$HOME/build-cache"
 printf '%s\n' "${0##*/}" "${NPROC_PER_NODE:-unset}" "$@" >> "$HOME/exec"
 """
 
@@ -281,3 +287,46 @@ def test_invalid_admission_output_stops_before_side_effects(launch, tmp_path, st
     _check(tmp_path, "1", "8")
     _no_launch(tmp_path, result)
     assert "digest" in result.stderr
+
+
+@pytest.mark.parametrize("args,elastic", [((RECIPE,), "0"), ((RECIPE,), "1"), (("--controller", RECIPE), "0")])
+@pytest.mark.parametrize("setting,seed", [(None, None), ("0", "7"), ("1", None), ("1", "0")])
+def test_fx_cache_policy_reaches_workers_and_controller(launch, tmp_path, args, elastic, setting, seed):
+    overrides = {} if setting is None else {"TORCHINDUCTOR_FX_GRAPH_CACHE": setting}
+    if seed is not None:
+        overrides["PYTHONHASHSEED"] = seed
+    result = launch(*args, ELASTIC=elastic, TITANINFRA_PLAN=PLAN, NPROC_PER_NODE="4", **overrides)
+    assert result.returncode == 0, result.stderr
+    expected = "0" if setting is None else setting
+    assert f"TORCHINDUCTOR_FX_GRAPH_CACHE={expected}" in result.stdout
+    assert f"PYTHONHASHSEED={seed or 'random'}" in result.stdout
+    assert (tmp_path / "build-cache").read_text().splitlines() == [
+        expected,
+        seed or "unset",
+        str(tmp_path / "cache" / "inductor"),
+        str(tmp_path / "cache" / "triton"),
+    ]
+
+
+@pytest.mark.parametrize("setting", ["", "true", "2"])
+def test_invalid_fx_cache_setting_stops_before_admission(launch, tmp_path, setting):
+    result = launch(RECIPE, TITANINFRA_PLAN=PLAN, NPROC_PER_NODE="4", TORCHINDUCTOR_FX_GRAPH_CACHE=setting)
+    _no_launch(tmp_path, result)
+    assert "TORCHINDUCTOR_FX_GRAPH_CACHE" in result.stderr
+    assert not (tmp_path / "admission").exists()
+
+
+@pytest.mark.parametrize("args", [(RECIPE,), ("--controller", RECIPE)])
+def test_default_storage_reaches_controller_and_workers(launch, tmp_path, args):
+    result = launch(*args, LOCAL_CACHE_ROOT="", NPROC_PER_NODE="4")
+    assert result.returncode == 0, result.stderr
+    base = tmp_path / "automatic"
+    assert (tmp_path / "build-cache").read_text().splitlines()[2:] == [str(base / d) for d in ("inductor", "triton")]
+    assert all((base / d).is_dir() for d in ("hf", "tmp", "inductor", "triton"))
+
+
+def test_unavailable_default_stops_before_starting_a_worker(launch, tmp_path):
+    result = launch(RECIPE, LOCAL_CACHE_ROOT="", STORAGE_RC="7", NPROC_PER_NODE="4")
+    assert result.returncode == 7
+    for name in ("exec", "side-effects", "automatic", LOG_DIR):
+        assert not (tmp_path / name).exists(), name

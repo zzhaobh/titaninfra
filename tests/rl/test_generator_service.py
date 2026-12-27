@@ -583,12 +583,14 @@ def test_realias_rebuilds_the_owned_client_with_both_message_callables(monkeypat
             "parse_completion": _parse_completion,
             "expert_replay": None,
             "request_namespace": None,
+            "generate_transport": None,
         },
         {
             "detokenize": None,
             "parse_completion": _parse_completion,
             "expert_replay": None,
             "request_namespace": None,
+            "generate_transport": None,
         },
     ]
 
@@ -625,12 +627,14 @@ def test_realias_preserves_the_expert_replay_spec(monkeypatch):
             "parse_completion": _parse_completion,
             "expert_replay": spec,
             "request_namespace": None,
+            "generate_transport": None,
         },
         {
             "detokenize": None,
             "parse_completion": _parse_completion,
             "expert_replay": spec,
             "request_namespace": None,
+            "generate_transport": None,
         },
     ]
 
@@ -962,6 +966,21 @@ def test_verify_fails_when_the_server_label_never_advanced():
         _run(fakes.service.generate("req-1", [1]))
     with pytest.raises(GeneratorQuarantinedError):
         _run(fakes.service.resume())
+
+
+def test_version_timeout_quarantines_generator_before_checksum_or_resume():
+    fakes = _started(_make_service(), paused=True)
+    fakes.weight.fail["current_version"] = TimeoutError("version read exceeded control budget")
+    before = len(fakes.weight.calls)
+
+    with pytest.raises(TimeoutError, match="version read exceeded"):
+        _run(fakes.service.verify_and_resume(1, _receipt(1)))
+
+    assert fakes.weight.calls[before:] == [("current_version",)]
+    with pytest.raises(GeneratorQuarantinedError):
+        _run(fakes.service.resume())
+    with pytest.raises(GeneratorQuarantinedError):
+        _run(fakes.service.generate("req-1", [1]))
 
 
 def test_verify_fails_when_the_checksum_readback_is_empty():
@@ -1637,7 +1656,7 @@ REMOTE_VERIFY_CASE_ID = "P2-GENERATOR-SERVICE-LIVE"
 @pytest.mark.skip(
     reason=(
         f"{REMOTE_VERIFY_CASE_ID} is reserved for the real GPU dev node (native "
-        "vLLM 0.33.1 with --weight-transfer-config '{\"backend\":\"nccl\"}'). The CPU "
+        "vLLM 0.35.0 with --weight-transfer-config '{\"backend\":\"nccl\"}'). The CPU "
         "suite must not pretend to verify real weight installation."
     )
 )
@@ -1645,9 +1664,9 @@ def test_real_verify_and_resume_and_probe_remote_case():
     """Remote-only acceptance reservation for GeneratorService.
 
     Preconditions (run by the external GPU smoke harness in a later round):
-    the locked native vLLM 0.33.1 server on a generator GPU disjoint from the trainer
-    mesh, the real TrainerService publishing v1 through the official
-    send_weights, and the pinned HF Kimi revision.
+    the locked native vLLM 0.35.0 server on a generator GPU disjoint from the trainer
+    mesh, the real TrainerService publishing v1 through the native
+    dense NCCL channel, and the pinned HF Kimi revision.
 
     Assertions (design doc §7.4, plan Task 4/5):
     * ``start()`` observes ``/weight_info`` == ``default`` and a nonempty
@@ -1659,8 +1678,119 @@ def test_real_verify_and_resume_and_probe_remote_case():
     * a tampered server (label still ``default``, or an empty checksum map)
       fails ``verify_and_resume`` before any resume and quarantines the
       service: generation cannot continue;
-    * the weight client records no init/start/update/finish calls from the
-      generator side — labeling happened exactly once, inside the trainer's
-      send_weights.
+    * the generator's weight client records no init/start/update/finish
+      calls. Only trainer rank 0 commits the label, once per replica,
+      and reads it back before returning a successful publication.
     """
     raise AssertionError("reserved remote case must be implemented and run on the node")
+
+
+@pytest.mark.parametrize("timeout", [None, 5.0])
+def test_owned_generation_uses_replica_slots_without_starving_abort(monkeypatch, timeout):
+    import json
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from contextvars import ContextVar
+
+    from titaninfra.rl.backends.vllm.http import UrllibTransport
+
+    marker = ContextVar("marker")
+    workers = {}
+    original = UrllibTransport._request
+
+    def record(self, method, path, body, *rest):
+        if path == "/inference/v1/generate":
+            workers[body["request_id"]] = (threading.current_thread(), marker.get())
+        return original(self, method, path, body, *rest)
+
+    monkeypatch.setattr(UrllibTransport, "_request", record)
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        control_thread = await asyncio.to_thread(threading.current_thread)
+        active, disconnected, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        arrivals, aborts = [], []
+
+        async def serve(reader, writer):
+            try:
+                headers = await reader.readuntil(b"\r\n\r\n")
+                size = int(headers.lower().split(b"content-length: ")[1].splitlines()[0])
+                body = json.loads(await reader.readexactly(size))
+                if b"/inference/v1/abort_requests " in headers:
+                    aborts.extend(body["request_ids"])
+                    result = {}
+                else:
+                    name = body["request_id"]
+                    arrivals.append(name)
+                    if len(arrivals) == 2:
+                        active.set()
+                    if name == "cancel":
+                        if not await reader.read():
+                            disconnected.set()
+                        return
+                    await release.wait()
+                    result = {
+                        "request_id": name,
+                        "choices": [
+                            {
+                                "token_ids": [7],
+                                "finish_reason": "stop",
+                                "stop_reason": 7,
+                                "logprobs": {"content": [{"token_id": 7, "logprob": -0.1}]},
+                                "weight_versions": [
+                                    {"version": "1" if name == "v1" else "default", "start": 0, "end": 1}
+                                ],
+                            }
+                        ],
+                    }
+                data = json.dumps(result).encode()
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nConnection: close\r\n" + f"Content-Length: {len(data)}\r\n\r\n".encode() + data
+                )
+                await writer.drain()
+            finally:
+                writer.close()
+
+        async with await asyncio.start_server(serve, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            config = VLLMConfig(base_url=f"http://127.0.0.1:{port}", max_num_seqs=2, request_timeout_seconds=timeout)
+            service = GeneratorService(
+                config, _detokenize, weight_client=_FakeWeightClient([], version_schedule=["default", "1"])
+            )
+            await service.start()
+            tasks = []
+            try:
+                for name in ("cancel", "keep", "queued"):
+                    marker.set(name)
+                    tasks.append(asyncio.create_task(service.generate(name, [3])))
+                await asyncio.wait_for(active.wait(), 1)
+                assert await asyncio.wait_for(asyncio.to_thread(threading.current_thread), 1) is control_thread
+                assert sorted(arrivals) == ["cancel", "keep"]
+                for task in (tasks[2], tasks[0]):
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await asyncio.wait_for(task, 1)
+                await asyncio.wait_for(disconnected.wait(), 1)
+                assert aborts == ["generate-tokens-queued", "generate-tokens-cancel"]
+                release.set()
+                assert (await tasks[1]).policy_version == 0
+                await service.pause(mode="wait", clear_cache=True)
+                await service.verify_and_resume(1, _receipt(1))
+                marker.set("v1")
+                assert (await service.generate("v1", [3])).policy_version == 1
+                assert {name: pair[1] for name, pair in workers.items()} == {k: k for k in ("cancel", "keep", "v1")}
+                assert workers["v1"][0] in (workers["cancel"][0], workers["keep"][0])
+                assert all(t is not control_thread for t, _ in workers.values())
+            finally:
+                release.set()
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                await service.close()
+                await service.close()
+            for thread, _ in workers.values():
+                await asyncio.to_thread(thread.join, 1)
+                assert not thread.is_alive()
+
+    asyncio.run(run())

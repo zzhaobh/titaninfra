@@ -27,7 +27,8 @@ Three entry points:
   *as produced by* :func:`rollout_json_records` (raw records, not summaries:
   the identical-sequence metric needs token ids, which summaries do not
   retain). Records are paired strictly by ``sample_id``; any mismatch fails
-  loud. Reward statistics deduplicate multi-turn rollouts by ``rollout_id``
+  loud. Exclude whole truncated trajectories on each side before comparing
+  prompts represented on both sides. Reward statistics deduplicate multi-turn rollouts by ``rollout_id``
   (falling back to ``request_id``) because the rollout-level reward is
   repeated on every turn record. Samples with no reward-bearing rollout in
   either version stay in the token-identity counts but are excluded from
@@ -53,12 +54,6 @@ __all__ = [
     "paired_prompt_metrics",
 ]
 
-_TRUNCATED_STATUSES = frozenset(
-    {
-        RolloutStatus.TRUNCATED_MAX_LENGTH,
-        RolloutStatus.TRUNCATED_MAX_TURNS,
-    }
-)
 
 def _checked_groups(groups: Any) -> list[RolloutGroup]:
     checked = []
@@ -114,7 +109,23 @@ def _json_safe(value: Any) -> Any:
     return {"__type__": type(value).__name__, "repr": repr(value)}
 
 
-def summarize_rollout_groups(groups: Any) -> dict:
+def _unshaped_grpo_count(group: RolloutGroup) -> int:
+    """Standalone diagnostics have no controller decision or estimator configuration."""
+    slots = group.candidate_indices
+    if len(slots) < 2 or any(
+        rollout.status in (RolloutStatus.ERROR_INFRA, RolloutStatus.ERROR_UNKNOWN) for rollout in group.rollouts
+    ):
+        return 0
+    scores = set()
+    for index in slots:
+        reward = group.rollouts[index].reward
+        if reward is None:
+            return 0
+        scores.add(reward.reward)
+    return len(slots) if len(scores) > 1 else 0
+
+
+def summarize_rollout_groups(groups: Any, *, accepted_trajectories: int | None = None) -> dict:
     """Aggregate statistics over an iterable of :class:`RolloutGroup`.
 
     See the module docstring for field definitions. Population std (ddof=0)
@@ -124,8 +135,15 @@ def summarize_rollout_groups(groups: Any) -> dict:
     For resolved groups, ``signals`` records the denominators for rollout and
     reward coverage. Sampled trajectories have at least one turn. Score
     eligibility requires a sampled trajectory, trainable status and no
-    length finish in any turn. Admission additionally applies group-level
-    requirements and algorithm-specific signal checks.
+    truncation in any turn. Admission additionally applies group-level
+    requirements and algorithm-specific signal checks. Pass the controller's
+    accepted count for actual decisions, including frozen diagnostics. Without
+    it, report the unshaped GRPO estimate over eligible siblings. Per-group
+    reward statistics omit truncated trajectories, including earlier turns.
+    The eligible counts include unscored attempts that were not truncated.
+    Groups without remaining siblings are absent from rewards.per_group.
+    Attempt counts, identities, statuses and finish reasons remain available
+    for audit. Ratios with no denominator are unavailable.
 
     Generated token totals include every retained completion, regardless of
     reward, admission or truncation. Stop tokens count completions whose
@@ -135,7 +153,10 @@ def summarize_rollout_groups(groups: Any) -> dict:
     """
     checked = _checked_groups(groups)
 
-    block_metrics = {}
+    eligible_groups: list[RolloutGroup] = []
+    observe_blocks = False
+    generated_tokens = 0
+    attempted_turns = 0
     num_rollouts = 0
     identities: list[dict] = []
     finish_reasons: dict[str, int] = {}
@@ -155,6 +176,7 @@ def summarize_rollout_groups(groups: Any) -> dict:
     answer_extracted = 0
     per_group: list[dict] = []
     all_rewards: list[float] = []
+    all_successes: list[bool] = []
     zero_variance_groups = 0
     policy_versions: list[int] = []
     duplicate_rollouts = 0
@@ -172,23 +194,17 @@ def summarize_rollout_groups(groups: Any) -> dict:
             }
         )
         group_rewards: list[float] = []
+        group_successes: list[bool] = []
         group_keys: list[tuple] = []
+        retained = []
         for rollout in group.rollouts:
-            if rollout.block_observed and not block_metrics:
-                from titaninfra.rl.diagnostics.blocks import rollout_counts
-
-                block_metrics = rollout_counts(checked)
             num_rollouts += 1
             statuses[rollout.status.value] += 1
-            length_finish = rollout.has_length_finish
-            length_excluded += length_finish
-            eligible = bool(rollout.turns) and rollout.status.is_trainable and not length_finish
-            if eligible:
-                score_eligible += 1
-                completed_eligible += rollout.status is RolloutStatus.COMPLETED
-            policy_versions.append(rollout.policy_version)
-            if rollout.status in _TRUNCATED_STATUSES:
+            cut = rollout.is_truncated
+            if cut:
                 truncated += 1
+                length_excluded += rollout.has_length_finish
+            attempted_turns += len(rollout.turns)
             trajectory_tokens = 0
             for turn in rollout.turns:
                 completion = turn.completion
@@ -196,7 +212,9 @@ def summarize_rollout_groups(groups: Any) -> dict:
                     finish_reasons.get(completion.finish_reason, 0) + 1
                 )
                 num_tokens = len(completion.token_ids)
-                token_counts.append(num_tokens)
+                generated_tokens += num_tokens
+                if not cut:
+                    token_counts.append(num_tokens)
                 if completion.finish_reason == "stop":
                     stop_generated_tokens += num_tokens
                 wall_ms = completion.wall_time_ms
@@ -209,6 +227,15 @@ def summarize_rollout_groups(groups: Any) -> dict:
                 ):
                     request_wall_times_ms.append(wall_ms)
                 trajectory_tokens += num_tokens
+            if cut:
+                continue
+            retained.append(rollout)
+            observe_blocks = observe_blocks or rollout.block_observed
+            policy_versions.append(rollout.policy_version)
+            eligible = bool(rollout.turns) and rollout.status.is_trainable
+            if eligible:
+                score_eligible += 1
+                completed_eligible += rollout.status is RolloutStatus.COMPLETED
             if rollout.turns:
                 trajectory_token_counts.append(trajectory_tokens)
                 content = rollout.turns[-1].completion.message.get("content", "")
@@ -221,6 +248,19 @@ def summarize_rollout_groups(groups: Any) -> dict:
                 reward = rollout.reward.reward
                 group_rewards.append(reward)
                 all_rewards.append(reward)
+                success = getattr(rollout.reward, "success", None)
+                if type(success) is not bool:
+                    breakdown = rollout.reward.breakdown
+                    success = breakdown.get("solved") if isinstance(breakdown, Mapping) else None
+                if type(success) is not bool and isinstance(rollout.reward.breakdown, Mapping):
+                    binary_correct = rollout.reward.breakdown.get("correct")
+                    if type(binary_correct) is bool:
+                        success = binary_correct
+                    elif type(binary_correct) in (int, float) and binary_correct in (0, 1):
+                        success = bool(binary_correct)
+                if type(success) is bool:
+                    group_successes.append(success)
+                    all_successes.append(success)
                 if eligible:
                     scored_eligible += 1
                     positive_eligible += reward > 0.0
@@ -231,15 +271,21 @@ def summarize_rollout_groups(groups: Any) -> dict:
                         if extracted is None or isinstance(extracted, str):
                             answer_extraction_observed += 1
                             answer_extracted += isinstance(extracted, str) and bool(extracted.strip())
+        if not retained:
+            continue
+        eligible_groups.append(
+            group if len(retained) == len(group.rollouts)
+            else RolloutGroup(group.group_id, group.sample_id, tuple(retained))
+        )
         # Rollouts of one group that sampled the very same token stream: the
         # sampling has collapsed onto one answer.
         seen_keys = Counter(group_keys)
         sampled_duplicates = sum(count - 1 for key, count in seen_keys.items() if key)
         duplicate_rollouts += sampled_duplicates + max(0, seen_keys[()] - 1)
         duplicate_sampled_trajectories += sampled_duplicates
-        successes = sum(1 for reward in group_rewards if reward > 0.0)
-        if group_rewards:
-            group_success_counts.append((len(group_rewards), successes))
+        successes = sum(group_successes)
+        if group_successes:
+            group_success_counts.append((len(group_successes), successes))
         group_std = _population_std(group_rewards)
         if group_rewards and group_std == 0.0:
             zero_variance_groups += 1
@@ -250,7 +296,7 @@ def summarize_rollout_groups(groups: Any) -> dict:
             {
                 "group_id": group.group_id,
                 "sample_id": group.sample_id,
-                "num_rollouts": len(group.rollouts),
+                "num_rollouts": len(retained),
                 "num_rewards": len(group_rewards),
                 "mean": _mean(group_rewards),
                 "std": group_std,
@@ -258,8 +304,15 @@ def summarize_rollout_groups(groups: Any) -> dict:
             }
         )
 
-    def ratio(count: int) -> float:
-        return count / num_rollouts if num_rollouts else 0.0
+    eligible_rollouts = num_rollouts - truncated
+    block_metrics = {}
+    if observe_blocks:
+        from titaninfra.rl.diagnostics.blocks import rollout_counts
+
+        block_metrics = rollout_counts(eligible_groups)
+
+    def ratio(count: int, total: int) -> float | None:
+        return count / total if total else None
 
     # Unbiased pass@k: the chance that at least one of k draws from the group
     # succeeds, 1 - C(n - c, k) / C(n, k), averaged over the groups that can
@@ -278,6 +331,11 @@ def summarize_rollout_groups(groups: Any) -> dict:
             pass_at_k[str(k)] = sum(usable) / len(usable)
             pass_at_k_groups[str(k)] = len(usable)
 
+    if accepted_trajectories is None:
+        accepted_trajectories = sum(_unshaped_grpo_count(group) for group in eligible_groups)
+    elif type(accepted_trajectories) is not int or not 0 <= accepted_trajectories <= eligible_rollouts:
+        raise ValueError("accepted_trajectories must be an integer within the eligible rollout count")
+
     signals = {}
     if num_rollouts:
         signals["signals"] = {
@@ -291,8 +349,9 @@ def summarize_rollout_groups(groups: Any) -> dict:
             "pass_at_k_groups": pass_at_k_groups,
             "score_eligible": score_eligible,
             "scored_eligible": scored_eligible,
-            "positive": sum(c for _, c in group_success_counts),
+            "positive": sum(reward > 0.0 for reward in all_rewards),
             "positive_eligible": positive_eligible,
+            "accepted_trajectories": accepted_trajectories,
             "multi_scored_groups": multi_scored_groups,
             "multi_scored_zero_variance_groups": multi_scored_zero_variance_groups,
             "answer_extraction_observed": answer_extraction_observed,
@@ -300,7 +359,7 @@ def summarize_rollout_groups(groups: Any) -> dict:
         }
 
     # A percentile over only the timed siblings would hide missing tail evidence.
-    full_latency_coverage = bool(token_counts) and len(request_wall_times_ms) == len(token_counts)
+    full_latency_coverage = bool(attempted_turns) and len(request_wall_times_ms) == attempted_turns
     if full_latency_coverage:
         request_wall_times_ms.sort()
 
@@ -309,26 +368,37 @@ def summarize_rollout_groups(groups: Any) -> dict:
         **block_metrics,
         "num_groups": len(checked),
         "num_rollouts": num_rollouts,
+        "eligible_rollouts": eligible_rollouts,
+        "eligible_groups": len(eligible_groups),
         "groups": identities,
         "finish_reasons": finish_reasons,
-        "generated_tokens": sum(token_counts),
+        "generated_tokens": generated_tokens,
         "stop_generated_tokens": stop_generated_tokens,
         "request_latency_ms": {
-            "expected_count": len(token_counts),
+            "expected_count": attempted_turns,
             "observed_count": len(request_wall_times_ms),
-            "p99": request_wall_times_ms[math.ceil(0.99 * len(token_counts)) - 1] if full_latency_coverage else None,
+            "p99": request_wall_times_ms[math.ceil(0.99 * attempted_turns) - 1] if full_latency_coverage else None,
             "max": request_wall_times_ms[-1] if full_latency_coverage else None,
         },
-        "truncated": {"count": truncated, "ratio": ratio(truncated)},
-        "empty_text": {"count": empty_text, "ratio": ratio(empty_text)},
+        "truncated": {"count": truncated, "ratio": ratio(truncated, num_rollouts)},
+        "empty_text": {"count": empty_text, "ratio": ratio(empty_text, eligible_rollouts)},
         "response_tokens": {
             "min": min(token_counts) if token_counts else None,
             "max": max(token_counts) if token_counts else None,
             "mean": _mean(token_counts),
             **_token_percentiles(token_counts),
         },
-        "duplicate_rollouts": {"count": duplicate_rollouts, "ratio": ratio(duplicate_rollouts)},
+        "duplicate_rollouts": {
+            "count": duplicate_rollouts,
+            "ratio": ratio(duplicate_rollouts, eligible_rollouts),
+        },
         "pass_at_k": pass_at_k,
+        "success": {
+            "known": len(all_successes),
+            "unknown": len(all_rewards) - len(all_successes),
+            "coverage": ratio(len(all_successes), len(all_rewards)),
+            "rate": sum(all_successes) / len(all_successes) if all_successes else None,
+        },
         "rewards": {
             "per_group": per_group,
             "mean": _mean(all_rewards),
@@ -380,8 +450,10 @@ def _records(groups, *, record_artifacts, include_prompts, record_cache=False):
             }
             reward = None
             reward_breakdown = None
+            success = None
             if rollout.reward is not None:
                 reward = rollout.reward.reward
+                success = getattr(rollout.reward, "success", None)
                 if rollout.reward.breakdown is not None:
                     reward_breakdown = _json_safe(rollout.reward.breakdown)
             if rollout.environment_score is not None:
@@ -393,6 +465,7 @@ def _records(groups, *, record_artifacts, include_prompts, record_cache=False):
                 }
             base["reward"] = reward
             base["reward_breakdown"] = reward_breakdown
+            base["success"] = success
             if not rollout.turns:
                 record = {
                     **base,
@@ -424,6 +497,8 @@ def _records(groups, *, record_artifacts, include_prompts, record_cache=False):
                     "stop_reason": completion.stop_reason,
                     "message": _json_safe(completion.message),
                 }
+                if completion.spec_decode_metrics is not None:
+                    record["spec_decode_metrics"] = completion.spec_decode_metrics.to_dict()
                 if completion.sampling_seed is not None:
                     record["sampling_seed"] = completion.sampling_seed
                 if turn.query_start is not None or turn.bridge_action is not None:
@@ -453,6 +528,35 @@ def _records(groups, *, record_artifacts, include_prompts, record_cache=False):
                         else base64.b64encode(artifact.data).decode("ascii")
                     )
                 records.append(record)
+    return records
+
+
+def pairing_records(groups: list[RolloutGroup]) -> list[dict[str, Any]]:
+    """Keep only paired_prompt_metrics inputs, sharing immutable token tuples.
+
+    Preserve the original order and the single placeholder for a missing
+    trajectory. A multi-turn response keeps its per-turn request identities.
+    """
+    records = []
+    for group in groups:
+        for rollout in group.rollouts:
+            reward = rollout.reward.reward if rollout.reward is not None else None
+            success = getattr(rollout.reward, "success", None) if rollout.reward is not None else None
+            reward_breakdown = _json_safe(rollout.reward.breakdown) if rollout.reward is not None else None
+            for i, turn in enumerate(rollout.turns or (None,)):
+                completion = turn.completion if turn is not None else None
+                records.append({
+                    "sample_id": group.sample_id,
+                    "rollout_id": completion.rollout_id if completion else None,
+                    "request_id": completion.request_id if completion else None,
+                    "turn_index": i if completion else None,
+                    "status": rollout.status.value,
+                    "finish_reason": completion.finish_reason if completion else None,
+                    "reward": reward,
+                    "success": success,
+                    "reward_breakdown": reward_breakdown,
+                    "completion_token_ids": completion.token_ids if completion else (),
+                })
     return records
 
 
@@ -510,6 +614,53 @@ def _canonical_request_key(request_id: Any) -> Any:
     return match.group("key") if match is not None else request_id
 
 
+def _eligible_turns(records: list[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """Validate even discarded turns. Preserve raw order and never edit the audit records."""
+    keys: list[Any] = []
+    excluded: set[Any] = set()
+    start = None
+    for offset, row in enumerate(records):
+        for field in ("reward", "completion_token_ids"):
+            if field not in row:
+                raise ValueError(f"missing {field} in paired record")
+        reward = row["reward"]
+        if reward is not None and (type(reward) not in (float, int) or not math.isfinite(reward)):
+            raise ValueError("paired reward must be finite or None")
+        if not isinstance(row["completion_token_ids"], (list, tuple)):
+            raise ValueError("missing completion_token_ids in paired record")
+
+        # Published records are contiguous in rollout order. Different turns may
+        # have unrelated request IDs. Legacy compact rows carry only the ID.
+        if "turn_index" in row or "group_id" in row:
+            for field in ("turn_index", "status", "finish_reason", "request_id"):
+                if field not in row:
+                    raise ValueError(f"missing {field} in paired record")
+            index = row["turn_index"]
+            if index is None:
+                start = None
+                key = offset
+            else:
+                if type(index) is not int or index < 0:
+                    raise ValueError("invalid turn_index in paired record")
+                if index == 0:
+                    start = offset
+                if start is None or index != offset - start:
+                    raise ValueError("missing or out-of-order turn_index in paired record")
+                if not row["request_id"] or not row["finish_reason"]:
+                    raise ValueError("missing request_id or finish_reason in paired record")
+                key = start
+        else:
+            start = None
+            key = row.get("rollout_id")
+            if key is None:
+                key = ("request_id", _canonical_request_key(row.get("request_id")))
+        keys.append(key)
+        truncated = "status" in row and RolloutStatus(row["status"]).is_truncated
+        if truncated or row.get("finish_reason") == "length":
+            excluded.add(key)
+    return [row for key, row in zip(keys, records, strict=True) if key not in excluded]
+
+
 def _sample_reward_stats(records: list[Mapping[str, Any]]) -> tuple[float | None, float | None]:
     """Per-rollout (accuracy, mean reward) for one sample.
 
@@ -536,6 +687,40 @@ def _sample_reward_stats(records: list[Mapping[str, Any]]) -> tuple[float | None
         return None, None
     correct = sum(1 for reward in rewards if reward > 0.0)
     return correct / len(rewards), math.fsum(rewards) / len(rewards)
+
+
+def _sample_success_stats(records: list[Mapping[str, Any]]) -> tuple[float | None, int, int]:
+    """Per-prompt success rate, known outcomes and scored rollouts.
+
+    Multi-turn records are deduplicated by trajectory. Coverage uses only
+    reward-bearing rollouts, matching :func:`summarize_rollout_groups`.
+    """
+    seen: set[Any] = set()
+    outcomes: list[bool] = []
+    scored = 0
+    for record in records:
+        key: Any = record.get("rollout_id")
+        if key is None:
+            key = ("request_id", _canonical_request_key(record.get("request_id")))
+        if key in seen:
+            continue
+        seen.add(key)
+        if record.get("reward") is None:
+            continue
+        scored += 1
+        success = record.get("success")
+        breakdown = record.get("reward_breakdown")
+        if type(success) is not bool and isinstance(breakdown, Mapping):
+            success = breakdown.get("solved")
+        if type(success) is not bool and isinstance(breakdown, Mapping):
+            correct = breakdown.get("correct")
+            if type(correct) is bool:
+                success = correct
+            elif type(correct) in (int, float) and correct in (0, 1):
+                success = bool(correct)
+        if type(success) is bool:
+            outcomes.append(success)
+    return (sum(outcomes) / len(outcomes) if outcomes else None, len(outcomes), scored)
 
 
 def _token_sequence(records: list[Mapping[str, Any]]) -> list[int]:
@@ -600,7 +785,10 @@ def paired_prompt_metrics(
             "sample_id mismatch between previous and current records: "
             f"missing_in_current={missing}, extra_in_current={extra}"
         )
-    sample_ids = sorted(previous_ids)
+    # Check the complete roster first, including prompts with no surviving sibling.
+    previous_index = {key: _eligible_turns(rows) for key, rows in previous_index.items()}
+    current_index = {key: _eligible_turns(rows) for key, rows in current_index.items()}
+    sample_ids = sorted(key for key in previous_ids if previous_index[key] and current_index[key])
 
     accuracy_deltas: dict[str, float] = {}
     mean_deltas: dict[str, float] = {}
@@ -608,9 +796,16 @@ def paired_prompt_metrics(
     current_accuracies: dict[str, float] = {}
     previous_means: dict[str, float] = {}
     current_means: dict[str, float] = {}
+    previous_success: dict[str, float] = {}
+    current_success: dict[str, float] = {}
     for sample_id in sample_ids:
         previous_accuracy, previous_mean = _sample_reward_stats(previous_index[sample_id])
         current_accuracy, current_mean = _sample_reward_stats(current_index[sample_id])
+        previous_success_rate, _, _ = _sample_success_stats(previous_index[sample_id])
+        current_success_rate, _, _ = _sample_success_stats(current_index[sample_id])
+        if previous_success_rate is not None and current_success_rate is not None:
+            previous_success[sample_id] = previous_success_rate
+            current_success[sample_id] = current_success_rate
         if previous_accuracy is None or current_accuracy is None:
             continue
         previous_accuracies[sample_id] = previous_accuracy
@@ -638,6 +833,27 @@ def paired_prompt_metrics(
             "per_sample_delta": dict(deltas),
         }
 
+    success_deltas = {
+        sample_id: current_success[sample_id] - previous_success[sample_id]
+        for sample_id in sorted(previous_success.keys() & current_success.keys())
+    }
+    previous_success_counts = [
+        _sample_success_stats(previous_index[sample_id])[1] for sample_id in sample_ids
+    ]
+    current_success_counts = [
+        _sample_success_stats(current_index[sample_id])[1] for sample_id in sample_ids
+    ]
+    previous_scored_counts = [
+        _sample_success_stats(previous_index[sample_id])[2] for sample_id in sample_ids
+    ]
+    current_scored_counts = [
+        _sample_success_stats(current_index[sample_id])[2] for sample_id in sample_ids
+    ]
+    known_previous = sum(previous_success_counts)
+    known_current = sum(current_success_counts)
+    scored_previous = sum(previous_scored_counts)
+    scored_current = sum(current_scored_counts)
+
     identical = sum(
         1
         for sample_id in sample_ids
@@ -658,6 +874,18 @@ def paired_prompt_metrics(
         "sample_ids": sample_ids,
         "num_reward_samples": len(mean_deltas),
         "accuracy": block(previous_accuracies, current_accuracies, accuracy_deltas),
+        "task_success": {
+            **block(previous_success, current_success, success_deltas),
+            "paired_samples": len(success_deltas),
+            # Coverage denominators are all reward-bearing trajectories on
+            # that side, not just prompts with a known result on both sides.
+            "known_previous": known_previous,
+            "known_current": known_current,
+            "scored_previous": scored_previous,
+            "scored_current": scored_current,
+            "coverage_previous": known_previous / scored_previous if scored_previous else None,
+            "coverage_current": known_current / scored_current if scored_current else None,
+        },
         "reward_mean": block(previous_means, current_means, mean_deltas),
         "bootstrap_ci": {
             "statistic": "mean per-sample reward-mean delta",
@@ -668,7 +896,7 @@ def paired_prompt_metrics(
             "upper": upper,
         },
         "identical_token_sequences": {
-            "ratio": identical / len(sample_ids) if sample_ids else 0.0,
+            "ratio": identical / len(sample_ids) if sample_ids else None,
             "count": identical,
             "num_samples": len(sample_ids),
         },

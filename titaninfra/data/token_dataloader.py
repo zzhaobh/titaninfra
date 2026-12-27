@@ -19,8 +19,10 @@ Scheduling semantics:
 
 from __future__ import annotations
 
+import logging
 import math
 import random
+from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -35,6 +37,8 @@ from titaninfra.data.sft_utils import load_hf_tokenizer
 from titaninfra.data.token_collators import _CheckedCollator, _FlatTokenCollator
 
 __all__ = ["TokenTextDataLoader", "compute_repeat_plan"]
+
+logger = logging.getLogger(__name__)
 
 
 def packed_sample_to_item(ps: PackedSample) -> tuple[dict[str, object], torch.Tensor] | None:
@@ -96,6 +100,7 @@ def pack_stream_pool(
         sentence_end_tokens=list(stream.sentence_end_tokens or []),
     )
     batch_size = 32
+    dropped = Counter()
     for start in range(0, len(ordered), batch_size):
         chunk = ordered[start : start + batch_size]
         outcomes = process_window(
@@ -108,12 +113,22 @@ def pack_stream_pool(
         )
         for outcome in outcomes:
             if outcome.reason is not None or outcome.document is None:
+                if outcome.reason and stream.data_type == "messages":
+                    dropped[outcome.reason] += 1
                 continue
             doc = outcome.document
             if isinstance(doc, MMDoc):
                 packer.add_document(doc.tokens, images=doc.images)
             else:
                 packer.add_document(doc)
+    if dropped:
+        logger.warning(
+            "Dropped SFT samples stream=%s epoch=%d seq_len=%d exclusions=%s",
+            stream.resolve_stream_id(),
+            epoch,
+            seq_len,
+            dict(dropped),
+        )
     packed = list(packer.flush_ready()) + list(packer.flush_all())
     pool: list[tuple[dict[str, object], torch.Tensor]] = []
     for ps in packed:

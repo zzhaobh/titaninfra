@@ -92,21 +92,25 @@ def test_k3_rejects_partial_native_momentum_before_loading(monkeypatch):
     partial = {**group, keys[0]: torch.ones_like(params[0])}
     with pytest.raises(ValueError, match="missing parameter momentum.*wo.weight"):
         target.load_state_dict(partial)
-    for bad in (None, torch.zeros(3, 2), torch.zeros(2, 3, dtype=torch.bfloat16)):
-        with pytest.raises(ValueError, match="invalid parameter momentum.*wo.weight"):
-            target.load_state_dict({**partial, keys[1]: bad})
+    # Unmarked members of a legacy group may be absent. The native loader
+    # still consumes a supplied momentum tensor by FQN, even without markers.
+    unmarked = {markers[0]: group[markers[0]], keys[0]: partial[keys[0]]}
+    for saved in (partial, unmarked, {}):
+        for bad in (None, torch.zeros(3, 2), torch.zeros(2, 3, dtype=torch.bfloat16)):
+            with pytest.raises(ValueError, match="invalid parameter momentum.*wo.weight"):
+                target.load_state_dict({**saved, keys[1]: bad})
     assert not calls
 
     # The flat K3 format cannot distinguish a cold start from all state
     # missing. Newly trainable or older unmarked members have no binding.
-    for valid in ({}, group, {markers[0]: group[markers[0]], keys[0]: partial[keys[0]]}):
+    for valid in ({}, group, unmarked, {keys[1]: torch.ones_like(params[1])}):
         target.load_state_dict(valid)
     params[1].requires_grad_(False)
     target.load_state_dict(partial)
     params[1].requires_grad_(True)
     complete = {**partial, keys[1]: torch.ones_like(params[1])}
     target.load_state_dict(complete)
-    assert len(calls) == 5
+    assert len(calls) == 6
     assert calls[-1][keys[1]] is complete[keys[1]]
     assert calls[-1][f"param_groups.{names[0]}.lr"] == 0.001
     assert f"param_groups.{names[0]}.lr" not in complete

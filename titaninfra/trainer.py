@@ -98,17 +98,21 @@ def Trainer(
     _validate_training_request(model, train)
     resolved_task_name = task_name or train.task_name
     binding = _bind_training_plan(model, train)
-    train, streams = _build_training_inputs(train, streams)
-    _validate_training_inputs(model, train, streams)
 
-    from titaninfra.engine.pretrain import run_train
+    from titaninfra.compile_cache.launch import training_cache
 
-    return run_train(
-        model,
-        train,
-        streams,
-        hf_ckpt_path,
-        resolved_task_name,
-        _batch_validator=_batch_validator,
-        **({"_binding": binding} if binding is not None else {}),
-    )
+    with training_cache(model, train):
+        train, streams = _build_training_inputs(train, streams)
+        _validate_training_inputs(model, train, streams)
+
+        from titaninfra.engine.pretrain import run_train
+
+        return run_train(
+            model,
+            train,
+            streams,
+            hf_ckpt_path,
+            resolved_task_name,
+            _batch_validator=_batch_validator,
+            **({"_binding": binding} if binding is not None else {}),
+        )

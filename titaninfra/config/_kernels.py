@@ -3,11 +3,18 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
+
+from ._decoder import decoder_shape, region_layout
 
 if TYPE_CHECKING:
     from titaninfra.config.model import ModelConfig
+    from titaninfra.config.rl import RLConfig
     from titaninfra.config.train import TrainConfig
 
+
+FUSED_SWIGLU_IMPLEMENTATION = "torchtitan_recipes.overrides.fused_swiglu.FusedSwiGLU"
+_FUSED_SWIGLU_FACTORY = "torchtitan_recipes.overrides.fused_swiglu.fused_swiglu"
 
 _KERNELS = {
     "deepseek_v4": ("hc_pre", "hc_post", "hc_head"),
@@ -15,9 +22,151 @@ _KERNELS = {
 }
 
 
+def fused_swiglu_targets(model: ModelConfig) -> tuple[str, ...]:
+    """Return paths in the full decoder. Workers verify exact types before partitioning."""
+    kernels = getattr(model, "kernels", None)
+    if kernels is None or not kernels.overrides:
+        return ()
+    shape = decoder_shape(model)
+    if model.family != "qwen3" or shape is None or shape.experts:
+        raise ValueError(
+            "model.kernels.overrides with FusedSwiGLU requires a known dense qwen3 decoder. "
+            f"Got model.name={model.name!r}. Mini uses SiTUGLU."
+        )
+    return tuple(f"layers.{i}.feed_forward.activation_fn" for i in range(shape.layers))
+
+
+def validate_rl_kernel_overrides(config: RLConfig) -> None:
+    """Recheck nested edits before building either RL role, including direct worker calls."""
+    from .model import ModelConfig
+    from .train import TrainConfig
+
+    model, train = config.model, config.train
+    if not isinstance(model, ModelConfig) or not isinstance(train, TrainConfig):
+        raise ValueError("RL kernel selection requires validated model and train configurations.")
+    if train.use_torchtitan_npu or train.torchtitan_overrides:
+        raise ValueError(
+            "RL builds the training engine directly without TorchTitan-NPU or Trainer overrides. "
+            "Set train.use_torchtitan_npu=False and train.torchtitan_overrides=[]."
+        )
+    if model.kernel_impls:
+        raise ValueError(
+            "RL does not install custom model kernels. Set model.kernel_impls=[]. "
+            "Read historical runs with their original code."
+        )
+    if getattr(getattr(config, "renderer", None), "family", None) == "qwen3":
+        _validate_qwen3_chat(config)
+    elif model.kernels.overrides:
+        raise ValueError("RL requires a verified trainer and serving pair. Omit model.kernels.overrides.")
+
+
+def _validate_qwen3_chat(config: RLConfig) -> None:
+    """Restrict both activation choices to the same text-only execution path."""
+    from .gpu import DisjointGPUConfig
+    from .kernels import FusedSwiGLU, KernelConfig
+    from .rl import GRPOConfig, RendererConfig, RLConfig, SyncConfig
+
+    if not isinstance(config, RLConfig) or type(config.renderer) is not RendererConfig:
+        raise ValueError("Qwen3 requires a validated RL recipe and renderer")
+    model, train = config.model, config.train
+    if type(model.kernels) is not KernelConfig or model.kernels.overrides not in ((), (FusedSwiGLU(),)):
+        raise ValueError("Unknown Qwen3 model.kernels.overrides")
+    validate_kernel_selection(model, train)
+    if (
+        model.name != "qwen3/0.6B"
+        or model.dtype != "bf16"
+        or model.param_dtype != "fp32"
+        or model.compile
+        or model.cpu_offload
+        or model.lora_rank is not None
+        or model.attn_backend != "varlen"
+        or model.attn_mask_type != "block_causal"
+        or not train.receives_rollouts
+        or train.freeze_params
+        or train.vision_training is not None
+        or train.optimizer.name != "AdamW"
+    ):
+        raise ValueError("Qwen3 RL requires BF16 qwen3/0.6B with FP32 masters, block-causal varlen and AdamW")
+    mesh = config.resources
+    if (
+        not isinstance(mesh, DisjointGPUConfig)
+        or mesh.trainer_gpus != 1
+        or mesh.generator_gpus != 1
+        or model.dp_shard not in (-1, 1)
+        or not model.dp_replicate == model.tp == model.cp == model.pp == model.ep == 1
+    ):
+        raise ValueError("Qwen3 chat requires one trainer and one disjoint generator")
+    if (
+        type(config.algorithm) is not GRPOConfig
+        or config.algorithm.expert_replay.enabled
+        or not isinstance(config.schedule, SyncConfig)
+        or config.stream_training is not None
+        or config.mtp is not None
+        or config.renderer.image_budget is not None
+        or config.renderer.reasoning_effort is not None
+        or config.renderer.system_instruction is not None
+    ):
+        raise ValueError("Qwen3 chat requires synchronous text GRPO without expert replay or MTP")
+    generator, weights = config.generator, config.weights
+    # The managed vLLM process and its readiness probe use plain HTTP on 127.0.0.1.
+    port = urlsplit(generator.base_url).port
+    if not port or generator.base_url not in (f"http://127.0.0.1:{port}", f"http://localhost:{port}"):
+        raise ValueError("Qwen3 requires generator.base_url=http://127.0.0.1:PORT or http://localhost:PORT")
+    if (
+        generator.stop_token_ids != (151645, 151643)
+        or generator.image_inputs
+        or generator.enforce_eager is not True
+        or generator.enable_prefix_caching is not False
+        or generator.async_scheduling is not False
+        or generator.inkling2_dspark is not None
+        or generator.inkling2_single_decode_split
+        or generator.inkling2_r3_cache_isolation
+        or config.rollout.logprobs_mode != "processed_logprobs"
+        or (config.rollout.top_p, config.rollout.top_k) != (1.0, 0)
+    ):
+        raise ValueError("Qwen3 chat requires eager generation with native stops and full sampling support")
+    if (
+        weights.backend != "nccl"
+        or weights.transfer_dtype != "bfloat16"
+        or weights.verification_mode != "full"
+        or weights.full_checksum_mode != "stock"
+        or weights.match_inkling2_hf_export_dtypes
+    ):
+        raise ValueError("Qwen3 chat requires fully verified dense BF16 NCCL publication")
+
+
 def validate_kernel_selection(model: ModelConfig, train: TrainConfig | None = None) -> None:
     """Validate the request without loading Torch or probing the driver host."""
     enabled = getattr(model, "kernel_impls", None)
+    if fused_swiglu_targets(model):
+        if enabled:
+            raise ValueError("model.kernels.overrides conflicts with model.kernel_impls")
+        if model.cpu_offload:
+            raise ValueError("model.kernels.overrides requires CUDA-resident parameters. Set model.cpu_offload=False.")
+        if "fused_binary_activation" in (model.local_compile_regions or ()):
+            raise ValueError(
+                "model.kernels.overrides with FusedSwiGLU bypasses the fused_binary_activation region. "
+                "Remove it from model.local_compile_regions."
+            )
+        if train is not None:
+            if train.uses_grain:
+                raise ValueError("model.kernels.overrides requires train.data_loading='full_preload' without Grain")
+            if train.use_torchtitan_npu:
+                raise ValueError("model.kernels.overrides requires CUDA and cannot run on NPU")
+            if train.torchtitan_overrides:
+                raise ValueError("model.kernels.overrides conflicts with train.torchtitan_overrides")
+    # Trainer applies legacy factories after region validation. The exact SwiGLU
+    # replacement overrides BinaryActivationFn.__call__, where local_compile runs.
+    if (
+        train is not None
+        and _FUSED_SWIGLU_FACTORY in train.torchtitan_overrides
+        and "fused_binary_activation" in (model.local_compile_regions or ())
+        and region_layout(model) == "dense"
+    ):
+        raise ValueError(
+            f"train.torchtitan_overrides with {_FUSED_SWIGLU_FACTORY} bypasses the fused_binary_activation region. "
+            "Remove it from model.local_compile_regions or omit the override."
+        )
     if not enabled:
         return
     supported = _KERNELS.get(model.family, ())

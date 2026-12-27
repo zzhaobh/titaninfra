@@ -19,6 +19,7 @@ from titaninfra.rl.backends.vllm.errors import (
     VLLMHTTPError,
     VLLMResponseError,
 )
+from titaninfra.rl.backends.vllm.http import HttpResponse
 from titaninfra.rl.backends.vllm.weights import VLLMWeightClient
 
 
@@ -145,6 +146,29 @@ def test_current_version_reads_weight_info(server):
     assert _run(_client(server).current_version()) == "w9"
     assert handler.last_request["method"] == "GET"
     assert handler.last_request["path"] == "/weight_info"
+
+
+def test_current_version_enforces_control_deadline_for_direct_callers():
+    cancelled = False
+
+    class PendingTransport:
+        async def request(self, method, path, *, json_body=None, query=None):
+            nonlocal cancelled
+            assert (method, path) == ("GET", "/weight_info")
+            try:
+                await asyncio.sleep(0.5)
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
+            return HttpResponse(200, {}, b'{"weight_version":"w9"}')
+
+    client = VLLMWeightClient(
+        _config(request_timeout_seconds=None, weight_request_timeout_seconds=0.05),
+        PendingTransport(),
+    )
+    with pytest.raises(TimeoutError, match="version read exceeded the 0[.]05s control budget"):
+        _run(client.current_version())
+    assert cancelled
 
 
 def test_pause_sends_mode_and_clear_cache_query(server):

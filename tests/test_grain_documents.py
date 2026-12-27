@@ -146,7 +146,8 @@ def test_sft(tmp_path, tok, mode):
     assert good.document == gold == run(typed, tok, config)[0].document
     weights = [t[2] for t in gold]
     assert set(weights) == ({0.0, 0.4, 0.1} if mode == "manual" else {0.0, 1.0, 0.25})
-    assert run(typed, tok, config, len(gold) - 1)[0].reason == "overlength"
+    assert run(typed, tok, config, len(gold) - 2)[0].reason == "overlength"
+    assert run(typed, tok, config, len(gold) - 1)[0].document == gold
     assert run(typed, tok, config, len(gold))[0].document == gold
     packer = StreamingPacker(len(gold) - 1, PackMode.SFT)
     packer.add_document(good.document)
@@ -380,10 +381,8 @@ def test_mini_arrow(tmp_path):
             strict=True,
         )
     )
-    for truncate in (False, True):
-        config.truncate_at_last_segment = truncate
-        assert [r.document for r in run(rows, hf, config, 23)] == [expected] * 2
-        assert all(r.reason for r in run(rows, hf, config, 18))
+    assert [r.document for r in run(rows, hf, config, 23)] == [expected] * 2
+    assert all(r.reason == "overlength" for r in run(rows, hf, config, 22))
     config.sft_mask_mode = "manual"
     mixed[1]["weight"] = 0.25
     doc = run(window(tmp_path / "weighted.parquet", [dict(messages=mixed)], [0]), hf, config, 23)[0].document

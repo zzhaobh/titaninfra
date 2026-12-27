@@ -8,7 +8,15 @@ from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
-from titaninfra.config import ClusterConfig, ModelConfig, PPOConfig, RLConfig, TrainConfig
+from titaninfra.config import (
+    AsyncConfig,
+    ClusterConfig,
+    CompileCacheConfig,
+    ModelConfig,
+    PPOConfig,
+    RLConfig,
+    TrainConfig,
+)
 from titaninfra.config._dist_muon import resolve_dist_muon_ctas, validate_mini_muon_shard, validate_muon_layout
 from titaninfra.config._execution import Execution, resolve_execution
 from titaninfra.config._grain import validate_grain_decoder
@@ -20,6 +28,8 @@ from .inputs import InputPlan, RLInputPlan, plan_inputs
 from .mesh import Allocation, Mesh, allocate, resolve_mesh
 
 if TYPE_CHECKING:
+    from titaninfra.config._rl_numerics import ResolvedNumerics
+
     from .costs import CostReport
     from .recovery import RecoveryPlan
     from .resolution import PlanResolution, RuntimeReceipt
@@ -84,6 +94,8 @@ class PreflightPlan:
     recipe_sha256: str
     cluster: ClusterConfig
     candidates: tuple[Candidate, ...]
+    # Derived from the fingerprinted recipe. Keep it out of the portable admission record.
+    rl_numerics: ResolvedNumerics | None = None
 
     @property
     def valid_node_counts(self) -> tuple[int, ...]:
@@ -114,11 +126,14 @@ class PreflightPlan:
         rl: RLConfig | None = None,
         nodes: int | None = None,
         observed: RuntimeReceipt | None = None,
+        compile_cache: CompileCacheConfig | None = None,
     ) -> PlanResolution:
         """Trace the original recipe and optional observations against one admitted candidate.
 
         Pass the same model/train pair or RL config used for preflight. This
         inspection reads no workers or files and does not extend the wire plan.
+        Pass the intended launch policy explicitly. Omission uses the static
+        default even when the process environment contains a cache override.
         """
         from .resolution import explain_candidate
 
@@ -128,7 +143,10 @@ class PreflightPlan:
             raise ValueError("Recipe differs from preflight. Supply the original configuration or rebuild the plan.")
         critic = rl.algorithm.critic if rl is not None and isinstance(rl.algorithm, PPOConfig) else None
         multiplier = critic.lr_multiplier if critic is not None else None
-        return explain_candidate(candidate, model, train, fingerprint, observed, value_head_multiplier=multiplier)
+        return explain_candidate(
+            candidate, model, train, fingerprint, observed, rl=rl, value_head_multiplier=multiplier,
+            compile_cache=compile_cache, rl_numerics=self.rl_numerics,
+        )
 
     def summary(self) -> str:
         lines = []
@@ -143,6 +161,9 @@ class PreflightPlan:
                     f"environment_slots={c.allocation.environment_slots}"
                 )
             if isinstance(c.inputs, RLInputPlan):
+                lines.extend(
+                    f"  {check.reason}" for check in c.checks if check.fields == ("schedule", "stream_training")
+                )
                 cap = c.inputs.rollout_capacity
                 backlog = {None: "independent", False: "none", True: "possible"}[cap.credit_backlog_possible]
                 if c.inputs.max_candidate_groups != c.inputs.prompt_groups:
@@ -198,6 +219,38 @@ def _candidate(
         allocation = allocate(cluster, rl)
         trainers = len(allocation.trainer_device_ids)
         checks.append(Check("pass", fields, f"{trainers} trainers on {allocation.allocated_gpu_count} unique GPUs."))
+        if rl is not None and rl.placement is not None:
+            from titaninfra.config import resolve_placement
+
+            placement = resolve_placement(rl.placement, cluster)
+            resolved = placement.resolved
+            actual_roles = (
+                resolved.trainer,
+                resolved.generator,
+                resolved.environment_only,
+            )
+            legacy_roles = tuple(
+                (tuple((0, index) for index in devices))
+                for devices in (
+                    allocation.trainer_device_ids,
+                    allocation.generator_device_ids,
+                    allocation.environment_device_ids,
+                )
+            )
+            if actual_roles != legacy_roles:
+                raise ValueError(
+                    "placement preflight resolution differs from the legacy resources allocation; "
+                    "runtime launch still consumes resources"
+                )
+            checks.append(
+                Check(
+                    "pass",
+                    ("placement", "resources"),
+                    f"trainer={resolved.trainer} generator={resolved.generator} "
+                    f"environment={resolved.environment_only} idle={resolved.idle} "
+                    f"unique_gpus={resolved.unique_gpu_count}; matches legacy runtime allocation.",
+                )
+            )
         if allocation.environment_device_ids:
             checks.append(
                 Check(
@@ -241,12 +294,19 @@ def _candidate(
             )
             validate_grain_decoder(model, train, dp_shard=mesh.dp_shard)
         fields = ("model.name", "model.kernel_impls", "train.data_loading", "train.accelerator_graph")
+        if model.kernels.overrides:
+            fields += ("model.kernels.overrides",)
         if rl is None:
             validate_bias_schedule(model, train)
             validate_kernel_selection(model, train)
             validate_region_training(model, train)
         execution = resolve_execution(train, model, rl=rl)
         checks.append(Check("pass", fields, execution.reason))
+        if model.kernels.overrides:
+            checks.append(Check(
+                "pending", ("model.kernels.overrides",),
+                "Verify the transformed components before partitioning and CUDA bindings on each owning trainer rank.",
+            ))
         fields = ("train.global_batch_size", "train.local_batch_size", "train.seq_len", "model.num_pp_microbatches")
         if checkpoint is not None or admitted_recovery is not None or saved_target is not None:
             from .recovery import RecoveryPlan, plan_recovery
@@ -261,13 +321,43 @@ def _candidate(
                 saved_target = recovery.saved_target
         if rl is not None:
             fields += (
-                "resources.generator_gpus", "resources.max_concurrent_rollouts", "generator.max_num_seqs",
+                "resources.generator_gpus",
+                "resources.max_concurrent_rollouts",
+                "generator.max_num_seqs",
                 "generator.max_num_batched_tokens",
             )
         inputs = plan_inputs(
-            model, train, dp=mesh.dp, rl=rl, saved_target=saved_target,
+            model,
+            train,
+            dp=mesh.dp,
+            rl=rl,
+            saved_target=saved_target,
             serving_replicas=len(allocation.generator_device_ids) if rl is not None else None,
         )
+        if rl is not None:
+            grouped = isinstance(rl.schedule, AsyncConfig) and rl.schedule.group_mode
+            stream = rl.stream_training
+            if grouped or stream is not None:
+                target = rl.algorithm.num_prompts_per_step
+                admission = "eligible" if grouped else "fixed_draw"
+                description = (
+                    f"schedule={type(rl.schedule).__name__} admission={admission} target_groups={target} "
+                    f"dispatch={stream.dispatch if stream else 'whole'} "
+                    f"min_ready_groups={stream.groups_per_batch if stream else target}"
+                )
+                if stream is not None and stream.ready_window is not None:
+                    description += f" ready_window={stream.ready_window}"
+                if isinstance(rl.schedule, AsyncConfig):
+                    span = rl.schedule.windowed_fifo_batches
+                    description += (
+                        f" capacity={rl.schedule.effective_window * target} "
+                        f"selection_span={span * target if span else 'all'} max_policy_age={rl.schedule.max_policy_age}"
+                    )
+                    if rl.schedule.checkpoint_prefetch_groups:
+                        description += f" checkpoint_prefetch_groups={rl.schedule.checkpoint_prefetch_groups}"
+                    if rl.schedule.max_lookahead_groups is not None:
+                        description += f" launch_limit={rl.schedule.group_launch_limit(target)}"
+                checks.append(Check("pass", ("schedule", "stream_training"), description))
         if saved_target is not None and recovery is None:
             # A saved budget still requires an actual checkpoint when
             # train.global_batch_size is explicit and matches that budget.
@@ -362,11 +452,7 @@ def build_plan(
     if next_step is not None and checkpoint is None:
         raise ValueError("next_step needs checkpoint metadata from the same Grain planner.")
     if admitted_recovery is not None and (
-        rl is not None
-        or not train.uses_grain
-        or saved_target is not None
-        or checkpoint is not None
-        or len(counts) != 1
+        rl is not None or not train.uses_grain or saved_target is not None or checkpoint is not None or len(counts) != 1
     ):
         raise ValueError("Bind one admitted Grain recovery to its selected candidate without additional metadata.")
     candidates = tuple(
@@ -395,4 +481,9 @@ def build_plan(
             else c
             for c in candidates
         )
-    return PreflightPlan(VERSION, "rl" if rl else "training", fingerprint, cluster, candidates)
+    numerics = None
+    if rl is not None:
+        from titaninfra.config._rl_numerics import resolve_numerics
+
+        numerics = resolve_numerics(rl)
+    return PreflightPlan(VERSION, "rl" if rl else "training", fingerprint, cluster, candidates, numerics)

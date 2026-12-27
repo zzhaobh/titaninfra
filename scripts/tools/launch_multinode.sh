@@ -19,6 +19,11 @@
 #   DEBUG=0 (default)  Maximize throughput: async CUDA, no distributed logs, NCCL WARN.
 #   DEBUG=1            Sync CUDA for precise stacks at much lower TPS; distributed and NCCL logs at INFO.
 #
+# Compiler cache:
+#   TORCHINDUCTOR_FX_GRAPH_CACHE=1  Opt into local FX graph reuse across launches.
+#   Reuse the same trusted, node-local LOCAL_CACHE_ROOT for the same workload.
+#   Keep PYTHONHASHSEED stable for cache comparisons. The launcher leaves it unchanged.
+#
 # Fault tolerance options (ELASTIC=1 only):
 #   MAX_RESTARTS=5    bash scripts/tools/launch_multinode.sh ...   # Override the default of 3 restarts
 #   RDZV_PORT=29400   bash scripts/tools/launch_multinode.sh ...   # Override the rendezvous port
@@ -73,7 +78,11 @@ fi
 ELASTIC="${ELASTIC-1}"
 DEBUG="${DEBUG-0}"
 CLEANUP_STALE="${CLEANUP_STALE-0}"
-for flag in ELASTIC DEBUG CLEANUP_STALE; do
+# PyTorch 2.16 handles the cyclic flattened DeviceMesh references from pytorch#179597.
+# A graph hit can still retune a reduction and change gradients or MoE routes.
+# Keep FX opt-in while testing representative restarts. Triton caching is independent.
+export TORCHINDUCTOR_FX_GRAPH_CACHE="${TORCHINDUCTOR_FX_GRAPH_CACHE-0}"
+for flag in ELASTIC DEBUG CLEANUP_STALE TORCHINDUCTOR_FX_GRAPH_CACHE; do
     if [[ ${!flag} != 0 && ${!flag} != 1 ]]; then
         echo "[error] $flag must be 0 or 1. Unset it to use the default." >&2
         exit 1
@@ -282,13 +291,17 @@ else
 fi
 
 # Keep local caches separate from persistent training output:
-#   LOCAL_CACHE_ROOT (node-local tmpfs on /dev/shm) holds Triton and Inductor builds,
+#   LOCAL_CACHE_ROOT holds Triton and Inductor builds,
 #   TMPDIR (MosaicML locks), and HF caches. These need atomic local operations and node isolation.
 #   NFS propagation delays caused ranks 3 and 7 to crash on missing .so and .source files.
-#   The caches fit in a few hundred MB of tmpfs and can be rebuilt after job teardown.
 #   Each recipe sets DUMP_FOLDER and TORCHRUN_LOG_DIR on persistent NFS for checkpoints,
 #   wandb, and torchrun logs. The launcher leaves output paths to the recipe.
-LOCAL_CACHE_ROOT="${LOCAL_CACHE_ROOT:-/dev/shm/refmoe_pretrain_cache}"
+# A writable /dev/shm can still prohibit loading native modules (noexec).
+# Probe before torchrun and keep the deployment's explicit selection intact.
+if [[ -z ${LOCAL_CACHE_ROOT:-} ]]; then
+    LOCAL_CACHE_ROOT="$(python3 -IS "$repo_root/titaninfra/compile_cache/storage.py")"
+fi
+export LOCAL_CACHE_ROOT
 
 # Debug mode (CUDA and distributed logging)
 # DEBUG is set alongside ELASTIC above because NCCL_DEBUG depends on it.
@@ -318,20 +331,15 @@ export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 # when readers cannot see .so or .source files. Export these paths in the shell because
 # torchrun and rendezvous use /tmp before Python imports the training script.
 export TMPDIR="${LOCAL_CACHE_ROOT}/tmp"
-export TORCHINDUCTOR_CACHE_DIR="${LOCAL_CACHE_ROOT}/inductor"
-export TRITON_CACHE_DIR="${LOCAL_CACHE_ROOT}/triton"
+# Preserve cache ownership when an outer launch already prepared private paths.
+export TORCHINDUCTOR_CACHE_DIR="${TORCHINDUCTOR_CACHE_DIR:-${LOCAL_CACHE_ROOT}/inductor}"
+export TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-${LOCAL_CACHE_ROOT}/triton}"
 export HF_HOME="${LOCAL_CACHE_ROOT}/hf"
 mkdir -p "$TMPDIR" "$TORCHINDUCTOR_CACHE_DIR" "$TRITON_CACHE_DIR" "$HF_HOME"
-echo "[launch] Local cache (builds/file locks/HF) → ${LOCAL_CACHE_ROOT} (node-local /dev/shm avoids NFS races)"
+echo "[launch] Local cache (builds/file locks/HF) → ${LOCAL_CACHE_ROOT}"
 
-# PyTorch 2.11 regression (pytorch#179597): DeviceMesh became opaque. Flattened meshes
-# (HSDP dp_replicate x dp_shard plus EP) have cyclic root-child references. FxGraphCache
-# uses fast-mode pickle for cache keys and reports "can't pickle cyclic objects",
-# causing eight warnings and a cache miss per compilation. Disable the FX graph disk cache
-# to skip redundant serialization and warnings; the failed entries were never cached.
-# The Triton kernel cache (TRITON_CACHE_DIR) remains active.
-# For a permanent fix, cherry-pick pytorch#180422 or upgrade to a version containing it.
-export TORCHINDUCTOR_FX_GRAPH_CACHE="${TORCHINDUCTOR_FX_GRAPH_CACHE:-0}"
+echo "[launch] TORCHINDUCTOR_FX_GRAPH_CACHE=${TORCHINDUCTOR_FX_GRAPH_CACHE} PYTHONHASHSEED=${PYTHONHASHSEED:-random}"
+echo "[launch] TORCHINDUCTOR_CACHE_DIR=${TORCHINDUCTOR_CACHE_DIR}"
 
 if (( controller )); then
     # The controller creates its own worker group and rendezvous.

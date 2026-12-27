@@ -5,6 +5,7 @@ selects the reader and scheduler, while family selects the native SFT encoder.""
 
 
 import re
+import warnings
 from enum import Enum
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Annotated, Literal
@@ -22,42 +23,17 @@ from pydantic import (
 )
 
 from titaninfra.config._base import ConfigModel
+from titaninfra.config._history import history_policy_schema, parse_history_policy
 from titaninfra.config.image_budget import ImageBudgetConfig, Inkling2ImageBudgetConfig
 from titaninfra.config.message_mask import MessageMaskConfig
 from titaninfra.data.message_family import message_stream_options
-from titaninfra.data.schema import HistoryAction, HistoryPolicy
+from titaninfra.data.schema import HistoryPolicy
 
 if TYPE_CHECKING:
     from titaninfra.config.train import TrainConfig
 
 _REPLAY_CONTEXT = object()
-_HISTORY_BLOCK_TYPES = ("text", "action", "thinking", "image", "tool_use", "tool_result", "history_summary")
-
-
-def _history_policy_schema() -> dict:
-    """Embed the two msgspec objects without leaking references into Pydantic's $defs."""
-    _, definitions = msgspec.json.schema_components((HistoryPolicy,))
-    policy = definitions[HistoryPolicy.__name__]
-    action = definitions[HistoryAction.__name__]
-    # Recipes reject unknown keys even though the dataset reader ignores them.
-    policy["additionalProperties"] = action["additionalProperties"] = False
-    action["properties"]["summary_template"]["pattern"] = r"\S"
-    action["if"] = {"properties": {"action": {"enum": ["keep", "drop"]}}}
-    action["then"] = {"properties": {"summary_template": {"type": "null"}}}
-    policy["properties"]["per_type"].update(
-        additionalProperties=action, propertyNames={"enum": list(_HISTORY_BLOCK_TYPES)}
-    )
-    # Full replays include null and empty defaults even if the user omitted them.
-    policy["if"] = {"required": ["insert_summary"], "properties": {"insert_summary": {"const": True}}}
-    policy["then"] = {"properties": {"keep_last_n": {"type": "null"}, "per_type": {"maxProperties": 0}}}
-    policy["else"] = {
-        "required": ["keep_last_n", "per_type"],
-        "properties": {"keep_last_n": {"type": "integer", "minimum": 1}, "per_type": {"minProperties": 1}},
-    }
-    return policy
-
-
-_HistoryPolicyJSON = Annotated[dict, WithJsonSchema(_history_policy_schema())]
+_HistoryPolicyJSON = Annotated[dict, WithJsonSchema(history_policy_schema(stream=True))]
 
 
 class ResolutionPolicy(ConfigModel):
@@ -178,16 +154,8 @@ class StreamConfig(ConfigModel):
         default=None,
         ge=1,
         description=(
-            "Maximum conversation turns to retain. None keeps all turns. Drop the oldest complete turns first "
-            "and always keep the system message."
-        ),
-    )
-    truncate_at_last_segment: bool = Field(
-        default=False,
-        description=(
-            "For messages exceeding max_length, raise ValueError by default so overlong samples can be filtered "
-            "offline. Enable to warn and truncate at the last complete segment. Discarding assistant tokens "
-            "changes the loss distribution."
+            "Keep the last N user queries and their complete exchanges, including tool calls and replies. "
+            "Keep system messages. None keeps all turns."
         ),
     )
 
@@ -207,8 +175,9 @@ class StreamConfig(ConfigModel):
         default=PackStrategy.HARD_TRUNCATE,
         description=(
             "Use hard_truncate for fixed-length chunks, sentence_boundary to split at punctuation, full_sample "
-            "to preserve complete examples across batches, or no_pack to pad or truncate each sample separately "
-            "with SDPA and a causal mask."
+            "to preserve complete examples across batches, or no_pack to pad each sample separately "
+            "with SDPA and a causal mask. Both SFT strategies drop whole conversations that exceed the "
+            "context after the next-token shift."
         ),
     )
     sentence_end_tokens: list[str] = Field(
@@ -317,7 +286,11 @@ class StreamConfig(ConfigModel):
 
     def replay_options(self, **kwargs):
         """Include resolved defaults in Grain replay fingerprints."""
-        return self.model_dump(context=_REPLAY_CONTEXT, **kwargs)
+        options = self.model_dump(context=_REPLAY_CONTEXT, **kwargs)
+        if self.data_type == "text":
+            # Preserve the fingerprint of unchanged pretraining streams.
+            options["truncate_at_last_segment"] = False
+        return options
 
     @model_validator(mode="before")
     @classmethod
@@ -326,6 +299,22 @@ class StreamConfig(ConfigModel):
         if isinstance(data, dict):
             if "epoch_size_margin" in data:
                 raise ValueError("retired data option is not supported: epoch_size_margin")
+            if "truncate_at_last_segment" in data:
+                data = dict(data)
+                legacy = data.pop("truncate_at_last_segment")
+                if type(legacy) is not bool:
+                    raise ValueError("remove the retired truncate_at_last_segment option")
+                if legacy:
+                    if data.get("data_type") != "messages":
+                        raise ValueError("truncate_at_last_segment is not supported for text")
+                    if data.get("image_budget") is not None:
+                        raise ValueError("image_budget requires Inkling messages without truncation")
+                    warnings.warn(
+                        "truncate_at_last_segment is retired. Remove it from StreamConfig. "
+                        "SFT now drops overlong conversations in full.",
+                        FutureWarning,
+                        stacklevel=2,
+                    )
             data = message_stream_options(data)
             if data.get("message_mask") is not None:
                 if data.get("data_type") != "messages":
@@ -353,7 +342,6 @@ class StreamConfig(ConfigModel):
             or self.data_type != "messages"
             or self.resolution_policy is None
             or self.pack_strategy != PackStrategy.FULL_SAMPLE
-            or self.truncate_at_last_segment
         ):
             raise ValueError(
                 "image_budget requires Inkling messages, resolution_policy and untruncated full_sample packing"
@@ -373,35 +361,7 @@ class StreamConfig(ConfigModel):
     @field_validator("history_policy", mode="before", json_schema_input_type=_HistoryPolicyJSON | None)
     @classmethod
     def _validate_history_policy(cls, value) -> HistoryPolicy | None:
-        if value is None:
-            return None
-        if isinstance(value, HistoryPolicy):
-            value = msgspec.to_builtins(value)
-        # msgspec ignores unknown wire fields by default. A recipe typo must
-        # fail before it changes the selected history or its supervision.
-        if isinstance(value, dict):
-            unknown = value.keys() - set(HistoryPolicy.__struct_fields__)
-            if unknown:
-                raise ValueError(f"unknown history_policy fields {unknown}")
-            actions = value.get("per_type")
-            if isinstance(actions, dict):
-                for kind, action in actions.items():
-                    if isinstance(action, dict) and (extra := action.keys() - set(HistoryAction.__struct_fields__)):
-                        raise ValueError(f"unknown history_policy.per_type.{kind} fields {extra}")
-        policy = msgspec.convert(value, type=HistoryPolicy)
-        if policy.insert_summary:
-            if policy.keep_last_n is not None or policy.per_type:
-                raise ValueError("insert_summary=True replaces all history. Omit keep_last_n and per_type.")
-        elif not policy.per_type or policy.keep_last_n is None or policy.keep_last_n < 1:
-            raise ValueError("history_policy requires keep_last_n >= 1 and a nonempty per_type mapping")
-        for kind, action in policy.per_type.items():
-            if kind not in _HISTORY_BLOCK_TYPES:
-                raise ValueError(f"unknown history_policy.per_type block type {kind!r}")
-            if action.summary_template is not None and (
-                action.action != "summarize" or not action.summary_template.strip()
-            ):
-                raise ValueError(f"per_type.{kind}.summary_template must be nonblank and requires action='summarize'")
-        return policy
+        return parse_history_policy(value, stream=True)
 
     @model_validator(mode="before")
     @classmethod
@@ -473,16 +433,6 @@ class StreamConfig(ConfigModel):
                 "SFT 数据 (data_type='messages') 不能使用 "
                 "pack_strategy='hard_truncate'：会切坏 chat template 边界。"
                 "请改用 pack_strategy='full_sample'（超长样本会被 skip）。"
-            )
-        return self
-
-    @model_validator(mode="after")
-    def _forbid_truncate_at_last_segment_for_text(self) -> "StreamConfig":
-        """Forbid truncate at last segment for text."""
-        if self.truncate_at_last_segment and self.data_type != "messages":
-            raise ValueError(
-                "truncate_at_last_segment=True 只对 data_type='messages' 有效，"
-                f"当前 data_type='{self.data_type}'。"
             )
         return self
 

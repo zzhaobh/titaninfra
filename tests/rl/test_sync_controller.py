@@ -830,6 +830,7 @@ def test_ppo_admits_group_local_zero_variance_when_the_batch_has_variance():
     assert result.committed_version == 1
     assert result.optimizer_updated is True
     assert (result.accepted, result.excluded, result.pending) == (4, 0, 0)
+    assert result.rollout_metrics["signals"]["accepted_trajectories"] == result.accepted
     assert len(services.trainer.received_groups) == 1
     assert len(services.trainer.received_groups[0]) == 2
 
@@ -1210,6 +1211,7 @@ def test_gae_admits_group_local_and_global_zero_reward_variance():
     assert result.committed_version == 1
     assert result.optimizer_updated is True
     assert (result.accepted, result.excluded, result.pending) == (4, 0, 0)
+    assert result.rollout_metrics["signals"]["accepted_trajectories"] == result.accepted
     assert len(services.trainer.received_groups) == 1
 
 
@@ -2662,6 +2664,37 @@ def _length_group(sample_id, rewards, truncated):
     return dataclasses.replace(group, rollouts=tuple(rollouts))
 
 
+@pytest.mark.parametrize(
+    "cutoff",
+    [RolloutStatus.TRUNCATED_PROMPT_TOO_LONG, RolloutStatus.TRUNCATED_MAX_TURNS, RolloutStatus.TRUNCATED_MAX_LENGTH],
+)
+def test_budget_cut_sibling_keeps_original_slots_and_valid_grpo_pair(cutoff):
+    services = _services({})
+    algorithm = GRPOConfig(
+        group_size=3, num_prompts_per_step=1, clip_epsilon=0.2, kl_coef=0.0,
+        normalize_advantage=True, advantage_epsilon=1e-6,
+    )
+    group = _mixed_group(
+        "s1",
+        "budget-cut-group",
+        (
+            (1.0, RolloutStatus.COMPLETED),
+            (0.0, RolloutStatus.ERROR_PARSE),
+            (0.25, cutoff),
+        ),
+        0,
+    )
+    result = _run(_controller(services, algorithm=algorithm).commit_saved_groups((group,)))
+
+    assert result.state is RunState.COMMITTED
+    assert (result.accepted, result.excluded, result.pending) == (2, 1, 0)
+    assert services.trainer.received_groups[0][0].candidate_indices == (0, 1)
+    assert services.trainer.received_groups[0][0].advantages == (1.0, -1.0, None)
+    assert result.rollout_metrics["excluded_by_reason"]["budget_cutoff"] == 1
+    assert result.rollout_metrics["eligible_rollouts"] == 2
+    assert result.rollout_metrics["rewards"]["mean"] == 0.5
+
+
 @pytest.mark.parametrize("flat", [1.0, 0.1])
 def test_length_trajectory_leaves_flat_or_singleton_grpo_groups_vacuous(flat):
     services = _services({})
@@ -2681,6 +2714,7 @@ def test_length_trajectory_leaves_flat_or_singleton_grpo_groups_vacuous(flat):
     assert not services.trainer.received_groups
     assert not any(event[0] == "publish" for event in services.events)
     assert result.rewards["g-s1"] == (flat, flat, flat, 0.0)
+    assert result.rollout_metrics["signals"]["accepted_trajectories"] == result.accepted
     reasons = result.rollout_metrics["excluded_by_reason"]
     assert reasons["length"] == reasons["zero_variance"] == 4
     assert sum(reasons.values()) == result.excluded

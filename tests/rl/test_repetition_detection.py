@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import math
 from types import SimpleNamespace
 
 import pytest
@@ -194,10 +193,14 @@ def test_rank_only_normal_siblings_and_keep_fixed_penalty_in_original_slot():
         advantage_epsilon=1e-8,
     )
     selection = SyncController(service, None, None, algorithm)._classify([group])
-    assert (selection.accepted, selection.excluded) == (3, 1)
+    # Preserve the detector reward for reporting. Only the ranked siblings
+    # contribute to the group baseline, advantages and packed loss.
+    assert (selection.accepted, selection.excluded) == (2, 2)
     (admitted,) = selection.admitted
-    assert admitted.advantages[:3] == pytest.approx([math.sqrt(1.5), 0, -math.sqrt(1.5)])
-    assert admitted.advantages[3] is None
+    assert admitted.candidate_indices == (0, 1)
+    assert admitted.rollouts[2].reward == slots[2].reward
+    assert admitted.advantages[:2] == pytest.approx([1.0, -1.0])
+    assert admitted.advantages[2:] == (None, None)
 
 
 class _Environment:

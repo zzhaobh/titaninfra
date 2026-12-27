@@ -200,6 +200,7 @@ class _FakeTrainerService:
         self.received_groups = []
         self.saved_states = []
         self.save_calls = 0
+        self.save_forces = []
         self.fail_train = None
         self.fail_save = None
         self.save_entered = None  # asyncio.Event set when a save RPC starts
@@ -242,8 +243,9 @@ class _FakeTrainerService:
         self._events.append(("publish", version))
         return f"receipt-v{version}"
 
-    async def save_checkpoint(self, state, *, optimizer_updated=True):
+    async def save_checkpoint(self, state, *, optimizer_updated=True, force=False):
         self.save_calls += 1
+        self.save_forces.append(force)
         self._events.append(
             ("save_checkpoint_start", state["step_serial"], state["policy_version"], optimizer_updated)
         )

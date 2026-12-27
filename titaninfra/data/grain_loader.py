@@ -63,10 +63,9 @@ def _evaluation(streams, size, repeat, window):
                         )
                         cache.update((d.occurrence.ordinal, d) for d in a.probe(req, size))
                     d = cache[i]
-                    if a.fatal(d):
-                        raise ValueError("oversized validation trajectory")
                     if not d.reason:
                         return d, i
+                    a.warn_overlength(d, size)
                     del cache[i]
                     i += 1
                 return None

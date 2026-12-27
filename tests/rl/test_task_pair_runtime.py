@@ -390,19 +390,20 @@ def test_bound_restore_uses_same_integrity_budget_for_source_and_copy(monkeypatc
         )
     )
     data["train"].update(ckpt_subdir=str(tmp_path / "new"), resume_from=str(source))
-    data["resources"]["checkpoint_hash_workers"] = 6
+    data["resources"].update(checkpoint_hash_workers=6, checkpoint_prefetch_depth=3)
     config = RLConfig(**data)
     calls = []
 
     scan = checkpoint_integrity._receipt_files
 
     def observe(path, *args, **options):
-        calls.append((path == step, options.get("copy_to") is not None, options["hash_workers"]))
+        calls.append((path == step, options.get("copy_to") is not None, options["hash_workers"],
+                      options["prefetch_depth"]))
         return scan(path, *args, **options)
 
     monkeypatch.setattr(checkpoint_integrity, "_receipt_files", observe)
     assert _bound_checkpoint_step(config, "1" * 64) == 1
-    assert calls == [(True, True, 6), (False, False, 6)]
+    assert calls == [(True, True, 6, 3), (False, False, 6, 3)]
 
 
 @pytest.mark.parametrize("shared,replicas,budget", [(False, 1, 0.79), (True, 2, 0.85), (True, 3, 0.79)])

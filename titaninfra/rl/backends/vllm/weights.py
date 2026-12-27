@@ -18,6 +18,7 @@ that is not JSON-serializable instead of attempting to serialize tensors.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
@@ -143,8 +144,15 @@ class VLLMWeightClient:
         return rows[0]
 
     async def current_version(self) -> str:
-        """Return the server's current weight version label."""
-        payload = await self._get("/weight_info")
+        """Return the server's current weight version within one control deadline."""
+        # The socket timeout is an idle limit. It does not stop a partial
+        # response that continues to arrive. Cancellation closes the request.
+        timeout = self._config.control_timeout_seconds
+        try:
+            async with asyncio.timeout(timeout):
+                payload = await self._get("/weight_info")
+        except TimeoutError as error:
+            raise TimeoutError(f"version read exceeded the {timeout:g}s control budget") from error
         raise_for_api_error(payload)
         version = payload.get("weight_version") if isinstance(payload, dict) else None
         if not isinstance(version, str):

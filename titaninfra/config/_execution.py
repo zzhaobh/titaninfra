@@ -53,6 +53,8 @@ def _single_rl_group(rl: RLConfig) -> bool:
 
 def _rl_graph_blocker(rl: RLConfig, per_group: bool) -> str | None:
     """Keep intermediate policy passes, variable inputs and replay hooks eager."""
+    if rl.stream_training is not None:
+        return "stream_training requires eager gradient accumulation"
     if rl.packed_trim_alignment is not None:
         return "packed_trim_alignment can change the packed width between groups"
     if rl.mtp is not None:

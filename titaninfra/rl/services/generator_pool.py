@@ -487,9 +487,15 @@ class GeneratorPool:
     async def probe(self, version: int) -> Completion | tuple[Completion, ...]:
         """Born-fresh canary on every replica: one replica returns its bare
         completion, multiple replicas return the tuple in replica order."""
-        completions = await self._fan_out("probe", version)
+        elapsed = [0.0] * len(self._generators)
+        completions = await self._fan_out("probe", version, elapsed=elapsed)
         if any(item is None for item in completions):
             raise RuntimeError("missing born-fresh replica probe")
+        for index, seconds in enumerate(elapsed):
+            logger.info(
+                "rl_weight_replica_probe generator_index=%d policy_version=%d probe_rpc_seconds=%.9f",
+                index, version, seconds,
+            )
         if len(completions) == 1:
             return completions[0]
         return tuple(completions)
@@ -510,7 +516,9 @@ class GeneratorPool:
     # Internals
     # ------------------------------------------------------------------
 
-    async def _fan_out(self, method: str, *args: Any, **kwargs: Any) -> list[Any]:
+    async def _fan_out(
+        self, method: str, *args: Any, elapsed: list[float] | None = None, **kwargs: Any
+    ) -> list[Any]:
         """Call ``method`` on every replica concurrently and wait for all calls.
 
         A failing replica never cancels the others: every in-flight call is
@@ -522,9 +530,19 @@ class GeneratorPool:
         propagates, so no replica observes the pool moving on while its
         cleanup is still running.
         """
+        async def timed_call(index: int, generator: Any, durations: list[float]) -> Any:
+            started = time.perf_counter()
+            result = await getattr(generator, method)(*args, **kwargs)
+            durations[index] = time.perf_counter() - started
+            return result
+
         tasks = [
-            asyncio.ensure_future(getattr(generator, method)(*args, **kwargs))
-            for generator in self._generators
+            asyncio.ensure_future(
+                timed_call(index, generator, elapsed)
+                if elapsed is not None
+                else getattr(generator, method)(*args, **kwargs)
+            )
+            for index, generator in enumerate(self._generators)
         ]
         try:
             results = await asyncio.gather(*tasks, return_exceptions=True)

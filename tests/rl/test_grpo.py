@@ -59,6 +59,18 @@ def test_group_advantages_uses_population_std():
     assert values == pytest.approx((-1.2247449, 0.0, 1.2247449))
 
 
+def test_group_advantage_denominator_matches_two_candidate_reference():
+    # A budget-cut sibling is removed before estimation. Its placeholder slot
+    # must not change the mean or population standard deviation of [correct,
+    # task-defined failure], matching a group that had only those two siblings.
+    reference = group_advantages([1.0, -1.0], _config(group_size=2))
+    sparse_slots = (1.0, -1.0, None)
+    candidates = [reward for reward in sparse_slots if reward is not None]
+    observed = group_advantages(candidates, _config(group_size=3))
+    assert observed == reference == pytest.approx((1.0, -1.0))
+    assert group_advantages([1.0, -1.0, 100.0], _config(group_size=3)) != reference
+
+
 def test_loss_uses_per_sequence_mean_then_batch_mean():
     # Both sequences have log-ratio log(1.1); lengths differ. Sequence means
     # therefore receive equal weight rather than global token weighting.

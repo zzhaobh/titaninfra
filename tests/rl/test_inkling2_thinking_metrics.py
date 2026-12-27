@@ -61,7 +61,7 @@ def _groups(*rollouts):
     return [RolloutGroup("group", "sample", rollouts)]
 
 
-def test_raw_thinking_counts_keep_truncation_and_reward_semantics():
+def test_thinking_summary_excludes_truncation_but_retains_raw_evidence():
     renderer = _Renderer(action=True)
     text = _rollout(
         (_MODEL, _THINK, 91, _END, _MODEL, _TEXT, 92, _END, _EOS),
@@ -75,9 +75,9 @@ def test_raw_thinking_counts_keep_truncation_and_reward_semantics():
     assert "block_metrics" not in summarize_rollout_groups(before)
     summary = summarize_rollout_groups(after)
     m = summary["block_metrics"]
-    assert m["thinking/observed_turns"] == m["thinking/opened_frames"] == 3
-    assert m["thinking/unclosed_frames"] == 1
-    assert m["thinking/closure_rate"] == pytest.approx(2 / 3)
+    assert m["thinking/observed_turns"] == m["thinking/opened_frames"] == 2
+    assert m["thinking/unclosed_frames"] == 0
+    assert m["thinking/closure_rate"] == pytest.approx(1.0)
     assert m["thinking/followed_by_text_frames"] == m["thinking/followed_by_action_frames"] == 1
     assert m["thinking/final_visible_turns"] == m["thinking/eos_turns"] == 2
     assert m["agent/task_success_rate"] == 0

@@ -84,7 +84,7 @@ from copy import deepcopy
 from dataclasses import replace
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from titaninfra.config import ExpertReplayConfig, VLLMConfig
 from titaninfra.rl.backends.vllm.client import (
@@ -93,12 +93,14 @@ from titaninfra.rl.backends.vllm.client import (
     VLLMGenerateClient,
 )
 from titaninfra.rl.backends.vllm.errors import VLLMVersionMismatchError
+from titaninfra.rl.backends.vllm.http import UrllibTransport
 from titaninfra.rl.backends.vllm.weights import VLLMWeightClient
 from titaninfra.rl.errors import RolloutPolicyError
 from titaninfra.rl.types import Completion, WeightVerification
 
 if TYPE_CHECKING:
     from titaninfra.rl.inkling2_draft_publication import DraftVerification
+    from titaninfra.rl.services.generator_kernels import GeneratorKernelBinding
 
 __all__ = [
     "GeneratorQuarantinedError",
@@ -187,6 +189,7 @@ class GeneratorService:
         draft_binding: Any = None,
         *,
         request_namespace: str | None = None,
+        kernel_binding: GeneratorKernelBinding | None = None,
     ) -> None:
         if detokenize is not None and not callable(detokenize):
             raise TypeError(
@@ -205,6 +208,10 @@ class GeneratorService:
                 "detokenize=(token_ids) -> text or parse_completion="
                 "(token_ids, finish_reason) -> assistant message mapping"
             )
+        self._kernel_binding = kernel_binding
+        self._kernel_receipt: dict | None = None
+        self._kernel_checked_version: int | None = None
+        self._kernel_lock = asyncio.Lock() if kernel_binding is not None else None
         self._weights = weights
         self._final_version = final_version
         self._last_full = 0
@@ -238,17 +245,14 @@ class GeneratorService:
         # Test seam: injected clients are used verbatim; otherwise the narrow
         # real clients are built from the same VLLMConfig (no I/O until called).
         self._owns_generate_client = generate_client is None
-        self._generate_client = (
-            generate_client
-            if generate_client is not None
-            else VLLMGenerateClient(
-                config,
-                detokenize=detokenize,
-                parse_completion=parse_completion,
-                expert_replay=expert_replay,
-                request_namespace=request_namespace,
-            )
+        # One lazy worker pool per replica, shared across policy versions.
+        # The rollout pool remains responsible for global admission.
+        self._generate_transport = (
+            UrllibTransport(config.base_url, config.request_timeout_seconds, max_workers=config.max_num_seqs)
+            if self._owns_generate_client and config.max_num_seqs is not None
+            else None
         )
+        self._generate_client = generate_client if generate_client is not None else self._new_generate_client(config)
         self._weight_client = weight_client if weight_client is not None else VLLMWeightClient(config)
         self._started = False
         self._paused = False
@@ -360,6 +364,8 @@ class GeneratorService:
             self._paused = True
             if self._config.inkling2_single_decode_split:
                 await self._check_decode_split()
+        if self._kernel_binding is not None:
+            self._kernel_receipt = await self._read_kernel_receipt()
         self._startup_version = admission_version
         self._awaiting_pool = admission_version is not None
         self._committed_checksums = dict(checksums)
@@ -372,8 +378,10 @@ class GeneratorService:
         return bootstrap_receipt
 
     async def close(self) -> None:
-        """Idempotent terminal state; performs no client calls."""
+        """Release owned generation workers without sending any control RPCs."""
         self._closed = True
+        if self._generate_transport is not None:
+            self._generate_transport.close()
 
     # ------------------------------------------------------------------
     # Generation
@@ -409,6 +417,30 @@ class GeneratorService:
         except VLLMVersionMismatchError as exc:
             self._quarantine(f"generation weight-version drift: {exc}", rollout_failure=True)
         self._check_completion_version(completion)
+        if self._kernel_lock is not None and self._kernel_checked_version != self._version:
+            # Concurrent first completions share one worker readback. A refresh resets all counters.
+            async with self._kernel_lock:
+                self._ensure_running()
+                self._check_completion_version(completion)
+                if self._kernel_checked_version != self._version:
+                    used = await self._read_kernel_receipt(require_calls=True)
+                    self._check_completion_version(completion)
+                    if request_id != completion.request_id:
+                        self._quarantine("generator kernel request ID mismatch", rollout_failure=True)
+                    # Completion validates contiguous full-token coverage for nonempty weight spans.
+                    spans = completion.weight_version_spans
+                    record = {
+                        "request_id": request_id,
+                        "policy_version": self._version,
+                        "weight_version": spans[-1][2] if spans else None,
+                        "completion_tokens": len(completion.token_ids),
+                        "previous": self._kernel_receipt,
+                        "current": used,
+                    }
+                    if logger.isEnabledFor(logging.INFO):
+                        logger.info("generator_kernel_request %s", json.dumps(record, sort_keys=True))
+                    self._kernel_receipt = used
+                    self._kernel_checked_version = self._version
         if self._draft_binding is not None:
             if binding is not self._draft_request or request_id != completion.request_id:
                 self._quarantine("online draft binding or request ID changed during generation", rollout_failure=True)
@@ -872,6 +904,9 @@ class GeneratorService:
                     raise GeneratorVerificationError("deferred admission requires verified online draft evidence")
                 self._pending_pair = (evidence, checksums, resume_server)
                 return evidence
+            refreshed = None
+            if self._kernel_binding is not None:
+                refreshed = await self._read_kernel_receipt(published=True)
             if resume_server:
                 start = time.monotonic()
                 await self._weight_client.resume()
@@ -884,6 +919,8 @@ class GeneratorService:
         except Exception:
             self._quarantined = True
             raise
+        if refreshed is not None:
+            self._kernel_receipt = refreshed
         self._commit_verified(evidence, checksums)
         return evidence
 
@@ -985,6 +1022,19 @@ class GeneratorService:
             "online_dspark_bootstrap_verified" if "warm_start_manifest_sha256" in request else "online_dspark_verified"
         )
         logger.info("%s %s", marker, json.dumps(summary, sort_keys=True, allow_nan=False))
+        return row
+
+    async def _read_kernel_receipt(self, *, published: bool = False, require_calls: bool = False) -> dict:
+        if self._kernel_binding is None:
+            raise GeneratorStateError("generator kernel readback needs a binding")
+        try:
+            row = await self._kernel_binding.readback(
+                self._weight_client, previous=self._kernel_receipt, published=published, require_calls=require_calls
+            )
+        except Exception as exc:
+            self._quarantine(f"generator kernel verification failed: {exc}", rollout_failure=require_calls)
+        if logger.isEnabledFor(logging.INFO):
+            logger.info("generator_kernel_verified %s", json.dumps(row, sort_keys=True))
         return row
 
     async def _check_decode_split(self, *, install: bool = False) -> None:
@@ -1116,7 +1166,7 @@ class GeneratorService:
                 rollout_failure=True,
             )
 
-    def _quarantine(self, reason: str, *, rollout_failure: bool = False) -> None:
+    def _quarantine(self, reason: str, *, rollout_failure: bool = False) -> NoReturn:
         self._quarantined = True
         logger.error("generator service quarantined: %s", reason)
         error_type = GeneratorRolloutPolicyError if rollout_failure else GeneratorVerificationError
@@ -1137,8 +1187,12 @@ class GeneratorService:
         client_config = self._config.model_copy(
             update={"policy_version": version, "expected_weight_version": label}
         )
-        self._generate_client = VLLMGenerateClient(
-            client_config,
+        self._generate_client = self._new_generate_client(client_config)
+
+    def _new_generate_client(self, config: VLLMConfig) -> VLLMGenerateClient:
+        return VLLMGenerateClient(
+            config,
+            generate_transport=self._generate_transport,
             detokenize=self._detokenize,
             parse_completion=self._parse_completion,
             expert_replay=self._expert_replay,

@@ -16,9 +16,10 @@ from typing import Any
 
 from titaninfra.config import PartialRolloutConfig
 from titaninfra.rl.agent.compaction import CompactionEvent
-from titaninfra.rl.agent.trajectory import Segment, segments
+from titaninfra.rl.agent.trajectory import HistoryRewriteProof, Segment, segments
 from titaninfra.rl.agent.tree import TrajectoryTree
 from titaninfra.rl.expert_replay import RoutedExpertsArtifact
+from titaninfra.rl.spec_decode import SpecDecodeMetrics
 from titaninfra.rl.vision import RenderedImage
 
 __all__ = [
@@ -79,11 +80,16 @@ class RolloutStatus(str, Enum):
     FIRST_PROMPT_TOO_LONG = "first_prompt_too_long"
 
     @property
+    def is_truncated(self) -> bool:
+        """Explicit budget cutoffs. A rejected first prompt never started."""
+        return self in (self.TRUNCATED_MAX_LENGTH, self.TRUNCATED_MAX_TURNS, self.TRUNCATED_PROMPT_TOO_LONG)
+
+    @property
     def is_trainable(self) -> bool:
         """Whether this status permits scoring and admission checks.
 
-        The controller separately excludes whole trajectories with a length
-        finish. Infra failures, unknown errors and prompt budget rejections
+        The controller separately excludes whole truncated trajectories.
+        Infra failures, unknown errors and prompt budget rejections
         never qualify, regardless of the completion.
         """
         return self in _TRAINABLE_STATUSES
@@ -173,7 +179,16 @@ class Completion:
     sampling_seed: int | None = None
     """Seed sent in this request's sampling parameters, if supplied by the client."""
 
+    spec_decode_metrics: SpecDecodeMetrics | None = None
+    """Optional speculative counters for this request. Missing counts are unknown."""
+
     def __post_init__(self) -> None:
+        metrics = self.spec_decode_metrics
+        if isinstance(metrics, Mapping):
+            # The turn ledger decodes nested records into mappings.
+            object.__setattr__(self, "spec_decode_metrics", SpecDecodeMetrics.from_payload(metrics))
+        elif metrics is not None and not isinstance(metrics, SpecDecodeMetrics):
+            raise ValueError("spec_decode_metrics must be a SpecDecodeMetrics record")
         token_ids = tuple(self.token_ids)
         spans = tuple(tuple(span) for span in self.weight_version_spans)
         cursor = 0
@@ -282,6 +297,7 @@ class Turn:
     prompt_prefix_len: int | None = None
     bridge_action: BridgeAction | str | None = None
     compaction_event: CompactionEvent | None = None
+    history_rewrite: HistoryRewriteProof | None = None
     images: tuple[RenderedImage, ...] = ()
     message_mask_json: str | None = None
     token_scales: tuple[float, ...] = ()
@@ -324,21 +340,31 @@ class Turn:
                 f"bridge_action must be a BridgeAction, string or None, got {type(action).__name__}"
             )
         object.__setattr__(self, "bridge_action", action)
+        if self.history_rewrite is not None and not isinstance(self.history_rewrite, HistoryRewriteProof):
+            raise ValueError(
+                "history_rewrite must be a HistoryRewriteProof or None, got "
+                f"{type(self.history_rewrite).__name__}"
+            )
+        if self.history_rewrite is not None and self.compaction_event is not None:
+            raise ValueError("history rewrite proof and compaction event are mutually exclusive")
         object.__setattr__(self, "images", tuple(self.images))
 
 
 @dataclass(frozen=True, slots=True)
 class RubricOutput:
-    """Reward produced by a rubric, with an optional per-metric breakdown."""
+    """Reward produced by a rubric, with optional task-success evidence."""
 
     reward: float
     breakdown: Mapping[str, Any] | None = None
+    success: bool | None = None
 
     def __post_init__(self) -> None:
         reward = float(self.reward)
         if not math.isfinite(reward):
             raise ValueError(f"reward must be finite, got {self.reward!r}")
         object.__setattr__(self, "reward", reward)
+        if self.success is not None and not isinstance(self.success, bool):
+            raise ValueError(f"success must be bool or None, got {self.success!r}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -445,6 +471,11 @@ class Rollout:
         return segments(self.turns)
 
     @property
+    def is_truncated(self) -> bool:
+        """Exclude all turns from statistics if any turn hit its length limit."""
+        return self.status.is_truncated or self.has_length_finish
+
+    @property
     def has_length_finish(self) -> bool:
         """A partial turn excludes its entire trajectory from ranking and supervision."""
         return any(turn.completion.finish_reason == "length" for turn in self.turns)
@@ -497,8 +528,9 @@ class RolloutGroup:
     ``advantages`` optionally carries the algorithm-dispatched per-rollout
     advantages in original sibling order. A ``None`` entry denotes a length
     exclusion, distinct from an eligible sibling with zero advantage.
-    ``candidate_indices`` preserves the original slots for both estimation
-    and packing. Status, reward and signal checks remain with the controller.
+    ``candidate_indices`` preserves original slots for estimation and packing.
+    It excludes unfinished budget cutoffs and non-scoreable outcomes while
+    keeping completed task failures available for group-relative learning.
     """
 
     group_id: str
@@ -519,8 +551,14 @@ class RolloutGroup:
                 raise ValueError(f"rollouts must contain Rollout records, got {type(rollout).__name__}")
         object.__setattr__(self, "rollouts", rollouts)
         candidates = tuple(
-            index for index, rollout in enumerate(rollouts)
-            if not rollout.has_length_finish
+            index
+            for index, rollout in enumerate(rollouts)
+            if (
+                rollout.status.is_trainable
+                and bool(rollout.turns)
+                and not rollout.is_truncated
+                and rollout.status is not RolloutStatus.REPETITION
+            )
         )
         object.__setattr__(self, "candidate_indices", candidates)
         if self.advantages is not None:

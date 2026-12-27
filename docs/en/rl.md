@@ -32,7 +32,7 @@ environment = FunctionEnvConfig(
 rubric = FunctionRubricConfig(fn=math_env.reward)  # Score the sampled answer.
 algorithm = GRPOConfig(
     num_prompts_per_step=1,  # Number of questions per draw.
-    group_size=2,  # Sample two replies per question. Set train.global_batch_size to 1 × 2.
+    group_size=2,  # Sample two replies per question.
     clip_epsilon=0.2, kl_coef=0.0,  # Use the supported zero-KL objective.
     normalize_advantage=True, advantage_epsilon=1e-6,  # Normalize within each group.
     loss_reduction="token_mean",  # Average over eligible action tokens.
@@ -47,11 +47,31 @@ algorithm = GRPOConfig(
    sends the messages to vLLM for each sibling. Each completion carries
    its own sampled token IDs, behavior log probabilities and policy version.
    The reference answer stays in metadata for scoring.
-3. **Build the update.** The rubric scores each completion. GRPO compares
-   eligible rewards within the group. With two completed answers and binary
+3. **Build the update.** GRPO compares eligible rewards
+   within the group. With two completed answers and binary
    scores, one correct and one incorrect gives a learning signal. Two equal
    rewards yield an empty draw. The stream advances without an optimizer
    update. The trainer packs admitted trajectories and masks prompt tokens.
+
+**For RL rollouts, exclude the entire trajectory if generation is cut
+short in any turn.** Apply this before computing group statistics or
+pooling across ranks during training, rollout preflight, online RL
+evaluation and comparisons of generated RL trajectories. Exclude every
+turn from both the numerator and denominator for rewards, success rates,
+variance, advantages, loss and token-level precision. Preserve genuine
+zero rewards on completed answers. Never score a cutoff as incorrect.
+
+Report the eligible count for each metric. For paired comparisons, keep
+only pairs eligible on both sides. Skip empty groups. If no eligible
+observations remain, report the metric as unavailable. Keep raw records
+for audit. Report attempts, truncations and the truncation rate
+(truncations divided by attempts). Include every attempt in elapsed time
+and GPU cost.
+
+Independent benchmarks keep every question in the fixed denominator,
+including those with a response that hit the length limit. Follow the
+benchmark's scoring protocol. The RL rule does not change how SFT or
+pretraining handles data truncation, padding, packing or loss masks.
 
 **Omit `train.data_loading` for RL.** Both explicit ordinary modes, including
 the default `"streaming"`, fail validation. `RLConfig` leaves the shared
@@ -68,10 +88,9 @@ arguments. The dataset field itself takes a trusted `module:attribute` path.
 The default `"stream"` mode skips the restored data cursor on resume. If
 the source runs out before the next complete draw, training stops with an
 error. With `"fixed_batch"`, the controller reuses the first
-`num_prompts_per_step` distinct prompts and generates fresh replies. When
-changing either group dimension, update `train.global_batch_size` to their
-product and check rollout concurrency. A fixed set of questions does not
-freeze the policy or its responses.
+`num_prompts_per_step` distinct prompts and generates fresh replies.
+Omit `train.global_batch_size` and tune rollout concurrency independently.
+See [batch sizing](rl-settings.md#1-recipe) for the packing and update rules.
 
 <a id="debug-rl"></a>
 
@@ -149,6 +168,38 @@ Run the complete [Kimi-VL GRPO](../../README.md#grpo) or [PPO](../../README.md#p
 | [examples/rl/kimi_if.py](../../examples/rl/kimi_if.py) | Instruction-following PPO over the IF gym: single-turn or three-turn conversations with cumulative per-turn constraint scoring. |
 
 Build `RLConfig` on CPU to check the parameters. Calling `RLTrainer(config, hf_ckpt_path=hf).run()` starts the runtime. The returned `RLResult.steps` counts optimizer updates committed during this invocation. Check `manifest.json` for draw counts, failures, policy versions and the latest durable checkpoint. In logs-only mode, `ckpt_dir` is `None`.
+
+### Fixed Kimi math for throughput checks
+
+[The fixed recipe](../../examples/rl/kimi_fixed_math.py) takes the longest rendered
+prompt across both splits as `max_prompt_tokens`. Every draw requests fresh
+answers to the same ordered questions. The default is 16 questions × 16
+answers, a 32,768-token window and temperature 0.8. The experimental
+DeepEP and DistMuon combination uses Kimi-VL-A3B, two EP2 trainer replicas
+and a frozen vision encoder. Select `optimizer="AdamW", ep_backend="standard"`
+for the control. Set `dispatch="early", groups_per_batch=2` to overlap
+backward calls with generation. Only a complete draw can advance the policy.
+
+For synchronous early dispatch, `ready_window` bounds how far a completed
+group can move ahead of the oldest unfinished question. Omit it to keep
+the original order. A window of 16 on a 16-question panel allows any
+ready group to run. All siblings still finish. Exclude length stops before
+computing group advantages. Flat groups consume rollout time and contribute
+no loss. An empty draw moves the data cursor without updating the policy.
+
+To reduce work on padding, set `packed_trim_alignment=8192` for a 32K
+window. Each packed row keeps every real token and its ordered expert
+routes. The longest occupied prefix across DP ranks determines the
+aligned width. This setting also works with Kimi-VL ordered R3 in async
+group mode. The response budget stays the same.
+
+For a separate throughput experiment, use `AsyncConfig(group_mode=True,
+max_policy_age=1, stale_policy="drop")`, stream input, PPO clipping and
+no online evaluation. Each update needs the requested number of eligible
+groups, so it can consume more questions than the fixed panel. Compare
+committed loss tokens per second from first admission through final
+verified publication. Include empty draws and time spent draining
+in-flight requests. Report startup and final checkpoint costs separately.
 
 ### Geometry3K with Kimi-VL
 
@@ -516,7 +567,9 @@ The runtime has two sides on the same NCCL world:
   seeds to share common random numbers (CRN) per prompt, sibling and turn across
   versions for checkpoint reevaluation and paired comparisons. Evaluation manifest
   records include `seed`, `num_prompts`, `siblings_per_prompt` and `total_rollouts`
-  (for example, 16 × 4 = 64).
+  (for example, 16 × 4 = 64 attempts). For reward deltas, use
+  `comparison.num_reward_samples`. It counts prompts with eligible scores
+  on both sides. Each side averages its remaining scored replies per prompt.
 
 ## Instruction-following gym (IFEval/MultiIF compatible)
 
@@ -544,8 +597,9 @@ Multi-IF datasets:
 - **Cumulative per-turn scoring.** Every assistant turn is scored against that
   turn's own cumulative constraint list; the rollout scalar is the fraction of
   satisfied constraint instances across attempted plus missing turns, with
-  per-turn pass fractions reported separately. Unattempted turns of partial
-  rollouts count as failed; infrastructure failures never receive rewards.
+  per-turn pass fractions reported separately. The service excludes truncated
+  trajectories before scoring. For remaining candidates, missing turns
+  count as failed. Infrastructure failures receive no reward.
 - **Turn budget.** `IFGymConfig.source` selects the conversation shape:
   `builtin_single`/`ifeval` run single-turn, `builtin_multi`/`multi_if` run
   three-turn conversations under the bounded message environment.
@@ -557,7 +611,7 @@ other combinations:
 
 | Dimension | Supported in this release |
 |---|---|
-| Model | `kimi_k2_7/Kimi-VL-A3B` in the 1.4.0 release. The development branch also uses `inkling2_loop/Mini` for text GRPO debugging as described below |
+| Model | `kimi_k2_7/Kimi-VL-A3B` in the 1.4.0 release. The development branch also uses `inkling2_loop/Mini` for text GRPO debugging as described below. See the separate [Qwen3-0.6B chat GRPO requirements](rl-settings.md#qwen3-chat-grpo) for that model's narrower scope. |
 | Parallelism | RL requires TP=PP=1. These Kimi examples use CP=1 and EP2 or EP4. Mini requires CP=1 and EP dividing its shard size and 128 experts. |
 | Topology | `DisjointGPUConfig` for separate devices or `ColocatedGPUConfig` for full or partial sharing. Both layouts support synchronous steps. |
 | Algorithms | DAPO, CISPO, IcePop, DPPO, Dr.GRPO; GSPO; GRPO; critic-free PPO (`batch_mean`); actor-critic PPO (`gae` + `CriticConfig`, shared value head, token-level GAE, synchronous-only); optional decoupled `tis=TISConfig(...)` on GRPO and critic-free PPO (real-machine validated on GRPO with synchronous fresh + DCP resume) |
@@ -589,6 +643,16 @@ visit. The trainer computes fresh router scores at those IDs. A standalone
 It also enables `generator.enable_prefix_caching` if omitted. Setting that
 field to `False` conflicts with R3. Leave `record_artifacts=False` to replay
 routes without saving the full route payload in the rollout log.
+
+For a single-turn evaluation, set `evaluation.seed` and
+`algorithm.expert_replay.record_artifacts=True` to inspect each answer
+in `manifest.json` under `evaluations[].validation_slots`. The entry
+includes the request ID, actual sampling seed, policy version, generated
+token count, finish reason, reward and digests of tokens and logprobs.
+Missing answers keep their slot with zero generated tokens. Seeded
+Geometry3K evaluation also records these entries with artifact logging off.
+The evaluator keeps only identities, rewards and completion tokens in
+memory for paired comparisons. Training rollout logs have their own settings.
 
 Set `expert_replay=ExpertReplayConfig(enabled=False)` on the algorithm for
 Kimi image GRPO or objectives such as GSPO that reject replay.
@@ -737,10 +801,32 @@ KL under matching support. Compute Kish ESS/N as sum(r)^2 / (N * sum(r^2))
 across all active ranks. Empty ranks contribute no actions. Missing evidence
 is unavailable, never a perfect score.
 
-Inspect `train/logprob_over_0_1_fraction`, `train/logprob_abs_diff_max` and
-`train/logprob_abs_diff_p99_max` (largest rank p99). Diagnose isolated tails
-on identical inputs. Compare loss, gradients and updates before changing
-thresholds. Simulated TIS metrics use `train/tis_shadow_*`. Applied correction
+For routine comparisons, use `train/logprob_abs_diff_mean` (MAE) ≤ 0.1
+as a guide. Check that most actions are within 0.1, the remaining errors
+are small and training stays stable. Inspect loss, gradients, updates and
+clipping over comparable work. A single peak alone does not warrant a rerun.
+These scalars pool all valid actions in the step. They do not filter by
+policy age. For a mixed-version step, use per-action evidence to isolate
+the current version, or compare a step containing only fresh actions.
+
+| Question | Pooled metric |
+|---|---|
+| How many valid actions have an absolute gap above 0.1? | `train/logprob_over_0_1_count` out of `train/ulp_tokens` |
+| What percentage is that? | 100 × `train/logprob_over_0_1_fraction` |
+| By how much do those actions exceed 0.1? | `train/logprob_over_0_1_excess_mean` and `train/logprob_over_0_1_excess_max` |
+
+Only actions above 0.1 enter the excess mean. For example, one gap of
+0.114415 and three gaps within 0.1 give
+1/4 (25%) and a mean and maximum excess of 0.014415. With valid actions
+and zero exceedances, both excess metrics report zero. If a historical
+record gives only the mean and maximum absolute gap, a maximum at or below
+0.1 rules out exceedances. Above 0.1, report the fraction as unknown.
+The exporter omits the fraction when an active rank lacks the count. Inspect
+`train/logprob_abs_diff_max` and `train/logprob_abs_diff_p99_max` (the
+largest rank p99) for concentration. The [optional strict checks](#pre-optimizer-parity)
+apply their own per-rank limits.
+
+Simulated TIS metrics use `train/tis_shadow_*`. Applied correction
 uses `train/tis_clip_fraction` and `train/tis_mean_weight`.
 
 For token-level GRPO and DAPO, `train/ratio_clipped_frac` counts valid
@@ -762,9 +848,20 @@ Check gradient-norm clipping separately.
 
 `train.logging.rl.parity.mode` defaults to `off`. `native` checks finite selected FP32 logprobs per rank across the packed step: default maximum floored ULP 2³⁰, mean absolute gap ≤ 0.05 and at most 10% of gaps above 0.1. `bitwise` requires identical FP32 bits, including signed zero. A failing rank stops the update before the optimizer.
 
-### 2026-12 vLLM 0.34 & PD evaluation
+### Earlier Kimi-VL serving results
 
-An isolated generator matched 128/128 greedy tokens against 0.33.1 and passed two single-tensor NCCL publishes. Full-model publish and training still gate the upgrade. On two GPUs with 16 requests (concurrency 4, 2048 prefill / 64 decode), regular replicas delivered 105.76 output tok/s versus 91.75 with 1P+1D. PD was 13.25% slower; regular non-PD replicas remain the default.
+With Kimi-VL-A3B-Instruct, vLLM `0.34.0` matched all 128 greedy token IDs
+from `0.33.1.dev0` and passed two single-tensor NCCL transfers. A separate
+`0.34.0` run completed two full-model NCCL publications and two synchronous
+GRPO updates. A new process restored step 1, sampled again and committed
+version 2.
+
+Both arms of the prefill/decode comparison used `0.33.1.dev0` on two GPUs
+with no trainer. Each arm served 16 requests at concurrency 4, with 2,048
+input and 64 output tokens per request. Two regular TP1 replicas delivered
+105.76 output tokens/s in aggregate. One prefill and one decode worker
+delivered 91.75, down 13.25%. Regular replicas remain the default. Measure
+the current release and end-to-end RL throughput separately.
 
 ## Runtime environment
 
@@ -773,7 +870,8 @@ and builds vLLM `0.35.0+titaninfra.cu132.fi078` with FlashInfer 0.7.8.
 Install torchmonarch and the GPU dependencies for your recipe. The
 server's `/version` must match the worker's installed vLLM version,
 including the local build label. The [legacy full image](../../docker/titaninfra-full.Dockerfile)
-uses an earlier release and needs a separate compatibility check.
+defaults to `0.33.0`, which fails the [managed server check](../../titaninfra/rl/backends/vllm/identity.py)
+for the [required release](../../titaninfra/_vllm_version.py).
 
 Check the versions listed in a precompiled kernel warning. The root
 image installs `flashinfer-python` and `flashinfer-cubin` together.
@@ -970,9 +1068,17 @@ so a bounded length preference remains bounded. Omit the field (the default)
 to preserve the original scoring and config payload. Raw rubric rewards
 and evaluation are unchanged. The rollout metrics expose
 `reward/length_penalty/{eligible_groups,eligible_responses,length_only_groups,penalized_responses,raw_reward_mean,training_reward_mean,penalty_mean}`;
-`reward/zero_variance_groups` still counts raw-reward variance, so read it next
-to `admission/accepted` and the length-penalty fields. Checkpoint resume binds
-the configured penalty to the committed sidecar.
+`reward/zero_variance_groups` counts groups whose eligible rubric scores
+have zero variance before length shaping. Compare it with `admission/accepted`
+and the length-penalty fields. In controller reports,
+`reward/accepted_trajectories` counts actual admissions.
+
+For example, two completed answers score 1 each and a third is truncated.
+The two eligible scores have mean 1 and variance 0. Without shaping,
+GRPO admits no trajectories from this group. Report truncation as
+1 of 3 attempts. Frozen evaluation reports eligibility without
+updating the model. Checkpoint resume binds the configured penalty to
+the committed sidecar.
 
 Both entries use `rollout.effort=0.0` (`"none"`) by default. The model can
 still generate thinking tokens. In `build_config()`, set `reasoning_effort`
@@ -1030,12 +1136,17 @@ In the original 1,024-token pilot, GSM8K at effort 0.1 yielded 64/72 correct res
 
 ## Rollout supervision
 
-For the opening Kimi example, set `expert_replay=ExpertReplayConfig(enabled=False)` on the algorithm before passing `rollout_config` as `RLConfig(rollout=..., ...)`. Check both training and serving windows against the new combined budget of 2,560 tokens.
+In the [README GRPO example](../../README.md#grpo), set
+`expert_replay=ExpertReplayConfig(enabled=False)` in `GRPOConfig`. Replace the
+original `rollout = RolloutConfig(...)` with the block below **before** building
+`RLGeneratorConfig`. Keep `RLConfig(rollout=rollout, ...)` so both use the same
+temperature, seed and response limit. The prompt and response together need
+2,560 tokens in both the training and serving windows.
 
 ```python
 from titaninfra.config import RolloutConfig
 
-rollout_config = RolloutConfig(
+rollout = RolloutConfig(
     temperature=1.0,  # Keep the original logit scale.
     top_p=1.0,  # Keep the full probability mass.
     top_k=0,  # Disable top-k filtering.
@@ -1048,7 +1159,7 @@ rollout_config = RolloutConfig(
         "type_overrides": {"thinking": 0.25, "text": 1.0, "tool_use": 2.0},  # Scale block losses.
     },
 )
-print(rollout_config.model_dump_json())  # Inspect the resolved settings.
+print(rollout.model_dump_json())  # Inspect the resolved settings.
 ```
 
 Set `rollout.message_mask` on GRPO or PPO `batch_mean` recipes. Omit it for legacy behavior. `all_assistant` (default) keeps eligible sampled actions; `last_assistant` keeps the final response; `last_user_turn` keeps actions after the last user query, including tool calls. Set `EnvStep(user_query=False)` for observations represented as user messages. Prompts, tool results and environment input stay masked.
@@ -1083,7 +1194,10 @@ For continuous `kimi_vl` text use `sft_mask_mode="manual"` and pass the same `Me
 
 For `last_user_turn`, check the result against the trusted rollout. Suppose each of three replies has two eligible targets including its stop. With `query_start=[0,1,1]`, the third prompt carries a user-role observation (`user_query=False`): keep four targets across replies 2 and 3. With `[0,1,2]`, identical tokens represent a new query: keep only the two targets in reply 3. For a continuing query, `verified_sft_record` writes `user_query=False` on the user message. Replay rejects a conflicting flag or a missing observation flag in a saved row. Recheck saved rows with `verified_sft_record` for matching token IDs, labels and effective weights at every position.
 
-Qwen3 strict replay: `verified_sft_record` supports a single user → assistant tool call → paired tool result → optional `Observation:` → assistant text (optionally explicit thinking). Use manual SFT and the same `MessageMaskConfig` on both sides; only `tool_use` may override the multiplier. For the five-message LocalToolEnv form, both turns require `query_start=0` and the exact EXTEND prompt. The saved user observation requires `user_query=false` and stays masked. Grain re-encodes either form, masks the separator after the first stop, excludes the final separator and omits the injected empty thinking envelope for plain replies. Keep both turns of `rl_replay` and the original messages together.
+**Qwen3 offline replay.** This check covers saved trajectories.
+For live training, follow the separate [Qwen3-0.6B chat GRPO requirements](rl-settings.md#qwen3-chat-grpo).
+
+For Qwen3, `verified_sft_record` supports a single user → assistant tool call → paired tool result → optional `Observation:` → assistant text (optionally explicit thinking). Use manual SFT and the same `MessageMaskConfig` on both sides; only `tool_use` may override the multiplier. For the five-message LocalToolEnv form, both turns require `query_start=0` and the exact EXTEND prompt. The saved user observation requires `user_query=false` and stays masked. Grain re-encodes either form, masks the separator after the first stop, excludes the final separator and omits the injected empty thinking envelope for plain replies. Keep both turns of `rl_replay` and the original messages together.
 
 ## Block monitoring
 

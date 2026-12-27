@@ -4,6 +4,7 @@ import pytest
 
 from tests.conftest import make_test_model_config, make_test_train_config
 from titaninfra.config import ClusterConfig, preflight
+from titaninfra.config._dist_muon import validate_mini_muon_shard, validate_muon_layout
 from titaninfra.config._grain import validate_mini_grain
 
 
@@ -136,6 +137,20 @@ def test_dist_muon_text_sft_checks_the_update_shape_before_provisioning(replicas
     invalid = train.model_copy(update={"global_batch_size": 16})
     with pytest.raises(ValueError, match="DistMuon Inkling-2-Mini Grain SFT profile.*global_batch_size"):
         preflight(model=model, train=invalid, cluster=cluster).require_valid()
+
+
+@pytest.mark.parametrize("replicas,ep", [(2, 4), (1, 8)])
+def test_dist_muon_sft_requires_cuda_storage_before_launch_and_during_grain_binding(replicas, ep):
+    model, train = _dist_muon_config(replicas, ep)
+    cluster = ClusterConfig(gpus_per_node=8)
+    baseline = preflight(model=model, train=train, cluster=cluster).require_valid()
+    offloaded = model.model_copy(update={"cpu_offload": True})
+    with pytest.raises(ValueError, match="cpu_offload=False"):
+        validate_muon_layout(train, offloaded)
+    with pytest.raises(ValueError, match="cpu_offload=False"):
+        preflight(model=offloaded, train=train, cluster=cluster).require_valid()
+    with pytest.raises(ValueError, match="cpu_offload=False"):
+        validate_mini_muon_shard(offloaded, train, baseline.mesh.dp_shard)
 
 
 def test_non_grain_and_other_families_do_not_inherit_mini_rules():

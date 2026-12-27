@@ -20,6 +20,7 @@ from titaninfra.config._model_manifest import validate_model_execution
 from titaninfra.config._moe_balance import resolve_coefficients
 from titaninfra.config._pipeline import validate_context_parallel_model, validate_ep_backend, validate_pipeline_model
 from titaninfra.config._regions import region_remat_config, validate_region_model
+from titaninfra.config.kernels import KernelConfig
 
 _KNOWN_MOE_PATTERNS = (
     "A3B",
@@ -269,6 +270,11 @@ class ModelConfig(ConfigModel):
         default=False, description="Offload FSDP parameters, gradients and optimizer states to the CPU."
     )
 
+    kernels: KernelConfig = Field(
+        default_factory=KernelConfig,
+        exclude_if=lambda value: not value.overrides,
+        description="Typed component overrides for ordinary training. Leave empty to retain model defaults.",
+    )
     kernel_impls: list[str] = Field(
         default_factory=list,
         description=(
@@ -692,15 +698,10 @@ class ModelConfig(ConfigModel):
         # An externally restored model must not bypass dispatcher selection at EP1.
         validate_ep_backend(self.ep, self.ep_backend)
         if self.fsdp_symm_mem_scope is not None and "LOCAL_RANK" in os.environ:
-            import torch
+            from titaninfra.utils.distributed import symmetric_memory_device
 
-            if torch.cuda.is_available():
-                from torchtitan.tools.utils import get_local_device
-
-                # ParallelismConfig checks the current device before the engine
-                # binds it. The launcher may mask even a nonzero rank to GPU 0.
-                with torch.cuda.device(get_local_device()):
-                    return self._build_parallelism_config()
+            with symmetric_memory_device():
+                return self._build_parallelism_config()
         return self._build_parallelism_config()
 
     def _build_parallelism_config(self):

@@ -28,7 +28,7 @@ environment = FunctionEnvConfig(
 rubric = FunctionRubricConfig(fn=math_env.reward)  # Score the sampled answer.
 algorithm = GRPOConfig(
     num_prompts_per_step=1,  # Number of questions per draw.
-    group_size=2,  # Sample two replies per question. Set train.global_batch_size to 1 × 2.
+    group_size=2,  # 每道题采样两个回答。
     clip_epsilon=0.2, kl_coef=0.0,  # Use the supported zero-KL objective.
     normalize_advantage=True, advantage_epsilon=1e-6,  # Normalize within each group.
     loss_reduction="token_mean",  # Average over eligible action tokens.
@@ -38,7 +38,18 @@ algorithm = GRPOConfig(
 
 1. **读取一道题。** [数据集构造器](../../titaninfra/rl/datasets/gsm8k.py)使用固定种子，从指定版本的 GSM8K 训练集抽取子集。每条 `Sample` 包含消息、唯一 ID 和参考答案等元数据。
 2. **生成两份回答。** [采样函数](../../examples/rl/math_env.py)为同一题调用两次 vLLM。每份回答都携带实际采样的 token ID、行为策略的对数概率和策略版本。参考答案留在元数据中供评分使用。
-3. **组成训练批次。** 评分函数给每份回答打分，GRPO 在同题组内比较有效奖励。两份完整回答按对错计分，一对一错才有学习信号。如果两份得分相同，本次抽取为空步，数据游标前进，优化器不更新。训练器打包通过筛选的轨迹，屏蔽提示词位置的损失。
+3. **组成训练批次。** GRPO 在同题组内比较有效奖励。两份完整回答按对错计分，一对一错才有学习信号。如果两份得分相同，本次抽取为空步，数据游标前进，优化器不更新。训练器打包通过筛选的轨迹，屏蔽提示词位置的损失。
+
+**仅对 RL 采样轨迹，任一轮生成截断就排除整条轨迹。** 在训练、采样预检、RL 在线评估
+和跨引擎对比 RL 轨迹时，都要在计算组内统计量或跨卡汇总前排除截断轨迹。其所有轮次都不计入奖励、成功率、方差、优势、损失和
+逐 token 精度指标的分子与分母。完整回答的真实零分要保留，截断回答不能算作答错。
+
+每项指标都要报告有效样本数。配对比较只保留两侧都有效的样本对。跳过空组，
+若没有有效观测，该指标记为不可用。保留原始记录供核查，单独报告截断轨迹数和
+截断率（截断轨迹数除以尝试次数）。总耗时和 GPU 成本包含全部尝试。
+
+独立基准评测按原协议计分，分母保留固定题集的全部题目，即使回答达到长度上限也不删题。
+这条 RL 规则不改变 SFT 或预训练的数据截断、填充、打包和损失掩码。
 
 **RL 配方须省略 `train.data_loading`。** 显式指定两种普通训练模式中的任何一种都会校验失败，
 包括默认值 `"streaming"`。`RLConfig` 保留传入的共享 `TrainConfig` 原样，
@@ -49,7 +60,7 @@ algorithm = GRPOConfig(
 `environment.dataset` 指定的可信 `模块:属性` 路径找到任务构造器，构造迭代器时传入
 `dataset_kwargs`。例如，`/data/math.jsonl` 应传给读取器的路径参数。
 
-默认的 `"stream"` 模式按顺序消费题目，恢复时跳过已保存游标之前的样本。剩余题目不足以凑齐一次抽取时会报错。`"fixed_batch"` 模式重复使用开头的 `num_prompts_per_step` 道不同题目，每次用当前可用的策略重新生成回答。修改每次题数或每题采样数后，将 `train.global_batch_size` 更新为二者的乘积，并检查采样并发上限。
+默认的 `"stream"` 模式按顺序消费题目，恢复时跳过已保存游标之前的样本。剩余题目不足以凑齐一次抽取时会报错。`"fixed_batch"` 模式重复使用开头的 `num_prompts_per_step` 道不同题目，每次用当前可用的策略重新生成回答。建议省略 `train.global_batch_size`，独立调节采样并发。打包容量和更新规则见[批量设置](rl-settings.md#1-配方)。
 
 <a id="debug-rl"></a>
 
@@ -126,6 +137,29 @@ with TemporaryDirectory() as tmp:
 | [examples/rl/kimi_if.py](../../examples/rl/kimi_if.py) | IF gym 上的指令遵循 PPO：单轮或三轮对话，逐轮累计约束计分。 |
 
 构造 `RLConfig` 可以在 CPU 上检查参数。调用 `RLTrainer(config, hf_ckpt_path=hf).run()` 才会启动运行时。返回的 `RLResult.steps` 统计本次调用提交的优化器更新。检查 `manifest.json` 中每次抽取的计数、失败记录、策略版本和最近的持久检查点。仅记录日志时，`ckpt_dir` 为 `None`。
+
+### 用固定题集测 Kimi 训练吞吐
+
+[固定题集配方](../../examples/rl/kimi_fixed_math.py) 用训练集和留出集渲染后的最长提示设置
+`max_prompt_tokens`。默认每轮按固定顺序遍历 16 道题，每题重新生成 16 个回答，
+总窗口为 32,768，温度为 0.8。实验配置使用 Kimi-VL-A3B、两个 EP2 训练副本、
+DeepEP 和 DistMuon，冻结视觉编码器。设置 `optimizer="AdamW", ep_backend="standard"`
+可运行对照。设置 `dispatch="early", groups_per_batch=2` 可在生成期间每两组提前反传，
+整轮收齐后才更新策略。
+
+同步提前反传时，`ready_window` 限定已完成的组能从最早未完成的题向后查看多少题。
+省略该参数时按原题序派发。16 题配 `ready_window=16` 时，任意已完成的组都可以先训练。
+每题仍收齐全部回答，先排除截断回答再计算组内优势。零方差组计入生成成本，损失贡献为零。
+整轮为空时只推进数据游标，策略版本保持不变。
+
+在 32K 窗口下可设 `packed_trim_alignment=8192`，按每行所有 DP rank 中最长的有效前缀
+向上对齐执行宽度。只裁掉共同的右侧填充，保留真实 token 和有序专家路由。Kimi-VL 的异步
+组模式配合有序 R3 也支持该选项。回答预算保持不变。
+
+单独测异步吞吐时，使用 `AsyncConfig(group_mode=True, max_policy_age=1, stale_policy="drop")`、
+流式数据和 PPO 裁剪，关闭在线评测。每次更新要收齐指定数量的合格组，实际用题数可能超过
+固定题集。用首次准入至最后一次发布验证通过的墙钟时间计算每秒已提交的有效 loss token，
+计入空轮和排空在途请求的等待。另报启动和最终检查点成本。
 
 ### 用 Kimi-VL 跑 Geometry3K
 
@@ -426,7 +460,9 @@ loss mask 逐 token 对齐。
 - **配对评估。** `EvaluationConfig.seed` 默认为 `None`（非配对）。设为非负整数时，
   `generator.seed` 也必须非空。固定两者可让各版本按提示、同组样本索引和轮次共享随机数（CRN），
   便于复评同一检查点和配对比较。评估 manifest 记录 `seed`、`num_prompts`、
-  `siblings_per_prompt` 和 `total_rollouts`（例如 16 × 4 = 64）。
+  `siblings_per_prompt` 和 `total_rollouts`（例如 16 × 4 = 64 次尝试）。
+  奖励差值的分母是两侧都有有效评分的题目数 `comparison.num_reward_samples`。
+  每侧先按题目对保留的已评分回答求均值。
 
 ## 指令遵循 gym（兼容 IFEval/MultiIF）
 
@@ -449,8 +485,8 @@ loss mask 逐 token 对齐。
   适配器在运行时下载固定 revision，其非商业许可约束你的使用。
 - **逐轮累计计分。** 每个 assistant 轮次按该轮自身的累计约束列表评分；
   rollout 标量是已尝试加缺失轮次中满足的约束实例比例，逐轮通过率在
-  breakdown 中单独报告。部分 rollout 中未尝试的轮次按失败计；基础设施
-  失败永远不得奖励。
+  breakdown 中单独报告。服务在评分前排除整条截断轨迹。剩余候选中
+  未尝试的轮次按失败计。基础设施故障不计奖励。
 - **轮次预算。** `IFGymConfig.source` 选择对话形状：
   `builtin_single`/`ifeval` 为单轮，`builtin_multi`/`multi_if` 在有界消息
   环境下运行三轮对话。
@@ -461,7 +497,7 @@ loss mask 逐 token 对齐。
 
 | 维度 | 本 release 支持 |
 |---|---|
-| 模型 | `kimi_k2_7/Kimi-VL-A3B`。当前开发分支另用 `inkling2_loop/Mini` 调试纯文本 GRPO，见下文 |
+| 模型 | `kimi_k2_7/Kimi-VL-A3B`。当前开发分支另用 `inkling2_loop/Mini` 调试纯文本 GRPO，见下文。[Qwen3-0.6B 对话 GRPO](rl-settings.md#qwen3-对话-grpo) 的适用范围更窄，请单独核对。 |
 | 并行 | RL 要求 TP=PP=1。这里的 Kimi 示例用 CP=1 和 EP2 或 EP4。Mini 要求 CP=1，EP 同时整除分片数和 128 个专家。 |
 | 拓扑 | 分卡用 `DisjointGPUConfig`，全部或部分同卡用 `ColocatedGPUConfig`。两种布局都支持同步训练。 |
 | 算法 | DAPO、CISPO、IcePop、DPPO、Dr.GRPO；GSPO；GRPO；critic-free PPO（`batch_mean`）；actor-critic PPO（`gae` + `CriticConfig`，共享 value head，token 级 GAE，仅同步）；GRPO 与 critic-free PPO 可选解耦 `tis=TISConfig(...)`（GRPO 同步 fresh + DCP resume 已真机验证） |
@@ -489,6 +525,14 @@ R3 在每次访问模型层时按 vLLM 原始 top-k 顺序重放每个 token 的
 `kimi_k2_7/Kimi-VL-A3B` 和 `inkling2_loop/Mini` 会自动开启 R3，
 同时在未指定时开启 `generator.enable_prefix_caching`。显式关闭前缀缓存会与 R3 冲突。
 保留 `record_artifacts=False` 仍会执行回放，只在采样日志中省去完整路由数据。
+
+单轮评测同时设置 `evaluation.seed` 和
+`algorithm.expert_replay.record_artifacts=True` 后，可在 `manifest.json`
+的 `evaluations[].validation_slots` 中逐条核对请求 ID、实际采样种子、策略版本、
+生成 token 数、结束原因、奖励，以及 token 和 logprob 的摘要。未生成回答的
+位置仍会保留，生成 token 数为零。指定种子的 Geometry3K 评测在关闭路由记录时
+也会保留这些字段。评测器在内存中只保留配对所需的标识、奖励和生成 token。
+训练采样日志由独立设置控制。
 
 Kimi 图像 GRPO 和 GSPO 等不接受回放的目标要求在算法中设置
 `expert_replay=ExpertReplayConfig(enabled=False)`。
@@ -608,9 +652,27 @@ PY
 `mean(expm1(d) - d)`。跨卡按 `sum(r)^2 / (N * sum(r^2))` 计算 ESS/N。
 空 rank 不贡献动作，缺失证据不能当成零误差。
 
-用 `train/logprob_over_0_1_fraction`、`train/logprob_abs_diff_max` 和
-`train/logprob_abs_diff_p99_max`（各卡 p99 中的最大值）排查异常。
-调整阈值前对照同一输入下的损失、梯度和参数更新。`train/tis_shadow_*` 只模拟截断，
+日常比较以 `train/logprob_abs_diff_mean`（MAE）≤ 0.1 为参考。多数有效动作在
+0.1 以内、其余超出幅度小且训练稳定时可以接受。结合相同训练量下的损失、梯度、
+参数更新和裁剪情况判断，无需为孤立峰值重跑。下列指标汇总整步有效动作，不自动筛选
+策略版本。一个训练步混用多个版本时，需用逐动作记录分离当前版本，或选用全部动作都
+来自当前版本的训练步。
+
+| 需要核对的量 | 跨卡汇总指标 |
+|---|---|
+| 绝对差超过 0.1 的动作数与总数 | `train/logprob_over_0_1_count` 和 `train/ulp_tokens` |
+| 超标百分比 | 100 × `train/logprob_over_0_1_fraction` |
+| 超出 0.1 部分的均值与最大值 | `train/logprob_over_0_1_excess_mean` 和 `train/logprob_over_0_1_excess_max` |
+
+只有超标动作计入超额均值。例如四个动作中仅一个绝对差为 0.114415，其余都在
+0.1 以内，则超标 1/4（25%），平均和最大超额均为 0.014415。有效动作全部达标时，
+两项超额指标均为零。若历史记录只有绝对差的均值和最大值，最大值不超过 0.1
+即可判定没有超标动作，超过 0.1 时则将超标比例标为未知。只要参与统计的非空 rank 中
+有一个缺少超标计数，导出器会省略超标比例。结合
+`train/logprob_abs_diff_max` 和 `train/logprob_abs_diff_p99_max`（各卡 p99 中的最大值）
+检查偏差是否集中。[可选的严格检查](#优化器更新前的一致性检查)仍按各卡配置的阈值执行。
+
+`train/tis_shadow_*` 只模拟截断，
 `train/tis_clip_fraction` 和 `train/tis_mean_weight` 对应实际修正。
 
 在逐动作计算损失的 GRPO 和 DAPO 中，`train/ratio_clipped_frac` 统计概率比在裁剪前后
@@ -629,9 +691,17 @@ PY
 
 `train.logging.rl.parity.mode` 默认 `off`。`native` 按秩检查整个打包步选中的 FP32 logprob 有限，默认要求带下限的 ULP 最大值 ≤ 2³⁰、平均绝对差 ≤ 0.05、绝对差超过 0.1 的比例 ≤ 10%。`bitwise` 要求 FP32 逐位一致，含有符号零。任一秩失败即在优化器更新前中止。
 
-### 2026-12 vLLM 0.34 与 PD 评估
+### 早期 Kimi-VL 服务测试
 
-隔离生成端对照 0.33.1，贪心 token 128/128 一致，两次 NCCL 单张量发布通过。升级仍需全模型发布与训练验收。两张 GPU、16 个请求（并发 4，预填充 2048 / 解码 64）下，普通副本与 1P+1D 分别输出 105.76 和 91.75 tok/s。PD 慢 13.25%，默认保留非 PD 普通副本。
+在 Kimi-VL-A3B-Instruct 上，vLLM `0.34.0` 与 `0.33.1.dev0` 贪心生成的
+128 个 token ID 全部一致，两次 NCCL 单张量传输通过。另一次 `0.34.0` 测试完成了
+两次全模型 NCCL 发布和两步同步 GRPO 更新。新进程从第 1 步恢复，重新采样后提交了版本 2。
+
+预填充与解码分离对照的两组都使用 `0.33.1.dev0` 和两张 GPU，没有训练进程。
+每组服务 16 个请求，并发 4，每个请求输入 2,048 个 token、输出 64 个 token。
+两个常规 TP1 副本的合计输出吞吐为 105.76 token/s。一个预填充进程搭配一个解码进程时，
+合计吞吐为 91.75 token/s，低 13.25%。默认仍使用常规副本。当前版本的性能和
+端到端 RL 吞吐需要分别实测。
 
 ## 运行时环境
 
@@ -639,7 +709,8 @@ PY
 并配合 FlashInfer 0.7.8 构建 vLLM `0.35.0+titaninfra.cu132.fi078`。
 请为配方准备 torchmonarch 和 GPU 依赖。服务的 `/version` 必须与工作进程
 安装的 vLLM 版本完全一致，包括本地构建后缀。[旧版完整镜像](../../docker/titaninfra-full.Dockerfile)
-仍使用早期版本，需要单独验证兼容性。
+默认使用 `0.33.0`，不符合[当前版本要求](../../titaninfra/_vllm_version.py)，
+无法通过[托管服务检查](../../titaninfra/rl/backends/vllm/identity.py)。
 
 看到预编译内核告警时，先核对日志列出的版本。根镜像同时安装
 `flashinfer-python` 和 `flashinfer-cubin`。如果二者都是 0.7.8，
@@ -805,7 +876,13 @@ GRPO 训练 advantage 生效。默认值为 `free_tokens=256`、`min_delta_token
 省略该字段（默认）会保留原评分和配置序列化。原始 rubric 分数与评估均不改变。
 rollout 指标提供
 `reward/length_penalty/{eligible_groups,eligible_responses,length_only_groups,penalized_responses,raw_reward_mean,training_reward_mean,penalty_mean}`；
-`reward/zero_variance_groups` 统计原始 reward 方差，应与 `admission/accepted` 和长度惩罚指标并读。
+`reward/zero_variance_groups` 统计长度塑形前有效评分方差为零的组数，
+应与 `admission/accepted` 和长度惩罚指标并读。控制器报告中的
+`reward/accepted_trajectories` 记录实际准入数。
+
+例如，两份完整回答各得 1 分，第三份截断。两份有效回答的平均奖励为 1，方差为 0。
+未启用奖励塑形时，GRPO 从该组准入 0 条轨迹。另报 3 次尝试中截断 1 次，截断率为 1/3。
+冻结评估只统计符合条件的回答，不更新模型。
 续训时会校验配置惩罚与已提交 sidecar 一致。
 
 两个入口都默认使用 `rollout.effort=0.0`（`"none"`），模型仍可能生成思考 token。
@@ -856,12 +933,16 @@ cfg = build_config(
 
 ## Rollout 监督范围
 
-在开头的 Kimi 例子中，先在算法配置中传入 `expert_replay=ExpertReplayConfig(enabled=False)`，再将下方的 `rollout_config` 传给 `RLConfig(rollout=..., ...)`。新的提示和回答上限合计为 2,560 个 token，同时核对训练和推理窗口。
+在 [README 的 GRPO 示例](../../README.zh-CN.md#grpo)中，将 `GRPOConfig` 的
+专家回放设为 `expert_replay=ExpertReplayConfig(enabled=False)`。在构造
+`RLGeneratorConfig` **之前**，用下方代码替换原来的 `rollout = RolloutConfig(...)`。
+保留 `RLConfig(rollout=rollout, ...)`，让两端使用相同的温度、种子和回答上限。
+训练和推理窗口都要能容纳提示和回答合计的 2,560 个 token。
 
 ```python
 from titaninfra.config import RolloutConfig
 
-rollout_config = RolloutConfig(
+rollout = RolloutConfig(
     temperature=1.0,  # Keep the original logit scale.
     top_p=1.0,  # Keep the full probability mass.
     top_k=0,  # Disable top-k filtering.
@@ -874,7 +955,7 @@ rollout_config = RolloutConfig(
         "type_overrides": {"thinking": 0.25, "text": 1.0, "tool_use": 2.0},  # Scale block losses.
     },
 )
-print(rollout_config.model_dump_json())  # Inspect the resolved settings.
+print(rollout.model_dump_json())  # Inspect the resolved settings.
 ```
 
 在 GRPO 或 PPO `batch_mean` 配方中设置 `rollout.message_mask`，省略时沿用原行为。`all_assistant`（默认）保留可训练采样动作，`last_assistant` 仅保留最后一条回复，`last_user_turn` 保留最后一次真实用户提问后的所有动作及工具调用。用 user 角色包装工具观察时应设置 `EnvStep(user_query=False)`。初始提示、环境输入与工具返回始终屏蔽。
@@ -909,7 +990,10 @@ JSONL 和 Parquet 轨迹诊断按可用证据记录 `query_start`、`bridge_acti
 
 使用 `last_user_turn` 时，以可信原始 rollout 核对结果。假设三轮回复在范围筛选前各有两个有效目标（含 stop）。`query_start=[0,1,1]` 表示第三轮提示中包含 `user` 角色的观察（`user_query=False`），应保留第 2、3 轮共 4 个目标。相同 token 在 `[0,1,2]` 下对应新查询，仅保留第 3 轮的 2 个目标。查询延续时，`verified_sft_record` 在对应的用户消息上写入 `user_query=False`。标志与可信边界冲突或已保存行缺少该观察标志时，复核会拒绝。用 `verified_sft_record` 复核读回行，逐位置比对 token ID、标签和有效权重。
 
-Qwen3 严格回流：`verified_sft_record` 支持单次用户提问、助手工具调用、配对工具结果、可选的 `Observation:` 环境观察、助手文本回复（可含显式思考）。使用 manual SFT 和相同的 `MessageMaskConfig`，仅允许覆盖 `tool_use` 倍率。LocalToolEnv 五消息形式要求两轮 `query_start=0` 且 EXTEND 提示逐 ID 一致；保存的 user 观察必须带 `user_query=false`，始终屏蔽。Grain 按四条或五条消息重新编码，屏蔽首次 stop 后的换行，去除末尾分隔换行，普通回答省去模板注入的空思考包络。两轮 `rl_replay` 证据须与原消息一起保留。
+**Qwen3 离线回流。** 这里核验的是已保存的轨迹。
+在线训练请另查 [Qwen3-0.6B 对话 GRPO 的配置要求](rl-settings.md#qwen3-对话-grpo)。
+
+对 Qwen3，`verified_sft_record` 支持单次用户提问、助手工具调用、配对工具结果、可选的 `Observation:` 环境观察、助手文本回复（可含显式思考）。使用 manual SFT 和相同的 `MessageMaskConfig`，仅允许覆盖 `tool_use` 倍率。LocalToolEnv 五消息形式要求两轮 `query_start=0` 且 EXTEND 提示逐 ID 一致；保存的 user 观察必须带 `user_query=false`，始终屏蔽。Grain 按四条或五条消息重新编码，屏蔽首次 stop 后的换行，去除末尾分隔换行，普通回答省去模板注入的空思考包络。两轮 `rl_replay` 证据须与原消息一起保留。
 
 ## 分块监控
 

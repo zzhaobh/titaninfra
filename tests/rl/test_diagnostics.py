@@ -7,27 +7,28 @@ functions, generic over the frozen domain records in
 * ``summarize_rollout_groups(groups) -> dict`` — aggregate statistics over an
   iterable of :class:`~titaninfra.rl.types.RolloutGroup`:
 
-  - ``num_groups`` / ``num_rollouts`` (ints);
+  - ``num_groups`` / ``num_rollouts`` count attempts; ``eligible_groups`` /
+    ``eligible_rollouts`` exclude cutoffs and omit groups left empty;
   - ``groups``: per-group identity ``[{"group_id", "sample_id",
     "num_rollouts"}]`` in input order;
   - ``finish_reasons``: counts over *every* completion across *every* turn;
-  - ``truncated``: ``{"count", "ratio"}`` — rollouts whose status is
-    ``TRUNCATED_MAX_LENGTH`` / ``TRUNCATED_MAX_TURNS``;
+  - ``truncated``: ``{"count", "ratio"}`` — any length finish or an
+    explicit trajectory cutoff, counted once per attempted trajectory;
   - ``empty_text``: ``{"count", "ratio"}`` — rollouts whose *last* turn's
     completion message content is whitespace-only (rollouts with no turns
     are never empty_text);
   - ``response_tokens``: ``{"min", "max", "mean"}`` over every completion's
-    token count (ints / float);
+    token count on non-truncated trajectories (ints / float);
   - ``rewards``: ``{"per_group": [{"group_id", "sample_id", "num_rollouts",
     "num_rewards", "mean", "std", "rewards"}], "mean", "std",
     "zero_variance_groups"}`` — population std (ddof=0, matching GRPO
-    advantage normalization); only rollouts carrying a reward are counted,
+    advantage normalization); only non-truncated rollouts carrying a reward are counted,
     in original order; ``mean``/``std`` are ``None`` when a group has no
     rewards; ``zero_variance_groups`` counts groups with at least one reward
-    and population std exactly 0.0; pooled ``mean``/``std`` are over all raw
+    and population std exactly 0.0; pooled ``mean``/``std`` are over retained
     rewards (``None`` when there are none);
   - ``policy_versions``: ``{"min", "max"}`` over ``rollout.policy_version``.
-  Empty input returns explicit zeros/``None`` (ratios 0.0, stats ``None``)
+  Empty input returns explicit zeros/``None`` (empty ratios and stats ``None``)
   and never divides by zero; every value is JSON-safe; non-group input
   raises ``ValueError``. The generic layer never parses text, never
   re-tokenizes and never judges boxed-answer or task correctness.
@@ -107,6 +108,7 @@ _RECORD_KEYS = {
     "request_id",
     "policy_version",
     "status",
+    "success",
     "turn_index",
     "prompt_token_ids",
     "completion_token_ids",
@@ -173,13 +175,15 @@ def test_summarize_empty_groups_returns_explicit_zero_none():
     assert summary == {
         "num_groups": 0,
         "num_rollouts": 0,
+        "eligible_groups": 0,
+        "eligible_rollouts": 0,
         "groups": [],
         "finish_reasons": {},
         "generated_tokens": 0,
         "stop_generated_tokens": 0,
         "request_latency_ms": {"expected_count": 0, "observed_count": 0, "p99": None, "max": None},
-        "truncated": {"count": 0, "ratio": 0.0},
-        "empty_text": {"count": 0, "ratio": 0.0},
+        "truncated": {"count": 0, "ratio": None},
+        "empty_text": {"count": 0, "ratio": None},
         "response_tokens": {
             "min": None,
             "max": None,
@@ -188,8 +192,9 @@ def test_summarize_empty_groups_returns_explicit_zero_none():
             "p90": None,
             "p99": None,
         },
-        "duplicate_rollouts": {"count": 0, "ratio": 0.0},
+        "duplicate_rollouts": {"count": 0, "ratio": None},
         "pass_at_k": {},
+        "success": {"known": 0, "unknown": 0, "coverage": None, "rate": None},
         "rewards": {
             "per_group": [],
             "mean": None,
@@ -266,7 +271,7 @@ def test_summarize_truncated_and_empty_text_counts_and_ratios():
     summary = summarize_rollout_groups(groups)
 
     assert summary["truncated"] == {"count": 2, "ratio": 0.5}
-    assert summary["empty_text"] == {"count": 1, "ratio": 0.25}
+    assert summary["empty_text"] == {"count": 0, "ratio": 0.0}
 
 
 def test_summarize_response_token_stats_cover_all_completions():
@@ -336,6 +341,57 @@ def test_summarize_reward_stats_zero_variance_and_missing_rewards():
     assert summary["rewards"]["mean"] == pytest.approx(0.75)
     assert summary["rewards"]["std"] == pytest.approx(math.sqrt(0.1875))
     assert summary["rewards"]["zero_variance_groups"] == 1
+
+
+def test_summarize_uses_rubric_success_for_pass_rate_and_counts_zero_variance_once():
+    from titaninfra.rl.diagnostics.metrics_projection import reward_scalars
+    from titaninfra.rl.diagnostics.rollouts import summarize_rollout_groups
+
+    group = _group(
+        "g1",
+        "s-1",
+        [
+            _rollout(
+                turns=(_turn(_completion(rollout_id=f"ro-{index}")), _turn(_completion(rollout_id=f"ro-{index}"))),
+                reward=RubricOutput(reward=0.25, breakdown={"solved": True}, success=False),
+            )
+            for index in range(16)
+        ],
+    )
+
+    summary = summarize_rollout_groups([group])
+    scalars = reward_scalars(summary)
+
+    assert summary["rewards"]["mean"] == pytest.approx(0.25)
+    assert scalars["reward/pass_rate"] == pytest.approx(1.0)
+    assert summary["success"] == {"known": 16, "unknown": 0, "coverage": 1.0, "rate": 0.0}
+    assert summary["pass_at_k"] == {"1": 0.0, "2": 0.0, "4": 0.0, "8": 0.0}
+    assert scalars["reward/success_rate"] == 0.0
+    assert scalars["reward/success_coverage"] == 1.0
+    assert summary["signals"]["pass_at_k_groups"] == {"1": 1, "2": 1, "4": 1, "8": 1}
+    assert summary["signals"]["accepted_trajectories"] == 0
+    assert summary["signals"]["sampled_trajectories"] == 16
+    assert summary["signals"]["num_turns"] == 32
+
+
+def test_summarize_success_uses_legacy_solved_then_binary_correct_and_skips_unknown_k():
+    from titaninfra.rl.diagnostics.rollouts import summarize_rollout_groups
+
+    group = _group(
+        "g1",
+        "s-1",
+        [
+            _rollout(reward=RubricOutput(reward=0.0, breakdown={"solved": False, "correct": 1})),
+            _rollout(reward=RubricOutput(reward=0.5, breakdown={"correct": 0.0})),
+            _rollout(reward=RubricOutput(reward=0.5, breakdown={"correct": 0.5})),
+        ],
+    )
+
+    summary = summarize_rollout_groups([group])
+
+    assert summary["success"] == {"known": 2, "unknown": 1, "coverage": pytest.approx(2 / 3), "rate": 0.0}
+    assert summary["pass_at_k"] == {"1": 0.0, "2": 0.0}
+    assert summary["signals"]["pass_at_k_groups"] == {"1": 1, "2": 1}
 
 
 def test_summarize_rejects_non_group_input():
@@ -426,6 +482,7 @@ def test_rollout_json_records_cover_every_turn_in_original_order():
         "message": {"role": "assistant", "content": "part one"},
         "reward": 1.0,
         "reward_breakdown": {"correct": 1.0},
+        "success": None,
     }
     assert second["turn_index"] == 1
     assert second["request_id"] == "req-a1"
@@ -529,6 +586,40 @@ def test_rollout_json_records_breakdown_conversion_drops_nothing():
     assert converted["obj"] == {"__type__": "_Weird", "repr": "weird!"}
     assert converted["nan"] == {"__type__": "float", "repr": "nan"}
     json.dumps(records)
+
+
+def test_rollout_json_records_preserve_explicit_success_outcome():
+    from titaninfra.rl.diagnostics.rollouts import rollout_json_records
+
+    groups = [
+        _group(
+            "g1",
+            "s-1",
+            [_rollout(reward=RubricOutput(reward=0.25, breakdown={"solved": True}, success=False))],
+        ),
+    ]
+
+    records = rollout_json_records(groups)
+
+    assert records[0]["success"] is False
+
+
+def test_pairing_projection_matches_full_records_for_multiple_turns_and_missing_answers():
+    from titaninfra.rl.diagnostics.rollouts import paired_prompt_metrics, pairing_records, rollout_json_records
+
+    groups = _records_groups()
+    missing = _rollout(sample_id="s-2", status=RolloutStatus.ERROR_PARSE, turns=())
+    groups.append(_group("grp-b", "s-2", [missing]))
+    full = rollout_json_records(groups)
+    compact = pairing_records(groups)
+    assert compact[0]["completion_token_ids"] is groups[0].rollouts[0].turns[0].completion.token_ids
+    assert compact[-1]["request_id"] is None and not compact[-1]["completion_token_ids"]
+    assert len(compact) == len(full)
+    for item, raw in zip(compact, full, strict=True):
+        assert list(item["completion_token_ids"]) == raw["completion_token_ids"]
+        for field in ("sample_id", "rollout_id", "request_id", "reward", "success", "reward_breakdown"):
+            assert item[field] == raw[field]
+    assert paired_prompt_metrics(compact, full) == paired_prompt_metrics(full, full)
 
 
 def test_rollout_json_records_preserve_group_and_rollout_order():
@@ -755,12 +846,91 @@ def test_paired_prompt_metrics_empty_inputs_return_explicit_zero_none():
     assert metrics["accuracy"]["current_mean"] is None
     assert metrics["accuracy"]["mean_delta"] is None
     assert metrics["accuracy"]["per_sample_delta"] == {}
+    assert metrics["task_success"]["paired_samples"] == 0
+    assert metrics["task_success"]["previous_mean"] is None
+    assert metrics["task_success"]["current_mean"] is None
     assert metrics["reward_mean"]["previous_mean"] is None
     assert metrics["bootstrap_ci"]["lower"] is None
     assert metrics["bootstrap_ci"]["upper"] is None
-    assert metrics["identical_token_sequences"] == {"ratio": 0.0, "count": 0, "num_samples": 0}
+    assert metrics["identical_token_sequences"] == {"ratio": None, "count": 0, "num_samples": 0}
     assert metrics["reward_transitions"] == {"improved": 0, "regressed": 0, "tied": 0}
     json.dumps(metrics)
+
+
+def test_paired_prompt_metrics_separates_shaped_reward_from_task_success():
+    from titaninfra.rl.diagnostics.rollouts import paired_prompt_metrics, rollout_json_records
+
+    def records(success):
+        group = _group(
+            "g1",
+            "invoice-1",
+            [_rollout(reward=RubricOutput(reward=0.25, breakdown={"solved": not success}, success=success))],
+        )
+        return rollout_json_records([group])
+
+    metrics = paired_prompt_metrics(records(False), records(True))
+
+    assert metrics["accuracy"]["previous_mean"] == 1.0
+    assert metrics["accuracy"]["current_mean"] == 1.0
+    assert metrics["reward_mean"]["mean_delta"] == 0.0
+    assert metrics["task_success"] == {
+        "previous_mean": 0.0,
+        "current_mean": 1.0,
+        "mean_delta": 1.0,
+        "per_sample_delta": {"invoice-1": 1.0},
+        "paired_samples": 1,
+        "known_previous": 1,
+        "known_current": 1,
+        "scored_previous": 1,
+        "scored_current": 1,
+        "coverage_previous": 1.0,
+        "coverage_current": 1.0,
+    }
+
+
+def test_paired_prompt_metrics_reports_success_coverage_for_mixed_known_outcomes():
+    from titaninfra.rl.diagnostics.rollouts import paired_prompt_metrics
+
+    def records(specs):
+        rows = []
+        for sample_id, rollout_id, reward, success, turns in specs:
+            for turn_index in range(turns):
+                rows.append({
+                    "sample_id": sample_id,
+                    "rollout_id": rollout_id,
+                    "request_id": f"{rollout_id}-turn-{turn_index}",
+                    "reward": reward,
+                    "success": success,
+                    "reward_breakdown": None,
+                    "completion_token_ids": [turn_index + 1],
+                })
+        return rows
+
+    previous = records([
+        ("s1", "s1-fail", 0.25, False, 2),  # a repeated multi-turn record counts once
+        ("s1", "s1-unknown", 0.0, None, 1),
+        ("s2", "s2-known", 1.0, True, 1),
+        ("s3", "s3-unknown", 0.0, None, 1),
+        ("s4", "s4-unscored", None, True, 1),  # no reward means no scored outcome
+    ])
+    current = records([
+        ("s1", "s1-fail", 0.25, False, 1),
+        ("s1", "s1-pass", 1.0, True, 1),
+        ("s2", "s2-unknown", 1.0, None, 1),
+        ("s3", "s3-known", 1.0, True, 1),
+        ("s4", "s4-unscored", None, True, 1),
+    ])
+
+    metrics = paired_prompt_metrics(previous, current)
+
+    assert metrics["task_success"]["per_sample_delta"] == {"s1": 0.5}
+    assert metrics["task_success"]["paired_samples"] == 1
+    assert metrics["task_success"]["known_previous"] == 2
+    assert metrics["task_success"]["known_current"] == 3
+    assert metrics["task_success"]["scored_previous"] == 4
+    assert metrics["task_success"]["scored_current"] == 4
+    assert metrics["task_success"]["coverage_previous"] == 0.5
+    assert metrics["task_success"]["coverage_current"] == 0.75
 
 
 def test_paired_prompt_metrics_reward_free_samples_still_count_for_tokens():

@@ -2,6 +2,7 @@
 
 from .agent import BaseCompactionConfig, CompactionConfig, PartialRolloutConfig, PolicyCompactionConfig
 from .cluster import ClusterConfig, preflight
+from .compile_cache import CompileCacheConfig
 from .data import PackStrategy, ResolutionPolicy, StreamConfig
 from .datasets import (
     ArithmeticDatasetConfig,
@@ -35,6 +36,7 @@ from .gym import (
 )
 from .image_budget import ImageBudgetConfig, Inkling2ImageBudgetConfig
 from .inkling2 import inkling2_loop_settings
+from .kernels import FusedSwiGLU, KernelConfig
 from .llm_judge import LLMJudgeConfig
 from .message_mask import MessageMaskConfig
 from .model import ModelConfig
@@ -52,6 +54,14 @@ from .monitoring import (
     WandbConfig,
 )
 from .optimizer import AdamWConfig, DistMuonConfig, MuonAdamWConfig
+from .placement import (
+    GPUSet,
+    PlacementConfig,
+    PlacementResolution,
+    ResolvedPlacement,
+    normalize_legacy_placement,
+    resolve_placement,
+)
 from .repetition import RepetitionDetectionConfig
 from .rl import (
     ActorEnvironmentConfig,
@@ -82,6 +92,7 @@ from .rl import (
     RolloutTestConfig,
     ScheduleMode,
     StabilityConfig,
+    StreamTrainingConfig,
     SyncConfig,
     TISConfig,
     VectorEnvironmentConfig,
@@ -109,6 +120,7 @@ __all__ = [
     "ClusterConfig",
     "CompactionConfig",
     "ColocatedGPUConfig",
+    "CompileCacheConfig",
     "CompositeRubricConfig",
     "ConstantSchedulerConfig",
     "CosineSchedulerConfig",
@@ -125,10 +137,12 @@ __all__ = [
     "ExpertReplayConfig",
     "FunctionEnvConfig",
     "FunctionRubricConfig",
+    "FusedSwiGLU",
     "GRPOConfig",
     "GSM8KDatasetConfig",
     "GSM8KToolDatasetConfig",
     "GSPOConfig",
+    "GPUSet",
     "GroupTermConfig",
     "IFEnvironmentConfig",
     "IFGymConfig",
@@ -136,6 +150,7 @@ __all__ = [
     "ImageBudgetConfig",
     "Inkling2ImageBudgetConfig",
     "Inkling2MTPConfig",
+    "KernelConfig",
     "LLMJudgeConfig",
     "LegCountingConfig",
     "LengthPenaltyConfig",
@@ -153,6 +168,8 @@ __all__ = [
     "OpenMathDatasetConfig",
     "PPOConfig",
     "PackStrategy",
+    "PlacementConfig",
+    "PlacementResolution",
     "PartialRolloutConfig",
     "PeriodicDiagnosticsConfig",
     "PipelinedConfig",
@@ -167,6 +184,7 @@ __all__ = [
     "RendererConfig",
     "RepetitionDetectionConfig",
     "ResolutionPolicy",
+    "ResolvedPlacement",
     "ResourceMonitorConfig",
     "RewardTermConfig",
     "RoleTag",
@@ -184,6 +202,7 @@ __all__ = [
     "StabilityConfig",
     "StreamConfig",
     "StructuredOutputConfig",
+    "StreamTrainingConfig",
     "SyncConfig",
     "TISConfig",
     "TemplateConfig",
@@ -199,5 +218,7 @@ __all__ = [
     "WandbConfig",
     "WordSortingConfig",
     "inkling2_loop_settings",
+    "normalize_legacy_placement",
     "preflight",
+    "resolve_placement",
 ]

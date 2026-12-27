@@ -101,7 +101,6 @@ def test_messages_native_family_and_loss_mask(tmp_path):
         data_type="messages",
         tokenizer_name="qwen3",
         pack_strategy="full_sample",
-        truncate_at_last_segment=True,
     )
     cfg = _cfg([s], hf_tokenizer_path=str(TOK_DIR), repeat=True)
     loader = TokenTextDataLoader(
@@ -113,6 +112,26 @@ def test_messages_native_family_and_loss_mask(tmp_path):
     assert (all_labels != -100).any(), "assistant labels must be unmasked"
     valid = all_labels[all_labels != -100]
     assert bool(((valid >= 0) & (valid < 151936)).all())
+
+
+@pytest.mark.parametrize("strategy", ["no_pack", "full_sample"])
+def test_preload_keeps_only_complete_sft_targets(strategy, caplog):
+    from titaninfra.data.grain_sources import RawRow
+    from titaninfra.data.sft.dispatch import tokenize_sample
+
+    tok = token_dataloader.load_hf_tokenizer(str(TOK_DIR))
+    cfg = StreamConfig(local="chat", data_type="messages", family="qwen3", pack_strategy=strategy)
+    pair = [{"role": "user", "content": "2+2?"}, {"role": "assistant", "content": "4"}]
+    good = {"messages": pair}
+    gold = tokenize_sample(good, tok, family="qwen3")
+    masked = {"messages": [pair[0], {**pair[1], "weight": 0}]}
+    rows = [RawRow("source", i, data) for i, data in enumerate(({"messages": pair * 2}, masked, good))]
+    ((inputs, labels),) = token_dataloader.pack_stream_pool(
+        rows, cfg, tok, len(gold.input_ids) - 1, 0, shuffle=False, shuffle_seed=0, stream_index=0
+    )
+    assert inputs["input"].tolist() == list(gold.input_ids[:-1])
+    assert labels.tolist() == list(gold.labels[1:])
+    assert "'overlength': 1" in caplog.text and "'no_supervision': 1" in caplog.text
 
 
 def test_full_sample_positions_reach_the_model_after_shift_and_collation(monkeypatch):

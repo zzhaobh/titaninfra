@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import inspect
+import logging
+import time
 from collections.abc import Iterable, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict
 from math import prod
 from typing import Any
@@ -11,6 +15,8 @@ from typing import Any
 import torch
 
 from titaninfra.rl.weights.channel_plan import channel_agreement
+
+logger = logging.getLogger(__name__)
 
 _REQUIRED = (
     "source",
@@ -183,7 +189,32 @@ def _broadcast(engines: Sequence[Any], source: Any, meta: Any) -> None:
         group.broadcast(tensor)
 
 
-def _begin_updates(engines: Sequence[Any], meta: Any, executor: ThreadPoolExecutor) -> list:
+def _receive_dense_update(client: Any, update_info: dict[str, Any]) -> float:
+    started = time.perf_counter()
+    client.update_weights(update_info)
+    return time.perf_counter() - started
+
+
+async def _current_version(client: Any) -> Any:
+    """Read the server label through either the adapter or its inner client."""
+    inner = getattr(client, "_inner", client)
+    read = getattr(inner, "current_version", None)
+    if not callable(read):
+        return None
+    result = read()
+    return await result if inspect.isawaitable(result) else result
+
+
+def _read_current_version(client: Any) -> tuple[Any, float]:
+    """Drive the async control RPC on a worker thread and record its duration."""
+    started = time.perf_counter()
+    result = asyncio.run(_current_version(client))
+    return result, time.perf_counter() - started
+
+
+def _begin_updates(
+    engines: Sequence[Any], meta: Any, executor: ThreadPoolExecutor
+) -> list[Future[float]]:
     from vllm.distributed.weight_transfer.nccl_engine import NCCLWeightTransferUpdateInfo
 
     for engine in engines:
@@ -198,7 +229,7 @@ def _begin_updates(engines: Sequence[Any], meta: Any, executor: ThreadPoolExecut
                 dtype_names=[str(m.dtype).removeprefix("torch.") for m in meta],
                 shapes=[list(m.shape) for m in meta],
             )
-        futures.append(executor.submit(engine.client.update_weights, asdict(info)))
+        futures.append(executor.submit(_receive_dense_update, engine.client, asdict(info)))
     for future in futures:
         if future.done():
             future.result()
@@ -208,6 +239,8 @@ def _begin_updates(engines: Sequence[Any], meta: Any, executor: ThreadPoolExecut
 def send_weights_fanout(engines: Sequence[Any], source: Any) -> None:
     """Drive one or more dense channels with the same collective order on all ranks."""
     executor = None
+    receiver_times: list[tuple[str | None, float, float, float]] = []
+    expected_versions: list[str | None] = []
     try:
         # A rejected start or an already-failed update must not leave the other
         # trainers inside full_tensor while the sender reports an RPC failure.
@@ -231,10 +264,46 @@ def send_weights_fanout(engines: Sequence[Any], source: Any) -> None:
         with channel_agreement("receiver completion"):
             if first.is_sender:
                 _broadcast(engines, source, meta)
-                for future in futures:
-                    future.result()
-                for engine in engines:
+                update_seconds = [future.result() for future in futures]
+                for engine, elapsed in zip(engines, update_seconds, strict=True):
+                    version = getattr(engine.client, "pending_weight_version", None)
+                    expected_versions.append(version)
+                    started = time.perf_counter()
                     engine.client.finish_weight_update()
+                    finish_seconds = time.perf_counter() - started
+                    receiver_times.append((version, elapsed, finish_seconds, 0.0))
+                # Check every server label concurrently. Keep this inside the
+                # receiver-completion agreement so every trainer rank observes
+                # the same failed publication outcome.
+                version_futures = [
+                    executor.submit(_read_current_version, engine.client)
+                    for engine in engines
+                ]
+                version_results: list[tuple[Any, float] | BaseException] = []
+                for future in version_futures:
+                    try:
+                        version_results.append(future.result())
+                    except BaseException as error:
+                        version_results.append(error)
+                for index, (result, expected) in enumerate(
+                    zip(version_results, expected_versions, strict=True)
+                ):
+                    if isinstance(result, BaseException):
+                        raise RuntimeError(
+                            f"Failed to read weight version from replica {index}: {result}"
+                        ) from result
+                    actual, read_seconds = result
+                    if expected is not None and not isinstance(actual, str):
+                        raise RuntimeError(
+                            f"Replica {index} returned invalid weight version {actual!r}; "
+                            f"expected {expected!r}"
+                        )
+                    if isinstance(expected, str) and actual != expected:
+                        raise RuntimeError(
+                            f"Replica {index} has stale version {actual!r}, expected {expected}"
+                        )
+                    version, update_seconds, finish_seconds, _ = receiver_times[index]
+                    receiver_times[index] = (version, update_seconds, finish_seconds, read_seconds)
             else:
                 for _ in source.iter_full():
                     pass
@@ -251,3 +320,11 @@ def send_weights_fanout(engines: Sequence[Any], source: Any) -> None:
     if first.is_sender:
         for engine in engines:
             engine._sent_meta = meta
+        for index, (version, update_seconds, finish_seconds, version_seconds) in enumerate(receiver_times):
+            # The update RPC spans the receive and application of the shared
+            # broadcast. Replica RPCs overlap and must not be summed as wall time.
+            logger.info(
+                "rl_weight_replica_publish generator_index=%d weight_version=%s "
+                "update_rpc_seconds=%.9f finish_rpc_seconds=%.9f version_rpc_seconds=%.9f",
+                index, version, update_seconds, finish_seconds, version_seconds,
+            )

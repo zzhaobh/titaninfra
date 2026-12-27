@@ -186,9 +186,8 @@ Save as `train_sft.py`. Use text-only conversations in `/data/sft.jsonl`.
 Use plain text for the user and assistant turns. Leave out images, tool
 calls and separate thinking blocks. The native encoder supplies the chat
 boundaries and assistant labels.
-With `FULL_SAMPLE` and `truncate_at_last_segment=True`, keep each encoded
-conversation within 8,192 tokens, including the final prediction target.
-The loader skips a conversation if it still exceeds `seq_len` after truncation.
+With `FULL_SAMPLE`, 8,193 encoded tokens fit in 8,192 input positions.
+The last token is a prediction target only. The loader skips longer conversations in full.
 This run uses 1,000 updates regardless of dataset size.
 
 ```json
@@ -237,7 +236,6 @@ streams = [
         proportion=1.0,  # Sampling weight per packed row.
         pack_strategy=PackStrategy.FULL_SAMPLE,
         add_bos_eos=False,
-        truncate_at_last_segment=True,  # Prefer a complete segment when truncating.
     ),
 ]
 logging = LoggingConfig(
@@ -316,8 +314,8 @@ python -m titaninfra.data.grain_cli inspect /data/chat.parquet --baseline /data/
 
 Edit the paths in [train_cpt.py](../assets/kimi_vl/train_cpt.py) and run it from
 the repository root. Use the text schema from section 2 and the conversation
-schema from section 3. With the same truncation setting, keep each
-conversation within 4,096 encoded tokens including the final prediction target.
+schema from section 3. The loader skips conversations longer than 4,097
+encoded tokens, including the final prediction target.
 Each update accumulates two microbatches per rank. The eight rows provide up
 to 32,768 input positions. Padding and masked prompt tokens reduce the number
 of labels contributing to the loss.
@@ -376,7 +374,6 @@ streams = [
         proportion=0.3,  # Sampling weight per packed row.
         pack_strategy=PackStrategy.FULL_SAMPLE,
         add_bos_eos=False,
-        truncate_at_last_segment=True,  # Prefer a complete segment when truncating.
     ),
 ]
 logging = LoggingConfig(

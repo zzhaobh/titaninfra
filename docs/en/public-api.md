@@ -51,7 +51,6 @@ chat = StreamConfig(
     pack_strategy=PackStrategy.FULL_SAMPLE,
     # Keep native role markers and check that complete samples fit.
     add_bos_eos=False,
-    truncate_at_last_segment=False,
     message_mask=MessageMaskConfig(
         # Leave earlier replies visible without training on them.
         history_scope="last_assistant",
@@ -141,7 +140,7 @@ assert count == len(rows)
 
 For a [round trip](api.md#grain-cli-and-recordv1-api), pass the complete view to `write(records, dst, format=...)` or convert a path directly with `convert(src, dst, src_format=..., dst_format=...)`. Use a fresh destination. `inspect(dst, baseline=rows, stats=True)` checks order and identity. If `same_content` holds but `same_identity` fails, examine `ordinal` and `field` before reusing a saved cursor.
 
-In `StreamConfig` use `PackStrategy.HARD_TRUNCATE` for continuous text and `PackStrategy.FULL_SAMPLE` for whole conversations. With truncation disabled, check each Kimi-VL chat against `seq_len + 1` before shifting. `proportion` weights packed rows with `full_preload`. Recheck the actual supervised token mix after changing packing or sequence length.
+In `StreamConfig` use `PackStrategy.HARD_TRUNCATE` for continuous text and `PackStrategy.FULL_SAMPLE` for whole conversations. SFT drops conversations longer than `seq_len + 1` tokens before shifting. `proportion` weights packed rows with `full_preload`. Recheck the actual supervised token mix after changing packing or sequence length.
 
 <a id="training"></a>
 

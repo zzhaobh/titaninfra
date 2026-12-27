@@ -156,6 +156,29 @@ def test_resume_rejects_changed_or_one_sided_identity(
         )
 
 
+def test_unsaved_policy_keeps_effort_across_consecutive_empty_draws(monkeypatch, tmp_path):
+    config = _recipe(tmp_path, 0.0)
+    train = config.train.model_copy(update={"ckpt_interval": 10, "enable_first_step_checkpoint": False})
+    config = config.model_copy(update={"train": train})
+    fakes = _initialize(_make_mini_service(monkeypatch, tmp_path, config=config))
+    service = fakes.service
+    _run(service.train(_admitted_groups(fakes), expected_version=0))
+    state = _barrier_state(1, 2, 1)
+    assert _run(service.save_checkpoint(state)) is False
+    for _ in range(2):
+        state = _empty_barrier_after(state, config.algorithm)
+        assert _run(service.save_checkpoint(state, optimizer_updated=False)) is False
+
+    current = _run(service.resume_state())
+    assert current[_KEY] == _renderer_record(0.0)
+    assert (current["policy_version"], current["step_serial"], current["data_cursor"]) == (1, 3, 6)
+    assert not (tmp_path / "rl-ckpt" / "step-1").exists()
+    _run(service.train(_admitted_groups(fakes), expected_version=1))
+    assert _run(service.save_checkpoint(_barrier_state(2, 8, 4), force=True))
+    (mirror,) = fakes.engine.saved_resume_values
+    assert mirror[_KEY] == _read_sidecar(fakes.ckpt_root, 2)[_KEY] == _renderer_record(0.0)
+
+
 def test_legacy_empty_refresh_preserves_omission_until_next_real_save(monkeypatch, tmp_path):
     config = _recipe(tmp_path, 0.1)
     legacy = _barrier_state(1, 2, 1)

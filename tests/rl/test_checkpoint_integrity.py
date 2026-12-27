@@ -338,6 +338,68 @@ def test_invalid_hash_workers_are_rejected_before_checkpoint_io(tmp_path, invali
     assert not target.exists()
 
 
+@pytest.mark.parametrize("depth", [0, 3])
+def test_prefetch_depth_reaches_only_shards_across_all_checkpoint_reads(tmp_path, monkeypatch, depth):
+    path = _commit(tmp_path / "source", 7)
+    manifest = json.loads((path / SIDECAR_NAME).read_bytes())[CHECKPOINT_INTEGRITY_KEY]
+    target = tmp_path / "target"
+    read_hash = integrity.read_checkpoint_hash
+    reads = []
+
+    def record(file, **options):
+        reads.append((file.name, "prefetch_depth" in options, options.get("prefetch_depth")))
+        return read_hash(file, **options)
+
+    monkeypatch.setattr(integrity, "read_checkpoint_hash", record)
+    options = {"prefetch_depth": depth, "hash_workers": 1}
+    assert build_checkpoint_integrity(path, **options) == manifest
+    verify_checkpoint_integrity(path, manifest, **options)
+    assert preflight_checkpoint(path.parent, task_pair_digest=_PAIR, **options) == 7
+    integrity.copy_bound_checkpoint(path.parent, target, 7, task_pair_digest=_PAIR, **options)
+
+    expected = (True, depth) if depth else (False, None)
+    for shard in ("__0_0.distcp", "__1_0.distcp"):
+        assert [row[1:] for row in reads if row[0] == shard] == [expected] * 5
+    assert all(row[1:] == (False, None) for row in reads if row[0] in {".metadata", SIDECAR_NAME})
+    assert (target / path.name / SIDECAR_NAME).read_bytes() == (path / SIDECAR_NAME).read_bytes()
+
+
+@pytest.mark.parametrize("invalid", [True, False, -1, 5, 3.0, "3", None])
+def test_invalid_prefetch_depth_is_rejected_before_checkpoint_io(tmp_path, invalid):
+    missing = tmp_path / "missing"
+    target = tmp_path / "target"
+    options = {"prefetch_depth": invalid}
+    operations = [
+        lambda: build_checkpoint_integrity(missing, **options),
+        lambda: verify_checkpoint_integrity(missing, None, **options),
+        lambda: preflight_checkpoint(missing, task_pair_digest=_PAIR, **options),
+        lambda: integrity.copy_bound_checkpoint(missing, target, 7, task_pair_digest=_PAIR, **options),
+    ]
+    for operation in operations:
+        with pytest.raises(ValueError, match="prefetch_depth"):
+            operation()
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("corrupt", ["source", "stage"])
+def test_prefetch_refuses_to_publish_corrupt_checkpoint_copy(tmp_path, monkeypatch, corrupt):
+    path = _commit(tmp_path / "source", 7)
+    target = tmp_path / "target"
+    read_hash = integrity.read_checkpoint_hash
+
+    def corrupt_shard(file, **options):
+        if file.name == "__0_0.distcp" and (file.parent == path) == (corrupt == "source"):
+            assert options["prefetch_depth"] == 3
+            file.write_bytes(b"def")
+        return read_hash(file, **options)
+
+    monkeypatch.setattr(integrity, "read_checkpoint_hash", corrupt_shard)
+    with pytest.raises(CheckpointIntegrityError, match="checksum mismatch"):
+        integrity.copy_bound_checkpoint(path.parent, target, 7, task_pair_digest=_PAIR, prefetch_depth=3)
+    assert not target.exists()
+    assert not list(tmp_path.glob(".resume-*"))
+
+
 def test_optional_scan_statistics_cover_each_shard_without_changing_receipt(tmp_path, monkeypatch):
     path = _commit(tmp_path, 4)
     expected = build_checkpoint_integrity(path)
@@ -405,3 +467,120 @@ def test_unavailable_scan_clock_does_not_prevent_sealing(tmp_path, monkeypatch):
     stats = {}
     assert build_checkpoint_integrity(path, scan_stats=stats) == expected
     assert stats == {}
+
+
+@pytest.mark.parametrize("sealed", [False, True])
+def test_replay_copy_reads_each_source_and_destination_payload_once(tmp_path, monkeypatch, sealed):
+    src = _commit(tmp_path / "source", 1)
+    _commit(src.parent, 2)
+    dst = tmp_path / "checkpoints" / "step-1"
+    sidecar = src / SIDECAR_NAME
+    expected = json.loads(sidecar.read_bytes())[CHECKPOINT_INTEGRITY_KEY]
+    if not sealed:
+        sidecar.write_text('{"state":"committed","policy_version":1}')
+    original = integrity.read_checkpoint_hash
+    reads = []
+
+    def track(path, **kwargs):
+        if path.name != SIDECAR_NAME:
+            reads.append((path.name, path.parent == src, kwargs.get("sink") is not None))
+        return original(path, **kwargs)
+
+    monkeypatch.setattr(integrity, "read_checkpoint_hash", track)
+    assert integrity.copy_checkpoint_for_replay(
+        src, dst, sidecar=sidecar.read_bytes(), expected_rank_count=2,
+    ) == expected
+    assert sorted(reads) == sorted(
+        (name, source, source) for name in expected["files"] for source in (True, False)
+    )
+    assert [p.name for p in dst.parent.iterdir()] == ["step-1"]
+    for name in (*expected["files"], SIDECAR_NAME):
+        assert (dst / name).read_bytes() == (src / name).read_bytes()
+        assert not (dst / name).samefile(src / name)
+    assert (src.parent / "step-2" / SIDECAR_NAME).exists()
+
+
+@pytest.mark.parametrize("fault", ["staged", "sealed", "source", "cursor", "missing", "different", "write", "symlink"])
+def test_failed_replay_copy_cannot_publish_checkpoint(tmp_path, monkeypatch, fault):
+    src = _commit(tmp_path / "source", 1)
+    dst = tmp_path / "checkpoints" / "step-1"
+    raw = (src / SIDECAR_NAME).read_bytes()
+    if fault == "sealed":
+        (src / "__0_0.distcp").write_bytes(b"def")
+    if fault == "different":
+        raw += b" "
+    if fault == "missing":
+        (src / "__1_0.distcp").unlink()
+    if fault == "symlink":
+        (src / SIDECAR_NAME).rename(src / "old")
+        (src / SIDECAR_NAME).symlink_to(src / "old")
+    original = integrity.read_checkpoint_hash
+
+    def fail_once(path, **kwargs):
+        if path.name == "__0_0.distcp":
+            if path.parent != src:
+                if fault == "staged":
+                    path.write_bytes(b"def")
+                if fault == "source":
+                    (src / "__1_0.distcp").write_bytes(b"later")
+                if fault == "cursor":
+                    (src / SIDECAR_NAME).write_bytes(raw + b" ")
+            elif fault == "write":
+                raise OSError("out of space")
+        return original(path, **kwargs)
+
+    monkeypatch.setattr(integrity, "read_checkpoint_hash", fail_once)
+    with pytest.raises(CheckpointIntegrityError):
+        integrity.copy_checkpoint_for_replay(src, dst, sidecar=raw, expected_rank_count=2)
+    assert not dst.exists()
+    assert not list(tmp_path.rglob(".resume-*"))
+
+
+def test_replay_copy_cannot_overwrite_a_history(tmp_path):
+    src = _commit(tmp_path / "source", 1)
+    other = _commit(tmp_path / "resumed", 2)
+    with pytest.raises(CheckpointIntegrityError):
+        integrity.copy_checkpoint_for_replay(
+            src, other.parent / "step-1", sidecar=(src / SIDECAR_NAME).read_bytes(), expected_rank_count=2,
+        )
+    assert not (other.parent / "step-1").exists()
+    assert (other / "__0_0.distcp").read_bytes() == b"abc"
+
+
+def test_replay_canonicalizes_archive_step_and_preserves_private_modes(tmp_path):
+    src = _commit(tmp_path / "archive", 1)
+    src = src.rename(src.with_name("step-01"))
+    dst = tmp_path / "resumed" / "step-1"
+    for path in src.iterdir():
+        path.chmod(0o600)
+    raw = (src / SIDECAR_NAME).read_bytes()
+    receipt = integrity.copy_checkpoint_for_replay(src, dst, sidecar=raw, expected_rank_count=2)
+    assert (dst / SIDECAR_NAME).read_bytes() == raw
+    for name in (*receipt["files"], SIDECAR_NAME):
+        assert (dst / name).stat().st_mode & 0o777 == 0o600
+    assert dst.parent.stat().st_mode & 0o777 == 0o700
+
+
+@pytest.mark.parametrize("alias", [False, True])
+def test_replay_cannot_fork_inside_source_history(tmp_path, alias):
+    src = _commit(tmp_path / "source", 1)
+    history = src.parent
+    if alias:
+        history = tmp_path / "alias"
+        history.symlink_to(src.parent, target_is_directory=True)
+    with pytest.raises(CheckpointIntegrityError, match="independent"):
+        integrity.copy_checkpoint_for_replay(
+            src, history / "branch" / "step-1", sidecar=(src / SIDECAR_NAME).read_bytes(), expected_rank_count=2,
+        )
+    assert set(src.parent.iterdir()) == {src}
+
+
+@pytest.mark.parametrize("source, target", [("step-02", "step-1"), ("step-01", "step-01"), ("step-1", "step-2")])
+def test_replay_rejects_wrong_or_noncanonical_destination(tmp_path, source, target):
+    src = _commit(tmp_path / "source", 1)
+    src = src.rename(src.with_name(source))
+    with pytest.raises(CheckpointIntegrityError, match="same explicit checkpoint step"):
+        integrity.copy_checkpoint_for_replay(
+            src, tmp_path / "branch" / target, sidecar=(src / SIDECAR_NAME).read_bytes(), expected_rank_count=2,
+        )
+    assert not (tmp_path / "branch").exists()

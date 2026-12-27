@@ -148,6 +148,9 @@ def bind_training_memory(output, engine, *, grain=False):
 
 
 def bind_engine_evidence(output, engine, *, grain=False):
+    from titaninfra.monitoring.compiler import bind_compiler_seed
+
+    bind_compiler_seed(output, engine)
     directory = output.worker_state.parent if hasattr(output, 'worker_state') else output.directory
     snapshot = model_snapshot(engine.model_parts, optimizer=getattr(getattr(engine, 'optim', None), 'optimizers', None),
                               parallelism=getattr(engine, 'parallelism_context', None))

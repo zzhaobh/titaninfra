@@ -6,8 +6,9 @@ instruction-following half (``if_turn_rewards``) scores every completed
 assistant turn of every scoreable sibling against that turn's own cumulative
 ``instruction_id_list``/``kwargs`` (from the sample metadata), never only the
 final completion. Its scalar reward is the fraction of satisfied constraint
-instances across all turns; turns the rollout never attempted (timeout,
-truncation, parse stop) count as failed — every constraint instance of a
+instances across all turns. The rollout service excludes truncated
+trajectories before calling this verifier. For supplied candidates,
+unattempted turns count as failed — every constraint instance of a
 missing turn is scored ``False`` and the breakdown names them in
 ``missing_turns`` — so a partial rollout can never reach a full score. The
 breakdown carries per-turn pass fractions with per-instruction verdicts, the
@@ -279,7 +280,7 @@ def _score_rollout(
             )
         total += len(constraints)
         if index >= len(rollout.turns):
-            # The rollout stopped (timeout, truncation, parse failure) before
+            # The supplied candidate stopped (e.g. a parse failure) before
             # this turn: every constraint instance of an unattempted turn
             # counts as failed — a partial rollout can never score full marks.
             missing_turns.append(index)

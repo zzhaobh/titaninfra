@@ -81,7 +81,8 @@ def test_native_rl_recipe_is_import_safe_and_valid() -> None:
     assert config.model.name == "kimi_k2_7/Kimi-VL-A3B"
     assert config.model.tp == 1
     assert REQUIRED_MODEL_FIELDS <= config.model.model_fields_set
-    assert REQUIRED_TRAIN_FIELDS <= config.train.model_fields_set
+    assert REQUIRED_TRAIN_FIELDS - {"global_batch_size"} <= config.train.model_fields_set
+    assert "global_batch_size" not in config.train.model_fields_set
     assert {"lr", "beta1", "beta2", "eps", "weight_decay", "state_dtype"} <= config.train.optimizer.model_fields_set
     assert "min_lr_ratio" in config.train.scheduler.model_fields_set
     assert config.algorithm.kl_coef == 0
@@ -89,6 +90,9 @@ def test_native_rl_recipe_is_import_safe_and_valid() -> None:
     assert config.train.global_batch_size == (
         config.algorithm.group_size * config.algorithm.num_prompts_per_step
     )
+    larger = config.model_copy(update={"algorithm": {"group_size": 2 * config.algorithm.group_size}})
+    assert larger.train.global_batch_size == 2 * config.train.global_batch_size
+    assert larger.train.local_batch_size == config.train.local_batch_size
     assert config.environment.max_turns == 1
     _assert_default_sampling(config)
 

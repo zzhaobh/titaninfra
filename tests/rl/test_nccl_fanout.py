@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import sys
 from dataclasses import dataclass, field
 from threading import Barrier
@@ -36,9 +38,16 @@ def _engine(source, *, sender=True, packed=True, device="cuda:0"):
     group = None
     if sender:
         group = SimpleNamespace(broadcast=Mock(), device=device)
+    client = Mock()
+    # Make this a faithful narrow client fake. Bare Mock otherwise fabricates
+    # an _inner/current_version attribute and returns another Mock as the
+    # observed version, which looks like a real mismatch to the fanout code.
+    client._inner = client
+    client.pending_weight_version = None
+    client.current_version.return_value = None
     return SimpleNamespace(
         source=source,
-        client=Mock(),
+        client=client,
         is_sender=sender,
         packed=packed,
         packed_buffer_size_bytes=2,
@@ -92,16 +101,32 @@ def test_can_fanout():
 
 
 @pytest.mark.parametrize("packed", [True, False])
-def test_four_receivers_share_one_pass_and_version(producer, packed):
+def test_four_receivers_share_one_pass_and_version(producer, packed, caplog):
     source = _Source()
     engines = [_engine(source, packed=packed) for _ in range(4)]
     clients = [Mock() for _ in engines]
     barrier = Barrier(4, timeout=10)
+    version_barrier = Barrier(4, timeout=10)
     for engine, client in zip(engines, clients, strict=True):
         client.update_weights.side_effect = lambda info: barrier.wait()
+        async def current_version():
+            version_barrier.wait()
+            return "17"
+
+        client.current_version.side_effect = current_version
         engine.client = VLLMWeightSyncClientAdapter(client)
         engine.client.pending_weight_version = "17"
-    send_weights_fanout(engines, source)
+    with caplog.at_level(logging.INFO, logger="titaninfra.rl.weights.nccl_fanout"):
+        send_weights_fanout(engines, source)
+    records = [line.split() for line in caplog.messages if line.startswith("rl_weight_replica_publish ")]
+    assert len(records) == len(engines)
+    for index, record in enumerate(records):
+        fields = dict(field.split("=", 1) for field in record[1:])
+        assert fields["generator_index"] == str(index)
+        assert fields["weight_version"] == "17"
+        assert float(fields["update_rpc_seconds"]) > 0
+        assert float(fields["finish_rpc_seconds"]) > 0
+        assert float(fields["version_rpc_seconds"]) > 0
     # The gather is a collective between the trainer ranks, so the receivers
     # share one pass over the source.
     assert source.passes == 1
@@ -123,6 +148,7 @@ def test_four_receivers_share_one_pass_and_version(producer, packed):
             {"names": list("cabd"), "dtype_names": ["uint8"] * 4, "shapes": [[1]] * 4}
         )
         client.finish_update.assert_called_once_with("17")
+        client.current_version.assert_called_once_with()
         assert engine.client.pending_weight_version is None
         assert engine._post_send_sync.call_count == int(i == 0)
 
@@ -184,15 +210,16 @@ def test_metadata_cache_is_per_receiver(producer):
 
 
 @pytest.mark.parametrize("failure", ["update", "broadcast"])
-def test_failure_skips_all_finishes_and_cache_updates(producer, failure):
+def test_failure_skips_all_finishes_and_cache_updates(producer, failure, caplog):
     source = _Source()
     engines = [_engine(source) for _ in range(4)]
     target = engines[2]
     method = target.client.update_weights if failure == "update" else target.model_update_group.broadcast
     error = RuntimeError(failure)
     method.side_effect = error
-    with pytest.raises(RuntimeError) as caught:
+    with caplog.at_level(logging.INFO, logger="titaninfra.rl.weights.nccl_fanout"), pytest.raises(RuntimeError) as caught:
         send_weights_fanout(engines, source)
+    assert all(not line.startswith("rl_weight_replica_publish ") for line in caplog.messages)
     assert caught.value is error
     for engine in engines:
         engine.client.finish_weight_update.assert_not_called()
@@ -358,6 +385,114 @@ def test_channel_plan_second_finish_failure_invalidates_both_caches(producer):
         send_weights_fanout(engines, source)
     assert all(engine._sent_meta is None for engine in engines)
     assert engines[0]._post_send_sync.call_count == 1
+
+
+@pytest.mark.parametrize("failure", ["mismatch", "rpc", "missing", "malformed"])
+def test_finished_version_readback_is_concurrent_and_failure_invalidates_caches(
+    producer, failure
+):
+    source = _Source()
+    engines = [_engine(source) for _ in range(3)]
+    clients = [Mock() for _ in engines]
+    barrier = Barrier(len(engines), timeout=10)
+    for index, (engine, client) in enumerate(zip(engines, clients, strict=True)):
+        async def current_version(replica=index):
+            # The barrier proves all readbacks were launched before any was
+            # awaited to completion by the sender.
+            if failure in {"mismatch", "rpc"}:
+                barrier.wait()
+            if failure == "rpc" and replica == 1:
+                raise ConnectionError("receiver unavailable")
+            if failure == "malformed" and replica == 1:
+                return 5
+            return "4" if failure == "mismatch" and replica == 2 else "5"
+
+        client.current_version.side_effect = current_version
+        if failure == "missing" and index == 1:
+            client.current_version = None
+        engine.client = VLLMWeightSyncClientAdapter(client)
+        engine.client.pending_weight_version = "5"
+
+    expected = {
+        "mismatch": "stale version",
+        "rpc": "Failed to read weight version",
+        "missing": "invalid weight version",
+        "malformed": "invalid weight version",
+    }[failure]
+    with pytest.raises(RuntimeError, match=expected):
+        send_weights_fanout(engines, source)
+    for index, client in enumerate(clients):
+        if failure == "missing" and index == 1:
+            assert client.current_version is None
+        else:
+            assert client.current_version.call_count == 1
+    assert all(engine._sent_meta is None for engine in engines)
+
+
+def test_native_version_readback_timeout_reaches_all_training_ranks(monkeypatch, producer, caplog):
+    import torch.distributed as dist
+
+    from titaninfra.config import VLLMConfig
+    from titaninfra.rl.backends.vllm.http import HttpResponse
+    from titaninfra.rl.backends.vllm.weights import VLLMWeightClient
+
+    source = _Source()
+    engines = [_engine(source) for _ in range(2)]
+    cancelled = False
+    version_reads = []
+
+    class Transport:
+        def __init__(self, replica):
+            self.replica = replica
+
+        async def request(self, method, path, *, json_body=None, query=None):
+            nonlocal cancelled
+            if method == "GET":
+                assert path == "/weight_info"
+                version_reads.append(self.replica)
+                if self.replica == 1:
+                    try:
+                        # If fanout never enforces its deadline, return the
+                        # correct version later so the assertion fails cleanly.
+                        await asyncio.sleep(0.5)
+                    except asyncio.CancelledError:
+                        cancelled = True
+                        raise
+                body = b'{"weight_version":"5"}'
+            else:
+                body = b"{}"
+            return HttpResponse(200, {}, body)
+
+    for replica, engine in enumerate(engines):
+        config = VLLMConfig(
+            base_url="http://127.0.0.1:1", request_timeout_seconds=None, weight_request_timeout_seconds=0.05
+        )
+        engine.client = VLLMWeightSyncClientAdapter(VLLMWeightClient(config, Transport(replica)))
+        engine.client.pending_weight_version = "5"
+        engine._sent_meta = source.metadata
+
+    errors = []
+
+    def agreement(output, local_error):
+        errors.append(local_error)
+        output[:] = [local_error, None]
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 2)
+    monkeypatch.setattr(dist, "all_gather_object", agreement)
+    with (
+        caplog.at_level(logging.INFO, logger="titaninfra.rl.weights.nccl_fanout"),
+        pytest.raises(RuntimeError, match=r"receiver completion failed on global rank 0: .*replica 1.*0\.05"),
+    ):
+        send_weights_fanout(engines, source)
+    assert cancelled
+    assert sorted(version_reads) == [0, 1]
+    assert errors[0] is None and "replica 1" in errors[1]
+    assert not any(line.startswith("rl_weight_replica_publish ") for line in caplog.messages)
+    for engine in engines:
+        assert engine._sent_meta is None
+        assert engine.client.pending_weight_version is None
+        engine._post_send_sync.assert_not_called()
 
 
 def test_channel_plan_unpacked_transfer_sends_contiguous_values(producer):

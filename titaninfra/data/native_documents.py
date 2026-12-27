@@ -9,8 +9,10 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from titaninfra.data.packer import MMDoc, PackMode, strategy_to_pack_mode
-from titaninfra.data.schema import InvalidSampleError, sample_identity
+import msgspec
+
+from titaninfra.data.packer import MMDoc
+from titaninfra.data.schema import InvalidSampleError, is_user_query, sample_identity
 
 if TYPE_CHECKING:
     from torchtitan.components.tokenizer import BaseTokenizer
@@ -50,14 +52,24 @@ class MessagesSettings:
     resolution_policy: object | None
     image_budget: ImageBudgetConfig | None
     spatial_merge_size: int | None
-    truncate_at_last_segment: bool
     mini: bool
-    kimi_full: bool
     full_sample_limit: int
-    is_full_sample: bool
-    max_len: int | None
     history_policy: object | None
     strict: bool
+
+    def rejection_reason(self, encoded, *, replay: bool = False) -> str | None:
+        """Check complete SFT samples before either worker path packs them."""
+        n = len(encoded.input_ids)
+        if len(encoded.labels) != n:
+            raise ValueError("SFT input and label lengths differ")
+        if not n:
+            return "empty"
+        if not replay and n > self.full_sample_limit:
+            return "overlength"
+        # Index 0 has no preceding input. Most responses end with a supervised stop token.
+        if not any(encoded.labels[i] != -100 for i in range(n - 1, 0, -1)):
+            return "no_supervision"
+        return None
 
 
 def _messages_settings(stream_cfg: StreamConfig, seq_len: int, *, strict: bool) -> MessagesSettings:
@@ -79,16 +91,6 @@ def _messages_settings(stream_cfg: StreamConfig, seq_len: int, *, strict: bool) 
         )
     resolution_policy = getattr(stream_cfg, "resolution_policy", None)
     spatial_merge_size = 2 if resolution_policy is not None else None
-    truncate_at_last_segment = getattr(stream_cfg, "truncate_at_last_segment", False)
-    mini = family == "inkling2_loop"
-    # An untruncated Grain Kimi trajectory can keep the final next-token target.
-    kimi_full = strict and family == "kimi_vl" and not truncate_at_last_segment
-    full_sample_limit = seq_len + 1 if mini or kimi_full else seq_len
-    is_full_sample = strategy_to_pack_mode(stream_cfg.pack_strategy.value) == PackMode.SFT
-    if is_full_sample:
-        max_len = seq_len + 1 if truncate_at_last_segment else None
-    else:
-        max_len = seq_len
     history_policy = getattr(stream_cfg, "history_policy", None)
     if mask is not None and family not in {"qwen3", "inkling2_loop", "kimi_vl"}:
         raise ValueError(f"message_mask unsupported for native {family}")
@@ -104,12 +106,9 @@ def _messages_settings(stream_cfg: StreamConfig, seq_len: int, *, strict: bool) 
         resolution_policy=resolution_policy,
         image_budget=image_budget,
         spatial_merge_size=spatial_merge_size,
-        truncate_at_last_segment=truncate_at_last_segment,
-        mini=mini,
-        kimi_full=kimi_full,
-        full_sample_limit=full_sample_limit,
-        is_full_sample=is_full_sample,
-        max_len=max_len,
+        mini=family == "inkling2_loop",
+        # The final rendered token is a prediction target only, for every SFT family.
+        full_sample_limit=seq_len + 1,
         history_policy=history_policy,
         strict=strict,
     )
@@ -361,9 +360,8 @@ def _make_messages_doc_iter(
         sample_json, messages, loss_config = _prepare_messages_json(sample, sample[settings.messages_key], settings)
         options = dict(
             family=settings.family,
-            max_length=settings.max_len,
+            max_length=None,
             loss_config=loss_config,
-            truncate_at_last_segment=settings.truncate_at_last_segment,
             sft_mask_mode=getattr(stream_cfg, "sft_mask_mode", "auto"),
             history_policy=settings.history_policy,
             spatial_merge_size=settings.spatial_merge_size,
@@ -386,21 +384,18 @@ def _make_messages_doc_iter(
         loss_weights = encoded.loss_weights
 
         # Verified replay removes template-only tokens before enforcing the document limit.
-        replay = (
-            settings.strict
-            and settings.family == "qwen3"
-            and "rl_replay" in sample
-            and not settings.truncate_at_last_segment
-        )
-        if not input_ids or (settings.is_full_sample and not replay and len(input_ids) > settings.full_sample_limit):
+        replay = settings.strict and settings.family == "qwen3" and "rl_replay" in sample
+        reason = settings.rejection_reason(encoded, replay=replay)
+        if reason:
             if settings.strict:
-                raise DocumentRejected("overlength" if input_ids else "empty")
+                raise DocumentRejected(reason)
             excluded += 1
             logger.warning(
-                "[%s] id=%s excluded=%d: full_sample length=%d, limit=%d before shift",
+                "[%s] id=%s excluded=%d reason=%s SFT length=%d limit=%d before shift",
                 settings.sid,
                 sample_identity(sample),
                 excluded,
+                reason,
                 len(input_ids),
                 settings.full_sample_limit,
             )
@@ -431,12 +426,13 @@ def _make_messages_doc_iter(
 
 
 def _truncate_turns(messages: list[dict], max_turns: int) -> list[dict]:
-    """Truncate turns."""
-    system_msgs = [m for m in messages if m.get("role") == "system"]
-    non_system = [m for m in messages if m.get("role") != "system"]
-
-    if len(non_system) <= max_turns:
+    """Keep a suffix of complete user exchanges, including observations and tool replies."""
+    starts = [
+        i
+        for i, message in enumerate(messages)
+        if is_user_query(message.get("role"), message.get("user_query", msgspec.UNSET))
+    ]
+    if len(starts) <= max_turns:
         return messages
-
-    truncated_non_system = non_system[-max_turns:]
-    return system_msgs + truncated_non_system
+    start = starts[-max_turns]
+    return [m for m in messages[:start] if m.get("role") == "system"] + messages[start:]

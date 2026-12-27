@@ -35,8 +35,8 @@ Expected production surface:
   base64-encoded artifact bytes under ``routed_experts`` only when
   ``record_artifacts=True``; the default adds no field and never emits the
   raw array. ``titaninfra.rl.trainer`` threads
-  ``config.algorithm.expert_replay.record_artifacts`` explicitly into both
-  raw-record call sites.
+  ``config.algorithm.expert_replay.record_artifacts`` into the training
+  writer. Frozen evaluation pairs samples without encoding route payloads.
 
 Scope limits (deliberate): the fake superclass proves orchestration and
 cleanup contracts only; real GPU numerics of the replayed forward/backward
@@ -1366,24 +1366,37 @@ def test_service_merges_the_engine_drain_before_the_optimizer_commits():
         node
         for node in ast.walk(train_fn)
         if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "optim_step"
+        and _dotted_name(node) in {"self._optim_step", "self._engine.optim_step"}
     ]
-    assert extractor_call.lineno < min(node.lineno for node in optim_calls)
+    assert len(optim_calls) == 1
+    assert extractor_call.lineno < optim_calls[0].lineno
+    if _dotted_name(optim_calls[0]) == "self._optim_step":
+        engine_calls = [
+            node
+            for node in ast.walk(_function_node(tree, "_optim_step"))
+            if isinstance(node, ast.Call) and _dotted_name(node) == "self._engine.optim_step"
+        ]
+        assert len(engine_calls) == 1
 
 
-def test_rl_trainer_threads_record_artifacts_into_both_raw_record_sites():
+def test_rl_trainer_threads_record_artifacts_only_into_training_records():
     tree = ast.parse(_rl_trainer_source_path().read_text(encoding="utf-8"), filename="rl_trainer.py")
-    names = _names_in(tree)
-    assert "record_artifacts" in names
-    calls = [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call)
-        and _dotted_name(node).endswith("rollout_json_records")
-        and any(keyword.arg == "record_artifacts" for keyword in node.keywords)
+    writer = _function_node(tree, "_append_rollout_records")
+    raw, = [
+        node for node in ast.walk(writer)
+        if isinstance(node, ast.Call) and _dotted_name(node).endswith("rollout_json_records")
     ]
-    assert len(calls) == 2, "both raw-record sites must thread the record_artifacts flag explicitly"
+    flags = {kw.arg: ast.unparse(kw.value) for kw in raw.keywords}
+    assert flags["record_artifacts"] == "record_artifacts"
+    append, = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and _dotted_name(node).endswith("_append_rollout_records")
+    ]
+    arguments = {kw.arg: ast.unparse(kw.value) for kw in append.keywords}
+    assert arguments["record_artifacts"] == "config.algorithm.expert_replay.record_artifacts"
+    evaluation = _function_node(tree, "_evaluate")
+    assert "rollout_json_records" not in _names_in(evaluation)
+    assert "pairing_records" in _names_in(evaluation)
 
 
 # ---------------------------------------------------------------------------

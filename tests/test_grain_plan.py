@@ -172,7 +172,7 @@ def test_native_weighted(tmp_path):
     assert batch["padding_mask"].sum() == 512 - n and batch["positions"][len(doc)] == 0
 
 
-def test_no_pack_boundary(tmp_path):
+def test_no_pack_boundary(tmp_path, caplog):
     from transformers import PreTrainedTokenizerFast
 
     from titaninfra.data.grain_documents import process_window
@@ -182,16 +182,21 @@ def test_no_pack_boundary(tmp_path):
     turn = [dict(role=role, blocks=[dict(type="text", text="hello world")]) for role in ("user", "assistant")]
     path = tmp_path / "chat.parquet"
     pq.write_table(pa.table({"messages": [json.dumps(turn * 2)]}), path)
-    c = StreamConfig(local=str(path), data_type="messages", tokenizer_name="qwen3", pack_strategy="no_pack")
+    c = StreamConfig(
+        local=str(path),
+        data_type="messages",
+        tokenizer_name="qwen3",
+        pack_strategy="no_pack",
+    )
     a = Stream(c, IndexedSource.from_stream(c), tok, "qwen")
     doc = process_window(a.source.take([0]), c, tok, seq_len=512, epoch=0, start_ordinal=0)[0].document
-    assert plan([a], len(doc), len(doc) - 1, steps=1).plan().global_trajectories == 1
+    assert plan([a], len(doc) - 1, len(doc) - 1, steps=1).plan().global_trajectories == 1
     boundary = next(i for i in range(1, len(doc)) if doc[i - 1][1] != -100 and doc[i][1] == -100)
-    for s in (boundary, boundary - 2):
-        with pytest.raises(ValueError, match="oversized|mid-segment"):
+    for s in (len(doc) - 2, boundary, boundary - 2):
+        caplog.clear()
+        with pytest.raises(ValueError, match="no admissible rows.*overlength"):
             plan([a], s, s - 1, steps=1).plan()
-    admitted = replace(a, config=c.model_copy(update={"truncate_at_last_segment": True}))
-    assert plan([admitted], boundary, boundary - 1, steps=1).plan().global_trajectories == 1
+        assert any(r.levelname == "WARNING" and "overlength" in r.message for r in caplog.records)
 
 
 @pytest.mark.parametrize(
@@ -424,7 +429,7 @@ def test_mixed_weights_and_local_zero(tmp_path, monkeypatch):
     assert labels.tolist() == [-100, -100, -100, 5, 6, 7, -100, 9, -100]
 
 
-def test_future_oversized(tmp_path):
+def test_future_oversized(tmp_path, caplog):
     from transformers import PreTrainedTokenizerFast
 
     from titaninfra.data.grain_documents import process_window
@@ -433,8 +438,10 @@ def test_future_oversized(tmp_path):
     tok = PreTrainedTokenizerFast.from_pretrained("tests/fixtures/tokenizers/qwen3", local_files_only=True)
     turn = [dict(role=role, blocks=[dict(type="text", text="hello world")]) for role in ("user", "assistant")]
     path = tmp_path / "future.parquet"
-    pq.write_table(pa.table({"messages": [json.dumps(turn), json.dumps(turn * 3)]}), path)
-    c = StreamConfig(local=str(path), data_type="messages", tokenizer_name="qwen3", pack_strategy="no_pack")
+    pq.write_table(pa.table({"messages": [json.dumps(turn), json.dumps(turn * 3), json.dumps(turn)]}), path)
+    c = StreamConfig(
+        local=str(path), stream_id="chat", data_type="messages", tokenizer_name="qwen3", pack_strategy="no_pack"
+    )
     a = Stream(c, IndexedSource.from_stream(c), tok, "qwen")
     n = len(process_window(a.source.take([0]), c, tok, seq_len=512, epoch=0, start_ordinal=0)[0].document)
     first = plan([a], n, n - 1, steps=1, window=1).plan()
@@ -448,10 +455,25 @@ def test_future_oversized(tmp_path):
         q.ack(q.plan())
         restored = plan([a], n, n - 1, steps=2, window=3 - w, snapshot=q.snapshot())
         for r in (q, restored):
-            with pytest.raises(ValueError, match="oversized"):
-                r.plan()
-    with pytest.raises(ValueError, match="oversized"):
-        plan([replace(a, config=c.model_copy(update={"choose": 2}))], n, n - 1)
+            step = r.plan()
+            assert r.refs[0].spans[0].occurrence.index == 2
+            assert step.global_trajectories == 1 and step.rows[0].input_tokens == n - 1
+            assert r.audit["chat"] == {}
+            r.ack(step)
+            assert r.audit["chat"] == {"overlength": 1}
+            assert r.plan() is None
+        assert q.snapshot() == restored.snapshot()
+    assert any("overlength" in r.message and "index=1" in r.message for r in caplog.records)
+
+    caplog.clear()
+    finite = plan([replace(a, config=c.model_copy(update={"choose": 2}))], n, n - 1)
+    assert [d.occurrence.index for d in finite.selection["chat"]] == [0, 2]
+    assert [d.reason for d in finite.exclusions["chat"]] == ["overlength"]
+    warnings = [r.message for r in caplog.records if r.levelname == "WARNING" and "overlength" in r.message]
+    assert len(warnings) == 1 and "chat" in warnings[0] and f"seq_len={n}" in warnings[0]
+    assert "hello world" not in warnings[0]
+    with pytest.raises(ValueError, match="selection shortfall.*admitted=2 quota=3"):
+        plan([replace(a, config=c.model_copy(update={"choose": 3}))], n, n - 1)
 
 
 def test_terminal_repeat(tmp_path):

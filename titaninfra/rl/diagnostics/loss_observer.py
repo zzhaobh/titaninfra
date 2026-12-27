@@ -37,6 +37,8 @@ from titaninfra.rl.diagnostics.response_origin import PackedResponseSpan
 __all__ = ["LogprobULPObserver"]
 
 _REQUIRED_INPUTS = ("generator_logprobs", "temperature", "loss_mask")
+_DTYPE_FIELDS = ("logits", "temperature", "generator_logprobs", "trainer_logprobs")
+_ChunkDtypes = tuple[torch.dtype, torch.dtype, torch.dtype, torch.dtype]
 
 
 class LogprobULPObserver:
@@ -72,6 +74,20 @@ class LogprobULPObserver:
         """Completed drains since construction (test/ordering probe)."""
         return self._drain_count
 
+    @property
+    def observed_dtypes(self) -> dict[str, tuple[str, ...]] | None:
+        """Distinct dtypes across all loss calls in the last nonempty local drain.
+
+        Reports the live loss denominator and the observer's recomputed scores.
+        A reset, new call, failed drain or no eligible local actions leaves no receipt.
+        """
+        if not self._drained_dtypes:
+            return None
+        return {
+            name: tuple(sorted({str(dtype).removeprefix("torch.") for dtype in column}))
+            for name, column in zip(_DTYPE_FIELDS, zip(*self._drained_dtypes, strict=True), strict=True)
+        }
+
     def __call__(
         self,
         pred: torch.Tensor,
@@ -79,6 +95,7 @@ class LogprobULPObserver:
         global_loss_token_counts: torch.Tensor | None = None,
         **loss_inputs: Any,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        self._drained_dtypes = None
         if global_loss_token_counts is None:
             loss, metrics = self._inner(pred, labels, **loss_inputs)
         else:
@@ -184,6 +201,10 @@ class LogprobULPObserver:
                             effective_mask.tolist(), strict=True))
             with (Path(folder) / f'rank-{rank}.jsonl').open('a') as stream:
                 print(json.dumps(rows), file=stream)
+        # TIS may have rebound the local generator_logprobs to the saved behavior.
+        self._chunk_dtypes.append(
+            (pred.dtype, temperature.dtype, loss_inputs["generator_logprobs"].dtype, trainer_logprobs.dtype)
+        )
         self._pending.append(
             (
                 trainer_logprobs.detach(),
@@ -195,6 +216,8 @@ class LogprobULPObserver:
     def reset(self, *, microbatch_groups: list[list[Any]] | None = None) -> None:
         """Capture behavior before TIS rebinds the loss denominator."""
         self._pending = []
+        self._chunk_dtypes: list[_ChunkDtypes] = []
+        self._drained_dtypes: list[_ChunkDtypes] | None = None
         self._response_spans: list[PackedResponseSpan] = []
         self._starts = None
         self._skip_reason = None
@@ -248,6 +271,7 @@ class LogprobULPObserver:
 
     def drain(self) -> dict[str, Any]:
         """Reduce all stashed microbatches into one full-step ULP manifest."""
+        self._drained_dtypes = None
         if not self._pending:
             raise RuntimeError(
                 "LogprobULPObserver.drain called with no observation stashed; "
@@ -275,6 +299,7 @@ class LogprobULPObserver:
             starts = torch.cat([s.to(effective_mask.device) for s in self._starts])
             ids = starts.cumsum(dim=0, dtype=torch.int64) - 1
         response_spans = self._response_spans
+        dtypes = self._chunk_dtypes if len(self._chunk_dtypes) == len(self._pending) else None
         self.reset()
         self._drain_count += 1
         if self.parity:
@@ -290,4 +315,6 @@ class LogprobULPObserver:
             )
         if reason:
             result["sequence_skip_reason"] = reason
+        if result["count"] > 0:
+            self._drained_dtypes = dtypes
         return result

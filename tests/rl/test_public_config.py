@@ -1426,6 +1426,19 @@ def test_message_context_plus_response_must_fit_server_context():
     assert config.environment.max_context_tokens == 1400
 
 
+def test_message_turn_ledger_rejects_routed_experts_before_startup(tmp_path):
+    path = tmp_path / "turns.sqlite"
+    env = _message_environment(turn_ledger=str(path))
+    config = _make_config(environment=env, algorithm=_algorithm(expert_replay=ExpertReplayConfig(enabled=False)))
+    assert config.environment.turn_ledger == str(path)
+    with pytest.raises(ValidationError, match="turn_ledger.*expert_replay"):
+        _make_config(
+            environment=env, algorithm=_algorithm(expert_replay=ExpertReplayConfig(enabled=True)),
+            generator=_generator(enable_prefix_caching=True),
+        )
+    assert not path.exists()
+
+
 def test_message_environment_accepts_r3_expert_replay_on_the_sync_schedule():
     # Task 5: the synchronous multi-turn message environment composes with R3
     # — every turn's capture stitches into one continuous routing array.

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import sys
-from inspect import CO_ASYNC_GENERATOR, CO_COROUTINE, CO_GENERATOR, CO_VARARGS, getattr_static
+from inspect import CO_ASYNC_GENERATOR, CO_COROUTINE, CO_GENERATOR, CO_ITERABLE_COROUTINE, CO_VARARGS, getattr_static
 from types import FunctionType, ModuleType
 from typing import TYPE_CHECKING, Annotated
 
@@ -71,6 +71,24 @@ def _function_path(value: object) -> str:
     return f"{module_name}:{qualname}"
 
 
+def _rollout_or_reward_path(value: object) -> str:
+    """Rollouts and message rewards can return awaitables, including generator-based coroutines."""
+    path = _function_path(value)
+    if type(value) is FunctionType:
+        flags = value.__code__.co_flags
+        if flags & CO_ASYNC_GENERATOR or (flags & CO_GENERATOR and not flags & CO_ITERABLE_COROUTINE):
+            raise ValueError(f"{path} must return a result or awaitable, not a generator")
+    return path
+
+
+def _reward_term_path(value: object) -> str:
+    """Both composite scorers consume their term results immediately."""
+    path = _function_path(value)
+    if type(value) is FunctionType and value.__code__.co_flags & (CO_COROUTINE | CO_GENERATOR | CO_ASYNC_GENERATOR):
+        raise ValueError(f"{path} must return composite reward term results synchronously")
+    return path
+
+
 def _vector_factory_path(value: object) -> str:
     """The bound actor constructs one engine synchronously from (device, capacity)."""
     path = _function_path(value)
@@ -92,10 +110,12 @@ if TYPE_CHECKING:
 
     RolloutReference = str | RolloutFn
     RewardReference = str | RewardFn | MessageRewardFn
+    RewardTermReference = str | RewardFn
     GroupRewardReference = str | Callable[[Any, Sequence[Rollout]], Sequence[float | RubricOutput | None]]
     VectorFactoryReference = str | Callable[[str, int], VectorEnv]
 else:
     # Pydantic stores a string even in memory. JSON schema, copies, checkpoint
     # identities and worker payloads never depend on Python callable objects.
-    RolloutReference = RewardReference = GroupRewardReference = Annotated[str, BeforeValidator(_function_path)]
+    RolloutReference = RewardReference = Annotated[str, BeforeValidator(_rollout_or_reward_path)]
+    RewardTermReference = GroupRewardReference = Annotated[str, BeforeValidator(_reward_term_path)]
     VectorFactoryReference = Annotated[str, BeforeValidator(_vector_factory_path)]

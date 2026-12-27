@@ -273,6 +273,74 @@ def test_message_rollout_config_is_a_frozen_bounded_turn_budget():
         MessageRolloutConfig(unknown_field=True)  # extra="forbid"
 
 
+def test_message_rollout_config_history_policy_roundtrip():
+    from titaninfra.data.schema import HistoryAction, HistoryPolicy
+
+    policy = HistoryPolicy(per_type={"thinking": HistoryAction(action="drop")}, keep_last_n=1)
+    config = MessageRolloutConfig(history_policy=policy)
+    saved = config.model_dump(mode="json")
+    restored = MessageRolloutConfig.model_validate_json(config.model_dump_json())
+
+    assert saved["history_policy"] == {
+        "per_type": {"thinking": {"action": "drop", "summary_template": None}},
+        "insert_summary": False,
+        "keep_last_n": 1,
+    }
+    assert restored.history_policy == policy
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [
+        {"keep_last_n": -1},
+        {"keep_last_n": 1, "per_type": {"mystery": {"action": "drop"}}},
+        {"keep_last_n": 1, "per_type": {"thinking": {"action": "drop", "oops": True}}},
+    ],
+)
+def test_message_rollout_config_rejects_invalid_history_policy(policy):
+    with pytest.raises(ValueError, match="history_policy"):
+        MessageRolloutConfig(history_policy=policy)
+
+
+@pytest.mark.parametrize("recipe", [False, True], ids=["rollout", "environment"])
+def test_message_history_config_validates_typed_and_wire_policies(recipe):
+    from titaninfra.config import MessageEnvironmentConfig
+    from titaninfra.data.schema import HistoryAction, HistoryPolicy
+
+    cls = MessageEnvironmentConfig if recipe else MessageRolloutConfig
+    args = {"factory": "tests:factory"} if recipe else {}
+    for invalid in (
+        HistoryPolicy(keep_last_n=0),
+        HistoryPolicy(keep_last_n=True),
+        HistoryPolicy(insert_summary=True, keep_last_n=1),
+        HistoryPolicy(per_type={"unknown": HistoryAction(action="drop")}),
+        {"per_type": {"text": HistoryAction(action="bad")}},
+        {"per_type": {"thinking": {"action": "keep", "summary_template": "ignored"}}},
+        {"per_type": {"thinking": {"action": "summarize", "summary_template": " "}}},
+    ):
+        with pytest.raises(ValidationError, match="history_policy"):
+            cls(**args, max_context_tokens=256, history_policy=invalid)
+
+    policy = HistoryPolicy(per_type={"thinking": HistoryAction(action="drop")})
+    config = cls(**args, max_context_tokens=256, history_policy=policy)
+    policy.per_type.clear()
+    assert config.history_policy.per_type["thinking"].action == "drop"
+    assert cls.model_validate_json(config.model_dump_json()) == config
+
+
+@pytest.mark.parametrize("recipe", [False, True], ids=["rollout", "environment"])
+def test_message_history_rewrite_and_budget_compaction_require_separate_configs(recipe):
+    from titaninfra.config import MessageEnvironmentConfig
+
+    cls = MessageEnvironmentConfig if recipe else MessageRolloutConfig
+    args = {"factory": "tests:factory"} if recipe else {}
+    with pytest.raises(ValidationError, match="history_policy.*compaction"):
+        cls(
+            **args, max_turns=4, max_context_tokens=256, compaction={"trigger_tokens": 128},
+            history_policy={"per_type": {"text": {"action": "drop"}}},
+        )
+
+
 @pytest.mark.parametrize("value", [1, 2, 3, 8])
 def test_message_rollout_accepts_bounded_turn_counts(value):
     assert MessageRolloutConfig(max_turns=value).max_turns == value
@@ -335,6 +403,137 @@ def test_local_tool_env_observation_prefix_is_configurable():
         assert step.messages == ({"role": "user", "content": "Result: 4"},)
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("invalid_parent", [False, True])
+def test_history_rewrite_requires_a_real_query_and_exact_sampled_parent(invalid_parent):
+    from titaninfra.data.schema import HistoryAction, HistoryPolicy
+
+    renderer, tokenizer = _make_renderer()
+    sample = _sample()
+    policy = HistoryPolicy(per_type={"text": HistoryAction(action="drop")})
+    steps = iter((
+        EnvStep(({"role": "user", "content": "Calculate 3+4."},), user_query=True),
+        EnvStep(({"role": "user", "content": "Observation: 7", "user_query": False},)),
+        EnvStep(done=True),
+    ))
+    generate = _ScriptedGenerateIds(tokenizer, [("first answer", "stop"), ("call", "stop"), ("7", "stop")])
+    parent = renderer.render_prompt(sample.messages, history_policy=policy)
+    rollout = asyncio.run(_run(
+        sample, environment=TrackingEnv(on_step=lambda _: next(steps)), renderer=renderer,
+        generate_ids_fn=generate, prompt_token_ids=(999, *parent) if invalid_parent else parent,
+        config=MessageRolloutConfig(max_turns=3, history_policy=policy),
+    ))
+
+    if invalid_parent:
+        assert rollout.status is RolloutStatus.ERROR_INFRA
+        assert len(generate.calls) == 1
+        return
+    assert rollout.status is RolloutStatus.COMPLETED
+    first, second, last = rollout.turns
+    assert [turn.query_start for turn in rollout.turns] == [0, 1, 1]
+    assert second.bridge_action is BridgeAction.FULL_RENDER
+    assert second.prompt_prefix_len == 0 and second.compaction_event is None
+    assert second.history_rewrite.policy == policy
+    second.history_rewrite.validate_for((*parent, *first.completion.token_ids), second.prompt_token_ids)
+    assert last.bridge_action is BridgeAction.EXTEND and last.history_rewrite is None
+    assert [(s.turn_start, s.turn_end) for s in rollout.segments] == [(0, 1), (1, 3)]
+    visible = renderer.detokenize(last.prompt_token_ids)
+    assert "first answer" not in visible and "Calculate 2+2." not in visible
+    assert "Calculate 3+4." in visible and "Observation: 7" in visible
+
+
+def test_keep_last_n_preserves_tool_prefix_until_a_real_query_change():
+    from titaninfra.data.schema import HistoryAction, HistoryPolicy
+
+    renderer, tokenizer = _make_renderer()
+    policy = HistoryPolicy(per_type={"text": HistoryAction(action="drop")}, keep_last_n=1)
+    steps = iter((
+        EnvStep(({"role": "user", "content": "observed 4"},), user_query=False),
+        EnvStep(({"role": "user", "content": "observed 8"},), user_query=False),
+        EnvStep(({"role": "user", "content": "New question"},), user_query=True),
+        EnvStep(({"role": "user", "content": "observed 9"},), user_query=False),
+        EnvStep(done=True),
+    ))
+    generated = _ScriptedGenerateIds(tokenizer, [(s, "stop") for s in ("call1", "call2", "8", "call3", "9")])
+    rollout = asyncio.run(_run(
+        _sample(), environment=TrackingEnv(on_step=lambda _: next(steps)), renderer=renderer,
+        generate_ids_fn=generated, config=MessageRolloutConfig(max_turns=5, history_policy=policy),
+    ))
+    assert rollout.status is RolloutStatus.COMPLETED
+    assert [turn.query_start for turn in rollout.turns] == [0, 0, 0, 3, 3]
+    assert [(s.turn_start, s.turn_end) for s in rollout.segments] == [(0, 3), (3, 5)]
+    assert rollout.turns[3].history_rewrite.policy == policy
+    before = renderer.detokenize(rollout.turns[2].prompt_token_ids)
+    after = renderer.detokenize(rollout.turns[4].prompt_token_ids)
+    assert "call1" in before and "observed 4" in before
+    assert "call1" not in after and "New question" in after and "observed 9" in after
+    assert policy.keep_last_n == 1
+
+
+def test_local_tool_observation_is_not_a_new_user_query():
+    async def exercise():
+        env = LocalToolEnv(_TOOL_NAME, _calculator())
+        await env.init(_sample())
+        return await env.step({"role": "assistant", "content": _TOOL_CALL})
+
+    assert asyncio.run(exercise()).user_query is False
+
+
+def test_multiple_observations_in_one_query_keep_the_same_query_start():
+    renderer, tokenizer = _make_renderer()
+    sample = _sample()
+
+    class ObservationEnv:
+        async def init(self, env_input):
+            return EnvInit(env_input.messages)
+
+        async def step(self, _message):
+            if len(generated.completions) == 4:
+                return EnvStep(done=True)
+            return EnvStep(({'role': 'user', 'content': 'tool observation'},), user_query=False)
+
+        async def close(self):
+            pass
+
+    generated = _ScriptedGenerateIds(tokenizer, [('work', 'stop')] * 4)
+    rollout = asyncio.run(_run(
+        sample, environment=ObservationEnv(), renderer=renderer, generate_ids_fn=generated,
+        prompt_token_ids=renderer.render_prompt(sample.messages), config=MessageRolloutConfig(max_turns=4),
+    ))
+    assert [turn.query_start for turn in rollout.turns] == [0, 0, 0, 0]
+
+
+@pytest.mark.parametrize('configured', [False, True])
+def test_message_rollout_forwards_history_policy_to_render_and_bridge(monkeypatch, configured):
+    from titaninfra.data.schema import HistoryAction, HistoryPolicy
+
+    renderer, tokenizer = _make_renderer()
+    sample = _sample()
+    policy = HistoryPolicy(per_type={'thinking': HistoryAction(action='drop')}, keep_last_n=1)
+    observed = {'render': [], 'bridge': []}
+    original_render_prompt = renderer.render_prompt
+    original_bridge = renderer.bridge
+
+    def render_prompt(messages, **kwargs):
+        observed['render'].append(kwargs.get('history_policy'))
+        return original_render_prompt(messages, **kwargs)
+
+    def bridge(*args, **kwargs):
+        observed['bridge'].append(kwargs.get('history_policy'))
+        return original_bridge(*args, **kwargs)
+
+    monkeypatch.setattr(renderer, 'render_prompt', render_prompt)
+    monkeypatch.setattr(renderer, 'bridge', bridge)
+    generate = _ScriptedGenerateIds(tokenizer, [(_TOOL_CALL, 'stop'), (_FINAL_ANSWER, 'stop')])
+    config = MessageRolloutConfig(max_turns=2, history_policy=policy if configured else None)
+    rollout = asyncio.run(_run(
+        sample, environment=TrackingEnv(inner=LocalToolEnv(_TOOL_NAME, _calculator())),
+        renderer=renderer, generate_ids_fn=generate, config=config,
+    ))
+    assert rollout.status is RolloutStatus.COMPLETED
+    assert observed['render'] == [policy if configured else None]
+    assert observed['bridge'] == [policy if configured else None]
 
 
 @pytest.mark.parametrize(
@@ -984,6 +1183,107 @@ def test_local_tool_env_tool_call_error_becomes_error_parse():
     assert step.done is True
     assert step.status is RolloutStatus.ERROR_PARSE
     assert step.messages == ()
+
+
+def test_opt_in_tool_factory_returns_recoverable_argument_error_observation():
+    from titaninfra.rl.environments import ToolCallError
+
+    calls = []
+
+    def factory():
+        def tool(arguments):
+            calls.append(arguments['expression'])
+            if arguments['expression'] != '2+2':
+                raise ToolCallError('expression must be 2+2')
+            return '4'
+        return tool
+
+    async def exercise():
+        env = LocalToolEnv(_TOOL_NAME, _calculator(), tool_factory=factory)
+        await env.init(_sample())
+        rejected = await env.step({'role': 'assistant', 'content':
+                                   '{"name":"calculator","arguments":{"expression":"2+3"}}'})
+        corrected = await env.step({'role': 'assistant', 'content': _TOOL_CALL})
+        final = await env.step({'role': 'assistant', 'content': _FINAL_ANSWER})
+        return rejected, corrected, final
+
+    rejected, corrected, final = asyncio.run(exercise())
+    assert rejected.done is False and rejected.status is None
+    assert rejected.user_query is False
+    assert 'expression must be 2+2' in rejected.messages[0]['content']
+    assert corrected.messages[0]['content'] == 'Observation: 4'
+    assert final.done is True
+    assert calls == ['2+3', '2+2']
+
+
+def test_recoverable_tool_error_keeps_failed_action_correction_and_final_with_observation_masked():
+    from titaninfra.rl.environments import ToolCallError
+    from titaninfra.rl.training import rollout_to_training_sample
+
+    def factory():
+        def tool(arguments):
+            if arguments['expression'] != '2+2':
+                raise ToolCallError('expression must be 2+2')
+            return '4'
+        return tool
+
+    renderer, tokenizer = _make_renderer()
+    sample = _sample()
+    env = TrackingEnv(inner=LocalToolEnv(_TOOL_NAME, tool_factory=factory))
+    failed = '{"name":"calculator","arguments":{"expression":"2+3"}}'
+    corrected = _TOOL_CALL
+    generate = _ScriptedGenerateIds(tokenizer, [(failed, 'stop'), (corrected, 'stop'), (_FINAL_ANSWER, 'stop')])
+
+    async def exercise():
+        return await _run(
+            sample, environment=env, renderer=renderer, generate_ids_fn=generate,
+            prompt_token_ids=renderer.render_prompt(sample.messages),
+            config=MessageRolloutConfig(max_turns=3),
+        )
+
+    rollout = asyncio.run(exercise())
+    assert rollout.status is RolloutStatus.COMPLETED
+    assert [turn.completion.message['content'] for turn in rollout.turns] == [failed, corrected, _FINAL_ANSWER]
+    assert 'expression must be 2+2' in renderer.detokenize(rollout.turns[1].prompt_token_ids)
+    assert 'Observation: 4' in renderer.detokenize(rollout.turns[2].prompt_token_ids)
+    # Tool feedback is carried in prompt ids. The sampled completion ids are
+    # only the failed action, correction, and final answer, so feedback has no
+    # generated policy-loss target.
+    assert all(turn.completion.token_ids == completion.token_ids
+               for turn, completion in zip(rollout.turns, generate.completions, strict=True))
+    assert len(rollout.turns) == 3
+    packed = rollout_to_training_sample(rollout, 1.0)
+    expected_mask = [False] * len(packed.token_ids)
+    offset = 0
+    for index, turn in enumerate(rollout.turns):
+        prompt_delta = len(turn.prompt_token_ids) if index == 0 else len(turn.prompt_token_ids) - turn.prompt_prefix_len
+        offset += prompt_delta
+        expected_mask[offset:offset + len(turn.completion.token_ids)] = [True] * len(turn.completion.token_ids)
+        offset += len(turn.completion.token_ids)
+    assert packed.loss_mask.tolist() == expected_mask
+    assert int(packed.loss_mask.sum()) == sum(len(turn.completion.token_ids) for turn in rollout.turns)
+
+
+def test_recoverable_factory_service_failure_remains_infrastructure_error():
+    def factory():
+        def tool(_arguments):
+            raise RuntimeError('tool service unavailable')
+        return tool
+
+    renderer, tokenizer = _make_renderer()
+    sample = _sample()
+    env = TrackingEnv(inner=LocalToolEnv(_TOOL_NAME, tool_factory=factory))
+    generate = _ScriptedGenerateIds(tokenizer, [(_TOOL_CALL, 'stop')])
+    rubric = _RecordingRubric(reward=1.0)
+
+    async def exercise():
+        return await _run(sample, environment=env, renderer=renderer, generate_ids_fn=generate,
+                          reward_fn=rubric, prompt_token_ids=renderer.render_prompt(sample.messages))
+
+    rollout = asyncio.run(exercise())
+    assert rollout.status is RolloutStatus.ERROR_INFRA
+    assert rollout.reward is None
+    assert rubric.calls == []
 
 
 def test_local_tool_env_unexpected_value_error_stays_an_infrastructure_failure():

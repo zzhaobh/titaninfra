@@ -121,7 +121,7 @@ def test_pool_routes_sixteen_requests_round_robin_without_rebuilding_completions
         assert completion is generators[index % 2].completions[index // 2]
 
 
-def test_pool_pause_verify_and_probe_cover_every_replica_and_aggregate_evidence():
+def test_pool_pause_verify_and_probe_cover_every_replica_and_aggregate_evidence(caplog):
     async def exercise():
         generators = [_FakeGenerator("g0"), _FakeGenerator("g1")]
         pool = _pool(generators)
@@ -131,7 +131,8 @@ def test_pool_pause_verify_and_probe_cover_every_replica_and_aggregate_evidence(
         probes = await pool.probe(2)
         return generators, receipt, verification, probes
 
-    generators, receipt, verification, probes = asyncio.run(exercise())
+    with caplog.at_level(logging.INFO, logger="titaninfra.rl.services.generator_pool"):
+        generators, receipt, verification, probes = asyncio.run(exercise())
     from titaninfra.rl.types import PoolWeightVerification
 
     assert isinstance(verification, PoolWeightVerification)
@@ -150,6 +151,13 @@ def test_pool_pause_verify_and_probe_cover_every_replica_and_aggregate_evidence(
     assert [item.generator_index for item in verification.replicas] == [0, 1]
     assert len(probes) == 2
     assert [probe.request_id for probe in probes] == ["g0-probe-v2", "g1-probe-v2"]
+    records = [line.split() for line in caplog.messages if line.startswith("rl_weight_replica_probe ")]
+    assert len(records) == len(generators)
+    for index, record in enumerate(records):
+        fields = dict(field.split("=", 1) for field in record[1:])
+        assert fields["generator_index"] == str(index)
+        assert fields["policy_version"] == "2"
+        assert float(fields["probe_rpc_seconds"]) >= 0
     for index, generator in enumerate(generators):
         assert generator.calls[0] == ("pause", "wait", True)
         assert generator.calls[1] == ("verify_and_resume", 2, receipt)

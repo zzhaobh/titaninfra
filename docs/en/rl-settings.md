@@ -9,9 +9,32 @@ Start with the [Kimi-VL 16B MoE controller](../assets/kimi_vl/train_grpo.py). Us
 ## 1. Recipe
 
 `RLConfig` is frozen. Use `config.model_copy(update=...)` to change related
-sections together. The root validates the full recipe again. For example,
-`train.global_batch_size` must equal `algorithm.num_prompts_per_step × algorithm.group_size`.
-Using `-1` or changing either count without matching the batch raises `ValidationError`.
+sections together. Omit `train.global_batch_size` or pass `-1`. The root derives
+nominal rollout slots from `algorithm.num_prompts_per_step × algorithm.group_size`.
+An explicit positive value must match. To resize an old recipe or a fully
+resolved manifest, reset that value to `-1` in the same edit.
+
+`plan.explain(rl=config).rl_batch` shows four quantities independently.
+
+| Quantity | How to read it |
+|---|---|
+| Sampling | `prompt_groups × group_size` gives `rollout_slots`. For example, 16 × 16 gives 256 nominal replies. |
+| Packing | `local_batch_size × seq_len` gives `tokens_per_microbatch_per_dp_rank`. Packing determines how many microbatches accumulate. Each document still has to fit its context. |
+| Updates | `optimizer_steps` is the total horizon. With `update_target="fixed_draw"`, one draw yields at most one update. `"bounded_refill"` permits one extra draw up to `max_candidate_groups` total attempts. `"eligible_groups"` waits for the requested number of admitted groups. |
+| Effective tokens | `effective_loss_tokens` stays `None` until supplied in `RuntimeReceipt` from the global `batch/num_loss_tokens` metric. Token-mean GRPO uses this count across the update. |
+
+Rollout concurrency, async buffer depth and stream `groups_per_batch` control
+scheduling. The engine uses `num_tokens_per_train_step=-1`. An empty draw
+advances the data cursor without an optimizer step. Recovery follows the
+saved cursor and any pending async groups.
+
+Inspect `comp = plan.explain(rl=config).compilation` for physical shapes.
+`comp.aligned_widths` lists possible packed widths per DP rank before CP/TP
+sharding. With capacity 32768, alignment 8192 and `comp.loss_chunks=16`,
+each chunk can hold 512, 1024, 1536 or 2048 positions. The actual widths
+depend on the samples. See `comp.trainer_graph.reason` for the trainer
+capture decision. With `comp.generator_enforce_eager=False`, vLLM chooses
+its execution mode. Confirm actual capture on the worker.
 
 Insert this check after constructing `config` in the linked script. Increasing the number of prompts grows the batch. Increasing the response cap changes memory demand even when batch size stays fixed.
 
@@ -39,6 +62,7 @@ print(config.algorithm.expert_replay.enabled)  # Inspect the resolved MoE defaul
 | `resources!` · `schedule!` · `weights!` | Choose [shared or separate GPUs](#5-placement), a [schedule](#6-scheduling) and a publication method. All three are required even for synchronous training. |
 | `stability!` · `rollout_test=None` · `evaluation=None` | Separate consistency limits, startup sampling and held-out evaluation. |
 | `max_num_documents=None` · `packed_trim_alignment=None` · `balance_packed_rows=False` | Cap documents per local row, trim shared right padding or rebalance rows. Balancing requires GRPO without TIS, two explicit HSDP replicas covering all trainer ranks and PP=CP=1. See [trimming constraints](#mini-grpo). |
+| `flex_attention_autotune=False` | Keep FlexAttention compiled and skip kernel searches when packed widths change. Set `True` for a long run only after measuring a benefit on recurring shapes. Requires `model.attn_backend="flex"` and `deterministic_training=False`. Independent of `model.compile` and vLLM. For `varlen`, omit this setting and `packed_trim_alignment`. |
 | `deterministic_training=False` · `deterministic_flex_dynamic=False` · `inkling2_pre_w2=False` · `mtp=None` | Leave these Mini options off for Kimi. Check the [Mini GRPO combinations](#mini-grpo) before enabling one. |
 
 When adapting an ordinary training recipe, omit `model.moe_aux_loss_coeff`
@@ -82,6 +106,9 @@ device support on the training workers before comparing runs.
 
 The training seed does not fix vLLM request scheduling. Regenerating a
 reply can change whether it hits the length limit and enters the loss.
+When investigating a difference, record which prompts shared the first
+prefill batch. Two concurrent requests can enter separate forward passes.
+Compare scores only up to the last identical action before the first split.
 To isolate training after a restart, compare the same saved actions,
 behavior log probabilities, masks and ordered expert routes. Record
 the sequence of packed widths too. A fresh process can compile a
@@ -198,6 +225,7 @@ Message environments inherit the dataset, mode, arguments and timeout above. Lea
 | `factory!` · `require_session_score=False` | Build one session per response. Enable the score requirement if a missing session score should fail the task. |
 | `max_turns=2` · `max_context_tokens!` | Allow 1–8 turns. The context cap must cover the prompt plus one response for multi-turn tasks, or just the prompt for one turn. Reserve `max_context_tokens + max_response_tokens` on both trainer and server. |
 | `turn_ledger=None` · `partial_rollout=PartialRolloutConfig()` | Use a run-scoped shared SQLite path for turn evidence. `mixed_version_policy` defaults to `reject`. `audit` records crossings. `latest_only` needs correction or TIS and excludes R3 and GAE. |
+| `history_policy=None` | Choose a [history policy](message-system.md#rl-prompt-and-document-boundaries) to rewrite context at a new query. Mark tool observations with `user_query=False` and leave `compaction=None`. |
 | `compaction=None` | Enable compaction only for synchronous GRPO with R3, TIS and MTP disabled. Allow at least three turns. |
 
 `MessageRolloutConfig` combines the environment limits with `repetition_detection` and `message_mask` from sampling. A mask requires complete episodes without a turn ledger or compaction.
@@ -221,7 +249,7 @@ With the default device order, GPUs 0–1 train, GPU 2 generates and GPU 3 hosts
 one Monarch actor. Each of four replies to the same prompt gets an independent slot.
 
 In the example, the model reads `{"x": 2.0, "steps": 0}` and can reply `[-1]`
-to move one unit toward zero. The excerpt uses the template’s `train` and `rollout`.
+to move one unit toward zero. The excerpt uses the template’s `train`, `algorithm` and `rollout`.
 Of 2,048 tokens, 64 are reserved for the next reply and 1,984 for context.
 `MAX_STEPS` is 8.
 
@@ -243,7 +271,7 @@ resources = DisjointGPUConfig(
     trainer_gpus=2,
     generator_gpus=1,
     environment_gpus=1,
-    max_concurrent_rollouts=train.global_batch_size,
+    max_concurrent_rollouts=algorithm.num_prompts_per_step * algorithm.group_size,
     startup_timeout_seconds=1800.0,
     sleep_preserve_parameter_names=DisjointGPUConfig.serving_preserve_parameter_globs("kimi_vl"),
 )
@@ -268,9 +296,9 @@ Never advance an omitted slot, including its clock and random state.
   nonempty, flat JSON array of finite numbers. The adapter receives
   shape `[batch, 1, action_dim]`. Return `TransitionBatch` with one executed
   step per slot, observations, digests, finite per-step rewards and separate
-  `terminated` and `truncated` flags. The service sums rewards through the last
-  executed step, including a step that triggers truncation. Observations provide
-  context only. For a fixed action width, declare a positive integer
+  `terminated` and `truncated` flags. The simulator score includes the last
+  executed step. A truncation excludes the entire trajectory from reward
+  statistics and training. Observations provide context only. For a fixed action width, declare a positive integer
   `action_dim` on the adapter. A malformed response or a width mismatch
   ends the session before dispatch and excludes the group from training.
   Failures inside the simulator are infrastructure errors.
@@ -327,7 +355,7 @@ Inspect `RLGymConfig.enabled_tasks()` for active families and `IFGymConfig.max_t
 |---|---|
 | `fn!` | Pass a trusted, importable function such as `math_env.reward`. The worker reads `examples.rl.math_env:reward` from the saved record. |
 
-Import the [example functions](../../examples/rl/math_env.py) with `from examples.rl import math_env`. The `rollout_fn`, `FunctionRubricConfig.fn`, `RewardTermConfig.fn` and `GroupTermConfig.fn` fields accept module-level functions and static methods. Use two positional arguments. An individual reward receives a sample and a completion. A group reward receives a sample and the whole group of rollouts. Avoid lambdas, closures, bound methods and functions defined in `__main__`.
+Import the [example functions](../../examples/rl/math_env.py) with `from examples.rl import math_env`. The `rollout_fn`, `FunctionRubricConfig.fn`, `RewardTermConfig.fn` and `GroupTermConfig.fn` fields accept module-level functions and static methods. Use two positional arguments. An individual reward receives a sample and a completion. A group reward receives a sample and the ordered tuple of eligible rollouts. Avoid lambdas, closures, bound methods and functions defined in `__main__`.
 
 Validation inspects loaded definitions without calling them. Records and workers use `module:qualname`. Existing trusted paths remain valid and resolve on the worker. Make the same module version importable on every node. Keep trusted paths for `dataset` and ordinary message factories. The [vector factory](#vectorenvironmentconfig) also accepts an importable function.
 
@@ -362,9 +390,13 @@ judge = LLMJudgeReward(settings)
 |---|---|
 | `fn!` · `weight!` | The first scores each sibling, the second compares the group. Positive finite weights are divided by their sum. |
 
+The rollout service passes only eligible siblings to `GroupTermConfig.fn`,
+in their original order. Return one score per input, even when fewer than
+`group_size` remain. The service skips the call if none remain.
+
 ## 3. Objectives
 
-With one question and two replies, GRPO has a signal when eligible scores differ. For more diverse questions raise `num_prompts_per_step`. To compare more answers to each question raise `group_size`. Recompute `train.global_batch_size` after either change. Every objective needs both dimensions. Minimum group size is two except PPO, which allows one.
+With one question and two replies, GRPO has a signal when eligible scores differ. For more diverse questions raise `num_prompts_per_step`. To compare more answers to each question raise `group_size`. Every objective needs both dimensions. Minimum group size is two except PPO, which allows one.
 
 ### `GRPOConfig` · `PPOConfig`
 
@@ -388,7 +420,7 @@ For a single-turn `FunctionEnvConfig` stream with `FunctionRubricConfig`,
 ```python
 config = config.model_copy(update={
     "algorithm": {"num_prompts_per_step": 4, "max_candidate_groups": 6},
-    "train": {"global_batch_size": 4 * config.algorithm.group_size},
+    "train": {"global_batch_size": -1},  # Reset a legacy explicit size.
 })
 ```
 
@@ -399,6 +431,21 @@ tail can end the refill early. Infrastructure errors stop the step. Resume
 from a checkpoint with the same sampling settings. The cursor includes rejected
 groups. Compare `candidate_groups`, `refill_groups` and loss tokens per GPU-second
 in matched runs before using the extra generation budget.
+
+With four replies per prompt and one rollout worker, the fifth prompt can
+arrive in the first refill or in the next fixed draw. Its first reply then
+has [request ID](../../titaninfra/rl/services/rollout.py) `g1-4-0-17` or
+`g2-0-0-17`. With a recipe seed of 0, the [vLLM client](../../titaninfra/rl/backends/vllm/client.py)
+derives seeds 1077701758 and 836532373 respectively. The policy can also
+advance between draws. For a restart check, compare each run with its own
+uninterrupted control and verify the request IDs, seeds and policy weights.
+Even when these match, replies can differ. Compare generated token IDs,
+ordered expert routes, rewards and loss masks for every request, including
+refills. Check which groups entered the update and compare the loss token
+count and published weight digest separately.
+
+For a cost comparison, use a common input or time budget. Charge empty
+draws, rejected replies, publication and saving to the completed updates.
 
 The [Mini recipe](../../examples/rl/inkling2_mini_grpo.py) uses 32 prompts
 with `saturated=True`. Keep that flag in both arms to read unfiltered OpenMath.
@@ -499,6 +546,46 @@ The five objectives below run synchronously. They inherit the shared fields list
 | Settings and defaults | How to choose |
 |---|---|
 | `family='kimi_vl'` · `reasoning_effort=None` · `system_instruction=None` · `image_budget=None` | Use `kimi_vl` with the matching tokenizer. Changing the system instruction changes the prompt. Effort is Mini-only. `image_budget` and `image_prompt_limit()` are reserved for controlled renderer probes. RL training rejects image budgeting. |
+
+### Qwen3 chat GRPO
+
+Use the **chat** checkpoint `Qwen/Qwen3-0.6B` with its original tokenizer,
+template, generation settings and single BF16 `model.safetensors` file.
+The Base checkpoint uses a different stop policy. Set `model.name="qwen3/0.6B"`
+and `renderer=RendererConfig(family="qwen3")`. Leave other renderer fields unset.
+
+- Use synchronous text GRPO on two separate GPUs, one per role. Set all parallel degrees to one. Disable expert replay, MTP and streaming training.
+- Use only `http://127.0.0.1:PORT` or `http://localhost:PORT` for `generator.base_url`. Replace `PORT` with an available port such as `18090`. The managed server listens on `127.0.0.1`.
+- Train all parameters with AdamW, BF16 compute, FP32 parameters, `attn_backend="varlen"`, `attn_mask_type="block_causal"` and `compile=False`. Leave LoRA and CPU offload off.
+- Set `generator.stop_token_ids=(151645, 151643)`, `enforce_eager=True`, `enable_prefix_caching=False` and `async_scheduling=False`. Use `processed_logprobs`, `top_p=1.0` and `top_k=0` in `rollout`. Publish BF16 weights over NCCL with `verification_mode="full"` and `full_checksum_mode="stock"`.
+
+By default both override tuples are empty. For the fused check below, set
+[`model.kernels`](config.md#kernelconfig) to `KernelConfig(overrides=(FusedSwiGLU(),))`.
+Match the preflight plan, trainer `run.json` and generator log to the same
+run and attempt. Pass the full `generator_kernel_request` JSON event and
+the expected policy version from that run. A `generator_kernel_verified`
+snapshot alone lacks the before and after readings.
+
+```python
+from titaninfra.planning.resolution import RuntimeReceipt
+
+def inspect_pair(plan, config, trainer_run, event, expected_version):
+    observed = RuntimeReceipt(
+        rank=0, recipe_sha256=plan.recipe_sha256,
+        kernel_overrides=trainer_run["kernel_overrides"],
+        generator_replica=0, generator_policy_version=expected_version,
+        generator_kernel_overrides=event,
+    )
+    comp = plan.explain(rl=config, observed=observed).compilation
+    return comp.kernel_overrides[0], comp.generator_kernel_overrides[0]
+```
+
+Trainer rank 0 (`cuda:0`) and generator replica 0 have independent
+statuses. Without evidence each stays `pending`. The trainer verifies
+bindings. The generator checks call increases across all 28 layers on
+the first completion per version. Check `request_id` for probes.
+Concurrent requests can share a readback, so `calls` measures the interval.
+After restore, use the new version's event.
 
 ### `RolloutConfig`
 
@@ -627,7 +714,8 @@ generator gets 2.
 | `sleep_preserve_parameter_names=[]` | Keep frozen serving parameters across policy publication, including on separate GPUs. Kimi-VL uses `["vision_tower.*", "multi_modal_projector.*"]`. Standard Mini uses `["visual.*"]`. |
 | `rollout_workers=1` · `max_concurrent_rollouts=8` · `max_concurrent_rollout_groups=1` · `global_rollout_pool=False` | Two concurrent groups of four replies need eight independent slots. Two generators then get four slots each. A global pool requires one worker and per-replica `max_num_seqs` at least the request cap divided by replicas, rounded up. |
 | `trainer_cache_release_free_fraction=None` · `trainer_tail_cache_release_free_fraction=None` | After policy version zero, check free memory before the update or before the last of several microbatches (synchronous GRPO, PP=1). All free-memory thresholds lie strictly between zero and one. Releasing blocks can synchronize the affected rank. |
-| `startup_timeout_seconds=600.0` · `shutdown_timeout_seconds=120.0` · `checkpoint_hash_workers=4` | Budget time for model load and teardown. Use 1–16 hash readers with a bound task pair, independent MTP or Mini DistMuon. |
+| `startup_timeout_seconds=600.0` · `shutdown_timeout_seconds=120.0` | Budget time for model load and teardown. |
+| `checkpoint_hash_workers=4` · `checkpoint_prefetch_depth=0` | Use 1–16 hash readers with a bound task pair, independent MTP or DistMuon with `dist_muon_compile_ns` explicitly set. Depth is an integer from 0 to 4. Zero uses sequential reads within each shard. Positive depths prefetch 8 MiB blocks per active shard. Other RL recipes must leave both settings at their defaults. |
 
 Inspect `resources.is_colocated`, `resources.allocated_gpu_count` and
 `resources.gpu_memory_for_replica(index)` before launching. Replica indices
@@ -649,6 +737,12 @@ using `preflight` from `titaninfra.config`. Check `serving_replicas` and
 `rollout_workers` separately. For one training draw, `ready_groups` is
 `min(num_prompts_per_step, max_concurrent_rollout_groups)` and `request_limit`
 is `resources.max_concurrent_rollouts`.
+
+Each managed vLLM replica uses its resolved `max_num_seqs` as the upper
+bound on HTTP generation workers. Workers start on demand and are reused
+after weight updates. Abort and control requests use a separate path.
+Raising the worker limit alone cannot increase the number of admitted
+requests or the server's token budget.
 
 In a global pool, `credit_backlog_possible` is true when
 `ready_groups * group_size > global_credits`. For example, two groups of
@@ -758,6 +852,96 @@ A connection error alone does not establish that the process exited.
 |---|---|
 | `window_size=2` · `max_policy_age=1` · `stale_policy='wait'` · `max_consecutive_empty_steps=8` | Use disjoint GPUs and PP=1. `wait` limits `effective_window` to the smaller of the requested window and age + 1. `drop` discards stale work. `correct` needs explicit correction or TIS. Count wasted generations. |
 
+Set `group_mode=True` (default `False`) to count eligible GRPO groups toward
+an update. Use `stale_policy="drop"` and `max_policy_age` of 0 or 1.
+The [stream training restrictions](#streamtrainingconfig) on model, data
+and algorithm apply even if you train the selected groups in one batch.
+
+| Group mode settings | What they control |
+|---|---|
+| `windowed_fifo_batches=1` | Select ready groups within one prompt batch starting at the oldest pending group. Use a larger positive count to widen the range or `None` to consider all ready groups in the buffer. |
+| `max_lookahead_groups=None` | Before publication, allow the full buffer. Set a nonnegative limit on extra groups beyond one update to reduce work that could expire. Rejected groups free their slots immediately. |
+| `checkpoint_prefetch_groups=0` | With weight saving enabled, reserve up to this many prompts for the next update at a non-final save. After verified publication, sampling can overlap the save. Training waits for the checkpoint to finish. |
+
+For example, with 16 prompts per update and `window_size=2`, the buffer
+holds 32 groups. Setting `max_lookahead_groups=4` limits ordinary launches
+to 20 groups. Checkpoint prefetch has a separate limit of one update or
+the spare buffer capacity, whichever is smaller (16 groups here).
+
+### `StreamTrainingConfig`
+
+Set `RLConfig.stream_training` to accumulate gradients from groups of
+admitted rollouts at a frozen trainer policy. Omit it for one whole-batch
+training call. Stream training uses a single optimizer update and the global
+loss-token denominator across all groups in that update.
+
+| Settings and defaults | How to choose |
+|---|---|
+| `dispatch="serial"` | After selection finishes, process the groups in batches of `groups_per_batch`. |
+| `dispatch="early"` | Start each full batch of ready groups before selection finishes. |
+| `dispatch="adaptive"` | With enough ready groups and an idle trainer, use observed arrival and training times to choose whether to start a batch or wait. |
+| `groups_per_batch=1` | Batch size for `serial` and `early`. For `adaptive`, this is the minimum number of ready groups considered for early dispatch. Use a positive integer no larger than `algorithm.num_prompts_per_step`. |
+| `ready_window=None` | For synchronous `early` or `adaptive`, omit for strict prompt order. A positive value allows completed groups within that many positions, counting from the first unresolved prompt, to run ahead. The value cannot exceed the number of prompts per step. |
+
+Use disjoint GPUs, text inputs, token-mean GRPO and TP=PP=CP=1. The
+supported environments are single-turn function environments and
+non-compacting multi-turn message environments. Leave TIS, MTP, message
+masks and candidate refill off. For stream training, also set
+`train.logging.rl.parity.mode="off"`, `logprob_ulp=False` and
+`block_metrics=False` in the RL diagnostics.
+
+For a compatible synchronous recipe, add the stream settings to the
+existing configuration.
+
+```python
+from titaninfra.config import StreamTrainingConfig
+
+config = config.model_copy(
+    update={"stream_training": StreamTrainingConfig(dispatch="adaptive", groups_per_batch=2)}
+)
+```
+
+The [Kimi fixed math recipe](../../examples/rl/kimi_fixed_math.py)
+accepts `dispatch="adaptive"`, `groups_per_batch=2` and an optional
+`ready_window`. Its synchronous `fixed_batch` workload draws fresh
+responses to the same prompts each step. With [async group mode](#asyncconfig),
+use `dataset_mode="stream"`, omit periodic evaluation and leave
+`ready_window=None`. Set `algorithm.off_policy_correction="ppo_clip"`
+when allowing older behavior policies. Sync measures progress in resolved
+prompts. Async group mode measures groups selected after FIFO and policy age
+checks.
+
+In Kimi benchmark profiles, select `"dispatch": "adaptive"` for the fixed
+workload or `"mode": "async-adaptive"` for the async workload. Both profiles
+accept `groups_per_batch`. Keep `ready_window` in the fixed profile only.
+
+Adaptive dispatch learns its training estimate from streamed updates that
+successfully commit. It uses the slowest rank's forward and backward time and
+estimates split cost from RPC overhead and packing padding. It estimates
+remaining wait from progress in the current draw. Until two progress events
+arrive, it can use the last streamed commit's mean interval between groups
+(`stream/progress_interval_s`). Before both estimates are
+available, it starts a batch of `groups_per_batch` ready groups when there is
+still work to wait for. Once warm, it starts the entire ready prefix when the
+estimated overlap exceeds the split cost. It reconsiders when groups arrive
+or an in-progress backward call returns.
+
+On each effective update, read `stream/adaptive_decisions`.
+
+| Action | What ran |
+|---|---|
+| `cold_start` | Started a batch using the fixed ready-group threshold. |
+| `dispatch` | Started the ready prefix based on the cost estimate. |
+| `wait` | Held the ready groups for a later decision. |
+| `flush` | Sent the remaining groups after selection finished and early accumulation had already started. |
+| `whole` | Trained the final selection in one call because early accumulation had yet to start. |
+
+For streamed updates, check `stream/early_group_ids`,
+`stream/early_backward_intervals` and per-rank `stream/dispatches` against
+the final selection. Use actual overlap, committed loss tokens per second
+and GPU-seconds per effective update to compare matched runs. The predicted
+savings field is a scheduling estimate.
+
 ## 7. Checks
 
 ### `StabilityConfig`
@@ -771,6 +955,18 @@ A connection error alone does not establish that the process exited.
 | Settings and defaults | How to choose |
 |---|---|
 | `sample_count=16` · `max_accuracy=0.99` · `max_truncation_rate=None` | Opt in to a frozen preflight. Reject accuracy or truncation at or above its threshold. Use a multiple of the prompt batch, exactly one batch for `fixed_batch`. |
+
+For RL preflight and online evaluation, exclude a trajectory if any turn ends
+with `finish_reason="length"` or the trajectory has status
+`truncated_max_length`, `truncated_max_turns` or `truncated_prompt_too_long`.
+An oversized first prompt (`first_prompt_too_long`) is a separate rejection.
+Use eligible answers with known outcomes for accuracy and all attempts
+for the truncation rate. A reward alone cannot establish task success.
+If every trajectory is truncated, accuracy and mean reward are unavailable.
+An entirely truncated preflight window stops training before the first
+update. `EvaluationConfig` fixes the questions and generates fresh RL
+rollouts. The record retains all prompt IDs even if scores are unavailable.
+An independent benchmark keeps every question in its scoring denominator.
 
 ### `EvaluationConfig`
 
@@ -787,6 +983,7 @@ On `TrainConfig.logging` use `LoggingConfig(rl=RLDiagnosticsConfig(...))`. `Logg
 |---|---|
 | `block_metrics=False` · `metric_queue=None` | Enable block token counts on the RL recipe. A `MetricQueueConfig` queue moves scalar exports off the controller thread while the local journal stays synchronous. Configure `max_items=64`, `max_bytes=1048576`, `timeout_seconds=10.0` per sink when enabled. |
 | `record_rollouts=False` · `rollout_parquet=False` · `rollout_parquet_prompt_mode='full'` · `rollout_parquet_queue_size=8` | Raw JSONL and Parquet are independent. `delta` stores prompt differences. Bound pending batches and verify delivery after shutdown. Treat prompts and completions as sensitive data. |
+| `spec_decode_metrics=False` | Request draft acceptance counters for each recorded DSpark completion. With logging enabled, requires `generator.inkling2_dspark` and either `record_rollouts` or `rollout_parquet`. |
 | `parity=RolloutParityConfig()` · `logprob_ulp=False` · `weight_ulp_sample_size=1024` · `record_gae_evidence=False` | Distinguish a blocking token parity check, log-probability diagnostics and sampled served weights. GAE evidence writes per-rank value targets only on the critic path. |
 | `packed_extent_shadow=False` | Observe potential padding savings on GRPO without TIS, TP=CP=PP=1. Shadow observation alone does not shorten training rows. |
 | `inkling2_forward_probe=False` · `inkling2_router_probe=False` · `inkling2_mix_probe=False` | Deterministic Mini MTP with R3 only. Enable forward, then router, then mix. Device copies and synchronization distort timing. |
@@ -804,7 +1001,7 @@ and session routing.
 Use `ResourceMonitorConfig` for observation and `RLConfig.resources` for GPU allocation. Reserve MoE load, singular values, weight norms, Grain block metrics and [ProfilingConfig](config.md#profilingconfig) capture for ordinary training.
 
 For long saves, [compare checkpoint phases](training-settings.md#diagnose-slow-rl-checkpoint-saves)
-before changing `resources.checkpoint_hash_workers` or the save interval.
+before changing `resources.checkpoint_hash_workers`, `resources.checkpoint_prefetch_depth` or the save interval.
 
 ### `RolloutParityConfig`
 
@@ -847,7 +1044,11 @@ selected mode on each paused worker before installing the draft at SFT warm
 start or online publication. A scan failure stops the draft write. Both paths
 still verify the resident draft and every replica's receipt.
 
-To measure acceptance, set `train.logging.diagnostics.resources` to
+For request-level acceptance, set `train.logging.rl.spec_decode_metrics=True`
+and enable [rollout recording](training-settings.md#rl-recording-and-comparison).
+The setting applies to both DSpark modes and respects `train.logging.enabled`.
+
+For replica-level acceptance, set `train.logging.diagnostics.resources` to
 `ResourceMonitorConfig(enabled=True, vllm_scrape=True)` with logging
 enabled. Use two fresh samples from the same replica and engine within
 one policy version. Exclude warmup and publication probes. Discard

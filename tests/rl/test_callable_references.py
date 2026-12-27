@@ -4,6 +4,7 @@ import subprocess
 import sys
 from functools import partial
 from pathlib import Path
+from types import coroutine
 
 import pytest
 from pydantic import ValidationError
@@ -160,3 +161,66 @@ def test_a_stale_definition_does_not_silently_select_the_new_function(monkeypatc
     monkeypatch.setattr(_Callbacks, "reward", staticmethod(boxed_math_reward))
     with pytest.raises(ValidationError, match="resolve to the supplied function"):
         FunctionRubricConfig(fn=stale)
+
+
+async def _async_reward(sample, completion):
+    raise AssertionError("validation must not invoke a callback")
+
+
+def _generator(sample, completion):
+    yield 1.0
+
+
+async def _async_generator(sample, completion):
+    yield 1.0
+
+
+@pytest.mark.parametrize("term", [RewardTermConfig, GroupTermConfig])
+@pytest.mark.parametrize("callback", [_async_reward, _generator, _async_generator])
+def test_composite_terms_require_synchronous_results_before_worker_launch(term, callback):
+    original = term(fn=_Callbacks.reward, weight=1.0)
+    with pytest.raises(ValidationError, match="synchronously") as caught:
+        original.model_copy(update={"fn": callback})
+    assert caught.value.errors()[0]["loc"] == ("fn",)
+    assert original.fn == f"{__name__}:_Callbacks.reward"
+
+
+@pytest.mark.parametrize("callback", [_generator, _async_generator])
+def test_rollout_and_standalone_reward_reject_generators(callback):
+    with pytest.raises(ValidationError, match="generator"):
+        FunctionEnvConfig(rollout_fn=callback)
+    with pytest.raises(ValidationError, match="generator"):
+        FunctionRubricConfig(fn=callback)
+
+
+def test_message_rewards_can_still_be_awaited_and_term_paths_are_deferred():
+    reward = FunctionRubricConfig(fn=_async_reward)
+    assert reward.fn == f"{__name__}:_async_reward"
+    assert FunctionRubricConfig.model_validate_json(reward.model_dump_json()) == reward
+    path = "never_import_during_validation:reward"
+    assert RewardTermConfig(fn=path, weight=1.0).fn == path
+    assert GroupTermConfig(fn=path, weight=1.0).fn == path
+
+
+@coroutine
+def _awaitable_result(sample, completion):
+    yield 1.0
+
+
+def test_generator_based_coroutines_are_accepted_only_by_awaiting_consumers():
+    path = f"{__name__}:_awaitable_result"
+    assert FunctionEnvConfig(rollout_fn=_awaitable_result).rollout_fn == path
+    assert FunctionRubricConfig(fn=_awaitable_result).fn == path
+    with pytest.raises(ValidationError, match="synchronously"):
+        RewardTermConfig(fn=_awaitable_result, weight=1.0)
+
+
+def test_composite_terms_cannot_duplicate_a_normalized_callback_path():
+    from titaninfra.rl.gym import rl_gym_reward
+
+    direct = RewardTermConfig(fn=rl_gym_reward, weight=1.0)
+    legacy = RewardTermConfig(fn="titaninfra.rl.rl_gym:rl_gym_reward", weight=2.0)
+    rubric = CompositeRubricConfig(terms=(direct,), normalize="weight_sum")
+    with pytest.raises(ValidationError, match="duplicate.*rl_gym_reward"):
+        rubric.model_copy(update={"terms": (direct, legacy)})
+    assert rubric.terms == (direct,)

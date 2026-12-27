@@ -5,7 +5,11 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+import msgspec
+
 from titaninfra.config import PartialRolloutConfig
+from titaninfra.config._history import parse_history_policy
+from titaninfra.data.schema import HistoryPolicy
 
 if TYPE_CHECKING:
     from titaninfra.rl.types import Turn
@@ -46,6 +50,90 @@ class Segment:
             cursor = d
         if next(spans, None) is not None:
             raise ValueError("surplus policy span")
+
+
+@dataclass(frozen=True, slots=True)
+class HistoryRewriteProof:
+    """Exact renderer evidence for a deliberate HistoryPolicy prompt rewrite.
+
+    ``changed_span`` is canonical and contains the smallest replacement in
+    both token sequences after retaining their common prefix and suffix.
+    This proof is separate from ``CompactionEvent`` because history-policy
+    rewrites have a different cause and acceptance path.
+    """
+
+    before_tokens: tuple[int, ...]
+    after_tokens: tuple[int, ...]
+    changed_span: tuple[tuple[int, int], tuple[int, int]]
+    policy_json: bytes
+    reason: str = "history_policy"
+
+    def __post_init__(self) -> None:
+        before = tuple(self.before_tokens)
+        after = tuple(self.after_tokens)
+        object.__setattr__(self, "before_tokens", before)
+        object.__setattr__(self, "after_tokens", after)
+        if any(type(token) is not int or token < 0 for token in (*before, *after)):
+            raise ValueError("history rewrite proof tokens must be nonnegative integers")
+        if self.reason != "history_policy":
+            raise ValueError("history rewrite proof reason must be 'history_policy'")
+        try:
+            policy_json = bytes(self.policy_json)
+            snapshot = msgspec.json.decode(policy_json)
+            if parse_history_policy(snapshot) is None:
+                raise ValueError("history policy snapshot cannot be null")
+        except (TypeError, ValueError, msgspec.DecodeError) as exc:
+            raise ValueError("history rewrite proof requires a valid HistoryPolicy snapshot") from exc
+        object.__setattr__(self, "policy_json", policy_json)
+        spans = self.changed_span
+        if not isinstance(spans, (tuple, list)) or len(spans) != 2 or any(
+            not isinstance(span, (tuple, list))
+            or len(span) != 2
+            or any(type(index) is not int or index < 0 for index in span)
+            for span in spans
+        ):
+            raise ValueError("history rewrite proof changed_span must contain two integer ranges")
+        expected = _rewrite_changed_span(before, after)
+        if tuple(tuple(span) for span in spans) != expected:
+            raise ValueError("history rewrite proof changed_span does not match before/after tokens")
+        object.__setattr__(self, "changed_span", expected)
+
+    @classmethod
+    def create(
+        cls, *, before_tokens: tuple[int, ...], after_tokens: tuple[int, ...], policy: HistoryPolicy,
+    ) -> HistoryRewriteProof:
+        if not isinstance(policy, HistoryPolicy):
+            raise ValueError("history rewrite proof requires a HistoryPolicy")
+        before, after = tuple(before_tokens), tuple(after_tokens)
+        return cls(before, after, _rewrite_changed_span(before, after), msgspec.json.encode(policy))
+
+    @property
+    def policy(self) -> HistoryPolicy:
+        """Return a fresh policy object from the immutable receipt snapshot."""
+        return msgspec.json.decode(self.policy_json, type=HistoryPolicy)
+
+    def validate_for(self, before_tokens: tuple[int, ...], after_tokens: tuple[int, ...]) -> None:
+        if self.before_tokens != tuple(before_tokens):
+            raise ValueError("history rewrite proof before_tokens differ from sampled parent history")
+        if self.after_tokens != tuple(after_tokens):
+            raise ValueError("history rewrite proof after_tokens differ from child prompt")
+        if self.changed_span != _rewrite_changed_span(self.before_tokens, self.after_tokens):
+            raise ValueError("history rewrite proof changed_span is invalid")
+
+
+def _rewrite_changed_span(before: tuple[int, ...], after: tuple[int, ...]):
+    if not before or not after or before == after:
+        raise ValueError("history rewrite proof requires distinct nonempty token sequences")
+    prefix = 0
+    while prefix < min(len(before), len(after)) and before[prefix] == after[prefix]:
+        prefix += 1
+    suffix = 0
+    while (
+        suffix < min(len(before) - prefix, len(after) - prefix)
+        and before[len(before) - suffix - 1] == after[len(after) - suffix - 1]
+    ):
+        suffix += 1
+    return ((prefix, len(before) - suffix), (prefix, len(after) - suffix))
 
 
 def _version_spans(completion):
@@ -116,10 +204,23 @@ def segments(turns: tuple[Turn, ...]) -> tuple[Segment, ...]:
     starts = [0]
     for i, t in enumerate(turns):
         if t.bridge_action is BridgeAction.FULL_RENDER:
-            if not i or t.prompt_prefix_len != 0 or t.compaction_event is None:
-                raise ValueError("FULL_RENDER needs a parent and a compaction receipt")
+            if not i or t.prompt_prefix_len != 0:
+                raise ValueError("FULL_RENDER needs a parent and a zero prefix")
+            if t.history_rewrite is not None:
+                if t.compaction_event is not None:
+                    raise ValueError("history rewrite cannot also carry a compaction event")
+                parent = turns[i - 1]
+                if t.query_start is None or (
+                    parent.query_start is not None and t.query_start <= parent.query_start
+                ):
+                    raise ValueError("history rewrite proof requires a changed query_start")
+                t.history_rewrite.validate_for(
+                    parent.prompt_token_ids + parent.completion.token_ids, t.prompt_token_ids
+                )
+            elif t.compaction_event is None:
+                raise ValueError("FULL_RENDER needs a parent and a compaction or history rewrite proof")
             starts.append(i)
-        elif t.compaction_event is not None:
+        elif t.compaction_event is not None or t.history_rewrite is not None:
             raise ValueError("compaction requires FULL_RENDER")
     result = []
     for start, end in zip(starts, starts[1:] + [len(turns)], strict=True):
@@ -142,8 +243,8 @@ def segments(turns: tuple[Turn, ...]) -> tuple[Segment, ...]:
                 parent = turns[i - 1]
                 held = parent.prompt_token_ids + parent.completion.token_ids
                 event = t.compaction_event
-                if event.policy_receipt is not None:
-                    receipt = event.policy_receipt
+                receipt = getattr(event, "policy_receipt", None)
+                if receipt is not None:
                     receipt.validate(c.policy_version)
                     if receipt.replaced_turn_span != (0, i - 1):
                         raise ValueError("policy compaction turn span must retain the most recent turn")
@@ -177,7 +278,7 @@ def summary_training_samples(rollout, *, episode_advantage: float, group_index: 
     samples = []
     for segment in rollout.segments:
         event = rollout.turns[segment.turn_start].compaction_event
-        receipt = event.policy_receipt if event else None
+        receipt = getattr(event, "policy_receipt", None) if event else None
         if receipt is None or not receipt.train_summary_tokens:
             continue
         receipt.validate(rollout.policy_version)

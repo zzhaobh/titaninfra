@@ -920,8 +920,8 @@ def test_group_scorer_writes_none_for_an_infrastructure_sibling():
         calls = []
 
         def score_group(sample, rollouts):
-            calls.append(tuple(rollout.turns[-1].completion.token_ids[0] if rollout.turns else None for rollout in rollouts))
-            return tuple(None if not rollout.turns else 1.0 for rollout in rollouts)
+            calls.append(tuple(rollout.turns[-1].completion.token_ids[0] for rollout in rollouts))
+            return tuple(1.0 for _ in rollouts)
 
         service = RolloutService(
             _renderer(),
@@ -937,12 +937,73 @@ def test_group_scorer_writes_none_for_an_infrastructure_sibling():
         return calls, group
 
     calls, group = asyncio.run(exercise())
-    assert calls == [(901, None)]
+    assert calls == [(901,)]
     assert group.rollouts[0].status is RolloutStatus.COMPLETED
     assert group.rollouts[0].reward.reward == 1.0
     # The infra sibling keeps no reward: the group output for it is None.
     assert group.rollouts[1].status is RolloutStatus.ERROR_INFRA
     assert group.rollouts[1].reward is None
+
+
+def test_group_rank_keeps_task_failures_and_excludes_budget_cut_siblings():
+    from dataclasses import replace
+
+    from titaninfra.rl.rubrics.composed import GroupRewardFn, ResolvedGroupTerm
+
+    class CutGenerator(_FakeGenerator):
+        async def generate(self, request_id, token_ids, **kwargs):
+            completion = await super().generate(request_id, token_ids, **kwargs)
+            index = _sibling_index(request_id)
+            if index == 1:
+                return replace(completion, finish_reason="parse_error")
+            if index == 2:
+                return replace(completion, finish_reason="length")
+            return completion
+
+    calls = []
+
+    def rank(sample, rollouts):
+        calls.append(tuple(_sibling_index(r.turns[-1].completion.request_id) for r in rollouts))
+        return (1.0, -1.0)
+
+    service = RolloutService(
+        _renderer(),
+        CutGenerator(),
+        _single_turn_rollout,
+        None,
+        group_reward_fn=GroupRewardFn(
+            group=ResolvedGroupTerm(path="pkg:rank", fn=rank, weight=1.0), term_weight_sum=0.0,
+        ),
+    )
+    group = asyncio.run(service.run_group(_sample(), "g1", 3, _POLICY_VERSION))
+
+    assert calls == [(0, 1)]
+    assert group.candidate_indices == (0, 1)
+    assert tuple(rollout.reward.reward if rollout.reward else None for rollout in group.rollouts) == (1.0, -1.0, None)
+    assert group.rollouts[1].status is RolloutStatus.ERROR_PARSE
+    assert group.rollouts[2].has_length_finish
+
+
+def test_later_non_scoreable_sibling_preserves_earlier_group_rewards():
+    from titaninfra.rl.rubrics.composed import GroupRewardFn, ResolvedGroupTerm, is_group_candidate
+
+    calls = []
+
+    def rank(sample, rollouts):
+        calls.append(tuple(_sibling_index(r.turns[-1].completion.request_id) for r in rollouts))
+        return (1.0, -1.0)
+
+    service = RolloutService(
+        _renderer(), _InfraFailGenerator((2,)), _single_turn_rollout, None,
+        group_reward_fn=GroupRewardFn(
+            group=ResolvedGroupTerm(path="pkg:rank", fn=rank, weight=1.0), term_weight_sum=0.0,
+        ),
+    )
+    group = asyncio.run(service.run_group(_sample(), "g1", 3, _POLICY_VERSION))
+
+    assert calls == [(0, 1)]
+    assert tuple(rollout.reward.reward if rollout.reward else None for rollout in group.rollouts) == (1.0, -1.0, None)
+    assert [is_group_candidate(rollout) for rollout in group.rollouts] == [True, True, False]
 
 
 def test_group_scorer_rejects_wrong_output_count():
@@ -1475,10 +1536,58 @@ class _ThreeTurnEnv:
         self.close_calls += 1
 
 
+@pytest.mark.parametrize("budget_delta", [0, -1])
+def test_message_group_checks_and_sends_the_same_policy_filtered_prompt(budget_delta):
+    from titaninfra.data.schema import HistoryAction, HistoryPolicy
+
+    sample = Sample(
+        sample_id="with-history",
+        messages=(
+            {"role": "user", "content": "prior question"},
+            {"role": "assistant", "content": "prior answer"},
+            {"role": "user", "content": "current question"},
+        ),
+        metadata={"answer": "5"},
+    )
+    policy = HistoryPolicy(per_type={"text": HistoryAction(action="drop")})
+    renderer = _message_renderer()
+    prompt = renderer.render_prompt(sample.messages, history_policy=policy)
+    assert len(prompt) < len(renderer.render_prompt(sample.messages))
+    assert "prior" not in renderer.detokenize(prompt)
+    assert "current question" in renderer.detokenize(prompt)
+    generator = _ScriptedMessageGenerator(_SpecialAwareTokenizer())
+    registry = []
+    service = RolloutService(
+        renderer, generator, None, _RecordingRubric(),
+        config=MessageEnvironmentConfig(
+            dataset="titaninfra.config:ArithmeticDatasetConfig",
+            factory="tests.rl.test_rollout_service:_RecordingToolEnv",
+            max_context_tokens=4096,
+            history_policy=policy,
+        ),
+        environment_factory=_env_factory(registry),
+        max_prompt_tokens=len(prompt) + budget_delta,
+    )
+
+    group = asyncio.run(service.run_group(sample, "g1", 2, _POLICY_VERSION))
+
+    if budget_delta < 0:
+        assert all(row.status is RolloutStatus.FIRST_PROMPT_TOO_LONG for row in group.rollouts)
+        assert not generator.calls and not registry
+    else:
+        assert [ids for key, ids in generator.calls if key.endswith("-turn-0")] == [prompt, prompt]
+        assert all(row.turns[0].prompt_token_ids == prompt for row in group.rollouts)
+        assert all(row.status is RolloutStatus.COMPLETED for row in group.rollouts)
+
+
 def test_message_path_forwards_recipe_max_turns_to_the_rollout_config(monkeypatch):
+    from titaninfra.data.schema import HistoryAction, HistoryPolicy
     from titaninfra.rl.services import rollout as rollout_module
 
     captured_configs = []
+    history_policy = HistoryPolicy(
+        per_type={"thinking": HistoryAction(action="drop")}, keep_last_n=1,
+    )
     real_run_message_rollout = rollout_module.run_message_rollout
 
     async def _spy(*args, **kwargs):
@@ -1495,6 +1604,7 @@ def test_message_path_forwards_recipe_max_turns_to_the_rollout_config(monkeypatc
             factory="tests.rl.test_rollout_service:_ThreeTurnEnv",
             max_context_tokens=4096,
             max_turns=3,
+            history_policy=history_policy,
         )
         service = _message_service(
             registry=registry, generator=generator, config=config, env_cls=_ThreeTurnEnv
@@ -1507,6 +1617,7 @@ def test_message_path_forwards_recipe_max_turns_to_the_rollout_config(monkeypatc
     # The constructed MessageRolloutConfig carries the recipe's max_turns.
     assert len(captured_configs) == 1
     assert captured_configs[0].max_turns == 3
+    assert captured_configs[0].history_policy == history_policy
     # Behaviorally: three generations bridge through two EXTENDs to a
     # terminal COMPLETED, and the env closes exactly once.
     assert len(group.rollouts) == 1

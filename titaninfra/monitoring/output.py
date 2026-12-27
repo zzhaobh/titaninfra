@@ -11,6 +11,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from titaninfra.config.schedule import resolve_schedule
+from titaninfra.monitoring.compiler import CompilerReceipt
 from titaninfra.monitoring.lifecycle import resolve_lifecycle
 from titaninfra.monitoring.lifecycle import resolved_layer_lr_digest as resolved_layer_lr_digest
 from titaninfra.monitoring.logging import LocalLoggingSink
@@ -41,6 +42,7 @@ class RunOutput:
                       "wandb": {"configured_run_id": train.wandb_run_id,
                                 "owner_records": f"workers/*/{role}/*/run.json"},
                       "console_coverage": coverage}
+        self._compiler_receipt = CompilerReceipt(self.state)
         if self.identity.membership_slot is not None:
             self.state["elastic_membership"] = {
                 "slot": self.identity.membership_slot,
@@ -191,6 +193,7 @@ class RunOutput:
         return self
 
     def __exit__(self, exc_type, exc, tb):
+        self._compiler_receipt.finish()
         primary = exc
         if exc is not None:
             self._record_failure(exc)

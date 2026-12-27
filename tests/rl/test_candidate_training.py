@@ -284,12 +284,17 @@ def test_empty_budget_counts_whole_steps_including_all_rejected_refills(tmp_path
     config = _recipe(
         tmp_path, cap=3, schedule=SyncConfig(max_consecutive_empty_steps=1, zero_variance_warning_threshold=1)
     )
-    empty = replace(facade._empty_step(), excluded=6, rewards={f"g{i}": (1.0, 1.0) for i in range(3)})
+    empty = replace(
+        facade._empty_step(),
+        excluded=6,
+        rewards={f"preflight-{i}": (1.0, 1.0) for i in range(3)},
+        rollout_metrics=facade._summarize_with_truncation(0, (1.0,) * 6),
+    )
     runtime = _Runtime([(1,), (1,)], [empty, empty])
     with caplog.at_level("WARNING"), pytest.raises(RuntimeError, match="max_consecutive_empty_steps"):
         facade._run_trainer(config, runtime)
     (warning,) = [r.message for r in caplog.records if "zero-variance" in r.message]
-    assert "6 siblings" in warning
+    assert "6 eligible siblings" in warning
     manifest = _manifest(tmp_path)
     assert [s["sample_ids"] for s in manifest["step_results"]] == [_ids(0, 3), _ids(3, 6)]
     assert manifest["totals"] == {"accepted": 0, "excluded": 12, "pending": 0}

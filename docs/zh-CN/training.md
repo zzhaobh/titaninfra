@@ -166,9 +166,9 @@ torchrun --standalone --nproc-per-node=4 train_pretrain.py
 
 保存为 `train_sft.py`。`/data/sft.jsonl` 每行放一段纯文本对话。
 用户和助手消息均使用普通文本，省略图片、工具调用和单独的思考块。
-原生编码器处理对话边界和助手标签。本例使用 `FULL_SAMPLE` 和
-`truncate_at_last_segment=True`。每段对话编码后应控制在 8,192 个 token 以内，
-包含最后一个预测目标。截断后仍超过 `seq_len` 的对话会被加载器跳过。
+原生编码器处理对话边界和助手标签。本例使用 `FULL_SAMPLE`。
+8,192 个输入位置可容纳编码后的 8,193 个 token，最后一个仅作预测目标。
+更长的对话会被整条跳过。
 本例固定训练 1,000 步，数据集大小只影响遍历次数。
 
 ```json
@@ -217,7 +217,6 @@ streams = [
         proportion=1.0,  # Sampling weight per packed row.
         pack_strategy=PackStrategy.FULL_SAMPLE,
         add_bos_eos=False,
-        truncate_at_last_segment=True,  # Prefer a complete segment when truncating.
     ),
 ]
 logging = LoggingConfig(
@@ -293,8 +292,8 @@ python -m titaninfra.data.grain_cli inspect /data/chat.parquet --baseline /data/
 ## 4. CPT：混合文本和消息
 
 修改 [train_cpt.py](../assets/kimi_vl/train_cpt.py) 中的路径，从仓库根目录运行。
-文本沿用第 2 节的格式，对话沿用第 3 节的格式，
-截断设置也与第 3 节相同。每段对话编码后应控制在 4,096 个 token 以内，包含最后一个预测目标。
+文本沿用第 2 节的格式，对话沿用第 3 节的格式。每段对话编码后最多可有
+4,097 个 token，包含最后一个预测目标。超长对话整条跳过。
 每次更新每个进程累积两个微批，八行合计最多容纳 32,768 个输入位置。
 填充和被掩蔽的提示词会减少参与损失计算的标签数。
 
@@ -352,7 +351,6 @@ streams = [
         proportion=0.3,  # Sampling weight per packed row.
         pack_strategy=PackStrategy.FULL_SAMPLE,
         add_bos_eos=False,
-        truncate_at_last_segment=True,  # Prefer a complete segment when truncating.
     ),
 ]
 logging = LoggingConfig(

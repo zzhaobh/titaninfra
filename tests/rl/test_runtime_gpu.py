@@ -13,6 +13,28 @@ from tests.rl.test_runtime import _make_config, _make_runtime, _make_seams
 from titaninfra.config import ColocatedGPUConfig, DisjointGPUConfig, PipelinedConfig, VLLMConfig
 from titaninfra.rl.runtime import monarch
 
+_CACHE_KEYS = (
+    "CUDA_CACHE_PATH", "FLASHINFER_AUTOTUNE_CACHE_DIR", "FLASHINFER_CACHE_DIR",
+    "FLASHINFER_WORKSPACE_BASE", "NUMBA_CACHE_DIR", "PYTORCH_KERNEL_CACHE_PATH", "TORCH_EXTENSIONS_DIR",
+    "TORCHINDUCTOR_CACHE_DIR", "TRITON_CACHE_DIR", "VLLM_CACHE_ROOT",
+    "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR", "XDG_CACHE_HOME",
+)
+_CACHE_CONTROLS = {
+    "TITANINFRA_COMPILE_CACHE_MODE": "warm",
+    "TITANINFRA_COMPILE_CACHE_LAUNCH_ID": "ab" * 16,
+    "PYTHONHASHSEED": "0",
+    "TORCH_COMPILE_ON_ONE_RANK": "1",
+    "TORCH_DISTRIBUTED_COMPILE_ON_ONE_RANK": "0",
+    "CUDA_CACHE_DISABLE": "1",
+    "USE_PYTORCH_KERNEL_CACHE": "0",
+    "TORCH_COMPILE_FORCE_DISABLE_CACHES": "1",
+    "TORCHINDUCTOR_FORCE_DISABLE_CACHES": "1",
+    "TORCHINDUCTOR_BUNDLE_TRITON_INTO_FX_GRAPH_CACHE": "0",
+    "VLLM_DISABLE_COMPILE_CACHE": "1",
+    "TORCHINDUCTOR_FX_GRAPH_CACHE": "1",
+    "TORCHINDUCTOR_AUTOGRAD_CACHE": "0",
+    "VLLM_COMPILE_ON_ONE_RANK": "0",
+}
 _LOGICAL = ("3", "0", "6", "7", "5", "4", "2", "1")
 _MASK = "6,1,0,3,5,7,2,4"
 _PHYSICAL = ["3", "6", "2", "4", "7", "5", "0", "1"]
@@ -50,6 +72,8 @@ def _capture_spawns(monkeypatch, seams, *, fail_replica=None):
     monkeypatch.setitem(sys.modules, "monarch.actor", actor)
     monkeypatch.setitem(sys.modules, "torchtitan.rl.actors.monarch.provisioning", provisioner)
     monkeypatch.delenv("TITANINFRA_INKLING2_ACTION_TRAINER_READBACK", raising=False)
+    for key in (*_CACHE_KEYS, *_CACHE_CONTROLS):
+        monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", _MASK)
     monkeypatch.setattr(monarch, "_cuda_device_count", lambda: 8)
     seams.kwargs.pop("spawn_gpu_meshes")
@@ -118,6 +142,87 @@ def test_effective_role_masks_and_server_settings(monkeypatch, resources, traine
             assert command[command.index("--gpu-memory-utilization") + 1] == str(budgets[i])
             assert command[command.index("--max-num-seqs") + 1] == str(client.max_num_seqs)
             assert ("--enable-sleep-mode" in command) is shared
+    finally:
+        runtime.close()
+
+
+@pytest.mark.parametrize("valid_id", [True, False])
+def test_gpu_meshes_forward_only_selected_cache_settings_before_torch_import(monkeypatch, tmp_path, valid_id):
+    config = _make_config(generator_gpus=2)
+    seams = _make_seams(config, device_ids=None)
+    calls = _capture_spawns(monkeypatch, seams)
+    # The host may have started before the driver chose this cache namespace.
+    paths = {key: str(tmp_path / "warm build" / key) for key in _CACHE_KEYS}
+    paths.update(_CACHE_CONTROLS)
+    for key, value in paths.items():
+        monkeypatch.setenv(key, value)
+    if not valid_id:
+        paths.pop("TITANINFRA_COMPILE_CACHE_LAUNCH_ID")
+        monkeypatch.setenv("TITANINFRA_COMPILE_CACHE_LAUNCH_ID", "private-invalid-id")
+    monkeypatch.setenv("TITANINFRA_COMPILE_CACHE", "private-launch-policy")
+    monkeypatch.setenv("VLLM_API_KEY", "must-not-be-added-to-bootstrap")
+    monkeypatch.setenv("TORCH_COMPILE_DEBUG_DIR", str(tmp_path / "trace"))
+    runtime = _make_runtime(config, seams)
+    try:
+        assert calls == [
+            (2, {"CUDA_VISIBLE_DEVICES": "6,1", **paths}),
+            (1, {"CUDA_VISIBLE_DEVICES": "0", **paths}),
+            (1, {"CUDA_VISIBLE_DEVICES": "3", **paths}),
+        ]
+        assert not (tmp_path / "warm build").exists()
+    finally:
+        runtime.close()
+
+
+@pytest.mark.parametrize(
+    "mode,nvcc,cxx,forward",
+    [
+        ("auto", "ccache", None, True),
+        ("auto", None, "/tools/compiler wrapper", True),
+        ("auto", "ccache", "ccache", True),
+        ("auto", None, None, False),
+        ("auto", "", " ", False),
+        ("warm", "ccache", "ccache", False),
+        ("cold", "ccache", None, False),
+        ("off", None, "ccache", False),
+        (None, "ccache", "ccache", False),
+    ],
+)
+def test_flashinfer_bootstrap_requires_auto_and_explicit_launcher(monkeypatch, mode, nvcc, cxx, forward):
+    from titaninfra.compile_cache.observations import observed_environment
+
+    config = _make_config(generator_gpus=2)
+    seams = _make_seams(config, device_ids=None)
+    calls = _capture_spawns(monkeypatch, seams)
+    expected = {}
+    if mode:
+        expected["TITANINFRA_COMPILE_CACHE_MODE"] = mode
+        monkeypatch.setenv("TITANINFRA_COMPILE_CACHE_MODE", mode)
+    settings = {
+        "FLASHINFER_NVCC_LAUNCHER": nvcc,
+        "FLASHINFER_CXX_LAUNCHER": cxx,
+        "CCACHE_DIR": "/private/compiler cache",
+        "CCACHE_NAMESPACE": "test",
+        "CCACHE_READONLY": "1",
+        "CCACHE_DISABLE": "1",
+    }
+    for key, value in settings.items():
+        if value is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, value)
+            if forward:
+                expected[key] = value
+    for key in ("CCACHE_BASEDIR", "CCACHE_REMOTE_STORAGE", "FLASHINFER_EXTRA_CUDAFLAGS", "CCACHE_PREFIX"):
+        monkeypatch.setenv(key, "must-not-leak")
+    assert observed_environment().keys().isdisjoint(settings)
+    runtime = _make_runtime(config, seams)
+    try:
+        assert calls == [
+            (2, {"CUDA_VISIBLE_DEVICES": "6,1", **expected}),
+            (1, {"CUDA_VISIBLE_DEVICES": "0", **expected}),
+            (1, {"CUDA_VISIBLE_DEVICES": "3", **expected}),
+        ]
     finally:
         runtime.close()
 

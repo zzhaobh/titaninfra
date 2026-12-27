@@ -202,6 +202,20 @@ def test_misaligned_routed_row_count_fails_loud():
         batcher._pack_training_samples([_routed_sample(5, bad)])
 
 
+@pytest.mark.parametrize(
+    ("routing", "message"),
+    [
+        (np.zeros((4, _LAYERS, _TOP_K), dtype=np.int16), "dtype"),
+        (np.full((4, _LAYERS, _TOP_K), _NUM_EXPERTS, dtype=np.uint8), "outside"),
+    ],
+)
+def test_invalid_routing_dtype_or_expert_id_fails_before_signed_pack(routing, message):
+    batcher = _batcher(ExpertReplayConfig(enabled=True))
+
+    with pytest.raises(ValueError, match=message):
+        batcher._pack_training_samples([_routed_sample(5, routing)])
+
+
 def test_routed_shape_inconsistent_with_spec_fails_loud():
     spec = ExpertReplayConfig(enabled=True)
     batcher = _batcher(spec)
@@ -428,8 +442,23 @@ def test_response_origins_follow_admitted_request_order_through_trim():
     assert trimmed.loss_token_counts is leaf.loss_token_counts
     assert trimmed.routing_token_counts is leaf.routing_token_counts
     assert trimmed.response_spans == (
-        PackedResponseSpan(1, 3, "request-b"),
-        PackedResponseSpan(5, 7, "request-a"),
+        PackedResponseSpan(1, 3, "request-b", turn_index=0, segment_index=0, behavior_version=0),
+        PackedResponseSpan(5, 7, "request-a", turn_index=0, segment_index=0, behavior_version=0),
+    )
+    from dataclasses import replace
+
+    from titaninfra.rl.expert_replay.sample import ResponseOriginRange
+
+    labeled = batcher._pack_training_samples(
+        [
+            replace(
+                first,
+                response_origins=(ResponseOriginRange("request-a", 1, 3, 4, 2, 0),),
+            )
+        ]
+    )
+    assert labeled.response_spans == (
+        PackedResponseSpan(1, 3, "request-a", turn_index=4, segment_index=2, behavior_version=0),
     )
     assert trimmed.loss_mask.nonzero().flatten().tolist() == [1, 2, 5, 6]
     assert trimmed.labels[6].item() == 6

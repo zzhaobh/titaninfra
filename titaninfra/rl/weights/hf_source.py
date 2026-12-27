@@ -246,6 +246,11 @@ def hf_export_input_dtypes(state_dict, model_parts, transfer_dtype):
     return {name: value.dtype for name, value in exported.items()}
 
 
+@dataclass(slots=True)
+class _TransferPass:
+    dtypes: frozenset[torch.dtype] | None = None
+
+
 class KimiHFWeightSource:
     """Streaming HF weight source over a sharded training model.
 
@@ -308,6 +313,18 @@ class KimiHFWeightSource:
         # exported tensor — never full previous weights.
         self._ulp = UlpPublishMonitor(ulp_sample_size, collect_metrics=collect_ulp_metrics)
         self._replay: bool | None = None
+        self._transfer_pass: _TransferPass | None = None
+
+    @property
+    def observed_transfer_dtypes(self) -> frozenset[torch.dtype] | None:
+        """Final dtypes of nonempty weights owned here in the latest complete traversal.
+
+        Never evidence of another rank's conversion or of NCCL delivery. A new
+        traversal invalidates the previous result, including on replica replay.
+        """
+        if self._replay is not None or self._transfer_pass is None:
+            return None
+        return self._transfer_pass.dtypes
 
     @property
     def ulp_sample_size(self) -> int:
@@ -548,13 +565,18 @@ class KimiHFWeightSource:
         # finish_pass replaces baseline and metrics; only the index cache is mutable.
         previous = copy(self._ulp)
         self._replay = False
+        self._transfer_pass = None
         try:
             yield
         except BaseException:
+            self._transfer_pass = None
             self._ulp.abort_pass()
             self._ulp = previous
             raise
         finally:
+            # Detach a suspended iterator so late exhaustion cannot certify this transaction.
+            if self._transfer_pass is not None and self._transfer_pass.dtypes is None:
+                self._transfer_pass = None
             self._replay = None
 
     def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
@@ -578,6 +600,10 @@ class KimiHFWeightSource:
         value or a sampling failure raises here before the offending tensor
         is yielded — a sample-level finite gate, not a full-tensor one.
         """
+        self._transfer_pass = transfer = _TransferPass()
+        dtypes: set[torch.dtype] = set()
+        dist = torch.distributed
+        rank = dist.get_rank() if dist.is_available() and dist.is_initialized() else None
         metas = self.metadata
         meta_index = {meta.name: index for index, meta in enumerate(metas)}
         sent = 0
@@ -589,6 +615,7 @@ class KimiHFWeightSource:
                 trainable = component.trainable_hf_keys
                 if not trainable:
                     continue  # fully frozen component: not exported, no gather
+                owned = component.owners is None or rank in component.owners
                 gathered: dict[str, Any] = {}
                 try:
                     sharded = {
@@ -645,8 +672,17 @@ class KimiHFWeightSource:
                             raise ValueError(
                                 f"HF key {hf_key!r}: cannot recover FP32 export precision from {tensor.dtype}"
                             )
-                        if tensor.dtype != meta.dtype:
+                        actual_dtype = tensor.dtype
+                        if actual_dtype != meta.dtype:
                             tensor = tensor.to(meta.dtype)
+                            actual_dtype = tensor.dtype
+                            if actual_dtype != meta.dtype or tuple(tensor.shape) != meta.shape:
+                                raise ValueError(
+                                    f"iter_full: HF key {hf_key!r} after cast has "
+                                    f"{tensor.dtype} {tuple(tensor.shape)}, expected {meta.dtype} {meta.shape}"
+                                )
+                        if owned and 0 not in meta.shape:
+                            dtypes.add(actual_dtype)
                         if observe:
                             entries.append((hf_key, meta.shape, master, tensor))
                         else:
@@ -669,6 +705,8 @@ class KimiHFWeightSource:
                 self._ulp.finish_pass()
                 if self._replay is False:
                     self._replay = True
+            if dtypes:
+                transfer.dtypes = frozenset(dtypes)
         except BaseException:
             if observe:
                 self._ulp.abort_pass()

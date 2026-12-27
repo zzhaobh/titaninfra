@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from torchtitan.models.common.attention import get_causal_mask_mod, get_efficient_causal_mask_mod_for_packed_document
 
 from titaninfra.config import BlockMetricsConfig, StreamConfig
 from titaninfra.data.grain_documents import _document
@@ -106,6 +107,24 @@ def test_reject_before_starting_producer(idle_loader, field, value, monkeypatch)
     assert idle_loader.state_dict() == cursor and idle_loader.pending is None
 
 
+def _storage_bytes(batches):
+    # Count physical backing once even when the trimmed view exposes fewer tokens.
+    allocations = {}
+    for batch in batches:
+        for tensor in (
+            batch.input,
+            batch.labels,
+            batch.positions,
+            batch.padding_mask,
+            batch.model_kwargs["loss_kwargs"]["loss_weights"],
+            batch.loss_token_counts,
+            batch.routing_token_counts,
+        ):
+            storage = tensor.untyped_storage()
+            allocations[storage.data_ptr()] = storage.nbytes()
+    return sum(allocations.values())
+
+
 def _check_wave(update, full, trimmed, first, second):
     tokens = first + second
     inputs = [t[0] for t in tokens[:-1]]
@@ -117,12 +136,23 @@ def _check_wave(update, full, trimmed, first, second):
     assert {0.25, 0.75}.issubset(weights)
     assert update.global_input_tokens == 2 * len(inputs)
     assert update.global_loss_tokens == 2 * valid
+    # The reference uses source lengths rather than the emitted position resets.
+    expected = torch.block_diag(
+        torch.ones(len(first), len(first), dtype=torch.bool).tril(),
+        torch.ones(len(second) - 1, len(second) - 1, dtype=torch.bool).tril(),
+    )
     for batch, pad in ((full, 2), (trimmed, 0)):
         assert batch.input.tolist() == inputs + [0] * pad
         assert batch.positions.tolist() == positions + [-1] * pad
         assert batch.padding_mask.tolist() == [False] * len(inputs) + [True] * pad
         assert batch.labels.tolist() == labels + [-100] * pad
         assert batch.model_kwargs["loss_kwargs"]["loss_weights"].tolist() == weights + [0.0] * pad
+        q = torch.arange(len(inputs))[:, None]
+        kv = torch.arange(batch.input.numel())[None, :]
+        # Compose the same packed-document and causal predicates as TorchTitan Flex.
+        document = get_efficient_causal_mask_mod_for_packed_document(batch.positions)
+        visible = get_causal_mask_mod()(0, 0, q, kv) & document(0, 0, q, kv)
+        assert torch.equal(visible, torch.nn.functional.pad(expected, (0, pad)))
     # Uniform binary logits give an analytic CE and gradient at every retained slot.
     logits = torch.zeros(len(inputs), 2, requires_grad=True)
     binary = trimmed.labels.masked_fill(trimmed.labels != -100, 0)
@@ -147,6 +177,7 @@ def test_weighted_message_delivery(tmp_path, family):
             for direction in (1, -1):
                 step = pipeline.acquire()
                 assert step.update.global_trajectories == 4 and step.update.gas == 2
+                assert _storage_bytes(step.full) == _storage_bytes(step.full + step.trimmed) == step.tensor_bytes
                 for pair, full, trimmed in zip(waves, step.full, step.trimmed, strict=True):
                     _check_wave(step.update, full, trimmed, *pair[::direction])
                 pipeline.commit(step)

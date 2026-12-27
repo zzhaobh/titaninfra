@@ -196,6 +196,41 @@ def test_first_above_tolerance_and_max_report_actual_packed_indices():
     }
 
 
+def test_parity_origin_identifies_turn_segment_token_offset_and_separates_age_from_drift():
+    from titaninfra.rl.diagnostics.parity import check_parity
+    from titaninfra.rl.diagnostics.response_origin import PackedResponseSpan
+
+    report = check_parity(
+        RolloutParityConfig(mode="native", abs_tolerance=0.1, max_mean_abs_diff=1.0, max_exceed_fraction=1.0),
+        torch.tensor([-1.0, -1.25, -2.0]),
+        torch.tensor([-1.0, -1.0, -2.0]),
+        torch.tensor([False, True, False]),
+        response_spans=(
+            PackedResponseSpan(
+                0, 3, "req-7", turn_index=2, segment_index=1, behavior_version=11, policy_age=1,
+            ),
+        ),
+    )["parity"]
+
+    assert report["first_above_tolerance"] == {
+        "packed_index": 1,
+        "sequence_index": None,
+        "abs_diff": 0.25,
+        "signed_diff": -0.25,
+        "request_id": "req-7",
+        "response_offset": 1,
+        "turn_index": 2,
+        "segment_index": 1,
+        "token_offset": 1,
+        "behavior_version": 11,
+        "policy_age": 1,
+    }
+    assert report["numeric_drift_by_behavior_version"] == {
+        "11": {"count": 1, "mean_abs_diff": 0.25, "max_abs_diff": 0.25, "exceed_fraction": 1.0}
+    }
+    assert report["policy_age_by_behavior_version"] == {"11": {"1": 1}}
+
+
 def test_tolerance_boundary_does_not_report_an_exceedance():
     trainer = torch.tensor([-1.125])
     behavior = torch.tensor([-1.0])

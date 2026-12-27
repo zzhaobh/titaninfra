@@ -11,6 +11,7 @@ from titaninfra.config import (
     RLConfig,
     RLGymConfig,
 )
+from titaninfra.data.schema import HistoryPolicy
 from titaninfra.rl.environments.message import EnvInit, EnvStep, ToolCallError
 from titaninfra.rl.gym import rl_gym_dataset
 from titaninfra.rl.gym.curriculum import invoice_reward
@@ -73,7 +74,7 @@ class CalculatorChain:
         except ToolCallError:
             result = "INVALID"
         reference = self.sample.metadata["expressions"]
-        if result == calculator({"expression": reference[self.turn]}):
+        if expression == reference[self.turn]:
             self.correct_calls += 1
         else:
             self.valid = False
@@ -119,7 +120,9 @@ def score(sample: Sample, rollouts: tuple[Rollout, ...]) -> tuple[RubricOutput |
             and last.finish_reason == "stop"
             and last.message["content"].strip() == sample.metadata["answer"]
         )
-        outputs.append(RubricOutput((correct + solved) / 4, {"exact_calls": correct, "solved": solved}))
+        outputs.append(
+            RubricOutput((correct + solved) / 4, {"exact_calls": correct, "solved": solved}, success=solved)
+        )
     return tuple(outputs)
 
 
@@ -130,11 +133,15 @@ def make_kimi_long_horizon_agent_config(
     steps: int = 2,
     base_url: str = "http://127.0.0.1:18091",
     curriculum: CurriculumConfig | None = None,
+    history_policy: HistoryPolicy | None = None,
 ) -> RLConfig:
     # Compaction splits the token stream into segments without validated R3
     # route replay across the new boundaries.
     base = make_kimi_tool_math_config(
-        dump_folder=dump_folder, ckpt_subdir=ckpt_subdir, base_url=base_url, expert_replay=False
+        dump_folder=dump_folder,
+        ckpt_subdir=ckpt_subdir,
+        base_url=base_url,
+        expert_replay=history_policy is not None,
     )
     data = base.model_dump()
     data["train"].update(
@@ -164,7 +171,10 @@ def make_kimi_long_horizon_agent_config(
         timeout_seconds=90,
         max_turns=4,
         max_context_tokens=512,
-        compaction=CompactionConfig(trigger_tokens=TRIGGER, max_compactions=2),
+        compaction=(
+            None if history_policy is not None else CompactionConfig(trigger_tokens=TRIGGER, max_compactions=2)
+        ),
+        history_policy=history_policy,
     )
     data["rubric"] = {"normalize": "weight_sum", "group": {"fn": f"{MODULE}:score", "weight": 1.0}}
     data["generator"].update(max_model_len=4096, max_tokens=64, seed=17, enable_prefix_caching=True)

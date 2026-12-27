@@ -31,13 +31,15 @@ contribute to loss, how many GPUs train or generate, and what gets saved.
 | [RL device ownership and memory](docs/en/rl-settings.md#5-placement) | `ColocatedGPUConfig`, `DisjointGPUConfig`, `RLGeneratorConfig` |
 
 <details open>
-<summary>Browse all 104 public names in <code>titaninfra.config</code> by task</summary>
+<summary>Browse all 114 public names in <code>titaninfra.config</code> by task</summary>
 
 Select a task for setup instructions and limits. You can [inspect required fields, defaults and constraints](docs/en/config.md#config-inspection) on CPU before launch.
 
 | Training, data and monitoring | Import from `titaninfra.config` |
 |---|---|
 | [Describe the cluster and test candidate node counts](docs/en/config.md#plan-a-gpu-allocation-on-cpu) | `ClusterConfig`, `preflight` (function) |
+| [Replace a dense Qwen3 activation](docs/en/config.md#kernelconfig) | `KernelConfig`, `FusedSwiGLU` |
+| [Reuse compiler caches across launches](docs/en/config.md#compilecacheconfig) | `CompileCacheConfig` |
 | [Choose precision and GPU layout](docs/en/config.md#modelconfig) | `ModelConfig` |
 | [Read the Mini expert count and set shared-layer learning rates](docs/en/training.md#inkling-2-mini) | `inkling2_loop_settings` (function) |
 | [Set batch size and MoE bias updates](docs/en/config.md#trainconfig) | `TrainConfig`, `MoEBiasSchedule` |
@@ -72,8 +74,11 @@ Choose a schedule explicitly in each RL recipe. Start synchronously to check tas
 | [Set length penalties, importance sampling and expert replay](docs/en/rl-settings.md#3-objectives) | `LengthPenaltyConfig`, `TISConfig`, `ExpertReplayConfig` |
 | [Render prompts and control sampling](docs/en/rl-settings.md#4-sampling) | `RendererConfig`, `RolloutConfig`, `RLGeneratorConfig`, `VLLMConfig`, `RepetitionDetectionConfig` |
 | [Constrain output for standalone evaluation only](docs/en/rl-settings.md#structuredoutputconfig) | `StructuredOutputConfig` |
+| [Select GPU slots for each role](docs/en/config.md#check-rl-gpu-ownership) | `GPUSet`, `PlacementConfig` |
+| [Convert existing resources and inspect the allocation](docs/en/config.md#check-rl-gpu-ownership) | `normalize_legacy_placement`, `resolve_placement`, `PlacementResolution`, `ResolvedPlacement` |
 | [Allocate GPUs and publish weights](docs/en/rl-settings.md#5-placement) | `ColocatedGPUConfig`, `DisjointGPUConfig`, `VLLMWeightConfig` |
 | [Schedule sampling and updates](docs/en/rl-settings.md#6-scheduling) | `ScheduleMode`, `SyncConfig`, `PipelinedConfig`, `AsyncConfig` |
+| [Accumulate gradients as rollout groups arrive](docs/en/rl-settings.md#streamtrainingconfig) | `StreamTrainingConfig` |
 | [Test sampling before training](docs/en/rl-settings.md#7-checks) | `RolloutTestConfig` |
 | [Check stability and evaluate on held-out data](docs/en/rl-settings.md#7-checks) | `StabilityConfig`, `EvaluationConfig` |
 | [Limit metric queues and compare rollout and training scores](docs/en/training-settings.md#rl-recording-and-comparison) | `RLDiagnosticsConfig`, `MetricQueueConfig`, `RolloutParityConfig` |
@@ -119,6 +124,7 @@ then change one setting at a time on the same batch.
 
 | Set on | Field defaults | What to check |
 |---|---|---|
+| [`CompileCacheConfig`](docs/en/config.md#compilecacheconfig) | `mode="auto"` | Reuse the same node-local `LOCAL_CACHE_ROOT` on restart. For managed launches, check `source=local` in the startup log. The launcher keeps custom backend paths by default. For one cold run, prefix the command with `TITANINFRA_COMPILE_CACHE='{"mode":"cold"}'`. |
 | `ModelConfig` | `fsdp_defer_gradient_reduction=False`, `reduce_dtype="fp32"` | Defer reduction to save collectives at the cost of holding full gradients longer. BF16 changes rounding. |
 | `ModelConfig` | `fsdp_symm_mem_scope=None`, `fsdp_unshard_in_current_stream=False` | Check GPU support before enabling symmetric memory. Current-stream all-gathers require ordered prefetch. |
 | `ModelConfig` | `enable_sequence_parallel=True` | Grain and RL require `tp=1`. With sequence parallelism enabled, each microbatch's token count, including padding, must be divisible by `cp × tp`. |
@@ -130,6 +136,7 @@ then change one setting at a time on the same batch.
 | `ModelConfig` | `pipeline_parallel_max_outstanding_sends=None`, `pp_max_unsharded_active_stages=None`, `pp_num_unshard_lookahead_factor="auto"` | Tune queued sends, resident stages and prefetch only with multiple stages per rank. |
 | `ModelConfig` | `ac_save_regions=None`, `ac_recompute_regions=None`, `ac_offload_regions=None` | With selective recomputation, choose a save list or a recompute list. Offload uses pinned host memory. |
 | `ModelConfig` | `local_compile_regions=None`, `kernel_impls=[]` | Region selection requires `compile=True`. Explicit kernel requests must pass the device and model checks. |
+| [`ModelConfig.kernels`](docs/en/config.md#kernelconfig) | `KernelConfig(overrides=())` | Keep native components by default. Try `FusedSwiGLU()` for dense Qwen3 CUDA training with `full_preload` or for [Qwen3-0.6B chat GRPO](docs/en/rl-settings.md#qwen3-chat-grpo) on both trainer and generator. Grain rejects this option. |
 | `TrainConfig` | `accelerator_graph="auto"`, `preprocess_microbatch_groups_lazily=False` | Lazy preprocessing builds masks one group at a time. Both `"auto"` and `"off"` run eagerly in this mode. Forcing graph capture raises an error. |
 | `AdamWConfig` | `adamw_moment_cpu_offload_fraction=0.0` | For fused Grain AdamW on CUDA, choose a fraction from 0 to 1 of moment bytes to hold on the host. Budget for whole parameters and transfer time. |
 | `DistMuonConfig` | `dist_muon_compile_ns=None`, `dist_muon_ns_backend=None` | For Mini [text SFT](docs/en/config.md#mini-distmuon) or [text GRPO](docs/en/rl-settings.md#mini-distmuon), set `dist_muon_compile_ns=False` for eager execution. Keep the layout and backend fixed on resume. |
@@ -330,7 +337,7 @@ torchrun --standalone --nproc-per-node=4 docs/assets/kimi_vl/train_pretrain.py
 
 ### SFT
 
-The [fine-tuning script](docs/assets/kimi_vl/train_sft.py) reads `messages`. Try a line such as `{"messages":[{"role":"user","content":"2+2?"},{"role":"assistant","content":"4"}]}` in `/data/sft.jsonl` to check encoding. Use a representative set of conversations for training. `FULL_SAMPLE` packs conversations as units. Long ones may be truncated. The native encoder adds role and stop markers. Use binary supervision masks with this loader.
+The [fine-tuning script](docs/assets/kimi_vl/train_sft.py) reads `messages`. Try a line such as `{"messages":[{"role":"user","content":"2+2?"},{"role":"assistant","content":"4"}]}` in `/data/sft.jsonl` to check encoding. Use a representative set of conversations for training. `FULL_SAMPLE` packs whole conversations. Skip any conversation that exceeds the training context after encoding and the input/target shift. The native encoder adds role and stop markers. Use binary supervision masks with this loader.
 
 ```python
 from titaninfra import Trainer
@@ -374,7 +381,6 @@ streams = [
         proportion=1.0,  # Sampling weight per packed row.
         pack_strategy=PackStrategy.FULL_SAMPLE,
         add_bos_eos=False,
-        truncate_at_last_segment=True,  # Prefer a complete segment when truncating.
     ),
 ]
 logging = LoggingConfig(
@@ -497,7 +503,6 @@ streams = [
         proportion=0.3,  # Sampling weight per packed row.
         pack_strategy=PackStrategy.FULL_SAMPLE,
         add_bos_eos=False,
-        truncate_at_last_segment=True,  # Prefer a complete segment when truncating.
     ),
 ]
 logging = LoggingConfig(
@@ -554,6 +559,15 @@ The [training guide](docs/en/training.md) covers short trials, label checks and 
 ### GRPO
 
 For both GRPO and PPO, omit `data_loading` from `TrainConfig`. Even the explicit ordinary default is invalid here. `environment.dataset_mode` controls which prompts to draw. The trainer receives the admitted rollout trajectories.
+
+Both recipes supply thresholds for the [standalone drift check](docs/en/rl-settings.md#stabilityconfig).
+To [compare rollout and training scores](docs/en/rl.md#train-and-rollout-precision),
+set `train.logging.rl.logprob_ulp=True`. For the same policy version and
+inputs, pool valid action tokens across ranks. Use logprob MAE ≤ 0.1 as a
+guide. Report the count, denominator and percentage of absolute gaps above
+0.1, plus the mean and maximum excess over 0.1 among those tokens.
+The optional [`parity.mode="native"` check](docs/en/rl.md#pre-optimizer-parity)
+defaults to MAE ≤ 0.05 on each rank and also checks tail frequency and ULPs.
 
 The [Kimi math example](examples/rl/kimi_math.py) samples two answers to one
 GSM8K training question. The [rollout and reward functions](examples/rl/math_env.py)
@@ -719,7 +733,7 @@ config = RLConfig(
     schedule=SyncConfig(),
     stability=StabilityConfig(
         mode="strict_native",
-        max_abs_logprob_diff=0.1,  # Limit the largest token log-probability gap.
+        max_abs_logprob_diff=0.1,  # Used when calling check_drift explicitly.
         max_k3_kl=0.01,
     ),
 )
@@ -896,7 +910,7 @@ config = RLConfig(
     schedule=SyncConfig(max_consecutive_empty_steps=32),
     stability=StabilityConfig(
         mode="strict_native",
-        max_abs_logprob_diff=0.1,  # Limit the largest token log-probability gap.
+        max_abs_logprob_diff=0.1,  # Used when calling check_drift explicitly.
         max_k3_kl=0.01,
     ),
 )
@@ -1001,6 +1015,10 @@ The tutorial uses `kimi_k2_7/Kimi-VL-A3B`. The registry also covers the families
 | **TorchTitan fallback** | Additional families such as Llama4 and Kimi K2.7/Kimi-VL through upstream registries. |
 
 ## Custom GPU kernels
+
+Leave `model.kernels` unset to keep the model's own components. In dense
+Qwen3 CUDA training with `full_preload`, try the [opt-in fused activation](docs/en/config.md#kernelconfig)
+on a copy of the recipe. Use the original recipe for the reference run.
 
 Keep `ModelConfig.kernel_impls=[]` for native operators, including all RL
 runs and the `kimi_k2_7` examples here. For ordinary CUDA training,

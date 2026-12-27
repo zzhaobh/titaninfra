@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -23,6 +22,19 @@ _REMAT = ("ac_save_regions", "ac_recompute_regions", "ac_offload_regions")
 
 def _requested(model: ModelConfig) -> bool:
     return any(getattr(model, field, None) is not None for field in (*_REMAT, "local_compile_regions"))
+
+
+def planned_compile_regions(model: ModelConfig) -> tuple[str, ...] | None:
+    """Return only optional regions known before the transformed model exists.
+
+    The loop adapter clears its list in validate_training_config. Other
+    factories retain their own defaults, which can vary by implementation.
+    """
+    if model.local_compile_regions is not None:
+        return model.local_compile_regions
+    if not model.compile and region_layout(model) == "loop":
+        return ()
+    return None
 
 
 def _require_region_layout(model: ModelConfig) -> Literal["loop", "dense"]:
@@ -102,24 +114,9 @@ def validate_activation_offload_device(model: ModelConfig, *, stage: str = "pret
     field = _offload_field(model)
     if not field:
         return
-    import torch
+    from titaninfra.utils.distributed import require_activation_offload_device
 
-    accelerator = torch.accelerator.current_accelerator()
-    if (
-        stage == "rl"
-        or accelerator is None
-        or accelerator.type != "cuda"
-        or torch.version.hip is not None
-        or not torch.cuda.is_available()
-    ):
-        raise ValueError(f"{field} requires ordinary CUDA Grain training on a CUDA device. Omit {field} otherwise.")
-    if "LOCAL_RANK" in os.environ:
-        from torchtitan.tools.utils import get_local_device
-
-        # Respect single-device masks even for nonzero local ranks.
-        device = get_local_device()
-        if device.type != "cuda":
-            raise ValueError(f"{field} requires a CUDA worker, got {device}. Omit {field} on this worker.")
+    require_activation_offload_device(field, stage=stage)
 
 
 def region_remat_config(model: ModelConfig, *, allow_offload: bool) -> ActivationRematConfig | None:
@@ -159,10 +156,18 @@ def apply_model_regions(model: ModelConfig, model_spec: Any, *, stage: str = "pr
 
     if mini:
         from titaninfra.models.inkling2_loop.attention import Inkling2Attention
-        from titaninfra.models.inkling2_loop.model import Inkling2Mini
+        from titaninfra.models.inkling2_loop.model import Inkling2Block, Inkling2Mini
 
         if not isinstance(model_spec, Inkling2Mini.Config):
             raise ValueError("model.name='inkling2_loop/Mini' requires the Mini model spec for explicit regions")
+
+        if model.local_compile_regions and "inkling2_block_mix" in model.local_compile_regions:
+            for i, layer in enumerate(model_spec.layers):
+                if not isinstance(layer, Inkling2Block.Config):
+                    raise ValueError(
+                        f"model.local_compile_regions includes inkling2_block_mix but layers.{i} "
+                        "is not an Inkling2Block"
+                    )
 
         attention_cls = Inkling2Attention
     else:

@@ -263,13 +263,12 @@ class Planner:
         for start in range(0, n, self.window):
             indices = [self._index(a, 0, i) for i in range(start, min(start + self.window, n))]
             for d in self._read(a, 0, start, indices, probe):
-                if a.fatal(d):
-                    raise ValueError(f"oversized no_pack trajectory {d.occurrence}")
                 if d.business_id is not None:
                     if d.business_id in seen:
                         raise ValueError(f"duplicate business ID {a.sid} {d.business_id}")
                     seen.add(d.business_id)
                 if d.reason:
+                    a.warn_overlength(d, self.seq_len)
                     self.exclusions[a.sid].append(d)
                 else:
                     admitted.append(d)
@@ -385,13 +384,12 @@ class Planner:
             current = entry
             for d in docs:
                 current[0] += 1
-                if d.reason and not a.fatal(d):
+                if d.reason:
+                    a.warn_overlength(d, self.seq_len)
                     current[1][d.reason] += 1
                 else:
                     current[2] = d
                     current = cache.setdefault(current[0], [current[0], Counter(), None])
-        if entry[2] and a.fatal(entry[2]):
-            raise ValueError(f"oversized no_pack trajectory {entry[2].occurrence}")
         return (entry[2], entry[0] - 1) if entry[2] else None
 
     def _cycle_get(self, a, absolute):

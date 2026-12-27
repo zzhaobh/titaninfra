@@ -9,7 +9,9 @@
 本文完整描述当前公开的 Message IR、原生编码路径和 RecordV1 集成。函数签名也可
 在 API 参考文档中查阅。
 
-**Kimi-VL-A3B（16B MoE）** 的纯文本对话采用 `data_type="messages"`、`family="kimi_vl"`、`sft_mask_mode="manual"` 和 `pack_strategy="full_sample"`。`full_preload` 训练只使用二值消息权重。保留完整轮次并关闭分段截断。消息不宜用 `hard_truncate` 和 `sentence_boundary`。未截断的 `no_pack` 轨迹超长会报错。Grain 可独立检查数据，模型执行见 [Kimi-VL 训练与并行](kimi-vl-5d.md)。
+**Kimi-VL-A3B（16B MoE）** 的纯文本对话采用 `data_type="messages"`、`family="kimi_vl"`、`sft_mask_mode="manual"` 和 `pack_strategy="full_sample"`。`full_preload` 训练只使用二值消息权重。模型执行见 [Kimi-VL 训练与并行](kimi-vl-5d.md)。
+
+SFT 使用 Grain 或 `full_preload` 时，打包前先检查完整对话的编码长度。最后一个 token 只作预测目标，因此 `full_sample` 和 `no_pack` 都能容纳 `seq_len + 1` 个 token。超过此长度就整条跳过。消息流禁止使用 `hard_truncate` 和 `sentence_boundary`。
 
 ## 1. 范围与设计原则
 
@@ -58,8 +60,8 @@ SFTSample(
 `titaninfra.data.schema.LossConfig` 是保存在单条样本里的 `msgspec.Struct`。
 要设置数据流的监督规则，请从 `titaninfra.config` 导入 `MessageMaskConfig`。
 
-`history_policy` 刻意配置在 **`StreamConfig`**，而不是每条 sample 上。这样
-同一份落盘数据可以在不同 recipe 中复用。
+SFT 在 `StreamConfig` 上配置 `history_policy`，RL 在 `MessageEnvironmentConfig`
+上配置。这样不同配方可以复用同一份落盘样本。
 
 ### `Message`
 
@@ -472,8 +474,8 @@ call 和 stop marker。Protocol framing、tool result、system 文本和图像�
 屏蔽。Metadata 与 protocol token 不同，不能静默当作可训练内容。
 
 Assembler 在 tokenize 前合并兼容的相邻 text segments，以保留 BPE 边界，
-然后输出对齐的 IDs、labels、positions 和可选权重。除非调用方显式允许
-segment 对齐截断，否则截断会明确失败。
+然后输出对齐的 IDs、labels、positions 和可选权重。直接调用时，可以将
+`max_length` 设在片段边界。SFT 加载器在打包前检查整条对话。
 
 ### RL 提示与文档边界
 
@@ -503,17 +505,28 @@ channel framing 属 class-C formatting。仅 DeepSeek V4 接受
 `RenderReceipt.options` 记录 `max_length`、首个生成位置 `generation_start`、`prompt_end_role`（Qwen3 直接工具续写为 `tool`）和顶层系统指令存在标记 `has_system`。可选 `requested_thinking_intent` 记录归一化的 mode/effort 请求，实际效果由编码器决定。`history_window` 使用消息索引左闭右开区间，`history_policy` 记录保留数、摘要开关与各类型动作。复现时需配合原输入、系统指令和摘要模板。
 
 `EXTEND` 要求采到停止标记，且新提示精确以前一提示和采样结果开头。保留原始采样 IDs 和
-行为 logprobs，屏蔽环境增量。可选的消息压缩按 token 预算从最旧的完整交互开始删除。
-`HistoryWindow` 固定 `HistoryPolicy` 选中的交互区间，RL 检查摘要能力。`CompactionEvent` 记录替换区间与保留后缀。`FULL_RENDER` 开启新的轨迹 `Segment`，
-使用独立训练文档和 `cache_salt` 隔离 KV，各文档共享同一 sibling 的优势。压缩仅支持
-同步 GRPO，排除 R3、TIS 和 MTP。`weight_version_spans` 追踪采样 token，默认拒绝混合版本。
+行为 logprobs，屏蔽环境增量。
+
+同一消息环境只能选用一种历史处理方式。
+
+- 使用 `history_policy` 时，把工具观察和纠错提示标为 `user_query=False`，保留当前问题的历史边界。
+  RL 省略 `keep_last_n` 时可按最近一次真实提问划界。只有换题时才能触发策略改写。
+  若前缀改变，`HistoryRewriteProof` 必须匹配采样历史、新提示和策略。将新输入按观察重新渲染时，
+  还必须逐 token 复现原采样前缀。
+- 使用 `compaction` 时，按 token 预算从最旧的完整交互开始删除。`HistoryWindow` 固定交互区间，
+  `CompactionEvent` 记录替换范围与保留后缀。压缩后更换 `cache_salt` 隔离 KV。
+  压缩仅支持同步 GRPO，排除 R3、TIS 和 MTP。
+
+每次通过校验的 `FULL_RENDER` 都开启独立训练文档，同一回答各段共享优势。
+SQLite 轮次账本保留问题边界、待续轮的改写凭证和待纠错状态。
+`weight_version_spans` 追踪采样 token，默认拒绝混合版本。
 审计计数不开放异步中断轨迹的训练准入。
 
 ### 摘要、恢复与图文轨迹
 
 - Kimi-VL 将非空 `HistorySummaryBlock(style="system_prefix")` 放在首条 user 之前，作为独立的零损失 system 轮。SFT 与 RL 在归一化后共用 `require_normalized_history`，同时检查摘要块和样式能力，拒绝不匹配的组合。
 - `MessageEnvironmentConfig.compaction` 的 `policy=PolicyCompactionConfig(enabled=True)` 让当前策略把旧记忆与被替换交互合并为摘要（默认上限 128 token，并在请求层硬限制 `max_tokens`）。默认关闭；仅 `train_summary_tokens=True` 时，将采样摘要及其行为概率投影为独立辅助文档，沿用该 episode 的 GRPO 优势。`stop` 摘要屏蔽 EOS，`length` 截断摘要训练全部上限内内容 token；后续提示中的摘要始终零损失。版本或权重区间不符始终响亮失败；空摘要或超限摘要由 `on_invalid_summary` 控制（默认 `"drop_oldest"` 降级为裁剪最旧交互或沿用已有记忆且不训练新摘要，`"fail"` 直接报错）。
-- `turn_ledger` 指向本次运行共享的 SQLite 文件。恢复时 `TurnLedger` 核对检查点身份，复用已完成结果；续轮从已提交边界调用环境的 `resume_turn`，无法恢复则排除。中断的 `in_flight` 轮按基础设施错误排除，避免重复执行工具。
+- `turn_ledger` 指向本次运行共享的 SQLite 文件。账本无法保存专家路由，使用时请显式关闭 R3。恢复时 `TurnLedger` 核对检查点身份，复用已完成结果；续轮从已提交边界调用环境的 `resume_turn`，无法恢复则排除。中断的 `in_flight` 轮按基础设施错误排除，避免重复执行工具。
 - `TrajectoryTree` 在同一分支追加（`CLEAN`）、从父段分叉（`FORK`），或在显式 `max_realign_tokens` 预算内替换父段末次响应的后缀（`REALIGN`）。导出训练文档默认只监督一次共享前缀，独立采样得到的相同 token 仍分别计入。
 - 单轮 Kimi-VL 消息 GRPO 显式开启 `generator.image_inputs=True`（默认关闭；`max_turns=1`、`cp=1`、关闭专家回放）。RL 在文本编码前把 user 的 `ImageBlock` 转成带 SHA-256 的 RGB PNG 和网格占位符。vLLM 收到每图一个占位 token 和 `content_parts` 后展开；训练端 `KimiImageBatcher` 校验处理器网格与展开位置，视觉编码器和投影层冻结。该适配独立于 SFT encoder 的原生图像能力声明。
 
@@ -560,8 +573,7 @@ def tokenize_sample(
 - 不支持的 block 按能力规则警告并裁剪；
 - 裁剪后所有 assistant 内容为空时抛出 `EmptyAssistantError`；
 - 非法 tool ID 配对会失败；
-- 未显式启用 segment 对齐截断时，超长 segment 会失败；
-- 首个 segment 超过 `max_length` 时抛出 `TruncatedToEmptyError`。
+- 直接调用 `tokenize_sample` 时，若 `max_length` 落在片段内部，默认抛出 `ValueError`。在 SFT 模式下显式传入 `truncate_at_last_segment=True` 可仅保留完整片段，连首个片段都放不下时抛出 `TruncatedToEmptyError`。该参数供底层接口使用，配方的 `StreamConfig` 中请省略。
 
 不要通过在原生管线之外渲染字符串绕过这些检查。
 

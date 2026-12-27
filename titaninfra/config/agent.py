@@ -17,7 +17,9 @@ class BaseCompactionConfig(ConfigModel):
     trigger_tokens: int = Field(gt=0)
     max_compactions: int = Field(default=1, gt=0)
 
-    def check_budget(self, turns: int, context: int | None) -> None:
+    def check_budget(self, turns: int, context: int | None, *, has_history_policy: bool = False) -> None:
+        if has_history_policy:
+            raise ValueError("history_policy and compaction require separate history windows and cannot be combined")
         if context is None or self.trigger_tokens > context:
             raise ValueError(f"compaction.trigger_tokens={self.trigger_tokens} must fit max_context_tokens={context}")
         if self.max_compactions > turns - 2:

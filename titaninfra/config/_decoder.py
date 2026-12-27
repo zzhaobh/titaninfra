@@ -112,10 +112,12 @@ def grain_expert_layout(model: ModelConfig) -> ExpertLayout | None:
     return None
 
 
-def dist_muon_layout(model: ModelConfig) -> Literal["loop", "mla_kda"] | None:
+def dist_muon_layout(model: ModelConfig) -> Literal["loop", "mla_kda", "kimi_vl"] | None:
     """Identify the matrix adapter. The optimizer still verifies each logical matrix."""
     if getattr(model, "name", None) == "inkling2_loop/Mini":
         return "loop"
+    if getattr(model, "name", None) == "kimi_k2_7/Kimi-VL-A3B":
+        return "kimi_vl"
     if getattr(model, "family", None) == "kimi_k3":
         return "mla_kda"
     return None

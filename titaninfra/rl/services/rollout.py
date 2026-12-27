@@ -28,10 +28,9 @@ sibling order no matter the completion order. Every sibling:
 
 A keyword-only ``group_reward_fn`` adds post-group scoring: after every
 sibling resolved — on the serial and the parallel path alike — it is
-called once with the ordered siblings excluding length and repetition finishes, only
-when at least one sibling is scoreable (trainable status with at least one
-turn). Its ordered per-sibling outputs replace the rollout rewards in
-place (``None`` exactly where a sibling is not scoreable); scorer
+called once on the nonempty subset selected by ``is_group_candidate``.
+This excludes truncated trajectories and detector-owned repetitions.
+Outputs replace only the corresponding rewards in sibling order. Scorer
 exceptions propagate like rubric exceptions, and the pre-generation
 ``FIRST_PROMPT_TOO_LONG`` rejection never calls it.
 
@@ -100,7 +99,7 @@ from titaninfra.rl.environments.actor import VectorActorMessageEnv
 from titaninfra.rl.environments.function import run_function_rollout
 from titaninfra.rl.environments.message import run_message_rollout
 from titaninfra.rl.errors import RolloutPolicyError
-from titaninfra.rl.rubrics.composed import GroupRewardCallable, is_scoreable
+from titaninfra.rl.rubrics.composed import GroupRewardCallable, is_group_candidate, is_scoreable
 from titaninfra.rl.types import Completion, Rollout, RolloutGroup, RolloutStatus
 
 __all__ = ["RolloutService", "evaluation_request_id"]
@@ -163,8 +162,8 @@ class RolloutService:
     environment; environments without the hook are used exactly as before.
     Keyword-only ``group_reward_fn`` (default ``None``) is
     called at most once per group — after all siblings resolved, in sibling
-    order, and only when at least one sibling is scoreable — and its
-    ordered outputs replace the per-sibling rewards; the
+    order, and only for eligible group candidates. Its outputs replace
+    the rewards in those slots. The
     ``FIRST_PROMPT_TOO_LONG`` pre-generation rejection never calls it.
     When the generator exposes the sticky-lease seam, a group is rejected
     up front only while session leases no live sibling of this service
@@ -235,9 +234,8 @@ class RolloutService:
         whole group is rejected before generation: all siblings come back
         as ``RolloutStatus.FIRST_PROMPT_TOO_LONG`` with empty turns and no
         reward, and no request id is allocated. Once every sibling resolved,
-        a configured ``group_reward_fn`` is called exactly once with the
-        ordered rollouts — provided at least one sibling is scoreable — and
-        its ordered outputs replace the per-sibling rewards. If a sibling
+        a configured ``group_reward_fn`` receives the ordered group candidates
+        if any remain. Its outputs replace the rewards in those slots. If a sibling
         raises -- a rubric exception, a fail-loud policy-version mismatch --
         or the group is cancelled externally, every inflight sibling task is
         cancelled and awaited before the original exception propagates.
@@ -267,7 +265,12 @@ class RolloutService:
             )
         # Render once per group: all siblings share the same audited prompt.
         try:
-            rendered = self._renderer.render(sample.messages)
+            # Text siblings reuse these token IDs without re-rendering at env.init.
+            policy = self._config.history_policy if isinstance(self._config, MessageEnvironmentConfig) else None
+            if policy is None:
+                rendered = self._renderer.render(sample.messages)
+            else:
+                rendered = self._renderer.render(sample.messages, history_policy=policy)
         except (TypeError, ValueError) as exc:
             # Only replace plain input errors. Policy and renderer-specific
             # exceptions have their own semantics and constructor contracts.
@@ -385,10 +388,7 @@ class RolloutService:
         if self._group_reward_fn is not None and initial_states is None:
             # Preserve infrastructure slots but never rank partial responses
             # or replace a detector's fixed reward.
-            indices = [
-                i for i, rollout in enumerate(rollouts)
-                if not rollout.has_length_finish and rollout.status is not RolloutStatus.REPETITION
-            ]
+            indices = [i for i, rollout in enumerate(rollouts) if is_group_candidate(rollout)]
             candidates = tuple(rollouts[i] for i in indices)
             if any(is_scoreable(rollout) for rollout in candidates):
                 score_start = time.monotonic()
@@ -574,6 +574,7 @@ class RolloutService:
             policy_version=policy_version,
             config=MessageRolloutConfig(
                 message_mask=self._message_mask,
+                history_policy=config.history_policy,
                 repetition_detection=self._repetition_detection,
                 max_turns=config.max_turns,
                 require_session_score=config.require_session_score,

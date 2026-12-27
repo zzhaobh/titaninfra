@@ -117,9 +117,20 @@ class _GPUConfig(ConfigModel):
         le=16,
         exclude_if=lambda value: value == 4,
         description=(
-            "Concurrent SHA-256 shard readers for committed task-pair, draft or Mini DistMuon checkpoints. "
+            "Concurrent SHA-256 shard readers for committed task-pair, draft or DistMuon checkpoints. "
             "Integer 1–16, default 4, capped by the number of shards. More readers increase CPU and I/O "
             "pressure. This does not change DCP writers, file coverage or the commit barrier."
+        ),
+    )
+    checkpoint_prefetch_depth: int = Field(
+        default=0,
+        strict=True,
+        ge=0,
+        le=4,
+        exclude_if=lambda value: value == 0,
+        description=(
+            "Read up to this many 8 MiB blocks concurrently per DCP shard during integrity checks. "
+            "Zero keeps the sequential reader. The payload budget is 8 MiB times depth per active shard."
         ),
     )
     startup_timeout_seconds: float = Field(

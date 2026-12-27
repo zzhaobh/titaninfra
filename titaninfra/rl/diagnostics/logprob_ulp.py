@@ -333,12 +333,18 @@ def logprob_ulp_metrics(
         }
         reason = None if mean_finite and maximum_finite else "nonfinite_ratio"
 
-    p95, p99 = torch.quantile(abs_diff, abs_diff.new_tensor([0.95, 0.99])).tolist()
+    # Export one compact FP64 summary per rank. The tail mean needs the
+    # excess mass and its own denominator, even for uneven packed batches.
+    excess = (abs_diff - 0.1).clamp_min_(0)
+    mean_abs, max_abs, over, excess_sum, p95, p99 = torch.cat((
+        torch.stack((abs_diff.mean(), abs_diff.max(), (excess > 0).sum(), excess.sum())),
+        torch.quantile(abs_diff, abs_diff.new_tensor([0.95, 0.99])),
+    )).tolist()
     return {
         "count": count,
         "abs_diff": {
-            "mean": float(abs_diff.mean()), "max": float(abs_diff.max()),
-            "p95": p95, "p99": p99, "over_0_1_count": int((abs_diff > 0.1).sum()),
+            "mean": mean_abs, "max": max_abs, "p95": p95, "p99": p99,
+            "over_0_1_count": int(over), "over_0_1_excess_sum": excess_sum,
         },
         "ulp": {
             "mean": float(ulp_distance.mean()),

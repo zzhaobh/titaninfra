@@ -197,16 +197,16 @@ class TrainConfig(ConfigModel):
     local_batch_size: int = Field(
         ..., ge=1,
         description=(
-            "Required microbatch size per GPU, at least 1. In packed RL the local token capacity is "
-            "local_batch_size times seq_len before the per-document and context limits."
+            "Rows per microbatch on each data-parallel rank. In RL this sets physical packing capacity "
+            "of local_batch_size times seq_len tokens. The algorithm controls the prompt count."
         ),
     )
     global_batch_size: int = Field(
-        ..., strict=True, ge=-1,
+        default=-1, strict=True, ge=-1,
         description=(
-            "Global batch size in rows. Use a positive integer or -1 to derive it from the initial data "
-            "parallelism degree and local batch size. Grain multiplies the resolved size by seq_len for the "
-            "input token budget per step and reuses the saved budget on resume."
+            "In RL omit this field or use -1 to derive nominal rollout slots from num_prompts_per_step "
+            "times group_size. A positive value must match. Ordinary training uses a positive row count "
+            "or -1 for one accumulation group. Grain reuses its saved input token budget on resume."
         ),
     )
     seq_len: int = Field(
@@ -1015,6 +1015,14 @@ class _RolloutTrainConfig(TrainConfig):
     """Bind rollout input before validation, including on nested edits and restores."""
 
     receives_rollouts: ClassVar[bool] = True
+
+    def model_copy(self, *, update: Mapping[str, Any] | None = None, deep: bool = False) -> Self:
+        # A local edit revalidates explicit fields only. Keep the bound slot count
+        # until the owning RLConfig resolves it again against the algorithm.
+        result = super().model_copy(update=update, deep=deep)
+        if update and "global_batch_size" not in result.model_fields_set:
+            object.__setattr__(result, "global_batch_size", self.global_batch_size)
+        return result
 
 
 def resolve_prefetch_depth(train_config: "TrainConfig") -> int:

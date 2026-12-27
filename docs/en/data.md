@@ -249,6 +249,10 @@ Optional `name` and `tokenization={"name": "kimi_vl"}` labels do not bind a toke
 1. **Global plan:** Grain packs each stream independently and mixes whole rows into an ordered update plan. A row of `n` tokens contributes `n - 1` real inputs after shifting.
 2. **Runtime packing:** Workers reconstruct the assigned rows from source records with the same packing rules. Use `HARD_TRUNCATE` for continuous text and `FULL_SAMPLE` for whole conversations. Messages reject `HARD_TRUNCATE`.
 
+SFT checks each complete conversation after rendering and tokenization. Grain and `full_preload` accept up to `seq_len + 1` tokens with both `full_sample` and `no_pack`. The final token serves only as a prediction target. With `seq_len=4096`, 4,097 tokens fit. A longer conversation is dropped in full, even if the extra labels are masked.
+
+After shifting the labels, a conversation needs at least one supervised target. Masking earlier replies is fine when the final answer still contributes to loss. Check the `overlength` and `no_supervision` counts before choosing a fixed record quota. Remove `truncate_at_last_segment` from older recipes and start with a fresh data cursor when the admitted records change.
+
 ### Mixing and scheduling
 
 Use one mode across training streams. `proportion` weights packed rows and requires explicit `steps`; token shares can differ. For finite quotas use `choose` (record count) or `repeat` (pass multiplier) and omit `steps`. Grain derives updates from actual packing, the input budget and the end policy. By default `exact` requires whole rows to hit each target and `strict` rejects a short final batch.
@@ -294,8 +298,6 @@ Follow the [separate installation](../../README.md#elastic-grain). Point `local`
 [Thinking-2506](https://huggingface.co/moonshotai/Kimi-VL-A3B-Thinking-2506/tree/aa1730989e7558695b44ee493623e03bd325a994) Single-turn Grain messages use explicit `family="kimi_vl_thinking_2506"`, `full_sample` and `manual`. Supply optional assistant `thinking` then `text`. `thinking_scale` applies to reasoning including `◁think▷…◁/think▷`; answer and stop have weight 1. At zero scale the reasoning and markers stay in the input but are excluded from labels and the loss denominator. Omit `resolution_policy` for text.
 
 For the separate Thinking-2506 Grain data check, keep fractional weights out of `full_preload` training. In single-turn `manual` mode, multiply assistant message weight (default 1) by each explicit block weight. Reasoning including markers defaults to `thinking_scale`, text to 1. `<|im_end|>` inherits the message weight. Use weights in [0,1] and stable token boundaries between different weights. Zero weights, prompts and images are excluded from the denominator.
-
-For Kimi-VL text-only conversations in the lower-level Grain pipeline, `pack_strategy="full_sample"` with `truncate_at_last_segment=False` accepts up to `seq_len + 1` tokens per complete conversation. The last token serves only as a prediction target. With `seq_len=4096`, shifting 4097 tokens yields 4096 inputs.
 
 Use `blocks` in both `user` and `assistant` messages. Interleave user `text` blocks with binary `image` blocks (`{"type":"image","source":{"type":"bytes","data":...}}`) in Parquet/Lance; JSONL is text-only and cannot carry multimodal rows. Use one assistant `text` block, optionally preceded by one `thinking` block. Example low-level stream:
 

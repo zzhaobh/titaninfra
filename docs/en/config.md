@@ -11,6 +11,8 @@ Import all configuration types from `titaninfra.config`. Browse the
 | Public name | What it controls |
 |---|---|
 | [`ClusterConfig` and `preflight`](#plan-a-gpu-allocation-on-cpu) | Node count, GPUs per node and CPU checks for proposed allocations |
+| [`CompileCacheConfig`](#compilecacheconfig) | Local compiler caches and verified seeds for restarts |
+| [`KernelConfig` and `FusedSwiGLU`](#kernelconfig) | Optional activation replacement for dense Qwen3 training |
 | [`ModelConfig`](#modelconfig) | Model family and flavor, precision, attention, [MoE routing and loss](#moe-model-options), recomputation and parallelism |
 | [`StreamConfig`](#streamconfig) | Sources, tokenization, packing, history and stream mixing |
 | [`TrainConfig`](#trainconfig) | [Data loading](#choose-how-to-load-training-data), optimizer, learning rate, batch size, steps, [graph capture and preprocessing](#graph-capture-and-preprocessing), and validation |
@@ -18,12 +20,15 @@ Import all configuration types from `titaninfra.config`. Browse the
 | [`CosineSchedulerConfig`, `LinearSchedulerConfig`, `SqrtSchedulerConfig`, `ConstantSchedulerConfig`](#optimizer-and-lr-scheduling) | Warmup and decay curves in `train.scheduler` |
 | [`LoggingConfig`](training-settings.md) | Scalar reporting, probes, [profiling](#profilingconfig), RL records and checkpoint writes |
 | [`RLConfig`](rl-settings.md#1-recipe) | Tasks, sampling, algorithm, scheduling and policy publication |
+| [`StreamTrainingConfig`](rl-settings.md#streamtrainingconfig) | Timing and group counts for serial, early and adaptive gradient accumulation |
+| [`GPUSet`, `PlacementConfig`, `resolve_placement`](#check-rl-gpu-ownership) | Check which GPU slots each role owns on CPU |
 | [`ColocatedGPUConfig` or `DisjointGPUConfig`](rl-settings.md#5-placement) | Trainer assignments, generator replicas, per-GPU memory and sleep |
 | [`VectorEnvironmentConfig`](rl-settings.md#vectorenvironmentconfig) | Simulator factory, per-GPU session capacity and batch wait for synchronous GRPO |
 | [`RLGeneratorConfig`](rl-settings.md#rlgeneratorconfig) | Sampling server, context, prefix caching and deadlines |
 
-Run this on CPU to list all 104 public names in `titaninfra.config`. The example prints the
-signatures of `preflight` and [`inkling2_loop_settings`](training.md#inkling-2-mini).
+Run this on CPU to list all 114 public names in `titaninfra.config`. The example prints the
+signatures of `preflight`, `normalize_legacy_placement`, `resolve_placement` and
+[`inkling2_loop_settings`](training.md#inkling-2-mini).
 For each Pydantic field, it prints the
 type, required status or default, and constraint metadata.
 `PackStrategy` and `ScheduleMode` list their allowed values. The example
@@ -113,6 +118,277 @@ Use [validated copies and assignments](training-settings.md#edit-a-recipe) for e
 For old model and training sections, only the explicit [`from_manifest` readers](training-settings.md#read-an-old-manifest)
 accept the retired flags at `False` and the historical activation budget of `0.5`.
 
+## CompileCacheConfig
+
+Use this launch policy for the default runtimes of `Trainer` and `RLTrainer`.
+It leaves `TrainConfig`, `RLConfig`, checkpoint identity and the model's
+[compilation settings](#activation-and-compilation-regions) unchanged.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `mode` | `"auto"` | Choose `auto`, `cold`, `warm` or `off` for this job. |
+| `directory` | `None` | Trusted node-local cache root. Omit to let the deployment select it. |
+| `shared_directory` | `None` | Trusted read-only directory containing the seed manifest `manifest.json`. |
+| `seed_sha256` | `None` | SHA-256 of `manifest.json`, supplied through an independent trusted channel as 64 lowercase hexadecimal digits. |
+
+Use disjoint absolute paths without whitespace, symlinks or `..` components.
+Keep the local root private to the account running the job (mode `0700`).
+
+For a shared seed, `shared_directory` locates `manifest.json`. The manifest
+pins the absolute path of the source artifacts. Seal a stopped, trusted
+build at its final path and mount that path read-only on each consuming
+node. Moving the files and manifest together leaves the original path in
+the manifest. If that path is missing on a local miss, `auto` starts fresh
+and `warm` fails before launch.
+
+The runtime checks the installed TorchTitan version even when the recipe
+uses the default kernels. A seed with a different or missing `torchtitan`
+entry is incompatible. Rebuild it with the target stack for `warm` runs.
+
+The [Qwen3 chat GRPO](rl-settings.md#qwen3-chat-grpo) cache identity
+includes the tied weight export check. Requesting fused SwiGLU also
+selects a separate workspace for the trainer and generator pair.
+Changes confined to those Qwen3 checks and bindings leave the default
+Kimi RL cache identity unchanged. Changes to shared trainer or generator code still
+select a new workspace. If an upgrade changes the fingerprint, refresh
+any `warm` seed. Native compiler checks still determine which entries
+the job can use.
+
+On PyTorch 2.16.0, shared seeds can also carry the native CUDA
+FlexAttention algorithm selection table when both jobs already use
+`TORCH_COMPILE_ON_ONE_RANK=1`. The launcher leaves that setting unchanged.
+Sealing skips empty tables and tables containing other operators. A count
+under `by_cache.inductor_selector` in `cache_receipt.json` means the worker
+received a private copy. Check actual tuning calls to verify reuse.
+
+The launcher reads `TITANINFRA_COMPILE_CACHE` as JSON via
+`CompileCacheConfig.from_env()`. If unset, it preserves recognized external
+cache paths, such as `VLLM_CACHE_ROOT`, and otherwise defaults to `auto`.
+For reuse across jobs, choose persistent node-local storage with `directory`
+or `LOCAL_CACHE_ROOT`. With neither set, the launcher checks `/dev/shm`
+first. If it is unavailable, full or mounted `noexec`, it checks the
+system temporary directory and then `/tmp`. Check the selected path
+and available space before a large job. Temporary caches can disappear
+between jobs. Start concurrent jobs in separate processes.
+Keep writable compiler caches on local SSD or a sufficiently large
+local tmpfs. Shared storage works best for read-only seeds and job outputs.
+If `TITANINFRA_COMPILE_CACHE` is unset, a custom `TRITON_CACHE_DIR` outside
+the launcher default `$LOCAL_CACHE_ROOT/triton` bypasses managed caching.
+Changing `LOCAL_CACHE_ROOT` alone will leave that custom path in use.
+[vLLM 0.35](https://docs.vllm.ai/en/v0.35.0/design/torch_compile/)
+preserves an explicit Triton directory. For a cold comparison with
+externally managed paths, give each run a fresh `TRITON_CACHE_DIR`
+as well as fresh vLLM and Inductor directories. For managed launches,
+select `cold` below and leave earlier caches intact.
+If your launcher sets `PYTORCH_KERNEL_CACHE_PATH`, create the directory
+before starting workers and check that they can write to it. If PyTorch
+disables this cache, check that path separately from Inductor and Triton.
+
+- `auto` checks local artifacts first. Supply both seed fields to try a shared copy on a miss. A rejected seed leads to a fresh workspace.
+- `cold` starts in a fresh private directory and allows reuse within the job.
+- `warm` requires both seed fields. Launch fails if the manifest digest, workload compatibility or artifact checks fail. A verified private copy does not guarantee hits.
+- `off` isolates the job and disables persistent reuse where supported. Native tools may still write private temporary files.
+
+Omit both seed fields for `cold` and `off`. To try a cold run without
+changing the parent process, pass `env=job_env` to `subprocess.run` when
+starting the job. Set it before importing compiler backends in the child process.
+
+```python
+import os
+
+from titaninfra.config import CompileCacheConfig
+
+policy = CompileCacheConfig(mode="cold")
+job_env = {**os.environ, **policy.to_env()}
+assert CompileCacheConfig.from_env(job_env) == policy
+```
+
+**To measure restart cost**, run the same recipe twice in separate
+processes with `auto`. Wait for the first process to exit successfully
+before starting the second. Use the same private cache root and different
+output directories. Check the launch receipts for the actual source of
+each run. Two `local` results can occur after CPU preparation.
+
+**To compare two recipes** compatible with the same verified seed, use
+`warm` to give each arm a private copy. Match `train.seed`, data order and
+rollout seeds across arms. Check the actions and loss-token counts before
+comparing throughput. Equal seeds alone cannot guarantee equal work.
+
+**Before launch**, pass the original recipe and the intended policy to
+`plan.explain(model=model, train=train, compile_cache=policy).compilation.compile_cache`.
+For RL, use `rl=rl` in place of `model` and `train`. Omitting the policy here
+selects `auto` regardless of the environment. `eligible_regions` lists
+candidates for cross-run reuse. `pending_facts` identifies what workers
+must establish, including compatibility, accepted artifacts, hits, misses,
+recompilations and native builds.
+
+**For a short run**, check one region at a time. Import `CompileCostReceipt`
+and `RuntimeReceipt` from `titaninfra.planning.resolution`. Pass the
+measurement through `RuntimeReceipt(rank=rank, compile_cost=cost)` as
+`observed` to `plan.explain`. Construct `cost` with a `region` from the plan or one
+reported in `local_compile_regions` by the worker. Set `comparable=True`
+only for matched shapes, software, device layout, numerical settings and
+initial caches. Include preparation and drain in the exposed setup time.
+
+The report's `compilation.compile_cache.break_even` is true only when
+`expected_calls * measured_savings_per_call_s > exposed_setup_s`.
+A tie returns `False`. Missing or unmatched measurements return `None`.
+This evaluates compilation even in a cold run. It does not change any
+settings or confirm a cache hit.
+
+**For managed launches**, follow `receipt=` in the `Compiler cache` log entry. In
+`launch-*.json`, `environment` gives the effective backend paths for that
+rank or RL controller. Match `TITANINFRA_COMPILE_CACHE_LAUNCH_ID` to the
+worker records, since successive jobs can share a path.
+`effective_options` records the launcher's compiler settings, including
+`PYTHONHASHSEED` and `TORCHINDUCTOR_FX_GRAPH_CACHE`. An unset variable
+appears as `null`, distinct from `""` and `"0"`. Older receipts without
+this field cannot establish which settings workers inherited.
+`source` records `local`, `seed` or `fresh`, and
+`reason` explains any fallback. A launch with `source=local` reopened a
+compatible workspace. Check worker counters separately for actual hits.
+
+If `reason` contains `local ready marker truncated`, the private `ready`
+file was empty or contained only the start of a valid build name. In
+`auto`, the launcher leaves the old build intact, tries the configured
+seed and otherwise starts fresh. Only a successful launch can publish
+the replacement. No manual deletion is needed.
+
+For managed training ranks, RL controllers
+and trainer or generator actors, check `compile_cache.environment` in
+`run.json`. After the process finishes, `compile_cache.events` gives its
+FX and AOT deltas. A CPU rollout worker can omit this section. A missing
+count is unknown.
+
+In a complete Dynamo history window, `dynamo_guarded_compiles` counts
+successful forward compilations with guards. Its subset
+`dynamo_recompiles` can increase even on FX hits. Both stay unknown
+when the history is unavailable or too short to cover the observation.
+Under `inductor`, `select_algorithm_autotune` counts benchmark calls.
+On PyTorch 2.16, `async_compile_cache_miss` counts Triton requests,
+including ones that also increment `async_compile_cache_hit`.
+Verify native builds separately.
+
+The [multinode launcher](../../scripts/tools/launch_multinode.sh) defaults
+to `TORCHINDUCTOR_FX_GRAPH_CACHE=0`. Triton can still reuse compiled kernels.
+For an FX restart comparison, use separate directories with identical
+initial tuning data. Keep `TORCHINDUCTOR_BUNDLE_TRITON_INTO_FX_GRAPH_CACHE`
+the same in both arms and check the effective options on every worker.
+An FX hit can still lead to a different reduction kernel. Compare the
+selected kernels, gradients, loss and MoE routes before comparing job time.
+Measure a cold start, a fresh process resuming at the same sequence length
+and a new length separately. A shorter first step can leave total job time
+unchanged when new shapes still need tuning. Include checkpoint loading,
+saving and process shutdown in the comparison.
+
+TorchTitan can set `PYTHONHASHSEED` when it seeds a training rank. For a
+verified change, `compile_cache.environment` retains the starting value and
+`compile_cache.events.torchtitan_pythonhashseed` records the value available
+to new child processes. The running interpreter keeps its original hash
+behavior. Check each child's own receipt for its settings and cache hits.
+Any unexplained difference in managed paths, launch ID, mode or tracked
+options at exit invalidates the interval with `environment_changed`.
+
+For vLLM, look for
+`vllm_compiler_cache` in the generator's native logs. It reports worker
+totals at the first weight channel check before group initialization.
+Check its environment separately because vLLM can change compiler options
+before that check. For one worker per generator, `inductor_layout` can
+identify a model-specific `rank` or `aot` directory under `VLLM_CACHE_ROOT`.
+This records where the worker writes, independently of cache hit counts.
+Runs that skip this check or filter the log have no such evidence.
+
+For FlashInfer 0.7.8, `Preloaded 21/21` means the worker read 21 tuning
+records into memory. It logs `Config cache hit` with `source=managed cache`
+only once per operator and runner. One line confirms at least one hit.
+The hit rate by shape remains unknown. Compare the tuning interval inside
+engine initialization and count it only once in total job time.
+
+**Optional RL preparation.** Before allocation on the deployment host,
+call `prepare_rl_cache(rl)` from `titaninfra.compile_cache.launch` with
+the same recipe, policy, cache root and software environment as the
+controller. Match `LOCAL_CACHE_ROOT`, `PYTHONHASHSEED` and
+`TORCHINDUCTOR_FX_GRAPH_CACHE` explicitly when a shell launcher sets them.
+For example, `launch_multinode.sh` defaults the FX flag to `0`. An unset
+flag during preparation gives a different cache identity. A direct
+Python launch can also select a different subdirectory under `/dev/shm`.
+Only `auto` with `kimi_k2_7/Kimi-VL-A3B` supports this CPU
+build of selected utilities on the [qualified SM90a GPU](../../titaninfra/compile_cache/flashinfer.py)
+with matching `flashinfer-python` and `flashinfer-cubin` wheels. Use
+`0.7.8` for the [repository image](../../Dockerfile). Existing deployments
+on `0.7.6.post1` use a separate workspace. Both packages must match the
+version recorded for that workspace. The helper checks the requested
+libraries and their Ninja dependencies before skipping a local build. Use
+`prepare_rl_cache(rl, include_sampling=True)` only when the generator uses
+the FlashInfer sampler. If preparation is unavailable, the job can still
+compile on demand. Record preparation time separately from GPU time.
+
+The prebuild subprocess uses `umask 0077` and leaves the caller's file
+permissions unchanged. If a training run logs `Untrusted local cache entry`,
+check the owner and permissions of the reported path. A group-writable
+file or directory prevents reuse. Start the next run in a private directory
+with a restrictive file mask. Keep the integrity checks enabled.
+
+**If startup is still slow**, compare the loaded libraries and Ninja build
+logs with the preparation receipt. Then check the generator's FlashInfer
+autotune log and saved entries for each operator and token count.
+The CPU step builds utilities. GPU tuning can still retry the same shape
+on every layer if no candidate succeeds. Count engine initialization
+once in wall time, including any tuning it contains.
+
+## KernelConfig
+
+Omit `model.kernels` or pass `KernelConfig(overrides=())` to keep the
+model's components. The only field, `overrides`, takes a tuple of typed
+choices. For a dense Qwen3 CUDA run with `data_loading="full_preload"`,
+try a copy with fused SwiGLU. You can construct both copies on CPU.
+
+```python
+from titaninfra.config import FusedSwiGLU, KernelConfig, ModelConfig
+
+baseline = ModelConfig(
+    name="qwen3/0.6B",
+    dtype="bf16",
+    param_dtype="fp32",
+    ac_mode="none",
+    compile=False,
+    attn_backend="flex",
+    attn_mask_type="block_causal",
+)
+choice = KernelConfig(overrides=(FusedSwiGLU(),))
+candidate = baseline.model_copy(update={"kernels": choice})
+assert baseline.kernels.overrides == ()
+assert candidate.kernels == choice
+restored = candidate.model_copy(update={"kernels": KernelConfig()})
+assert restored.model_dump() == baseline.model_dump()
+```
+
+`FusedSwiGLU()` replaces the SwiGLU activation in eligible feed-forward
+layers. It leaves attention, parameter names and the recipe's compilation
+settings unchanged. Keep `model.cpu_offload=False`, `model.kernel_impls=[]`
+and `train.torchtitan_overrides` empty. Omit `fused_binary_activation`
+from `model.local_compile_regions` because the replacement bypasses that
+region. The same conflict applies to dense Qwen3, Qwen2.5 and Llama 3
+recipes that load `torchtitan_recipes.overrides.fused_swiglu.fused_swiglu`
+through `train.torchtitan_overrides`.
+
+Mini uses `SiTUGLU` with two soft caps, so this substitution would
+change the model's math. Grain and NPU reject this choice.
+
+For RL, only [Qwen3-0.6B chat GRPO](rl-settings.md#qwen3-chat-grpo)
+accepts this override. Set `model.kernels` once for both roles and omit
+`train.data_loading`. The example above uses FlexAttention for ordinary
+training. RL requires `attn_backend="varlen"`.
+
+For pretraining or SFT, build a new plan using
+`plan = preflight(model=candidate, train=train, cluster=cluster)`.
+Inspect `plan.explain(model=candidate, train=train).compilation.kernel_overrides`.
+Check `kernel_overrides` in each owning worker's `run.json` after construction.
+With `model.pp > 1`, a single rank's report stays `pending` even if it
+lists every layer. Check layer ownership across all stages on the current
+mesh. A bound component alone cannot establish numerical equivalence or
+faster training.
+
 ## Plan a GPU allocation on CPU
 
 Use `ClusterConfig` to describe an allocation before requesting GPUs.
@@ -139,6 +415,41 @@ the shard calculation also divides by `cp`. The recipe stays unchanged.
 | `nodes` | `1` | Node count to check when `node_counts` is omitted |
 | `gpus_per_node` | Required | Number of GPUs available to this job on each node |
 | `gpu_memory_gb` | `None` | Optional capacity per GPU in decimal GB (1 GB = 10⁹ bytes) |
+
+### Check RL GPU ownership
+
+Use `resolve_placement` to check a proposed layout on CPU. This example assigns
+two slots to the trainer and one to the generator. Slot 3 stays idle.
+
+```python
+from titaninfra.config import ClusterConfig, GPUSet, PlacementConfig, resolve_placement
+
+cluster = ClusterConfig(gpus_per_node=4)
+request = PlacementConfig(
+    trainer_only=GPUSet(nodes=(0,), gpus=(0, 1)),
+    generator_only=GPUSet(nodes=(0,), gpus=(2,)),
+)
+result = resolve_placement(request, cluster)
+assert result.resolved.trainer == ((0, 0), (0, 1))
+assert result.resolved.generator == ((0, 2),)
+assert result.resolved.idle == ((0, 3),)
+```
+
+A `GPUSet` lists zero-based `nodes` and local `gpus` in the order you want.
+Omit `gpus` to use every granted slot on each listed node. Assign each slot
+once in `PlacementConfig`. Put devices used by both roles in `shared` and
+reserve simulator devices in `environment_only`. Both trainer and generator
+must have at least one device.
+
+The returned `PlacementResolution` keeps the `requested` selectors and the
+`resolved` layout. In `ResolvedPlacement`, trainer order is `trainer_only`
+followed by `shared`. Generator order is `shared` followed by `generator_only`.
+The `idle` field lists unassigned slots as (node, local slot) pairs.
+
+For a runnable recipe, keep [`RLConfig.resources`](rl-settings.md#5-placement).
+If you also set `RLConfig.placement`, it must match
+`normalize_legacy_placement(resources)` for the current single-host launcher.
+Resolving a multi-node layout alone does not verify launch or recovery.
 
 ### Mini with two data replicas
 
@@ -299,6 +610,9 @@ cluster = ClusterConfig(gpus_per_node=3)
 report = preflight(cluster=cluster, rl=config)
 print(report.summary())
 candidate = report.require_valid()
+precision = report.explain(rl=config).rl_numerics
+print(precision.trainer_master_dtype.resolved, precision.trainer_compute_dtype.resolved)
+print(precision.settings.transfer_dtype, precision.generator_dtype.status)
 ```
 
 The two trainers determine the training mesh. The third GPU serves one
@@ -307,6 +621,28 @@ overlapping GPUs once. The RL controller currently runs on one host.
 For the [vector environment template](rl-settings.md#vectorenvironmentconfig),
 set `gpus_per_node=4` to include the dedicated environment GPU. Only the two
 trainer GPUs enter the mesh. A valid plan cannot verify the simulator or its memory use.
+
+**Check precision by role.** The master weights, forward pass, gradient
+reduction and weight export can use different dtypes. `precision.settings`
+also lists the base sampling settings. A transfer in BF16 leaves the
+generator's compute dtype `pending` when vLLM selects it at startup.
+
+After a run, match the worker records to the same recipe and attempt.
+Pass a `RuntimeReceipt` to `report.explain(rl=config, observed=receipt)`.
+Include `recipe_sha256` and the trainer `rank`. Copy `trainer_performance`
+from that rank's `run.json`. For a managed launch, copy the optional
+`numerics` object from `vllm_compiler_cache` into `generator_numerics`
+and supply the corresponding `generator_replica` index. Omit both
+generator fields if either is unavailable. Supplying just one fails validation.
+The report compares backend settings. A worker can still preserve selected
+parameters in FP32 or cast individual activations.
+
+With logging enabled, `trainer_numerics` in the trainer's `run.json`
+records local observations. `loss` uses the version before the update and
+requires the [logprob observer](rl.md#train-and-rollout-precision).
+`export` uses the published version and reports only the dtypes this rank
+owned during a completed weight traversal. Check receiver verification
+separately.
 
 <a id="choose-an-input-backend"></a>
 
@@ -443,12 +779,14 @@ Missing kernels stop initialization. Keep `dtype="bf16"` on Hopper GPUs.
 | `context_parallel_load_balancer` | `"ptrr"` | With `cp>1`, `ptrr` balances FlexAttention work, `headtail` pairs early and late positions, and `None` disables balancing. Keep this setting fixed for replay. |
 | `ac_offload_block_input` | `False` | Move saved block inputs to pinned host memory. Requires CUDA Grain training on Mini with `ac_mode="full"` and `compile=False`. |
 | `cpu_offload` | `False` | Move FSDP parameters, gradients and optimizer state to the host. CPU initialization requires `tp=cp=1` and seeds by pipeline stage and DP shard. |
+| [`kernels`](#kernelconfig) | `KernelConfig()` | Keep the original components or explicitly replace the supported activation. |
 | `kernel_impls` | `[]` | Keep the native operators by default. In ordinary CUDA training, list each replacement once, without surrounding spaces. DeepSeek V4 supports `hc_pre`, `hc_post` and `hc_head` on SM80+. The `kimi_vl` family supports `moonvit_patch_merge` on SM70+ and `moonvit_rope` with Helion on SM90+. |
 
 With `cpu_offload=True`, keep `ac_offload_block_input=False` and
-`adamw_moment_cpu_offload_fraction=0.0`. DistMuon also requires an uncapped
-communicator. Set `max_nccl_ctas_for_comms=0` on K3. Mini already defaults
-to zero. Budget host memory and transfer time for any offload.
+`adamw_moment_cpu_offload_fraction=0.0`. For K3 DistMuon, also set
+`max_nccl_ctas_for_comms=0`. [Mini DistMuon](#mini-distmuon) requires
+`cpu_offload=False` even with uncapped communication. Budget host memory
+and transfer time for any offload.
 
 Block input offload requires `torch_remat.current_saved_tensor_info`.
 Inputs without gradients and tensors that share storage with stage inputs
@@ -561,6 +899,15 @@ exception. On `inkling2_loop/Mini`, `compile=False` clears the optional list.
 FlexAttention and other helpers that always compile operate independently of
 both settings. Measure startup and steady-state time separately.
 
+Inspect `plan.explain(model=model, train=train).compilation` on CPU.
+When `local_compile_regions.resolved` is `None`, the worker's model factory
+chooses the defaults. An empty tuple means optional regions are disabled.
+Pass `tuple(model_spec.local_compile.regions)` from the built model as
+`RuntimeReceipt.local_compile_regions` to check an explicit selection.
+A mismatch raises an error. Where defaults are unknown, `observed` shows
+the worker list and the comparison remains `pending`. A bound region
+may run only on some layers or objectives.
+
 For Mini or `llama3`, explicit regions require `data_loading="full_preload"`.
 Mini Grain uses `ac_mode="full"` and `compile=False`. Leave all four options
 unset there. Each chosen name must still match the model after transforms.
@@ -662,8 +1009,8 @@ targets fixed. The Kimi tutorial trains full weights.
 
 | Field | Default | How to choose |
 |---|---|---|
-| `local_batch_size` | required | Rows per DP rank per microbatch. Lower for activation memory, then recalculate accumulation. |
-| `global_batch_size` | required | Positive row count per update, or `-1` for [one group](#parallelism-and-memory). Grain preserves the resolved token budget on resume. RL requires the explicit prompt count × group size. |
+| `local_batch_size` | required | Rows per DP rank per microbatch. In RL this sets packing capacity in tokens per rank when multiplied by `seq_len`. |
+| `global_batch_size` | `-1` | Ordinary training uses a positive row count or `-1` for [one group](#parallelism-and-memory). Grain restores the saved token budget. In RL omit this field to derive nominal slots from the [sampling settings](rl-settings.md#1-recipe). |
 | `seq_len` | required | Row width. Increasing it also increases the Grain budget and changes packing. The model factory checks the flavor's context limit. GPT-OSS accepts up to 131,072 tokens. Kimi K3 accepts 16,384 for `debugmodel` and 262,144 for `Kimi-K3`. |
 | `optimizer` | required | Choose an [optimizer](#optimizer-and-lr-scheduling) and supply its AdamW group settings. |
 | `scheduler` | required | Choose a [learning rate schedule](#optimizer-and-lr-scheduling) and specify warmup explicitly. |
@@ -924,6 +1271,9 @@ uses a shared rate and shows the matching mesh and checkpoint settings.
 
 ### Mini DistMuon
 
+Keep `model.cpu_offload=False` for both text SFT and GRPO. EP4 and EP8
+require the local matrix shards to stay on the GPU.
+
 Pass `DistMuonConfig(...)` as `train.optimizer`. As with `MuonAdamW`, explicitly supply
 all ten fields from `muon_lr` through `muon_gather_mode` above, even when
 using the displayed defaults. Mini DistMuon applies Newton–Schulz to each complete logical
@@ -933,7 +1283,10 @@ and `muon_include_router=False`. Keep `muon_momentum` below one. AdamW handles
 trainable routers. Set `freeze_params=["vision_encoder"]`. Omit
 `muon_qk_clip_tau` and `vision_training`.
 
-- **Text SFT** uses Grain. Set `chunked_loss=True`, `loss_num_chunks=8`,
+- **Text SFT** uses Grain. Set `model.freeze_expert_bias=True`. In `TrainConfig`,
+  set `grain_budget_policy="cumulative"`, `grain_end_policy="infinite"`,
+  `deterministic_training=True`, `shuffle=False` and `num_workers=0`.
+  Supply a `seed` and an explicit step count. Use `chunked_loss=True`, `loss_num_chunks=8`,
   `local_batch_size=1`, `global_batch_size=8` and `seq_len=512` or `1024`.
   Start with `ep_backend="standard"`. Changing the [expert backend](#moe-model-options)
   preserves the full-matrix requirement.
@@ -1045,7 +1398,10 @@ If omitted, `num_workers` follows the loading mode even after a recipe round tri
 An explicit zero keeps loading in the current process when switching back to Grain.
 Only Grain uses `grain_max_bytes`, `grain_max_pixels`, `grain_device_memory_budget`
 and `grain_checkpoint_hash_workers`. For RL checkpoints with a bound task pair,
-independent MTP or Mini DistMuon, set `resources.checkpoint_hash_workers`.
+independent MTP or DistMuon with `dist_muon_compile_ns` explicitly set,
+`resources.checkpoint_hash_workers` controls the number of shard readers and
+`resources.checkpoint_prefetch_depth` controls prefetch within each shard
+(default 0, range 0–4). See [RL checkpoint timing and memory](training-settings.md#diagnose-slow-rl-checkpoint-saves).
 
 Remove `persistent_workers`, `pin_memory`, `image_decode_workers`,
 `image_decode_prefetch`, `skip_corrupted_samples` and `max_consecutive_errors`
@@ -1057,7 +1413,7 @@ stream yields no usable rows. Use `TrainConfig.from_manifest` or
 | Field | Default | Meaning |
 |---|---|---|
 | `data_loading` | `"streaming"` | Ordinary training reads indexed data through Grain. Choose `"full_preload"` for Kimi-VL. Omit this field for RL. Resume with the same input path. |
-| `grain_budget_policy` | `"exact"` | `exact` targets each step. `cumulative` chooses the nearest whole-row prefix across steps for full-sample messages, with zero calibration steps and `strict` or `infinite`. |
+| `grain_budget_policy` | `"exact"` | `exact` targets each step. `cumulative` chooses the nearest whole-row prefix across steps for full-sample messages. Use `strict` or `infinite`. Each planner requires zero internal calibration steps. [Two-phase Qwen3 SFT](training.md#two-phase-grain-sft-cp1) runs its 100 calibration updates as a separate phase. |
 | `grain_end_policy` | `"strict"` | Require alignment, discard a short tail (`drop_last`), continue across passes (`infinite`) or cycle individual text streams (`cycle` requires explicit steps, exact hard truncation and no media or quotas). |
 | `grain_trim_alignment` | `None` | Mini SFT only. Drop shared right padding after rounding the longest DP row up to a multiple of this value. Use multiples of 128 dividing `seq_len` and divisible by `loss_num_chunks`. Requires local batch one, AdamW, chunked CE and block-causal Flex. Shapes may affect rounding. |
 | `grain_planner_window` | `16` | Grain only. Probe 1–1,024 source rows globally per planning round. A larger window can reduce coordination while reading more rows at once. Check the byte and pixel caps, especially with images. This leaves the token target and `prefetch_depth` unchanged. Omit it for `full_preload` and RL. |
@@ -1168,6 +1524,8 @@ rl_logging = LoggingConfig(
 - **Resource sampling** uses `logging.diagnostics.resources`. It defaults off. When enabled it runs every five seconds. Enable it before selecting `training_memory` or `vllm_scrape`. `RLConfig.resources` controls GPU placement separately.
 - **Grain block metrics** require at least one of loss or token counts. Check [block metrics](training.md#grain-block-metrics) for supported workloads.
 - **RL records** use `logging.rl`. Set `block_metrics` to a boolean. Options such as `record_rollouts`, `rollout_parquet`, `logprob_ulp` and `record_gae_evidence` may add synchronization and disk writes. See [RL diagnostics](rl.md#diagnostics-boundaries).
+- **Train and rollout agreement** can be observed with `train.logging.rl.logprob_ulp=True`. Compare [valid action tokens across ranks](rl.md#train-and-rollout-precision) at the same policy version. Leave `parity.mode="off"` for observation alone. The [pre-optimizer checks](rl.md#pre-optimizer-parity) are opt-in.
+- **DSpark request metrics** use `train.logging.rl.spec_decode_metrics` (default `False`). With logging enabled, select a [DSpark mode](rl-settings.md#choose-the-draft-used-for-generation) and enable JSONL or Parquet rollout export.
 - **Profiling** uses `logging.profiling`. Capture Kineto and Nsight Systems in separate ordinary training runs. Set `profile_freq` at least as high as the sum of warmup and active updates. Disabling `logging.enabled` also suppresses launcher requests for capture. Leave profiling off for production.
 
 | Field | Default | Meaning |
@@ -1199,7 +1557,7 @@ rl_logging = LoggingConfig(
 | `text_key` | `"text"` | Source text field for `text`. |
 | `messages_key` | `"messages"` | Source conversation field for `messages`. |
 | `family` | `None` | Use `kimi_vl` for Kimi messages. Grain resolves its encoder from the model. |
-| `image_budget` | `None` | Only Inkling messages with `resolution_policy`, `FULL_SAMPLE`, no segment truncation and no template alignment check. |
+| `image_budget` | `None` | Only Inkling messages with `resolution_policy` and `FULL_SAMPLE`. Keep `validate_template_alignment=False`. |
 | `resolution_policy` | `None` | Requires `FULL_SAMPLE`, selected automatically when packing is omitted. Store media in Parquet or Lance binary columns (`images` or `media.media_bytes`). JSONL is text-only. |
 | `add_bos_eos` | `True` | Text-only BOS/EOS insertion; do not explicitly set it to `True` for messages. |
 | `validate_template_alignment` | `False` | Compare early samples with HF tokenization as a diagnostic. |
@@ -1212,7 +1570,7 @@ Document boundaries come from `positions == 0`, not from BOS/EOS markers.
 
 | Field | Default | Meaning |
 |---|---|---|
-| `pack_strategy` | `HARD_TRUNCATE` | Text defaults to `HARD_TRUNCATE`. Messages default to `FULL_SAMPLE` and reject hard truncation. Other enum values are `SENTENCE_BOUNDARY` and `NO_PACK`. Check reader support. |
+| `pack_strategy` | `HARD_TRUNCATE` | Text defaults to `HARD_TRUNCATE`. Check reader support for `SENTENCE_BOUNDARY`. Messages allow only `FULL_SAMPLE` (default) or `NO_PACK`. Setting `resolution_policy` requires `FULL_SAMPLE`. |
 | `sentence_end_tokens` | `[]` | Only for text with `SENTENCE_BOUNDARY`. That mode requires one or more nonempty terminators. |
 | `proportion` | `None` | Packed-row weight in `[0, 1]`. Set `steps` explicitly. At least one weight must be positive when using this mode. |
 | `repeat` | `None` | Omit `steps`. Scale the admitted record count for `streaming` or packed-row budget for `full_preload`. |
@@ -1222,8 +1580,7 @@ Document boundaries come from `positions == 0`, not from BOS/EOS markers.
 | `sft_mask_mode` | `"auto"` | Binary assistant targets with explicit zero respected. `manual` preserves message weights. Use binary masks with `full_preload`. |
 | `thinking_scale` | `None` | Per-stream thinking loss scale in `[0, 1]`. Overrides the per-sample setting. |
 | `thinking_mode` | `None` | Stream-level `on`/`off` override for the reasoning branch. |
-| `max_turns` | `None` | Keep only the last N turns, preserving system and whole-message boundaries. |
-| `truncate_at_last_segment` | `False` | Allow segment-aligned truncation with a warning instead of fail-loud overflow. |
+| `max_turns` | `None` | Keep system messages and the last N user queries with all associated tool calls, observations and replies. `user_query=False` does not start a turn. |
 | `history_policy` | `None` | Use `keep_last_n` with per-type `keep` or `drop`, or set `insert_summary=True` for a supported encoder. |
 
 Use one mixing mode per run. Each stream can set at most one of `proportion`,

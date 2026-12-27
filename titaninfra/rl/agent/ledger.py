@@ -15,6 +15,7 @@ from titaninfra.data.schema import Block
 from titaninfra.data.sft.history import HistoryWindow
 from titaninfra.rl.agent.compaction import CompactionEvent
 from titaninfra.rl.agent.policy_compactor import PolicyCompactionReceipt
+from titaninfra.rl.agent.trajectory import HistoryRewriteProof
 from titaninfra.rl.agent.tree import Branch, TrajectoryTree
 from titaninfra.rl.types import Completion, Rollout, RolloutStatus, RubricOutput, TreeRollout, Turn
 
@@ -30,10 +31,22 @@ def _event(data):
     return CompactionEvent(policy_receipt=receipt, **fields)
 
 
+def _history_rewrite(data):
+    if not data:
+        return None
+    fields = dict(data)
+    fields['before_tokens'] = tuple(fields['before_tokens'])
+    fields['after_tokens'] = tuple(fields['after_tokens'])
+    fields['changed_span'] = tuple(tuple(span) for span in fields['changed_span'])
+    fields['policy_json'] = bytes(fields['policy_json'])
+    return HistoryRewriteProof(**fields)
+
+
 def _turn(blob):
     data = decode(blob)
     data['completion'] = Completion(**data['completion'])
     data['compaction_event'] = _event(data['compaction_event'])
+    data['history_rewrite'] = _history_rewrite(data.get('history_rewrite'))
     return Turn(**data)
 
 
@@ -174,6 +187,7 @@ class TurnLedger:
             data = decode(boundary) if boundary else None
             if data:
                 data['event'] = _event(data['event'])
+                data['history_rewrite'] = _history_rewrite(data.get('history_rewrite'))
                 data['history'] = msgspec.convert(data['history'], type=HistoryWindow | None)
                 for message in data['messages']:
                     if 'blocks' in message:

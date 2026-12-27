@@ -1338,8 +1338,13 @@ def test_unbounded_generation_keeps_control_requests_bounded(server, operation, 
     handler.delay_seconds = 0.25
     handler.canned_body = {"weight_version": "default", "status": "sleeping", "level": 1}
     if operation == "weight_info":
-        with pytest.raises(VLLMTransportError, match="timed out"):
+        # With equal deadlines either the socket or the whole request can expire first.
+        with pytest.raises((VLLMTransportError, TimeoutError)) as error:
             _run(VLLMWeightClient(config).current_version())
+        if isinstance(error.value, VLLMTransportError):
+            assert "timed out" in str(error.value)
+        else:
+            assert str(error.value) == "version read exceeded the 0.05s control budget"
     elif operation == "sleep":
         with pytest.raises(VLLMTransportError, match="timed out"):
             _run(VLLMSleepClient(config).sleep())
@@ -1357,6 +1362,26 @@ def test_unbounded_generation_keeps_control_requests_bounded(server, operation, 
         _run(asyncio.wait_for(cancel(), timeout=2))
         assert handler.last_request["path"] == "/inference/v1/abort_requests"
         assert "failed to abort cancelled vLLM request req-1" in caplog.text
+
+
+@pytest.mark.parametrize("socket_first", [True, False], ids=["socket", "control"])
+def test_weight_info_enforces_each_deadline_with_unbounded_generation(server, socket_first):
+    from titaninfra.rl.backends.vllm.http import UrllibTransport
+    from titaninfra.rl.backends.vllm.weights import VLLMWeightClient
+
+    url, handler = server
+    handler.delay_seconds = 0.25
+    handler.canned_body = {"weight_version": "default"}
+    config = _config(
+        base_url=url, request_timeout_seconds=None, weight_request_timeout_seconds=1 if socket_first else 0.05
+    )
+    client = VLLMWeightClient(config, UrllibTransport(url, 0.05 if socket_first else 1))
+    if socket_first:
+        with pytest.raises(VLLMTransportError, match="timed out"):
+            _run(client.current_version())
+    else:
+        with pytest.raises(TimeoutError, match=r"version read exceeded the 0[.]05s control budget"):
+            _run(client.current_version())
 
 
 @pytest.mark.parametrize("sink_fails", [False, True], ids=["emitted", "write_error"])

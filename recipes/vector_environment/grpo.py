@@ -59,7 +59,6 @@ train = TrainConfig(
     steps=2,
     seq_len=2048,
     local_batch_size=1,
-    global_batch_size=algorithm.num_prompts_per_step * algorithm.group_size,
     freeze_params=["vision_tower", "vision_encoder", "projector"],
     optimizer=AdamWConfig(lr=1e-6, beta1=0.9, beta2=0.95, eps=1e-8, weight_decay=0.1, state_dtype="fp32"),
     scheduler=CosineSchedulerConfig(warmup_steps=0, min_lr_ratio=0.1),
@@ -91,7 +90,7 @@ resources = DisjointGPUConfig(
     trainer_gpus=2,
     generator_gpus=1,
     environment_gpus=1,
-    max_concurrent_rollouts=train.global_batch_size,
+    max_concurrent_rollouts=algorithm.num_prompts_per_step * algorithm.group_size,
     startup_timeout_seconds=1800.0,
     sleep_preserve_parameter_names=DisjointGPUConfig.serving_preserve_parameter_globs("kimi_vl"),
 )

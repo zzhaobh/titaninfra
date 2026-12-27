@@ -8,18 +8,28 @@ Group rates are optimizer rates before any matrix-dependent Muon scaling.
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
+from .kernel_overrides import (
+    GeneratorKernelResolution,
+    KernelOverrideResolution,
+    resolve_generator_kernel_overrides,
+    resolve_kernel_overrides,
+)
+
 if TYPE_CHECKING:
-    from titaninfra.config import ModelConfig, TrainConfig
+    from titaninfra.config import CompileCacheConfig, ModelConfig, RLConfig, TrainConfig
+    from titaninfra.config._execution import Execution
+    from titaninfra.config._rl_numerics import ResolvedNumerics
 
     from .plan import Candidate
 
 type InputMode = Literal["streaming", "full_preload", "rollout"]
 type BatchUnit = Literal["input_tokens", "rows", "rollout_slots"]
 type GroupRole = Literal["standard", "value_head", "freeze", "vision_backbone", "vision_connector"]
-type Leaf = Literal["AdamW", "Muon", "DistMuon", "Inkling2DistMuon", "_ForeachInkling2DistMuon"]
+type Leaf = Literal["AdamW", "Muon", "DistMuon", "KimiVLDistMuon", "Inkling2DistMuon", "_ForeachInkling2DistMuon"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -47,12 +57,29 @@ class OptimizerGroupReceipt:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class CompileCostReceipt:
+    """Paired timings and planned call count for one region on this worker.
+
+    Set comparable only after checking the shape, stack, layout, numerical
+    policy and cache starting conditions. Include preparation and drain.
+    """
+
+    region: str
+    expected_calls: int | None = None
+    measured_savings_per_call_s: float | None = None
+    exposed_setup_s: float | None = None
+    comparable: bool = False
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class RuntimeReceipt:
     """Observed trainer rank. Omit unavailable fields instead of copying plan values.
 
     Use the bound loader's token_target, rows_per_step or rollout_slots.
     For a restored plan, optimizer groups refer to the first update after
     the committed step. update_step counts optimizer updates starting at one.
+    Copy kernel_overrides from the worker's run_output.state when available.
+    For RL include the matching recipe_sha256 alongside the trainer receipt.
     """
 
     rank: int
@@ -68,8 +95,20 @@ class RuntimeReceipt:
     token_target: int | None = None
     rows_per_step: int | None = None
     rollout_slots: int | None = None
+    effective_loss_tokens: int | None = None
     update_step: int | None = None
     optimizer_groups: tuple[OptimizerGroupReceipt, ...] = ()
+    local_compile_regions: tuple[str, ...] | None = None
+    kernel_overrides: Mapping[str, object] | None = None
+    compile_cost: CompileCostReceipt | None = None
+    # Match each observation to the run outside this offline inspector. A trainer
+    # rank and a generator replica have independent identities and allocations.
+    trainer_performance: Mapping[str, object] | None = None
+    generator_replica: int | None = None
+    generator_numerics: Mapping[str, object] | None = None
+    # Supply the expected version and replica alongside the generator_kernel_request event.
+    generator_policy_version: int | None = None
+    generator_kernel_overrides: Mapping[str, object] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,6 +138,117 @@ class GroupRate:
     role: GroupRole = "standard"
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RLBatchResolution:
+    """Nominal slots, physical capacity and optimizer boundary for a rollout workload.
+
+    In eligible_groups mode the controller can consume additional prompts until
+    the target is met. Only a runtime receipt can supply the masked token count.
+    """
+
+    prompt_groups: int
+    group_size: int
+    rollout_slots: int
+    max_candidate_groups: int | None
+    local_batch_size: int
+    tokens_per_microbatch_per_dp_rank: int
+    update_target: Literal["fixed_draw", "bounded_refill", "eligible_groups"]
+    optimizer_steps: int
+    effective_loss_tokens: int | None
+
+
+def compile_break_even(
+    *,
+    expected_calls: int | None = None,
+    measured_savings_per_call_s: float | None = None,
+    exposed_setup_s: float | None = None,
+    comparable: bool = False,
+) -> bool | None:
+    """Would the expected calls pay for optional compilation on one matched region?
+
+    Compare the same shapes, stack, layout and numerical policy. Count only
+    exposed setup time including staging and drain. A slower kernel has negative
+    savings. The caller supplies comparability explicitly, never from a cache hit.
+    """
+    if type(comparable) is not bool:
+        raise ValueError("comparable must be a boolean")
+    if expected_calls is not None and (type(expected_calls) is not int or expected_calls < 0):
+        raise ValueError("expected_calls must be a nonnegative integer")
+    for name, value in (
+        ("measured_savings_per_call_s", measured_savings_per_call_s),
+        ("exposed_setup_s", exposed_setup_s),
+    ):
+        if value is not None and type(value) is not int and (type(value) is not float or not math.isfinite(value)):
+            raise ValueError(f"{name} must be finite")
+    if exposed_setup_s is not None and exposed_setup_s < 0:
+        raise ValueError("exposed_setup_s must be nonnegative")
+    if not comparable or expected_calls is None or measured_savings_per_call_s is None or exposed_setup_s is None:
+        return None
+
+    from fractions import Fraction
+
+    # Preserve decimal ties such as three 0.1 s savings against a 0.3 s setup.
+    return expected_calls * Fraction(str(measured_savings_per_call_s)) > Fraction(str(exposed_setup_s))
+
+
+@dataclass(frozen=True, slots=True)
+class CompileCacheResolution:
+    """Static candidates for cross-run reuse. Binding, execution and hits need worker evidence.
+
+    Cold runs can still reuse work within the run. Neither cold nor off
+    imports a previous run. Use compile_break_even with paired measurements
+    for a region. Preflight alone cannot infer invocation counts or savings.
+    """
+
+    mode: Literal["auto", "cold", "warm", "off"]
+    eligible_regions: tuple[str, ...]
+    pending_facts: tuple[str, ...]
+    break_even: bool | None = None
+    measurement: CompileCostReceipt | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CompilationResolution:
+    """Inspect the admitted text layout and separate trainer and generator controls.
+
+    A model's default callbacks are known only after the worker builds its
+    transformed spec. A bound callback need not run for every layer or loss.
+    """
+
+    model_compile: bool
+    local_compile_regions: Resolution[tuple[str, ...]]
+    requested_attention_backend: str
+    flex_attention_autotune: bool | None
+    trainer_graph: Execution
+    generator_enforce_eager: bool | None
+    token_capacity: int
+    trim_alignment: int | None
+    loss_chunks: int
+    max_num_documents: int | None
+    compile_cache: CompileCacheResolution
+    kernel_overrides: tuple[KernelOverrideResolution, ...] = ()
+    generator_kernel_overrides: tuple[GeneratorKernelResolution, ...] = ()
+
+    @property
+    def aligned_widths(self) -> range:
+        """Candidate packed widths per DP rank before any CP/TP sharding."""
+        stride = self.trim_alignment or self.token_capacity
+        return range(stride, self.token_capacity + 1, stride)
+
+
+@dataclass(frozen=True, slots=True)
+class RLNumericsResolution:
+    """Launch settings and observed backend configuration, without inferring layer arithmetic."""
+
+    settings: ResolvedNumerics
+    trainer_compute_dtype: Resolution[str]
+    trainer_master_dtype: Resolution[str]
+    trainer_reduce_dtype: Resolution[str]
+    generator_replica: int | None
+    generator_dtype: Resolution[str]
+    generator_logprobs_mode: Resolution[str]
+
+
 @dataclass(frozen=True, slots=True)
 class PlanResolution:
     nodes: int
@@ -113,6 +263,9 @@ class PlanResolution:
     dp_shard: Resolution[int]
     ep: Resolution[int]
     learning_rates: tuple[GroupRate, ...]
+    compilation: CompilationResolution
+    rl_batch: RLBatchResolution | None = None
+    rl_numerics: RLNumericsResolution | None = None
 
 
 def _compare[T](name: str, requested: T | None, resolved: T | None, source: str, observed: T | None) -> Resolution[T]:
@@ -126,8 +279,105 @@ def _compare[T](name: str, requested: T | None, resolved: T | None, source: str,
     return Resolution(requested, resolved, source, observed)
 
 
+def _compilation(
+    model: ModelConfig,
+    train: TrainConfig,
+    rl: RLConfig | None,
+    execution: Execution,
+    capacity: int,
+    receipt: RuntimeReceipt,
+    compile_cache: CompileCacheConfig | None,
+) -> CompilationResolution:
+    from titaninfra.config import CompileCacheConfig
+    from titaninfra.config._regions import planned_compile_regions
+
+    observed = receipt.local_compile_regions
+    if observed is not None and (
+        not isinstance(observed, tuple)
+        or any(not isinstance(name, str) or not name.strip() for name in observed)
+        or len(set(observed)) != len(observed)
+        or not {"flex_attention_autotune", "dist_muon_compile_ns"}.isdisjoint(observed)
+    ):
+        raise ValueError(
+            "local_compile_regions requires distinct model region names, excluding tuning and optimizer controls."
+        )
+    requested = model.local_compile_regions
+    expected = planned_compile_regions(model)
+    source = "model.local_compile_regions"
+    if requested is None:
+        source = (
+            "model defaults from the transformed worker spec" if expected is None
+            else "model adapter with model.compile=False"
+        )
+    if compile_cache is not None and not isinstance(compile_cache, CompileCacheConfig):
+        raise TypeError("compile_cache requires a CompileCacheConfig")
+    mode = (compile_cache if compile_cache is not None else CompileCacheConfig()).mode
+    tune = (
+        rl.flex_attention_autotune
+        if rl is not None and model.attn_backend == "flex" and not rl.deterministic_training
+        else None
+    )
+    local_regions = _compare("local_compile_regions", requested, expected, source, observed)
+    # A transformed factory can supply the names missing at preflight.
+    # Its callback list alone does not prove that any region ran.
+    regions = list(expected if expected is not None else observed or ())
+    if tune:
+        regions.append("flex_attention_autotune")
+    if train.optimizer.name == "DistMuon" and train.optimizer.dist_muon_compile_ns:
+        regions.append("dist_muon_compile_ns")
+    cost = receipt.compile_cost
+    worthwhile = None
+    if cost is not None:
+        if not isinstance(cost, CompileCostReceipt):
+            raise TypeError("compile_cost requires a CompileCostReceipt")
+        if not isinstance(cost.region, str) or cost.region not in regions:
+            raise ValueError("compile_cost.region must match a planned or observed compilation region")
+        worthwhile = compile_break_even(
+            expected_calls=cost.expected_calls,
+            measured_savings_per_call_s=cost.measured_savings_per_call_s,
+            exposed_setup_s=cost.exposed_setup_s,
+            comparable=cost.comparable,
+        )
+    pending: tuple[str, ...] = (
+        "worker_compatibility", "accepted_artifacts", "hits", "misses", "recompiles", "native_builds",
+    )
+    if expected is None:
+        pending = ("local_compile_regions", *pending)
+    overrides = resolve_kernel_overrides(model, rank=receipt.rank, receipt=receipt.kernel_overrides)
+    if rl is not None and receipt.kernel_overrides is not None:
+        if receipt.recipe_sha256 is None:
+            raise ValueError("RL kernel_overrides requires the matching preflight recipe_sha256")
+        # Monarch gives all trainer ranks the same ordered single-host CUDA mask.
+        expected_device = f"cuda:{receipt.rank}"
+        (binding,) = overrides
+        if not binding.observed or binding.observed[0].device != expected_device:
+            raise ValueError(f"Expected RL trainer kernel bindings on {expected_device}")
+    return CompilationResolution(
+        compile_cache=CompileCacheResolution(
+            mode=mode,
+            eligible_regions=tuple(regions) if mode in ("auto", "warm") else (),
+            pending_facts=pending,
+            break_even=worthwhile,
+            measurement=cost,
+        ),
+        kernel_overrides=overrides,
+        generator_kernel_overrides=resolve_generator_kernel_overrides(rl, receipt),
+        model_compile=model.compile,
+        local_compile_regions=local_regions,
+        requested_attention_backend=model.attn_backend,
+        flex_attention_autotune=tune,
+        trainer_graph=execution,
+        generator_enforce_eager=rl.generator.enforce_eager if rl is not None else None,
+        token_capacity=capacity,
+        trim_alignment=rl.packed_trim_alignment if rl is not None else train.grain_trim_alignment,
+        loss_chunks=rl.algorithm.num_loss_chunks if rl is not None else train.loss_num_chunks,
+        max_num_documents=rl.max_num_documents if rl is not None else None,
+    )
+
+
 def _rates(
-    train: TrainConfig, groups: tuple[OptimizerGroupReceipt, ...], *, value_head_multiplier: float | None
+    train: TrainConfig, groups: tuple[OptimizerGroupReceipt, ...], *, value_head_multiplier: float | None,
+    model: ModelConfig | None = None,
 ) -> tuple[GroupRate, ...]:
     """Expose rate rules without guessing parameter ownership from optimizer order."""
     optimizer = train.optimizer
@@ -135,7 +385,9 @@ def _rates(
     if optimizer.name == "MuonAdamW":
         bases.append(("Muon", optimizer.muon_lr, "train.optimizer.muon_lr"))
     elif optimizer.name == "DistMuon":
-        leaf: Leaf = "DistMuon" if optimizer.dist_muon_compile_ns is None else "Inkling2DistMuon"
+        leaf: Leaf = "DistMuon"
+        if optimizer.dist_muon_compile_ns is not None:
+            leaf = "KimiVLDistMuon" if getattr(model, "name", None) == "kimi_k2_7/Kimi-VL-A3B" else "Inkling2DistMuon"
         bases.append((leaf, optimizer.muon_lr, "train.optimizer.muon_lr"))
 
     seen = set()
@@ -214,6 +466,54 @@ def _rates(
     return tuple(rates)
 
 
+def _rl_numerics(
+    rl: RLConfig | None, settings: ResolvedNumerics | None, actual: RuntimeReceipt,
+) -> RLNumericsResolution | None:
+    trainer, replica, generator = actual.trainer_performance, actual.generator_replica, actual.generator_numerics
+    supplied = trainer is not None or replica is not None or generator is not None
+    if rl is None:
+        if supplied or settings is not None:
+            raise ValueError("RL numerical evidence requires an RL plan")
+        return None
+    if settings is None or (supplied and actual.recipe_sha256 is None):
+        raise ValueError("RL numerical evidence requires the matching preflight recipe_sha256")
+    observed = {}
+    if trainer is not None:
+        from titaninfra.monitoring.experiment import validate_trainer_performance
+
+        observed = validate_trainer_performance(rl, trainer)["resolved"]
+    dtype = mode = None
+    if generator is not None or (replica is not None and actual.generator_kernel_overrides is None):
+        if (
+            type(replica) is not int or not 0 <= replica < rl.resources.generator_gpus
+            or not isinstance(generator, Mapping)
+            or set(generator) != {"dtype", "logprobs_mode"}
+            or type(generator["dtype"]) is not str or generator["dtype"] not in ("bfloat16", "float16", "float32")
+            or type(generator["logprobs_mode"]) is not str
+        ):
+            raise ValueError("Expected one RL generator replica and its numerical settings")
+        dtype, mode = generator["dtype"], generator["logprobs_mode"]
+    model = rl.model
+    return RLNumericsResolution(
+        settings=settings,
+        trainer_compute_dtype=_compare(
+            "compute_dtype", model.dtype, settings.compute_dtype, "model.dtype", observed.get("compute_dtype")
+        ),
+        trainer_master_dtype=_compare(
+            "master_dtype", model.param_dtype, settings.master_dtype, "model.param_dtype", observed.get("master_dtype")
+        ),
+        trainer_reduce_dtype=_compare(
+            "reduce_dtype", model.reduce_dtype, settings.reduction_dtype,
+            "model.reduce_dtype", observed.get("reduce_dtype"),
+        ),
+        generator_replica=replica,
+        generator_dtype=_compare("generator_dtype", None, settings.generator_dtype, "vLLM launch", dtype),
+        generator_logprobs_mode=_compare(
+            "logprobs_mode", rl.rollout.logprobs_mode, settings.logprobs_mode, "rollout.logprobs_mode", mode
+        ),
+    )
+
+
 def explain_candidate(
     candidate: Candidate,
     model: ModelConfig,
@@ -221,11 +521,14 @@ def explain_candidate(
     fingerprint: str,
     observed: RuntimeReceipt | None,
     *,
+    rl: RLConfig | None = None,
     value_head_multiplier: float | None = None,
+    compile_cache: CompileCacheConfig | None = None,
+    rl_numerics: ResolvedNumerics | None = None,
 ) -> PlanResolution:
     """Use the already selected grid and budget. Never re-plan on a worker's current allocation."""
     mesh, inputs = candidate.mesh, candidate.inputs
-    if mesh is None or inputs is None:
+    if mesh is None or inputs is None or candidate.execution is None:
         raise ValueError("A complete preflight candidate is required.")
     if observed is not None and not isinstance(observed, RuntimeReceipt):
         raise TypeError("observed requires a RuntimeReceipt")
@@ -248,6 +551,11 @@ def explain_candidate(
 
     mode: InputMode
     unit: BatchUnit
+    rl_batch = None
+    requested: int | None = train.global_batch_size
+    tokens = actual.effective_loss_tokens
+    if tokens is not None and (inputs.kind != "rl" or type(tokens) is not int or tokens < 0):
+        raise ValueError("effective_loss_tokens requires a nonnegative integer from an RL batch.")
     if inputs.kind == "grain":
         mode, unit, target, measured = "streaming", "input_tokens", inputs.token_target, actual.token_target
         if inputs.target_source == "saved":
@@ -268,8 +576,32 @@ def explain_candidate(
             else "train.global_batch_size"
         )
     else:
+        from titaninfra.config import AsyncConfig
+
+        from .inputs import RLInputPlan
+
+        if rl is None or not isinstance(inputs, RLInputPlan) or inputs.rollout_slots is None:
+            raise ValueError("RL inspection requires the admitted rollout plan and recipe.")
         mode, unit, target, measured = "rollout", "rollout_slots", inputs.rollout_slots, actual.rollout_slots
         reason = "rl.algorithm.num_prompts_per_step * rl.algorithm.group_size"
+        if "global_batch_size" not in train.model_fields_set:
+            requested = None
+        group_mode = isinstance(rl.schedule, AsyncConfig) and rl.schedule.group_mode
+        prompts = rl.algorithm.num_prompts_per_step
+        rl_batch = RLBatchResolution(
+            prompt_groups=prompts,
+            group_size=rl.algorithm.group_size,
+            rollout_slots=inputs.rollout_slots,
+            max_candidate_groups=None if group_mode else inputs.max_candidate_groups,
+            local_batch_size=train.local_batch_size,
+            tokens_per_microbatch_per_dp_rank=inputs.tokens_per_microbatch_per_dp_rank,
+            update_target=(
+                "eligible_groups" if group_mode else "bounded_refill" if inputs.max_candidate_groups > prompts
+                else "fixed_draw"
+            ),
+            optimizer_steps=train.steps,
+            effective_loss_tokens=tokens,
+        )
     counts = (actual.token_target, actual.rows_per_step, actual.rollout_slots)
     if sum(x is not None for x in counts) != int(measured is not None):
         raise ValueError(f"Expected a batch receipt measured in {unit}.")
@@ -290,7 +622,9 @@ def explain_candidate(
         nodes=candidate.nodes,
         rank=observed.rank if observed else None,
         update_step=actual.update_step,
-        global_batch_size=_compare("global_batch_size", train.global_batch_size, target, reason, measured),
+        global_batch_size=_compare("global_batch_size", requested, target, reason, measured),
+        rl_batch=rl_batch,
+        rl_numerics=_rl_numerics(rl, rl_numerics, actual),
         batch_unit=unit,
         data_loading=_compare(
             "data_loading", train.data_loading if explicit_mode else None, mode, mode_source, actual.data_loading
@@ -308,5 +642,9 @@ def explain_candidate(
         ),
         dp_shard=_compare("dp_shard", model.dp_shard, mesh.dp_shard, shard_source, actual.dp_shard),
         ep=_compare("ep", model.ep, mesh.ep, "model.ep", actual.ep),
-        learning_rates=_rates(train, actual.optimizer_groups, value_head_multiplier=value_head_multiplier),
+        compilation=_compilation(
+            model, train, rl, candidate.execution,
+            inputs.tokens_per_microbatch_per_dp_rank, actual, compile_cache,
+        ),
+        learning_rates=_rates(train, actual.optimizer_groups, value_head_multiplier=value_head_multiplier, model=model),
     )

@@ -3,6 +3,7 @@
 import logging
 import sys
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import asdict, dataclass
 from time import perf_counter
 
@@ -80,7 +81,6 @@ class GrainStepPipeline:
         self._closed = False
         self._committed = loader.state_dict()["data_plan"]
         self._index = loader.index
-        self._batches = iter(loader)
         self.peak_entries = self.peak_bytes = 0
         self.ready_wait_seconds = 0.0
         self.producer_gate_count = self.producer_gate_wait_count = 0
@@ -117,7 +117,10 @@ class GrainStepPipeline:
         update = loader.prepare_step(reserve_batch=lambda gas: self._reserve(gas, background=background))
         if update is None:
             raise ValueError("input ended before the scheduled horizon")
-        full = tuple(next(self._batches) for _ in range(update.gas))
+        # A suspended draw retains its final full-width wave. Keep the
+        # iterator local so the consumer can release the whole update at commit.
+        with closing(iter(loader)) as batches:
+            full = tuple(next(batches) for _ in range(update.gas))
         trimmed, trimmed_seals = [], []
 
         def trim():
@@ -218,7 +221,6 @@ class GrainStepPipeline:
             raise
         self._committed = self._loader.state_dict()["data_plan"]
         self._index = self._loader.index
-        self._batches = iter(self._loader)
 
     def _shutdown(self):
         self._closed = True
@@ -233,8 +235,7 @@ class GrainStepPipeline:
             cleanup.append(self._pool.shutdown)
         if self._future is not None:
             cleanup.append(self._future.result)
-        # A suspended draw keeps the final full-width wave alive.
-        cleanup.extend((self._batches.close, self._loader.close))
+        cleanup.append(self._loader.close)
         self._active = self._future = None
         for release in cleanup:
             try:

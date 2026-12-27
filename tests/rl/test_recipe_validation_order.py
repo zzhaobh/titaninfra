@@ -5,7 +5,57 @@ from pydantic import ValidationError
 
 from examples.rl.inkling2_mini_grpo import build_config
 from tests.rl.public_config_fixtures import _algorithm, _generator, _make_config, _rollout
-from titaninfra.config import AsyncConfig, ColocatedGPUConfig, ExpertReplayConfig, RLConfig
+from titaninfra.config import AsyncConfig, ColocatedGPUConfig, ExpertReplayConfig, RLConfig, TrainConfig
+
+
+@pytest.mark.parametrize("typed", [False, True])
+@pytest.mark.parametrize("automatic", [None, -1])
+def test_rl_batch_tracks_algorithm_across_edits_without_mutating_input(typed, automatic):
+    data = _make_config().model_dump()
+    train = data["train"]
+    train.pop("global_batch_size")
+    if automatic is not None:
+        train["global_batch_size"] = automatic
+    if typed:
+        data["train"] = TrainConfig.model_validate(train)
+    recipe = RLConfig.model_validate(data)
+    assert recipe.train.global_batch_size == 4
+    assert "global_batch_size" not in recipe.train.model_fields_set
+    if typed:
+        assert data["train"].global_batch_size == -1
+    else:
+        assert train.get("global_batch_size") == automatic
+    edited = recipe.model_copy(update={"algorithm": {"group_size": 4}, "train": {"local_batch_size": 3}})
+    assert edited.train.global_batch_size == 8
+    assert recipe.train.global_batch_size == 4
+    assert RLConfig.model_validate_json(edited.model_dump_json()) == edited
+    edited.train.local_batch_size = 2
+    assert edited.train.global_batch_size == 8
+    assert "global_batch_size" not in edited.train.model_dump(exclude_unset=True)
+
+
+def test_explicit_rl_batch_is_a_checked_constraint_and_can_be_reset():
+    legacy = _make_config()
+    assert legacy.train.global_batch_size == 4
+    with pytest.raises(ValidationError, match=r"train.global_batch_size must equal .*8.*got 4.*omit"):
+        legacy.model_copy(update={"algorithm": {"group_size": 4}})
+    assert legacy.train.global_batch_size == 4
+    reset = legacy.model_copy(update={"train": {"global_batch_size": -1}, "algorithm": {"group_size": 4}})
+    assert reset.train.global_batch_size == 8
+    assert reset.model_copy(update={"algorithm": {"group_size": 2}}).train.global_batch_size == 4
+
+
+def test_rollout_preset_keeps_auto_batch_editable_unless_explicitly_resized():
+    from titaninfra.rl.rollout_presets import apply_rollout_variant, get_rollout_variant
+
+    recipe = _make_config(algorithm=_algorithm(expert_replay=ExpertReplayConfig(enabled=False)))
+    recipe = recipe.model_copy(update={"train": {"global_batch_size": -1}, "algorithm": {"num_prompts_per_step": 4}})
+    variant = get_rollout_variant("baseline")
+    tuned = apply_rollout_variant(recipe, variant)
+    assert tuned.train.global_batch_size == 8
+    assert tuned.model_copy(update={"algorithm": {"group_size": 4}}).train.global_batch_size == 16
+    resized = apply_rollout_variant(recipe, variant, align_prompt_batch=True)
+    assert resized.train.global_batch_size == 4
 
 
 def _first_error(data, prefix):

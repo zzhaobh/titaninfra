@@ -123,7 +123,7 @@ Scope limits (deliberate):
   ``Trainer.train``/dataloader. These
   CPU fakes prove orchestration and version discipline, never real Kimi
   weights — that evidence is reserved for the skipped remote case at the
-  bottom (GPU dev node, 2 trainer ranks EP=2+FSDP, native vLLM 0.33.1).
+  bottom (GPU dev node, 2 trainer ranks EP=2+FSDP, native vLLM 0.35.0).
 
 Naming facts pinned for the implementer:
 
@@ -1548,6 +1548,102 @@ def test_initialize_fails_when_vision_scope_covers_nothing(monkeypatch, tmp_path
         _run(fakes.service.initialize())
 
 
+@pytest.mark.parametrize(
+    ("fused", "damage"),
+    [
+        (False, None),
+        (True, None),
+        (False, "untied"),
+        (True, "untied"),
+        (False, "load"),
+        (True, "binding"),
+        (False, "sparse"),
+    ],
+)
+def test_private_qwen3_trainer_checks_single_file_before_its_first_publication(monkeypatch, tmp_path, damage, fused):
+    from unittest.mock import Mock
+
+    from titaninfra.config import FusedSwiGLU, KernelConfig
+    from titaninfra.rl.backends import qwen3_weights
+    from titaninfra.rl.services import kernel_binding
+    from titaninfra.rl.weights.hf_source import ExportScope
+
+    config = _config(
+        model=_model(name="qwen3/0.6B", dp_shard=1, param_dtype="fp32"),
+        weights=VLLMWeightConfig(backend="sparse_nccl" if damage == "sparse" else "nccl"),
+        train=_train(freeze_params=()),
+        resources=DisjointGPUConfig(trainer_gpus=1, generator_gpus=1, rollout_workers=1, max_concurrent_rollouts=8),
+    )
+    fakes = _make_service(
+        monkeypatch, tmp_path, config=config, named_parameters={"layers.0.attention.wq.weight": True}
+    )
+    verify = Mock(return_value=None if damage == "binding" else {"rank": 0})
+    # The synthetic checkpoint isolates the publication inventory from chat admission.
+    monkeypatch.setattr("titaninfra.rl.numerics.verify_qwen3_worker", lambda *_: None)
+    monkeypatch.setattr(kernel_binding, "verify_trainer_kernels", verify)
+    monkeypatch.setattr(fakes.engine, "load_checkpoint", Mock(return_value=damage != "load"))
+    if fused:
+        # Exercise the private publication path inside the independent public gate.
+        config.model.kernels = KernelConfig(overrides=(FusedSwiGLU(),))
+        monkeypatch.setattr(_service_module(), "validate_rl_kernel_overrides", lambda *_: None)
+    scope = ExportScope(trainable_prefixes=("model.",), frozen_prefixes=(), revision=str(tmp_path / "hf-ckpt"))
+    keys = ("model.embed_tokens.weight",)
+    inventory = Mock(return_value=(scope, keys))
+    if damage == "untied":
+        inventory.side_effect = ValueError("untied checkpoint")
+    monkeypatch.setattr(qwen3_weights, "qwen3_export_scope", inventory)
+    (tmp_path / "hf-ckpt" / "model.safetensors.index.json").unlink()
+    if damage in {"load", "binding", "sparse"}:
+        reason = {"load": "loaded checkpoint", "binding": "kernel receipt", "sparse": "dense NCCL"}[damage]
+        with pytest.raises(TrainerStateError, match=reason):
+            _run(fakes.service.initialize())
+        inventory.assert_not_called()
+        assert not fakes.transfer_factory_calls
+        return
+    if damage == "untied":
+        with pytest.raises(ValueError, match="untied checkpoint"):
+            _run(fakes.service.initialize())
+        assert not fakes.transfer_factory_calls
+    else:
+        from titaninfra.rl.weights.hf_source import KimiHFWeightSource
+
+        # Exercise the real export source over a tiny tied state and a test adapter.
+        weight = torch.ones(3, 2)
+        part = fakes.engine.model_parts[0]
+        part._tensors = {"tok_embeddings.weight": weight, "lm_head.weight": weight}
+
+        def to_hf(state, **kwargs):
+            return {keys[0]: state["tok_embeddings.weight"]} if "tok_embeddings.weight" in state else {}
+
+        fakes.engine.state_dict_adapter = SimpleNamespace(to_hf=to_hf)
+        monkeypatch.setattr(_service_module(), "KimiHFWeightSource", KimiHFWeightSource)
+        sent = []
+        original = KimiHFWeightSource.iter_full
+
+        def record(source):
+            for name, value in original(source):
+                sent.append((name, value.clone()))
+                yield name, value
+
+        monkeypatch.setattr(KimiHFWeightSource, "iter_full", record)
+        _initialize(fakes)
+        _run(fakes.service.publish_weights(0))
+        source = fakes.transfer_factory_calls[0]["source"]
+        assert source.scope == scope
+        assert source.completeness().exported == keys
+        assert not source.completeness().frozen
+        assert source.metadata[0].dtype == torch.bfloat16
+        version = _run(fakes.service.train(_admitted_groups(fakes), expected_version=0))
+        weight.fill_(2)
+        _run(fakes.service.publish_weights(version))
+        assert len(fakes.transfer_factory_calls) == 1
+        assert [name for name, _ in sent] == list(keys) * 2
+        for expected, (_, value) in enumerate(sent, start=1):
+            torch.testing.assert_close(value, torch.full_like(weight, expected, dtype=torch.bfloat16))
+    assert verify.call_count == (2 if fused else 0)
+    inventory.assert_called_once_with(config.model, fakes.engine.model_parts, str(tmp_path / "hf-ckpt"))
+
+
 def test_initialize_twice_and_use_before_initialize_are_errors(monkeypatch, tmp_path):
     fakes = _make_service(monkeypatch, tmp_path)
     with pytest.raises(TrainerStateError):
@@ -2534,6 +2630,11 @@ def test_publish_nccl_fanout_transaction(monkeypatch, tmp_path, fail_update):
     fakes = _real_source_service(monkeypatch, tmp_path, config=config, generator_configs=generators)
     service = fakes.service
     clients = [Mock(), Mock()]
+    for client in clients:
+        client.current_version.return_value = None
+        client.finish_update.side_effect = lambda version, receiver=client: setattr(
+            receiver.current_version, "return_value", version
+        )
     drained = Event()
     error = RuntimeError("receiver failed after gather")
 
@@ -2575,6 +2676,7 @@ def test_publish_nccl_fanout_transaction(monkeypatch, tmp_path, fail_update):
         assert service._transfer_source.consume_last_ulp_metrics() is None
         for client in clients:
             client.finish_update.assert_not_called()
+            client.current_version.assert_not_called()
     else:
         receipt = _run(service.publish_weights(0))
         assert receipt.ulp_metrics["version"] == 1
@@ -2582,6 +2684,7 @@ def test_publish_nccl_fanout_transaction(monkeypatch, tmp_path, fail_update):
         assert not any(key.startswith("per_channel_s.") for key in receipt.timings)
         for client in clients:
             client.finish_update.assert_called_once_with("0")
+            client.current_version.assert_called_once_with()
     passes.assert_called_once_with(service._transfer_source)
     assert drained.is_set()
 
@@ -2645,6 +2748,7 @@ def test_publish_consumes_first_replay_ulp_metrics_after_all_replica_sends(monke
         assert timings["send_weights_s"] >= timings["per_channel_s.1"] >= 0
         json.dumps(timings, allow_nan=False)
     assert receipt2.timings["build_source_s"] == 0
+    assert not any(key.startswith("setup/") for key in receipt2.timings)
     assert sources[0]._ulp._pass_version == receipt2.ulp_metrics["version"] == 2
     assert receipt2.ulp_metrics["delta"]["reason"] is None
     assert receipt2.ulp_metrics["delta"]["capture_ratio"] is not None
@@ -3087,6 +3191,66 @@ def test_close_is_idempotent_and_never_tears_down_the_process_group(monkeypatch,
         _run(service.train(_admitted_groups(fakes), expected_version=1))
 
 
+@pytest.mark.parametrize("cancel_save", [False, True])
+def test_close_waits_for_checkpoint_worker_before_closing_engine(monkeypatch, tmp_path, cancel_save):
+    """A DCP worker must finish before service teardown, including cancellation."""
+    from threading import Event
+
+    fakes = _initialize(_make_service(monkeypatch, tmp_path))
+    service, engine = fakes.service, fakes.engine
+    _run(service.train(_admitted_groups(fakes), expected_version=0))
+
+    started = Event()
+    release = Event()
+    order: list[str] = []
+    save_checkpoint = engine.save_checkpoint
+    close_engine = engine.close
+
+    def blocking_save(*, last_step=False):
+        order.append("save_started")
+        started.set()
+        if not release.wait(timeout=5):
+            raise TimeoutError("test did not release the fake DCP writer")
+        result = save_checkpoint(last_step=last_step)
+        order.append("save_returned")
+        return result
+
+    def record_close():
+        order.append("engine_close")
+        close_engine()
+
+    engine.save_checkpoint = blocking_save
+    engine.close = record_close
+
+    async def overlap_save_and_close():
+        save_task = asyncio.create_task(
+            service.save_checkpoint(_barrier_state(1, 2, 1), force=True)
+        )
+        assert await asyncio.to_thread(started.wait, 3)
+        close_task = asyncio.create_task(service.close())
+        await asyncio.sleep(0.05)
+        assert not close_task.done()
+        assert engine.closed == 0
+
+        if cancel_save:
+            save_task.cancel()
+            await asyncio.sleep(0.05)
+            assert not save_task.done()
+            assert not close_task.done()
+
+        release.set()
+        if cancel_save:
+            with pytest.raises(asyncio.CancelledError):
+                await save_task
+        else:
+            await save_task
+        await close_task
+
+    _run(overlap_save_and_close())
+    assert order == ["save_started", "save_returned", "engine_close"]
+    assert engine.closed == 1
+
+
 def test_close_before_initialize_is_a_safe_no_op(monkeypatch, tmp_path):
     fakes = _make_service(monkeypatch, tmp_path)
     assert _run(fakes.service.close()) is None
@@ -3383,6 +3547,34 @@ def test_train_with_metrics_drains_logprob_ulp_before_the_optimizer_commits(monk
     assert service._logprob_observer.num_observations == 0  # drained, not leaked
 
 
+def test_worker_numerics_record_separates_training_and_export_versions(monkeypatch, tmp_path):
+    fakes = _initialize(
+        _real_source_service(
+            monkeypatch, tmp_path, config=_ulp_config(tmp_path, logprob_ulp=True),
+            engine_loss_fn=_FakeULPInnerLoss(), microbatch_payloads=_ulp_payloads(),
+        )
+    )
+    service = fakes.service
+    path = _record_worker_startup(service, fakes.engine, tmp_path)
+    _run(service.publish_weights(0))
+    state = service.monitoring_output.state
+    assert state["trainer_numerics"] == {"export": {"policy_version": 0, "owner_dtypes": ["bfloat16"]}}
+    _run(service.train_with_metrics(_admitted_groups(fakes), expected_version=0))
+    _run(service.publish_weights(1))
+    # No extra flush in the training or publication hot path.
+    assert not path.exists()
+    service.monitoring_output.persist()
+    record = json.loads(path.read_bytes())["trainer_numerics"]
+    assert record["export"] == {"policy_version": 1, "owner_dtypes": ["bfloat16"]}
+    assert record["loss"] == {
+        "trainer_version": 0,
+        "dtypes": {
+            "logits": ["float32"], "temperature": ["float32"],
+            "generator_logprobs": ["float32"], "trainer_logprobs": ["float32"],
+        },
+    }
+
+
 def test_logprob_ulp_failed_step_observations_do_not_leak_into_retry(monkeypatch, tmp_path):
     fakes = _initialize(
         _make_service(
@@ -3629,7 +3821,7 @@ REMOTE_PUBLISH_CASE_ID = "P0-TRAINER-SERVICE-PUBLISH"
 @pytest.mark.skip(
     reason=(
         f"{REMOTE_PUBLISH_CASE_ID} is reserved for the real dev node "
-        "(4xGPU, 2 trainer ranks EP=2+FSDP, native vLLM 0.33.1 on GPU0). "
+        "(4xGPU, 2 trainer ranks EP=2+FSDP, native vLLM 0.35.0 on GPU0). "
         "The CPU suite must not pretend to publish real Kimi weights."
     )
 )
@@ -3638,17 +3830,18 @@ def test_real_two_trainer_ranks_publish_remote_case():
 
     Preconditions (run by the external GPU smoke harness in a later round):
     torchrun with 2 trainer ranks building the upstream ``kimi_k2_7/Kimi-VL-A3B`` spec
-    (EP=2, dp_shard=-1) from the pinned HF revision, a real native-vLLM 0.33.1
+    (EP=2, dp_shard=-1) from the pinned HF revision, a real native-vLLM 0.35.0
     server with ``--weight-transfer-config '{"backend":"nccl"}'``, and the HF
     checkpoint on disk.
 
     Assertions (design doc §7.3/§7.4, plan Task 5):
     * initialize() loads the real HF weights as policy 0 on both ranks;
     * one train() performs exactly one optimizer step and save_checkpoint;
-    * publish_weights(1) runs the official ``send_weights`` on BOTH ranks
-      (non-sender joins the collectives) and returns receipts whose
-      ``weight_version`` is ``"1"`` only after the server-side
-      ``finish_weight_update("1")`` succeeded;
+    * both trainer ranks enter the same dense ``send_weights_fanout``
+      round and traverse the same full-tensor collectives in order.
+      Only rank 0 sends and finishes the native NCCL update. Both
+      receipts must show ``weight_version="1"`` and follow successful
+      server finish, version readback and agreement across ranks.
     * the server /weight_checker compare plus a fixed-prompt logprob probe
       confirm the weights actually switched (v0 vs v1 fixed-output diff).
     """
@@ -3877,6 +4070,13 @@ def test_channel_plan_native_worker_evidence(monkeypatch, tmp_path, fault):
             return
     else:
         receipt = _run(service.publish_weights(0))
+        phases = {key: value for key, value in receipt.timings.items() if key.startswith("setup/")}
+        assert phases.keys() == {
+            "setup/source_s", "setup/plan_s", "setup/inventory_s", "setup/rendezvous_s", "setup/ready_s"
+        }
+        assert all(seconds >= 0 for seconds in phases.values())
+        assert sum(phases.values()) == pytest.approx(receipt.timings["build_source_s"])
+        assert receipt.timings["send_weights_s"] >= receipt.timings["worker_readback_s"] >= 0
         rows = receipt.channel_workers
         assert [(r["replica_index"], r["gpu_uuid"], r["pid"]) for r in rows] == [
             (0, "GPU-0", 501), (1, "GPU-1", 502)
@@ -4423,3 +4623,33 @@ def test_legacy_filtered_cursor_cannot_resume_on_raw_stream(monkeypatch, tmp_pat
     )
     with pytest.raises(TrainerStateError, match="prompt_filter"):
         _initialize(fakes)
+
+
+def test_whole_update_attributes_actual_multiturn_and_truncated_loss_tokens(monkeypatch, tmp_path):
+    from dataclasses import replace
+
+    from torchtitan.rl.trainer.batcher import Batcher
+
+    from titaninfra.rl.services.policy_age import LOSS_TOKENS_BY_POLICY_AGE
+
+    fakes = _initialize(_make_service(monkeypatch, tmp_path, real_bridge=True))
+    fakes.service._version = fakes.engine.num_completed_steps = 1
+    fresh = _trainable_group("fresh", policy_version=1)
+    older = _multi_turn_trainable_group("older", policy_version=0)
+    candidate = older.rollouts[0]
+    clipped_turn = replace(candidate.turns[1], completion=replace(candidate.turns[1].completion, finish_reason="length"))
+    truncated = replace(candidate, turns=(candidate.turns[0], clipped_turn))
+    older = replace(older, rollouts=(*older.rollouts, truncated), advantages=(1.0, -1.0, None))
+    batcher = Batcher.Config(rdma_min_tensor_bytes=None).build(
+        num_tokens_per_microbatch_per_dp_rank=fakes.service._batcher_kwargs["num_tokens_per_microbatch_per_dp_rank"],
+        max_context_length=fakes.service._batcher_kwargs["max_context_length"],
+        num_prompts_per_train_step=2,
+        dp_degree=1,
+        pad_id=0,
+        temperature=0.8,
+    )
+    monkeypatch.setattr(fakes.service, "_batcher_for_group_count", lambda _: batcher)
+    result = _run(fakes.service.train_with_metrics((fresh, older), expected_version=1))
+    assert result.policy_version == 2
+    assert result.metrics["batch/num_loss_tokens"] == 12
+    assert result.metrics[LOSS_TOKENS_BY_POLICY_AGE] == {"0": 4, "1": 8}

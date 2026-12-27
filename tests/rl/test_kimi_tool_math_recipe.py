@@ -9,7 +9,7 @@ file must stay RED until it lands):
   ``group_size=8``, ``num_prompts_per_step=2``, ``global_batch_size=16``,
   ``steps=2``, ``fixed_batch`` dataset mode, per-turn budgets
   ``max_prompt_tokens=512`` / ``max_response_tokens=256``,
-  ``max_context_tokens=1024`` with train seq_len and server context 2048;
+  ``max_context_tokens=1024`` with a configurable train seq_len and server context 2048;
   evaluation disabled, expert replay (R3), raw rollout records and weight
   ULP enabled, controlled sampling kept.
 * ``make_environment() -> MessageEnv`` — a fresh ``LocalToolEnv`` wired to the
@@ -116,6 +116,16 @@ def test_tool_math_config_two_turn_budgets_fit_train_and_server_context():
     assert config.generator.max_tokens == config.rollout.max_response_tokens
 
 
+def test_tool_math_accepts_a_train_pack_width_independent_of_serving():
+    from examples.rl.kimi_tool_math import make_kimi_tool_math_config
+
+    config = make_kimi_tool_math_config(dump_folder="/runs", ckpt_subdir="ckpt", train_seq_len=4096)
+    assert config.train.seq_len == 4096
+    assert config.generator.max_model_len == 2048
+    with pytest.raises(ValueError, match=r"fit train.seq_len"):
+        make_kimi_tool_math_config(dump_folder="/runs", ckpt_subdir="ckpt", train_seq_len=1024)
+
+
 def test_tool_math_config_keeps_controlled_sampling_mirrored_on_the_generator():
     config = _make_config()
 
@@ -169,18 +179,8 @@ def test_tool_math_dataset_yields_two_unique_fixed_problems():
     assert all(isinstance(content, str) and content.strip() for content in user_contents)
 
 
-def test_tool_math_dataset_problems_sustain_reward_variance():
-    # GRPO admits a sibling group only when every rollout is trainable and
-    # the group rewards vary (controller fail-closed gate); with the prompt
-    # fix in place the born policy answers trivially-easy integer problems
-    # essentially perfectly, so every group is zero-variance and no second
-    # optimizer update is mathematically reachable (observed: v0->v1 at
-    # step 3, then 33 consecutive zero-variance empty steps). Both pinned problems therefore use exact
-    # non-terminating decimal division: at the pinned temperature-0.5
-    # sampling point the model must copy a ~17-character decimal from the
-    # Observation verbatim to score, which sustains a healthy wrong-answer
-    # rate (single-GPU probe: 3/32 and 5/32 wrong) without ever
-    # touching format compliance.
+def test_tool_math_dataset_preserves_pinned_decimal_problems():
+    # The original panel remains available to replay the historical smoke.
     from examples.rl.kimi_tool_math import _PROBLEMS
 
     for _sample_id, _question, _expression, expected in _PROBLEMS:
@@ -192,6 +192,40 @@ def test_tool_math_dataset_problems_sustain_reward_variance():
         "139.42857142857142",
         "162.33333333333334",
     ]
+
+
+def test_tool_math_word_panel_round_trips_to_the_fixed_dataset_and_sampling_point():
+    from examples.rl.kimi_tool_math import calculator, make_kimi_tool_math_config, tool_math_dataset
+    from examples.rl.math_env import reward
+    from titaninfra.data.schema import HistoryAction, HistoryPolicy
+
+    policy = HistoryPolicy(per_type={"thinking": HistoryAction(action="drop")})
+    config = make_kimi_tool_math_config(
+        dump_folder="/nonexistent/runs",
+        ckpt_subdir="/nonexistent/ckpt",
+        panel="word_problems",
+        temperature=0.8,
+        history_policy=policy,
+    )
+    config = RLConfig.model_validate_json(config.model_dump_json())
+    assert isinstance(config.environment, MessageEnvironmentConfig)
+    samples = list(tool_math_dataset(**config.environment.dataset_kwargs))
+    assert [sample.sample_id for sample in samples] == [
+        "tool-math-word-0001", "tool-math-word-0002", "tool-math-word-0003", "tool-math-word-0004",
+    ]
+    assert config.environment.dataset_mode == "fixed_batch"
+    assert config.algorithm.num_prompts_per_step == len(samples)
+    assert config.train.global_batch_size == len(samples) * config.algorithm.group_size == 32
+    assert config.rollout.temperature == config.generator.temperature == 0.8
+    assert config.environment.history_policy == policy
+
+    for sample, answer in zip(samples, ("3405", "20", "138264", "204"), strict=True):
+        expression = sample.metadata["expression"]
+        assert expression not in sample.messages[-1]["content"]
+        result = calculator({"expression": expression})
+        assert result == sample.metadata["expected"] == answer
+        assert reward(sample, rf"\boxed{{{result}}}").reward == 1.0
+        assert reward(sample, r"\boxed{0}").reward == 0.0
 
 
 def test_tool_math_dataset_prompts_the_two_turn_protocol_and_carries_tool_consistent_answers():

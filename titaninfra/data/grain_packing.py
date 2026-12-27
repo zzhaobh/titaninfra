@@ -1,6 +1,7 @@
 """Native probe metadata and rank-local realization of ordered row references."""
 
 import json
+import logging
 import math
 from dataclasses import dataclass, field
 from hashlib import sha256
@@ -8,11 +9,13 @@ from typing import Any, NamedTuple
 
 import torch
 
-from titaninfra.config import PackStrategy, StreamConfig
+from titaninfra.config import StreamConfig
 from titaninfra.data.elastic_plan import PackedRow
 from titaninfra.data.grain_documents import Occurrence, process_window
 from titaninfra.data.grain_sources import MAX_WINDOW, IndexedSource
 from titaninfra.data.packer import MMDoc, StreamingPacker, strategy_to_pack_mode
+
+logger = logging.getLogger(__name__)
 
 
 def digest(value):
@@ -76,8 +79,16 @@ class Stream:
         if digest(self.config.replay_options(mode="json")) != self._bound_config:
             raise ValueError("stream config drift")
 
-    def fatal(self, probe):
-        return self.rule == "no_pack" and self.config.data_type == "messages" and probe.reason == "overlength"
+    def warn_overlength(self, probe: Probe, seq_len: int) -> None:
+        if probe.reason == "overlength" and self.rule == "no_pack" and self.config.data_type == "messages":
+            occ = probe.occurrence
+            logger.warning(
+                "Grain no_pack dropping overlength SFT sample stream=%s epoch=%d index=%d seq_len=%d",
+                occ.stream_id,
+                occ.epoch,
+                occ.index,
+                seq_len,
+            )
 
     @property
     def sid(self):
@@ -129,12 +140,6 @@ class Stream:
             if fatal:
                 raise ValueError("raw bytes or pixels budget")
 
-        if self.rule == "no_pack" and self.config.data_type == "messages" and not self.config.truncate_at_last_segment:
-            uncapped = self.config.model_copy(update={"pack_strategy": PackStrategy.FULL_SAMPLE})
-            complete = process_window(
-                rows, uncapped, self.tokenizer, seq_len=seq_len, epoch=req[0].epoch, start_ordinal=req[0].ordinal
-            )
-            return complete
         results = process_window(
             rows, self.config, self.tokenizer, seq_len=seq_len, epoch=req[0].epoch, start_ordinal=req[0].ordinal
         )

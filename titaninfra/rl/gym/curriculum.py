@@ -118,4 +118,4 @@ def invoice_reward(sample: Sample, rollout: Rollout) -> RubricOutput:
     )
     process = correct / len(calls)
     reward = 1.0 if solved else data["process_weight"] * process
-    return RubricOutput(reward, dict(exact_calls=correct, process=process, solved=solved))
+    return RubricOutput(reward, dict(exact_calls=correct, process=process, solved=solved), success=solved)

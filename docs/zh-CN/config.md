@@ -10,6 +10,8 @@
 | 公开名称 | 用来调整什么 |
 |---|---|
 | [`ClusterConfig` 和 `preflight`](#在-cpu-上检查-gpu-分配) | 节点数、每节点 GPU 数，以及在 CPU 上检查候选分配的函数 |
+| [`CompileCacheConfig`](#compilecacheconfig) | 重启时复用本地编译缓存或导入经过校验的缓存种子 |
+| [`KernelConfig` 和 `FusedSwiGLU`](#kernelconfig) | 在稠密 Qwen3 训练中按需替换激活函数 |
 | [`ModelConfig`](#modelconfig) | 模型系列与规格、精度、注意力、[MoE 路由与损失](#moe-模型选项)、激活重计算和并行策略 |
 | [`StreamConfig`](#streamconfig) | 数据源、分词、打包、历史策略与混流 |
 | [`TrainConfig`](#trainconfig) | [数据加载](#选择训练数据加载方式)、优化器、学习率、批量、步数、[图捕获与预处理](#图捕获与预处理)、验证 |
@@ -17,12 +19,15 @@
 | [`CosineSchedulerConfig`、`LinearSchedulerConfig`、`SqrtSchedulerConfig`、`ConstantSchedulerConfig`](#优化器与-lr-调度) | `train.scheduler` 的预热和衰减曲线 |
 | [`LoggingConfig`](training-settings.md) | 标量上报、探针、[性能分析](#profilingconfig)、RL 记录和检查点写入 |
 | [`RLConfig`](rl-settings.md#1-配方) | 任务、采样、算法、调度和策略发布 |
+| [`StreamTrainingConfig`](rl-settings.md#streamtrainingconfig) | 串行、提前和自适应梯度累积的时机与组数 |
+| [`GPUSet`、`PlacementConfig`、`resolve_placement`](#检查-rl-的-gpu-归属) | 在 CPU 上检查各角色使用的 GPU 卡位 |
 | [`ColocatedGPUConfig` 或 `DisjointGPUConfig`](rl-settings.md#5-资源) | 训练卡分配、生成副本、每卡显存预算和休眠 |
 | [`VectorEnvironmentConfig`](rl-settings.md#vectorenvironmentconfig) | 同步 GRPO 的仿真器工厂、每卡并发会话数和组批等待时间 |
 | [`RLGeneratorConfig`](rl-settings.md#rlgeneratorconfig) | 生成服务、上下文、前缀缓存和超时 |
 
-在 CPU 上运行下面的代码，可以列出 `titaninfra.config` 的 104 个公开名称。
-`preflight` 和 [`inkling2_loop_settings`](training.md#inkling-2-mini) 两个函数会显示调用签名。
+在 CPU 上运行下面的代码，可以列出 `titaninfra.config` 的 114 个公开名称。
+示例会显示 `preflight`、`normalize_legacy_placement`、`resolve_placement` 和
+[`inkling2_loop_settings`](training.md#inkling-2-mini) 的调用签名。
 每个 Pydantic 字段依次显示类型、必填标记或默认值、约束元数据。
 `PackStrategy` 和 `ScheduleMode` 会列出所有可选值。
 示例只读取定义，不调用默认值工厂，不打开数据集、加载权重或启动训练进程。
@@ -104,6 +109,235 @@ TitanInfra 把下列对象转换为 TorchTitan v0.5.0 的训练器配置。
 只有显式调用 [`from_manifest`](training-settings.md#读取旧清单) 才能接受已移除开关的
 历史值 `False` 和旧激活预算 `0.5`。
 
+## CompileCacheConfig
+
+`Trainer` 和 `RLTrainer` 的默认运行时通过这项启动策略控制编译缓存。
+策略不会改变 `TrainConfig`、`RLConfig`、检查点身份或模型的[编译设置](#激活与编译区域)。
+
+| 字段 | 默认值 | 用途 |
+|---|---|---|
+| `mode` | `"auto"` | 为当前作业选择 `auto`、`cold`、`warm` 或 `off`。 |
+| `directory` | `None` | 可信的节点本地缓存根目录。省略时由部署环境选择。 |
+| `shared_directory` | `None` | 可信的只读目录，其中包含缓存种子清单 `manifest.json`。 |
+| `seed_sha256` | `None` | 从独立可信渠道获取的 `manifest.json` 的 SHA-256 摘要，使用 64 位小写十六进制字符。 |
+
+两个目录须使用互不重叠的绝对路径，不得包含空白字符、符号链接或 `..` 路径分量。
+本地根目录应归运行作业的账号所有，权限设为 `0700`。
+
+使用共享种子时，启动器通过 `shared_directory` 定位 `manifest.json`，
+再按清单中记录的绝对路径读取源文件。请等可信构建停止写入后，在最终路径封存，
+并在各消费节点将该路径挂载为只读。把文件和清单一起移到新路径不会更新清单。
+当原路径不可用时，`auto` 在本地未命中后会从新目录开始，`warm` 则会在启动前报错。
+
+即使配方使用默认内核，运行时也会核对已安装的 TorchTitan 版本。
+种子清单中的 `torchtitan` 字段缺失或版本不同，都视为不兼容。
+使用 `warm` 前，请在目标软件环境中重新构建这类种子。
+
+[Qwen3 对话 GRPO](rl-settings.md#qwen3-对话-grpo) 的缓存标识包含共享权重导出检查。
+启用融合 SwiGLU 后，训练和生成两端会一起切换到独立的工作区。
+只修改这些 Qwen3 专用检查和绑定时，默认 Kimi RL 的缓存标识保持不变。修改训练端或生成端的共用代码则会切换到新目录。
+升级后若源码摘要发生变化，请重新准备 `warm` 种子。
+各缓存项能否使用仍由编译器原生检查决定。
+
+在 PyTorch 2.16.0 上，如果两次作业都已设置 `TORCH_COMPILE_ON_ONE_RANK=1`，
+共享种子还可携带 CUDA FlexAttention 的原生算法选择表。启动器会保留该开关的原值。
+封存时会跳过空表和混有其他算子的表。`cache_receipt.json` 中
+`by_cache.inductor_selector` 的计数只表示工作进程拿到了私有副本。
+实际复用情况要检查调优调用记录。
+
+启动时，`CompileCacheConfig.from_env()` 从 `TITANINFRA_COMPILE_CACHE` 读取 JSON。
+未设置该变量时，启动器会保留已识别的外部缓存路径（如 `VLLM_CACHE_ROOT`）。
+若也没有这类路径，默认采用 `auto`。
+跨作业复用时，用 `directory` 或 `LOCAL_CACHE_ROOT` 指向持久的节点本地存储。
+二者都未设置时，启动器优先检查 `/dev/shm`。若目录不可用、空间已满或挂载了
+`noexec`，则依次检查系统临时目录和 `/tmp`。大作业启动前请确认实际路径和剩余容量。
+临时缓存可能在作业间被清理。并发作业请用独立进程启动。
+编译器频繁写入小文件，建议把可写缓存放在节点本地 SSD 或容量充足的本地 tmpfs 上，
+共享存储用于只读种子和作业输出。未设置 `TITANINFRA_COMPILE_CACHE` 时，
+若 `TRITON_CACHE_DIR` 与启动器默认值 `$LOCAL_CACHE_ROOT/triton` 不同，
+启动器会跳过缓存托管。只修改 `LOCAL_CACHE_ROOT` 会继续使用原来的自定义路径。
+[vLLM 0.35](https://docs.vllm.ai/en/v0.35.0/design/torch_compile/)
+会保留显式指定的 Triton 目录。自行管理路径时，冷启动对照的每次运行都要使用
+全新的 `TRITON_CACHE_DIR`、vLLM 和 Inductor 目录。使用启动器托管时，选择
+下方的 `cold` 即可，保留原有缓存。
+若启动脚本设置了 `PYTORCH_KERNEL_CACHE_PATH`，请在启动工作进程前创建目录并确认
+工作进程有写入权限。若 PyTorch 提示已禁用这项缓存，请单独检查该路径，即使
+Inductor 和 Triton 的目录都能正常使用。
+
+- `auto` 优先检查本地缓存。提供两个种子字段后，本地未命中时会尝试从共享目录导入。种子校验失败时改用新目录。
+- `cold` 从全新的私有目录开始，同一作业内可以复用缓存。
+- `warm` 要求同时提供两个种子字段。清单摘要、工作负载兼容性或缓存文件校验失败时会中止启动。私有副本通过校验也不保证运行时命中。
+- `off` 为当前作业隔离缓存目录，在后端支持的范围内关闭持久缓存复用。原生工具仍可能写入私有临时文件。
+
+`cold` 和 `off` 都要省略两个种子字段。下面的示例为一次冷启动准备环境变量，
+不会修改父进程。用 `subprocess.run` 启动作业时传入 `env=job_env`，
+确保子进程在导入编译后端前收到设置。
+
+```python
+import os
+
+from titaninfra.config import CompileCacheConfig
+
+policy = CompileCacheConfig(mode="cold")
+job_env = {**os.environ, **policy.to_env()}
+assert CompileCacheConfig.from_env(job_env) == policy
+```
+
+**测量重启成本时**，用 `auto` 在两个独立进程中依次执行同一配方。
+等第一个进程成功退出，再启动第二个。两次共用同一个私有缓存根目录，
+输出分别写入不同目录。按启动回执核对每次实际使用的缓存来源。
+如果已在 CPU 上预构建，两次都可能显示 `local`。
+
+**比较两种配方时**，先确认它们都兼容同一份已验证的种子，再用 `warm` 为两组准备独立副本。
+两组保持 `train.seed`、数据顺序和采样种子一致。比较吞吐前，再核对实际动作
+和参与 loss 计算的 token 数。种子相同仍可能产生不同的训练量。
+
+**启动前**，用原配方和本次策略查看
+`plan.explain(model=model, train=train, compile_cache=policy).compilation.compile_cache`。
+RL 用 `rl=rl` 替换 `model` 和 `train`。此处省略策略时始终按 `auto` 分析，不读取环境变量。
+`eligible_regions` 列出可跨作业复用的候选区域。`pending_facts` 列出仍需工作进程确认的事实，
+包括兼容性、实际接收的缓存文件、命中、未命中、重新编译和原生构建。
+
+**短实验**可逐个区域判断是否回本。从 `titaninfra.planning.resolution` 导入
+`CompileCostReceipt` 和 `RuntimeReceipt`，将
+`RuntimeReceipt(rank=rank, compile_cost=cost)` 作为 `observed` 传给
+`plan.explain`。构造测量记录 `cost` 时，`region` 应为计划内的区域，或工作进程通过
+`local_compile_regions` 回报的区域。只有形状、软件、设备布局、数值设置和初始缓存
+都可比时才设置 `comparable=True`。计入无法被其他工作覆盖的准备和收尾时间。
+
+仅当 `expected_calls * measured_savings_per_call_s > exposed_setup_s` 时，
+报告中的 `compilation.compile_cache.break_even` 才为真。打平返回 `False`，
+缺少测量或条件不可比时返回 `None`。冷启动同样可以做这项判断。
+结果不会改变编译设置，也不能证明缓存命中。
+
+**启用托管缓存时**，在启动日志的 `Compiler cache` 条目中查找 `receipt=` 指向的 `launch-*.json`。
+其中 `environment` 记录当前 rank 或 RL 控制器实际使用的后端路径，
+多次启动可能复用同一路径，请用 `TITANINFRA_COMPILE_CACHE_LAUNCH_ID` 核对工作进程的记录。
+`effective_options` 记录启动器的编译选项，包括 `PYTHONHASHSEED` 和
+`TORCHINDUCTOR_FX_GRAPH_CACHE`。未设置的变量记作 `null`，与 `""` 和 `"0"` 分开。
+旧记录缺少这个字段时，无法确认工作进程继承了哪些选项。
+`source` 标明来源（`local`、`seed` 或 `fresh`），`reason` 说明回退原因。
+`source=local` 表示重新打开了兼容的工作区。实际命中次数要另查工作进程的计数。
+
+若 `reason` 包含 `local ready marker truncated`，说明私有的 `ready` 文件为空，
+或只保留了合法构建目录名的开头。`auto` 会保留原目录，优先尝试已配置的种子，
+没有可用种子时从新目录开始。作业成功后才能发布新标记，无需手动清理。
+
+对托管的训练 rank、RL 控制器以及训练和生成 actor，在 `run.json` 的
+`compile_cache.environment` 中核对环境。进程结束后，`compile_cache.events`
+记录本进程的 FX 和 AOT 计数增量。CPU 采样工作进程可能没有这一节。
+缺失的计数表示未知。
+
+当 Dynamo 历史记录完整覆盖观测区间时，`dynamo_guarded_compiles` 统计成功生成守卫的前向编译，
+`dynamo_recompiles` 统计其中的重编译。即使 FX 命中，后者也可能增加。
+历史记录缺失或覆盖不足时，两项均为未知。`inductor` 下的
+`select_algorithm_autotune` 统计算法选择器调用基准测试的次数。
+在 PyTorch 2.16 中，`async_compile_cache_miss` 统计 Triton 请求，
+其中也包含会增加 `async_compile_cache_hit` 的调用。实际构建次数需要单独核实。
+
+[多机启动器](../../scripts/tools/launch_multinode.sh) 默认设置
+`TORCHINDUCTOR_FX_GRAPH_CACHE=0`，Triton 仍可复用编译好的内核。
+对比 FX 开关对重启的影响时，请给两组作业分配独立目录，放入相同的初始调优数据。
+两组的 `TORCHINDUCTOR_BUNDLE_TRITON_INTO_FX_GRAPH_CACHE` 设置要一致，
+并逐个核对工作进程实际使用的选项。即使 FX 命中，归约内核的选择仍可能变化。
+先核对实际使用的内核、梯度、损失和 MoE 路由，再比较作业总耗时。
+分别测量冷启动、新进程按相同序列长度恢复和换用新长度的耗时。
+新形状仍可能触发调优，因此即使恢复后的首步更快，作业总耗时也可能持平。
+比较时要计入检查点加载、保存和进程退出的时间。
+
+TorchTitan 为训练 rank 设置随机种子时，可能会改写 `PYTHONHASHSEED`。
+核实这一变化后，`compile_cache.environment` 保留启动值，
+`compile_cache.events.torchtitan_pythonhashseed` 记录新子进程可继承的值。
+当前解释器的哈希行为保持不变。请查看各子进程自己的记录，确认其设置和缓存命中。
+若退出时托管路径、启动标识、模式或跟踪的选项有无法解释的变化，
+`environment_changed` 表示本段计数无效。
+
+对 vLLM，可在生成器原生日志中查找 `vllm_compiler_cache`。
+它记录工作进程在通信组初始化前首次检查权重通道时的累计计数。
+vLLM 可能在此之前修改编译选项，请单独核对它的实际环境。
+每个生成器只有一个工作进程时，`inductor_layout` 可以标出 `VLLM_CACHE_ROOT`
+下当前模型的 `rank` 或 `aot` 目录。它记录写入位置，命中次数需另行核对。
+跳过检查或过滤了这条日志时，无法从中判断命中情况。
+
+在 FlashInfer 0.7.8 中，`Preloaded 21/21` 表示工作进程把 21 条调优记录读入内存。
+对同一算子和执行器，带有 `source=managed cache` 的 `Config cache hit` 日志
+只打印一次。一行日志能确认至少一次命中，各形状的命中率仍未知。
+比较两次启动时，可以单独查看引擎初始化中的调优耗时，计算作业总耗时时只计一次。
+
+**可选的 RL 预构建。** 分配资源前，可在部署主机上调用
+`titaninfra.compile_cache.launch` 中的 `prepare_rl_cache(rl)`。
+配方、缓存策略、缓存根目录和软件环境须与控制器一致。
+如果启动脚本设置了 `LOCAL_CACHE_ROOT`、`PYTHONHASHSEED` 或
+`TORCHINDUCTOR_FX_GRAPH_CACHE`，预构建时也要设置相同的值。
+例如，`launch_multinode.sh` 默认将 FX 设为 `0`。预构建时若没有设置该变量，
+缓存标识就会不同。直接用 Python 启动也可能在 `/dev/shm` 下选择不同的子目录。
+仅 `auto` 模式下的 `kimi_k2_7/Kimi-VL-A3B` 支持在兼容主机上用 CPU
+预构建部分 FlashInfer 工具。当前仅支持[已验证的 SM90a GPU](../../titaninfra/compile_cache/flashinfer.py)
+及配套的 `flashinfer-python` 和 `flashinfer-cubin`。
+[仓库镜像](../../Dockerfile)使用 `0.7.8`，已有的 `0.7.6.post1` 部署使用独立目录。
+两个包的版本都必须与工作目录的回执一致。跳过本地构建前会检查所需的动态库和 Ninja 依赖。
+只有生成器确实使用 FlashInfer 采样时，
+才需要调用 `prepare_rl_cache(rl, include_sampling=True)`。
+无法预构建时，作业仍可按需编译。请将准备时间和 GPU 占用时间分开记录。
+
+预构建子进程使用 `umask 0077`，调用方的文件权限设置保持不变。
+训练日志出现 `Untrusted local cache entry` 时，请检查所报路径的属主和权限。
+如果目录或文件允许同组用户写入，缓存就无法复用。下次启动时请使用私有目录，
+限制新文件的写权限，并保留完整性检查。
+
+**预构建后启动仍然很慢时**，先对照预构建回执核实实际加载的动态库和 Ninja 构建日志，
+再按算子和 token 数检查生成器的 FlashInfer 调优日志及已保存的结果。
+CPU 预构建只准备工具库。某个形状的候选算法如果全部失败，GPU 仍可能逐层重复调优。
+统计总耗时时，引擎初始化已经包含其中的调优时间，只计一次。
+
+## KernelConfig
+
+省略 `model.kernels` 或传入 `KernelConfig(overrides=())` 都会保留模型原有组件。
+唯一字段 `overrides` 接受由带类型的选项组成的元组。稠密 Qwen3 在 CUDA 上使用
+`data_loading="full_preload"` 训练时，可以在配方副本中试用融合 SwiGLU。
+下面两份配置都能在 CPU 上构建。
+
+```python
+from titaninfra.config import FusedSwiGLU, KernelConfig, ModelConfig
+
+baseline = ModelConfig(
+    name="qwen3/0.6B",
+    dtype="bf16",
+    param_dtype="fp32",
+    ac_mode="none",
+    compile=False,
+    attn_backend="flex",
+    attn_mask_type="block_causal",
+)
+choice = KernelConfig(overrides=(FusedSwiGLU(),))
+candidate = baseline.model_copy(update={"kernels": choice})
+assert baseline.kernels.overrides == ()
+assert candidate.kernels == choice
+restored = candidate.model_copy(update={"kernels": KernelConfig()})
+assert restored.model_dump() == baseline.model_dump()
+```
+
+`FusedSwiGLU()` 会替换适用前馈层的 SwiGLU 激活函数。注意力、参数名称和配方中的
+编译设置保持原样。请保留 `model.cpu_offload=False` 和 `model.kernel_impls=[]`，
+并将 `train.torchtitan_overrides` 留空。融合实现会绕过 `fused_binary_activation`，
+因此不能在 `model.local_compile_regions` 中显式指定该区域。
+稠密 Qwen3、Qwen2.5 和 Llama 3 的旧配方如果通过 `train.torchtitan_overrides`
+加载 `torchtitan_recipes.overrides.fused_swiglu.fused_swiglu`，也有同样的冲突。
+
+Mini 的 `SiTUGLU` 带有两个软上限，替换成普通 SwiGLU 会改变计算结果。
+Grain 和 NPU 都会拒绝这项请求。
+
+RL 仅支持在 [Qwen3-0.6B 对话 GRPO](rl-settings.md#qwen3-对话-grpo) 中使用此替换。
+只设置一次 `model.kernels`，训练和生成两端同时生效。请省略 `train.data_loading`。
+上例使用普通训练的 FlexAttention。RL 须改用 `attn_backend="varlen"`。
+
+预训练或 SFT 使用配套的训练和集群配置重新预检，执行
+`plan = preflight(model=candidate, train=train, cluster=cluster)`，
+再查看 `plan.explain(model=candidate, train=train).compilation.kernel_overrides`。
+模型构建后，在负责这些层的各个工作进程的 `run.json` 中核对 `kernel_overrides`。
+当 `model.pp > 1` 时，即使单个 rank 的记录列出了全部层，状态也会保持 `pending`。
+请按当前并行布局逐阶段核对各层归属。组件绑定成功后仍需验证数值一致性和训练效率。
+
 ## 在 CPU 上检查 GPU 分配
 
 申请 GPU 前，先用 `ClusterConfig` 描述准备申请的资源。预训练和 SFT
@@ -126,6 +360,38 @@ Grain 预检和加载器共用模型与注意力后端校验。受支持的 Qwen
 | `nodes` | `1` | 省略 `node_counts` 时检查的节点数 |
 | `gpus_per_node` | 必填 | 每个节点分给这次作业的 GPU 数 |
 | `gpu_memory_gb` | `None` | 可选的单卡显存容量，按十进制 GB 计算（1 GB = 10⁹ 字节） |
+
+### 检查 RL 的 GPU 归属
+
+用 `resolve_placement` 在 CPU 上检查分配方案。下例用两张卡训练、一张卡生成，留出 3 号卡。
+
+```python
+from titaninfra.config import ClusterConfig, GPUSet, PlacementConfig, resolve_placement
+
+cluster = ClusterConfig(gpus_per_node=4)
+request = PlacementConfig(
+    trainer_only=GPUSet(nodes=(0,), gpus=(0, 1)),
+    generator_only=GPUSet(nodes=(0,), gpus=(2,)),
+)
+result = resolve_placement(request, cluster)
+assert result.resolved.trainer == ((0, 0), (0, 1))
+assert result.resolved.generator == ((0, 2),)
+assert result.resolved.idle == ((0, 3),)
+```
+
+`GPUSet` 按指定顺序列出节点编号 `nodes` 和节点内的卡位 `gpus`，两者均从 0 开始。
+省略 `gpus` 时，使用所列节点上分给本作业的全部卡位。每个卡位只能在
+`PlacementConfig` 中出现一次。训练和生成共用的卡放入 `shared`，仿真器专用卡放入
+`environment_only`。训练和生成各自至少要有一张可用卡。
+
+返回的 `PlacementResolution` 保留原始请求 `requested` 和解析结果 `resolved`。
+在 `ResolvedPlacement` 中，训练卡按 `trainer_only`、`shared` 排列，生成卡按
+`shared`、`generator_only` 排列。`idle` 用（节点编号，节点内卡位）列出未分配的卡。
+
+实际启动配方仍须配置 [`RLConfig.resources`](rl-settings.md#5-资源)。
+当前单机启动器要求可选的 `RLConfig.placement` 与
+`normalize_legacy_placement(resources)` 的结果一致。
+仅解析多节点布局无法验证跨机启动或恢复。
 
 ### Mini 的两个数据并行副本
 
@@ -268,12 +534,32 @@ cluster = ClusterConfig(gpus_per_node=3)
 report = preflight(cluster=cluster, rl=config)
 print(report.summary())
 candidate = report.require_valid()
+precision = report.explain(rl=config).rl_numerics
+print(precision.trainer_master_dtype.resolved, precision.trainer_compute_dtype.resolved)
+print(precision.settings.transfer_dtype, precision.generator_dtype.status)
 ```
 
 训练网格按两张训练卡计算，第三张卡运行一个 vLLM 副本。
 [共享布局](rl-settings.md#5-资源)中，重叠的卡只计一次。RL 控制器当前仅支持单机。
 换用[向量环境模板](rl-settings.md#vectorenvironmentconfig)时，设 `gpus_per_node=4`，
 把一张专用环境卡计入申请量。训练网格仍然只用两张训练卡。规划通过后，仍需另行验证仿真器及其显存占用。
+
+**分角色核对精度。** 主权重、前向计算、梯度归约和权重导出可以使用不同的 dtype。
+`precision.settings` 也列出采样的基础设置。即使权重按 BF16 传输，
+只要生成端的计算精度由 vLLM 启动时决定，预检状态就会保留为 `pending`。
+
+运行后，先确认记录来自同一配方的同一次运行尝试。构造 `RuntimeReceipt`，
+传给 `report.explain(rl=config, observed=receipt)`。填写 `recipe_sha256`、
+训练端的 `rank`，并从该 rank 的 `run.json` 复制 `trainer_performance`。
+托管启动时，把 `vllm_compiler_cache` 中可选的 `numerics` 对象填入
+`generator_numerics`，并填写对应的副本编号 `generator_replica`。
+缺少任一项时请同时省略这两个生成端字段，只填一项会导致校验失败。
+报告核对后端设置，部分参数仍可能保留 FP32，个别激活也可能单独转换精度。
+
+开启日志后，训练端 `run.json` 的 `trainer_numerics` 记录本地观测结果。
+`loss` 对应更新前的训练版本，需要开启 [logprob 观测](rl.md#训练与采样精度)。
+`export` 对应发布版本，只报告本 rank 在完整遍历权重时负责导出的张量类型。
+还需单独核实接收端的校验结果。
 
 <a id="选择数据后端"></a>
 
@@ -401,11 +687,13 @@ Hopper GPU 请沿用 `dtype="bf16"`。
 | `context_parallel_load_balancer` | `"ptrr"` | `cp>1` 时，`ptrr` 分配 FlexAttention 工作量，`headtail` 配对首尾位置，`None` 关闭均衡。回放时保持不变。 |
 | `ac_offload_block_input` | `False` | 把保留的块输入卸载到主机锁页内存。仅限 Mini 的 CUDA Grain 训练，要求 `ac_mode="full"` 和 `compile=False`。 |
 | `cpu_offload` | `False` | 将 FSDP 参数、梯度和优化器状态卸载到主机。CPU 初始化要求 `tp=cp=1`，按流水线阶段与 DP 分片确定随机种子。 |
+| [`kernels`](#kernelconfig) | `KernelConfig()` | 默认保留原有组件，也可显式替换支持的激活函数。 |
 | `kernel_impls` | `[]` | 默认保留原生算子。普通 CUDA 训练可按名称替换，每个名称只填一次，首尾不留空格。DeepSeek V4 支持 `hc_pre`、`hc_post` 和 `hc_head`（SM80 及以上）。`kimi_vl` 支持 `moonvit_patch_merge`（SM70 及以上）和 `moonvit_rope`（需要 Helion 和 SM90 及以上）。 |
 
 设置 `cpu_offload=True` 时，保持 `ac_offload_block_input=False` 和
-`adamw_moment_cpu_offload_fraction=0.0`。若使用 DistMuon，还须取消通信上限。
-K3 请显式设置 `max_nccl_ctas_for_comms=0`，Mini 默认已为零。
+`adamw_moment_cpu_offload_fraction=0.0`。K3 DistMuon 还需设置
+`max_nccl_ctas_for_comms=0`。[Mini DistMuon](#mini-distmuon) 即使不限制通信，
+也必须保持 `cpu_offload=False`。
 任何卸载方案都要预留主机内存和传输时间。
 
 块输入卸载依赖 `torch_remat.current_saved_tensor_info`。无需梯度的输入仍驻留设备，
@@ -503,6 +791,13 @@ Grain 每组只产生一个微批，RL 权重发布要求每个训练 rank 持�
 清空可选区域列表，其他模型沿用各自的默认值。FlexAttention 等始终编译的函数
 独立于这两项设置。请分开测量启动时间与稳定运行耗时。
 
+用 `plan.explain(model=model, train=train).compilation` 查看预检结果。
+`local_compile_regions.resolved` 为 `None` 时，模型工厂在构建时决定默认区域。
+空元组表示可选区域已清空。可把模型构建后读出的
+`tuple(model_spec.local_compile.regions)` 传给 `RuntimeReceipt.local_compile_regions`。
+显式选择与实测不符时会报错。缺少静态依据时，实测列表显示在 `observed`，
+状态仍为 `pending`。绑定了区域并不能证明每层都调用过它。
+
 Mini 和 `llama3` 仅可在 `data_loading="full_preload"` 时指定区域。
 Mini 的 Grain 配方要求 `ac_mode="full"` 和 `compile=False`，请省略这四项。
 各区域名须与执行转换后的模型匹配。调优收益尚未验证，采用前请在目标硬件上实测损失、显存峰值与吞吐。
@@ -588,8 +883,8 @@ Kimi 教程采用全量训练。
 
 | 字段 | 默认值 | 如何选择 |
 |---|---|---|
-| `local_batch_size` | 必填 | 每个 DP rank 每个微批的行数。减小可省激活显存，需重算累积次数。 |
-| `global_batch_size` | 必填 | 每次更新的行数取正整数，或用 `-1` 表示[一个累积组](#并行与显存)。Grain 恢复沿用已解析的 token 预算。RL 须显式填写题数乘每题回答数。 |
+| `local_batch_size` | 必填 | 每个 DP rank 每个微批的行数。在 RL 中与 `seq_len` 相乘得到每个 rank 的物理打包容量，单位为 token。 |
+| `global_batch_size` | `-1` | 普通训练填正整数行数，或用 `-1` 表示[一个累积组](#并行与显存)。Grain 恢复时沿用已保存的 token 预算。RL 可省略此项，由[采样设置](rl-settings.md#1-配方)推导名义槽位数。 |
 | `seq_len` | 必填 | 行宽。增大它会提高 Grain 预算并改变打包。构建模型时还会检查上下文上限。GPT-OSS 最多 131,072 个 token，Kimi K3 的 `debugmodel` 最多 16,384 个，`Kimi-K3` 最多 262,144 个。 |
 | `optimizer` | 必填 | 选择一个[优化器](#优化器与-lr-调度)。它同时保存 AdamW 参数组的配置。 |
 | `scheduler` | 必填 | 选择一个[学习率调度器](#优化器与-lr-调度)，显式指定预热方式。 |
@@ -830,6 +1125,9 @@ Inkling 2 Mini 使用 Grain 时，AdamW 和 DistMuon 都要求在 `ModelConfig` 
 
 ### Mini DistMuon
 
+纯文本 SFT 和 GRPO 都要保持 `model.cpu_offload=False`。
+EP4 和 EP8 都要求本地矩阵分片驻留在 GPU 上。
+
 将 `DistMuonConfig(...)` 传给 `TrainConfig` 的 `optimizer`。与 `MuonAdamW` 一样，必须显式填写表中从 `muon_lr` 到
 `muon_gather_mode` 的十项参数，即使数值与表中默认值相同。Mini DistMuon 对每个
 完整逻辑矩阵执行 Newton–Schulz，W13 的门控投影和上投影分开计算。
@@ -837,7 +1135,10 @@ Inkling 2 Mini 使用 Grain 时，AdamW 和 DistMuon 都要求在 `ModelConfig` 
 `muon_include_router=False`，并保持 `muon_momentum` 小于 1。可训练的路由器由 AdamW 更新。
 设置 `freeze_params=["vision_encoder"]`，省略 `muon_qk_clip_tau` 和 `vision_training`。
 
-- **纯文本 SFT** 使用 Grain。设置 `chunked_loss=True`、`loss_num_chunks=8`、
+- **纯文本 SFT** 使用 Grain。设置 `model.freeze_expert_bias=True`，在 `TrainConfig` 中设置
+  `grain_budget_policy="cumulative"`、`grain_end_policy="infinite"`、
+  `deterministic_training=True`、`shuffle=False` 和 `num_workers=0`。
+  显式指定 `seed` 和 `steps`。使用 `chunked_loss=True`、`loss_num_chunks=8`、
   `local_batch_size=1`、`global_batch_size=8`，`seq_len=512` 或 `1024`。
   建议先使用 `ep_backend="standard"`。切换[专家通信后端](#moe-模型选项)后，
   仍须保留完整的逻辑矩阵。
@@ -935,8 +1236,11 @@ RL 直接接收 rollout 批次。后两种路径请省略进程数、核心分�
 省略 `num_workers` 时，重新加载配方后切换加载方式仍会采用相应的默认进程数。
 显式填 `0` 时，切回 Grain 仍在当前进程加载。
 `grain_max_bytes`、`grain_max_pixels`、`grain_device_memory_budget` 和
-`grain_checkpoint_hash_workers` 仅供 Grain 使用。RL 绑定任务对、启用独立 MTP 或使用 Mini DistMuon 时，
-检查点校验并发数由 `resources.checkpoint_hash_workers` 控制。
+`grain_checkpoint_hash_workers` 仅供 Grain 使用。RL 绑定任务对、启用独立 MTP
+或为 DistMuon 显式设置 `dist_muon_compile_ns` 时，
+`resources.checkpoint_hash_workers` 控制检查点分片校验并发数，
+`resources.checkpoint_prefetch_depth` 控制分片内的预取深度（默认 0，范围 0–4）。
+详见 [RL 检查点计时和内存](training-settings.md#排查-rl-检查点保存耗时)。
 
 请从 Python 配方中删除 `persistent_workers`、`pin_memory`、`image_decode_workers`、
 `image_decode_prefetch`、`skip_corrupted_samples` 和 `max_consecutive_errors`。
@@ -947,7 +1251,7 @@ RL 直接接收 rollout 批次。后两种路径请省略进程数、核心分�
 | 字段 | 默认值 | 含义 |
 |---|---|---|
 | `data_loading` | `"streaming"` | 普通训练默认通过 Grain 读取索引数据。Kimi-VL 选 `"full_preload"`。RL 必须省略。恢复时保持原输入方式。 |
-| `grain_budget_policy` | `"exact"` | `exact` 逐步满足预算。`cumulative` 在完整消息行上选择最接近累计目标的前缀，要求校准步数为零，尾批策略为 `strict` 或 `infinite`。 |
+| `grain_budget_policy` | `"exact"` | `exact` 逐步满足预算。`cumulative` 在完整消息行上选择最接近累计目标的前缀，尾批策略为 `strict` 或 `infinite`。每个规划器内部的校准步数必须为零。[双阶段 Qwen3 SFT](training.md#双阶段-grain-sftcp1) 将前 100 步校准作为独立阶段执行。 |
 | `grain_end_policy` | `"strict"` | 默认严格对齐，`drop_last` 丢弃不足的尾批，`infinite` 跨轮续读，`cycle` 逐流循环，要求明确步数、精确预算、纯文本硬截断且无配额。 |
 | `grain_trim_alignment` | `None` | 仅 Mini SFT。把 DP 最长行向上对齐后裁掉公共右侧填充。取 128 的倍数，需整除 `seq_len` 且能被 `loss_num_chunks` 整除。要求本地批量为一、AdamW、分块交叉熵与块因果 Flex。形状变化可能影响舍入。 |
 | `grain_planner_window` | `16` | 仅适用于 Grain，取 1 到 1,024 的整数。每轮规划在所有进程间合计探测至多这么多行。调大可能减少同步次数，也可能一次读入更多行。含图像时尤其要检查字节和像素上限。此设置不改变 token 预算和 `prefetch_depth`。`full_preload` 和 RL 请省略。 |
@@ -1054,6 +1358,8 @@ rl_logging = LoggingConfig(
 - **资源占用**由 `logging.diagnostics.resources` 控制，默认关闭。启用后每 5 秒采样一次。`training_memory` 和 `vllm_scrape` 都要求先开启采样。RL 的 GPU 分配由 `RLConfig.resources` 控制。
 - **Grain 分块指标**可启用损失或 token 计数，至少选择一项。支持范围见[分块指标](training.md#grain-分块指标)。
 - **RL 记录**由 `logging.rl` 控制。`block_metrics` 是布尔值。`record_rollouts`、`rollout_parquet`、`logprob_ulp`、`record_gae_evidence` 等选项可能增加同步和写盘成本，详见 [RL 诊断边界](rl.md#诊断边界)。
+- **训推一致性**可用 `train.logging.rl.logprob_ulp=True` 观测。在同一策略版本下[跨卡汇总有效动作](rl.md#训练与采样精度)。仅观测时保持 `parity.mode="off"`，需要时再启用[优化器更新前的一致性检查](rl.md#优化器更新前的一致性检查)。
+- **DSpark 逐请求指标**由 `train.logging.rl.spec_decode_metrics` 控制，默认 `False`。保持日志开启，选择 [DSpark 模式](rl-settings.md#选择推理时使用的草稿)，并启用 JSONL 或 Parquet 轨迹导出。
 - **性能分析**由 `logging.profiling` 控制。普通训练的 Kineto 和 Nsight Systems 要分开采集。`profile_freq` 至少覆盖预热和采集的更新次数之和。关闭 `logging.enabled` 也会停用启动器请求的采集。生产训练请保持默认关闭。
 
 | 字段 | 默认值 | 含义 |
@@ -1085,7 +1391,7 @@ rl_logging = LoggingConfig(
 | `text_key` | `"text"` | `text` 模式读取的原始文本字段。 |
 | `messages_key` | `"messages"` | `messages` 模式读取的原始对话字段。 |
 | `family` | `None` | Kimi 消息流使用 `kimi_vl`。Grain 从模型解析编码器家族。 |
-| `image_budget` | `None` | 仅支持 Inkling 消息，要求设置 `resolution_policy` 和 `FULL_SAMPLE`，关闭分段截断和模板对齐检查。 |
+| `image_budget` | `None` | 仅支持使用 `resolution_policy` 和 `FULL_SAMPLE` 的 Inkling 消息。保持 `validate_template_alignment=False`。 |
 | `resolution_policy` | `None` | 要求 `FULL_SAMPLE`，省略打包策略时自动选用。多模态数据须使用 Parquet 或 Lance 二进制媒体列（`images` 或 `media.media_bytes`）。JSONL 仅支持纯文本。 |
 | `add_bos_eos` | `True` | 仅文本流插入 BOS/EOS；消息流不要显式设为 `True`。 |
 | `validate_template_alignment` | `False` | 诊断用：将前若干样本与 HF tokenize 结果比较。 |
@@ -1098,7 +1404,7 @@ rl_logging = LoggingConfig(
 
 | 字段 | 默认值 | 含义 |
 |---|---|---|
-| `pack_strategy` | `HARD_TRUNCATE` | 文本默认 `HARD_TRUNCATE`。消息默认 `FULL_SAMPLE`，禁止硬截断。其他枚举值为 `SENTENCE_BOUNDARY` 和 `NO_PACK`，需核对后端支持。 |
+| `pack_strategy` | `HARD_TRUNCATE` | 文本默认 `HARD_TRUNCATE`，选择 `SENTENCE_BOUNDARY` 前请核对读取器是否支持。消息仅允许 `FULL_SAMPLE`（默认）和 `NO_PACK`。设置 `resolution_policy` 时必须使用 `FULL_SAMPLE`。 |
 | `sentence_end_tokens` | `[]` | 仅用于文本流的 `SENTENCE_BOUNDARY` 模式。该模式至少要有一个结束符，每项均不能为空字符串。 |
 | `proportion` | `None` | 打包行权重取 `[0, 1]`。须显式设置 `steps`，至少有一条流的权重大于零。 |
 | `repeat` | `None` | 省略 `steps`。`streaming` 按有效记录数乘以该倍数，`full_preload` 按打包行数计算预算。 |
@@ -1108,8 +1414,7 @@ rl_logging = LoggingConfig(
 | `sft_mask_mode` | `"auto"` | 默认对 assistant 目标做二值监督，保留显式零权重。`manual` 沿用消息权重。`full_preload` 仅支持二值掩码。 |
 | `thinking_scale` | `None` | 流级思考内容损失缩放系数，取 `[0, 1]`，覆盖样本级设置。 |
 | `thinking_mode` | `None` | 流级 `on`/`off`，覆盖 thinking 分支。 |
-| `max_turns` | `None` | 只保留最后 N 轮，保留 system 且不按消息中间切分。 |
-| `truncate_at_last_segment` | `False` | 允许按 segment 边界截断并告警，而不是超长即失败。 |
+| `max_turns` | `None` | 保留系统消息和最近 N 次用户提问，每轮包含相关工具调用、观察和回答。`user_query=False` 不开启新一轮。 |
 | `history_policy` | `None` | 用 `keep_last_n` 配合逐类 `keep` 或 `drop`。编码器支持整段摘要时可改用 `insert_summary=True`。 |
 
 同一训练中的所有流须使用相同混合模式。每条流的 `proportion`、`repeat`

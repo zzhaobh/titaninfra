@@ -29,6 +29,7 @@ def _check_turn(rollout, turn, renderer, config, *, allow_routes=False, allow_im
     if (
         (turn.images and not allow_images)
         or turn.compaction_event
+        or turn.history_rewrite
         or (c.routed_experts is not None and not allow_routes)
         or (config.resolution_policy is not None and not allow_images)
     ):
@@ -154,7 +155,6 @@ def _check_inkling_text_turn(rollout, data, config, tokenizer):
         config.sft_mask_mode != "manual"
         or config.message_mask is not None
         or config.thinking_scale is not None
-        or config.truncate_at_last_segment
         or "loss_config" in data
         or turn.message_mask_json is not None
         or turn.token_scales

@@ -477,7 +477,6 @@ def _kimi_chat(sample, config, tokenizer, seq_len):
     if (
         config.history_policy is not None
         or config.max_turns is not None
-        or config.truncate_at_last_segment
         or (config.thinking_scale is not None and config.family != THINKING_2506)
         or config.thinking_mode is not None
         or config.sft_mask_mode != "manual"
@@ -599,7 +598,7 @@ def _document(data, config, tokenizer, seq_len, ordinal, *, image_audit=None):
                 image_audit=image_audit,
             )
         )
-        if config.family == "qwen3" and "rl_replay" in sample:
+        if (config.family or config.tokenizer_name) == "qwen3" and "rl_replay" in sample:
             from titaninfra.data.sft.qwen_tool_replay import replay_document
 
             try:
@@ -608,7 +607,7 @@ def _document(data, config, tokenizer, seq_len, ordinal, *, image_audit=None):
                 document = replay_document(sample, config, tokenizer, document)
             except (ValueError, KeyError, TypeError, IndexError) as exc:
                 raise DocumentRejected("invalid_qwen_tool_replay") from exc
-            if config.pack_strategy.value == "full_sample" and len(document) > seq_len + 1:
+            if len(document) > seq_len + 1:
                 raise DocumentRejected("overlength")
         return document
     if config.resolution_policy is not None:
@@ -692,9 +691,8 @@ def split_text_row(
             sample_json,
             tokenizer,
             family=settings.family,
-            max_length=settings.max_len,
+            max_length=None,
             loss_config=loss_config,
-            truncate_at_last_segment=settings.truncate_at_last_segment,
             sft_mask_mode=getattr(config, "sft_mask_mode", "auto"),
             history_policy=settings.history_policy,
             spatial_merge_size=settings.spatial_merge_size,
@@ -857,8 +855,9 @@ def split_finish_window(
                 input_ids = encoded.input_ids
                 labels = encoded.labels
                 loss_weights = encoded.loss_weights
-                if not input_ids or (settings.is_full_sample and len(input_ids) > settings.full_sample_limit):
-                    raise DocumentRejected("overlength" if input_ids else "empty")
+                rejection = settings.rejection_reason(encoded)
+                if rejection:
+                    raise DocumentRejected(rejection)
                 if settings.validate_alignment and text_result.alignment_messages is not None:
                     from titaninfra.data.sft.alignment_check import validate_hf_alignment
 

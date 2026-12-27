@@ -8,3 +8,7 @@ class PackedResponseSpan:
     start: int
     stop: int
     request_id: str
+    turn_index: int | None = None
+    segment_index: int | None = None
+    behavior_version: int | None = None
+    policy_age: int | None = None

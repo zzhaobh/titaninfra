@@ -51,7 +51,7 @@ from titaninfra.config import PartialRolloutConfig
 from titaninfra.rl.agent.trajectory import require_current_turn, validate_completion_versions
 from titaninfra.rl.agent.tree import iter_training_documents
 from titaninfra.rl.environments.message import MessageRollout
-from titaninfra.rl.expert_replay.sample import ExpertReplayTrainingSample
+from titaninfra.rl.expert_replay.sample import ExpertReplayTrainingSample, ResponseOriginRange
 from titaninfra.rl.expert_replay.stitch import stitch_turn_artifacts
 from titaninfra.rl.types import (
     BridgeAction,
@@ -84,37 +84,41 @@ def rollout_to_training_documents(
             collect_block_ids=collect_block_ids,
         )
     if not any(
-        turn.compaction_event is not None or turn.bridge_action is BridgeAction.FULL_RENDER
+        turn.compaction_event is not None
+        or turn.history_rewrite is not None
+        or turn.bridge_action is BridgeAction.FULL_RENDER
         for turn in rollout.turns
     ):
         sample = rollout_to_training_sample(
             rollout, advantage, group_index=group_index, rollout_index=rollout_index,
             partial_rollout=partial_rollout, collect_block_ids=collect_block_ids,
+            record_response_origins=record_response_origins,
         )
-        if record_response_origins and isinstance(sample, ExpertReplayTrainingSample) and len(rollout.turns) == 1:
-            (turn,) = rollout.turns
-            completion = turn.completion
-            request_id = completion.request_id
-            if (
-                _trains(completion, rollout.policy_version)
-                and isinstance(request_id, str)
-                and request_id
-                and completion.num_behavior_calls in (None, 1)
-                and all(source == request_id for source in (completion.behavior_request_ids or ()))
-            ):
-                sample = replace(sample, response_origin=(request_id, len(turn.prompt_token_ids) - 1))
         return [sample]
     _validate_training_versions(rollout, partial_rollout)
-    if any(turn.completion.routed_experts is not None for turn in rollout.turns):
+    if any(
+        turn.completion.routed_experts is not None and turn.compaction_event is not None
+        for turn in rollout.turns
+    ):
         raise ValueError("R3 with compaction is unsupported")
     documents: list[Any] = []
-    for segment in rollout.segments:
+    for segment_index, segment in enumerate(rollout.segments):
         turns = rollout.turns[segment.turn_start : segment.turn_end]
-        first = replace(turns[0], bridge_action=None, prompt_prefix_len=None, compaction_event=None)
+        first = replace(
+            turns[0], bridge_action=None, prompt_prefix_len=None,
+            compaction_event=None, history_rewrite=None,
+        )
         view = replace(rollout, turns=(first, *turns[1:]))
         sample = _pack_training_sample(
             view, advantage, group_index, rollout_index, collect_block_ids=collect_block_ids
         )
+        if record_response_origins and isinstance(sample, ExpertReplayTrainingSample):
+            sample = _attach_response_origins(
+                sample,
+                view,
+                turn_index_offset=segment.turn_start,
+                segment_index_offset=segment_index,
+            )
         documents.append(
             replace(
                 sample,
@@ -160,7 +164,7 @@ def _tree_documents(rollout, advantage, group_index, rollout_index, partial_roll
                 if c.cached_tokens or not c.cache_salt or c.cache_salt in salts:
                     raise ValueError('invalid compaction cache boundary')
                 salts.add(c.cache_salt)
-                receipt = t.compaction_event.policy_receipt
+                receipt = getattr(t.compaction_event, "policy_receipt", None)
                 if receipt and receipt.train_summary_tokens:
                     if receipt.completion.request_id in owned:
                         raise ValueError('duplicate summary ownership')
@@ -194,6 +198,7 @@ def rollout_to_training_sample(
     rollout_index: int = 0,
     partial_rollout: PartialRolloutConfig | None = None,
     collect_block_ids: bool = True,
+    record_response_origins: bool = False,
 ) -> TrainingSample:
     """Pack one trainable ``rollout`` into an upstream ``TrainingSample``.
 
@@ -204,10 +209,11 @@ def rollout_to_training_sample(
     sibling indices for the upstream ``RolloutTurnID`` (``turn_id`` is always
     0 — the continuous segment starts at turn 0).
 
-    The bridge and controller share ``RolloutStatus.is_trainable``: policy
-    errors and length/turn truncations retain their sampled tokens and rubric
-    outcome; infrastructure errors, unknown outcomes and an overlong first
-    prompt never produce training samples. An empty rollout, a turn missing
+    The controller excludes whole truncated trajectories before training.
+    This lower-level bridge checks ``RolloutStatus.is_trainable`` and can
+    still pack length or turn cutoffs for inspection. Infrastructure errors,
+    unknown outcomes and an overlong first prompt never produce samples.
+    An empty rollout, a turn missing
     ``prompt_token_ids``, non-finite or length-mismatched behavior logprobs,
     or a non-scalar / non-finite advantage raises ``ValueError``.
 
@@ -241,9 +247,62 @@ def rollout_to_training_sample(
     if isinstance(rollout, TreeRollout):
         raise ValueError('tree training requires rollout_to_training_documents')
     _validate_training_versions(rollout, partial_rollout)
-    return _pack_training_sample(
+    sample = _pack_training_sample(
         rollout, advantage, group_index, rollout_index, collect_block_ids=collect_block_ids
     )
+    if record_response_origins and isinstance(sample, ExpertReplayTrainingSample):
+        sample = _attach_response_origins(sample, rollout)
+    return sample
+
+
+def _attach_response_origins(
+    sample: ExpertReplayTrainingSample,
+    rollout: Rollout,
+    *,
+    turn_index_offset: int = 0,
+    segment_index_offset: int = 0,
+) -> ExpertReplayTrainingSample:
+    """Attach request-owned label ranges only when parity explicitly asks for them."""
+    segment_by_turn = {
+        turn_index + turn_index_offset: segment_index + segment_index_offset
+        for segment_index, segment in enumerate(rollout.segments)
+        for turn_index in range(segment.turn_start, segment.turn_end)
+    }
+    ranges: list[ResponseOriginRange] = []
+    sequence_length = 0
+    for turn_index, turn in enumerate(rollout.turns):
+        prompt_ids = turn.prompt_token_ids
+        prompt_prefix_len = 0 if turn_index == 0 else turn.prompt_prefix_len
+        if prompt_prefix_len is None:
+            raise ValueError("response origin requires a verified EXTEND prompt prefix")
+        prompt_part_length = len(prompt_ids) - prompt_prefix_len
+        sequence_length += prompt_part_length
+        completion = turn.completion
+        request_id = completion.request_id
+        if (
+            _trains(completion, rollout.policy_version)
+            and isinstance(request_id, str)
+            and request_id
+            and completion.num_behavior_calls in (None, 1)
+            and all(source == request_id for source in (completion.behavior_request_ids or ()))
+        ):
+            start = sequence_length - 1
+            stop = start + len(completion.token_ids)
+            if not 0 <= start < stop <= sample.token_ids.size - 1:
+                raise ValueError("response origin does not identify a packed label interval")
+            ranges.append(
+                ResponseOriginRange(
+                    request_id=request_id,
+                    start=start,
+                    stop=stop,
+                    turn_index=turn_index + turn_index_offset,
+                    segment_index=segment_by_turn[turn_index + turn_index_offset],
+                    behavior_version=completion.policy_version,
+                )
+            )
+        sequence_length += len(completion.token_ids)
+    legacy_origin = (ranges[0].request_id, ranges[0].start) if len(ranges) == 1 else None
+    return replace(sample, response_origins=tuple(ranges), response_origin=legacy_origin)
 
 
 @dataclass(kw_only=True, slots=True)

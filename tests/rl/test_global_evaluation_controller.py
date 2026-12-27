@@ -5,15 +5,15 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from titaninfra.config import GRPOConfig
+from titaninfra.config import AsyncConfig, GRPOConfig
 from titaninfra.rl.scheduling.controller import ControllerStateError, SyncController
 from titaninfra.rl.types import Rollout, RolloutGroup, RolloutStatus, RubricOutput, Sample
 
 _SAMPLES = tuple(Sample(f"sample-{index}", ({"role": "user", "content": "Test"},)) for index in range(5))
 
 
-def _controller(rollout, probe):
-    algorithm = GRPOConfig(
+def _algorithm() -> GRPOConfig:
+    return GRPOConfig(
         group_size=4,
         num_prompts_per_step=2,
         clip_epsilon=0.2,
@@ -21,7 +21,10 @@ def _controller(rollout, probe):
         normalize_advantage=True,
         advantage_epsilon=1e-6,
     )
-    return SyncController(NS(run_group=rollout), None, NS(probe=probe), algorithm, max_concurrent_rollout_groups=5)
+
+
+def _controller(rollout, probe):
+    return SyncController(NS(run_group=rollout), None, NS(probe=probe), _algorithm(), max_concurrent_rollout_groups=5)
 
 
 def test_global_frozen_evaluation_uses_one_serial_and_preserves_input_order():
@@ -147,12 +150,30 @@ def test_runtime_forwards_only_configured_global_evaluation():
     asyncio.run(exercise())
 
 
-def test_async_global_evaluation_rejects_existing_rollout_queue():
+@pytest.mark.parametrize("group_mode", [False, True], ids=["batch", "group"])
+def test_async_global_evaluation_rejects_existing_rollout_queue(group_mode):
     from titaninfra.rl.scheduling.async_controller import AsyncController
 
-    controller = NS(_owner=None, _check_idle=lambda: None, _queue=[object()])
-    with pytest.raises(ControllerStateError, match="empty async rollout queue"):
-        asyncio.run(AsyncController.freeze_step(controller, _SAMPLES, evaluation_prompts=5))
+    async def exercise():
+        async def pending_rollout(*args, **kwargs):
+            await asyncio.Event().wait()
+
+        config = AsyncConfig(group_mode=group_mode, stale_policy="drop")
+        controller = AsyncController(NS(run_group=pending_rollout), None, None, _algorithm(), config=config)
+        try:
+            if group_mode:
+                await controller.submit_group(_SAMPLES[0])
+            else:
+                await controller.submit_step(_SAMPLES[:2])
+            assert controller.in_flight_count == 1
+            with pytest.raises(ControllerStateError, match="empty async rollout queue"):
+                await asyncio.wait_for(controller.freeze_step(_SAMPLES, evaluation_prompts=5), timeout=1)
+            assert controller.in_flight_count == 1
+        finally:
+            await controller.aclose()
+        assert controller.in_flight_count == 0
+
+    asyncio.run(exercise())
 
 
 def test_pipelined_global_evaluation_preserves_pending_save_gate():
